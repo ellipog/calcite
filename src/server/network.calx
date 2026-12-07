@@ -3104,7 +3104,9 @@ pub struct Network {
     // it was, removed, and the new one keeps what it was given (CAL-1129).
     held_block: (usize, i32, i32, i32, i64?)? = none
     // The level a `damage` command hurts its target in where that isn't the target's own, its
-    // source's, `hurtServer(stack.getLevel(), ...)` (CAL-1155): its damage event looked for there
+    // source's, `hurtServer(stack.getLevel(), ...)` (CAL-1155), and a `kill` command kills it in,
+    // `kill(source.getLevel())`, an end crystal's dragon fight read there too (CAL-1341): its
+    // damage event looked for there
     // and so sent to none, `broadcastDamageEvent`, its blocking heard there, `onBlocked`, and its
     // infested's silverfish let out there, `onMobHurt`.
     hurt_in: usize? = none
@@ -18278,6 +18280,20 @@ impl Network {
                 },
                 Effect.Dropped(stack, alone) => self.drop_item(mut con, stack, false, alone),
                 Effect.Thrown(stack) => self.drop_item(mut con, stack, true, false),
+                // The lectern's book emptied as `add` took it (CAL-1341): it saves none, nor its
+                // page, `saveAdditional`, its block as it was, so its menu's no longer valid,
+                // `hasBook`, and closes.
+                Effect.BookEmptied => {
+                    let at = match con.player.container {
+                        some(open) => open.opening.at,
+                        none => none,
+                    }
+                    if let (x, y, z) = at {
+                        let d = con.player.dim
+                        self.levels[d].remove_block_entity_value(x, y, z, "Book")
+                        self.levels[d].remove_block_entity_value(x, y, z, "Page")
+                    }
+                },
                 // Carried out by the click, which saves what the container holds (CAL-144).
                 Effect.Changed => {},
                 Effect.TradeUpdated(valid) => self.trade_updated(mut con, valid),
@@ -73614,7 +73630,7 @@ impl Network {
     // they're set. An entity always has slots.
     fn container_check(mut self, owner: Owner, source: bool) ! Failure {
         let Owner.Block(d, x, y, z) = owner else return
-        if self.levels[d].container_slots_at(x, y, z) == none {
+        if self.levels[d].container_size_at(x, y, z) == none {
             let which = if source { "source" } else { "target" }
             fail Failure.alone(Component.translatable_args("commands.item.{which}.not_a_container", [Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]))
         }
@@ -73872,7 +73888,7 @@ impl Network {
                             match p {
                                 Owner.Block(bd, bx, by, bz) => {
                                     // `Container.getSlot`: one of its own, from 0.
-                                    let size = (self.levels[bd].container_slots_at(bx, by, bz) ?? List<Tag?>()).len()
+                                    let size = self.levels[bd].container_size_at(bx, by, bz) ?? 0
                                     if id >= 0 and usize.wrap(id) < size {
                                         refs.push(SlotRef { owner: bd, id: id, block: some((bx, by, bz)) })
                                     }
@@ -74382,12 +74398,15 @@ impl Network {
         return some(made)
     }
 
-    // What's in the slot `r`, `getSlot(id).get()`: a player's, `player_slot_stack`, or another
+    // What's in the slot `r`, `getSlot(id).get()`: a container's, its part's loot to come made
+    // first, and only that part's (CAL-1341); a player's, `player_slot_stack`, or another
     // entity's, `entity_slot` (CAL-165).
     fn slot_stack(mut self, r: SlotRef) -> Tag? {
         if let (x, y, z) = r.block {
-            let slots = self.levels[r.owner].container_slots_at(x, y, z) ?? List<Tag?>()
-            return if r.id >= 0 and usize.wrap(r.id) < slots.len() { slots[usize.wrap(r.id)].copy() } else { none }
+            if r.id < 0 {
+                return none
+            }
+            return self.levels[r.owner].container_slot_at(x, y, z, usize.wrap(r.id))
         }
         let (d, id) = r.entity else return self.player_slot_stack(r.owner, r.id)
         // A chest vehicle's loot unpacked first, with no player, `getChestVehicleItem` (CAL-386).
@@ -77435,7 +77454,7 @@ impl Network {
                 // takes anything, so it ends there.
                 let (x, y, z, ld) = try self.loaded_pos(source, at)
                 try self.container_check(Owner.Block(ld, x, y, z), false)
-                let size = i32.wrap((self.levels[ld].container_slots_at(x, y, z) ?? List<Tag?>()).len())
+                let size = i32.wrap(self.levels[ld].container_size_at(x, y, z) ?? 0)
                 if start < 0 or start >= size {
                     fail Failure.alone(Component.translatable_args(String("commands.item.target.no_such_slot"), [Argument.Number(Tag.Int(start))]))
                 }
@@ -81311,9 +81330,12 @@ impl Network {
     // `kill`, `KillCommand`: each named, or the one running it, killed in turn, `kill`: a player
     // or a mob, as `LivingEntity.kill` kills it, hurt by `generic_kill` as much as a float may
     // be; an armor stand or another entity removed, `remove(KILLED)`, what rode it put where it
-    // gets off then and there, as `setRemoved` has it stop riding (CAL-489). Then the source told,
-    // and the operators: of the one where there's one, by the name it had, else of how many, which it
-    // gives (CAL-165).
+    // gets off then and there, as `setRemoved` has it stop riding (CAL-489). Each is killed in the
+    // source's level, `kill(source.getLevel())`, `hurt_in` where that isn't its own: no damage
+    // event, infested's silverfish let out there, and an end crystal's dragon fight that level's
+    // (CAL-1341). Then the source told, and the operators: of the one where there's one, by its
+    // name after the kill, where one removed is off its team, `Scoreboard.entityRemoved`
+    // (CAL-1341), else of how many, which it gives (CAL-165).
     fn kill_command(mut self, source: Source, targets: own Selector?) -> i32 ! Failure {
         var victims = List<Picked>()
         if let s = targets {
@@ -81327,7 +81349,12 @@ impl Network {
             let slot = source.entity else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
             victims.push(Picked.Player(slot))
         }
-        let first_name = self.picked_name(victims[0])
+        // The one's name with no team, for where the kill removes it, as Calcite's no longer finds
+        // what's gone.
+        let bare = match victims[0] {
+            Picked.Entity(d, id) => some(self.picked_bare_name(d, id).0),
+            Picked.Player(_) => none,
+        }
         // Where each ender dragon's part among them is, so one killed after its dragon, which has
         // left its level's lists by then, still has its `ENTITY_DIE` there, `Entity.kill` (CAL-892).
         var parts_at = List<(usize, i32, (f64, f64, f64))>()
@@ -81348,10 +81375,13 @@ impl Network {
                         continue
                     }
                     var con = self.connections[slot].take() else continue
+                    self.hurt_in = if source.dim != con.player.dim { some(source.dim) } else { none }
                     self.player_hurt_by(mut con, "generic_kill", 340282346638528859811704183484516925440.0f32)
+                    self.hurt_in = none
                     self.connections[slot] = some(con)
                 },
                 Picked.Entity(d, id) => {
+                    self.hurt_in = if source.dim != d { some(source.dim) } else { none }
                     var orphan: (f64, f64, f64)? = none
                     for (pd, pid, at) in parts_at {
                         if pd == d and pid == id {
@@ -81366,10 +81396,23 @@ impl Network {
                         some(at) => self.post_by_entity(d, "minecraft:entity_die", at, EventSource { id: id }),
                         none => self.kill_entity(d, id),
                     }
+                    self.hurt_in = none
                 },
             }
         }
         let message = if victims.len() == 1 {
+            // `getDisplayName` as the feedback's made, after the kill: one still in its level by
+            // its team, one the kill removed by its name alone (CAL-1341).
+            var gone = false
+            if let Picked.Entity(d, id) = victims[0] {
+                let es = self.take_entities(d)
+                gone = es.list.place(id) == none
+                self.put_entities(d, es)
+            }
+            let first_name = match bare {
+                some(name) => if gone { name } else { self.picked_name(victims[0]) },
+                none => self.picked_name(victims[0]),
+            }
             Component.translatable("commands.kill.success.single", [first_name])
         } else {
             Component.translatable_args("commands.kill.success.multiple", [Argument.Number(Tag.Int(i32.wrap(victims.len())))])
@@ -81504,8 +81547,9 @@ impl Network {
     fn unliving_killed(mut self, es: own LevelEntities, d: usize, id: i32) {
         if es.list.is_crystal(id) {
             // `EndCrystal.kill` (CAL-165): its dragon fight told first, `onDestroyedBy` with a
-            // generic source, the crystal still among those alive, where its level has one; then
-            // removed, as `Entity.kill` removes it, with no explosion.
+            // generic source, the crystal still among those alive, where its level has one, or
+            // the level `kill` ran in, `hurt_in`, as `kill(level)` reads `level.getDragonFight()`
+            // (CAL-1341); then removed, as `Entity.kill` removes it, with no explosion.
             var all = es
             var gone: CrystalGone? = none
             if let c = all.list.lend_crystal(id) {
@@ -81516,7 +81560,8 @@ impl Network {
             }
             self.put_entities(d, all)
             if let g = gone {
-                self.crystal_destroyed(d, g)
+                let into = self.hurt_in ?? d
+                self.crystal_destroyed(into, g)
             }
             let back = self.take_entities(d)
             let after = self.gone_now(back, d, id)

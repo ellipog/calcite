@@ -798,8 +798,7 @@ fn can_place(s: Store, slot: usize, stack: Tag, loot: Loot) -> bool {
         return true
     }
     if s.kind == BOOKSHELF {
-        let id = loot.items.builtin_id("item", item) else return false
-        return s.slots[slot] == none and loot.items.holder_set_has("item", Tag.Str(String("#minecraft:bookshelf_books")), id)
+        return s.slots[slot] == none and shelf_book(loot, stack)
     }
     // A shelf's, `ListBackedContainer.canPlaceItem`: an empty slot, or one holding fewer than the
     // most it holds of what comes, `getMaxStackSize(itemStack)`, 99 or what that stacks to, of
@@ -827,6 +826,12 @@ fn can_place(s: Store, slot: usize, stack: Tag, loot: Loot) -> bool {
         return potion_input(loot, stack) and s.slots[slot] == none
     }
     return true
+}
+
+// A chiseled bookshelf's `acceptsItemType`: of `#bookshelf_books`.
+fn shelf_book(loot: Loot, stack: Tag) -> bool {
+    let id = loot.items.builtin_id("item", item_of(some(stack.copy()))) else return false
+    return loot.items.holder_set_has("item", Tag.Str(String("#minecraft:bookshelf_books")), id)
 }
 
 // `canPlaceItemThroughFace`: a shulker box's anything but a shulker box, a furnace's and a
@@ -1168,29 +1173,53 @@ fn min(a: i32, b: i32) -> i32 {
     return if a < b { a } else { b }
 }
 
-/// What the block entity at x, y, z holds where it's a container, as `item` and `execute if
-/// items` reach one, `BlockItemAccessor.getContainer` (CAL-165): its own slots, a large chest's
-/// half's, with its loot still to come made first, as `getItem` makes it; none where it isn't
-/// loaded or there's no block entity that's a container there, as a composter has none.
-pub fn container_slots<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> List<Tag?>? ! Thrown {
+/// How many slots the block entity at x, y, z has where it's a container, as `item` and `execute
+/// if items` reach one, `BlockItemAccessor.getContainer` (CAL-165): `getContainerSize` of its own
+/// slots, a large chest's half's; none where it isn't loaded or there's no block entity that's a
+/// container there, as a composter has none. Its loot still to come is left to come, as
+/// `getContainer` and `Container.getSlot`'s range check read nothing (CAL-1341).
+pub fn container_size<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> usize? ! Thrown {
+    let s = try own_store(f, mut level, x, y, z) else return none
+    return some(s.slots.len())
+}
+
+/// `getItem(slot)` of the container at x, y, z, as `item` reads a slot it picked: the loot still
+/// to come of the part holding it made first, as `RandomizableContainerBlockEntity.getItem` makes
+/// it, and no other part's (CAL-1341); none past its end or where there's no container.
+pub fn container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, slot: usize) -> Tag? ! Thrown {
     var s = try own_store(f, mut level, x, y, z) else return none
-    for i in 0..s.parts.len() {
-        try open_part(f, mut level, mut s, i)
+    if slot >= s.slots.len() {
+        return none
     }
-    return some(s.slots.copy())
+    try open_slot(f, mut level, mut s, slot)
+    return s.slots[slot].copy()
 }
 
 /// `setItem(slot, stack)` of the container at x, y, z, as `item` sets one (CAL-165): its loot
 /// still to come made first, the stack set and cut to as many as it takes, `limitSize`, then
 /// saved and its `setChanged`, as its kind has it. A crafter's slot it had turned off is turned on
 /// again first, `CrafterBlockEntity.setItem` → `setSlotState`, with its own `setChanged`
-/// (CAL-1277). Whether there's a container with the slot.
+/// (CAL-1277). A chiseled bookshelf's, `ChiseledBookShelfBlockEntity.setItem`, keeps a book stack
+/// whole, takes nothing else, and an empty stack takes out what the slot holds, where it holds
+/// something (CAL-1341). Whether there's a container with the slot.
 pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, slot: usize, stack: Tag?, loot: Loot) -> bool ! Thrown {
     var s = try own_store(f, mut level, x, y, z) else return false
     if slot >= s.slots.len() {
         return false
     }
     try open_slot(f, mut level, mut s, slot)
+    if s.kind == BOOKSHELF {
+        let took = match stack.copy() {
+            some(st) => shelf_book(loot, st),
+            none => s.slots[slot] != none,
+        }
+        if took {
+            let old = s.slots[slot].copy()
+            s.slots[slot] = stack.copy()
+            try set_item_changed(f, mut level, mut s, slot, old, stack)
+        }
+        return true
+    }
     if s.kind == CRAFTER and slot < s.off.len() and s.off[slot] and s.slots[slot] == none {
         s.off[slot] = false
         var disabled = List<i32>()
@@ -1236,7 +1265,8 @@ pub fn distribute_to_container<L: BlockAccess + BlockLevel + DropLevel + RandomS
             match here {
                 none => {
                     var put = rest.copy()
-                    let fits = min(most_of(s), most)
+                    // A chiseled bookshelf's `setItem` keeps the stack whole (CAL-1341).
+                    let fits = if s.kind == BOOKSHELF { left } else { min(most_of(s), most) }
                     if left > fits {
                         put = with_count(rest, fits) ?? put
                     }
@@ -1260,9 +1290,9 @@ pub fn distribute_to_container<L: BlockAccess + BlockLevel + DropLevel + RandomS
         }
         slot += 1
     }
+    // Its own `setChanged`, a shelf's `BLOCK_ACTIVATE` and resend too (CAL-1341).
     if changed and not s.parts.is_empty() {
-        let p = s.parts[0]
-        try touch(f, mut level, p.x, p.y, p.z)
+        try touch_store(f, mut level, mut s)
     }
     return changed
 }
