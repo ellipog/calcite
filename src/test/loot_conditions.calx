@@ -260,6 +260,8 @@ fn slot_entries(f: Facts, level: Level, loot: Loot) {
         ("\{type:\"minecraft:filtered\",slot_source:\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\},item_filter:\{items:\"minecraft:diamond_boots\"\}\}", "\{count:1,id:\"minecraft:diamond_boots\"\}"),
         ("\{type:\"minecraft:limit_slots\",slot_source:\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\},limit:2\}", "\{count:1,id:\"minecraft:iron_helmet\"\}"),
         ("\{type:\"minecraft:group\",terms:[\{type:\"minecraft:slot_range\",source:\"this\",slots:\"weapon.mainhand\"\},\{type:\"minecraft:slot_range\",source:\"container\",slots:\"container.0\"\}]\}", "\{count:2,id:\"minecraft:stick\"\}"),
+        // An inline group, a list, `GroupSlotSource.INLINE_CODEC` (CAL-1340).
+        ("[\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\},\{type:\"minecraft:slot_range\",source:\"this\",slots:\"weapon.mainhand\"\}]", "\{count:1,id:\"minecraft:iron_helmet\"\} \{count:1,id:\"minecraft:diamond_boots\"\} \{count:2,id:\"minecraft:stick\"\}"),
     ]
     for (source, want) in cases {
         let table = parse("\{pools:[\{rolls:1,entries:[\{type:\"minecraft:slots\",slot_source:{source}\}]\}]\}")!
@@ -496,7 +498,7 @@ fn patch_keys(t: Tag?) -> String {
 // The item modifiers as vanilla's run them where CAL-712 put Calcite right: `limit_count` held by
 // `Mth.clamp`, its most where its least is above it; `set_custom_data` that leaves it empty taking
 // it away, `CustomData.update`; `set_fireworks` past 256 explosions, which vanilla's `Fireworks`
-// throws at, said to be missing; `copy_components` from the tool or an entity in `include`'s order,
+// throws at, and a container past 256 slots (CAL-1340); `copy_components` from the tool or an entity in `include`'s order,
 // else the registry's; `set_components` put back where the stack isn't valid,
 // `applyComponentsAndValidate`; `set_contents` making each entry as it expands, so a child's count
 // is drawn before the next child's chance; and `toggle_tooltips` hiding in its toggles' order.
@@ -525,14 +527,32 @@ fn modifiers(f: Facts, level: Level, loot: Loot) {
         more.push(String("\{shape:\"star\"\}"))
     }
     let rocket: Tag? = some(parse("\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[{had.join(",")}]\}\}\}")!)
-    let (_, past) = modified(f, level, loot, p, "\{type:\"minecraft:set_fireworks\",explosions:\{values:[{more.join(",")}],mode:\"append\"\}\}", rocket, 0)
-    if past.is_empty() {
-        panic("set_fireworks past 256: nothing missing")
+    // The `Fireworks` constructor throws, so the name after it isn't set (CAL-1340).
+    let past = thrown_or_made(f, level, loot, "[\{type:\"minecraft:set_fireworks\",explosions:\{values:[{more.join(",")}],mode:\"append\"\}\},\{type:\"minecraft:set_name\",name:\"after\"\}]", rocket.copy())
+    if past != "threw Got 300 explosions, but maximum is 256" {
+        panic("set_fireworks past 256: {past}")
     }
     let (_, within) = modified(f, level, loot, p, "\{type:\"minecraft:set_fireworks\",explosions:\{values:[{more[0..50].join(",")}],mode:\"append\"\}\}", rocket, 0)
     if not within.is_empty() {
         panic("set_fireworks within 256: missing {within[0]}")
     }
+    // `set_contents` of a container whose last stack would be at slot 256 throws out of the
+    // `ItemContainerContents` constructor; one at 255 is the most it holds (CAL-1340).
+    let chest = stack("\{id:\"minecraft:chest\",count:1\}")
+    let stones = "\{type:\"minecraft:set_contents\",component:\"minecraft:container\",entries:[\{type:\"minecraft:item\",name:\"minecraft:stone\",modifier:\{type:\"minecraft:set_count\",count:COUNT\}\}]\}"
+    let past_slots = thrown_or_made(f, level, loot, stones.replace("COUNT", "16448"), chest.copy())
+    if past_slots != "threw Got 257 items, but maximum is 256" {
+        panic("set_contents past 256: {past_slots}")
+    }
+    let full = thrown_or_made(f, level, loot, stones.replace("COUNT", "16384"), chest.copy())
+    if full.starts_with("threw") or not full.contains("slot:255") or full.contains("slot:256") {
+        panic("set_contents of 256: {full}")
+    }
+    // `set_random_dyes` on a stack taken to 0: `copyWithCount(1)` leaves it `EMPTY` (CAL-1340).
+    let helmet = stack("\{id:\"minecraft:leather_helmet\",count:1\}")
+    expect_modified(f, level, loot, p, "[\{type:\"minecraft:set_count\",count:0\},\{type:\"minecraft:set_random_dyes\",number_of_dyes:2\}]", helmet.copy(), "empty")
+    // `set_loot_table`'s table is its `loot_table_id` (CAL-1340).
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_loot_table\",loot_table_id:\"minecraft:chests/simple_dungeon\",seed:7L\}", chest, "\{components:\{\"minecraft:container_loot\":\{loot_table:\"minecraft:chests/simple_dungeon\",seed:7L\}\},count:1,id:\"minecraft:chest\"\}")
 
     let tool = LootParams { has_tool: true, tool: stack("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:lore\":[\"a\"],\"minecraft:custom_name\":\"n\"\}\}") }
     for (md, want) in [
@@ -783,7 +803,43 @@ pub fn main() {
     asks(loot)
     kept_predicates(f, level, loot)
     bundle_throws(f, level, loot)
+    one_terms(f, level, loot)
+    copied_names(f, level, loot)
     println("ok")
+}
+
+// `all_of` and `any_of` whose `terms` the codec wrote as one term alone, given whole or by its
+// ID, as `Loot.holders_in` reads a holder set (CAL-1340).
+fn one_terms(f: Facts, level: Level, loot: Loot) {
+    let p = LootParams()
+    expect(f, level, loot, p, "\{type:\"minecraft:all_of\",terms:\{type:\"minecraft:random_chance\",chance:1.0f\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:any_of\",terms:\{type:\"minecraft:random_chance\",chance:1.0f\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:all_of\",terms:\{type:\"minecraft:random_chance\",chance:0.0f\}\}", false)
+    expect(f, level, loot, p, "\{type:\"minecraft:inverted\",term:\{type:\"minecraft:any_of\",terms:\{type:\"minecraft:random_chance\",chance:1.0f\}\}\}", false)
+    expect(f, level, loot, p, "\{type:\"minecraft:any_of\",terms:\"minecraft:tool/can_silk_touch\"\}", false)
+}
+
+// `copy_name` from the block entity only where it's `Nameable` (CAL-1340): a barrel's custom name
+// is copied, a skull's isn't, though it keeps one, and a barrel with none takes the stack's away.
+fn copied_names(f: Facts, level: Level, loot: Loot) {
+    let md = "\{type:\"minecraft:copy_name\",source:\"block_entity\"\}"
+    let named = stack("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:custom_name\":\"held\"\}\}")
+    var parts = JavaHashMap<String, Tag>()
+    parts.insert(String("minecraft:custom_name"), Tag.Str(String("Box")))
+    for (block, given, want) in [
+        ("minecraft:barrel", parts.copy(), "\{components:\{\"minecraft:custom_name\":\"Box\"\},count:1,id:\"minecraft:stick\"\}"),
+        ("minecraft:skeleton_skull", parts.copy(), "\{components:\{\"minecraft:custom_name\":\"held\"\},count:1,id:\"minecraft:stick\"\}"),
+        ("minecraft:barrel", JavaHashMap<String, Tag>(), "\{count:1,id:\"minecraft:stick\"\}"),
+    ] {
+        var state = JavaHashMap<String, Tag>()
+        state.insert(String("id"), Tag.Str(String(block)))
+        let id = match f.codec.decode(Tag.Compound(state)) {
+            ok(s) => s,
+            err(e) => panic("the state {block}: {e}"),
+        }
+        let params = LootParams { state: some(id), block_entity: some(given.copy()) }
+        expect_modified(f, level, loot, params, md, named.copy(), want)
+    }
 }
 
 // What a modifier makes of `given`, or `threw` and the message of what vanilla's throws, in SNBT.

@@ -2871,7 +2871,7 @@ fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
 }
 
 // `SlotSource.provide(context)`'s stacks, `SlotCollection.itemCopies` (CAL-494): a named
-// source's; `slot_range`'s of the context's entity its `source` names, as loot read the range of
+// source's; a `#` tag's or an inline list's members' in turn (CAL-1340); `slot_range`'s of the context's entity its `source` names, as loot read the range of
 // it, none of `container`, which a table's context hasn't; `group`'s terms' in turn;
 // `filtered`'s that hold its `item_filter`; `limit_slots`' first `limit`; `contents`' stacks in
 // each of its source's stacks' container component; and `empty`'s none.
@@ -2900,8 +2900,29 @@ fn slot_walk(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, depth:
     }
     match source {
         Tag.Str(id) => {
+            // A tag of slot sources, which `SlotSources.DIRECT_CODEC` reads as an inline group,
+            // `GroupSlotSource.INLINE_CODEC`, its members in turn, as `/item` reads it (D1847,
+            // CAL-1340).
+            if id.starts_with("#") {
+                for member in loot.slot_source_tag(id[1..].copy()) {
+                    if not slot_walk(loot, mut roll, params, Tag.Str(member.copy()), depth + 1, mut stages, mut out) {
+                        return false
+                    }
+                }
+                return true
+            }
             let named = loot.slot_source(id.copy()) else return true
             return slot_walk(loot, mut roll, params, named, depth + 1, mut stages, mut out)
+        },
+        // An inline group, `GroupSlotSource.INLINE_CODEC`: its terms in turn, each by its ID or
+        // written out (CAL-1340).
+        Tag.List(each) => {
+            for t in each {
+                if not slot_walk(loot, mut roll, params, t.copy(), depth + 1, mut stages, mut out) {
+                    return false
+                }
+            }
+            return true
         },
         Tag.Compound(m) => {
             let kind = text_of(m, "type")
@@ -3277,9 +3298,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 dyes.push(dye_name(random.next_int_below(16)))
                 i += 1
             }
-            let current = s.component(loot.items, String("minecraft:dyed_color"))
-            s.count = 1
-            s.set(loot.items, String("minecraft:dyed_color"), Tag.Int(mixed_dyes(current, dyes)))
+            // `copyWithCount(1)`, which leaves an empty stack `EMPTY` (CAL-1340).
+            if not s.empty() {
+                let current = s.component(loot.items, String("minecraft:dyed_color"))
+                s.count = 1
+                s.set(loot.items, String("minecraft:dyed_color"), Tag.Int(mixed_dyes(current, dyes)))
+            }
         }
     } else if kind == "minecraft:set_potion" {
         // `SetPotionFunction` (D523): its potion contents' potion `id`, `withPotion`.
@@ -3493,11 +3517,11 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         let n = if m.contains("amplifier") { int_value(loot, f, level, mut random, params, mut roll, m["amplifier"]) } else { 0 }
         s.set(loot.items, String("minecraft:ominous_bottle_amplifier"), Tag.Int(n.max(0).min(4)))
     } else if kind == "minecraft:set_loot_table" {
-        // `SetContainerLootTable` (CAL-320): the stack's `container_loot`, its `name` and `seed`,
-        // where it isn't empty.
-        if not s.empty() and m.contains("name") {
+        // `SetContainerLootTable` (CAL-320): the stack's `container_loot`, its `loot_table_id` and
+        // `seed`, where it isn't empty (CAL-1340).
+        if not s.empty() and m.contains("loot_table_id") {
             var loot_tag = JavaHashMap<String, Tag>()
-            loot_tag.insert(String("loot_table"), Tag.Str(whole_name(text_of(m, "name"))))
+            loot_tag.insert(String("loot_table"), Tag.Str(whole_name(text_of(m, "loot_table_id"))))
             let seed = if m.contains("seed") { m["seed"].number_long() ?? 0 } else { 0i64 }
             if seed != 0 {
                 loot_tag.insert(String("seed"), Tag.Long(seed))
@@ -3678,8 +3702,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         // `SetFireworksFunction` (CAL-320): the stack's `fireworks`, or none, its `flight_duration`
         // where given and its explosions changed by `explosions`' values and mode. The mode runs
         // with no limit, `ListOperation.StandAlone.apply`, and a list of more than 256 makes the
-        // `Fireworks` constructor throw, which Calcite says is missing, as it can't throw through
-        // every roll's caller (CAL-712).
+        // `Fireworks` constructor throw, which ends the roll (CAL-1340).
         var fw = JavaHashMap<String, Tag>()
         if let Tag.Compound(had) = s.component(loot.items, String("minecraft:fireworks")) ?? Tag.End {
             fw = had.copy()
@@ -3706,7 +3729,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
             }
             let changed = list_operation(op, old, values, 2147483647)
             if changed.len() > 256 {
-                roll.miss(String("A fireworks component of more than 256 explosions, which vanilla's Fireworks throws at"))
+                roll.throw("Got {changed.len()} explosions, but maximum is 256")
                 return s
             }
             fw.insert(String("explosions"), Tag.List(changed))
@@ -3723,14 +3746,18 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:copy_name" {
         // `CopyNameFunction` (CAL-320): the custom name of its `source`, the block entity or an
         // entity, where that's `Nameable`, as the stack's `custom_name`, none where it has none.
-        // An entity whose name isn't known is said to be missing.
+        // A skull, a command block or a copper golem statue keeps a custom name but isn't
+        // `Nameable`, so the stack is left as it was (CAL-1340). An entity whose name isn't known
+        // is said to be missing.
         let source = text_of(m, "source")
         if source == "block_entity" {
             if let parts = params.block_entity {
-                if parts.contains("minecraft:custom_name") {
-                    s.set(loot.items, String("minecraft:custom_name"), parts["minecraft:custom_name"].copy())
-                } else if nameable_block(f, params.state) {
-                    s.unset(loot.items, String("minecraft:custom_name"))
+                if nameable_block(f, params.state) {
+                    if parts.contains("minecraft:custom_name") {
+                        s.set(loot.items, String("minecraft:custom_name"), parts["minecraft:custom_name"].copy())
+                    } else {
+                        s.unset(loot.items, String("minecraft:custom_name"))
+                    }
                 }
             }
         } else if let e = looted_entity(params, source) {
@@ -3835,8 +3862,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                     split.push(part.copy())
                 }
             }
-            // A bundle's weight that overflows throws out of `copyWithContents`, the stack left
-            // as it was (CAL-767).
+            // A bundle's weight that overflows (CAL-767), or a container's stack past slot 255
+            // (CAL-1340), throws out of `copyWithContents`, the stack left as it was.
             match with_contents(loot, s.copy(), whole_name(text_of(m, "component")), split) {
                 ok(changed) => s = changed,
                 err(e) => roll.throw(e),
@@ -4774,11 +4801,9 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         if not m.contains("terms") {
             return not any
         }
-        let Tag.List(terms) = m["terms"] else {
-            roll.miss(String("Predicate tags in loot"))
-            return false
-        }
-        for t in terms {
+        // `terms`, a `HolderSet` of predicates: a list, one alone as the codec writes a list of
+        // one, or a `#` tag's in its order (CAL-1340).
+        for t in loot.holders_in(PREDICATES, m["terms"].copy()) {
             let holds = test(loot, f, level, mut random, params, mut roll, t)
             if any and holds {
                 return true
@@ -7235,13 +7260,26 @@ fn template_tag(s: Stack) -> Tag? {
 }
 
 // `copyWithContents` of the container component `component` (CAL-320): `container`'s slots in
-// order to the last that isn't empty, `fromItems`; `bundle_contents`' each put in, `tryInsert`,
-// which throws where a bundle's weight overflows an int (CAL-767); or `charged_projectiles`'
-// those that aren't empty.
+// order to the last that isn't empty, `fromItems`, which throws past slot 255 (CAL-1340);
+// `bundle_contents`' each put in, `tryInsert`, which throws where a bundle's weight overflows an
+// int (CAL-767); or `charged_projectiles`' those that aren't empty.
 fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<Stack>) -> Stack ! String {
     var s = stack
     var out = List<Tag>()
     if component == "minecraft:container" {
+        // The `ItemContainerContents` constructor throws where the last stack that isn't empty
+        // is at slot 256 or past it (CAL-1340).
+        var last = -1
+        var at = 0
+        for one in items {
+            if not one.empty() {
+                last = at
+            }
+            at += 1
+        }
+        if last >= 256 {
+            fail "Got {last + 1} items, but maximum is 256"
+        }
         var i = 0
         for one in items {
             if let t = template_tag(one) {
@@ -8379,9 +8417,14 @@ fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
                 return
             }
             seen.push(id.copy())
-            // A trade set and its trades too, as a merchant's offers roll them (CAL-674).
+            // A trade set and its trades too, as a merchant's offers roll them (CAL-674). A `#`
+            // tag's members, such as a slot source tag's or a predicate tag's (CAL-1340).
             for kind in [PREDICATES, MODIFIERS, TABLES, INTS, FLOATS, SLOT_SOURCES, TRADE_SETS, TRADES] {
-                if let named = loot.entry(kind, id.copy()) {
+                if id.starts_with("#") {
+                    for member in loot.holders_in(kind, Tag.Str(id.copy())) {
+                        asks_in(loot, member, mut asks, mut seen)
+                    }
+                } else if let named = loot.entry(kind, id.copy()) {
                     asks_in(loot, named, mut asks, mut seen)
                 }
             }
