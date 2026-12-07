@@ -2303,6 +2303,8 @@ impl Mob {
             mb.living.body.x = f64(floor_of(x)) + 0.5
             mb.living.body.y = f64(floor_of(y + 0.5))
             mb.living.body.z = f64(floor_of(z)) + 0.5
+            // And each time its place is set after, as a piston or a teleport sets it (CAL-1202).
+            mb.living.body.snaps_to_block = true
             mb.shulker_shape()
             mb.refresh_sounds()
             mb.navigate_as_kind(lf)
@@ -6167,7 +6169,8 @@ impl Mob {
     }
 
     /// `getScale` (CAL-359): its `scale` attribute's value as a float; an ender dragon's always 1,
-    /// and a shulker's no more than 3, as their `sanitizeScale` has it (CAL-377).
+    /// and a shulker's no more than 3, as their `sanitizeScale` has it (CAL-377); a happy ghast's
+    /// no more than 1, `HappyGhast.sanitizeScale` (CAL-1202).
     pub fn scale(self) -> f32 {
         if self.species == ENDER_DRAGON {
             return 1.0f32
@@ -6175,6 +6178,9 @@ impl Mob {
         let s = f32.nearest(self.living.attributes.value(attribute("scale")))
         if self.species == SHULKER {
             return s.min(3.0f32)
+        }
+        if self.species == HAPPY_GHAST {
+            return s.min(1.0f32)
         }
         return s
     }
@@ -8850,6 +8856,16 @@ impl Mob {
         })
     }
 
+    // How long its ambient sound's put off as it's played or it's hurt, `getAmbientSoundInterval`:
+    // a ridden happy ghast's six times as long (CAL-384), as `resetAmbientSoundTime` puts it off
+    // both ways (CAL-1202).
+    fn ambient_wait(self) -> i32 {
+        if self.species == HAPPY_GHAST and not self.living.body.passengers.is_empty() {
+            return self.ambient_interval * 6
+        }
+        return self.ambient_interval
+    }
+
     // The end of its `baseTick`, after `base_tick` and before its use of what it holds, as
     // `Mob.baseTick` and `WaterAnimal.baseTick` end it (CAL-200): its ambient sound, by a draw under
     // 1000 against how long it's been quiet, `ambientSoundTime`; and a water animal's air.
@@ -8860,9 +8876,7 @@ impl Mob {
             let due = drawn < self.ambient_sound_time
             self.ambient_sound_time += 1
             if due {
-                // A ridden happy ghast's six times as long, `getAmbientSoundInterval` (CAL-384).
-                let ridden_ghast = self.species == HAPPY_GHAST and not self.living.body.passengers.is_empty()
-                self.ambient_sound_time = -(if ridden_ghast { self.ambient_interval * 6 } else { self.ambient_interval })
+                self.ambient_sound_time = -self.ambient_wait()
                 self.play_ambient_in(blocks, mut sounds)
             }
         }
@@ -12136,7 +12150,7 @@ impl Mob {
                 }
             }
             // `Mob.playHurtSound`: its ambient sound put off first.
-            self.ambient_sound_time = -self.ambient_interval
+            self.ambient_sound_time = -self.ambient_wait()
             let pitch = self.voice_pitch()
             self.living.play(mut sounds, String("entity.creaking.sway"), self.sound_volume, pitch)
         }
@@ -24631,12 +24645,24 @@ impl Mob {
         return false
     }
 
+    /// A shulker's peek closed, none and synced, where setting its place last put it in another
+    /// block past its first tick, `Shulker.setPos`'s, as a piston, a teleport or its own move does
+    /// (CAL-1202).
+    pub fn block_moved(mut self) {
+        if self.living.body.moved_block {
+            self.living.body.moved_block = false
+            self.living.data.set(MONSTER_OWN + 1, Value.Byte(0i8))
+            self.living.body.needs_sync = true
+        }
+    }
+
     // `Shulker.tick`'s, after the rest (CAL-200): riding nothing, where it can't stay on its face
     // where it is, the first face it can, else somewhere else, `findNewAttachment`; then its peek
     // eased a twentieth a tick toward its raw peek, `updatePeekAmount`, and where it changed, its
     // box and size made again, `onPeekAmountChange`, and what's in the way it opens moved that way
     // by its level, `PeekPush` (CAL-489).
     fn shulker_tick_end<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, min_y: i32, sounds: mut List<EntitySound>) {
+        self.block_moved()
         if self.living.body.vehicle == none {
             let (bx, by, bz) = self.block_position()
             if not self.shulker_can_stay(f, m, blocks, bx, by, bz, self.shulker_face()) {
@@ -38579,9 +38605,10 @@ impl Mob {
                 return Hurt()
             }
         }
-        if self.species == SHULKER and self.shulker_raw_peek() == 0 and (d.kind == types.id("arrow") or d.kind == types.id("trident")) {
+        if self.species == SHULKER and self.shulker_raw_peek() == 0 and d.abstract_arrow {
             // `Shulker.hurtServer`: closed, an arrow or a trident, `AbstractArrow`, bounces off,
-            // not `LivingEntity.hurtServer`'s at all (CAL-200).
+            // not `LivingEntity.hurtServer`'s at all (CAL-200); by what dealt it, whatever the
+            // damage's type, `getDirectEntity` (CAL-1202).
             return Hurt()
         }
         if self.species == BEE and not invulnerable {
@@ -38711,7 +38738,7 @@ impl Mob {
                 self.thorns_hit(types, d, mut sounds)
             }
         } else if h.hurt_sound {
-            self.ambient_sound_time = -self.ambient_interval
+            self.ambient_sound_time = -self.ambient_wait()
             let pitch = self.voice_pitch()
             // A wolf whose armor took it heard as its armor, `Wolf.getHurtSound` (CAL-201).
             let heard_as = if self.living.wolf_armor_absorbs(types, d) { String("item.wolf_armor.damage") } else { hurt_sound }
@@ -38833,8 +38860,10 @@ impl Mob {
             let was = (b.x, b.y, b.z)
             let bounds = b.bounding_box()
             if self.shulker_teleport(f, m, blocks, floor, mut sounds) {
+                // Its colour its baby's, `getColor`: none at 16 or above, a negative one white,
+                // `DyeColor.byId`'s first (CAL-1202).
                 let colour = self.living.data.byte(MONSTER_OWN + 2)
-                self.living.show(Shown.ShulkerSplit((was, bounds, if colour >= 0i8 and colour <= 15i8 { colour } else { 16i8 })), sounds.len())
+                self.living.show(Shown.ShulkerSplit((was, bounds, if colour < 0i8 { 0i8 } else if colour <= 15i8 { colour } else { 16i8 })), sounds.len())
             }
         }
     }
