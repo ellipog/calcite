@@ -49612,7 +49612,8 @@ impl Network {
     }
 
     // `LeadItem.useOn` (CAL-179): on a fence, `FENCES`, the player's mobs bound to it,
-    // `bindPlayerMobs`; else it passes.
+    // `bindPlayerMobs`; else it passes. Where any were, `SUCCESS_SERVER`, an item interaction, the
+    // lead's `ITEM_USED`, as `ItemStack.useOn` awards it (CAL-1337).
     fn lead_on(mut self, con: mut Connection, c: Placement) -> bool {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return false
@@ -49621,7 +49622,11 @@ impl Network {
         if not f.in_set(state, f.tag_or_empty(String("minecraft:fences"))) {
             return false
         }
-        return self.bind_player_mobs(mut con, d, c.clicked_x, c.clicked_y, c.clicked_z)
+        if not self.bind_player_mobs(mut con, d, c.clicked_x, c.clicked_y, c.clicked_z) {
+            return false
+        }
+        con.player.stats.award(String("minecraft:used"), String("minecraft:lead"), 1)
+        return true
     }
 
     // `handleInteract` of the player of `con` on the interaction `id` of the level `d`, whose
@@ -91559,11 +91564,12 @@ impl Network {
 
     // `BoatItem.use` of the boat or raft `held` in the player's hand `hand` (CAL-315): the block
     // they look at within their reach, any fluid met too, `getPlayerPOVHitResult` with
-    // `Fluid.ANY`; nothing where that misses or their eyes are in a mob or a boat about where they
-    // look; else its boat made where the look hit, turned as they are, named as the item is, and,
-    // where neither a block nor a mob, a boat or another player is in its way, `noCollision`,
-    // added, with `ENTITY_PLACE` where the look hit, made by them (CAL-275), one used unless
-    // they're in creative mode, their `ITEM_USED`, and their arm swung.
+    // `Fluid.ANY`; nothing where that misses or their eyes are in anything that may be picked about
+    // where they look, another player who isn't a spectator among them (CAL-1337); else its boat
+    // made where the look hit, turned as they are, named as the item is, and, where neither a block
+    // nor anything it collides with is in its way, `noCollision`, added, with `ENTITY_PLACE` where
+    // the look hit, made by them (CAL-275), one used unless they're in creative mode, their
+    // `ITEM_USED`, and their arm swung.
     fn use_boat(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -91584,23 +91590,24 @@ impl Network {
             return
         }
         // `getEntities(player, box.expandTowards(view * 5).inflate(1), CAN_BE_PICKED)`: where the
-        // eyes are in one of them, nothing.
+        // eyes are in one of them, its box grown by its pick radius, nothing (CAL-1337).
         let mine = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
         let (ex, ey, ez) = (vx * 5.0, vy * 5.0, vz * 5.0)
         let toward = Aabb { min_x: mine.min_x + (if ex < 0.0 { ex } else { 0.0 }) - 1.0, min_y: mine.min_y + (if ey < 0.0 { ey } else { 0.0 }) - 1.0, min_z: mine.min_z + (if ez < 0.0 { ez } else { 0.0 }) - 1.0, max_x: mine.max_x + (if ex > 0.0 { ex } else { 0.0 }) + 1.0, max_y: mine.max_y + (if ey > 0.0 { ey } else { 0.0 }) + 1.0, max_z: mine.max_z + (if ez > 0.0 { ez } else { 0.0 }) + 1.0 }
         let es = self.take_entities(d)
-        var inside = false
-        for id in es.list.find_every(toward, con.player.entity_id) {
-            if not es.list.is_mob(id) and not es.list.is_boat(id) {
+        var inside = es.list.eyes_in_picked(toward, con.player.entity_id, from)
+        self.put_entities(d, es)
+        // Another player, who may be picked unless they're a spectator, `Player.isPickable`.
+        for slot in self.level_slots(d) {
+            let c = self.connections[slot] else continue
+            if c.player.entity_id == con.player.entity_id or c.player.mode == GameType.Spectator or c.player.removed or not in_world(c) {
                 continue
             }
-            if let b = es.list.bounds_of(id) {
-                if from.0 >= b.min_x and from.0 < b.max_x and from.1 >= b.min_y and from.1 < b.max_y and from.2 >= b.min_z and from.2 < b.max_z {
-                    inside = true
-                }
+            let other = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+            if other.intersects(toward.min_x, toward.min_y, toward.min_z, toward.max_x, toward.max_y, toward.max_z) and other.holds(from) {
+                inside = true
             }
         }
-        self.put_entities(d, es)
         if inside {
             self.movement = some(m)
             return
@@ -91634,36 +91641,39 @@ impl Network {
         self.use_swung = true
     }
 
-    // Whether a mob, a boat or a player, the placer `con` among them, is in the box `b` of the
-    // level `d`, as `getEntityCollisions` finds what a boat collides with, `canVehicleCollide`
-    // (CAL-315).
+    // Whether anything a boat collides with is in the box `b` of the level `d`, as `noCollision`'s
+    // `getEntityCollisions` finds it, `canVehicleCollide` (CAL-315): another boat, a minecart or a
+    // mob that may be collided with or pushed, `boat_placed_into` (CAL-1337); or a player, the
+    // placer `con` among them, who may be pushed, `isPushable`: alive, not a spectator and not on
+    // what's climbable, `player_pushable`.
     fn boat_obstructed(mut self, d: usize, b: Aabb, placer: i32, con: Connection) -> bool {
+        if not self.living_ready(d) {
+            return false
+        }
+        let shared = self.levels[d].shared_env() else return false
+        let Env { facts: f, .. } = shared.value
+        let lf = self.living_facts.take() else return false
         let es = self.take_entities(d)
-        var hit = false
-        for id in es.list.find_every(b.inflate(1.0e-7, 1.0e-7, 1.0e-7), -1) {
-            if es.list.is_mob(id) or es.list.is_boat(id) {
-                hit = true
-            }
-        }
+        let hit = es.list.boat_placed_into(lf, f, self.levels[d], b)
         self.put_entities(d, es)
-        if hit {
-            return true
-        }
-        let mine = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-        if mine.intersects(b.min_x - 1.0e-7, b.min_y - 1.0e-7, b.min_z - 1.0e-7, b.max_x + 1.0e-7, b.max_y + 1.0e-7, b.max_z + 1.0e-7) and con.player.mode != GameType.Spectator {
-            return true
+        let area = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
+        var player_hit = false
+        if let mine = self.player_pushable(con, lf, f) {
+            player_hit = mine.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z)
         }
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
-            if c.player.entity_id == placer or c.player.mode == GameType.Spectator or not in_world(c) {
+            if c.player.entity_id == placer or c.player.removed or not in_world(c) {
                 continue
             }
-            let other = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if other.intersects(b.min_x - 1.0e-7, b.min_y - 1.0e-7, b.min_z - 1.0e-7, b.max_x + 1.0e-7, b.max_y + 1.0e-7, b.max_z + 1.0e-7) {
-                return true
+            if let other = self.player_pushable(c, lf, f) {
+                if other.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                    player_hit = true
+                }
             }
         }
-        return false
+        self.living_facts = some(lf)
+        return hit or player_hit
     }
 
     // `KnowledgeBookItem.use` of the knowledge book `held` in the player's hand `hand` (CAL-214):
