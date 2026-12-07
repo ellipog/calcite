@@ -173,6 +173,11 @@ struct Cell {
     buffer: List<f32>
     key: i64
     value: f32
+    // The volume vanilla's cell holds where Calcite filled a part of it, or filled none of it for
+    // a side it skipped, `sampleVolumeCached` over the whole: a point read inside it and outside
+    // what this cell holds reads it from that volume filled then, as vanilla's does (CAL-1080).
+    // Kept only for an input whose point may differ from its volume's.
+    whole: Volume? = none
 }
 
 // The input of an interpolated sampler at the corners of a volume's cells, kept for the parts of
@@ -200,6 +205,15 @@ pub struct Context {
     /// The corners a worker's chunks kept on their sides, which the corners of a whole chunk's
     /// volume take theirs on its west and north sides from; none for a chunk's own (D301).
     pub faces: CornerFaces? = none
+    // The parts of volumes being filled where vanilla fills the whole, the innermost last, each
+    // with the whole vanilla's sampler is given (CAL-1080).
+    parts: List<(Volume, Volume)> = List<(Volume, Volume)>()
+    // Whether each sampler's point may differ from its volume's, by its index: 0 not worked out
+    // yet, 1 no, 2 yes (CAL-1080).
+    differs: List<u8> = List<u8>()
+    // The caches under each sampler that vanilla fills over the volume the sampler's given, whose
+    // input's point may differ from its volume's, by the sampler (CAL-1080).
+    marks: Map<usize, List<usize>> = Map<usize, List<usize>>()
 }
 
 impl Context {
@@ -215,6 +229,7 @@ impl Context {
                 buffer: [],
                 key: 0,
                 value: f32.NAN,
+                whole: none,
             })
         }
     }
@@ -872,6 +887,20 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
                     return ctx.cells[id].buffer[at(i)]
                 }
             }
+            // Inside the whole vanilla's cell holds, where this one holds a part or none: the
+            // whole filled now, as vanilla's was, and read (CAL-1080).
+            if let w = ctx.cells[id].whole {
+                let i = w.index_of_block(bx, by, bz)
+                if i != -1 {
+                    var buf = try zeros(w.size())
+                    try fill(p, mut ctx, input, mut buf, w)
+                    ctx.cells[id].volume = w
+                    ctx.cells[id].buffer = buf
+                    ctx.cells[id].filled = true
+                    ctx.cells[id].whole = none
+                    return ctx.cells[id].buffer[at(i)]
+                }
+            }
             let v = try sample(p, mut ctx, input, bx, by, bz)
             ctx.cells[id].key = key
             ctx.cells[id].value = v
@@ -1347,6 +1376,10 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
                 return
             }
             ctx.cell(id)
+            // Where `v` is a part of the whole vanilla's sampler is given, vanilla's cell holds
+            // the whole, which is kept where a point read could tell (CAL-1080).
+            let w = whole_of(ctx, v)
+            let keep: Volume? = if w != v and differs_in(p, mut ctx, input) { some(w) } else { none }
             if ctx.cells[id].filled and ctx.cells[id].volume != v {
                 // A part of the volume it holds, starting where a cell does, is each value as
                 // filling the part would give it, so it's copied out.
@@ -1368,9 +1401,14 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
                     }
                     // And the cell holds that part from now, as vanilla's is filled again for
                     // any other volume, `sampleVolumeCached`, so a point read after finds what
-                    // vanilla's finds (CAL-1074).
+                    // vanilla's finds (CAL-1074); unless it holds the whole vanilla's is given,
+                    // which vanilla's keeps (CAL-1080).
+                    if w != v and cv == w {
+                        return
+                    }
                     ctx.cells[id].volume = v
                     ctx.cells[id].buffer = out.copy()
+                    ctx.cells[id].whole = keep
                     return
                 }
             }
@@ -1381,6 +1419,7 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
                 ctx.cells[id].buffer = buf
                 ctx.cells[id].filled = true
             }
+            ctx.cells[id].whole = keep
             let n = ctx.cells[id].buffer.len()
             if n != out.len() {
                 fail illegal_argument("Cannot copy from buffer with size={n}, expected{out.len()}")
@@ -1624,6 +1663,303 @@ pub fn reads_beardifier(p: Program, s: usize) -> bool {
     return false
 }
 
+// Vanilla fills every sampler over the whole volume it's given, where Calcite fills some over
+// parts of it, the layers or runs they're taken at, a tile at a time, or all but a chunk's
+// faces, or skips a side no layer takes (D218, D241, D301, D310). A cache under such a part has
+// a cell of the part where vanilla's holds the whole, and none of it for a side skipped. A later
+// point read inside the whole and outside the part reads vanilla's from its buffer, the volume's
+// arithmetic, and Calcite's would read the point's own path, which differs in its bits where the
+// cache's input reads an interpolated sampler, `Mth.lerp3` against the volume's accumulation, or
+// a noise whose scale isn't a power of two. So each such cache's cell keeps the whole vanilla's
+// holds, and a point read there fills it then (CAL-1080). Vanilla's own data never reads one so.
+
+// The volume vanilla's sampler is given where Calcite's is given `v`: the whole `v` is a part of
+// as the innermost part filled has it, else `v` itself.
+fn whole_of(ctx: Context, v: Volume) -> Volume {
+    let n = ctx.parts.len()
+    if n > 0 {
+        let (part, w) = ctx.parts[n - 1]
+        if part == v {
+            return w
+        }
+    }
+    return v
+}
+
+// Sampler `s` over `part`, a part of `v`, which vanilla's is given whole, as `whole_of` has it
+// for `v`: `sampled`, with the whole kept for the caches under it.
+fn sampled_part(p: Program, ctx: mut Context, s: usize, part: Volume, v: Volume) -> List<f32> ! Thrown {
+    let w = whole_of(ctx, v)
+    if part == w {
+        return try sampled(p, mut ctx, s, part)
+    }
+    ctx.parts.push((part, w))
+    let n = ctx.parts.len()
+    match sampled(p, mut ctx, s, part) {
+        ok(buf) => {
+            ctx.parts.truncate(n - 1)
+            return buf
+        },
+        err(t) => {
+            ctx.parts.truncate(n - 1)
+            fail t
+        },
+    }
+}
+
+/// `fill` of sampler `s` over `part`, a part of `whole`, which vanilla's is given (CAL-1080), as a
+/// chunk's density is filled a tile at a time (D310): the caches under it keep the whole.
+pub fn fill_part(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, part: Volume, whole: Volume) ! Thrown {
+    if part == whole {
+        try fill(p, mut ctx, s, mut out, part)
+        return
+    }
+    ctx.parts.push((part, whole))
+    let n = ctx.parts.len()
+    match fill(p, mut ctx, s, mut out, part) {
+        ok => ctx.parts.truncate(n - 1),
+        err(t) => {
+            ctx.parts.truncate(n - 1)
+            fail t
+        },
+    }
+}
+
+/// The sampler `s`, which vanilla fills over `whole`, as Calcite fills a part of it or none
+/// (CAL-1080): each cache under it vanilla's fill reaches holds the whole, as `skipped_whole`.
+pub fn filled_whole_elsewhere(p: Program, ctx: mut Context, s: usize, whole: Volume) {
+    skipped_whole(p, mut ctx, s, whole)
+}
+
+// `point_differs` of `s`, worked out once for the context.
+fn differs_in(p: Program, ctx: mut Context, s: usize) -> bool {
+    while ctx.differs.len() <= s {
+        ctx.differs.push(0u8)
+    }
+    if ctx.differs[s] == 0u8 {
+        ctx.differs[s] = if point_differs(p, s) { 2u8 } else { 1u8 }
+    }
+    return ctx.differs[s] == 2u8
+}
+
+// A side `s` of a sampler given `v`, which Calcite skips where vanilla fills it over the whole
+// `whole_of` has for `v`: each cache under it that vanilla's fill reaches over that volume, whose
+// input's point may differ from its volume's, holds the whole in vanilla's cell from now, unless
+// it held it already. Through the samplers that fill their inputs over the volume they're given;
+// not through an interpolated sampler, a slice, a spline or the right of a min or max, which
+// vanilla gives other volumes or other points.
+fn skipped_whole(p: Program, ctx: mut Context, s: usize, v: Volume) {
+    let w = whole_of(ctx, v)
+    if not ctx.marks.contains(s) {
+        var ids = List<usize>()
+        var seen: List<bool> = [false; p.samplers.len()]
+        var samplers: List<usize> = [s]
+        while let next = samplers.pop() {
+            if seen[next] {
+                continue
+            }
+            seen[next] = true
+            match p.samplers[next] {
+                Caching { id, input } => {
+                    if differs_in(p, mut ctx, input) and not ids.contains(id) {
+                        ids.push(id)
+                    }
+                    samplers.push(input)
+                },
+                Interpolated { .. } => {},
+                SliceX { .. } => {},
+                SliceY { .. } => {},
+                SliceZ { .. } => {},
+                SliceXz { .. } => {},
+                Spline { .. } => {},
+                FindTop { .. } => {},
+                Min { left, .. } => samplers.push(left),
+                Max { left, .. } => samplers.push(left),
+                _ => {
+                    var curves = List<usize>()
+                    children_of(p, next, mut samplers, mut curves)
+                },
+            }
+        }
+        ctx.marks.insert(s, ids)
+    }
+    let ids = ctx.marks[s].copy()
+    for id in ids {
+        ctx.cell(id)
+        if (ctx.cells[id].filled and ctx.cells[id].volume == w) or ctx.cells[id].whole == some(w) {
+            continue
+        }
+        ctx.cells[id].filled = false
+        ctx.cells[id].whole = some(w)
+    }
+}
+
+// Whether a point of the sampler `s` may differ in its bits from the same point of a volume:
+// where it reads an interpolated sampler, or a noise whose scale isn't a power of two (CAL-1080).
+fn point_differs(p: Program, s: usize) -> bool {
+    var seen: List<bool> = [false; p.samplers.len()]
+    var seen_curves: List<bool> = [false; p.curves.len()]
+    var samplers: List<usize> = [s]
+    var curves: List<usize> = []
+    while not samplers.is_empty() or not curves.is_empty() {
+        if let c = curves.pop() {
+            if not seen_curves[c] {
+                seen_curves[c] = true
+                children_of_curve(p, c, mut samplers, mut curves)
+            }
+            continue
+        }
+        let next = samplers.pop() else break
+        if seen[next] {
+            continue
+        }
+        seen[next] = true
+        match p.samplers[next] {
+            Interpolated { .. } => return true,
+            Noise { xz, ys, .. } => {
+                if not power_of_two(xz) or not power_of_two(ys) {
+                    return true
+                }
+            },
+            ShiftedXz { xz, ys, .. } => {
+                if not power_of_two(xz) or not power_of_two(ys) {
+                    return true
+                }
+            },
+            ShiftedXyz { xz, ys, .. } => {
+                if not power_of_two(xz) or not power_of_two(ys) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+        children_of(p, next, mut samplers, mut curves)
+    }
+    return false
+}
+
+// Whether multiplying by `x` is exact: 0, or a power of two, its mantissa empty.
+fn power_of_two(x: f64) -> bool {
+    return x == 0.0 or (x.is_finite() and (x.to_bits() & 0xFFFFFFFFFFFFFu64) == 0u64)
+}
+
+// The samplers and curves a spline's curve `c` reads.
+fn children_of_curve(p: Program, c: usize, samplers: mut List<usize>, curves: mut List<usize>) {
+    match p.curves[c] {
+        Curve.Constant(_) => {},
+        Curve.Points { coordinate: _, sampler, locations: _, derivatives: _, values, constants: _ } => {
+            samplers.push(sampler)
+            for v in p.lists[values] {
+                curves.push(v)
+            }
+        },
+    }
+}
+
+// The samplers and curves the sampler `s` reads.
+fn children_of(p: Program, s: usize, samplers: mut List<usize>, curves: mut List<usize>) {
+    match p.samplers[s] {
+        Beard => {},
+        BlendAlpha => {},
+        BlendOffset => {},
+        BlendDensity { input } => samplers.push(input),
+        Constant(_) => {},
+        Noise { .. } => {},
+        ShiftB { .. } => {},
+        EndIslands { .. } => {},
+        Distance { .. } => {},
+        Gradient { .. } => {},
+        ShiftedXz { sx, sz, .. } => {
+            samplers.push(sx)
+            samplers.push(sz)
+        },
+        ShiftedXyz { sx, sy, sz, .. } => {
+            samplers.push(sx)
+            samplers.push(sy)
+            samplers.push(sz)
+        },
+        Unary { input, .. } => samplers.push(input),
+        Add { left, right } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Sub { left, right } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Mul { left, right } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Div { left, right } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Min { left, right, .. } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Max { left, right, .. } => {
+            samplers.push(left)
+            samplers.push(right)
+        },
+        Const { input, .. } => samplers.push(input),
+        ConstBasePow { exponent, .. } => samplers.push(exponent),
+        ConstExponentPow { base, .. } => samplers.push(base),
+        Pow { base, exponent } => {
+            samplers.push(base)
+            samplers.push(exponent)
+        },
+        RoundInteger { input, .. } => samplers.push(input),
+        Round { input, multiple, .. } => {
+            samplers.push(input)
+            samplers.push(multiple)
+        },
+        Lerp { alpha, first, second } => {
+            samplers.push(alpha)
+            samplers.push(first)
+            samplers.push(second)
+        },
+        LerpConstFirst { alpha, second, .. } => {
+            samplers.push(alpha)
+            samplers.push(second)
+        },
+        LerpConstSecond { alpha, first, .. } => {
+            samplers.push(alpha)
+            samplers.push(first)
+        },
+        Clamp { input, .. } => samplers.push(input),
+        ChoiceConst { input, .. } => samplers.push(input),
+        Choice { input, inside, outside, .. } => {
+            samplers.push(input)
+            samplers.push(inside)
+            samplers.push(outside)
+        },
+        SelectOne { input, below, above, .. } => {
+            samplers.push(input)
+            samplers.push(below)
+            samplers.push(above)
+        },
+        Select { input, functions, .. } => {
+            samplers.push(input)
+            for f in p.lists[functions] {
+                samplers.push(f)
+            }
+        },
+        Spline { curve: c, .. } => curves.push(c),
+        Caching { input, .. } => samplers.push(input),
+        Interpolated { input, .. } => samplers.push(input),
+        SliceX { input, .. } => samplers.push(input),
+        SliceY { input, .. } => samplers.push(input),
+        SliceZ { input, .. } => samplers.push(input),
+        SliceXz { input, .. } => samplers.push(input),
+        FindTop { density, upper, .. } => {
+            samplers.push(density)
+            samplers.push(upper)
+        },
+    }
+}
+
 // Whether the sampler's value is of the block's height alone.
 fn by_y_only(p: Program, s: usize) -> bool {
     return match p.samplers[s] {
@@ -1663,7 +1999,7 @@ fn cell_height(p: Program) -> i32 {
 /// at the bottom of `v`, so every point of it is worked out as filling `v` whole would.
 fn choose_by_y(p: Program, ctx: mut Context, input: usize, low: f32, high: f32, inside: usize, outside: usize, out: mut List<f32>, v: Volume) ! Thrown {
     let layers = try volume(1, v.size_y, 1, v.min_x, v.min_y, v.min_z, v.step_x, v.step_y, v.step_z)
-    let g = try sampled(p, mut ctx, input, layers)
+    let g = try sampled_part(p, mut ctx, input, layers, v)
     let ny = v.size_y
     var first = -1
     var last = -1
@@ -1676,12 +2012,16 @@ fn choose_by_y(p: Program, ctx: mut Context, input: usize, low: f32, high: f32, 
             last = y
         }
     }
+    // A side no layer takes is skipped, which vanilla fills whole, the inside first and the
+    // outside last (CAL-1080).
     if first == -1 {
+        skipped_whole(p, mut ctx, inside, v)
         try fill(p, mut ctx, outside, mut out, v)
         return
     }
     if first == 0 and last == ny - 1 {
         try fill(p, mut ctx, inside, mut out, v)
+        skipped_whole(p, mut ctx, outside, v)
         return
     }
     // A gradient's in-range layers are one run; any others are filled whole.
@@ -1766,6 +2106,11 @@ fn copy_run(dst: mut List<f32>, to: usize, src: List<f32>, from: usize, n: usize
 fn fill_runs(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volume, wanted: List<u8>, cell: i32) ! Thrown {
     let ny = v.size_y
     var y = 0
+    // A side taken nowhere is skipped, which vanilla fills whole (CAL-1080).
+    if not wanted.contains(1u8) {
+        skipped_whole(p, mut ctx, s, v)
+        return
+    }
     while y < ny {
         if wanted[at(y)] == 0 {
             y += 1
@@ -1789,7 +2134,7 @@ fn fill_runs(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             to = next
         }
         let part = try volume(v.size_x, to - from, v.size_z, v.min_x, v.min_y + from * v.step_y, v.min_z, v.step_x, v.step_y, v.step_z)
-        let buf = try sampled(p, mut ctx, s, part)
+        let buf = try sampled_part(p, mut ctx, s, part, v)
         for z in 0..v.size_z {
             for x in 0..v.size_x {
                 copy_run(mut out, at(v.index(x, from, z)), buf, at(part.index(x, 0, z)), at(to - from))
@@ -1815,13 +2160,15 @@ impl Side {
 // The side `s` over the layers of `v` from `first` to `last` widened to whole cells, or over all
 // of `v` if `whole`; none where `first` is -1, as no layer takes it.
 fn side_over(p: Program, ctx: mut Context, s: usize, v: Volume, first: i32, last: i32, whole: bool, cell: i32) -> Side? ! Thrown {
+    // Skipped, where vanilla fills it whole (CAL-1080).
     if first == -1 {
+        skipped_whole(p, mut ctx, s, v)
         return none
     }
     let from = if whole { 0 } else { aligned_down(v, cell, first) }
     let to = if whole { v.size_y } else { aligned_up(v, cell, last + 1) }
     let part = try volume(v.size_x, to - from, v.size_z, v.min_x, v.min_y + from * v.step_y, v.min_z, v.step_x, v.step_y, v.step_z)
-    return some(Side { from: from, part: part, values: try sampled(p, mut ctx, s, part) })
+    return some(Side { from: from, part: part, values: try sampled_part(p, mut ctx, s, part, v) })
 }
 
 /// A lerp whose alpha is of the height alone over `v`, `Mth.lerp` as its sampler gives it at each
@@ -1830,7 +2177,7 @@ fn side_over(p: Program, ctx: mut Context, s: usize, v: Volume, first: i32, last
 /// does, as in `choose_by_y`.
 fn lerp_by_y(p: Program, ctx: mut Context, alpha: usize, first: usize?, first_value: f32, second: usize?, second_value: f32, out: mut List<f32>, v: Volume) ! Thrown {
     let layers = try volume(1, v.size_y, 1, v.min_x, v.min_y, v.min_z, v.step_x, v.step_y, v.step_z)
-    let g = try sampled(p, mut ctx, alpha, layers)
+    let g = try sampled_part(p, mut ctx, alpha, layers, v)
     let ny = v.size_y
     // The layers each side is taken at, and whether they're one run.
     var f_first = -1
@@ -1921,7 +2268,7 @@ fn aligned_up(v: Volume, cell: i32, y: i32) -> i32 {
 // `keep_to`, which they hold, put in `out` where they are in `v`.
 fn fill_layers(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volume, from: i32, to: i32, keep_from: i32, keep_to: i32) ! Thrown {
     let part = try volume(v.size_x, to - from, v.size_z, v.min_x, v.min_y + from * v.step_y, v.min_z, v.step_x, v.step_y, v.step_z)
-    let buf = try sampled(p, mut ctx, s, part)
+    let buf = try sampled_part(p, mut ctx, s, part, v)
     let n = keep_to - keep_from
     for z in 0..v.size_z {
         for x in 0..v.size_x {
@@ -2052,6 +2399,8 @@ fn sampled_sides(p: Program, ctx: mut Context, s: usize, input: usize, xz: i32, 
     let side = 16 / xz
     let shaped = wc.step_x == xz and wc.step_z == xz and wc.size_x == side + 1 and wc.size_z == side + 1 and (wc.min_x & 15) == 0 and (wc.min_z & 15) == 0
     let near = wc.min_x > -FAR_FACES and wc.min_x < FAR_FACES and wc.min_z > -FAR_FACES and wc.min_z < FAR_FACES
+    // A cache under the input that would hold all but the faces where vanilla's holds every
+    // corner is filled whole (CAL-1080).
     if not shaped or not near {
         return try sampled(p, mut ctx, input, wc)
     }
@@ -2107,7 +2456,7 @@ fn sampled_sides(p: Program, ctx: mut Context, s: usize, input: usize, xz: i32, 
     // The faces are given back before sampling, so a sampler inside this one fills as it would.
     ctx.faces = some(faces)
     let sub = try volume(n - x0, ny, n - z0, wc.min_x + x0 * xz, wc.min_y, wc.min_z + z0 * xz, xz, wc.step_y, xz)
-    let part = try sampled(p, mut ctx, input, sub)
+    let part = try sampled_part(p, mut ctx, input, sub, wc)
     for z in 0..n - z0 {
         for x in 0..n - x0 {
             copy_run(mut out, usize.wrap(wc.index(x + x0, 0, z + z0)), part, usize.wrap(sub.index(x, 0, z)), column)
