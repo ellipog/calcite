@@ -716,6 +716,8 @@ struct Player {
     // left, as `ServerCommandSuggestionsProvider` keeps them (CAL-165).
     suggest_request: (i32, String)? = none
     suggest_budget: bool = false
+    // The request taken as it was scheduled, answered in its turn (CAL-1221).
+    suggest_taken: (i32, String)? = none
     // The player's chat session, once the services' signature of its key is checked, and where
     // their signed messages are in its chain, as the listener's `chatSession` and
     // `signedMessageDecoder`; without a session their messages are unsigned. Then the
@@ -10024,6 +10026,17 @@ impl Network {
         self.group_ranges.clear()
         var order = List<(i32, bool)>()
         for (id, player) in es.tracked {
+            // One that came into a chunk whose entities aren't accessible yet, as a portal or a
+            // command puts it in one still loading, has no tracker in vanilla's map till the chunk
+            // comes to be full: `addEntity` starts tracking only what its section's status lets
+            // it, and the rest as `updateChunkStatus` does, `pair_come_full`. So it doesn't run
+            // here, nor count its runs, before then (CAL-1221).
+            if not player and es.trackers.contains(id) {
+                let (sx, _, sz) = es.trackers[id].section
+                if not es.list.chunk_accessible(ChunkPos { x: sx, z: sz }.pack()) {
+                    continue
+                }
+            }
             order.push((id, player))
         }
         self.put_entities(d, es)
@@ -68062,7 +68075,7 @@ impl Network {
                 },
                 Queued.Suggest(slot) => {
                     if slot < self.connections.len() {
-                        self.try_suggest(slot)
+                        self.answer_taken(slot)
                     }
                 },
                 // Of a packet, `handleChangeGameMode`, which `processQueuedPackets` handles
@@ -68102,13 +68115,29 @@ impl Network {
     // `ServerCommandSuggestionsProvider.request`, as the packet's read: the request kept in
     // place of any before it not answered yet, which then never is; where there was none and the
     // player's budget is left, it's answered between ticks, in its turn with their commands
-    // (CAL-165).
+    // (CAL-165). That `tryProcessRequest`, which `trySchedule` hands the server's thread, takes the
+    // request and spends the budget as the network thread reads on, so the requests read after it
+    // in the same pass wait for the player's next tick, the last of them answered then, and it's
+    // the first that's answered at once, as vanilla's answers to `select`'s eight suggestion steps
+    // show (CAL-1221): it's taken here, `suggest_taken`, as it's scheduled.
     fn suggestion_request(mut self, con: mut Connection, c: ServerboundCommandSuggestion) {
         let waiting = con.player.suggest_request != none
         con.player.suggest_request = some((c.request, c.command.copy()))
         if not waiting and con.player.suggest_budget {
+            con.player.suggest_taken = con.player.suggest_request.take()
+            con.player.suggest_budget = false
             self.queued.push_last(Queued.Suggest(con.conn.slot()))
         }
+    }
+
+    // `tryProcessRequest` of the request `suggestion_request` took for the player in `slot` as it
+    // scheduled it, `suggest_taken`, in its turn with their commands (CAL-1221).
+    fn answer_taken(mut self, slot: usize) {
+        var con = self.connections[slot].take() else return
+        let asked = con.player.suggest_taken.take()
+        self.connections[slot] = some(con)
+        let (id, command) = asked else return
+        self.answer_suggestion(slot, id, command)
     }
 
     // `tryProcessRequest`: where the player's budget is left and a request waits, its answer,
@@ -68125,6 +68154,12 @@ impl Network {
         }
         self.connections[slot] = some(con)
         let (id, command) = asked else return
+        self.answer_suggestion(slot, id, command)
+    }
+
+    // The answer to the request `id` for `command` of the player in `slot`, no more than 1000
+    // suggestions, `limitSuggestionCount` (CAL-165).
+    fn answer_suggestion(mut self, slot: usize, id: i32, command: String) {
         let found = self.suggestions_for(slot, command)
         var entries = List<SuggestionEntry>()
         for s in found.list {
