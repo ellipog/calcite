@@ -48,7 +48,7 @@ import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
-import world.fireball.{Fireball, Homing, LARGE_FIREBALL, SHULKER_BULLET, wind_kind, fireball_class}
+import world.fireball.{Fireball, Homing, SHULKER_BULLET, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
@@ -591,6 +591,11 @@ pub struct Entities {
     /// what hits them, `Entity.deflection` (CAL-863): the mobs' kinds, and the others' names.
     pub deflecting_mobs: List<i32> = [BREEZE]
     pub deflecting_others: List<String> = List<String>()
+    /// The entity types of `#redirectable_projectile` by name, as the server last gave them: the
+    /// projectiles another may hit, `Projectile.isPickable`, and sends on as it does,
+    /// `onRedirectProjectile`, that an attack deflects, `deflectProjectile`, and an explosion
+    /// makes its cause's, `setOwner` (CAL-1358); none till then, vanilla's own.
+    pub redirectable: List<String>? = none
     /// Whether the world's features have `minecart_improvements`, so its minecarts move as
     /// `NewMinecartBehavior` has them, and its game rule `max_minecart_speed` (CAL-315).
     pub carts_experimental: bool = false
@@ -1153,6 +1158,53 @@ impl Entities {
         }
     }
 
+    /// Whether the entity `id` is here and a firework rocket, which can't be attacked,
+    /// `FireworkRocketEntity.isAttackable` (CAL-1358).
+    pub fn is_rocket(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.all[self.at[id]] else return false
+        return match slot {
+            Entity.Thrown(p) => p.rocket,
+            _ => false,
+        }
+    }
+
+    /// Whether the entity `id` is here and a projectile whose type's of `#redirectable_projectile`
+    /// as the packs have it, `redirectable`: an arrow, a thrown item or one of `Fireball`'s kinds,
+    /// which another projectile's hit sends on, `onRedirectProjectile`, an attack deflects,
+    /// `deflectProjectile`, and an explosion makes its cause's, `setOwner` (CAL-1358).
+    pub fn redirects(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.all[self.at[id]] else return false
+        return self.redirectable_slot(slot, false)
+    }
+
+    // Whether the entity type `name` is of `#redirectable_projectile` as the packs have it,
+    // `redirectable`, else as vanilla's own has it: a large fireball and the wind charges
+    // (CAL-1358).
+    fn redirect_named(self, name: str) -> bool {
+        return match self.redirectable {
+            some(names) => names.contains(String(name)),
+            none => name == "minecraft:fireball" or name == "minecraft:wind_charge" or name == "minecraft:breeze_wind_charge",
+        }
+    }
+
+    // Whether the entity `e` is a projectile of `#redirectable_projectile` as the packs have it,
+    // `redirects`; where `picked`, an arrow only out of the ground, as what may be picked asks,
+    // `AbstractArrow.isPickable` (CAL-1358).
+    fn redirectable_slot(self, e: Entity, picked: bool) -> bool {
+        return match e {
+            Entity.Arrow(a) => not (picked and a.in_ground()) and self.redirect_named(a.type_name()),
+            Entity.Thrown(p) => self.redirect_named(p.type_name()),
+            Entity.Fireball(b) => self.redirect_named(b.type_name()),
+            _ => false,
+        }
+    }
+
     /// Whether the entity `id` is here and an area effect cloud (D529).
     pub fn is_cloud(self, id: i32) -> bool {
         if not self.at.contains(id) {
@@ -1263,7 +1315,8 @@ impl Entities {
 
     /// Whether the entity `id` is here and one a projectile may hit that isn't living and nothing
     /// else hurts as a projectile's hit does (CAL-860): a hanging entity, `BlockAttachedEntity`, a
-    /// leash knot, primed TNT, a falling block or a shulker's bullet, each `isPickable`.
+    /// leash knot, primed TNT, a falling block or a shulker's bullet, each `isPickable`; and an
+    /// arrow or a thrown item, which a pack's `#redirectable_projectile` makes one (CAL-1358).
     pub fn is_unliving_target(self, id: i32) -> bool {
         if not self.at.contains(id) {
             return false
@@ -1275,6 +1328,8 @@ impl Entities {
             Entity.Tnt(_) => true,
             Entity.Falling(_) => true,
             Entity.Fireball(b) => b.kind == SHULKER_BULLET,
+            Entity.Arrow(_) => true,
+            Entity.Thrown(_) => true,
             _ => false,
         }
     }
@@ -1292,6 +1347,8 @@ impl Entities {
             Entity.Tnt(p) => some((p.body.copy(), p.silent())),
             Entity.Falling(p) => some((p.body.copy(), p.silent())),
             Entity.Fireball(b) => if b.kind == SHULKER_BULLET { some((b.body.copy(), b.silent())) } else { none },
+            Entity.Arrow(a) => some((a.body.copy(), a.silent())),
+            Entity.Thrown(p) => some((p.body.copy(), p.silent())),
             _ => none,
         }
     }
@@ -1303,7 +1360,7 @@ impl Entities {
             return none
         }
         let slot = self.all[self.at[id]] else return none
-        let (b, interaction) = stab_unliving(slot) else return none
+        let (b, interaction) = stab_unliving(slot, self.redirectable_slot(slot, true)) else return none
         let silent = match slot {
             Entity.Boat(p) => p.silent(),
             Entity.Cart(p) => p.silent(),
@@ -1312,6 +1369,8 @@ impl Entities {
             Entity.Tnt(p) => p.silent(),
             Entity.Falling(p) => p.silent(),
             Entity.Fireball(f) => f.silent(),
+            Entity.Arrow(a) => a.silent(),
+            Entity.Thrown(p) => p.silent(),
             _ => false,
         }
         return some((b, silent, interaction))
@@ -2179,9 +2238,9 @@ impl Entities {
     /// Whether the entity `id` may be picked, `isPickable` (CAL-358): a mob as its own says, an
     /// armor stand alive and no marker, and an end crystal; an interaction (CAL-484); primed TNT,
     /// a falling block, a boat, a minecart, a hanging entity and a leash knot (CAL-495); a
-    /// shulker bullet; and a projectile of `#redirectable_projectile`, a large fireball or a wind
-    /// charge, `Projectile.isPickable`. An item, an orb, an arrow, a thrown item, a cloud, an eye
-    /// and the rest are none.
+    /// shulker bullet; and any other projectile of `#redirectable_projectile` as the packs have
+    /// it, an arrow only out of the ground, `Projectile.isPickable` (CAL-1358). An item, an orb,
+    /// a cloud, an eye and the rest are none.
     pub fn pickable(self, id: i32) -> bool {
         if id < 0 or not self.at.contains(id) {
             return false
@@ -2202,7 +2261,9 @@ impl Entities {
             Entity.Cart(_) => true,
             Entity.Hanging(_) => true,
             Entity.Knot(_) => true,
-            Entity.Fireball(f) => f.kind == SHULKER_BULLET or f.kind == LARGE_FIREBALL or wind_kind(f.kind),
+            Entity.Fireball(f) => f.kind == SHULKER_BULLET or self.redirect_named(f.type_name()),
+            Entity.Arrow(a) => not a.in_ground() and self.redirect_named(a.type_name()),
+            Entity.Thrown(p) => self.redirect_named(p.type_name()),
             _ => false,
         }
     }
@@ -7642,8 +7703,12 @@ impl Entities {
                 continue
             }
             let e = self.all[self.at[id]] else continue
+            // A projectile's, which `pickable` takes where it's of `#redirectable_projectile`
+            // (CAL-1358).
             let r = match e {
                 Entity.Fireball(_) => 1.0,
+                Entity.Arrow(_) => 1.0,
+                Entity.Thrown(_) => 1.0,
                 _ => 0.0,
             }
             if box_of(e).inflate(r, r, r).holds(eyes) {
@@ -11198,7 +11263,7 @@ impl Entities {
     // What the dragon fireball `b` may hit along its way, `getEntityHitResult`'s candidates (D618):
     // what a thrown potion may, `projectile_targets`, the ender dragons' parts among them, but end
     // crystals for a wind charge, `AbstractWindCharge.canHitEntity`, nor other wind charges; the
-    // wind charges and large fireballs among them, which it redirects (CAL-182, CAL-416); and the
+    // redirectable projectiles among them, which it redirects (CAL-182, CAL-416); and the
     // boats and minecarts, which it hits (CAL-417). Nothing that goes through blocks, `noPhysics`,
     // `AbstractHurtingProjectile.canHitEntity`: a shulker's bullet, a vex (CAL-897).
     fn fireball_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
@@ -11613,9 +11678,10 @@ impl Entities {
                         // (CAL-421).
                         let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
                         if not met {
-                            // A wind charge or large fireball it hit sent on first,
-                            // `onRedirectProjectile`, by its owner, then hooked (CAL-416).
-                            if self.is_fireball(h.target) {
+                            // A projectile of `#redirectable_projectile` it hit sent on first,
+                            // `onRedirectProjectile`, by its owner, then hooked (CAL-416,
+                            // CAL-1358).
+                            if self.redirects(h.target) {
                                 p.acted.push(Acted.Redirected((h.target, p.owner)))
                                 p.acted_after.push(sounds.len())
                             }
@@ -12204,8 +12270,9 @@ impl Entities {
     }
 
     // What the projectile `id` may hit in its reach `reach`, `getEntityHitResult`'s candidates
-    // (D527): the armor stands, mobs and end crystals (D591), and where `redirectable` the wind
-    // charges and large fireballs (CAL-257), whose boxes meet it, as `found` finds
+    // (D527): the armor stands, mobs and end crystals (D591), and where `redirectable` the
+    // projectiles of `#redirectable_projectile` as the packs have it, an arrow out of the ground,
+    // `Projectile.isPickable` (CAL-257, CAL-1358), whose boxes meet it, as `found` finds
     // them, then the players of `players` whose boxes do, each alive and pickable,
     // `canBeHitByProjectile`, that it may hit, where it's not left its owner `owner`, `left_owner`,
     // nothing that rides at bottom what they do, `isPassengerOfSameVehicle`: not them, what they
@@ -12220,7 +12287,7 @@ impl Entities {
                 own_root = some(self.root_of(o.id))
             }
         }
-        let kinds = (if redirectable { 652 } else { 140 }) | (if vehicles { BOATS | CARTS } else { 0 }) | UNLIVING_KINDS
+        let kinds = (if redirectable { 700 } else { 140 }) | (if vehicles { BOATS | CARTS } else { 0 }) | UNLIVING_KINDS
         for found in self.found(reach, id, kinds) {
             if own_root != none and some(self.root_of(found)) == own_root {
                 continue
@@ -12248,11 +12315,22 @@ impl Entities {
                         out.push(Target { id: found, bounds: c.body.bounding_box(), x: c.body.x, y: c.body.y, z: c.body.z, player: false })
                     }
                 },
+                // A projectile of `#redirectable_projectile` as the packs have it, which `isPickable`
+                // makes `canBeHitByProjectile`, an arrow only out of the ground, for what asks for
+                // them (CAL-257, CAL-1358).
                 Entity.Fireball(b) => {
-                    // A wind charge or a large fireball, `#redirectable_projectile`, which `isPickable`
-                    // makes `canBeHitByProjectile`, for what asks for them (CAL-257).
-                    if redirectable and not b.body.removed and (wind_kind(b.kind) or b.kind == LARGE_FIREBALL) {
+                    if redirectable and not b.body.removed and self.redirect_named(b.type_name()) {
                         out.push(Target { id: found, bounds: b.body.bounding_box(), x: b.body.x, y: b.body.y, z: b.body.z, player: false })
+                    }
+                },
+                Entity.Arrow(a) => {
+                    if redirectable and not a.body.removed and not a.in_ground() and self.redirect_named(a.type_name()) {
+                        out.push(Target { id: found, bounds: a.body.bounding_box(), x: a.body.x, y: a.body.y, z: a.body.z, player: false })
+                    }
+                },
+                Entity.Thrown(p) => {
+                    if redirectable and not p.body.removed and self.redirect_named(p.type_name()) {
+                        out.push(Target { id: found, bounds: p.body.bounding_box(), x: p.body.x, y: p.body.y, z: p.body.z, player: false })
                     }
                 },
                 Entity.Boat(b) => {
@@ -12684,8 +12762,9 @@ impl Entities {
     // `found` finds them, then the players of `players` whose boxes do (CAL-190), each alive and
     // pickable, `canBeHitByProjectile`, that it may hit, `may_hit`: not a player in its owner's
     // team where that doesn't allow friendly fire, `canHarmPlayer` (CAL-164); then the ender
-    // dragons' parts, `parts_targets` (CAL-167). The wind charges and large fireballs among them,
-    // `#redirectable_projectile`, which `isPickable` makes `canBeHitByProjectile` (CAL-416), and
+    // dragons' parts, `parts_targets` (CAL-167). The projectiles of `#redirectable_projectile` as
+    // the packs have it among them, an arrow out of the ground, which `isPickable` makes
+    // `canBeHitByProjectile` (CAL-416, CAL-1358), and
     // the boats and minecarts, `VehicleEntity`'s, not gone (CAL-417). Where it hasn't left its
     // owner, nothing that rides at bottom what they do, `isPassengerOfSameVehicle`: not them, what
     // they ride nor what rides with them (CAL-418).
@@ -12698,7 +12777,7 @@ impl Entities {
                 own_root = some(self.root_of(o.id))
             }
         }
-        for id in self.found(reach, a.body.id, 652 | BOATS | CARTS | UNLIVING_KINDS) {
+        for id in self.found(reach, a.body.id, 700 | BOATS | CARTS | UNLIVING_KINDS) {
             if own_root != none and some(self.root_of(id)) == own_root {
                 continue
             }
@@ -12728,8 +12807,18 @@ impl Entities {
                     }
                 },
                 Entity.Fireball(b) => {
-                    if not b.body.removed and (wind_kind(b.kind) or b.kind == LARGE_FIREBALL) and a.may_hit(id, false, owner, self.pvp) {
+                    if not b.body.removed and self.redirect_named(b.type_name()) and a.may_hit(id, false, owner, self.pvp) {
                         out.push(Target { id: id, bounds: b.body.bounding_box(), x: b.body.x, y: b.body.y, z: b.body.z, player: false })
+                    }
+                },
+                Entity.Arrow(o) => {
+                    if not o.body.removed and not o.in_ground() and self.redirect_named(o.type_name()) and a.may_hit(id, false, owner, self.pvp) {
+                        out.push(Target { id: id, bounds: o.body.bounding_box(), x: o.body.x, y: o.body.y, z: o.body.z, player: false })
+                    }
+                },
+                Entity.Thrown(p) => {
+                    if not p.body.removed and self.redirect_named(p.type_name()) and a.may_hit(id, false, owner, self.pvp) {
+                        out.push(Target { id: id, bounds: p.body.bounding_box(), x: p.body.x, y: p.body.y, z: p.body.z, player: false })
                     }
                 },
                 Entity.Boat(b) => {
@@ -13568,7 +13657,7 @@ impl Entities {
     // and an interaction, or else what a projectile may hit, `canBeHitByProjectile`, that doesn't
     // ride with it on the same, `isPassengerOfSameVehicle` (CAL-200): a mob, an armor stand, a
     // player, a boat, a minecart, an end crystal, a hanging entity, a leash knot, primed TNT, a
-    // falling block, a shulker's bullet, a wind charge or a large fireball, `isPickable` (CAL-878);
+    // falling block, a shulker's bullet or a redirectable projectile, `isPickable` (CAL-878);
     // whose box is within its margin of the way, there clear of colliding blocks to the box's middle,
     // `getManyEntityHitResult`. A part met is its dragon, `parentMob`. Each not hit too lately, `wasRecentlyStabbed`, is kept as hit now,
     // and is hit where what it does holds: its speed along its look, less theirs, at least none,
@@ -13628,7 +13717,7 @@ impl Entities {
         var found = List<(i32, Aabb, bool, (f64, f64, f64), bool, bool)>()
         // One search in section order, `getEntities`, the players in their places among the
         // rest (CAL-860).
-        for id in self.found(area, me.id, 12 | 128 | 512 | PLAYERS | PROPS | BOATS | CARTS | UNLIVING_KINDS) {
+        for id in self.found(area, me.id, 12 | 16 | 32 | 128 | 512 | PLAYERS | PROPS | BOATS | CARTS | UNLIVING_KINDS) {
             if self.players_in.contains(id) {
                 for p in players {
                     if p.id != id or p.spectator or p.dead or p.invulnerable {
@@ -13657,7 +13746,7 @@ impl Entities {
                     }
                 },
                 other => {
-                    if let (b, interaction) = stab_unliving(other) {
+                    if let (b, interaction) = stab_unliving(other, self.redirectable_slot(other, true)) {
                         found.push((id, b.bounding_box(), false, self.kinetic_known(id, b.vehicle, players) ?? (b.known_dx, b.known_dy, b.known_dz), false, interaction))
                     }
                 },
@@ -18390,9 +18479,10 @@ fn unliving_target(e: Entity, id: i32) -> Target? {
 // The body of the entity `e` that isn't living where a spear may stab it (CAL-878),
 // `PiercingWeapon.canHitEntity`: alive and not invulnerable, `isInvulnerableToPiercingWeapon`;
 // an interaction, whatever it rides; or what `canBeHitByProjectile` takes, `isPickable`, a boat,
-// a minecart, an end crystal, what `unliving_target` takes, a wind charge or a large fireball,
-// `#redirectable_projectile`. Whether it's an interaction.
-fn stab_unliving(e: Entity) -> (Body, bool)? {
+// a minecart, an end crystal, what `unliving_target` takes, and a projectile that `redirects`,
+// of `#redirectable_projectile` as the packs have it, an arrow out of the ground (CAL-1358).
+// Whether it's an interaction.
+fn stab_unliving(e: Entity, redirects: bool) -> (Body, bool)? {
     let (b, interaction) = match e {
         Entity.Boat(p) => (p.body.copy(), false),
         Entity.Cart(p) => (p.body.copy(), false),
@@ -18402,10 +18492,22 @@ fn stab_unliving(e: Entity) -> (Body, bool)? {
         Entity.Tnt(p) => (p.body.copy(), false),
         Entity.Falling(p) => (p.body.copy(), false),
         Entity.Fireball(f) => {
-            if f.kind != SHULKER_BULLET and f.kind != LARGE_FIREBALL and not wind_kind(f.kind) {
+            if f.kind != SHULKER_BULLET and not redirects {
                 return none
             }
             (f.body.copy(), false)
+        },
+        Entity.Arrow(a) => {
+            if not redirects {
+                return none
+            }
+            (a.body.copy(), false)
+        },
+        Entity.Thrown(p) => {
+            if not redirects {
+                return none
+            }
+            (p.body.copy(), false)
         },
         Entity.Prop(p) => {
             if p.kind != INTERACTION {
