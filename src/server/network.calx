@@ -275,7 +275,7 @@ import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancemen
 import world.recipes.{RecipeBook, Recipes, Stonecutting}
 import world.sources.{hook_placed, lectern_page, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
-import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LiveMobs, SEEDED_UUID, made_on, made_on_named, with_registry_structure_tags}
+import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MADE, LIVE_PASSENGERS, LiveMobs, SEEDED_UUID, made_on, made_on_named, with_registry_structure_tags}
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
 
@@ -83593,6 +83593,10 @@ impl Network {
         let heard = self.levels[d].take_heard()
         var sent = 0usize
         var k = 0usize
+        // A mob made whole with what its finalizing made with it, gathered till they're all
+        // there, `add_live_group` (CAL-1301).
+        var group = List<(JavaHashMap<String, Tag>, bool)>()
+        var group_of = 0usize
         for (tag, finalize, made_whole, created) in placed {
             let upto = if k < before.len() { before[k] } else { 0 }
             k += 1
@@ -83604,6 +83608,24 @@ impl Network {
             if not data.contains("id") {
                 continue
             }
+            if made_whole and data.contains(LIVE_MADE) {
+                if data.contains(LIVE_GROUP) {
+                    self.add_live_group(d, group.copy())
+                    group.clear()
+                    group_of = match data[LIVE_GROUP] {
+                        Tag.Int(n) => usize.wrap(n),
+                        _ => 0,
+                    }
+                }
+                group.push((data.copy(), created))
+                if group.len() >= group_of {
+                    self.add_live_group(d, group.copy())
+                    group.clear()
+                }
+                continue
+            }
+            self.add_live_group(d, group.copy())
+            group.clear()
             let Tag.Str(name) = data["id"].copy() else continue
             var lines = List<Entry>()
             let species = species_named(name.copy()) else {
@@ -83641,74 +83663,10 @@ impl Network {
                 }
                 continue
             }
-            if not made_on(self.world.settings.difficulty, type_name(species)) {
-                continue
-            }
-            if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
-                continue
-            }
-            // A mob the placement made whole is the one vanilla's piece adds, its brain the one
-            // it was made with: loaded without its saved brain, which would make it again and put
-            // its sensors off again by its random, then given the memories it saved (CAL-438).
-            // But one made from a template's data with a brain had its brain made again as that
-            // data was read, so it's loaded with it, made again here too (CAL-856).
-            var as_placed = data.copy()
-            let brain_read = as_placed.remove(BRAIN_READ) != none
-            let saved_brain = if made_whole and not brain_read { as_placed.remove("Brain") } else { none }
-            let changed = as_placed.remove(CHANGED_AS_DEFINED)
-            let loaded = self.loaded_mob_turned(d, species, as_placed, mut lines)
-            let (got, made_turn) = loaded else continue
+            let placed_one = self.placed_mob(d, species, data, made_whole, created)
+            let got = placed_one else continue
             var mob = got
-            // Its values that changed but are back as they were defined, which reading it doesn't
-            // mark, marked changed, as vanilla's mob, the one it made, has them (CAL-575).
-            if let c = changed {
-                if let Tag.IntArray(ids) = c {
-                    for id in ids {
-                        mob.living.data.mark_changed(usize.wrap(id))
-                    }
-                }
-            }
-            if let memories = saved_brain {
-                if let had = mob.brain.take() {
-                    var brain = had
-                    brain.unpack(memories)
-                    mob.brain = some(brain)
-                }
-            }
-            // Turned as the placement turned it, `snapTo`, which keeps a turn past 360 that
-            // loading it, `setRot`, takes back within one (CAL-368).
-            var turn = mob.living.body.y_rot
-            if data.contains("Rotation") {
-                if let Tag.List(angles) = data["Rotation"] {
-                    if angles.len() == 2 {
-                        if let given = angles[0].number_float() {
-                            if finite(given) {
-                                turn = given
-                            }
-                        }
-                    }
-                }
-            }
-            let pitch = mob.living.body.x_rot
-            let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
-            mob.living.snap_to(mx, my, mz, turn, pitch)
-            if created {
-                // A piece's mob is a new entity, `EntityType.create`, then `snapTo`, which turns
-                // its body's yaw alone: its head keeps the turn its constructor drew, and its body
-                // the 0 it starts at.
-                mob.living.y_body_rot = 0.0f32
-                mob.living.y_head_rot = made_turn
-            } else {
-                mob.living.y_body_rot = turn
-                mob.living.y_head_rot = turn
-            }
             var made = List<Mob>()
-            // A cat a piece's placement made whole was finalized there, as a village's cats are,
-            // its variant reading the structures referenced at its chunk as one finalized below
-            // does (CAL-575).
-            if made_whole and species == CAT {
-                self.levels[d].read_references_now(ChunkPos { x: mth_floor(mob.living.body.x) >> 4, z: mth_floor(mob.living.body.z) >> 4 })
-            }
             if finalize {
                 let (bx, by, bz) = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
                 // A cat's variant reads the structures referenced at its chunk, its all-black
@@ -83751,12 +83709,182 @@ impl Network {
                 self.add_mob(d, m.copy())
             }
         }
+        self.add_live_group(d, group)
         var rest = List<Heard>()
         while sent < heard.len() {
             rest.push(heard[sent].copy())
             sent += 1
         }
         self.levels[d].hear_first(rest)
+    }
+
+    // The mob of `species` a placement into the level `d` added from `data`, made whole by it
+    // where `made_whole`, a new entity where `created` (CAL-368), turned as it was placed; none
+    // where it isn't made there or can't be read.
+    fn placed_mob(mut self, d: usize, species: i32, data: JavaHashMap<String, Tag>, made_whole: bool, created: bool) -> Mob? {
+        var lines = List<Entry>()
+        if not made_on(self.world.settings.difficulty, type_name(species)) {
+            return none
+        }
+        if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
+            return none
+        }
+        // A mob the placement made whole is the one vanilla's piece adds, its brain the one
+        // it was made with: loaded without its saved brain, which would make it again and put
+        // its sensors off again by its random, then given the memories it saved (CAL-438).
+        // But one made from a template's data with a brain had its brain made again as that
+        // data was read, so it's loaded with it, made again here too (CAL-856).
+        var as_placed = data.copy()
+        let brain_read = as_placed.remove(BRAIN_READ) != none
+        let saved_brain = if made_whole and not brain_read { as_placed.remove("Brain") } else { none }
+        let changed = as_placed.remove(CHANGED_AS_DEFINED)
+        let loaded = self.loaded_mob_turned(d, species, as_placed, mut lines)
+        let (got, made_turn) = loaded else return none
+        var mob = got
+        // Its values that changed but are back as they were defined, which reading it doesn't
+        // mark, marked changed, as vanilla's mob, the one it made, has them (CAL-575).
+        if let c = changed {
+            if let Tag.IntArray(ids) = c {
+                for id in ids {
+                    mob.living.data.mark_changed(usize.wrap(id))
+                }
+            }
+        }
+        if let memories = saved_brain {
+            if let had = mob.brain.take() {
+                var brain = had
+                brain.unpack(memories)
+                mob.brain = some(brain)
+            }
+        }
+        // Turned as the placement turned it, `snapTo`, which keeps a turn past 360 that
+        // loading it, `setRot`, takes back within one (CAL-368).
+        var turn = mob.living.body.y_rot
+        if data.contains("Rotation") {
+            if let Tag.List(angles) = data["Rotation"] {
+                if angles.len() == 2 {
+                    if let given = angles[0].number_float() {
+                        if finite(given) {
+                            turn = given
+                        }
+                    }
+                }
+            }
+        }
+        let pitch = mob.living.body.x_rot
+        let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+        mob.living.snap_to(mx, my, mz, turn, pitch)
+        if created {
+            // A piece's mob is a new entity, `EntityType.create`, then `snapTo`, which turns
+            // its body's yaw alone: its head keeps the turn its constructor drew, and its body
+            // the 0 it starts at.
+            mob.living.y_body_rot = 0.0f32
+            mob.living.y_head_rot = made_turn
+        } else {
+            mob.living.y_body_rot = turn
+            mob.living.y_head_rot = turn
+        }
+        // A cat a piece's placement made whole was finalized there, as a village's cats are,
+        // its variant reading the structures referenced at its chunk as one finalized
+        // in `add_placed_entities` does (CAL-575).
+        if made_whole and species == CAT {
+            self.levels[d].read_references_now(ChunkPos { x: mth_floor(mob.living.body.x) >> 4, z: mth_floor(mob.living.body.z) >> 4 })
+        }
+        return some(mob)
+    }
+
+    // A mob a placement into the level `d` made whole and what its finalizing made with it,
+    // `group`, each its data marked as one of them and whether it's a new entity (CAL-1301).
+    // Vanilla's placement makes the mob, `createEntityIgnoreException`, and its finalizing the rest,
+    // `EntityType.create`, each its ID and random as it's made, so they're read in that order, the
+    // order each was marked made in, those made new, `created`; seated on what they rode as it
+    // took them, `startRiding`, what rides each and what it rides with as those of them it marked;
+    // then each added whole in their order, `addFreshEntity` of a mount before the mob, as it's
+    // the end of its finalizing, and of the mob and what rides it after,
+    // `addFreshEntityWithPassengers`, its riders' pairing telling of it, `send_riding`.
+    fn add_live_group(mut self, d: usize, group: List<(JavaHashMap<String, Tag>, bool)>) {
+        let n = group.len()
+        if n == 0 {
+            return
+        }
+        var datas = List<JavaHashMap<String, Tag>>()
+        var news = List<bool>()
+        var made_as = List<i32>()
+        var seats = List<List<usize>>()
+        for (data, created) in group {
+            var as_read = data.copy()
+            _ = as_read.remove(LIVE_GROUP)
+            let order = match as_read.remove(LIVE_MADE) {
+                some(Tag.Int(v)) => v,
+                _ => 0,
+            }
+            var seated = List<usize>()
+            if let Tag.IntArray(at) = as_read.remove(LIVE_PASSENGERS) ?? Tag.End {
+                for a in at {
+                    if a >= 0 and usize.wrap(a) < n {
+                        seated.push(usize.wrap(a))
+                    }
+                }
+            }
+            datas.push(as_read)
+            news.push(created or order > 0)
+            made_as.push(order)
+            seats.push(seated)
+        }
+        var loaded = List<Mob?>()
+        var done = List<bool>()
+        for _ in 0..n {
+            loaded.push(none)
+            done.push(false)
+        }
+        for _ in 0..n {
+            var next: usize? = none
+            for i in 0..n {
+                if done[i] {
+                    continue
+                }
+                next = match next {
+                    some(j) => if made_as[i] < made_as[j] { some(i) } else { some(j) },
+                    none => some(i),
+                }
+            }
+            let i = next else break
+            done[i] = true
+            let Tag.Str(name) = datas[i]["id"].copy() else continue
+            let species = species_named(name.copy()) else continue
+            loaded[i] = self.placed_mob(d, species, datas[i].copy(), true, news[i])
+        }
+        for v in 0..n {
+            if seats[v].is_empty() {
+                continue
+            }
+            let held = loaded[v].take() else continue
+            var vehicle = held
+            var riders = List<i32>()
+            for s in seats[v] {
+                if let r = loaded[s] {
+                    riders.push(r.living.body.id)
+                }
+            }
+            for id in riders {
+                vehicle.living.body.passengers.push(id)
+            }
+            let ridden = vehicle.living.body.passengers.copy()
+            let vehicle_id = vehicle.living.body.id
+            loaded[v] = some(vehicle)
+            for s in seats[v] {
+                let on = loaded[s].take() else continue
+                var rider = on
+                rider.living.body.vehicle = some(vehicle_id)
+                rider.living.body.riding_with = ridden.copy()
+                loaded[s] = some(rider)
+            }
+        }
+        for i in 0..n {
+            if let m = loaded[i].take() {
+                self.add_mob(d, m)
+            }
+        }
     }
 
     // `summon` of what isn't a mob in the level `d` (D578): loaded from `tag`, the NBT given with
