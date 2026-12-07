@@ -2036,6 +2036,9 @@ const CLOSING_WAITS: i32 = -2
 // Who the waits for light to post-process the chunks come to tick are recorded as, below every
 // level's, `CLOSING_WAITS` less its index (CAL-1194).
 const POST_WAITS: i32 = -2147483648
+// Who the steps light took as a level's generator drained are recorded as, where one lost light's
+// engine, less the level's index, between `CLOSING_WAITS`' and `POST_WAITS` (CAL-1321).
+const DRAINED_WAITS: i32 = -1073741824
 
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
@@ -5444,6 +5447,15 @@ impl Network {
                     self.link.diverged("the generator found a spawn the server didn't ask for")
                 }
                 self.found_spawn(pos)
+            },
+            Input.Drained(d) => {
+                if d >= self.levels.len() or not self.halted {
+                    self.link.diverged("the generator of dimension {d} said it had drained, which the server didn't tell it to")
+                    return
+                }
+                // The random sequences with it, as `dimension_read` lends them.
+                self.sequences_to(d)
+                self.level_drained(d)
             },
             Input.Light(d, covered) => {
                 // The random sequences with it, as `light_done` lends them.
@@ -61470,16 +61482,38 @@ impl Network {
         self.items = some(items)
     }
 
-    // Has the level `d` save its chunks as the server stops, `close_chunks`. Where a step light
-    // took then lost its engine, the steps are recorded as a wait's are, by the dimension, so a
-    // replay takes the same steps (CAL-1050).
+    // Has the level `d` save its chunks as the server stops, `close_chunks`, keeping those held
+    // decorated and no further for its generator to drain first where its jobs do, recorded, as a
+    // replay's never do (CAL-1321). Where a step light took then lost its engine, the steps are
+    // recorded as a wait's are, by the dimension, so a replay takes the same steps (CAL-1050).
     fn close_level_chunks(mut self, d: usize) {
+        let drains = self.link.closing(d, self.levels[d].drains())
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
-        self.levels[d].close_chunks()
+        self.levels[d].close_chunks(drains)
+        self.light_waits_taken(d, who, "as the server stopped")
+    }
+
+    // The level `d`'s generator, told the server's stopping, has handed over all it had,
+    // `Done.Drained`: what it held decorated and no further is saved and its IO thread closed,
+    // `drained` (CAL-1066). Recorded, as the server takes it, where a replay's level takes it
+    // again, since a replay's generator never drains, and kept back what the recording's did as
+    // it closed (CAL-1321); the steps light took as it did, where one lost its engine, as the
+    // stop's are.
+    fn level_drained(mut self, d: usize) {
+        self.link.drained(d)
+        let who = DRAINED_WAITS - i32.wrap(d)
+        self.light_waits_from_log(d, who)
+        self.levels[d].drained()
+        self.light_waits_taken(d, who, "as its generator drained")
+    }
+
+    // The steps light took in the level `d` as it closed, `who`'s waits, recorded where one lost
+    // light's engine; replaying, other steps than the recording's stop the replay (CAL-1050).
+    fn light_waits_taken(mut self, d: usize, who: i32, when: str) {
         let (waited, lost) = self.levels[d].take_light_waited()
         if lost or not self.levels[d].light_to_wait.is_empty() {
-            self.link.diverged("light took other steps in dimension {d} as the server stopped than as it was recorded")
+            self.link.diverged("light took other steps in dimension {d} {when} than as it was recorded")
         }
         if not waited.is_empty() {
             let lost_steps = self.levels[d].take_light_waited_lost()
@@ -98274,7 +98308,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -99006,9 +99040,9 @@ impl Network {
                     self.link.chunk_redecorated(dim, pos)
                     self.levels[dim].redecorated(pos, saved)
                 },
-                // Not recorded: only a stopping server's generator says it, and a replay has
-                // none, nor region files to close (CAL-1066).
-                Done.Drained => self.levels[dim].drained(),
+                // Only a stopping server's generator says it (CAL-1066). Recorded, as a replay's
+                // generator never drains, so its level takes it here (CAL-1321).
+                Done.Drained => self.level_drained(dim),
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),

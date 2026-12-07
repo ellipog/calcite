@@ -112,6 +112,9 @@ pub enum Input {
     /// That the chunk a dimension's IO thread read next came back decorated and no further,
     /// which a replay makes so (CAL-901).
     InitRead(usize, ChunkPos)
+    /// That a dimension's generator, told the server's stopping, had handed over all it had,
+    /// `Done.Drained` (CAL-1321).
+    Drained(usize)
 }
 
 /// What a replay hands the server next in a main-thread pass inside its tick (CAL-478).
@@ -250,6 +253,12 @@ const GEN_SETS: u8 = 45
 // The block entities a dimension's generator's decoration changed in the full chunks it read
 // through an imposter, for the level to take in its own (CAL-1245).
 const GEN_DATA: u8 = 46
+// That a dimension's generator, told the server's stopping, had handed over all it had,
+// `Done.Drained`, which a replay's level takes where the recording's did (CAL-1321).
+const DRAINED: u8 = 47
+// Whether a dimension's level, closing its chunks as the server stopped, kept those held
+// decorated and no further for its generator to drain first, `drains` (CAL-1321).
+const CLOSING: u8 = 48
 
 // What a record of each kind is, as a replay that went another way says.
 fn kind_name(tag: u8) -> String {
@@ -297,6 +306,8 @@ fn kind_name(tag: u8) -> String {
         LIGHT_RESET => String("took a step of light that lost its engine"),
         GEN_SETS => String("took the blocks a decoration set in full chunks"),
         GEN_DATA => String("took the block entities a decoration changed in full chunks"),
+        DRAINED => String("took the generator's word that it had drained"),
+        CLOSING => String("closed a level's chunks as it stopped"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -782,6 +793,49 @@ impl Link {
     /// generator decorated and no further, as the server is handed it (CAL-901).
     pub fn chunk_init(mut self, dim: usize, pos: ChunkPos) {
         self.put_read(INIT_READ, dim, pos, List<Entry>(), ChunkRead.Absent)
+    }
+
+    /// Records that dimension `dim`'s generator, told the server's stopping, had handed over all
+    /// it had, `Done.Drained`, as the server is handed it: a replay has no generator thread to say
+    /// so, so its level takes it here (CAL-1321).
+    pub fn drained(mut self, dim: usize) {
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(dim))
+            self.put(DRAINED, w)
+        }
+    }
+
+    /// Whether dimension `dim`'s level, closing its chunks as the server stops, keeps those held
+    /// decorated and no further for its generator to drain first: `drains` as it is, recorded, and
+    /// replaying, as the recording's level did, since a replay's generator, here, never drains
+    /// (CAL-1321).
+    pub fn closing(mut self, dim: usize, drains: bool) -> bool {
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(dim))
+            w.bool(drains)
+            self.put(CLOSING, w)
+            return drains
+        }
+        if not self.replaying() {
+            return drains
+        }
+        var r = self.answer(CLOSING) else return drains
+        let recorded = match read_closing(mut r) {
+            ok((d, kept)) => {
+                if d != dim {
+                    self.stop("the server closed the chunks of dimension {dim}, where as it was recorded it closed dimension {d}'s")
+                    return drains
+                }
+                kept
+            },
+            err(e) => {
+                self.damaged(e)
+                return drains
+            },
+        }
+        return recorded
     }
 
     /// Records the chunk at `pos` dimension `dim`'s generator handed back decorated again, as the
@@ -1645,6 +1699,7 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
             _ = try read_chunk_read(mut r)
             return some(Input.InitRead(dim, pos))
         },
+        DRAINED => return some(Input.Drained(try read_dim(mut r))),
         _ => return none,
     }
 }
@@ -1706,6 +1761,13 @@ fn read_dim(r: mut Reader) -> usize ! DecodeError {
         fail DecodeError { message: "no such dimension as {dim}" }
     }
     return usize.wrap(dim)
+}
+
+// A closing's record, as `closing` writes it: the dimension, and whether its level kept back
+// what's held decorated and no further (CAL-1321).
+fn read_closing(r: mut Reader) -> (usize, bool) ! DecodeError {
+    let dim = try read_dim(mut r)
+    return (dim, try r.bool())
 }
 
 // A file's read, as `file` records it, its lines added to `lines`.
