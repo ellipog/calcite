@@ -11998,7 +11998,7 @@ impl Network {
                 continue
             }
             var other = self.connections[i].take() else continue
-            if other.player.dim == d and other.player.sender.on_edge(c.chunk) {
+            if other.player.dim == d and self.on_tracked_border(other, c.chunk) {
                 self.send_bytes(mut other, packet.copy())
             }
             self.connections[i] = some(other)
@@ -22013,10 +22013,12 @@ impl Network {
     // into it, which is forgotten out of the Nether, `triggerDimensionChangeTriggers`.
     fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
         let from = con.player.dim
+        // In the same level, `connection.teleport` and `resetPosition` alone: their view moves at
+        // the next `ChunkMap.tick`, `updateChunkTracking`, and their tickets as their client's
+        // next move comes, `ChunkMap.move` (CAL-1351).
         if from == to {
             self.teleport_by(mut con, x, y, z, y_rot, x_rot, relatives)
             reset_position(mut con)
-            self.track(mut con, false)
             return
         }
         con.player.changing_dimension = true
@@ -42193,6 +42195,26 @@ impl Network {
         return named_weapon(held, items)
     }
 
+    // `isChunkOnTrackedBorder`: whether the client has the chunk at `pos` and one of the eight
+    // around it isn't tracked, `isChunkTracked`, where it can't light the chunk itself, so it's
+    // sent the chunk's light as it changes (D342). A chunk around it in their view that isn't
+    // ready to send is tracked, as it doesn't wait in vanilla's sender, so it's no edge
+    // (CAL-1351). The chunk itself has light that changed in a tick, ready to send, so it's
+    // tracked once it's sent.
+    fn on_tracked_border(self, con: Connection, pos: ChunkPos) -> bool {
+        if not con.player.sender.has(pos) {
+            return false
+        }
+        for dx in -1..2 {
+            for dz in -1..2 {
+                if (dx != 0 or dz != 0) and not self.chunk_tracked(con, ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // `isChunkTracked` for what pairs with the player: the chunk's in their view and isn't waiting
     // to be sent. Vanilla's sender has a chunk wait only once it's ready to send, `getChunkToSend`,
     // marking it as their view takes it in or as it comes to be ready, `onChunkReadyToSend`, so
@@ -61800,7 +61822,10 @@ impl Network {
         // recorded after it (CAL-240).
         self.sequences_to(d)
         self.light_waits_from_log(d, con.player.entity_id)
-        let batch = con.player.sender.next_batch(mut self.spiral, mut self.levels[d])
+        // Ranked from the chunk the player's in, `player.chunkPosition()`, not their view's center
+        // (CAL-1351).
+        let player_chunk = ChunkPos.containing(con.player.x, con.player.z)
+        let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk)
         let (waited, lost) = self.levels[d].take_light_waited()
         self.light_waits_back(d)
         if lost {
@@ -61935,8 +61960,10 @@ impl Network {
                 let hat_was = con.information.model_customisation & 64 != 0
                 con.information = c.information.copy()
                 self.gate_information(mut con)
+                // `updateOptions` keeps the view distance asked for; it's their view's at the next
+                // `ChunkMap.tick`, `updateChunkTracking`, after that tick's changes are broadcast
+                // (CAL-1351).
                 update_options(mut con.player.entity_data, c.information)
-                self.track(mut con, false)
                 // Their hat shown or hidden, everyone told, `UPDATE_HAT` (CAL-506).
                 if (con.information.model_customisation & 64 != 0) != hat_was {
                     if let e = entry(con, con.player.mode, self.clock.unix_ms) {
@@ -99018,14 +99045,15 @@ impl Network {
         self.chunk_move(mut con)
     }
 
-    // `ChunkMap.move` of the player where they are: each tracker looks whether they see its
-    // entity now (CAL-148), and theirs at who sees them, then their waypoints' links (CAL-174).
-    // In another section, their tickets move with them, then their view, and what that comes to
-    // loads; and so where they've come to hold tickets or stopped, a spectator where
-    // `spectators_generate_chunks` is off holding none, `skipPlayer` (CAL-510).
+    // `ServerChunkCache.move` of the player where they are, `ChunkMap.move`: each tracker looks
+    // whether they see its entity now (CAL-148), and theirs at who sees them. In another section,
+    // their tickets move with them, then their view, and what that comes to loads; and so where
+    // they've come to hold tickets or stopped, a spectator where `spectators_generate_chunks` is
+    // off holding none, `skipPlayer` (CAL-510). Else their view stays as it is till the next
+    // `ChunkMap.tick`, a view distance they asked for too (CAL-1351). Then their waypoints'
+    // links, `updatePlayer`, which see the view as it's moved (CAL-174, CAL-1351).
     fn chunk_move(mut self, con: mut Connection) {
         self.items_see(mut con, true)
-        self.waypoints_seek(mut con)
         let chunk = ChunkPos.containing(con.player.x, con.player.z)
         let height = section(con.player.y)
         let was = con.player.ticketless
@@ -99047,10 +99075,13 @@ impl Network {
             con.player.section_y = height
             con.player.section_z = chunk.z
             self.track(mut con, false)
+            self.waypoints_seek(mut con)
             self.settle()
             return
         }
-        self.track(mut con, false)
+        // The chunks that came to be ready again are taken, as `track` took them here before.
+        self.take_ready(mut con)
+        self.waypoints_seek(mut con)
     }
 
     // `ChunkMap.skipPlayer`: whether the player holds no chunk tickets, a spectator where
