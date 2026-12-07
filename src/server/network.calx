@@ -217,6 +217,7 @@ import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
 import worldgen.features.{FeatureCheck}
 import worldgen.predicates.{Readers}
+import worldgen.state_providers.{get_state}
 import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
@@ -3052,6 +3053,9 @@ pub struct Network {
     suppressed: Suppressed = Suppressed()
     // The block transformers read, as items' `block_transformer` components name them (CAL-434).
     transformers: Transformers
+    // The state providers of enchantments' `replace_disk` and `replace_block` read, among the
+    // transformers' providers, by how their `block_state` is written (CAL-1096).
+    effect_providers: Map<String, usize> = Map<String, usize>()
     // The configuration and play packets that wait for the next tick, in the order they came on
     // every connection, as `PacketProcessor` holds them (CAL-150).
     scheduled: Deque<Scheduled> = Deque<Scheduled>()
@@ -34590,12 +34594,16 @@ impl Network {
                                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                             }
                         }
-                        var by = EventSource { id: id }
-                        if all.list.is_arrow(id) {
-                            let arrow = all.list.arrow(id)
-                            by = EventSource { id: id, uuid: some(arrow.body.uuid), owner: s.owner }
+                        // The states drawn from the projectile's own random (CAL-1096).
+                        if let lent = all.list.lend_arrow(id) {
+                            var arrow = lent
+                            let by = EventSource { id: id, uuid: some(arrow.body.uuid), owner: s.owner }
+                            self.effect_on_blocks(d, p.lv, p.what, ox, oy, oz, by, blocking, mut arrow.body.random, mut missing)
+                            all.list.give_back_arrow(arrow)
+                        } else {
+                            var own_random = LegacyRandom.new(self.entity_seed(id))
+                            self.effect_on_blocks(d, p.lv, p.what, ox, oy, oz, EventSource { id: id }, blocking, mut own_random, mut missing)
                         }
-                        self.effect_on_blocks(d, p.lv, p.what, ox, oy, oz, by, blocking, mut missing)
                     },
                     // Of what isn't living or a player, nothing.
                     Attacked.Effect(_, _, _, _, _) => {},
@@ -45288,7 +45296,7 @@ impl Network {
                 if let b = in_way {
                     blocking.push(b)
                 }
-                self.effect_on_blocks(d, lv, what, x, y, z, EventSource { id: body.id, uuid: some(body.uuid) }, blocking, mut missing)
+                self.effect_on_blocks(d, lv, what, x, y, z, EventSource { id: body.id, uuid: some(body.uuid) }, blocking, mut body.random, mut missing)
             },
             Attacked.Effect(_, _, _, _, _) => {},
             Attacked.Exhaustion(_) => {},
@@ -57081,6 +57089,61 @@ impl Network {
         }
     }
 
+    // What `replace_disk`'s or `replace_block`'s `block_state`, `effect` as its codec writes it,
+    // gives at x, y, z of the level `d`, `getState(serverLevel, random, pos)` with `random`, the
+    // entity's own (CAL-1096): a state, or a simple provider's, as it is, drawing nothing; any
+    // other provider read as `BlockStateProvider.CODEC` reads it, from the world's data once for
+    // each way it's written, and asked at the block. None, and said to be missing, where it can't
+    // be read or asked.
+    fn effect_state_at<T: RandomSource>(mut self, d: usize, f: Facts, effect: JavaHashMap<String, Tag>, random: mut T, x: i32, y: i32, z: i32, missing: mut List<String>) -> u32? {
+        if let s = effect_state(f, effect) {
+            return some(s)
+        }
+        let given = if effect.contains("block_state") { effect["block_state"].copy() } else { Tag.End }
+        let key = "{given}"
+        var p: usize? = self.effect_providers.get(key.copy())
+        if p == none {
+            var found = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy()
+            for dim in self.world.dims {
+                if found == none {
+                    found = dim.gen.copy() ?? dim.place_gen.copy()
+                }
+            }
+            let setup = found else {
+                missing.push(String("A block state provider in a world without a generator's registries"))
+                return none
+            }
+            var lines = List<Entry>()
+            let zip = match setup_data(setup, mut lines) {
+                ok(data) => data,
+                err(message) => {
+                    missing.push(message)
+                    return none
+                },
+            }
+            let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
+            match self.transformers.providers.read(zip, f, rd, given.to_json()) {
+                ok(i) => {
+                    self.effect_providers.insert(key, i)
+                    p = some(i)
+                },
+                err(message) => {
+                    missing.push(message)
+                    return none
+                },
+            }
+        }
+        let at = p else return none
+        let shared = self.levels[d].shared_env() else return none
+        return match get_state(shared.value, self.transformers.providers, self.levels[d], mut random, at, x, y, z) {
+            ok(s) => some(s),
+            err(thrown) => {
+                missing.push(thrown.message.copy())
+                none
+            },
+        }
+    }
+
     // `Block.popResourceFromFace` of `stack` at x, y, z from the face `face` in the level `d`
     // (CAL-434): an item half an item out from the face, at the middle of the block's others,
     // a quarter either way at most, thrown out from it at 0.1, a tenth more up, and drawn from
@@ -64004,7 +64067,7 @@ impl Network {
                     Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
                         let blocking = self.building_blockers(con)
                         let by = EventSource { id: body.id, uuid: some(body.uuid) }
-                        self.effect_on_blocks(d, p.lv, p.what, body.x, body.y, body.z, by, blocking, mut missing)
+                        self.effect_on_blocks(d, p.lv, p.what, body.x, body.y, body.z, by, blocking, mut it.random, mut missing)
                     },
                     Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
                     Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
@@ -86616,11 +86679,13 @@ impl Network {
                             blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                         }
                     }
-                    let (x, y, z) = (all.list.mob(id).living.body.x, all.list.mob(id).living.body.y, all.list.mob(id).living.body.z)
-                    for (bx, by, bz, state) in disk_blocks(f, effect, conditional.lv, x, y, z, mut missing) {
-                        if disk_holds(loot, f, self.levels[d], effect, bx, by, bz, blocking, mut missing) {
-                            _ = self.levels[d].set_block_limited(bx, by, bz, state, 3, UPDATE_LIMIT)
-                        }
+                    // Its states drawn from its own random, its game events from it (CAL-1096).
+                    let by = all.list.event_source(id)
+                    if let lent = all.list.lend_mob(id) {
+                        var mob = lent
+                        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+                        self.disk_on_blocks(d, f, loot, effect, conditional.lv, x, y, z, by, blocking, mut mob.living.body.random, mut missing)
+                        all.list.give_back_mob(mob)
                     }
                     for w in missing {
                         self.levels[d].unimplemented(w)
@@ -86891,11 +86956,13 @@ impl Network {
                             blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                         }
                     }
-                    let (x, y, z) = (all.list.stand(id).living.body.x, all.list.stand(id).living.body.y, all.list.stand(id).living.body.z)
-                    for (bx, by, bz, state) in disk_blocks(f, effect, conditional.lv, x, y, z, mut missing) {
-                        if disk_holds(loot, f, self.levels[d], effect, bx, by, bz, blocking, mut missing) {
-                            _ = self.levels[d].set_block_limited(bx, by, bz, state, 3, UPDATE_LIMIT)
-                        }
+                    // Its states drawn from its own random, its game events from it (CAL-1096).
+                    let by = all.list.event_source(id)
+                    if let lent = all.list.lend_stand(id) {
+                        var stand = lent
+                        let (x, y, z) = (stand.living.body.x, stand.living.body.y, stand.living.body.z)
+                        self.disk_on_blocks(d, f, loot, effect, conditional.lv, x, y, z, by, blocking, mut stand.living.body.random, mut missing)
+                        all.list.give_back_stand(stand)
                     }
                     for w in missing {
                         self.levels[d].unimplemented(w)
@@ -86994,11 +87061,12 @@ impl Network {
                 Located.Disk(effect) => {
                     var missing = List<String>()
                     let blocking = self.building_blockers(con)
-                    for (bx, by, bz, state) in disk_blocks(f, effect, conditional.lv, con.player.x, con.player.y, con.player.z, mut missing) {
-                        if disk_holds(loot, f, self.levels[d], effect, bx, by, bz, blocking, mut missing) {
-                            _ = self.levels[d].set_block_limited(bx, by, bz, state, 3, UPDATE_LIMIT)
-                        }
-                    }
+                    // Its states drawn from the player's own random, its game events from them
+                    // (CAL-1096).
+                    let by = event_source_of(con)
+                    var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+                    self.disk_on_blocks(d, f, loot, effect, conditional.lv, con.player.x, con.player.y, con.player.z, by, blocking, mut random, mut missing)
+                    con.player.random = some(random)
                     for m in missing {
                         self.levels[d].unimplemented(m)
                     }
@@ -87121,7 +87189,10 @@ impl Network {
             Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
                 let blocking = self.building_blockers(con)
                 let by = event_source_of(con)
-                self.effect_on_blocks(d, lv, what, x, y, z, by, blocking, mut missing)
+                // The states drawn from the player's own random (CAL-1096).
+                var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+                self.effect_on_blocks(d, lv, what, x, y, z, by, blocking, mut random, mut missing)
+                con.player.random = some(random)
             },
             Attacked.Function(name) => {
                 var q = player_burst(con, empty_burst())
@@ -87229,7 +87300,8 @@ impl Network {
                         blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                     }
                 }
-                self.effect_on_blocks(d, lv, what, x, y, z, EventSource { id: living.body.id, uuid: some(living.body.uuid), dampens: living.body.dampens }, blocking, mut missing)
+                let by = EventSource { id: living.body.id, uuid: some(living.body.uuid), dampens: living.body.dampens }
+                self.effect_on_blocks(d, lv, what, x, y, z, by, blocking, mut living.body.random, mut missing)
             },
             Attacked.Function(name) => {
                 var q = living_burst(living, empty_burst())
@@ -87362,31 +87434,21 @@ impl Network {
     // of what blocks building there. A disk's blocks, each where its predicate holds as it comes to
     // it, `ReplaceDisk`; `replace_block`'s block, moved by its offset, where its predicate holds;
     // `set_block_properties`' block, moved by its offset, its properties set, where that changes
-    // it. Each set, `setBlockAndUpdate`, flags 3, and where it was, its `trigger_game_event` from
-    // `by` there. A state provider or a predicate Calcite can't tell is said to be missing.
-    fn effect_on_blocks(mut self, d: usize, lv: i32, what: Attacked, x: f64, y: f64, z: f64, by: EventSource, blocking: List<Aabb>, missing: mut List<String>) {
+    // it. Each set, `setBlockAndUpdate`, flags 3, to the state its provider gives there, drawing
+    // from `random`, the entity's (CAL-1096), and where it was, its `trigger_game_event` from `by`
+    // there. A state provider or a predicate Calcite can't tell is said to be missing.
+    fn effect_on_blocks<T: RandomSource>(mut self, d: usize, lv: i32, what: Attacked, x: f64, y: f64, z: f64, by: EventSource, blocking: List<Aabb>, random: mut T, missing: mut List<String>) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
         match what {
-            Attacked.Disk(effect) => {
-                for (bx, by_, bz, state) in disk_blocks(f, effect, lv, x, y, z, mut missing) {
-                    if disk_holds(shared.value, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
-                        if self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT) {
-                            self.effect_event(d, effect, bx, by_, bz, by)
-                        }
-                    }
-                }
-            },
+            Attacked.Disk(effect) => self.disk_on_blocks(d, f, shared.value, effect, lv, x, y, z, by, blocking, mut random, mut missing),
             Attacked.Block(effect) => {
                 let (bx, by_, bz) = effect_block_at(effect, x, y, z)
                 if not disk_holds(shared.value, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
                     return
                 }
-                let state = effect_state(f, effect) else {
-                    missing.push(String("A replace_block effect's block state"))
-                    return
-                }
+                let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
                 if self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT) {
                     self.effect_event(d, effect, bx, by_, bz, by)
                 }
@@ -87406,6 +87468,24 @@ impl Network {
                 }
             },
             _ => {},
+        }
+    }
+
+    // `ReplaceDisk.apply` of `effect` for the entity `by` at x, y, z in the level `d` at the
+    // enchantment's level `lv` (D524, CAL-1096): each block of the disk, in `betweenClosed`'s
+    // order, where its predicate holds as it comes to it, `blocking` the boxes of what blocks
+    // building there, set, `setBlockAndUpdate`, to the state its provider gives there then,
+    // drawing from `random`, the entity's; and where it was set, the effect's
+    // `trigger_game_event` from `by` at it.
+    fn disk_on_blocks<T: RandomSource>(mut self, d: usize, f: Facts, loot: Loot, effect: JavaHashMap<String, Tag>, lv: i32, x: f64, y: f64, z: f64, by: EventSource, blocking: List<Aabb>, random: mut T, missing: mut List<String>) {
+        for (bx, by_, bz) in disk_blocks(effect, lv, x, y, z, mut missing) {
+            if not disk_holds(loot, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+                continue
+            }
+            let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
+            if self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT) {
+                self.effect_event(d, effect, bx, by_, bz, by)
+            }
         }
     }
 
