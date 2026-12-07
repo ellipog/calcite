@@ -210,6 +210,12 @@ const TICKED_LEAVE: i64 = 1000
 const TICKED_LIMIT: u64 = 600000000000
 // How long a step may take before the bot gives up on it.
 const STEP_LIMIT: u64 = 20000000000
+// The mark of a step the bot gave up on with steps still to come, which never ran; one it gave up
+// on as its last is marked `timeout` (CAL-1225). rig/runner/sessiondiff.calx reads it.
+const TIMED_OUT_EARLY: str = "timeout before the last step"
+// What its last line says after the step such a timeout was in, which rig/runner/sessions.calx
+// looks for.
+const TIMED_OUT_SAID: str = "before its last step"
 // The chunks a tick the bot asks for, as the bot benchmark's players do.
 const DESIRED: f32 = 25.0
 // The blocks the bot walks, a block a tick, which takes it into the next chunk.
@@ -368,6 +374,8 @@ struct Bot {
     // The game time it left at where it left by the server's clock, its steps' `Leave` or
     // `watch`'s, which the runner waits on the servers' pauses for (D506).
     left_at: i64 = -1
+    // The step it timed out in with steps still to come, or empty (CAL-1225).
+    gave_up_in: String = String()
     // Whether it's respawned and not yet had the teleport, whose answer is held till the first
     // chunk batch after it (D449, CAL-553).
     respawned: bool = false
@@ -1395,6 +1403,27 @@ impl Bot {
         return some(id)
     }
 
+    // Whether it has steps still to come, the connection open: in login or configuration, while
+    // it loads, walks or chats, or with a click, a step or a step by the server's clock left. A
+    // timeout in the last step, or once the server's closed the connection, as a kick does, leaves
+    // none (CAL-1225).
+    fn steps_left(self) -> bool {
+        if self.closed {
+            return false
+        }
+        return match self.phase {
+            Phase.Before => true,
+            Phase.Join => true,
+            Phase.Walk => true,
+            Phase.Chat => true,
+            Phase.Clicks => self.click_at + 1 < clicks().len(),
+            Phase.Dig => not self.timed.is_empty() or self.dig_at + 1 < steps_of(self.scenario).len(),
+            Phase.Command => false,
+            Phase.Creative => false,
+            Phase.Leave => false,
+        }
+    }
+
     fn tick(mut self, net: Net, now: u64, view_chunks: u64) {
         if self.done {
             return
@@ -1403,7 +1432,15 @@ impl Bot {
         // A step the server's clock times waits as long as the clock goes on (CAL-552).
         let since = if self.clock_at > self.step_at { self.clock_at } else { self.step_at }
         if now > since and now - since > limit {
-            self.mark(String("timeout"))
+            // A step it timed out in with steps still to come, the server not having closed the
+            // connection, is marked as such, as those steps never ran: the runner then says the
+            // session timed out, where its comparison would match on what came before (CAL-1225).
+            if self.steps_left() {
+                self.gave_up_in = self.step_name.copy()
+                self.mark(String(TIMED_OUT_EARLY))
+            } else {
+                self.mark(String("timeout"))
+            }
             self.done = true
             return
         }
@@ -40645,6 +40682,14 @@ fn main() {
     }
     let chunks = bots[0].chunks
     let left_at = bots[0].left_at
+    // Where it or Mate timed out with steps still to come, in which step, which the runner keeps
+    // vanilla's recording out of the cache for (CAL-1225).
+    var gave_up = String()
+    for b in bots {
+        if not b.gave_up_in.is_empty() {
+            gave_up.push_str(", {b.name} timed out in {b.gave_up_in} {TIMED_OUT_SAID}")
+        }
+    }
     let first = bots.remove(0)
     write(given[3], first.out.into_bytes())!
     if not bots.is_empty() {
@@ -40654,9 +40699,9 @@ fn main() {
     // Where it left by the server's clock, when, which the runner waits on the server's pause
     // for, so both servers run the same ticks after it (D506).
     if left_at >= 0 {
-        println("{chunks} chunks, left at game time {left_at}")
+        println("{chunks} chunks, left at game time {left_at}{gave_up}")
     } else {
-        println("{chunks} chunks")
+        println("{chunks} chunks{gave_up}")
     }
 }
 

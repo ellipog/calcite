@@ -52,6 +52,12 @@ module rig.runner.sessiondiff
 // rig/differences/ can cover. The steps of login and configuration, and the status scenario, are
 // the suites G4.2 and P4.2 need, and fail on any difference no file covers.
 //
+// A scenario whose bot gave up on a step with steps still to come, on either server, marked
+// `<timeout before the last step>`, never ran the steps after it, so its suite doesn't match
+// whatever came before: play says `timed out`, a gated suite fails, and a line keyed
+// `session:SCENARIO/STEP/<timeout before the last step>` says on which server. No file covers it
+// (CAL-1225).
+//
 // Values are compared as Python compared what `json.loads` made of them, as the first version of
 // this, sessiondiff.py, did: 1 and 1.0 and true are the same number, and an object's members in
 // any order the same object.
@@ -1417,10 +1423,50 @@ pub struct Tally {
     pub differed: i64
 }
 
-/// The findings so far, and each suite's tally.
+/// The findings so far, each suite's tally, and each scenario whose bot timed out before its last
+/// step.
 struct Found {
     findings: List<Finding>
     counts: LinkedMap<String, Tally>
+    timed_out: List<TimedOut>
+}
+
+/// The mark the bot writes where it gave up on a step with steps still to come, which never ran
+/// (src/rig/session.calx's `TIMED_OUT_EARLY`, CAL-1225).
+pub const TIMED_OUT_EARLY: str = "timeout before the last step"
+
+/// A scenario whose bot timed out before its last step on one server or both: the step it timed
+/// out in on each, or none where it didn't.
+pub struct TimedOut {
+    pub key: String
+    pub suite: String
+    pub config: String
+    pub vanilla: String?
+    pub calcite: String?
+}
+
+impl TimedOut {
+    /// The line that says so, keyed as a finding is.
+    fn line(self) -> String {
+        let at = match (self.vanilla.copy(), self.calcite.copy()) {
+            (some(v), some(c)) => if v == c { String("on both servers") } else { "on vanilla, and in {c} on Calcite" },
+            (some(_), none) => String("on vanilla"),
+            (none, some(_)) => String("on Calcite"),
+            (none, none) => String(""),
+        }
+        return "  [{self.config}] {self.key}: the bot timed out here {at}, so its later steps never ran"
+    }
+}
+
+/// The step a side's bot timed out in before its last, where it did.
+fn timed_out_in(steps: List<Step>) -> String? {
+    let mark = "<{TIMED_OUT_EARLY}>"
+    for s in steps {
+        if s.entries.any(|e| e.kind == mark) {
+            return some(s.name.copy())
+        }
+    }
+    return none
 }
 
 fn tally(found: mut Found, suite: String) {
@@ -2181,6 +2227,8 @@ pub struct Report {
     pub counts: LinkedMap<String, Tally>
     pub passed: bool
     pub lines: List<String>
+    /// Each scenario whose bot timed out before its last step.
+    pub timed_out: List<TimedOut>
 }
 
 /// Compares the sessions of each configuration and each of its scenarios, and writes the suites
@@ -2192,7 +2240,7 @@ pub fn run(sessions: String, configs: List<String>, scenarios: LinkedMap<String,
         ok(ds) => ds,
         err(e) => die(e),
     }
-    var found = Found { findings: List<Finding>(), counts: LinkedMap<String, Tally>() }
+    var found = Found { findings: List<Finding>(), counts: LinkedMap<String, Tally>(), timed_out: List<TimedOut>() }
     for config in configs {
         var names: List<String> = []
         if let xs = scenarios.find(config.copy()) {
@@ -2202,6 +2250,15 @@ pub fn run(sessions: String, configs: List<String>, scenarios: LinkedMap<String,
             let folder = path.join(sessions.copy(), config.copy())
             let v = load(path.join(path.join(folder.copy(), "vanilla"), "{scenario}.jsonl"))
             var c = load(path.join(path.join(folder.copy(), "calcite"), "{scenario}.jsonl"))
+            // A bot that timed out before its last step, on either server, never ran the steps
+            // after it, so what came before matching doesn't make the scenario match (CAL-1225).
+            let tv = timed_out_in(v)
+            let tc = timed_out_in(c)
+            if let step = tv.copy() ?? tc.copy() {
+                let suite = suite_of(scenario.copy(), step.copy())
+                tally(mut found, suite.copy())
+                found.timed_out.push(TimedOut { key: "session:{scenario}/{step}/<{TIMED_OUT_EARLY}>", suite: suite, config: config.copy(), vanilla: tv, calcite: tc })
+            }
             set_times_lined_up(v, mut c)
             let before_this = found.findings.len()
             compare(v, c, scenario.copy(), mut found)
@@ -2234,12 +2291,16 @@ pub fn run(sessions: String, configs: List<String>, scenarios: LinkedMap<String,
                 }
             }
         }
+        let timed_out = found.timed_out.filter(|x| x.suite == suite)
         let gate = suite != "play"
-        if gate and open > 0 {
+        if gate and (open > 0 or not timed_out.is_empty()) {
             passed = false
         }
-        let state = if gate { if open == 0 { "PASS" } else { "FAIL" } } else { if open == 0 { "match" } else { "differs" } }
+        let state = if gate { if open == 0 and timed_out.is_empty() { "PASS" } else { "FAIL" } } else if not timed_out.is_empty() { "timed out" } else if open == 0 { "match" } else { "differs" }
         lines.push("{suite:<14} {state:<7} {t.matched} match, {mine.len() - open} deliberate, {open} differ")
+        for x in timed_out {
+            lines.push(x.line())
+        }
         for f in mine {
             let note = if f.covered_by.is_empty() { String("") } else { " (deliberate: {f.covered_by})" }
             lines.push("  [{f.config}] {f.key}: {f.what}{note}")
@@ -2268,7 +2329,7 @@ pub fn run(sessions: String, configs: List<String>, scenarios: LinkedMap<String,
         }
     }
     lines.push("the login, configuration and status suites {if passed { "pass" } else { "fail" }}")
-    return Report { findings: found.findings, counts: found.counts, passed: passed, lines: lines }
+    return Report { findings: found.findings, counts: found.counts, passed: passed, lines: lines, timed_out: found.timed_out }
 }
 
 /// The same scenarios for every configuration.
