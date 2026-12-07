@@ -23,6 +23,7 @@ import server.log.{Entry}
 import world.difficulty.{LocalDifficulty, Moon}
 import world.modes.{Difficulty}
 import world.pos.{BlockPos}
+import world.uuids.{seeded}
 import world.entity_facts.{PEACEFUL, types as type_facts}
 import world.living.{LivingFacts}
 import world.mob.{Making, Mob, Occasion, brain_read, species_named, type_name}
@@ -132,12 +133,42 @@ pub struct LiveMobs {
     pub moon: Moon
     pub halloween: bool
     pub inhabited: List<(i32, i32, i64)> = List<(i32, i32, i64)>()
+    /// The server's last entity ID and what its next entities' randoms are seeded from,
+    /// `level-random-seed` or its own seeds and the time they start from, as the placement began
+    /// (CAL-1303): each entity the placement makes takes the next ID and its seed, in the order
+    /// vanilla's makes them, `EntityType.create`, so a mob's finalized with its own random, the
+    /// one the server gives it as it adds it.
+    pub ids: i32 = 0
+    pub entity_base: i64? = none
+    pub entity_seeds: i64 = 0
+    pub now: u64 = 0
+}
+
+impl LiveMobs {
+    /// The next entity the placement makes: its ID and its random's seed, as the server gives
+    /// them, `entity_seed` (CAL-1303).
+    pub fn next(mut self) -> (i32, i64) {
+        self.ids += 1
+        let (seed, seeds) = seeded(self.entity_base, self.entity_seeds, self.now, self.ids)
+        self.entity_seeds = seeds
+        return (self.ids, seed)
+    }
 }
 
 impl WorldgenMobs {
     /// Structures' mobs made with `lf` and `facts`, finalized at `occasion`.
     pub fn new(lf: own LivingFacts, facts: own MobFacts, occasion: Occasion) -> WorldgenMobs {
         return WorldgenMobs { lf: Shared(lf), facts: Shared(facts), occasion: occasion }
+    }
+
+    // In a placement into the running level, the next entity it makes, its ID and seed, `next`;
+    // none in a chunk's decoration (CAL-1303).
+    fn next_live(mut self) -> (i32, i64)? {
+        let held = self.live.take() else return none
+        var l = held
+        let made = l.next()
+        self.live = some(l)
+        return some(made)
     }
 }
 
@@ -296,6 +327,9 @@ struct GenMaking {
     riders: List<Mob> = List<Mob>()
     next_id: i32 = 1
     seeding: Seeding? = none
+    // In a placement into the running level, the IDs and seeds its entities take, each made the
+    // next (CAL-1303).
+    live: LiveMobs? = none
 }
 
 impl GenMaking {
@@ -310,8 +344,20 @@ impl GenMaking {
 }
 
 impl Making for GenMaking {
+    // Numbered from 1, the mob being 0, its random seeded 0; in a placement into the running
+    // level, the next entity it makes, with its ID and seed, as vanilla's takes its from the
+    // server's as it's made (CAL-1303).
     fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? {
-        var mob = Mob.made(self.lf.value, self.facts.value, species, type_id(type_name(species)), self.next_id, 0, x, y, z)
+        var id = self.next_id
+        var seed = 0i64
+        if let held = self.live.take() {
+            var l = held
+            let (given, drawn) = l.next()
+            id = given
+            seed = drawn
+            self.live = some(l)
+        }
+        var mob = Mob.made(self.lf.value, self.facts.value, species, type_id(type_name(species)), id, seed, x, y, z)
         self.next_id += 1
         mob.spawning_in(self.facts.value, biome)
         return some(mob)
@@ -355,13 +401,17 @@ impl WorldgenMobs {
     // `seeded` gives it back; none in a placement into the running level (CAL-1299).
     fn maker(mut self) -> GenMaking {
         let seeding = if self.live == none { self.seeding.take() } else { none }
-        return GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy(), seeding: seeding }
+        return GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy(), seeding: seeding, live: self.live.take() }
     }
 
-    // What `maker` seeded by, given back.
+    // What `maker` seeded by, and in a placement into the running level the IDs it took, given
+    // back.
     fn seeded(mut self, maker: mut GenMaking) {
         if let s = maker.seeding.take() {
             self.seeding = some(s)
+        }
+        if let l = maker.live.take() {
+            self.live = some(l)
         }
     }
 
@@ -375,7 +425,10 @@ impl WorldgenMobs {
         if not made_on(o.local.base, id) {
             return some(List<Tag>())
         }
-        var mob = Mob.made(self.lf.value, self.facts.value, species, type_id(id), 0, 0, x, y, z)
+        // In a placement into the running level, its ID and seed the next it makes, as vanilla's
+        // `EntityType.create` takes the server's (CAL-1303); else 0.
+        let (made_id, made_seed) = self.next_live() ?? (0, 0i64)
+        var mob = Mob.made(self.lf.value, self.facts.value, species, type_id(id), made_id, made_seed, x, y, z)
         if persistent {
             mob.persistence_required = true
         }
@@ -403,7 +456,10 @@ impl WorldgenMobs {
         // What reading it logs isn't kept: vanilla's `createEntityIgnoreException` reports only
         // what it can't make.
         var lines = List<Entry>()
-        var mob = Mob.loaded(self.lf.value, self.facts.value, type_id(type_name(species)), 0, 0, tag, mut lines) else return none
+        // In a placement into the running level, its ID and seed the next it makes, as
+        // `spawn_from`'s (CAL-1303).
+        let (made_id, made_seed) = self.next_live() ?? (0, 0i64)
+        var mob = Mob.loaded(self.lf.value, self.facts.value, type_id(type_name(species)), made_id, made_seed, tag, mut lines) else return none
         mob.living.snap_to(x, y, z, yaw, pitch)
         var maker = self.maker()
         maker.snapped(mut mob)
@@ -491,6 +547,27 @@ impl StructureMobs for WorldgenMobs {
         return made_on(base, id)
     }
 
+    fn live_numbered(self) -> (i32, i64)? {
+        let l = self.live.copy() else return none
+        return some((l.ids, l.entity_seeds))
+    }
+
+    // It and what rides it, in its `Passengers`, each the next (CAL-1303).
+    fn count_live(mut self, tag: Tag) {
+        if self.live == none {
+            return
+        }
+        _ = self.next_live()
+        let Tag.Compound(m) = tag else return
+        if let found = m.find("Passengers") {
+            if let Tag.List(riders) = found {
+                for r in riders {
+                    self.count_live(r.copy())
+                }
+            }
+        }
+    }
+
     fn spawn(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
         let o = self.gen_occasion(noise)
         let moon = self.moon_in(noise)
@@ -538,11 +615,11 @@ fn saved_with(mob: Mob, maker: GenMaking, live: bool, keeps: bool) -> List<Tag> 
             ids.push(m.living.body.id)
         }
         for m in maker.made {
-            out.push(live_group(saved_of(m, live), m, ids, out.len()))
+            out.push(live_group(saved_of(m, live), m, ids, out.len(), mob.living.body.id))
         }
-        out.push(live_group(saved_of(mob, live), mob, ids, out.len()))
+        out.push(live_group(saved_of(mob, live), mob, ids, out.len(), mob.living.body.id))
         for m in maker.riders {
-            out.push(live_group(saved_of(m, live), m, ids, out.len()))
+            out.push(live_group(saved_of(m, live), m, ids, out.len(), mob.living.body.id))
         }
         return out
     }
@@ -612,9 +689,10 @@ pub const LIVE_PASSENGERS: str = "calcite:live_passengers"
 
 // The saved `saved` of `m`, the `at`th of a mob and what its finalizing made with it, whose IDs as
 // they were made are `ids`, marked as one of them where there's more than one (CAL-1301): the
-// first with how many there are, each with when it was made, and what any of them ride with where
-// among them its riders are.
-fn live_group(saved: own Tag, m: Mob, ids: List<i32>, at: usize) -> Tag {
+// first with how many there are, each with when it was made, the mob, `first`, 0, and what any of
+// them ride with where among them its riders are. Each's ID is the next made after the mob's, as
+// it was made in a placement into the running level (CAL-1303).
+fn live_group(saved: own Tag, m: Mob, ids: List<i32>, at: usize, first: i32) -> Tag {
     if ids.len() < 2 {
         return saved
     }
@@ -623,7 +701,7 @@ fn live_group(saved: own Tag, m: Mob, ids: List<i32>, at: usize) -> Tag {
     if at == 0 {
         data.insert(String(LIVE_GROUP), Tag.Int(i32.wrap(ids.len())))
     }
-    data.insert(String(LIVE_MADE), Tag.Int(m.living.body.id))
+    data.insert(String(LIVE_MADE), Tag.Int(m.living.body.id - first))
     var seated = List<i32>()
     for p in m.living.body.passengers {
         for i in 0..ids.len() {
@@ -641,18 +719,24 @@ fn live_group(saved: own Tag, m: Mob, ids: List<i32>, at: usize) -> Tag {
 // A mob saved whole; in a placement into the running level, with its values that changed but are
 // back as they were defined under `CHANGED_AS_DEFINED`. Vanilla's mob is the one it made, so they
 // go out with its first changes, as a village cat's variant does that its template's data set
-// and its finalizing set back to the default (CAL-575).
+// and its finalizing set back to the default (CAL-575). And there, its own random as its
+// finalizing left it, under `LIVE_RANDOM`, for the server to give the mob it adds, as vanilla's
+// mob goes on with the random it was finalized with (CAL-1303).
 fn saved_of(mob: Mob, live: bool) -> Tag {
     let saved = mob.saved()
     if not live {
         return saved
     }
-    let ids = mob.living.data.changed_as_defined()
-    if ids.is_empty() {
-        return saved
-    }
     let Tag.Compound(m) = saved else return saved
     var data = m.copy()
-    data.insert(String(CHANGED_AS_DEFINED), Tag.IntArray(ids))
+    let ids = mob.living.data.changed_as_defined()
+    if not ids.is_empty() {
+        data.insert(String(CHANGED_AS_DEFINED), Tag.IntArray(ids))
+    }
+    data.insert(String(LIVE_RANDOM), Tag.Long(mob.living.body.random.raw_seed()))
     return Tag.Compound(data)
 }
+
+/// Where a placement into the running level keeps a mob's own random as its finalizing left it,
+/// its `LegacyRandomSource`'s raw seed, which the server gives the mob it reads (CAL-1303).
+pub const LIVE_RANDOM: str = "calcite:live_random"
