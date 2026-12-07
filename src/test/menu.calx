@@ -238,6 +238,7 @@ pub fn main() {
     check("{curses_cost(0)} {curses_cost(2)} {curses_cost(31)} {curses_cost(32)} {curses_cost(40)}", "0 3 2147483647 2147483647 2147483647", "a grindstone's cost for curses")
     swapped_out(items, who)
     bundle_selections(items, who)
+    bundle_strict(items, who)
     empties(items)
     colored_names()
     colored_matches(items)
@@ -300,7 +301,66 @@ fn colored_matches(items: ItemCodecs) {
 // puts its dirt down on a right click on nothing; picked up with a left click, which selects
 // nothing, it gives its stone; and its selection, kept in the inventory, is there as the menu
 // closes, and as a container's menu, where the player's slots are others, opens and closes.
+// A bundle holding a stack that isn't valid, 99 stone, as `ItemStack.CODEC` reads one from a
+// block entity's NBT (CAL-1243): each click and selection makes its contents strictly,
+// `asMutable`, the stone warned of and held as `ItemStack.EMPTY`, and writing them back,
+// `toImmutable`, fails while it's still there, `Stack must be non-empty`, after what the click
+// did. A left click on it with nothing carried fails as it would select nothing; a right click
+// with it carried on an empty slot takes the empty stack out first and puts nothing there, which
+// writes back; with the dirt first it puts the dirt there and then fails, the bundle as it was;
+// and selecting one of its items fails, nothing changed.
+fn bundle_strict(items: ItemCodecs, who: Clicker) {
+    let stone_first = "\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:stone\",count:99\},\{id:\"minecraft:dirt\",count:2\}]\}\}"
+    let dirt_first = "\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:dirt\",count:2\},\{id:\"minecraft:stone\",count:99\}]\}\}"
+    let warned = "Can't create item stack with properties "
+    let error = ", error: Item stack with stack size of 99 was larger than maximum: 64"
+    var s = Slots { inv: Inventory.empty() }
+    var menu = Menu()
+    var fx = List<Effect>()
+    s.inv.set_menu_slot(9, stack(stone_first))
+    check("{menu.click(mut s, items, who, 9, 0, PICKUP, mut fx)}", "false", "a left click on it with nothing carried")
+    check("{shown(s.inv.menu_slot(9)) == shown(stack(stone_first))}", "true", "the bundle as it was")
+    check(shown(menu.carried), "-", "nothing picked up")
+    var said = String()
+    for e in fx {
+        if let Effect.Warned(w) = e {
+            said = w.copy()
+        }
+    }
+    if not said.starts_with(warned) or not said.ends_with(error) {
+        panic("the stone warned of: {said}")
+    }
+
+    // Carried, its right click on an empty slot takes the empty stack out and puts nothing there.
+    fx = List<Effect>()
+    s.inv.set_menu_slot(9, none)
+    menu.carried = stack(stone_first)
+    check("{menu.click(mut s, items, who, 20, 1, PICKUP, mut fx)}", "true", "a right click with it carried")
+    check(shown(s.inv.menu_slot(20)), "-", "nothing put down")
+    check(shown(menu.carried), "\{components:\{\"minecraft:bundle_contents\":[\{count:2,id:\"minecraft:dirt\"\}]\},count:1,id:\"minecraft:bundle\"\}", "the bundle left with its dirt")
+
+    // With the dirt first, the dirt's put down, and the bundle can't be written back.
+    fx = List<Effect>()
+    menu.carried = stack(dirt_first)
+    check("{menu.click(mut s, items, who, 20, 1, PICKUP, mut fx)}", "false", "a right click with the dirt first")
+    check(shown(s.inv.menu_slot(20)), "\{count:2,id:\"minecraft:dirt\"\}", "the dirt put down")
+    check("{shown(menu.carried) == shown(stack(dirt_first))}", "true", "the bundle as it was, carried")
+
+    // Selecting one of its items fails, nothing changed.
+    menu.carried = none
+    s.inv.set_menu_slot(10, stack(stone_first))
+    var selected = List<String>()
+    let thrown = match select_bundle_item(mut s, 10, 1, items, mut selected) {
+        ok(_) => String("selected"),
+        err(e) => e,
+    }
+    check(thrown, "java.lang.IllegalStateException: Stack must be non-empty", "selecting one")
+    check("{selected.len()} {bundle_pick(s, 10)}", "1 -1", "warned once, none selected")
+    println("bundle strict: an invalid stack in a bundle warned of, and the write back failing as vanilla's")
+}
+
 fn bundle_selections(items: ItemCodecs, who: Clicker) {
+    var quiet_bundle = List<String>()
     let bundle = "\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:stone\",count:4\},\{id:\"minecraft:dirt\",count:2\}]\}\}"
     let dirt = "\{count:2,id:\"minecraft:dirt\"\}"
     let stone = "\{count:4,id:\"minecraft:stone\"\}"
@@ -308,7 +368,7 @@ fn bundle_selections(items: ItemCodecs, who: Clicker) {
     var menu = Menu()
     var fx = List<Effect>()
     s.inv.set_menu_slot(9, stack(bundle))
-    _ = select_bundle_item(mut s, 9, 1, items)
+    _ = select_bundle_item(mut s, 9, 1, items, mut quiet_bundle)!
     check("{bundle_pick(s, 9)}", "1", "the dirt selected")
     _ = menu.click(mut s, items, who, 9, 0, SWAP, mut fx)
     check("{bundle_pick(s, 9)} {bundle_pick(s, 36)}", "-1 1", "swapped into the hotbar")
@@ -322,7 +382,7 @@ fn bundle_selections(items: ItemCodecs, who: Clicker) {
     // Cloned in creative, the clone keeps its selection.
     let creative = Clicker { infinite: true, creative: true, selected: 0 }
     s.inv.set_menu_slot(10, stack(bundle))
-    _ = select_bundle_item(mut s, 10, 1, items)
+    _ = select_bundle_item(mut s, 10, 1, items, mut quiet_bundle)!
     _ = menu.click(mut s, items, creative, 10, 2, CLONE, mut fx)
     _ = menu.click(mut s, items, creative, 20, 1, PICKUP, mut fx)
     check(shown(s.inv.menu_slot(20)), dirt, "the clone's selected item put down")
@@ -339,7 +399,7 @@ fn bundle_selections(items: ItemCodecs, who: Clicker) {
     // Kept in the inventory as its menu closes, and through a chest's menu, where the
     // inventory's slot 12 is the menu's 30.
     s.inv.set_menu_slot(12, stack(bundle))
-    _ = select_bundle_item(mut s, 12, 1, items)
+    _ = select_bundle_item(mut s, 12, 1, items, mut quiet_bundle)!
     menu.close(mut s, items, who, mut fx)
     check("{s.inv.bundle_pick(12)}", "1", "kept as the menu closes")
     var chest = Slots { inv: s.inv.copy(), container: empty_slots(27), kind: CHEST_MENU }
@@ -368,7 +428,7 @@ fn bundle_selections(items: ItemCodecs, who: Clicker) {
     // Thrown out of its slot, the stack the item's made of keeps its selection marked, which
     // the item keeps, `bundle_unmarked`, till it's picked up (CAL-792).
     s.inv.set_menu_slot(13, stack(bundle))
-    _ = select_bundle_item(mut s, 13, 1, items)
+    _ = select_bundle_item(mut s, 13, 1, items, mut quiet_bundle)!
     var thrown_fx = List<Effect>()
     _ = menu.click(mut s, items, who, 13, 0, THROW, mut thrown_fx)
     var thrown_pick = String("none")
@@ -383,8 +443,8 @@ fn bundle_selections(items: ItemCodecs, who: Clicker) {
     // carries, cloned in creative, as a close or leaving drops it (CAL-792).
     s.inv.set_menu_slot(14, stack(bundle))
     s.inv.set_menu_slot(36, stack(bundle))
-    _ = select_bundle_item(mut s, 14, 1, items)
-    _ = select_bundle_item(mut s, 36, 0, items)
+    _ = select_bundle_item(mut s, 14, 1, items, mut quiet_bundle)!
+    _ = select_bundle_item(mut s, 36, 0, items, mut quiet_bundle)!
     check("{s.inv.item_pick(14)} {s.inv.item_pick(0)} {s.inv.item_pick(1)} {s.inv.equipment_pick(1)}", "1 0 -1 -1", "the items' selections")
     var carried_fx = List<Effect>()
     _ = menu.click(mut s, items, creative, 14, 2, CLONE, mut carried_fx)
