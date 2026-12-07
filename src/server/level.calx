@@ -63,7 +63,7 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
@@ -167,7 +167,7 @@ import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, Te
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
 import worldgen.region.{Placing, RegionChunk}
-import worldgen.scheduler.{Generator, Saved}
+import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, direction_property}
 import worldgen.temperature.{Temperatures}
@@ -901,6 +901,9 @@ pub struct Level {
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
     init_replayed: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The blocks decorations set in full chunks through an imposter before the level held them,
+    // by chunk, each set as its chunk comes (CAL-1185).
+    sets_waiting: OpenHashMap<i64, List<(BlockPos, u32)>> = OpenHashMap<i64, List<(BlockPos, u32)>>()
     // The far chunks read for players, and how many each player has being read.
     far: OpenHashMap<i64, Far> = OpenHashMap<i64, Far>()
     far_loads: OpenHashMap<i32, i32> = OpenHashMap<i32, i32>()
@@ -9829,14 +9832,19 @@ impl Level {
     // else, no client told, no light worked out, nothing updated, and the chunk not marked
     // unsaved, so where nothing else changes it, it isn't saved with the block.
     fn set_in_section(mut self, x: i32, y: i32, z: i32, state: u32) {
-        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
-            return
-        }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        if not self.full(pos) or self.table == none {
+        if not self.full(pos) {
             return
         }
-        let k = pos.pack()
+        self.set_section_block(pos.pack(), x, y, z, state)
+    }
+
+    // The block set in the section of the chunk at `k` alone, as `LevelChunkSection.setBlockState`
+    // sets it, the chunk's own copy made where it hasn't one: nothing else told.
+    fn set_section_block(mut self, k: i64, x: i32, y: i32, z: i32, state: u32) {
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 or self.table == none {
+            return
+        }
         if not self.made_live(k) {
             return
         }
@@ -9844,6 +9852,44 @@ impl Level {
         _ = self.columns.live[k].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         _ = self.packets.remove(k)
+    }
+
+    /// Sets each block a decoration set through a `BulkSectionAccess` in a full chunk it read
+    /// through an imposter, `sets`, in its order, as vanilla's ore sets it in the live chunk's own
+    /// section, `ImposterProtoChunk.getSection` giving the wrapped chunk's (CAL-1185): in the
+    /// section alone, its light, heightmaps and points of interest as they were, nothing told.
+    /// A chunk whose body hasn't come has them set as it comes, as vanilla's holder has the
+    /// chunk read from its save by then.
+    pub fn generated_sets(mut self, sets: List<(BlockPos, u32)>) {
+        for (at, state) in sets {
+            let k = at.chunk().pack()
+            if self.holds_body(k) {
+                self.set_section_block(k, at.x, at.y, at.z, state)
+                continue
+            }
+            if not self.sets_waiting.contains(k) {
+                self.sets_waiting.insert(k, List<(BlockPos, u32)>())
+            }
+            self.sets_waiting[k].push((at, state))
+        }
+    }
+
+    // Whether the level holds the body of the chunk at `k`, as read or made.
+    fn holds_body(self, k: i64) -> bool {
+        let held = self.columns.slots.find(k) else return false
+        return match held {
+            Body.Saved(_) => true,
+            _ => false,
+        }
+    }
+
+    // The blocks a decoration set in the chunk at `k` before its body came, set now it has
+    // (CAL-1185).
+    fn set_waiting(mut self, k: i64) {
+        let waiting = self.sets_waiting.remove(k) else return
+        for (at, state) in waiting {
+            self.set_section_block(k, at.x, at.y, at.z, state)
+        }
     }
 
     /// Asks the generator's thread for the nearest of the structures `wanted` is for, as
@@ -10216,6 +10262,7 @@ impl Level {
             self.marked_unsaved(k)
         }
         self.columns.put(k, Body.Saved(saved))
+        self.set_waiting(k)
         self.wait_to_promote(k, waiting)
         self.full_maybe.push(k)
         // Lit already as it was held, its mobs spawn now, as light won't say it's lit again.
@@ -10330,10 +10377,17 @@ impl Level {
         var saved = Saved.Full
         var starts: Tag? = none
         var old: OldChunk? = none
+        // A full one's save read whole, for a read of it to find, as the recording's generator
+        // read it, which it recorded as a look too (CAL-1185).
+        var whole: WholeChunk? = none
         if let context = self.context {
             match read {
                 ChunkRead.Stored(s) => {
                     let (found, own_starts, own_old) = saved_of(context, pos, s)
+                    match found {
+                        Saved.Full => whole = whole_of(context, pos, s),
+                        _ => {},
+                    }
                     saved = found
                     starts = own_starts
                     old = own_old
@@ -10349,6 +10403,9 @@ impl Level {
         var g = self.generator.take() else return
         for e in g.give_with(pos.x, pos.z, saved, starts, old) {
             self.lines.push(e.copy().on(gen_thread()))
+        }
+        if let w = whole {
+            g.give_whole(pos.x, pos.z, w)
         }
         self.generator = some(g)
     }
@@ -11664,6 +11721,7 @@ impl Level {
                 }
                 if not self.lighting {
                     self.columns.put(k, Body.Saved(saved))
+                    self.set_waiting(k)
                     self.wait_to_promote(k, waiting)
                     return
                 }
@@ -11675,6 +11733,7 @@ impl Level {
                 let shape = LightBody.Saved(saved.chunk.copy(), sources)
                 let lighted = saved.lighted
                 self.columns.put(k, Body.Saved(saved))
+                self.set_waiting(k)
                 self.wait_to_promote(k, waiting)
                 self.came(k, shape, sky, block, lighted)
             },

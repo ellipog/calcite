@@ -27,16 +27,18 @@
 /// need then is worked out from it. A chunk saved with its terrain has what was saved read as its
 /// terrain, and is decorated. One saved with its features too is read the same way and isn't
 /// decorated again, and it's finished once the nine around it are decorated, as vanilla's still
-/// takes what its neighbours' features put in it. A full chunk's decoration needs a look at the
-/// eight around it: where each is saved decorated or full, and one at least decorated, as around
-/// every full chunk vanilla saves, they have what its features put in them, so it isn't
-/// decorated again. Any other full chunk, as one Calcite finished has, whose neighbours it
-/// doesn't save, is made again from nothing, as before, so the chunks beside it come to what
-/// they came to when it was made. A chunk saved with its terrain is decorated before the chunks
-/// 2 or less from it that aren't, whatever their ranks, as vanilla goes on from it before it
-/// makes the chunks past it; so a decoration needs a look at each chunk 2 or less from it too.
-/// A world with no chunk saved part-way, as every world Calcite made is, is decorated in the
-/// order it was.
+/// takes what its neighbours' features put in it. A full chunk is never decorated again, nor its
+/// terrain made: a chunk generated beside one reads it through a read-only imposter, as vanilla's
+/// `ImposterProtoChunk` wraps the `LevelChunk` (CAL-1185). Its save is read whole for that, a
+/// `READ` the caller answers with `read_whole` as it answers a look: its blocks, final
+/// heightmaps, block entities and biomes as saved. No block set in it is kept, so the chunk
+/// beside it gets none of its features; but an ore's, set through a `BulkSectionAccess`, goes
+/// into its sections, which the imposter takes from the wrapped chunk, and the decoration hands
+/// it back, `decoration_sets`, for the server to set in its own, as vanilla's goes into the live
+/// chunk. A chunk saved with its terrain is decorated before the chunks 2 or less from it that
+/// aren't, whatever their ranks, as vanilla goes on from it before it makes the chunks past it;
+/// so a decoration needs a look at each chunk 2 or less from it too. A world with no chunk saved
+/// part-way, as every world Calcite made is, is decorated in the order it was.
 ///
 /// `Generator` does the jobs one at a time on the thread it's on, as a check of the threads' and
 /// for what wants a chunk at once.
@@ -65,14 +67,16 @@ import worldgen.template.{Template, TemplateAsk}
 import pack.data.{Data}
 
 // The kinds of node, most urgent first: the workers' jobs, then a chunk's look at what's saved
-// of it, which is the caller's (D334).
+// of it, which is the caller's (D334), then a full chunk's save read whole, the caller's too
+// (CAL-1185).
 const FINISH: i64 = 0
 const DECORATE: i64 = 1
 const TERRAIN: i64 = 2
 const BIOMES: i64 = 3
 const STARTS: i64 = 4
 const PEEK: i64 = 5
-const KINDS: usize = 6
+const READ: i64 = 6
+const KINDS: usize = 7
 const JOBS: usize = 5
 
 // What a look found saved of a chunk (D334).
@@ -107,6 +111,15 @@ pub struct Retro {
 
 // What's saved of a chunk made again below zero.
 const SAVED_RETROGEN: u8 = 4
+
+/// A full chunk's save read whole, for the chunks generated beside it to read through, as
+/// vanilla's `ImposterProtoChunk` reads the `LevelChunk` it wraps (CAL-1185): what was saved, and
+/// its biomes as the generator keeps a chunk's, a section at a time from the bottom, `x`, then
+/// `y`, then `z`.
+pub struct WholeChunk {
+    pub data: ChunkData
+    pub biomes: List<i32>
+}
 
 // What a node is doing.
 const WAITING: u8 = 0
@@ -174,6 +187,10 @@ pub struct Scheduler {
     // its terrain goes out to be read (D334).
     seeds: Map<i64, u8>
     saved: Map<i64, ChunkData>
+    // Each full chunk's save read whole, till its terrain goes out to be read from it, and its
+    // biomes as saved, which are its own in place of those made fresh (CAL-1185).
+    wholes: Map<i64, WholeChunk> = Map<i64, WholeChunk>()
+    full_biomes: Map<i64, List<i32>> = Map<i64, List<i32>>()
     /// The chunks this run parked with their terrain alone (CAL-114), whose decorations go by
     /// rank as they would have had they been kept, not first as a save's do.
     pub own_terrain: Map<i64, bool> = Map<i64, bool>()
@@ -236,6 +253,9 @@ pub struct Scheduler {
     /// The blocks each of `decorations` set whose points of interest changed, in its order, for
     /// the server to add or take out (CAL-960).
     pub decoration_pois: List<List<PoiChange>> = List<List<PoiChange>>()
+    /// The blocks each of `decorations` set through a `BulkSectionAccess` in the full chunks it
+    /// read through an imposter, in its order, for the server to set in its own (CAL-1185).
+    pub decoration_sets: List<List<(i32, i32, i32, u32)>> = List<List<(i32, i32, i32, u32)>>()
     // The chunks the server holds decorated short of full, as vanilla's level-34 holder takes its
     // chunk to `INITIALIZE_LIGHT` and no further (CAL-901), and those of them to hand back as they
     // are now: each once it's decorated, and again as each decoration beside it changes it.
@@ -682,7 +702,7 @@ impl Scheduler {
 
     /// Whether it keeps anything but what its ring searches found: jobs to do, or what jobs made.
     pub fn holds_any(self) -> bool {
-        return not self.nodes.is_empty() or not self.protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty()
+        return not self.nodes.is_empty() or not self.protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty() or not self.wholes.is_empty()
     }
 
     /// How many of each thing it keeps, for a look at what's using memory: nodes, starts,
@@ -823,6 +843,50 @@ impl Scheduler {
             return some((x_of(n), z_of(n)))
         }
         return none
+    }
+
+    /// The next full chunk whose save to read whole, which the caller reads and hands to
+    /// `read_whole` (CAL-1185), or none if no read is waiting. Only a full chunk a chunk generated
+    /// beside it reads through is, as the chunks a look finds full are most of a world.
+    pub fn next_read(mut self) -> (i32, i32)? {
+        let q = usize.wrap(READ)
+        while let n = self.queues[q].pop_first() {
+            if not self.nodes.contains(n) or self.nodes[n].state != READY {
+                continue
+            }
+            self.nodes[n].state = RUNNING
+            return some((x_of(n), z_of(n)))
+        }
+        return none
+    }
+
+    /// Takes in the save of the full chunk at `x`, `z` read whole, as `next_read` asked, or none
+    /// where it couldn't be read so, as where it's gone or isn't full any more (CAL-1185): its
+    /// terrain is read from it, read-only, and its biomes are as saved, as an imposter's
+    /// `getNoiseBiome` reads the chunk it wraps.
+    pub fn read_whole(mut self, x: i32, z: i32, whole: own WholeChunk?) {
+        let key = chunk_key(x, z)
+        let n = node(READ, x, z)
+        if not self.nodes.contains(n) or self.nodes[n].state == DONE {
+            return
+        }
+        if let w = whole {
+            let quarts = usize.wrap(self.level_height / 16) * 64
+            if w.biomes.len() == quarts {
+                self.full_biomes.insert(key, w.biomes.copy())
+                if self.biomes.contains(key) {
+                    self.biomes.insert(key, w.biomes.copy())
+                }
+            }
+            self.wholes.insert(key, w)
+        }
+        self.complete(n)
+    }
+
+    /// Whether a look found the chunk at `x`, `z` full, so it's read through, never made, and
+    /// what finishing it makes of its save is never saved over it (CAL-1185).
+    pub fn saved_full(self, x: i32, z: i32) -> bool {
+        return self.seeds.get(chunk_key(x, z)) == some(SAVED_FULL)
     }
 
     /// Takes in what's saved of the chunk at `x`, `z`, as a look found it (D334). What's known of
@@ -1133,9 +1197,12 @@ impl Scheduler {
                     for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
                         let key = chunk_key(x, z)
                         let fresh = rest.remove(0)
+                        // A full chunk read whole has the biomes it saved (CAL-1185).
+                        if self.full_biomes.contains(key) {
+                            self.biomes.insert(key, self.full_biomes[key].copy())
                         // An old chunk at `minecraft:biomes` or after has the biomes it saved,
                         // from before 26.3's generator (CAL-502).
-                        if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
+                        } else if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
                             self.biomes.insert(key, self.olds[key].biomes.copy())
                         } else if self.retros.contains(key) and self.olds.contains(key) and self.olds[key].biomes.len() == fresh.len() {
                             let kept = self.retro_biomes(fresh, self.olds[key].biomes)
@@ -1155,7 +1222,7 @@ impl Scheduler {
                 self.let_go_of_biomes(x, z)
             },
             Made.Decorated(job, problems) => {
-                let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, .. } = job
+                let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, sets: sets, .. } = job
                 // Its references, which its finishing saves, if it's to be finished (D288).
                 if self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(chunk_key(x, z)) {
                     self.refs.insert(chunk_key(x, z), refs)
@@ -1171,6 +1238,7 @@ impl Scheduler {
                 if self.by_asking {
                     self.decorations.push((x, z))
                     self.decoration_pois.push(pois)
+                    self.decoration_sets.push(sets)
                 }
                 self.done(node(DECORATE, x, z))
                 // Each wanted decorated that it changed, or that it decorated, is handed back as
@@ -1283,36 +1351,29 @@ impl Scheduler {
     }
 
     // Whether the node, with what it needs done, has no job to do (D334): the decoration of a
-    // chunk saved decorated, or of a full one decorated already, as `beside_decorated` says.
+    // chunk saved decorated or full. A full one is never decorated again, whatever's saved about
+    // it, as vanilla's `ImposterProtoChunk` drops what a decoration writes into it (CAL-1185).
     fn nothing_to_do(self, n: i64) -> bool {
         if kind_of(n) != DECORATE {
             return false
         }
         let seed = self.seeds.get(chunk_key(x_of(n), z_of(n))) ?? SAVED_NOTHING
-        return seed == SAVED_DECORATED or (seed == SAVED_FULL and self.beside_decorated(x_of(n), z_of(n)) == some(true))
+        return seed == SAVED_DECORATED or seed == SAVED_FULL
     }
 
-    // Whether the full chunk at `x`, `z` is decorated already, for what's saved around it: each of
-    // the eight around it saved decorated or full, and one at least decorated, as around each
-    // full chunk vanilla saves, whose neighbours have what its features put in them (D334). Not,
-    // where one isn't saved, as around a chunk Calcite finished. `none` while it can't be told,
-    // as one of the eight hasn't been looked at.
-    fn beside_decorated(self, x: i32, z: i32) -> bool? {
-        var decorated = false
+    // Which of the chunk at `x`, `z` and the eight around it, from the lower corner, `x` fastest,
+    // are full, so read through an imposter, none where none is (CAL-1185).
+    fn imposters_around(self, x: i32, z: i32) -> List<bool> {
+        var out = List<bool>()
+        var any = false
         for dz in -1..2 {
             for dx in -1..2 {
-                if dx == 0 and dz == 0 {
-                    continue
-                }
-                let seed = self.seeds.get(chunk_key(x + dx, z + dz)) else return none
-                if seed == SAVED_DECORATED {
-                    decorated = true
-                } else if seed != SAVED_FULL {
-                    return some(false)
-                }
+                let full = self.seeds.get(chunk_key(x + dx, z + dz)) == some(SAVED_FULL)
+                any = any or full
+                out.push(full)
             }
         }
-        return some(decorated)
+        return if any { out } else { List<bool>() }
     }
 
     // The node is done: each that waits for it needs one fewer, and what it needs is worked out
@@ -1387,16 +1448,27 @@ impl Scheduler {
                 let refs = self.refs_of(x, z)
                 let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
                 let blend = self.blender_at(x, z)
-                return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, retro: data, upgrading: spawn })
+                return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, retro: data, upgrading: spawn, imposters: self.imposters_around(x, z) })
             }
             // One whose terrain was saved is read from what was (D334).
             if let data = self.saved.remove(chunk_key(x, z)) {
                 return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<List<i32>>(), saved: some(data) })
             }
+            // A full one's is its save read whole, read-only, or, where that couldn't be read,
+            // made, read-only (CAL-1185).
+            if self.seeds.get(chunk_key(x, z)) == some(SAVED_FULL) {
+                if let w = self.wholes.remove(chunk_key(x, z)) {
+                    return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<List<i32>>(), saved: some(w.data), imposter: true })
+                }
+                let refs = self.refs_of(x, z)
+                let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
+                let blend = self.blender_at(x, z)
+                return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, adjusted: self.decorated, imposter: true, imposters: self.imposters_around(x, z) })
+            }
             let refs = self.refs_of(x, z)
             let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
             let blend = self.blender_at(x, z)
-            return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, adjusted: self.decorated })
+            return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, adjusted: self.decorated, imposters: self.imposters_around(x, z) })
         }
         if kind == DECORATE {
             var chunks = List<RegionChunk>()
@@ -1424,9 +1496,9 @@ impl Scheduler {
             return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time.copy(), border: border, below_zero: below_zero })
         }
         // Finishing: everything 1 or less from it is decorated, so nothing reads its terrain
-        // again, nor its biomes, but for the terrain of a full chunk beside it decorated with no
-        // terrain made, as those around it were full or decorated, which a decoration of a chunk
-        // beside that one, not saved, makes again (CAL-476).
+        // again, nor its biomes, but for the terrain of a full chunk beside it, never decorated
+        // again and read through only once a chunk beside it is decorated, whose fallback, where
+        // its save can't be read, is made from the biomes about it (CAL-476, CAL-1185).
         let key = chunk_key(x, z)
         let made = self.protos.remove(key) else panic("chunk {x}, {z} has no terrain to finish")
         let biomes = if self.terrain_to_come(x, z) {
@@ -1443,9 +1515,10 @@ impl Scheduler {
     }
 
     // The nodes the node needs, as far as what's been looked at says (D334): a chunk's terrain
-    // and its decoration first need a look at what's saved of it, and a full chunk's decoration a
-    // look at the eight around it. What's known only grows, so what a node needs only does, and
-    // it's worked out again once all it needed is done.
+    // and its decoration first need a look at what's saved of it; a full chunk's terrain its save
+    // read whole, and a terrain made the saves of the full ones beside it read whole (CAL-1185).
+    // What's known only grows, so what a node needs only does, and it's worked out again once all
+    // it needed is done.
     fn needs(self, n: i64) -> List<i64> {
         let kind = kind_of(n)
         let x = x_of(n)
@@ -1473,8 +1546,32 @@ impl Scheduler {
         }
         if kind == TERRAIN {
             out.push(node(PEEK, x, z))
-            if not self.seeds.contains(chunk_key(x, z)) {
-                return out
+            let seed = self.seeds.get(chunk_key(x, z)) else return out
+            if seed == SAVED_FULL {
+                // A full chunk's is its save read whole, read-only (CAL-1185).
+                out.push(node(READ, x, z))
+            } else if seed == SAVED_NOTHING or seed == SAVED_RETROGEN {
+                // One made here reads the biomes of the full ones about it as saved, and knows
+                // them for the biomes its surface may meet, so it needs their saves read whole,
+                // once it's known which they are (CAL-1185).
+                var known = true
+                for dz in -1..2 {
+                    for dx in -1..2 {
+                        if dx != 0 or dz != 0 {
+                            out.push(node(PEEK, x + dx, z + dz))
+                            known = known and self.seeds.contains(chunk_key(x + dx, z + dz))
+                        }
+                    }
+                }
+                if known {
+                    for dz in -1..2 {
+                        for dx in -1..2 {
+                            if self.seeds.get(chunk_key(x + dx, z + dz)) == some(SAVED_FULL) {
+                                out.push(node(READ, x + dx, z + dz))
+                            }
+                        }
+                    }
+                }
             }
             // The starts within 8, and the biomes 1 or less away, by block, which a terrain read
             // from a save needs too: its references are made from the starts, and the
@@ -1497,6 +1594,10 @@ impl Scheduler {
                 out.push(node(TERRAIN, x, z))
                 return out
             }
+            if seed == SAVED_FULL {
+                // Never decorated again (CAL-1185).
+                return out
+            }
             // A look at each chunk 2 or less from it, which says whether a full one is decorated
             // already, and which of the decorations there go first.
             var known = true
@@ -1506,12 +1607,6 @@ impl Scheduler {
                         out.push(node(PEEK, x + dx, z + dz))
                         known = known and self.seeds.contains(chunk_key(x + dx, z + dz))
                     }
-                }
-            }
-            if seed == SAVED_FULL {
-                match self.beside_decorated(x, z) {
-                    some(false) => {},
-                    _ => return out,
                 }
             }
             if not known {
@@ -1809,6 +1904,8 @@ pub struct Generator {
     given: Map<i64, Saved>
     given_starts: Map<i64, Tag> = Map<i64, Tag>()
     given_olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
+    // Each full chunk's save read whole, as `give_whole` has it, for a read to find (CAL-1185).
+    given_wholes: Map<i64, WholeChunk> = Map<i64, WholeChunk>()
     // In a replay, the decorations the recording's generator did, in its order, not yet done
     // here (CAL-903).
     scripted: Deque<(i32, i32)> = Deque<(i32, i32)>()
@@ -1861,6 +1958,12 @@ impl Generator {
             self.given_olds.insert(chunk_key(x, z), o)
         }
         return lines
+    }
+
+    /// Has a read of the full chunk at `x`, `z`'s save whole find `whole`, as the recording's
+    /// generator read it (CAL-1185).
+    pub fn give_whole(mut self, x: i32, z: i32, whole: own WholeChunk) {
+        self.given_wholes.insert(chunk_key(x, z), whole)
     }
 
     /// The decoration of the chunk at `x`, `z` the recording's generator did next, which this one,
@@ -1960,6 +2063,11 @@ impl Generator {
                 self.s.peeked_with(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)))
                 continue
             }
+            if let at = self.s.next_read() {
+                let (rx, rz) = at
+                self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
+                continue
+            }
             let job = self.s.next() else return none
             self.s.take(self.worker.run(job))
         }
@@ -1989,6 +2097,11 @@ impl Generator {
             if let at = self.s.next_peek() {
                 let (px, pz) = at
                 self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
+                continue
+            }
+            if let at = self.s.next_read() {
+                let (rx, rz) = at
+                self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                 continue
             }
             if let job = self.s.next() {
@@ -2027,6 +2140,11 @@ impl Generator {
                 if let at = self.s.next_peek() {
                     let (px, pz) = at
                     self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
+                    continue
+                }
+                if let at = self.s.next_read() {
+                    let (rx, rz) = at
+                    self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                     continue
                 }
                 let job = self.s.next() else {

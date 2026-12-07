@@ -66,14 +66,14 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
-import worldgen.blending.{OldChunk, old_chunk_of}
+import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
-import worldgen.scheduler.{Retro, Saved, Scheduler}
+import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -313,8 +313,11 @@ pub enum Done {
     /// The chunk the generator decorated next, as it decorates a running server's chunks in the
     /// order they're asked for, which the server records for a replay's generator to decorate in
     /// the same order (CAL-903); with the blocks it set whose points of interest changed, in
-    /// its order, for the server to add or take out, `updatePOIOnBlockStateChange` (CAL-960).
-    Decorated(ChunkPos, List<PoiChange>)
+    /// its order, for the server to add or take out, `updatePOIOnBlockStateChange` (CAL-960); and
+    /// the blocks it set through a `BulkSectionAccess` in the full chunks it read through an
+    /// imposter, for the server to set in its own, as vanilla sets them in the live chunk
+    /// (CAL-1185).
+    Decorated(ChunkPos, List<PoiChange>, List<(i32, i32, i32, u32)>)
     /// The chunk the server holds decorated and no further as a decoration beside it changed it,
     /// which takes the place of what it holds (CAL-901).
     Redecorated(ChunkPos, SavedChunk)
@@ -1031,6 +1034,9 @@ enum Ask {
     Chunk(ChunkPos)
     Presence(ChunkPos)
     Peek(ChunkPos)
+    /// A full chunk's save read whole for the generator's thread, read through as the chunks
+    /// beside it generate, its newest save written first (CAL-1185).
+    Whole(ChunkPos)
     Write(ChunkPos, List<u8>)
     Save(ChunkPos, Whole, LightData?)
     Park(ChunkPos, Parked)
@@ -1085,6 +1091,7 @@ enum Work {
     Read(ChunkPos, List<Entry>, ChunkRead)
     Save(ChunkPos, u64, Whole, LightData?)
     Peek(ChunkPos, Stored)
+    Whole(ChunkPos, Stored)
     Park(ChunkPos, u64, Parked)
     ParkStarts(ChunkPos, u64, Tag)
     ParkBiomes(ChunkPos, u64, List<i32>, Tag)
@@ -1137,6 +1144,8 @@ struct IoState {
     // (CAL-114).
     parking: Set<i64> = Set<i64>()
     held_peeks: List<ChunkPos> = List<ChunkPos>()
+    // The whole reads of full chunks that wait for a save of one being encoded (CAL-1185).
+    held_wholes: List<ChunkPos> = List<ChunkPos>()
     // The looks at chunks' saved starts that wait for a chunk being encoded, in the order they were
     // asked, as vanilla's `scanChunk` reads a chunk's pending write (CAL-1190).
     held_starts: List<(ChunkPos, Sender<Scanned>)> = List<(ChunkPos, Sender<Scanned>)>()
@@ -1319,6 +1328,7 @@ impl Task for IoThread {
                     s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
                 },
                 Ask.Peek(pos) => s.peek(pos),
+                Ask.Whole(pos) => s.whole(pos),
                 Ask.Starts(pos, to) => {
                     if s.encoding.contains(chunk_key(pos.x, pos.z)) {
                         s.held_starts.push((pos, to))
@@ -1576,6 +1586,25 @@ impl IoState {
         }
     }
 
+    // Reads the save of the full chunk at `pos` whole for the generator's thread (CAL-1185), as
+    // vanilla's imposter wraps the chunk as it's loaded: a save being encoded first written, as a
+    // read of the chunk waits for it; then a worker reads it, or, where there's none, none.
+    fn whole(mut self, pos: ChunkPos) {
+        let key = chunk_key(pos.x, pos.z)
+        if self.encoding.contains(key) {
+            self.held_wholes.push(pos)
+            return
+        }
+        if self.pending.contains(key) {
+            self.write_out()
+        }
+        var logged = List<Entry>()
+        match self.storage.read_chunk(pos, mut logged) {
+            ChunkRead.Stored(stored) => self.work.send(Work.Whole(pos, stored)),
+            _ => self.gen.send(GenIn.Whole(pos.x, pos.z, none, none)),
+        }
+    }
+
     // Reads each read held for the chunk at `key`, which is saved now, and makes each look held
     // for it (CAL-114).
     fn read_held(mut self, key: i64) {
@@ -1592,6 +1621,21 @@ impl IoState {
             self.held_peeks = waiting
             for pos in now {
                 self.peek(pos)
+            }
+        }
+        if not self.held_wholes.is_empty() {
+            var waiting = List<ChunkPos>()
+            var now = List<ChunkPos>()
+            for pos in self.held_wholes {
+                if chunk_key(pos.x, pos.z) == key {
+                    now.push(pos)
+                } else {
+                    waiting.push(pos)
+                }
+            }
+            self.held_wholes = waiting
+            for pos in now {
+                self.whole(pos)
             }
         }
         if not self.held_protos.is_empty() {
@@ -1841,6 +1885,23 @@ impl Task for ChunkWorker {
                         generate = some(g)
                     }
                 },
+                Work.Whole(pos, stored) => {
+                    if let held = generate.take() {
+                        var g = held
+                        let whole = match isolate(|| whole_of(shared.value, pos, stored)) {
+                            ok(read) => read,
+                            err(p) => {
+                                for e in quarantined(shared.value, pos, ChunkRead.Stored(stored.copy()), p, mut decodes, mut to_io) {
+                                    done.send(Done.Logged(e.copy()))
+                                }
+                                self.waker.wake()
+                                none
+                            },
+                        }
+                        g.send(GenIn.Whole(pos.x, pos.z, whole, some(stored)))
+                        generate = some(g)
+                    }
+                },
                 Work.Read(pos, io, read) => {
                     let made = states.take() ?? LightStates.new()
                     let (loaded, logged) = match isolate(|| prepared(pos, read, shared.value, made)) {
@@ -2006,6 +2067,36 @@ fn reloaded(generate: mut Sender<GenIn>?, pos: ChunkPos, structures: own Tag, li
     let got = back.wait() else return structures
     lines.extend(got.logged)
     return got.structures
+}
+
+/// The save of the full chunk at `pos` read whole, as the chunks generated beside it read it
+/// through an imposter (CAL-1185): what was saved, with its biomes as the generator keeps a
+/// chunk's, `minecraft:plains` in a section not saved; none where it can't be read, isn't this
+/// version's, was saved at another position, or isn't full, at `minecraft:light` or after, as
+/// `saved_of` finds a full one.
+pub fn whole_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> WholeChunk? {
+    var io = List<Entry>()
+    let saved = match unpack_root(pos, stored, mut io) {
+        ok(some(Tag.Compound(f))) => f,
+        _ => return none,
+    }
+    var ignored = List<Entry>()
+    var thrown: String? = none
+    let fields = upgrade(saved, context, mut ignored, mut thrown) else return none
+    if not this_version(fields) {
+        return none
+    }
+    var lines = List<Entry>()
+    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    let data = parsed else return none
+    if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(data.status) or not context.format.has_light(data.status) {
+        return none
+    }
+    let biomes = chunk_biomes(context.format, data, context.min_section, context.sections)
+    return some(WholeChunk { data: data, biomes: biomes })
 }
 
 fn decode_test(context: ChunkContext, pos: ChunkPos) {
@@ -2306,6 +2397,9 @@ enum GenIn {
     // where it's full and not yet written, for the server to record (CAL-114), and which chunks
     // a region's file has, by `chunk_key` of the region, for those looks (D334).
     Peeked(i32, i32, Saved, Tag?, Stored?, OldChunk?)
+    // A full chunk's save read whole as the scheduler asked, none where it couldn't be, with
+    // what was read, for the server to record as a look (CAL-1185).
+    Whole(i32, i32, WholeChunk?, Stored?)
     Presence(i64, List<u64>)
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
@@ -3117,10 +3211,13 @@ impl GenOut {
                             for i in 0..sched.decorations.len() {
                                 let (dx, dz) = sched.decorations[i]
                                 let changes = if i < sched.decoration_pois.len() { sched.decoration_pois[i].copy() } else { List<PoiChange>() }
-                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes))
+                                // And the blocks it set in full chunks (CAL-1185).
+                                let sets = if i < sched.decoration_sets.len() { sched.decoration_sets[i].copy() } else { List<(i32, i32, i32, u32)>() }
+                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes, sets))
                             }
                             sched.decorations.clear()
                             sched.decoration_pois.clear()
+                            sched.decoration_sets.clear()
                             self.waker.wake()
                         }
                         s.sched = some(sched)
@@ -3226,6 +3323,22 @@ impl GenOut {
                 if recorded {
                     self.done.send(Done.Look(ChunkPos { x: x, z: z }, read, lines))
                     self.waker.wake()
+                }
+            },
+            GenIn.Whole(x, z, whole, read) => {
+                // Recorded as a look, for a replay's generator to read what this one did
+                // (CAL-1185). Reading a full chunk logs nothing here, so the look carries no lines
+                // (CAL-1262).
+                if s.record_looks {
+                    if let r = read {
+                        self.done.send(Done.Look(ChunkPos { x: x, z: z }, some(r), List<Entry>()))
+                        self.waker.wake()
+                    }
+                }
+                if let g = s.sched.take() {
+                    var sched = g
+                    sched.read_whole(x, z, whole)
+                    s.sched = some(sched)
                 }
             },
             GenIn.Presence(region, bits) => {
@@ -3407,6 +3520,13 @@ impl GenOut {
             look(mut s, mut sched, x, z)
             progressed = true
         }
+        // And the full chunks' saves read whole, which the chunks beside them read through
+        // (CAL-1185).
+        while let spot = sched.next_read() {
+            let (x, z) = spot
+            s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
+            progressed = true
+        }
         if let t = s.to_tasks.take() {
             var tasks = t
             // When more is ready than the workers can take, a terrain job goes out with up to
@@ -3526,6 +3646,32 @@ impl GenOut {
     // would look for it, and kept until it's written; one made again after it was handed back, by
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
+        // A chunk saved full, which the scheduler finished from its save read through, as only the
+        // spawn's search asks one finished: its save is the chunk, which vanilla's `getChunk`
+        // loads, so what was made of it is checked for the spawn and goes, never saved over the
+        // save nor handed back, and each that asked for it is handed it back unmade, to read it
+        // from its save (CAL-1185).
+        var read_only = false
+        if epoch == s.epoch {
+            if let held = s.sched {
+                read_only = held.saved_full(x, z)
+            }
+        }
+        if read_only {
+            if let g = s.sched.take() {
+                var sched = g
+                sched.finished_at(x, z)
+                s.sched = some(sched)
+            }
+            var waiting = s.asked.remove(chunk_key(x, z)) ?? List<GenWork>()
+            while not waiting.is_empty() {
+                self.withdraw(waiting.remove(0))
+            }
+            if spawn_tries(s, x, z) {
+                self.check_spawn(mut s, saved.chunk.value)
+            }
+            return
+        }
         // Full now, it's no longer held decorated, nor the server's save alone (CAL-901).
         _ = s.init_held.remove(chunk_key(x, z))
         _ = s.init_saved.remove(chunk_key(x, z))
@@ -4316,7 +4462,7 @@ impl ChunkJobs {
                 Done.Spawn(_, _) => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _, _) => {},
-                Done.Decorated(_, _) => {},
+                Done.Decorated(_, _, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
                 Done.Logged(_) => {},

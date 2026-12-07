@@ -31,7 +31,7 @@ import worldgen.blending.{BlendTables, old_chunk_of}
 import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Retro, Saved, Scheduler}
+import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{RingSearch, Structure, StructureSet, Structures}
 import worldgen.terrain.{air_filled}
 
@@ -278,6 +278,10 @@ struct Ran {
     terrains: List<(i32, i32, bool)>
     decorations: List<(i32, i32)>
     finished: List<(i32, i32, RegionChunk)>
+    // Each terrain read through an imposter, at its chunk, and each full chunk's save read whole
+    // (CAL-1185).
+    imposters: List<(i32, i32)> = List<(i32, i32)>()
+    reads: List<(i32, i32)> = List<(i32, i32)>()
 }
 
 // The worlds: nothing saved; saved as Calcite saves one, full west of x 0 and nothing from it;
@@ -301,6 +305,12 @@ fn saved_at(f: Facts, format: ChunkFormat, world: i32, x: i32, z: i32) -> Saved 
     return if x == 0 { Saved.Decorated(data) } else { Saved.Terrain(data) }
 }
 
+// The save of the full chunk at x, z read whole: a chunk as `part_way` makes one, its biomes all
+// plains (CAL-1185).
+fn whole_at(f: Facts, format: ChunkFormat, x: i32, z: i32) -> WholeChunk {
+    return WholeChunk { data: part_way(f, format, x, z), biomes: [0; 1536] }
+}
+
 // A scheduler with no structures and no rings to search.
 fn scheduler() -> Scheduler {
     let none_at_all = Structures { sets: List<StructureSet>(), registered: 0, structures: List<Structure>(), structure_ids: Map<String, usize>() }
@@ -318,6 +328,12 @@ fn run(f: Facts, format: ChunkFormat, world: i32) -> Ran {
         if let spot = s.next_peek() {
             let (x, z) = spot
             s.peeked(x, z, saved_at(f, format, world, x, z))
+            continue
+        }
+        if let spot = s.next_read() {
+            let (x, z) = spot
+            ran.reads.push((x, z))
+            s.read_whole(x, z, some(whole_at(f, format, x, z)))
             continue
         }
         let job = s.next() else panic("nothing to do, with what was asked for not finished")
@@ -338,11 +354,16 @@ fn run(f: Facts, format: ChunkFormat, world: i32) -> Ran {
                 s.take(Made.Biomes(bx, bz, lists, List<Entry>()))
             },
             Job.Terrain(t) => {
-                let TerrainJob { x: x, z: z, saved: given, .. } = t
+                let TerrainJob { x: x, z: z, saved: given, imposter: imposter, .. } = t
                 var saved = given
                 if let data = saved.take() {
                     ran.terrains.push((x, z, true))
-                    s.take(Made.Terrain(x, z, RegionChunk.saved(f, data, -64, 384), List<Entry>()))
+                    if imposter {
+                        ran.imposters.push((x, z))
+                        s.take(Made.Terrain(x, z, RegionChunk.imposter_of(f, data, -64, 384), List<Entry>()))
+                    } else {
+                        s.take(Made.Terrain(x, z, RegionChunk.saved(f, data, -64, 384), List<Entry>()))
+                    }
                 } else {
                     ran.terrains.push((x, z, false))
                     s.take(Made.Terrain(x, z, RegionChunk.of(f, air_filled(-64, 384)), List<Entry>()))
@@ -373,20 +394,38 @@ fn listed(ran: Ran) -> String {
 
 fn scheduling(f: Facts, format: ChunkFormat) {
     let fresh = run(f, format, NOTHING)
+    check("{fresh.reads.len()} {fresh.imposters.len()}", "0 0", "the saves read whole with nothing saved")
     let calcite = run(f, format, CALCITE)
-    // Each full chunk beside one not saved is made again, as with nothing saved, in the same order.
-    check(listed(calcite), listed(fresh), "the decorations of a world Calcite saved")
-    check("{calcite.terrains.len()}", "{fresh.terrains.len()}", "the terrains of a world Calcite saved")
-    var full_made = false
+    // A full chunk beside one not saved isn't decorated again, nor its terrain made: the chunks
+    // beside it read it through an imposter, its save read whole once, as vanilla's
+    // `ImposterProtoChunk` wraps it (CAL-1185).
     for d in calcite.decorations {
-        full_made = full_made or d.0 < 0
+        check("{d.0 < 0}", "false", "the full chunk at {d.0}, {d.1} decorated again")
     }
-    check("{full_made}", "true", "a full chunk beside one not saved made again")
+    var read_through = 0
     for t in calcite.terrains {
-        check("{t.2}", "false", "a terrain of a world Calcite saved read from it")
+        check("{t.2}", "{t.0 < 0}", "the terrain at {t.0}, {t.1} read from its save")
+        if t.0 < 0 {
+            read_through += 1
+            check("{calcite.imposters.contains((t.0, t.1))} {calcite.reads.contains((t.0, t.1))}", "true true", "the full chunk at {t.0}, {t.1} read through")
+        }
+    }
+    check("{read_through > 0} {read_through}", "true {calcite.imposters.len()}", "the full chunks read through")
+    // Each full chunk beside one read or made is read whole, once: the terrains made read their
+    // biomes as saved.
+    for i in 0..calcite.reads.len() {
+        let (rx, rz) = calcite.reads[i]
+        check("{rx}", "-1", "the save read whole at {rx}, {rz}")
+        for j in i + 1..calcite.reads.len() {
+            check("{calcite.reads[j] == (rx, rz)}", "false", "the save at {rx}, {rz} read whole twice")
+        }
+    }
+    for c in calcite.finished {
+        check("{c.0 < 0}", "false", "the full chunk at {c.0}, {c.1} finished")
     }
 
     let vanilla = run(f, format, VANILLA)
+    check("{vanilla.reads.len()}", "0", "the saves read whole beside chunks decorated already")
     for t in vanilla.terrains {
         // No full chunk's terrain is made: none is decorated around.
         check("{t.0 < 0}", "false", "a full chunk's terrain made at {t.0}, {t.1}")
@@ -571,6 +610,12 @@ fn run_to(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk:
             s.peeked(px, pz, saved)
             continue
         }
+        if let spot = s.next_read() {
+            let (px, pz) = spot
+            ran.reads.push((px, pz))
+            s.read_whole(px, pz, some(whole_at(f, format, px, pz)))
+            continue
+        }
         let job = s.next() else panic("nothing to do, with the chunk at {x}, {z} not finished")
         match job {
             Job.Ring(_) => panic("there's no ring to search"),
@@ -589,11 +634,16 @@ fn run_to(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk:
                 s.take(Made.Biomes(bx, bz, lists, List<Entry>()))
             },
             Job.Terrain(t) => {
-                let TerrainJob { x: tx, z: tz, saved: given, .. } = t
+                let TerrainJob { x: tx, z: tz, saved: given, imposter: imposter, .. } = t
                 var saved = given
                 if let data = saved.take() {
                     ran.terrains.push((tx, tz, true))
-                    s.take(Made.Terrain(tx, tz, RegionChunk.saved(f, data, -64, 384), List<Entry>()))
+                    if imposter {
+                        ran.imposters.push((tx, tz))
+                        s.take(Made.Terrain(tx, tz, RegionChunk.imposter_of(f, data, -64, 384), List<Entry>()))
+                    } else {
+                        s.take(Made.Terrain(tx, tz, RegionChunk.saved(f, data, -64, 384), List<Entry>()))
+                    }
                 } else {
                     ran.terrains.push((tx, tz, false))
                     s.take(Made.Terrain(tx, tz, RegionChunk.of(f, air_filled(-64, 384)), List<Entry>()))
@@ -612,11 +662,11 @@ fn run_to(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk:
     }
 }
 
-// A full chunk's terrain made again beside a chunk finished before it (CAL-476): with x -1 and 0
-// full, x 1 and on decorated and x -2 not saved, the chunk at 1, 0 finishes with the full ones
-// beside it not decorated again, as those around them are full or decorated; then the one at
-// -2, 0 needs the decorations at x -1, beside one not saved, so the terrains at x 0 are made
-// again, which read the biomes at x 1, the finished chunk's among them.
+// Full chunks beside a chunk finished before them and beside chunks not saved (CAL-476,
+// CAL-1185): with x -1 and 0 full, x 1 and on decorated and x -2 not saved, the chunk at 1, 0
+// finishes with the full ones beside it not decorated again; then the one at -2, 0 is finished
+// with the full ones at x -1 read through and still not decorated again, and nothing at x 0
+// read or made.
 fn full_beside_finished(f: Facts, format: ChunkFormat) {
     var disk = Map<i64, ChunkData>()
     var full_chunks = Map<i64, bool>()
@@ -635,12 +685,19 @@ fn full_beside_finished(f: Facts, format: ChunkFormat) {
     run_to(f, format, mut s, 1, 0, disk, full_chunks, mut ran)
     let before = ran.terrains.len()
     run_to(f, format, mut s, -2, 0, disk, full_chunks, mut ran)
-    var remade = false
+    var read_through = 0
     for i in before..ran.terrains.len() {
         let (x, z, read) = ran.terrains[i]
-        remade = remade or (x == 0 and z == 0 and not read)
+        check("{x == 0}", "false", "the terrain of the full chunk at 0, {z} read or made")
+        if x == -1 {
+            read_through += 1
+            check("{read} {ran.imposters.contains((x, z))}", "true true", "the full chunk at -1, {z} read through")
+        }
     }
-    check("{remade}", "true", "the full chunk at 0, 0 made again beside the finished one")
+    check("{read_through > 0}", "true", "the full chunks beside the chunks not saved read through")
+    for d in ran.decorations {
+        check("{d.0 == -1 or d.0 == 0}", "false", "the full chunk at {d.0}, {d.1} decorated again")
+    }
 }
 
 // `RegionChunk.retrogen` of a chunk saved before the world grew down (CAL-74), its terrain made
@@ -857,9 +914,35 @@ fn retrogen_blending(f: Facts, format: ChunkFormat) {
     check(biomes_at, "9 104 104 104 106 123", "the biomes below zero, from the noise or at height 0, and from zero up as saved")
 }
 
+// A full chunk read through an imposter (CAL-1185): no ticks, entities or marks; its `_WG`
+// heights its final ones, `WORLD_SURFACE` as saved; a block set in it keeps nothing, tells no
+// point of interest and still counts; and a block set through a `BulkSectionAccess` goes into
+// it, as into vanilla's live chunk's own section, noted for the level.
+fn imposter_writes(f: Facts, format: ChunkFormat) {
+    let c = RegionChunk.imposter_of(f, part_way(f, format, 2, -3), -64, 384)
+    check("{c.imposter} {c.block_ticks.len()} {c.entities.len()} {c.filled.marked[8].len()}", "true 0 0 0", "an imposter's ticks, entities and marks")
+    check("{c.filled.world_surface[0]} {c.filled.ocean_floor[0]}", "200 1", "an imposter's _WG heights")
+    var r = region_about(f, c, 2, -3)
+    let gold = named(f, "gold_block")
+    let stone = named(f, "stone")
+    let x = 2 * 16 + 7
+    let z = -3 * 16 + 7
+    check("{r.set_block(f, x, 0, z, gold, 3)}", "true", "a block set in an imposter counted")
+    check("{r.chunks[4].filled.states[at(7, 0, 7)]} {r.poi.len()} {r.imposter_sets.len()}", "{stone} 0 0", "a block set in an imposter kept")
+    r.set_section(f, x, 0, z, gold)
+    let read = match r.section_state(f, x, 0, z) {
+        ok(s) => s,
+        err(_) => panic("a section read threw"),
+    }
+    check("{read} {r.chunks[4].filled.states[at(7, 0, 7)]} {r.imposter_sets.len()}", "{gold} {gold} 1", "an ore set in an imposter's section")
+    let (sx, sy, sz, ss) = r.imposter_sets[0]
+    check("{sx} {sy} {sz} {ss}", "{x} 0 {z} {gold}", "the ore noted for the level")
+}
+
 pub fn main() {
     let f = facts()
     let format = chunk_format()
+    imposter_writes(f, format)
     retrogen_reading(f, format)
     retrogen_scheduling(f, format)
     retrogen_blending(f, format)

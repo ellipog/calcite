@@ -45,7 +45,7 @@ module rig.runner.sessions
 // that scenario's own, `fuzz_config`, in a folder of its own (CAL-530; rig/runner/fuzz.calx).
 
 import std.cli.{cli}
-import std.fs.{Kind, append_text, copy, exists, glob, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, walk}
+import std.fs.{Kind, append_text, copy, exists, glob, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, walk}
 import std.json
 import std.json.{Json}
 import std.nbt.{NbtFile, Tag, parse_snbt}
@@ -265,6 +265,23 @@ pub fn prepare(folder: String, c: Config, port: i64, vanilla: bool) {
             var at = data.get(String("spawn")) ?? Tag.End
             _ = at.insert(String("pos"), Tag.IntArray(spawn.copy()))
             _ = data.insert(String("spawn"), at)
+            _ = level.insert(String("Data"), data)
+            write_nbt(level_file, level)
+        }
+        if c.unforced {
+            let tickets = path.join(world.copy(), "dimensions/minecraft/overworld/data/minecraft/chunk_tickets.dat")
+            if is_file(tickets.copy()) {
+                match remove_file(tickets.copy()) {
+                    ok => {},
+                    err(e) => die("sessions: {tickets}: {e}"),
+                }
+            }
+        }
+        if c.uninitialized {
+            let level_file = path.join(world.copy(), "level.dat")
+            var level = read_nbt(level_file.copy())
+            var data = level.get(String("Data")) ?? Tag.End
+            _ = data.insert(String("initialized"), Tag.Byte(0i8))
             _ = level.insert(String("Data"), data)
             write_nbt(level_file, level)
         }
@@ -1503,9 +1520,33 @@ fn claim_start(world: String, id: String, x: i32, z: i32) {
 // Saves the Overworld chunk x, z of `world` as no game would, for a read that logs or relocates
 // it, as `odd_chunks` says (CAL-1149): `tag`, with a root tag neither server writes; `palette`, its
 // sections' bedrock a block state that isn't one and their plains a biome that isn't one; `moved`,
-// saved as the chunk 32 east of it. The rig stops where the chunk isn't saved.
+// saved as the chunk 32 east of it; `edited`, its grass podzol, as a player's edits; `deleted`, not
+// saved at all, as a trimmed world's (CAL-1185). The rig stops where the chunk isn't saved.
 fn odd_chunk(world: String, x: i32, z: i32, kind: String) {
     let (rx, rz) = region_of(x, z)
+    if kind == "deleted" {
+        // Gone from its region, entities and points of interest files, as a tool trimming a
+        // world takes a chunk out (CAL-1185).
+        for folder in ["region", "entities", "poi"] {
+            let at = path.join(world.copy(), "dimensions/minecraft/overworld/{folder}/{region_file_name(rx, rz)}")
+            if not is_file(at.copy()) {
+                continue
+            }
+            var held = match RegionFile.open(at.copy()) {
+                ok(r) => r,
+                err(e) => die("sessions: opening {at}: {e}"),
+            }
+            match held.clear(x, z) {
+                ok => {},
+                err(e) => die("sessions: clearing chunk {x}, {z} of {at}: {e}"),
+            }
+            match held.close() {
+                ok => {},
+                err(e) => die("sessions: closing {at}: {e}"),
+            }
+        }
+        return
+    }
     let file = path.join(world, "dimensions/minecraft/overworld/region/{region_file_name(rx, rz)}")
     var region = match RegionFile.open(file.copy()) {
         ok(r) => r,
@@ -1557,6 +1598,34 @@ fn odd_chunk(world: String, x: i32, z: i32, kind: String) {
         _ = root.insert(String("sections"), out)
     } else if kind == "moved" {
         _ = root.insert(String("xPos"), Tag.Int(x + 32))
+    } else if kind == "edited" {
+        // Its grass made podzol, as a player's edits, which keep their `snowy` and the light
+        // as it was (CAL-1185).
+        let sections = root.get(String("sections")) ?? Tag.List([])
+        var out = Tag.List([])
+        for i in 0..sections.len() {
+            var section = sections.at(i) ?? Tag.End
+            if let s = section.get(String("block_states")) {
+                var states = s
+                let palette = states.get(String("palette")) ?? Tag.List([])
+                var renamed = Tag.List([])
+                // A state with no properties is its block's name, one with them `id` and
+                // `properties`, as 26.3's chunks save them.
+                for j in 0..palette.len() {
+                    var entry = palette.at(j) ?? Tag.End
+                    if entry == Tag.String(String("minecraft:grass_block")) {
+                        entry = Tag.String(String("minecraft:podzol"))
+                    } else if entry.get(String("id")) == some(Tag.String(String("minecraft:grass_block"))) {
+                        _ = entry.insert(String("id"), Tag.String(String("minecraft:podzol")))
+                    }
+                    _ = renamed.push(entry)
+                }
+                _ = states.insert(String("palette"), renamed)
+                _ = section.insert(String("block_states"), states)
+            }
+            _ = out.push(section)
+        }
+        _ = root.insert(String("sections"), out)
     } else {
         die("sessions: no odd chunk is {kind}")
     }

@@ -284,6 +284,13 @@ pub struct TerrainJob {
     /// Whether a flat level's layers were adjusted as the job went out, which they are once a
     /// chunk's been decorated (CAL-500).
     pub adjusted: bool = false
+    /// Whether it's a full chunk's, read-only, as vanilla's `ImposterProtoChunk` is: `saved`
+    /// read so, or, where its save couldn't be read, its terrain made so (CAL-1185).
+    pub imposter: bool = false
+    /// Which of the nine about a terrain made here are full chunks read through an imposter, from
+    /// the lower corner, `x` fastest, none where none is, for the biomes its surface may meet
+    /// (CAL-1185).
+    pub imposters: List<bool> = List<bool>()
 }
 
 /// A chunk to decorate: the nine around it with their terrain, from the lower corner, `x`
@@ -308,6 +315,9 @@ pub struct DecorateJob {
     /// it set them, in any of the nine chunks, for the server to add or take out as
     /// `WorldGenRegion.setBlock`'s `updatePOIOnBlockStateChange` does (CAL-960).
     pub pois: List<PoiChange> = List<PoiChange>()
+    /// Handed back, each block its decoration set through a `BulkSectionAccess` in a full chunk
+    /// read through an imposter, in order, which vanilla sets in the live chunk (CAL-1185).
+    pub sets: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
 }
 
 /// What a decoration finalizes its structures' mobs at, as the running level has it,
@@ -646,6 +656,8 @@ pub struct Terrain {
     // The corners on the sides of the chunks' interpolated samplers, kept for the chunks beside
     // them; none while a chunk's fill has them (D301).
     faces: CornerFaces?
+    // `minecraft:plains`, what an imposter's own sections hold (CAL-1185), or -1.
+    plains: i32
 }
 
 impl Terrain {
@@ -665,14 +677,14 @@ impl Terrain {
         let climate = try climate_of(mut functions, zip, router)
         let shape = try read_shape(mut functions, zip, members, facts.codec, facts.table)
         let mat = try materials(mut functions, zip, members, shape, facts.codec, setup.biomes, source.possible(), setup.min_y, setup.height)
-        return Terrain { functions: functions, shape: shape, biomes: SourceBiomes.new(source, climate, setup.seed), mat: mat, rules: rules, carvers: carvers, table: facts.table.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()) }
+        return Terrain { functions: functions, shape: shape, biomes: SourceBiomes.new(source, climate, setup.seed), mat: mat, rules: rules, carvers: carvers, table: facts.table.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1 }
     }
 
     /// The chunk's terrain: filled, with its beardifier, then its materials, then carved.
     pub fn make(mut self, job: own TerrainJob) -> Filled ! Thrown {
         let x = job.x
         let z = job.z
-        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes }
+        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes, imposters: job.imposters, plains: self.plains }
         var ctx = Context.new(true)
         ctx.beard = job.beard
         // A chunk with a blender, `blendOffsetAndFactor` worked out for its volume as its
@@ -729,7 +741,7 @@ impl Terrain {
     pub fn make_retro(mut self, job: own TerrainJob, old: own Filled) -> Filled ! Thrown {
         let x = job.x
         let z = job.z
-        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes }
+        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes, imposters: job.imposters, plains: self.plains }
         var ctx = Context.new(true)
         ctx.beard = job.beard
         let job_blend = job.blend
@@ -1264,7 +1276,24 @@ impl Worker {
         let z = job.z
         var j = job
         if let saved = j.saved.take() {
+            // A full chunk's, read-only (CAL-1185).
+            if j.imposter {
+                return Made.Terrain(x, z, RegionChunk.imposter_of(self.g.env.facts, saved, self.w.level_min, self.w.level_height), List<Entry>())
+            }
             return Made.Terrain(x, z, RegionChunk.saved(self.g.env.facts, saved, self.w.level_min, self.w.level_height), List<Entry>())
+        }
+        // A full chunk whose save couldn't be read whole has its terrain made, read-only, so the
+        // chunks beside it read something and nothing's written into it (CAL-1185).
+        if j.imposter {
+            j.imposter = false
+            match self.make_terrain(j) {
+                Made.Terrain(mx, mz, c, lines) => {
+                    var chunk = c
+                    chunk.into_imposter(self.g.env.facts)
+                    return Made.Terrain(mx, mz, chunk, lines)
+                },
+                other => return other,
+            }
         }
         // The debug world's is air (CAL-499).
         if self.debug {
@@ -1343,14 +1372,14 @@ impl Worker {
         for p in problems {
             lines.push(p.copy())
         }
-        let Region { chunks: given_back, zoom: zoom_back, poi: changes, .. } = r
+        let Region { chunks: given_back, zoom: zoom_back, poi: changes, imposter_sets: sets, .. } = r
         var back = given_back
         if let b = border {
             if back.len() == 9 {
                 border_ticks(self.g.env.facts, mut back[4], b)
             }
         }
-        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: zoom_back.chunks, refs: refs, starts: starts, time: time, pois: changes }, lines)
+        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: zoom_back.chunks, refs: refs, starts: starts, time: time, pois: changes, sets: sets }, lines)
     }
 
     /// Places what the job says into the running level (CAL-362), in a region of the job's

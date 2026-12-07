@@ -144,6 +144,14 @@ pub struct RegionChunk {
     /// Whether it's made again below zero to `minecraft:spawn` or past it, so its mobs aren't
     /// spawned (CAL-74).
     pub upgrading: bool = false
+    /// Whether it's a full chunk read from its save, which the chunks generated beside it read
+    /// through, as vanilla's `ImposterProtoChunk` wraps the `LevelChunk` read-only (CAL-1185):
+    /// its blocks, final heightmaps, block entities and biomes read as saved, and no block set,
+    /// tick, mark or entity written into it kept. Its sections are the chunk's own, as
+    /// `ChunkAccess.getSection` takes them from the `getSections` the imposter gives the wrapped
+    /// chunk's, so what a `BulkSectionAccess` sets, an ore, goes into the full chunk itself, which
+    /// the region notes for the level, `imposter_sets`.
+    pub imposter: bool = false
 }
 
 impl RegionChunk {
@@ -389,6 +397,30 @@ impl RegionChunk {
         return c
     }
 
+    /// A full chunk as its save holds it, read-only, `ImposterProtoChunk(levelChunk, false)`
+    /// (CAL-1185): its blocks and block entities as `saved` reads them; its `_WG` heightmaps read
+    /// as the final ones, `fixType`, which a full chunk saves; and no ticks or entities, as its
+    /// ticks are `BlackholeTickAccess` and what's written into it is dropped.
+    pub fn imposter_of(facts: Facts, given: own ChunkData, min_y: i32, height: i32) -> RegionChunk {
+        var c = RegionChunk.saved(facts, given, min_y, height)
+        c.into_imposter(facts)
+        return c
+    }
+
+    /// Makes the chunk an imposter, read-only, as `imposter_of` does, its `_WG` heights its final
+    /// ones (CAL-1185).
+    pub fn into_imposter(mut self, facts: Facts) {
+        self.filled.world_surface = self.final_heights(facts, WORLD_SURFACE)
+        self.filled.ocean_floor = self.final_heights(facts, OCEAN_FLOOR)
+        self.block_ticks = List<Tick>()
+        self.fluid_ticks = List<Tick>()
+        self.entities = List<Tag>()
+        for s in 0..self.filled.marked.len() {
+            self.filled.marked[s] = List<u16>()
+        }
+        self.imposter = true
+    }
+
     /// A chunk saved before the world grew down, made again below zero, vanilla's
     /// `BelowZeroRetrogen` (CAL-74), as its terrain step leaves it: `made`, the terrain
     /// `retrogen_terrain` made over what was saved of it, `old`, as `saved` reads it, or `old`'s
@@ -529,6 +561,10 @@ pub struct Region {
     /// for them from the placing's random where vanilla does (CAL-754); and how many it's broken.
     pub drop_plan: List<i32> = List<i32>()
     destroyed: usize = 0
+    /// The blocks set through a `BulkSectionAccess` in the full chunks read through an imposter,
+    /// each place and state, in order, which vanilla sets in the live chunk's own sections, for
+    /// the level to set in its own (CAL-1185).
+    pub imposter_sets: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
 }
 
 /// A structure's piece, its structure's name and its box's corners, least and most.
@@ -681,6 +717,11 @@ impl Region {
         let c = self.chunk_at(x, z) else return
         self.note(Placing.Section(x, y, z, state))
         let i = index(self.min_y, x, y, z)
+        // Into the full chunk an imposter wraps, whose sections it gives, noted for the level to
+        // set in its own (CAL-1185).
+        if self.chunks[c].imposter {
+            self.imposter_sets.push((x, y, z, state))
+        }
         self.reach(c, i, facts.ids.air_state)
         let old = u32(self.chunks[c].filled.states[i])
         self.chunks[c].filled.states[i] = u16.wrap(state)
@@ -710,6 +751,11 @@ impl Region {
                 self.logged.push(Entry.error("Detected setBlock in a far chunk [{x >> 4}, {z >> 4}], pos: BlockPos\{x={x}, y={y}, z={z}\}, status: minecraft:features{what}"))
             }
             return false
+        }
+        // An imposter's `setBlockState` gives none, so nothing's set, its point of interest
+        // isn't told, its block entity and mark are dropped, and the set still counts (CAL-1185).
+        if self.chunks[c].imposter {
+            return true
         }
         self.note(Placing.Set(x, y, z, state, flags))
         self.put_block(facts, c, x, y, z, state, flags)
@@ -961,7 +1007,7 @@ impl Region {
     /// nine.
     pub fn mark(mut self, x: i32, y: i32, z: i32) {
         let c = self.chunk_at(x, z) else return
-        if self.outside(y) {
+        if self.outside(y) or self.chunks[c].imposter {
             return
         }
         let packed = (x & 15) | ((y & 15) << 4) | ((z & 15) << 8)
@@ -1021,6 +1067,10 @@ impl Region {
         }
         if self.journal != none {
             self.note(Placing.Entity(tag.copy(), false, false, false))
+        }
+        // An imposter's `addEntity` drops it (CAL-1185).
+        if self.chunks[c].imposter {
+            return
         }
         self.chunks[c].entities.push(tag)
     }
@@ -1417,6 +1467,10 @@ impl BlockAccess for Region {
         self.sub_ticks += 1
         let c = self.chunk_at(x, z) else return
         self.note(Placing.BlockTick(block, x, y, z, delay, priority))
+        // An imposter's ticks are `BlackholeTickAccess` (CAL-1185).
+        if self.chunks[c].imposter {
+            return
+        }
         for t in self.chunks[c].block_ticks {
             if t.kind == block and t.x == x and t.y == y and t.z == z {
                 return
@@ -1430,6 +1484,9 @@ impl BlockAccess for Region {
         self.sub_ticks += 1
         let c = self.chunk_at(x, z) else return
         self.note(Placing.FluidTick(fluid, x, y, z))
+        if self.chunks[c].imposter {
+            return
+        }
         for t in self.chunks[c].fluid_ticks {
             if t.kind == fluid and t.x == x and t.y == y and t.z == z {
                 return
