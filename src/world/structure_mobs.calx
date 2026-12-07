@@ -16,7 +16,7 @@ import registry.builtin.{builtin_entries}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import world.difficulty.{LocalDifficulty}
+import world.difficulty.{LocalDifficulty, Moon}
 import world.modes.{Difficulty}
 import world.entity_facts.{PEACEFUL, types as type_facts}
 import world.living.{LivingFacts}
@@ -36,7 +36,10 @@ pub struct WorldgenMobs {
     pub lf: Shared<LivingFacts>
     pub facts: Shared<MobFacts>
     pub occasion: Occasion
-    pub moon: f32 = 1.0f32
+    pub moon: Moon = Moon { dimension: 1.0f32 }
+    /// The overworld clock's ticks the occasion's local difficulty was worked out at, which a
+    /// biome that sets the moon's phase works it out again by (CAL-1114).
+    pub total: i64 = 0
     /// In a placement into the running level, what its mobs are finalized at (CAL-368).
     pub live: LiveMobs? = none
     /// The level's dimension, which a mob's made in, as a piglin brute's home remembers it
@@ -51,7 +54,7 @@ pub struct WorldgenMobs {
 pub struct LiveMobs {
     pub base: Difficulty
     pub total: i64
-    pub moon: f32
+    pub moon: Moon
     pub halloween: bool
     pub inhabited: List<(i32, i32, i64)> = List<(i32, i32, i64)>()
 }
@@ -235,7 +238,7 @@ impl Making for GenMaking {
 
 impl WorldgenMobs {
     // `spawn` at the occasion `o`, from `random`.
-    fn spawn_from<R: RandomSource>(self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
+    fn spawn_from<R: RandomSource>(self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
         // A type Calcite doesn't make draws nothing as it isn't made: each it knows of that's made
         // in a structure, a swamp hut's witch and cat, a village's iron golem, a monument's
         // guardians and the like, it makes (CAL-201).
@@ -250,14 +253,14 @@ impl WorldgenMobs {
         mob.living.snap_to(x, y, z, yaw, pitch)
         var maker = GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy() }
         if finalize {
-            mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(self.moon), inside: inside.copy() })
+            mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(moon), inside: inside.copy() })
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
         }
         return some(saved_with(mob, maker, self.live != none))
     }
 
     // `placed` at the occasion `o`, from `random`.
-    fn placed_from<R: RandomSource>(self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
+    fn placed_from<R: RandomSource>(self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
         if not tag.contains("id") {
             return none
         }
@@ -275,7 +278,7 @@ impl WorldgenMobs {
         mob.living.y_head_rot = yaw
         var maker = GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy() }
         if finalize {
-            mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(self.moon), inside: inside.copy() })
+            mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(moon), inside: inside.copy() })
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
         }
         let at = maker.made.len()
@@ -295,18 +298,36 @@ impl WorldgenMobs {
 
     // The occasion a placement into the running level finalizes a mob at x, z at, its `live`
     // one: the local difficulty of the chunk there, `getCurrentDifficultyAt`, by its inhabited
-    // time and the moon where it's loaded, else neither; the world's own where it's worldgen's.
-    fn occasion_at(self, x: f64, z: f64) -> Occasion {
-        let l = self.live.copy() else return self.occasion
+    // time and the moon in the block's quart's biome `noise` where it's loaded, else neither;
+    // the world's own where it's worldgen's, the moon worked in again where a biome sets it
+    // (CAL-1114), as `WorldGenRegion.getCurrentDifficultyAt` reads `getMoonBrightness(pos)`.
+    fn occasion_at(self, x: f64, z: f64, noise: i32) -> Occasion {
+        let l = self.live.copy() else return self.gen_occasion(noise)
         let cx = i32.saturate(x.floor()) >> 4
         let cz = i32.saturate(z.floor()) >> 4
         var local = LocalDifficulty.new(l.base, l.total, 0, 0.0f32)
         for (ix, iz, t) in l.inhabited {
             if ix == cx and iz == cz {
-                local = LocalDifficulty.new(l.base, l.total, t, l.moon)
+                local = LocalDifficulty.new(l.base, l.total, t, l.moon.in_biome(noise))
             }
         }
         return Occasion { local: local, halloween: l.halloween, natural: false, structure: true }
+    }
+
+    // The occasion worldgen finalizes a mob in the biome `noise` at, the world's own, the moon
+    // worked in again where a biome sets it (CAL-1114).
+    fn gen_occasion(self, noise: i32) -> Occasion {
+        var o = self.occasion
+        if self.moon.varies() {
+            o.local = LocalDifficulty.new(o.local.base, self.total, 0, self.moon.in_biome(noise))
+        }
+        return o
+    }
+
+    // The moon's brightness in the biome `noise`, `SpawnContext`'s, `MoonBrightnessCheck`
+    // (CAL-1114).
+    fn moon_in(self, noise: i32) -> f32 {
+        return self.moon.in_biome(noise)
     }
 }
 
@@ -337,24 +358,24 @@ impl StructureMobs for WorldgenMobs {
         return made_on(base, id)
     }
 
-    fn spawn(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
-        let o = self.occasion
-        return self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, inside, o, mut random)
+    fn spawn(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
+        let o = self.gen_occasion(noise)
+        return self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, self.moon_in(noise), inside, o, mut random)
     }
 
-    fn placed(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
-        let o = self.occasion
-        return self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, inside, o, mut random)
+    fn placed(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
+        let o = self.gen_occasion(noise)
+        return self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, self.moon_in(noise), inside, o, mut random)
     }
 
-    fn spawn_live(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
-        let o = self.occasion_at(x, z)
-        return live_saved(self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, inside, o, mut random))
+    fn spawn_live(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
+        let o = self.occasion_at(x, z, noise)
+        return live_saved(self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, self.moon_in(noise), inside, o, mut random))
     }
 
-    fn placed_live(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
-        let o = self.occasion_at(x, z)
-        return live_saved(self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, inside, o, mut random))
+    fn placed_live(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
+        let o = self.occasion_at(x, z, noise)
+        return live_saved(self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, self.moon_in(noise), inside, o, mut random))
     }
 }
 
