@@ -157,7 +157,7 @@ import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, ThrownItem, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
-import world.boat.{Boat, is_boat_kind}
+import world.boat.{Boat, exact_class, is_boat_kind}
 import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
@@ -29443,6 +29443,57 @@ impl Network {
         self.levels[d].keep_block_entity_value(x, y, z, key, value)
     }
 
+    // What the spawner at x, y, z of the level `d` runs on (CAL-1270), or the spawner minecart's
+    // whose spawner's ticking: what it saves, `spawner_data`, with its delay and counts as the
+    // ints it holds where any of its counts doesn't fit the short it saves.
+    fn spawner_ints(mut self, d: usize, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        let saved = self.spawner_data(d, x, y, z) else return none
+        var data = saved
+        var wide = JavaHashMap<String, Tag>()
+        if let id = self.spawner_cart {
+            var es = self.take_entities(d)
+            if let c = es.list.lend_cart(id) {
+                wide = c.spawner_wide.copy()
+                es.list.give_back_cart(c)
+            }
+            self.put_entities(d, es)
+        } else if let w = self.levels[d].wide_spawner(x, y, z) {
+            wide = w
+        }
+        for (key, value) in wide {
+            data.insert(key.copy(), value.copy())
+        }
+        return some(data)
+    }
+
+    // The delay of the spawner at x, y, z of the level `d` made `delay`, without `setChanged`
+    // (CAL-408): saved as a short, and held as an int where it holds its counts so (CAL-1270).
+    fn spawner_keep_delay(mut self, d: usize, x: i32, y: i32, z: i32, delay: i32) {
+        self.spawner_keep(d, x, y, z, "Delay", Tag.Short(i16.wrap(delay)))
+        if let id = self.spawner_cart {
+            var es = self.take_entities(d)
+            if let lent = es.list.lend_cart(id) {
+                var c = lent
+                if not c.spawner_wide.is_empty() {
+                    c.spawner_wide.insert(String("Delay"), Tag.Int(delay))
+                }
+                es.list.give_back_cart(c)
+            }
+            self.put_entities(d, es)
+            return
+        }
+        self.levels[d].keep_wide_delay(x, y, z, delay)
+    }
+
+    // The next spawn of the spawner at x, y, z of the level `d` made the entry `drawn` of its
+    // potentials, as it's drawn from them, or one apart, `none` (CAL-1270). A spawner
+    // minecart's isn't kept, as nothing changes its next spawn in place.
+    fn spawner_drawn(mut self, d: usize, x: i32, y: i32, z: i32, drawn: i32?) {
+        if self.spawner_cart == none {
+            self.levels[d].set_spawner_alias(x, y, z, drawn)
+        }
+    }
+
     // `MinecartSpawner.tick`'s `serverTick` of the spawner minecart `id` of the level `d`, at its
     // block (CAL-388).
     fn cart_spawner(mut self, d: usize, id: i32) {
@@ -29480,7 +29531,7 @@ impl Network {
     // its next spawn's data, `getOrCreateNextSpawnData`, drawn where it has none, each
     // `spawner_try`; and where one spawned, it's put off again.
     fn spawner_tick(mut self, d: usize, x: i32, y: i32, z: i32) {
-        let saved = self.spawner_data(d, x, y, z) else return
+        let saved = self.spawner_ints(d, x, y, z) else return
         let range = spawner_number(saved, "RequiredPlayerRange", 16)
         if not self.levels[d].player_within(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, f64(range)) or not self.world.game_rules.flag("spawner_blocks_work") {
             return
@@ -29488,10 +29539,10 @@ impl Network {
         if spawner_number(saved, "Delay", 20) == -1 {
             self.spawner_delay(d, x, y, z)
         }
-        let data = self.spawner_data(d, x, y, z) else return
+        let data = self.spawner_ints(d, x, y, z) else return
         let delay = spawner_number(data, "Delay", 20)
         if delay > 0 {
-            self.spawner_keep(d, x, y, z, "Delay", Tag.Short(i16.wrap(delay - 1)))
+            self.spawner_keep_delay(d, x, y, z, delay - 1)
             return
         }
         let next = self.spawner_next(d, x, y, z)
@@ -31809,7 +31860,8 @@ impl Network {
     // `getOrCreateNextSpawnData` of the spawner at x, y, z of the level `d` (CAL-408): its
     // `SpawnData`, or else one drawn from its `SpawnPotentials` by the level's random,
     // `WeightedList.getRandom`, or an empty one where it has none, `SpawnData::new`, kept and sent,
-    // `setNextSpawnData` (CAL-465).
+    // `setNextSpawnData` (CAL-465). One drawn is that entry itself, an empty one none of them
+    // (CAL-1270).
     fn spawner_next(mut self, d: usize, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag> {
         let data = self.spawner_data(d, x, y, z) ?? JavaHashMap<String, Tag>()
         if data.contains("SpawnData") {
@@ -31817,20 +31869,22 @@ impl Network {
                 return next.copy()
             }
         }
-        if let picked = self.spawner_pick(d, data) {
+        if let (drawn, picked) = self.spawner_pick(d, data) {
             self.spawner_set_next(d, x, y, z, picked.copy())
+            self.spawner_drawn(d, x, y, z, some(drawn))
             return picked
         }
         var empty = JavaHashMap<String, Tag>()
         empty.insert(String("entity"), Tag.Compound(JavaHashMap<String, Tag>()))
         self.spawner_set_next(d, x, y, z, empty.copy())
+        self.spawner_drawn(d, x, y, z, none)
         return empty
     }
 
     // `WeightedList.getRandom` of a spawner's `SpawnPotentials` in `data` by the level `d`'s random
     // (CAL-408): none where they weigh nothing, else a draw under their weight, the entry it falls
-    // in, its `data`.
-    fn spawner_pick(mut self, d: usize, data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>? {
+    // in, its place in the list and its `data`.
+    fn spawner_pick(mut self, d: usize, data: JavaHashMap<String, Tag>) -> (i32, JavaHashMap<String, Tag>)? {
         if not data.contains("SpawnPotentials") {
             return none
         }
@@ -31845,16 +31899,16 @@ impl Network {
             return none
         }
         var selection = self.levels[d].next_int_below(total)
-        for e in entries {
-            let Tag.Compound(m) = e else continue
+        for i in 0..entries.len() {
+            let Tag.Compound(m) = entries[i] else continue
             selection -= if m.contains("weight") { m["weight"].number_int() ?? 0 } else { 0 }
             if selection < 0 {
                 if m.contains("data") {
                     if let Tag.Compound(next) = m["data"] {
-                        return some(next.copy())
+                        return some((i32.wrap(i), next.copy()))
                     }
                 }
-                return some(JavaHashMap<String, Tag>())
+                return some((i32.wrap(i), JavaHashMap<String, Tag>()))
             }
         }
         return none
@@ -31870,17 +31924,18 @@ impl Network {
     }
 
     // `BaseSpawner.delay` of the spawner at x, y, z of the level `d` (CAL-408): its delay its
-    // least, or that and a draw of the level's random under the gap to its most; its next spawn's
-    // data drawn from its potentials, `setNextSpawnData`, where they weigh anything; then its
-    // block event 1, `broadcastEvent`.
+    // least, or that and a draw of the level's random under the gap to its most, as the ints it
+    // holds (CAL-1270); its next spawn's data drawn from its potentials, `setNextSpawnData`, that
+    // entry itself, where they weigh anything; then its block event 1, `broadcastEvent`.
     fn spawner_delay(mut self, d: usize, x: i32, y: i32, z: i32) {
-        let data = self.spawner_data(d, x, y, z) else return
+        let data = self.spawner_ints(d, x, y, z) else return
         let least = spawner_number(data, "MinSpawnDelay", 200)
         let most = spawner_number(data, "MaxSpawnDelay", 800)
         let delay = if most <= least { least } else { least + self.levels[d].next_int_below(most - least) }
-        self.spawner_keep(d, x, y, z, "Delay", Tag.Short(i16.wrap(delay)))
-        if let picked = self.spawner_pick(d, data) {
+        self.spawner_keep_delay(d, x, y, z, delay)
+        if let (drawn, picked) = self.spawner_pick(d, data) {
             self.spawner_set_next(d, x, y, z, picked)
+            self.spawner_drawn(d, x, y, z, some(drawn))
         }
         // A spawner minecart's is its entity event 1 (CAL-388).
         if let id = self.spawner_cart {
@@ -32103,7 +32158,12 @@ impl Network {
         }
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
+        // Its `entity_place` at the middle of the block it was placed in, before `spawnAnim`.
+        if main >= 0 {
+            let by_mob = es.list.event_source(main)
+            es = self.show_one(es, d, main, Shown.GameEvent((String("minecraft:entity_place"), (f64(bx) + 0.5, f64(by) + 0.5, f64(bz) + 0.5), none, by_mob, false)))
+        }
         if main >= 0 and es.trackers.contains(main) {
             self.send_to_seen(es.trackers[main].seen_by, encode_play(ClientboundEntityEvent { entity_id: main, event: 20i8 }))
         }
@@ -32173,10 +32233,12 @@ impl Network {
         let about = Aabb { min_x: f64(x - spread), min_y: f64(y - spread), min_z: f64(z - spread), max_x: f64(x + 1 + spread), max_y: f64(y + 1 + spread), max_z: f64(z + 1 + spread) }
         var near = 0
         // `getEntities(forExactClass(...))`: markers, interactions and displays among them
-        // (CAL-515), and players, whose type no spawner makes.
+        // (CAL-515), and players, whose type no spawner makes. The ten boats share a class, and
+        // the ten chest boats another, so each counts all of its class.
+        let class = exact_class(name)
         for id in es.list.find_every_and_players(about, -1) {
             if let p = es.list.picking(id) {
-                if p.kind == name {
+                if exact_class(p.kind) == class {
                     near += 1
                 }
             }
@@ -32209,6 +32271,13 @@ impl Network {
         }
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
+        // Its `entity_place`, by the first of its group, at the middle of the block it was placed in.
+        if let root = read_body(all[0]) {
+            var placed_in = self.take_entities(d)
+            let by_it = placed_in.list.event_source(root.id)
+            placed_in = self.show_one(placed_in, d, root.id, Shown.GameEvent((String("minecraft:entity_place"), (f64(mth_floor(sx)) + 0.5, f64(mth_floor(sy)) + 0.5, f64(mth_floor(sz)) + 0.5), none, by_it, false)))
+            self.put_entities(d, placed_in)
+        }
         return SPAWN_MADE
     }
 
@@ -92110,9 +92179,19 @@ impl Network {
     // collision, else beside the face clicked, moved down, and up where it went above the block,
     // `movedUp`; where it was, it's their `ITEM_USED`, as `ItemStack.useOn` counts it. On a
     // spawner it sets the spawner's type, `egg_on_spawner`, and on a trial spawner its mob,
-    // `egg_on_trial_spawner` (CAL-503).
+    // `egg_on_trial_spawner` (CAL-503). First, an egg of no type fails, and so does one of a type
+    // not allowed in peaceful on peaceful, `canSpawn`, a spawner's too (no type of 26.3's needs a
+    // feature).
     fn spawn_egg_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool {
         let d = con.player.dim
+        let Tag.Compound(egg) = self.stack_component(held.copy(), String("minecraft:entity_data")) ?? Tag.End else return false
+        if not egg.contains("id") {
+            return false
+        }
+        let Tag.Str(kind) = egg["id"] else return false
+        if not made_on_named(self.world.settings.difficulty, kind.copy()) {
+            return false
+        }
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
@@ -92573,10 +92652,44 @@ impl Network {
         return (flight, explosions)
     }
 
+    // The entry at `place` in the `SpawnPotentials` of the spawner at x, y, z of the level `d`, which
+    // its next spawn is, its data made `next` as that was changed in place (CAL-1270), where it's
+    // still what the next spawn was, `was`.
+    fn spawner_entry_set(mut self, d: usize, x: i32, y: i32, z: i32, place: i32, was: JavaHashMap<String, Tag>, next: own JavaHashMap<String, Tag>) {
+        let data = self.spawner_data(d, x, y, z) else return
+        if not data.contains("SpawnPotentials") or place < 0 {
+            return
+        }
+        let Tag.List(entries) = data["SpawnPotentials"] else return
+        let at = usize.wrap(place)
+        if at >= entries.len() {
+            return
+        }
+        let Tag.Compound(m) = entries[at] else return
+        if not m.contains("data") or m["data"] != Tag.Compound(was.copy()) {
+            return
+        }
+        var changed = m.copy()
+        changed.insert(String("data"), Tag.Compound(next))
+        var list = entries.copy()
+        list[at] = Tag.Compound(changed)
+        self.spawner_keep(d, x, y, z, "SpawnPotentials", Tag.List(list))
+    }
+
+    // Whether the player `con` is on the ops list, at any level, `PlayerList.isOp`.
+    fn con_is_op(self, con: Connection) -> bool {
+        if let p = con.profile {
+            return self.access.is_op(p.id)
+        }
+        return false
+    }
+
     // `SpawnEggItem.useOn` of the spawn egg `held` in the player's hand `hand` on the spawner at x,
     // y, z: where spawner blocks work, `isSpawnerBlockEnabled`, its next spawn,
-    // `getOrCreateNextSpawnData`, made the egg's type, `setEntityId`, and for an op the rest of
-    // the egg's entity data merged in too, `setEntityData`; its block sent again,
+    // `getOrCreateNextSpawnData`, made the egg's type, `setEntityId`, and for one on the ops list,
+    // at any level, `isOp`, the rest of the egg's entity data merged in too, `setEntityData`, the
+    // entry of its potentials it's drawn from or was loaded alone with changed with it, as it's
+    // that object (CAL-1270); its block sent again,
     // `sendBlockUpdated`; `BLOCK_CHANGE` there, made by them; one of it used but where they have
     // infinite materials; and their `ITEM_USED`. Where spawner blocks don't work, they're told,
     // `advMode.notEnabled.spawner`, and it fails.
@@ -92591,6 +92704,7 @@ impl Network {
             return false
         }
         var next = self.spawner_next(d, x, y, z)
+        let was = next.copy()
         var entity = JavaHashMap<String, Tag>()
         if next.contains("entity") {
             if let Tag.Compound(e) = next["entity"] {
@@ -92598,12 +92712,17 @@ impl Network {
             }
         }
         entity.insert(String("id"), data["id"].copy())
-        if con.player.level > 0 {
+        if self.con_is_op(con) {
             var rest = data.copy()
             _ = rest.remove("id")
             merge_compound(mut entity, rest)
         }
         next.insert(String("entity"), Tag.Compound(entity))
+        // The entry of its potentials its next spawn is, where it's one, is changed with it, the
+        // same object (CAL-1270).
+        if let drawn = self.levels[d].spawner_alias(x, y, z) {
+            self.spawner_entry_set(d, x, y, z, drawn, was, next.copy())
+        }
         self.spawner_set_next(d, x, y, z, next)
         // `setEntityId`'s `setChanged`, the comparators by it told (CAL-1081).
         self.levels[d].set_changed(x, y, z)
@@ -92634,7 +92753,7 @@ impl Network {
         let saved = self.spawner_data(d, x, y, z) else return false
         var entity = JavaHashMap<String, Tag>()
         entity.insert(String("id"), data["id"].copy())
-        if con.player.level > 0 {
+        if self.con_is_op(con) {
             var rest = data.copy()
             _ = rest.remove("id")
             merge_compound(mut entity, rest)

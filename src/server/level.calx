@@ -157,7 +157,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, test_instance_reads}
+import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -1489,6 +1489,12 @@ pub struct Level {
     // with its chunk is none's, 0 (CAL-430).
     block_entity_made: Map<i64, i64> = Map<i64, i64>()
     block_entities_made: i64 = 0
+    // What each mob spawner holds that it doesn't save, by place, as `BaseSpawner` holds it
+    // (CAL-1270): the entry of its `SpawnPotentials` its next spawn is, as it's one object with
+    // the entry it was drawn from, or the one it was loaded alone with; and its delay and counts
+    // as ints, where any of its counts doesn't fit the short it saves.
+    spawner_aliases: Map<i64, i32> = Map<i64, i32>()
+    wide_spawners: Map<i64, JavaHashMap<String, Tag>> = Map<i64, JavaHashMap<String, Tag>>()
     /// Each brushable block's brushing, by place, as `BrushableBlockEntity` keeps it unsaved:
     /// how many times it's been brushed, the tick it next falls back at, the tick its cooldown
     /// ends at, and the side it was first brushed from, `hitDirection`, -1 for none (CAL-435).
@@ -4110,6 +4116,7 @@ impl Level {
         self.trial_displays.remove(BlockPos { x: x, y: y, z: z }.pack())
         _ = self.vault_fails.remove(BlockPos { x: x, y: y, z: z }.pack())
         self.note_listener_read(BlockPos { x: x, y: y, z: z }, tag)
+        self.note_spawner_read(BlockPos { x: x, y: y, z: z }, tag)
         self.columns.block_entities[k].insert(BlockPos { x: x, y: y, z: z }, tag)
         self.block_entity_came(BlockPos { x: x, y: y, z: z }.pack())
         self.touched(k)
@@ -4198,6 +4205,7 @@ impl Level {
         // `BaseSpawner.load`'s `ifPresent` (CAL-952).
         if kind == "minecraft:mob_spawner" {
             kept_next_spawn(tag, before, mut after)
+            self.note_spawner_load(pos.pack(), tag, after.contains("SpawnData"))
         }
         // A test instance block given data that doesn't read keeps its own, `ifPresent(this::set)`
         // (CAL-871).
@@ -6725,6 +6733,8 @@ impl Level {
         self.test_triggered.remove(p)
         _ = self.recipe_hints.remove(p)
         _ = self.block_entity_made.remove(p)
+        _ = self.spawner_aliases.remove(p)
+        _ = self.wide_spawners.remove(p)
         if let h = self.hoppers.take() {
             var kept = h
             _ = kept.ticked.remove(p)
@@ -6759,6 +6769,12 @@ impl Level {
         // brushables', test blocks', hoppers' and command blocks' untracked outputs, as the ones
         // read when it loads again are new (CAL-771, CAL-1159).
         var kept_by = List<i64>()
+        for (p, _) in self.spawner_aliases {
+            kept_by.push(p)
+        }
+        for (p, _) in self.wide_spawners {
+            kept_by.push(p)
+        }
         for (p, _) in self.recipe_hints {
             kept_by.push(p)
         }
@@ -7917,6 +7933,75 @@ impl Level {
         self.note_listener_data(pos, kind, m)
     }
 
+    // What a mob spawner saved as `t` at `pos` holds that it doesn't save, as it loads with its
+    // chunk or is put in place (CAL-1270), `note_spawner_load`.
+    fn note_spawner_read(mut self, pos: BlockPos, t: Tag) {
+        let Tag.Compound(m) = t else return
+        if (kind_of(t) ?? String()) != "minecraft:mob_spawner" {
+            return
+        }
+        self.note_spawner_load(pos.pack(), m, spawn_data_reads(m))
+        return
+    }
+
+    // What the mob spawner at the place `p`, packed, holds that it doesn't save, as
+    // `BaseSpawner.load` of `data` leaves it, `next` whether it has a next spawn after (CAL-1270):
+    // that next spawn its potentials' one entry where `data` has no potentials that read,
+    // `WeightedList.of(nextSpawnData)`; and its delay and counts as ints, `wide_spawner_counts`,
+    // where any of its counts doesn't fit a short.
+    fn note_spawner_load(mut self, p: i64, data: JavaHashMap<String, Tag>, next: bool) {
+        if next and spawns_alone(data) {
+            self.spawner_aliases.insert(p, 0)
+        } else {
+            _ = self.spawner_aliases.remove(p)
+        }
+        let wide = wide_spawner_counts(data)
+        if wide.is_empty() {
+            _ = self.wide_spawners.remove(p)
+        } else {
+            self.wide_spawners.insert(p, wide)
+        }
+    }
+
+    /// The entry of the `SpawnPotentials` of the mob spawner at x, y, z that its next spawn is,
+    /// where it's one (CAL-1270).
+    pub fn spawner_alias(self, x: i32, y: i32, z: i32) -> i32? {
+        return self.spawner_aliases.get(BlockPos { x: x, y: y, z: z }.pack())
+    }
+
+    /// The mob spawner at x, y, z's next spawn made the entry `entry` of its potentials, as it's
+    /// drawn from them, or one apart from them, `none` (CAL-1270).
+    pub fn set_spawner_alias(mut self, x: i32, y: i32, z: i32, entry: i32?) {
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if let e = entry {
+            self.spawner_aliases.insert(p, e)
+        } else {
+            _ = self.spawner_aliases.remove(p)
+        }
+    }
+
+    /// The delay and counts the mob spawner at x, y, z runs on as ints, where any of its counts
+    /// doesn't fit the short it saves (CAL-1270).
+    pub fn wide_spawner(self, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.wide_spawners.contains(p) {
+            return none
+        }
+        return some(self.wide_spawners[p].copy())
+    }
+
+    /// The delay the mob spawner at x, y, z runs on made `delay`, where it holds its counts as
+    /// ints (CAL-1270).
+    pub fn keep_wide_delay(mut self, x: i32, y: i32, z: i32, delay: i32) {
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.wide_spawners.contains(p) {
+            return
+        }
+        var wide = self.wide_spawners[p].copy()
+        wide.insert(String("Delay"), Tag.Int(delay))
+        self.wide_spawners.insert(p, wide)
+    }
+
     // The same of the data `m` of a block entity of the type `kind`.
     fn note_listener_data(mut self, pos: BlockPos, kind: String, m: JavaHashMap<String, Tag>) {
         let p = pos.pack()
@@ -7974,6 +8059,7 @@ impl Level {
             self.columns.unread.insert(pos.pack())
         } else {
             self.note_listener_read(pos, t)
+            self.note_spawner_read(pos, t)
         }
         if not in_level {
             return
@@ -11571,6 +11657,7 @@ impl Level {
             let made = f.block_entity_kind(f.block(state))
             if made != none and kind_of(t) == made {
                 self.note_listener_read(pos, t)
+                self.note_spawner_read(pos, t)
                 let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines)
                 changed = changed or normal != t
                 kept.push(normal)
@@ -11579,6 +11666,7 @@ impl Level {
             match load_static(t, pos, f.codec.java_text(state), made, self.block_entity_ids, false, mut lines) {
                 some((loaded, rewritten)) => {
                     self.note_listener_read(pos, loaded)
+                    self.note_spawner_read(pos, loaded)
                     let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
                     changed = changed or rewritten or normal != loaded
                     kept.push(normal)

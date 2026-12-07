@@ -6,10 +6,13 @@
 /// cooldown run out; the tickers that do nothing where there's nothing to do saying nothing;
 /// those with something to do saying what's missing; a hive's bees let out that can't be added
 /// put back where they were (CAL-680); a hive's occupants going in and out, each
-/// `BLOCK_CHANGE` made by the bee (CAL-698); and an end gateway with no exit's search for one
-/// reading each chunk through the server's thread's cache, with `UNKNOWN`'s tickets (CAL-686).
+/// `BLOCK_CHANGE` made by the bee (CAL-698); an end gateway with no exit's search for one
+/// reading each chunk through the server's thread's cache, with `UNKNOWN`'s tickets (CAL-686); and
+/// what a mob spawner holds that it doesn't save, its next spawn's entry and its counts as ints, as it
+/// loads (CAL-1270).
 module test.block_entity_ticks
 
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
@@ -703,6 +706,72 @@ fn golem_double_chest() {
     println("ok golem_double_chest")
 }
 
+// What a mob spawner holds that it doesn't save (CAL-1270), as `BaseSpawner.load` leaves it: the
+// spawn's chunk 1, 0 read from the disk with a spawner at 20, -60, 4 whose `SpawnData` came with no
+// `SpawnPotentials`, so its next spawn is its potentials' one entry, `WeightedList.of`, and whose
+// `MaxNearbyEntities` of 40000 doesn't fit a short, so it runs on its counts as ints, its delay
+// too; and one at 22, -60, 4 with both and its counts shorts, so neither. Loaded again with data,
+// `load_block_entity_input`: the first with only a count that fits, so it keeps its next spawn,
+// alone again, and its counts as shorts; the second with a `SpawnData` alone. A spawner taken away
+// takes them with it.
+fn spawner_holds() {
+    let f = facts()
+    let spawner = named(f, "spawner")
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = flat_chunk().chunk.copy()
+    _ = chunk.set_block(table, 4, -60, 4, spawner)
+    _ = chunk.set_block(table, 6, -60, 4, spawner)
+    var sources = SkySources.new(-64)
+    sources.fill_from(chunk, LightStates.new())
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..26 {
+        sky.push(none)
+        block.push(none)
+    }
+    let Tag.Compound(alone) = parse(String("\{id:\"minecraft:mob_spawner\",x:20,y:-60,z:4,keepPacked:0b,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\},MaxNearbyEntities:40000,Delay:30s\}"))! else panic("the first spawner isn't a compound")
+    let Tag.Compound(both) = parse(String("\{id:\"minecraft:mob_spawner\",x:22,y:-60,z:4,keepPacked:0b,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\},SpawnPotentials:[\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:1\}],MaxNearbyEntities:6s\}"))! else panic("the second spawner isn't a compound")
+    var rest = ChunkRest.empty(24)
+    rest.block_entities = [Tag.Compound(alone), Tag.Compound(both)]
+    let saved = SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, rest: some(PackedRest.of(rest)) }
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let loaded = if x == 1 and z == 0 { Loaded.Saved(saved.copy()) } else { Loaded.Generate }
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], loaded, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    level.add_player(spawn, 1)
+    level.pump()
+    check(level.found_block_entity(20, -60, 4) != none and level.found_block_entity(22, -60, 4) != none, "the saved spawners didn't load")
+    check(level.spawner_alias(20, -60, 4) == some(0), "the spawner saved with no potentials has its next spawn apart from them")
+    let wide = level.wide_spawner(20, -60, 4) ?? panic("the spawner saved with 40000 most about it holds its counts as shorts")
+    check(wide["MaxNearbyEntities"] == Tag.Int(40000) and wide["Delay"] == Tag.Int(30) and wide["SpawnCount"] == Tag.Int(4), "the spawner's ints aren't what it read")
+    check(level.spawner_alias(22, -60, 4) == none and level.wide_spawner(22, -60, 4) == none, "the spawner saved with both holds them as one, or its counts as ints")
+    var problems = List<String>()
+    let Tag.Compound(fits) = parse(String("\{MaxNearbyEntities:7\}"))! else panic("a count isn't a compound")
+    match level.load_block_entity_input(20, -60, 4, fits, none, false, mut problems) {
+        ok(_) => {},
+        err(e) => panic("the first spawner didn't load: {e}"),
+    }
+    check(level.spawner_alias(20, -60, 4) == some(0) and level.wide_spawner(20, -60, 4) == none, "the first spawner loaded again isn't alone, or holds ints")
+    let Tag.Compound(next) = parse(String("\{SpawnData:\{entity:\{id:\"minecraft:cow\"\}\}\}"))! else panic("a next spawn isn't a compound")
+    match level.load_block_entity_input(22, -60, 4, next, none, false, mut problems) {
+        ok(_) => {},
+        err(e) => panic("the second spawner didn't load: {e}"),
+    }
+    check(level.spawner_alias(22, -60, 4) == some(0), "the second spawner given its next spawn alone has it apart from its potentials")
+    set(mut level, 22, -60, 4, f.ids.air_state, "the second spawner wasn't taken away")
+    check(level.spawner_alias(22, -60, 4) == none, "a spawner taken away left its next spawn's entry")
+    println("ok spawner_holds")
+}
+
 pub fn main() {
     daylight()
     no_sky()
@@ -717,5 +786,6 @@ pub fn main() {
     gateway_reads()
     loaded_ticker_reads()
     golem_double_chest()
+    spawner_holds()
     println("ok")
 }
