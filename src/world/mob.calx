@@ -1749,6 +1749,10 @@ pub struct Mob {
     swing_duration: i32 = -1
     attack_kind: i32 = 1
     attack_ticks: i32 = 6
+    // Its main hand's `interact_animation`, its type and ticks, as its level read it as a player
+    // used it, `read_interact_swing`, which an allay swings with as it gives what it held back
+    // (CAL-1207).
+    interact_swing: (i32, i32) = (1, 6)
     held_kinetic: bool = false
     held_range: bool = false
     held_spear: Kinetic? = none
@@ -9669,7 +9673,8 @@ impl Mob {
         }
         if self.species == ALLAY {
             // `Allay.dropEquipment` (CAL-207): its inventory's items, then what it holds where
-            // that isn't cursed with vanishing, taken from its hand.
+            // that isn't cursed with vanishing, taken from its hand, `setItemSlot`, whose
+            // `onEquipItem` posts `UNEQUIP` (CAL-1207).
             for t in self.stacks() {
                 out.push(t.copy())
             }
@@ -9679,6 +9684,7 @@ impl Mob {
                 if not vanishes(items, held.copy()) {
                     out.push(held)
                     self.living.equipment[0] = none
+                    self.living.post(String("minecraft:unequip"), none, 0)
                 }
             }
             return out
@@ -11279,8 +11285,12 @@ impl Mob {
     pub fn copper_interact(mut self, item: String, axe: bool, shearable: bool, user: (f64, f64, f64)) -> Interaction? {
         if item.is_empty() or item == "minecraft:air" {
             if let held = self.living.equipment[0].copy() {
+                // Thrown, then its hand emptied, `setItemInHand`, whose `onEquipItem` posts
+                // `UNEQUIP` (CAL-1207).
+                let tossed = self.toss_of(held, user)
                 self.living.equipment[0] = none
-                return some(Interaction { result: INTERACT_SUCCESS, used: false, tossed: some(self.toss_of(held, user)) })
+                self.living.post(String("minecraft:unequip"), none, 0)
+                return some(Interaction { result: INTERACT_SUCCESS, used: false, tossed: some(tossed) })
             }
         }
         // Shears shear what its antenna holds where it's `#shearable_from_copper_golem`,
@@ -18610,14 +18620,16 @@ impl Mob {
         if self.dancing() and duplicates and self.duplication_cooldown == 0 {
             self.set_duplication_cooldown(6000i64)
             self.living.show(Shown.Event(18i8), heard)
-            var out = Interaction { result: INTERACT_SUCCESS, used: true, duplicates: true }
+            var out = Interaction { result: INTERACT_SUCCESS, used: true, duplicates: true, consumed_only: true }
             out.except_sounds.push((String("block.amethyst_block.chime"), 2.0f32, 1.0f32))
             return some(out)
         }
         let held = self.living.equipment[0].copy()
         if held == none and not item.is_empty() {
+            // Its hand's `onEquipItem` its level's, as it puts the stack in, `holds_one`; what was
+            // given only used up, `removeInteractionItem`'s `consume` (CAL-1207).
             self.living.equipment[0] = some(stack_of(item.copy()))
-            var out = Interaction { result: INTERACT_SUCCESS, used: true }
+            var out = Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true }
             out.except_sounds.push((String("entity.allay.item_given"), 2.0f32, 1.0f32))
             out.holds_one = true
             if let held_brain = self.brain.take() {
@@ -18629,11 +18641,16 @@ impl Mob {
         }
         if let had = held {
             if main and item.is_empty() {
+                // Its hand emptied, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP` (CAL-1207).
                 self.living.equipment[0] = none
+                self.living.post(String("minecraft:unequip"), none, heard)
                 var out = Interaction { result: INTERACT_SUCCESS, used: false }
                 out.except_sounds.push((String("entity.allay.item_taken"), 2.0f32, 1.0f32))
-                if self.start_swing(6) {
-                    self.living.show(Shown.Swung((0, 1, 6)), heard)
+                // Swung as what it held swings, `getInteractAnimation`, `read_interact_swing`
+                // (CAL-1207).
+                let (kind, duration) = self.interact_swing
+                if self.start_swing(duration) {
+                    self.living.show(Shown.Swung((0, kind, duration)), heard)
                 }
                 var given = List<Tag>()
                 for t in self.stacks() {
@@ -28349,17 +28366,17 @@ impl Mob {
         let range = items.worn_component(held.copy(), String("minecraft:attack_range"))
         self.held_range = range != none
         self.held_reach = some(reach_of(range))
-        let found = items.worn_component(held, String("minecraft:attack_animation")) else return
-        let Tag.Compound(a) = found else return
-        var kind = 1
-        if a.contains("type") {
-            if let Tag.Str(name) = a["type"].copy() {
-                kind = if name == "none" { 0 } else if name == "stab" { 2 } else { 1 }
-            }
-        }
-        let duration = if a.contains("duration") { a["duration"].number_int() ?? 6 } else { 6 }
+        let (kind, duration) = swing_of(items.worn_component(held, String("minecraft:attack_animation")))
         self.attack_kind = kind
         self.attack_ticks = duration
+    }
+
+    /// Its main hand's `interact_animation`, `getInteractAnimation`, as a player uses it, a whack
+    /// of 6 where it holds nothing or it has none (CAL-1207).
+    pub fn read_interact_swing<W: Wearing>(mut self, items: W) {
+        self.interact_swing = (1, 6)
+        let held = self.living.equipment[0].copy() else return
+        self.interact_swing = swing_of(items.worn_component(held, String("minecraft:interact_animation")))
     }
 
     /// `setLastHurtMob` (CAL-159): the player `id`, at its tick count now, after its attack hurt
@@ -34606,7 +34623,8 @@ impl Mob {
         if self.species == IRON_GOLEM {
             // `IronGolem.mobInteract` (CAL-201): an iron ingot heals it 25; where that healed it
             // at all, its repair heard at a pitch drawn, 1 and a fifth of one draw less another,
-            // and the ingot used, `SUCCESS`; else, or anything else, `PASS`.
+            // and the ingot used up, `consume`, nothing left in its place (CAL-1207), `SUCCESS`;
+            // else, or anything else, `PASS`.
             if item != "minecraft:iron_ingot" {
                 return Interaction { result: INTERACT_PASS, used: false }
             }
@@ -34617,7 +34635,7 @@ impl Mob {
             }
             let a = self.living.body.random.next_float()
             let b = self.living.body.random.next_float()
-            var out = Interaction { result: INTERACT_SUCCESS, used: true }
+            var out = Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true }
             self.living.play(mut out.sounds, String("entity.iron_golem.repair"), 1.0f32, 1.0f32 + (a - b) * 0.2f32)
             return out
         }
@@ -35473,10 +35491,13 @@ impl Mob {
             self.living.play(mut sounds, String("entity.fox.eat"), 1.0f32, 1.0f32)
         } else if self.species == STRIDER {
             // `Strider.mobInteract`'s once its feeding took the use: its eating, its pitch 1 and a
-            // fifth of one draw less another (CAL-392).
-            let a = self.living.body.random.next_float()
-            let b = self.living.body.random.next_float()
-            self.living.play(mut sounds, String("entity.strider.eat"), 1.0f32, 1.0f32 + (a - b) * 0.2f32)
+            // fifth of one draw less another (CAL-392); none, and nothing drawn, where it's
+            // silent (CAL-1207).
+            if not self.living.silent() {
+                let a = self.living.body.random.next_float()
+                let b = self.living.body.random.next_float()
+                self.living.play(mut sounds, String("entity.strider.eat"), 1.0f32, 1.0f32 + (a - b) * 0.2f32)
+            }
         }
     }
 
@@ -43621,6 +43642,10 @@ pub struct Interaction {
     /// still its food once used, `isFood(heldItem)`, which its level tells: not where that was
     /// the last of their stack, which reads as air then (CAL-1205).
     pub eats_again: EntitySound? = none
+    /// Whether what was used is only used up, `consume(1, player)`, with nothing left in its
+    /// place, its `use_remainder` not made, as an allay's gift and an iron golem's ingot are, not
+    /// `usePlayerItem` (CAL-1207).
+    pub consumed_only: bool = false
     /// Whether it's an allay that duplicates, `duplicateAllay`, its copy made by its level
     /// (CAL-465).
     pub duplicates: bool = false
@@ -44859,6 +44884,22 @@ fn garden_at<B: CollisionBlocks + MobLight>(g: mut RaidGarden, lf: LivingFacts, 
     }
     g.can = true
     return true
+}
+
+// A `SwingAnimation` component `found`, an `attack_animation` or an `interact_animation`: its
+// type by `SwingAnimationType`'s ID and its ticks, a whack of 6 where there's none,
+// `SwingAnimation.DEFAULT` (CAL-159, CAL-1207).
+fn swing_of(found: Tag?) -> (i32, i32) {
+    let given = found else return (1, 6)
+    let Tag.Compound(a) = given else return (1, 6)
+    var kind = 1
+    if a.contains("type") {
+        if let Tag.Str(name) = a["type"].copy() {
+            kind = if name == "none" { 0 } else if name == "stab" { 2 } else { 1 }
+        }
+    }
+    let duration = if a.contains("duration") { a["duration"].number_int() ?? 6 } else { 6 }
+    return (kind, duration)
 }
 
 // `Rabbit.getRandomRabbitVariant` (CAL-201): drawn under 100 from the level's random `r`, where the
