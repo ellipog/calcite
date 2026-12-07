@@ -17,7 +17,7 @@ module test.play
 
 import auth.profile.{GameProfile}
 import auth.services.{KeySet, Services}
-import chat.component.{ClickEvent, Component}
+import chat.component.{Argument, ClickEvent, Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse as parse_snbt}
@@ -30,7 +30,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{Abilities, ClientboundSetDefaultSpawnPosition, GlobalPos, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundSound, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
+import protocol.play.{Abilities, RuleEntry, ServerboundSetGameRule, ClientboundSetDefaultSpawnPosition, GlobalPos, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundSound, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
 import server.access.{Access}
 import server.commands.{tree}
 import world.inventory.{Inventory}
@@ -1114,6 +1114,53 @@ fn mode_entry(name: String, mode: GameType) -> List<u8> {
 
 fn mode_name(mode: GameType) -> Component {
     return Component.translatable("gameMode.{mode.name()}", [])
+}
+
+// The operator `client` told the game rule `rule` was set to `value`, `commands.gamerule.set`,
+// past the attributes their tick sends as they come.
+fn told_rule(rig: mut Rig, client: usize, rule: str, value: str) {
+    let got = rig.clients[client].after([String("update_attributes")])
+    check(got.name, String("system_chat"))
+    let want = system(Component.translatable_args("commands.gamerule.set", [Argument.Text(Component.literal(String(rule))), Argument.Text(Component.literal(String(value)))]))
+    if got.body != want {
+        panic("system_chat: got {got.body}, want {want}")
+    }
+}
+
+// `handleSetGameRule` from a modified client (CAL-1304): the minecart rule, which only
+// `minecart_improvements` enables, refused by `GameRules.set`, logged and not saved, though the
+// operator's told as ever; a quoted `"true"` and `'false'`, which `readBoolean` reads as a
+// string, set as their bare words are; and a quoted word with more after it, and one that's no
+// boolean, which `deserialize` refuses, so nothing's said.
+fn game_rule_packet(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access.copy())
+    let steve = rig.join("Steve")
+    rig.clients[steve].drain()
+    _ = rig.logs()
+    let minecarts = Identifier { namespace: String("minecraft"), path: String("max_minecart_speed") }
+    rig.send(steve, play(ServerboundSetGameRule { entries: [RuleEntry { rule: minecarts, value: String("20") }] }))
+    rig.tick(2)
+    told_rule(mut rig, steve, "max_minecart_speed", "20")
+    check(rig.clients[steve].after([String("update_attributes")]).name, "nothing")
+    check(rig.logs(), "Tried to set invalid game rule 'minecraft:max_minecart_speed' to value '20'|")
+    check("{rig.server.rule_value(String("max_minecart_speed")) == some(20)}", "false")
+    let keep = Identifier { namespace: String("minecraft"), path: String("keep_inventory") }
+    rig.send(steve, play(ServerboundSetGameRule { entries: [RuleEntry { rule: keep.copy(), value: String("\"true\"") }] }))
+    rig.tick(2)
+    told_rule(mut rig, steve, "keep_inventory", "true")
+    check("{rig.server.rule_value(String("keep_inventory"))}", "some(1)")
+    rig.send(steve, play(ServerboundSetGameRule { entries: [RuleEntry { rule: keep.copy(), value: String("'false'") }] }))
+    rig.tick(2)
+    told_rule(mut rig, steve, "keep_inventory", "false")
+    check("{rig.server.rule_value(String("keep_inventory"))}", "some(0)")
+    rig.send(steve, play(ServerboundSetGameRule { entries: [RuleEntry { rule: keep.copy(), value: String("\"true\"x") }, RuleEntry { rule: keep, value: String("\"yes\"") }] }))
+    rig.tick(2)
+    check(rig.clients[steve].after([String("update_attributes")]).name, "nothing")
+    check("{rig.server.rule_value(String("keep_inventory"))}", "some(0)")
+    println("ok game rule packet")
 }
 
 // `gamemode`, Calcite's aliases and `calcite flyspeed` (D239): an operator's permission level
@@ -2496,6 +2543,7 @@ impl Task for PlayWorker {
                 40 => chat_chain(ctx),
                 41 => nbt_elements(ctx),
                 42 => data_merge_problems(ctx),
+                43 => game_rule_packet(ctx),
                 _ => {},
             }
         }
@@ -2510,7 +2558,7 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let cap_rx = Receiver<CapturePacket>()
     let cap_tx = cap_rx.sender()
-    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 43, rx: cap_rx }) }
+    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 44, rx: cap_rx }) }
 
     let jobs = Receiver<usize>()
     var to_workers = jobs.sender()
@@ -2521,7 +2569,7 @@ pub fn main() {
     }
     jobs.close()
     // Start the heaviest scenarios first (signed_chat, filtered_chat, saving, dimensions, etc.).
-    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42]
+    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43]
     for idx in order {
         to_workers.send(idx)
     }

@@ -3282,6 +3282,10 @@ pub struct Network {
     // The weapon of a mob's attack or a shot on a mob, `getWeaponItem`, while `shoot_mob` deals it,
     // whose armor effectiveness it works out for the mob's ward (CAL-675).
     armor_weapon: Tag? = none
+    // The known movement of the entity an enchantment's effect is done to, lent out for it,
+    // `Entity.getKnownMovement`, `known_movement_of` before it was lent: its steering player's last
+    // movement, a minecart's kept to 0.4 across; none where it's its own motion (CAL-1304).
+    effect_known: (f64, f64, f64)? = none
     // What an explosion going off came from, by its ID, as a criterion's predicates read it,
     // where it's no longer among its level's entities, as a wind charge, primed TNT and an end
     // crystal aren't as they go off, `explode_gone` (D666).
@@ -4612,6 +4616,12 @@ impl Network {
 
     pub fn set_access(mut self, access: own Access) {
         self.access = access
+    }
+
+    /// The game rule `name`, without its namespace, as the world keeps it, a boolean's 1 or 0,
+    /// or none where it holds no such rule, as a test reads it (CAL-1304).
+    pub fn rule_value(self, name: String) -> i32? {
+        return self.world.game_rules.value_of(name)
     }
 
     /// Sets the level functions are read at, `function-permission-level`,
@@ -59351,10 +59361,13 @@ impl Network {
     }
 
     // `handleSetGameRule` (CAL-446): for a game master, each rule there is set where its value
-    // reads as its argument reads it, `deserialize`: `true` or `false`, or a whole number in its
-    // range, nothing after it. It's set as the command sets it, `GameRules.set`, then each op told,
-    // `commands.gamerule.set`, as `sendSystemMessage` tells them (CAL-1111). A rule there isn't is
-    // logged, as is anyone else's ask.
+    // reads as its argument reads it, `deserialize`: `true` or `false`, quoted or not, as
+    // `readBoolean` reads a string, or a whole number in its range, `readInt`, nothing after it
+    // (CAL-1304). It's set as the command sets it, `GameRules.set`, but where the world's features
+    // don't enable it, the minecart rule without `minecart_improvements`, which is logged and left
+    // unsaved and untold (CAL-1304); then each op told, `commands.gamerule.set`, as
+    // `sendSystemMessage` tells them (CAL-1111). A rule there isn't is logged, as is anyone else's
+    // ask.
     fn set_game_rules(mut self, con: mut Connection, g: ServerboundSetGameRule) {
         if con.player.level < GAMEMASTERS {
             self.logs.push(Entry.warn("Player {player_name(con)} tried to set game rule values without required permissions"))
@@ -59368,24 +59381,37 @@ impl Network {
                 continue
             }
             var value: i32? = none
+            var r = CommandReader.new(e.value.copy())
             if number == some(true) {
-                if let v = i32.parse(e.value.copy()) {
-                    if let (low, high) = rule_range(name.copy()) {
-                        if v >= low and v <= high {
-                            value = some(v)
+                match r.read_int() {
+                    ok(v) => {
+                        if let (low, high) = rule_range(name.copy()) {
+                            if v >= low and v <= high and not r.can_read() {
+                                value = some(v)
+                            }
                         }
-                    }
+                    },
+                    err(_) => {},
                 }
-            } else if e.value == "true" {
-                value = some(1)
-            } else if e.value == "false" {
-                value = some(0)
+            } else {
+                match r.read_boolean() {
+                    ok(b) => {
+                        if not r.can_read() {
+                            value = some(if b { 1 } else { 0 })
+                        }
+                    },
+                    err(_) => {},
+                }
             }
             let v = value else continue
-            self.world.game_rules.set(name.copy(), v)
-            self.rule_changed(name.copy(), v)
-            self.rule_told(mut con, name.copy(), v != 0)
             let shown = rule_shown(number ?? false, v)
+            if rule_enabled(name.copy(), self.world_features() & MINECART_IMPROVEMENTS != 0) {
+                self.world.game_rules.set(name.copy(), v)
+                self.rule_changed(name.copy(), v)
+                self.rule_told(mut con, name.copy(), v != 0)
+            } else {
+                self.logs.push(Entry.warn("Tried to set invalid game rule 'minecraft:{name}' to value '{shown}'"))
+            }
             // The rule by its short name, `id`'s `toShortString`.
             let message = Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)])
             let sender_op = match con.profile {
@@ -88556,11 +88582,14 @@ impl Network {
     // by itself (CAL-547). What it can't do is said to be missing.
     fn effect_on_stand(mut self, es: own LevelEntities, d: usize, id: i32, lv: i32, what: Attacked) -> LevelEntities {
         var all = es
+        let known = all.list.known_movement_of(id)
         let lent = all.list.lend_stand(id) else return all
         var stand = lent
         var missing = List<String>()
         self.put_entities(d, all)
+        self.effect_known = known
         self.effect_on_living(d, mut stand.living, lv, what, some(id), mut missing)
+        self.effect_known = none
         all = self.take_entities(d)
         all.list.give_back_stand(stand)
         for w in missing {
@@ -88866,10 +88895,14 @@ impl Network {
     // `effect_on_living` of the mob `id` of the level `d`, of `es`, lent out for it (CAL-493).
     fn effect_on_mob(mut self, es: own LevelEntities, d: usize, id: i32, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> LevelEntities {
         var all = es
+        // Its known movement before it's lent, which a particle effect moves by (CAL-1304).
+        let known = all.list.known_movement_of(id)
         let lent = all.list.lend_mob(id) else return all
         var mob = lent
         self.put_entities(d, all)
+        self.effect_known = known
         self.effect_on_living(d, mut mob.living, lv, what, cause, mut missing)
+        self.effect_known = none
         all = self.take_entities(d)
         all.list.give_back_mob(mob)
         return all
@@ -88893,11 +88926,16 @@ impl Network {
         if all.list.is_mob(id) {
             return self.effect_on_mob(all, d, id, lv, what, cause, mut missing)
         }
+        // What isn't a player or a mob moves a particle effect by its known movement, taken before
+        // it's lent, a boat's its steering player's, a minecart's kept to 0.4 across (CAL-1304).
+        let known = all.list.known_movement_of(id)
         if all.list.is_stand(id) {
             let lent = all.list.lend_stand(id) else return all
             var stand = lent
             self.put_entities(d, all)
+            self.effect_known = known
             self.effect_on_living(d, mut stand.living, lv, what, cause, mut missing)
+            self.effect_known = none
             all = self.take_entities(d)
             all.list.give_back_stand(stand)
             return all
@@ -88907,7 +88945,10 @@ impl Network {
             let silent = c.data.flag(SILENT)
             let place = (c.body.x, c.body.y, c.body.z)
             self.put_entities(d, all)
-            if self.body_effect(d, mut c.body, silent, place, lv, what, cause, none, mut missing) {
+            self.effect_known = known
+            let effected = self.body_effect(d, mut c.body, silent, place, lv, what, cause, none, mut missing)
+            self.effect_known = none
+            if effected {
                 c.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -88919,7 +88960,10 @@ impl Network {
             let silent = b.silent()
             let place = (b.body.x, b.body.y, b.body.z)
             self.put_entities(d, all)
-            if self.body_effect(d, mut b.body, silent, place, lv, what, cause, none, mut missing) {
+            self.effect_known = known
+            let effected = self.body_effect(d, mut b.body, silent, place, lv, what, cause, none, mut missing)
+            self.effect_known = none
+            if effected {
                 b.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -88931,7 +88975,10 @@ impl Network {
             let silent = c.silent()
             let place = (c.body.x, c.body.y, c.body.z)
             self.put_entities(d, all)
-            if self.body_effect(d, mut c.body, silent, place, lv, what, cause, none, mut missing) {
+            self.effect_known = known
+            let effected = self.body_effect(d, mut c.body, silent, place, lv, what, cause, none, mut missing)
+            self.effect_known = none
+            if effected {
                 c.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -89140,9 +89187,10 @@ impl Network {
     }
 
     // `SpawnParticlesEffect.apply` for what has the body `body` in the level `d`, about `place`
-    // (CAL-493): about it or in its box, with its motion for its known movement, each drawn from
-    // its random, sent to those near at once, with its options where it has any, `effect_particle`
-    // (CAL-675).
+    // (CAL-493): about it or in its box, moving by its known movement, `getKnownMovement`, as its
+    // level had it before it was lent out, `effect_known`, else by its motion (CAL-1304), each
+    // drawn from its random, sent to those near at once, with its options where it has any,
+    // `effect_particle` (CAL-675).
     fn body_particles(mut self, d: usize, body: mut Body, place: (f64, f64, f64), effect: JavaHashMap<String, Tag>) {
         let (width, height) = (body.width, body.height)
         let (px, py, pz) = place
@@ -89153,9 +89201,10 @@ impl Network {
         let x = particle_coordinate(horizontal.copy(), px, px, width, mut body.random)
         let y = particle_coordinate(vertical, py, py + f64(height / 2.0f32), height, mut body.random)
         let z = particle_coordinate(horizontal, pz, pz, width, mut body.random)
-        let vx = particle_velocity(across.copy(), body.vx, mut body.random)
-        let vy = particle_velocity(up, body.vy, mut body.random)
-        let vz = particle_velocity(across, body.vz, mut body.random)
+        let (mx, my, mz) = self.effect_known ?? (body.vx, body.vy, body.vz)
+        let vx = particle_velocity(across.copy(), mx, mut body.random)
+        let vy = particle_velocity(up, my, mut body.random)
+        let vz = particle_velocity(across, mz, mut body.random)
         let speed = if effect.contains("speed") { float_sample(mut body.random, effect["speed"].copy()) } else { 0.0f32 }
         if not effect.contains("particle") or not self.effect_particle(d, effect["particle"].copy(), x, y, z, vx, vy, vz, speed) {
             return
