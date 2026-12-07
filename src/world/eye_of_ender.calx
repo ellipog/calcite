@@ -6,8 +6,9 @@
 /// to go as an eye does that doesn't survive.
 ///
 /// Each tick, as `tickNonPassenger` and `EyeOfEnder.tick` run it, it's kept where it was,
-/// `commonTick`; then `Entity.baseTick`'s: its speed, its portal's cooldown run down, which it
-/// never goes through, as it's never inside what it's in, `applyEffectsFromBlocks`; its fluids,
+/// `commonTick`; then `Entity.baseTick`'s: its speed, its portal's cooldown run down, and the
+/// portal it's in taken, `handlePortal`, which only a piston's push puts it in, its own tick never
+/// asking what it's inside, `applyEffectsFromBlocks` (CAL-1115); its fluids,
 /// the currents pushing it, with a splash coming into water; its fire, which doesn't hurt it,
 /// `hurtServer`; its fall halved in lava; and gone below the world. Then it goes where its motion
 /// takes it, through anything, its motion turned toward where it's sent first where it's sent,
@@ -17,8 +18,10 @@ module world.eye_of_ender
 
 import nbt.tag.{Tag}
 import server.log.{Entry}
-import world.body.{Body, BodyFacts, EntitySound, bool_or, int_or}
+import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
 import world.collision.{CollisionBlocks}
+import world.inside.{Acted, Gateways, Movement, Rain}
+import world.thrown.{projectile_blocks_act_delayed}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, thrown_data}
 import worldgen.facts.{Facts}
 
@@ -38,6 +41,10 @@ pub struct EyeOfEnder {
     pub target: (f64, f64, f64)? = none
     pub life: i32 = 0
     pub survives: bool = false
+    /// What blocks a piston pushed it through did, and the portal its base tick took it through,
+    /// for its level to do, each after the sounds heard before it (CAL-1115).
+    pub acted: List<Acted> = List<Acted>()
+    pub acted_after: List<usize> = List<usize>()
 }
 
 impl EyeOfEnder {
@@ -85,7 +92,7 @@ impl EyeOfEnder {
     /// doesn't survive; gone below the world, it's gone without, unless its life runs out too.
     /// Its level posts the `SPLASH` its base tick kept between the two halves, `base_tick` and
     /// `fly` (CAL-732).
-    pub fn tick<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> bool {
+    pub fn tick<B: CollisionBlocks + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> bool {
         self.base_tick(f, t, blocks, min_y, fast_lava, mut sounds)
         return self.fly(mut sounds)
     }
@@ -93,7 +100,7 @@ impl EyeOfEnder {
     /// Its tick up to its flight, `commonTick` and `Entity.baseTick`: a splash coming into water
     /// keeps its `SPLASH` in `posted`, for its level to post before the rest of its tick,
     /// `doWaterSplashEffect` (CAL-732).
-    pub fn base_tick<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn base_tick<B: CollisionBlocks + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         // `commonTick`.
         self.body.xo = self.body.x
         self.body.yo = self.body.y
@@ -104,6 +111,23 @@ impl EyeOfEnder {
         self.body.compute_speed()
         if self.body.portal_cooldown > 0 {
             self.body.portal_cooldown -= 1
+        }
+        // `handlePortal`: the portal a piston pushed it into, where it's alive and rides nothing,
+        // its cooldown then 300, an end gateway or an end portal within its level taking it there,
+        // those who see it not told, as it has an update interval and isn't moved by its client
+        // too; else what it saves then its level's to take on, as an item's (CAL-1115).
+        let alive = not self.body.removed
+        let unridden = self.body.vehicle == none
+        if let p = self.body.portal_goes(alive and unridden, PORTAL_DELAY) {
+            if p.within(blocks) {
+                if let done = self.body.gateway_goes(p, blocks, false, false) {
+                    self.act(done, sounds.len())
+                }
+            } else {
+                let saved = self.saved()
+                let way = self.body.travel(p, saved)
+                self.act(Acted.Travel(way), sounds.len())
+            }
         }
         _ = self.body.update_fluids_pushed(f, t, blocks, fast_lava, true, true, mut sounds)
         // Its fire burns down; what it'd hurt every 20 ticks doesn't, `hurtServer`.
@@ -141,6 +165,31 @@ impl EyeOfEnder {
         }
         self.body.removed = true
         return true
+    }
+
+    /// What blocks do to it as a piston pushes it from `from`, `moveEntityByPiston`'s
+    /// `applyEffectsFromBlocks(previousPos, position)` (CAL-1115), which its own tick never runs:
+    /// on the ground, the block it's on stepped on, `stepOn`; what it goes through along the push,
+    /// `checkInsideBlocks`, as any entity's, a bubble column's push too, nothing hurting it,
+    /// `hurtServer`, a portal holding it 300 ticks after; its fire put out in rain, and its fire's
+    /// tail, `setRemainingFireTicks(-getFireImmuneTicks())`; then the push's move forgotten,
+    /// `removeLatestMovementRecording`. What its level's to do kept in `acted`.
+    pub fn piston_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
+        if self.body.removed {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, none) {
+            self.act(a, sounds.len())
+        }
+        let moves: List<Movement> = [Movement { from: from, to: (self.body.x, self.body.y, self.body.z) }]
+        projectile_blocks_act_delayed(mut self.body, mut self.data, mut self.acted, mut self.acted_after, false, true, none, none, PORTAL_DELAY, f, blocks, moves, mut sounds)
+        self.body.forget_move()
+    }
+
+    // What its level's to do, after `heard` of its tick's sounds (CAL-1115).
+    fn act(mut self, a: own Acted, heard: usize) {
+        self.acted.push(a)
+        self.acted_after.push(heard)
     }
 
     /// What `saveAsPassenger` saves of it: its type and what every entity saves, `world.body`'s;
