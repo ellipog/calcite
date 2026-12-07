@@ -106,6 +106,13 @@ const MAP_ORDER: [str; 59] = [
 /// The one rule only a feature that isn't on by default enables, `minecart_improvements`.
 const MINECART_RULE: str = "max_minecart_speed"
 
+/// Whether the world's features enable the rule `name`, without its namespace, so `GameRules`
+/// holds it, `minecarts` whether `minecart_improvements` is on: every rule but the minecart one,
+/// which only with it (CAL-1192).
+pub fn rule_enabled(name: String, minecarts: bool) -> bool {
+    return name != MINECART_RULE or minecarts
+}
+
 /// The rules the world saves, by their IDs, and whether they've changed since they were saved.
 pub struct GameRuleMap {
     values: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
@@ -123,27 +130,16 @@ impl GameRuleMap {
         return out
     }
 
-    /// The rules of the file's `data`, each as its codec reads it, where it does: a rule the
-    /// registry doesn't have, or whose value its codec doesn't read, is left out, as the
-    /// dispatched map's partial result leaves it. Then, as `GameRules` makes them, each rule the
-    /// world's features enable that's missing gets its default, and each they don't goes, either
-    /// marking them to be saved.
+    /// The rules of the file's `data`, each as its codec reads it, where it does, `read_rules`:
+    /// a rule the registry doesn't have, or whose value its codec doesn't read, is left out, as
+    /// the dispatched map's partial result leaves it. Then, as `GameRules` makes them, each rule
+    /// the world's features enable that's missing gets its default, and each they don't goes,
+    /// either marking them to be saved.
     pub fn load(data: JavaHashMap<String, Tag>, minecarts: bool) -> GameRuleMap {
         var out = GameRuleMap()
-        for (name, is_int, _, min, max) in RULES {
-            let id = "minecraft:{name}"
-            if not data.contains(id) {
-                continue
-            }
-            if is_int {
-                if let n = data[id].number_int() {
-                    if n >= min and n <= max {
-                        out.values.insert(id, Tag.Int(n))
-                    }
-                }
-            } else if let b = data[id].number_bool() {
-                out.values.insert(id, Tag.Byte(if b { 1i8 } else { 0i8 }))
-            }
+        let (read, _) = read_rules(data)
+        for (id, value) in read {
+            out.values.insert(id.copy(), value.copy())
         }
         out.fill(minecarts)
         return out
@@ -154,7 +150,7 @@ impl GameRuleMap {
     fn fill(mut self, minecarts: bool) {
         for (name, is_int, value, _, _) in RULES {
             let id = "minecraft:{name}"
-            let enabled = name != MINECART_RULE or minecarts
+            let enabled = rule_enabled(String(name), minecarts)
             if enabled and not self.values.contains(id) {
                 self.values.insert(id, if is_int { Tag.Int(value) } else { Tag.Byte(i8.wrap(value)) })
                 self.dirty = true
@@ -238,6 +234,82 @@ impl GameRuleMap {
     /// Their `data`, as the codec writes it: each rule by its ID.
     pub fn pack(self) -> Tag {
         return Tag.Compound(self.values.copy())
+    }
+}
+
+/// `data` as `GameRuleMap.CODEC`, `Codec.dispatchedMap(GAME_RULE.byNameCodec(), ...)`, reads it
+/// (CAL-1192): in the compound's order, each key an identifier, `Identifier.read`, so
+/// `keep_inventory` is `minecraft:keep_inventory`, and each value by its rule's codec, a number
+/// for one that's true or false, `Codec.BOOL`, or one in its range, `intRange`; a rule given
+/// twice is kept as it first came. The rules read, by their full IDs, and DFU's error where any
+/// entry didn't read, as `readSavedData` logs it: each entry's messages, the last first, as
+/// `apply2stable` joins them, a key's twice as its value takes its error, then ` missed input: `
+/// and the entries that didn't, a compound.
+pub fn read_rules(data: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, String?) {
+    var out = JavaHashMap<String, Tag>()
+    var error: String? = none
+    var missed = JavaHashMap<String, Tag>()
+    for (key, value) in data {
+        var problem: String? = none
+        match Identifier.read_codec(key.copy()) {
+            ok(id) => {
+                var rule: (str, bool, i32, i32, i32)? = none
+                if id.namespace == "minecraft" {
+                    for r in RULES {
+                        let (name, _, _, _, _) = r
+                        if id.path == name {
+                            rule = some(r)
+                        }
+                    }
+                }
+                match rule {
+                    some((name, is_int, _, min, max)) => {
+                        var read: Tag? = none
+                        if is_int {
+                            match value.number_int() {
+                                some(n) => {
+                                    if n >= min and n <= max {
+                                        read = some(Tag.Int(n))
+                                    } else {
+                                        problem = some("Value {n} outside of range [{min}:{max}]")
+                                    }
+                                },
+                                none => problem = some(String("Not a number")),
+                            }
+                        } else {
+                            match value.number_bool() {
+                                some(b) => read = some(Tag.Byte(if b { 1i8 } else { 0i8 })),
+                                none => problem = some(String("Not a number")),
+                            }
+                        }
+                        if let r = read {
+                            let full = "minecraft:{name}"
+                            if out.contains(full) {
+                                problem = some("Duplicate entry for key: '{name}'")
+                            } else {
+                                out.insert(full, r)
+                            }
+                        }
+                    },
+                    none => {
+                        let e = "Unknown registry key in ResourceKey[minecraft:root / minecraft:game_rule]: {id.to_string()}"
+                        problem = some("{e}; {e}")
+                    },
+                }
+            },
+            err(e) => problem = some("{e}; {e}"),
+        }
+        if let p = problem {
+            missed.insert(key.copy(), value.copy())
+            error = match error {
+                some(before) => some("{p}; {before}"),
+                none => some(p),
+            }
+        }
+    }
+    return match error {
+        some(e) => (out, some("{e} missed input: {Tag.Compound(missed).to_snbt()}")),
+        none => (out, none),
     }
 }
 
