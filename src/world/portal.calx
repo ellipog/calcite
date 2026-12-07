@@ -236,83 +236,323 @@ pub fn free_center<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, b
     return closest_free(allowed, grown, cx, cy, cz)
 }
 
-// `Shapes.join(allowed, grown, ONLY_FIRST).closestPointTo(x, y, z)`: the shape split into cells by
-// every box's faces within it, those of `allowed` that no box of `grown` holds, and of them the
-// point nearest x, y, z, each clamped into its cell. None where every cell's taken. The nearest
-// is the same as of the boxes vanilla merges the cells into; of two as near, it's the first by y,
-// then x, then z, as vanilla goes through them, which can differ from its first only where the
-// merged boxes go another way.
-fn closest_free(allowed: Aabb, grown: List<Aabb>, x: f64, y: f64, z: f64) -> (f64, f64, f64)? {
-    var xs: List<f64> = [allowed.min_x, allowed.max_x]
-    var ys: List<f64> = [allowed.min_y, allowed.max_y]
-    var zs: List<f64> = [allowed.min_z, allowed.max_z]
+/// `Shapes.join(allowed, expanded, ONLY_FIRST).closestPointTo(x, y, z)` (CAL-1142), each step as
+/// vanilla's shapes take it: `expanded`, the boxes of `grown` joined in turn, `Shapes.or`, each
+/// join merged into boxes and made again of them, `optimize`; the cells of `allowed` it doesn't
+/// hold, `ONLY_FIRST`, made again of the boxes they merge into; then of the boxes those cells
+/// merge into, in the order `forAllBoxes` gives them, the point nearest x, y, z, each clamped into
+/// its box, the first of two as near. None where every cell's taken.
+pub fn closest_free(allowed: Aabb, grown: List<Aabb>, x: f64, y: f64, z: f64) -> (f64, f64, f64)? {
+    var expanded = Cells.empty()
     for g in grown {
-        add_cut(mut xs, g.min_x, allowed.min_x, allowed.max_x)
-        add_cut(mut xs, g.max_x, allowed.min_x, allowed.max_x)
-        add_cut(mut ys, g.min_y, allowed.min_y, allowed.max_y)
-        add_cut(mut ys, g.max_y, allowed.min_y, allowed.max_y)
-        add_cut(mut zs, g.min_z, allowed.min_z, allowed.max_z)
-        add_cut(mut zs, g.max_z, allowed.min_z, allowed.max_z)
+        expanded = optimized(joined(expanded, Cells.of_box(g), OR))
     }
-    sort(mut xs)
-    sort(mut ys)
-    sort(mut zs)
+    let free = optimized(joined(Cells.of_box(allowed), expanded, ONLY_FIRST))
     var best: (f64, f64, f64)? = none
     var best_d = 0.0
-    for j in 0..ys.len() - 1 {
-        for i in 0..xs.len() - 1 {
-            for k in 0..zs.len() - 1 {
-                let mx = (xs[i] + xs[i + 1]) / 2.0
-                let my = (ys[j] + ys[j + 1]) / 2.0
-                let mz = (zs[k] + zs[k + 1]) / 2.0
-                var taken = false
-                for g in grown {
-                    if mx > g.min_x and mx < g.max_x and my > g.min_y and my < g.max_y and mz > g.min_z and mz < g.max_z {
-                        taken = true
-                        break
-                    }
-                }
-                if taken {
-                    continue
-                }
-                let px = clamp(x, xs[i], xs[i + 1])
-                let py = clamp(y, ys[j], ys[j + 1])
-                let pz = clamp(z, zs[k], zs[k + 1])
-                let d = (x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz)
-                if best == none or d < best_d {
-                    best = some((px, py, pz))
-                    best_d = d
-                }
-            }
+    for (x1, y1, z1, x2, y2, z2) in merged_boxes(free) {
+        let px = clamp(x, free.xs[usize.wrap(x1)], free.xs[usize.wrap(x2)])
+        let py = clamp(y, free.ys[usize.wrap(y1)], free.ys[usize.wrap(y2)])
+        let pz = clamp(z, free.zs[usize.wrap(z1)], free.zs[usize.wrap(z2)])
+        let d = (px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z)
+        if best == none or d < best_d {
+            best = some((px, py, pz))
+            best_d = d
         }
     }
     return best
 }
 
-// Adds the cut `v` to `cuts` where it's within `lo` to `hi` and not within 1.0E-7 of one there,
-// as `IndirectMerger` merges them.
-fn add_cut(cuts: mut List<f64>, v: f64, lo: f64, hi: f64) {
-    if v <= lo + 1.0e-7 or v >= hi - 1.0e-7 {
-        return
-    }
-    for c in cuts {
-        if (c - v).abs() < 1.0e-7 {
-            return
-        }
-    }
-    cuts.push(v)
+// The ops of `BooleanOp` the joins here use: what each gives of whether a cell is full in the
+// first shape and in the second, `OR` and `ONLY_FIRST`.
+const OR: i32 = 0
+const ONLY_FIRST: i32 = 1
+
+// `BooleanOp.apply` of `op` to whether a cell's full in the first shape, `a`, and in the second.
+fn applied(op: i32, a: bool, b: bool) -> bool {
+    return if op == OR { a or b } else { a and not b }
 }
 
-// Sorts `values` from the least.
-fn sort(values: mut List<f64>) {
-    for i in 1..values.len() {
-        var j = i
-        while j > 0 and values[j - 1] > values[j] {
-            let t = values[j]
-            values[j] = values[j - 1]
-            values[j - 1] = t
-            j -= 1
+// A shape as vanilla's `ArrayVoxelShape` keeps it (CAL-1142): its cuts along each axis, and which
+// cells between them are full, by x, then y, then z, as `BitSetDiscreteVoxelShape.getIndex` lays
+// them out.
+struct Cells {
+    xs: List<f64>
+    ys: List<f64>
+    zs: List<f64>
+    full: List<bool>
+}
+
+impl Cells {
+    // `Shapes.empty()`: no cells, its cuts each a lone 0.
+    fn empty() -> Cells {
+        return Cells { xs: [0.0], ys: [0.0], zs: [0.0], full: List<bool>() }
+    }
+
+    // `Shapes.create` of the box `b`, a cell between its faces, `ArrayVoxelShape`, as none of the
+    // boxes here is within a block's 0 to 1 on every axis; empty where it's thinner than 1.0E-7
+    // any way.
+    fn of_box(b: Aabb) -> Cells {
+        if b.max_x - b.min_x < 1.0e-7 or b.max_y - b.min_y < 1.0e-7 or b.max_z - b.min_z < 1.0e-7 {
+            return Cells.empty()
         }
+        return Cells { xs: [b.min_x, b.max_x], ys: [b.min_y, b.max_y], zs: [b.min_z, b.max_z], full: [true] }
+    }
+
+    fn x_size(self) -> i32 {
+        return i32.wrap(self.xs.len()) - 1
+    }
+
+    fn y_size(self) -> i32 {
+        return i32.wrap(self.ys.len()) - 1
+    }
+
+    fn z_size(self) -> i32 {
+        return i32.wrap(self.zs.len()) - 1
+    }
+
+    // `isFullWide`: whether the cell at x, y, z is full, none outside its cells.
+    fn at(self, x: i32, y: i32, z: i32) -> bool {
+        if x < 0 or y < 0 or z < 0 or x >= self.x_size() or y >= self.y_size() or z >= self.z_size() {
+            return false
+        }
+        return self.full[usize.wrap((x * self.y_size() + y) * self.z_size() + z)]
+    }
+
+    // `isEmpty`: whether no cell's full.
+    fn is_empty(self) -> bool {
+        for c in self.full {
+            if c {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+// How two shapes' cuts along an axis merge, `Shapes.createIndexMerger` (CAL-1142): the cuts, and
+// for each cell between them the cell of the first and of the second it's in, `forMergedIndexes`,
+// one past or before either's own where it's in none.
+struct Merged {
+    cuts: List<f64>
+    firsts: List<i32>
+    seconds: List<i32>
+}
+
+// `createIndexMerger` of the cuts `first` and `second`, where the first's cells matter alone,
+// `first_only`, and the second's, `second_only`: `NonOverlappingMerger` where one ends 1.0E-7 or
+// more before the other begins; `IdenticalMerger` where they're the same; else `IndirectMerger`.
+fn merged_cuts(first: List<f64>, second: List<f64>, first_only: bool, second_only: bool) -> Merged {
+    let first_last = first[first.len() - 1]
+    let second_last = second[second.len() - 1]
+    if first_last < second[0] - 1.0e-7 {
+        return apart(first, second, false)
+    }
+    if second_last < first[0] - 1.0e-7 {
+        return apart(second, first, true)
+    }
+    if first == second {
+        var same = Merged { cuts: first.copy(), firsts: List<i32>(), seconds: List<i32>() }
+        for i in 0..first.len() - 1 {
+            same.firsts.push(i32.wrap(i))
+            same.seconds.push(i32.wrap(i))
+        }
+        return same
+    }
+    return indirect(first, second, first_only, second_only)
+}
+
+// `NonOverlappingMerger` of the cuts `lower`, which end before `upper` begin, the two swapped
+// back where `swap`: `lower`'s, then `upper`'s, with the gap between a cell of neither.
+fn apart(lower: List<f64>, upper: List<f64>, swap: bool) -> Merged {
+    var out = Merged { cuts: lower.copy(), firsts: List<i32>(), seconds: List<i32>() }
+    for c in upper {
+        out.cuts.push(c)
+    }
+    var pairs = List<(i32, i32)>()
+    let lower_size = i32.wrap(lower.len())
+    for i in 0..lower_size {
+        pairs.push((i, -1))
+    }
+    for i in 0..i32.wrap(upper.len()) - 1 {
+        pairs.push((lower_size - 1, i))
+    }
+    for (a, b) in pairs {
+        out.firsts.push(if swap { b } else { a })
+        out.seconds.push(if swap { a } else { b })
+    }
+    return out
+}
+
+// `IndirectMerger` of the cuts `first` and `second`: each in turn from the least, the first's
+// where it's less than the second's and 1.0E-7, a cut of one whose cells don't matter alone left
+// out before the other's first and past its last, and one within 1.0E-7 of the last taken
+// merged into it, its cells' indices then the later's.
+fn indirect(first: List<f64>, second: List<f64>, first_only: bool, second_only: bool) -> Merged {
+    let first_size = first.len()
+    let second_size = second.len()
+    let skip_first = not first_only
+    let skip_second = not second_only
+    var cuts = List<f64>()
+    var firsts = List<i32>()
+    var seconds = List<i32>()
+    var fi: usize = 0
+    var si: usize = 0
+    var last: f64? = none
+    loop {
+        let out_first = fi >= first_size
+        let out_second = si >= second_size
+        if out_first and out_second {
+            break
+        }
+        let chose_first = not out_first and (out_second or first[fi] < second[si] + 1.0e-7)
+        if chose_first {
+            fi += 1
+            if skip_first and (si == 0 or out_second) {
+                continue
+            }
+        } else {
+            si += 1
+            if skip_second and (fi == 0 or out_first) {
+                continue
+            }
+        }
+        let fk = i32.wrap(fi) - 1
+        let sk = i32.wrap(si) - 1
+        let next = if chose_first { first[fi - 1] } else { second[si - 1] }
+        var merges = false
+        if let l = last {
+            merges = l >= next - 1.0e-7
+        }
+        if merges {
+            let k = cuts.len() - 1
+            firsts[k] = fk
+            seconds[k] = sk
+        } else {
+            cuts.push(next)
+            firsts.push(fk)
+            seconds.push(sk)
+            last = some(next)
+        }
+    }
+    // `resultLength`, at least 1, its cells one fewer.
+    if cuts.is_empty() {
+        cuts.push(0.0)
+        firsts.push(0)
+        seconds.push(0)
+    }
+    _ = firsts.pop()
+    _ = seconds.pop()
+    return Merged { cuts: cuts, firsts: firsts, seconds: seconds }
+}
+
+// `Shapes.joinUnoptimized` of `first` and `second` by `op` (CAL-1142): where either is empty, the
+// other where its cells matter alone, else empty; else each axis's cuts merged, and each cell
+// between them full where `op` has it of the cells of each it's in, `BitSetDiscreteVoxelShape.join`.
+fn joined(first: Cells, second: Cells, op: i32) -> Cells {
+    let first_only = applied(op, true, false)
+    let second_only = applied(op, false, true)
+    if first.is_empty() {
+        return if second_only { second.copy() } else { Cells.empty() }
+    }
+    if second.is_empty() {
+        return if first_only { first.copy() } else { Cells.empty() }
+    }
+    let mx = merged_cuts(first.xs, second.xs, first_only, second_only)
+    let my = merged_cuts(first.ys, second.ys, first_only, second_only)
+    let mz = merged_cuts(first.zs, second.zs, first_only, second_only)
+    var full = List<bool>()
+    for i in 0..mx.firsts.len() {
+        for j in 0..my.firsts.len() {
+            for k in 0..mz.firsts.len() {
+                full.push(applied(op, first.at(mx.firsts[i], my.firsts[j], mz.firsts[k]), second.at(mx.seconds[i], my.seconds[j], mz.seconds[k])))
+            }
+        }
+    }
+    return Cells { xs: mx.cuts, ys: my.cuts, zs: mz.cuts, full: full }
+}
+
+// `VoxelShape.optimize` of `c` (CAL-1142): empty, then each box its cells merge into joined to it in
+// turn, `joinUnoptimized(..., OR)`, so its cuts are those of the boxes alone.
+fn optimized(c: Cells) -> Cells {
+    var out = Cells.empty()
+    for (x1, y1, z1, x2, y2, z2) in merged_boxes(c) {
+        let b = Aabb { min_x: c.xs[usize.wrap(x1)], min_y: c.ys[usize.wrap(y1)], min_z: c.zs[usize.wrap(z1)], max_x: c.xs[usize.wrap(x2)], max_y: c.ys[usize.wrap(y2)], max_z: c.zs[usize.wrap(z2)] }
+        out = joined(out, Cells.of_box(b), OR)
+    }
+    return out
+}
+
+// `BitSetDiscreteVoxelShape.forAllBoxes` of `c`, its neighbours merged (CAL-1142): through its
+// cells by y, then x, then z, each run along z of full cells as it ends taken, `clearZStrip`,
+// then grown along x while the next run's full, then along y while the rectangle above is,
+// each taken as it's grown into; its cells' indices, from the least corner to one past the
+// greatest.
+fn merged_boxes(c: Cells) -> List<(i32, i32, i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32, i32, i32)>()
+    let (nx, ny, nz) = (c.x_size(), c.y_size(), c.z_size())
+    var bits = c.full.copy()
+    for y in 0..ny {
+        for x in 0..nx {
+            var start = -1
+            for z in 0..=nz {
+                let here = z < nz and bits[usize.wrap((x * ny + y) * nz + z)]
+                if here {
+                    if start == -1 {
+                        start = z
+                    }
+                } else if start != -1 {
+                    var end_x = x
+                    var end_y = y
+                    clear_strip(mut bits, ny, nz, start, z, x, y)
+                    while strip_full(bits, nx, ny, nz, start, z, end_x + 1, y) {
+                        clear_strip(mut bits, ny, nz, start, z, end_x + 1, y)
+                        end_x += 1
+                    }
+                    while rect_full(bits, nx, ny, nz, x, end_x + 1, start, z, end_y + 1) {
+                        for cx in x..=end_x {
+                            clear_strip(mut bits, ny, nz, start, z, cx, end_y + 1)
+                        }
+                        end_y += 1
+                    }
+                    out.push((x, y, start, end_x + 1, end_y + 1, z))
+                    start = -1
+                }
+            }
+        }
+    }
+    return out
+}
+
+// `isZStripFull`: whether every cell from `start` to before `end` along z at x, y is full, none
+// where x or y is past the last.
+fn strip_full(bits: List<bool>, nx: i32, ny: i32, nz: i32, start: i32, end: i32, x: i32, y: i32) -> bool {
+    if x >= nx or y >= ny {
+        return false
+    }
+    for z in start..end {
+        if not bits[usize.wrap((x * ny + y) * nz + z)] {
+            return false
+        }
+    }
+    return true
+}
+
+// `isXZRectangleFull`: whether each run from `start` to before `end` along z is full, at y, for
+// each x from `from_x` to before `to_x`.
+fn rect_full(bits: List<bool>, nx: i32, ny: i32, nz: i32, from_x: i32, to_x: i32, start: i32, end: i32, y: i32) -> bool {
+    for x in from_x..to_x {
+        if not strip_full(bits, nx, ny, nz, start, end, x, y) {
+            return false
+        }
+    }
+    return true
+}
+
+// `clearZStrip`: the cells from `start` to before `end` along z at x, y taken.
+fn clear_strip(bits: mut List<bool>, ny: i32, nz: i32, start: i32, end: i32, x: i32, y: i32) {
+    for z in start..end {
+        bits[usize.wrap((x * ny + y) * nz + z)] = false
     }
 }
 
