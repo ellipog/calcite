@@ -93,6 +93,8 @@ enum Op {
     Xor
     Xnor
     Append
+    // A spawn settings' `overlay`, `MobSpawnSettingsModifier.overlay` (CAL-1100).
+    Overlay
 }
 
 // `CubicBezier.CubicCurve`: `((a t + b) t + c) t`, from a curve's two inner controls.
@@ -557,8 +559,37 @@ impl Environment {
         for (name, kind, default, range, min, max) in catalog() {
             let base = if kind == Kind.Boolean { Value { flag: default != 0.0f32 } } else if kind == Kind.Rgb or kind == Kind.Argb { argb32(color_default(name)) } else { Value { number: default } }
             if kind == Kind.Spawns {
-                // Never read: no check equals its value.
-                samplers.push(Sampler { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: List<Layer>() })
+                // No check equals its value. Its timelines' tracks alone, which natural spawning
+                // reads over each biome's settings, `spawn_layers`; the dimension type's it reads
+                // itself (CAL-1100).
+                var timed = List<Layer>()
+                for t in timelines {
+                    let track = field(field(t, String("tracks")), name)
+                    if track == Tag.End {
+                        continue
+                    }
+                    let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
+                    for s in made.segments {
+                        if uses_sine(s.ease) {
+                            sines = true
+                        }
+                    }
+                    timed.push(Layer.Timed(made))
+                }
+                for t in after {
+                    let track = field(field(t, String("tracks")), name)
+                    if track == Tag.End {
+                        continue
+                    }
+                    let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
+                    for s in made.segments {
+                        if uses_sine(s.ease) {
+                            sines = true
+                        }
+                    }
+                    timed.push(Layer.Timed(made))
+                }
+                samplers.push(Sampler { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: timed })
                 continue
             }
             var layers = List<Layer>()
@@ -704,6 +735,36 @@ impl Environment {
     /// the weather, so that a tri-state's isn't `DEFAULT` (CAL-380).
     pub fn layered(self, at: usize) -> bool {
         return not self.samplers[at].layers.is_empty()
+    }
+
+    /// The timelines' layers of `natural_mob_spawns` as they are at the world's `clocks`, in their
+    /// order (CAL-1100): of each track, the keyframe it's at, as `ofNotInterpolated` steps from
+    /// one to the next, as `{modifier, argument}`, its settings as their codec reads them, which
+    /// `ServerLevel`'s attributes put over the dimension type's and the biome's, and a generating
+    /// region's, of their static layers alone, don't. None where no timeline has a track of it.
+    pub fn spawn_layers(self, clocks: Clocks) -> List<Tag> {
+        var out = List<Tag>()
+        let at = find(String("minecraft:gameplay/natural_mob_spawns")) else return out
+        for layer in self.samplers[at].layers {
+            match layer {
+                Layer.Timed(track) => {
+                    if track.segments.is_empty() {
+                        continue
+                    }
+                    let v = sample(track, clocks, Kind.Spawns, self.table)
+                    let i = i64.saturate(f64(v.number))
+                    if i < 1 or i > i64.wrap(self.rules.len()) {
+                        continue
+                    }
+                    var entry = JavaHashMap<String, Tag>()
+                    entry.insert(String("modifier"), Tag.Str(String(if track.op == Op.Overlay { "overlay" } else { "override" })))
+                    entry.insert(String("argument"), self.rules[usize.wrap(i - 1)].copy())
+                    out.push(Tag.Compound(entry))
+                },
+                _ => {},
+            }
+        }
+        return out
     }
 
     /// The float attribute at `at`, as `value` gives it.
@@ -1462,6 +1523,9 @@ fn hex_of(s: String) -> i32 {
 }
 
 fn op_named(name: String) -> Op {
+    if name == "overlay" {
+        return Op.Overlay
+    }
     if name == "append" {
         return Op.Append
     }
