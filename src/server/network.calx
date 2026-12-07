@@ -18633,10 +18633,9 @@ impl Network {
         }
     }
 
-    // `AbstractMountInventoryMenu.stillValid` of a horse's menu (CAL-179): the horse alive and
-    // within the player's reach and 4 more, `isWithinEntityInteractionRange`.
-    // `isChestVehicleStillValid` of the chest boat `boat` for the player of `con` (CAL-315): there,
-    // not gone, and its box within their reach and 4 more, `isWithinEntityInteractionRange`.
+    // `isChestVehicleStillValid` of the chest boat, chest minecart or hopper minecart `boat` for
+    // the player of `con` (CAL-315): there, not gone, and its box within their reach and 4 more,
+    // `isWithinEntityInteractionRange`.
     fn boat_chest_valid(self, con: Connection, boat: i32) -> bool {
         let d = con.player.dim
         if d >= self.entities.len() {
@@ -61836,13 +61835,21 @@ impl Network {
         }
         if es.list.is_knot(id) {
             // `Player.attack` on a leash knot, which takes it, `skipAttackInteraction`, killed as
-            // it's hurt, `hurtServer`, outside the spawn's protection, with nothing else of an
-            // attack done (CAL-179).
+            // it's hurt, `hurtServer`, where they may interact at its fence, `mayInteract`, with
+            // nothing else of an attack done (CAL-179). One invulnerable to them refuses the hurt,
+            // `isInvulnerableToBase`, and their attack goes on, `attack_unhurt` (CAL-1291).
             let (b, (fx, _, fz)) = es.list.knot_place(id) ?? (Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }, (0, 0, 0))
             let (kx, kz) = (f64(fx) + 0.5, f64(fz) + 0.5)
-            if not self.attackable(con, d, b, kx, kz) or not self.charged(con) or self.spawn_protected(con, d, fx, fz) {
+            if not self.attackable(con, d, b, kx, kz) or not self.charged(con) or self.spawn_protected(con, d, fx, fz) or not self.world.dims[d].border.within(f64(fx), f64(fz)) {
                 self.put_entities(d, es)
                 return true
+            }
+            let refused = match es.list.knot_body(id) {
+                some(knot_body) => knot_body.refuses_player_hurt(con.player.abilities.instabuild),
+                none => false,
+            }
+            if refused {
+                return self.attack_unhurt(mut con, d, es, id, false)
             }
             let after = self.knot_gone_with(es, d, id, mut con)
             self.put_entities(d, after)
@@ -61851,8 +61858,11 @@ impl Network {
         }
         if es.list.is_hanging(id) {
             // `Player.attack` on a hanging entity, which takes it, `skipAttackInteraction`,
-            // hurt, `hurtServer`, outside the spawn's protection, with nothing else of an attack
-            // done (CAL-354).
+            // hurt, `hurtServer`, where they may interact at the block it's on, `mayInteract`,
+            // with nothing else of an attack done (CAL-354). One that refuses the hurt,
+            // `hanging_takes`, lets their attack go on, `attack_unhurt`: their attack strength
+            // from 0, a sprinting one's knockback heard, then `entity.player.attack.nodamage`
+            // (CAL-1291).
             let h = es.list.hanging_of(id) else {
                 self.put_entities(d, es)
                 return true
@@ -61860,9 +61870,12 @@ impl Network {
             let b = h.body.bounding_box()
             let (hx, _, hz) = h.at
             let (fx, fz) = (h.body.x, h.body.z)
-            if not self.attackable(con, d, b, fx, fz) or not self.charged(con) or self.spawn_protected(con, d, hx, hz) {
+            if not self.attackable(con, d, b, fx, fz) or not self.charged(con) or self.spawn_protected(con, d, hx, hz) or not self.world.dims[d].border.within(f64(hx), f64(hz)) {
                 self.put_entities(d, es)
                 return true
+            }
+            if not hanging_takes(con, h) {
+                return self.attack_unhurt(mut con, d, es, id, false)
             }
             let after = self.hurt_hanging_by(es, d, id, mut con)
             self.put_entities(d, after)
@@ -63915,6 +63928,7 @@ impl Network {
             return
         }
         let held = held_in(con, hand)
+        let (kind, duration) = self.interact_animation(con, hand)
         var rode = false
         if not secondary and not out_of_control {
             let who = player_id(con)
@@ -63929,6 +63943,9 @@ impl Network {
             if let seen = self.entity_looted(d, id, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
+            // `SUCCESS`, swung for those who see them with what their hand held,
+            // `swingAndResetAttackStrength` (CAL-1291).
+            self.swing_and_reset(mut con, hand, kind, duration, false)
         }
     }
 
@@ -64118,6 +64135,9 @@ impl Network {
         if not self.world.dims[d].border.within(fx, fz) or not near {
             return
         }
+        // Each `SUCCESS` below is swung for those who see them with what their hand held before
+        // the use, `swingAndResetAttackStrength` (CAL-1291).
+        let (kind, duration) = self.interact_animation(con, hand)
         if chest {
             let held = held_in(con, hand)
             self.open_boat_chest(mut con, d, id)
@@ -64125,6 +64145,7 @@ impl Network {
                 if let seen = self.entity_looted(d, id, con) {
                     self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
                 }
+                self.swing_and_reset(mut con, hand, kind, duration, false)
             }
             return
         }
@@ -64139,6 +64160,7 @@ impl Network {
                 if let seen = self.entity_looted(d, id, con) {
                     self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
                 }
+                self.swing_and_reset(mut con, hand, kind, duration, false)
             }
             return
         }
@@ -64167,6 +64189,7 @@ impl Network {
             if let seen = self.entity_looted(d, id, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
+            self.swing_and_reset(mut con, hand, kind, duration, false)
             return
         }
         if secondary or not room {
@@ -64182,8 +64205,7 @@ impl Network {
             self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
         }
         if rode {
-            // `SUCCESS_SERVER`, the server swinging their arm.
-            let (kind, duration) = self.interact_animation(con, hand)
+            // `SUCCESS_SERVER`, the server swinging their arm, them too.
             self.swing_and_reset(mut con, hand, kind, duration, true)
         }
     }
@@ -81382,9 +81404,28 @@ impl Network {
                         self.put_entities(d, es)
                     }
                 } else {
+                    let chest = es.list.cart_has_chest(id) or es.list.boat_has_chest(id)
                     let (back, h) = self.damage_unliving(es, d, id, dmg, amount, breaker)
+                    // A chest vehicle broken, not taken by a player in creative mode, angers the
+                    // piglins about the player who dealt it, `getDirectEntity`, that see them,
+                    // where `entity_drops` is on, `chestVehicleDestroyed` (CAL-1291).
+                    let destroyed = chest and not back.list.is_cart(id) and not back.list.is_boat(id) and not dmg.creative and back.list.entity_drops
                     self.put_entities(d, back)
                     hurt = h
+                    if destroyed {
+                        if let Picked.Player(slot) = dealer ?? Picked.Entity(d, -1) {
+                            var taken: Connection? = none
+                            if slot < self.connections.len() {
+                                taken = self.connections[slot].take()
+                            }
+                            // Back among the others as they're angered, as a player's always in
+                            // their level.
+                            if let c = taken {
+                                self.connections[slot] = some(c.copy())
+                                self.anger_piglins(c, c.player.dim, true)
+                            }
+                        }
+                    }
                 }
             },
         }
@@ -94556,7 +94597,7 @@ impl Network {
         let knot = es.list.knot_place(id)
         let knot_invulnerable = match es.list.lend_knot(id) {
             some(k) => {
-                let i = k.body.is_invulnerable()
+                let i = k.body.refuses_player_hurt(con.player.abilities.instabuild)
                 es.list.give_back_knot(k)
                 i
             },
@@ -94573,7 +94614,6 @@ impl Network {
         if falling {
             return false
         }
-        let creative = con.player.abilities.instabuild
         var fixed = false
         if let h = hanging {
             let (hx, _, hz) = h.at
@@ -94581,9 +94621,7 @@ impl Network {
                 return false
             }
             fixed = h.is_frame() and h.fixed
-            let invulnerable = h.body.removed or (h.body.is_invulnerable() and not creative)
-            let refused = h.is_cushion() and not con.player.abilities.may_build
-            let takes = not refused and not ((fixed and not creative) or (invulnerable and not fixed))
+            let takes = hanging_takes(con, h)
             let back = self.take_entities(d)
             let after = self.hurt_hanging_by(back, d, id, mut con)
             self.put_entities(d, after)
@@ -94596,7 +94634,7 @@ impl Network {
             if self.spawn_protected(con, d, fx, fz) or not self.world.dims[d].border.within(f64(fx), f64(fz)) {
                 return false
             }
-            if not (knot_invulnerable and not creative) {
+            if not knot_invulnerable {
                 let back = self.take_entities(d)
                 let after = self.knot_gone_with(back, d, id, mut con)
                 self.put_entities(d, after)
@@ -94682,9 +94720,18 @@ impl Network {
                 es = back
                 hurt = did
             } else if vehicle {
+                let chest = es.list.cart_has_chest(id) or es.list.boat_has_chest(id)
                 let (back, did) = self.shoot_vehicle(es, d, id, source, base + magic, false, false, some((who.most, who.least)), 0.0)
                 es = back
                 hurt = did
+                // Broken, not taken by a player in creative mode, a chest vehicle's
+                // `chestVehicleDestroyed` angers the piglins about the player who dealt it that
+                // see them, where `entity_drops` is on, as a hit's does (CAL-1291).
+                if chest and not es.list.is_cart(id) and not es.list.is_boat(id) and not source.creative and es.list.entity_drops {
+                    self.put_entities(d, es)
+                    self.anger_piglins(con, d, true)
+                    es = self.take_entities(d)
+                }
             } else if es.list.is_unliving_target(id) {
                 let (back, did) = self.damage_unliving(es, d, id, source, base + magic, some(slot))
                 es = back
@@ -101663,6 +101710,12 @@ fn hotbar_of(con: Connection) -> List<Tag?> {
 // The 16 dyes' colours, in `DyeColor`'s order, by their IDs (CAL-158).
 fn dye_names() -> List<str> {
     return ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+}
+
+// Whether the hanging entity `h` takes a hit by the player `con`, `Hanging.takes_player_hit`
+// (CAL-1291).
+fn hanging_takes(con: Connection, h: Hanging) -> bool {
+    return h.takes_player_hit(con.player.abilities.instabuild, con.player.abilities.may_build)
 }
 
 // `getCurrentItemAttackStrengthDelay`: the ticks to a player's full attack, `1 / attack_speed *
