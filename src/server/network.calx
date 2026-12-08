@@ -19734,6 +19734,26 @@ impl Network {
         return fx
     }
 
+    // `MerchantMenu.updateSellItem` with `items` and `offers` already in hand, when `self.items`
+    // or `self.entities[d]` is lent out (CAL-1447).
+    fn resold_offers(self, con: mut Connection, items: ItemCodecs, offers: List<Tag>) -> List<Effect> {
+        var fx = List<Effect>()
+        if trader_of(con) == none {
+            return fx
+        }
+        var slots = self.container_slots(con)
+        slots.offers = offers.copy()
+        update_sell(mut slots, items, mut fx)
+        if let o = con.player.container.take() {
+            var open = o
+            open.held = slots.container.copy()
+            open.hint = slots.hint
+            open.active = slots.active
+            con.player.container = some(open)
+        }
+        return fx
+    }
+
     // `handleSelectTrade` (CAL-160): where the player has a merchant's menu open that's still
     // valid, the trade they picked, `setSelectionHint` and `tryMoveItems`; what moved is sent as
     // their next tick broadcasts their menu.
@@ -21394,7 +21414,13 @@ impl Network {
         let uuid = who else return k
         let slot = self.slot_of_uuid(d, uuid) else return k
         var con = self.connections[slot].take() else return k
-        let told = self.resold(mut con)
+        var told = List<Effect>()
+        if self.items_ready() {
+            if let taken = self.items.take() {
+                told = self.resold_offers(mut con, taken, offers.copy())
+                self.items = some(taken)
+            }
+        }
         self.connections[slot] = some(con)
         if let i = said {
             var valid = false
@@ -35052,11 +35078,47 @@ impl Network {
         var sent = List<BossSent>()
         let left = held.take_raider(id)
         if left {
-            self.update_raid_bar(d, mut held, mut sent)
+            // `Raid.removeFromRaid`: `raider.setCurrentRaid(null)` so save/reload during the 20
+            // death ticks does not persist `RaidId` and re-add the dying raider (CAL-1447).
+            var es = self.take_entities(d)
+            if let lent = es.list.lend_mob(id) {
+                var m = lent
+                m.raid = none
+                m.saved_raid = none
+                es.list.give_back_mob(m)
+            }
+            update_raid_bar_in(es, mut held, mut sent)
+            self.put_entities(d, es)
             self.world.dims[d].raids.dirty = true
         }
         self.world.dims[d].raids.raids.insert(k, held)
         self.send_boss(sent)
+        return not left
+    }
+
+    // `Raider.die`'s part of the raider `mob` lent out of `es` in the level `d`, killed by the
+    // player `con` whose connection is out of its slot (CAL-1447).
+    fn raider_died_lent(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, by_player: (i64, i64)?) -> bool {
+        let raid_id = mob.raid else return false
+        let wave = mob.wave
+        let k = self.world.dims[d].raids.index_of(raid_id) else return false
+        var held = self.world.dims[d].raids.raids.remove(k)
+        if mob.patrol_leader {
+            held.drop_leader(wave)
+        }
+        if let p = by_player {
+            held.add_hero(p)
+        }
+        var sent = List<BossSent>()
+        let left = held.take_raider(mob.living.body.id)
+        if left {
+            mob.raid = none
+            mob.saved_raid = none
+            update_raid_bar_in(es, mut held, mut sent)
+            self.world.dims[d].raids.dirty = true
+        }
+        self.world.dims[d].raids.raids.insert(k, held)
+        self.send_boss_with(sent, mut con)
         return not left
     }
 
@@ -35137,11 +35199,8 @@ impl Network {
     // of its raiders over its total, between 0 and 1.
     fn update_raid_bar(mut self, d: usize, raid: mut Raid, sent: mut List<BossSent>) {
         let es = self.take_entities(d)
-        let health = raid_health(es.list, raid, none)
+        update_raid_bar_in(es, mut raid, mut sent)
         self.put_entities(d, es)
-        let p = health / raid.total_health
-        let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
-        raid.bar.set_progress(progress, mut sent)
     }
 
     // `Raid.playSound` of `raid`'s horn for its wave at `at` in the level `d` (CAL-167): its seed
@@ -37868,6 +37927,22 @@ impl Network {
             let sent = self.raider_hurt_bar(d, all, target, mob.raid, mob.living.health())
             self.send_boss(sent)
         }
+        // Whether the player trading with the merchant has a payment in its menu, and their Hero
+        // of the Village level, which `setLastHurtByMob` -> `updateSpecialPrices` ->
+        // `updateSellItem` reads as a non-melee hit hurts it (CAL-1447).
+        mob.trade_pays = false
+        if let t = mob.trading {
+            if let slot = self.slot_of(t.id) {
+                if let c = self.connections[slot] {
+                    if trader_of(c) == some(mob.living.body.id) {
+                        if let open = c.player.container {
+                            mob.trade_pays = (open.held.len() > 0 and open.held[0] != none) or (open.held.len() > 1 and open.held[1] != none)
+                        }
+                    }
+                }
+            }
+            self.tell_trader_hero(mut mob)
+        }
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
         let woken_at = self.world.game_time
         self.wake_hurt(d, mut mob, lf.damage, source, ward.immune, woken_at, sounds)
@@ -37882,6 +37957,7 @@ impl Network {
             none => mob.hurt(lf, lf.damage, source, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
         }
         self.give_back_mob_random(d, mut mob, lent_random)
+        mob.trade_pays = false
         if mob.species == WARDEN {
             // `Warden.hurtServer`'s end, of what caused it, as it is now (CAL-951).
             self.warden_hurt(all, d, mut mob, source, lf)
@@ -41543,6 +41619,168 @@ impl Network {
             mine = self.repriced_for(mine, d, w)
         }
         return mine
+    }
+
+    // `Villager.die` of the villager `mob`, lent out of `es` in the level `d`, killed by the
+    // player `con` in `mob_dies` (CAL-1447): death log, witness murder gossip + repricing, and
+    // `releaseAllPois`.
+    fn villager_died_lent(mut self, con: mut Connection, d: usize, es: mut LevelEntities, items: ItemCodecs, lf: LivingFacts, mob: mut Mob, source: Damage) {
+        let line = self.villager_death_line_lent(con, d, es, items, mob, lf, source)
+        self.logs.push(Entry.info(line))
+        if let who = source.player ?? source.mob {
+            self.tell_witnesses_lent(mut con, d, mut es, items, lf, mut mob, who)
+        }
+        mob.pois = some(self.levels[d].lend_pois())
+        let had = mob.living.shown.len()
+        mob.release_all_pois(lf.acquirable_jobs)
+        if let pois = mob.pois.take() {
+            self.levels[d].give_back_pois(pois)
+        }
+        self.drain_released_pois(mut mob, had)
+    }
+
+    fn villager_death_line_lent(self, con: Connection, d: usize, es: LevelEntities, items: ItemCodecs, m: Mob, lf: LivingFacts, source: Damage) -> String {
+        let victim = self.mob_shown(d, mob_display_name(m), m)
+        var killing = CombatEntry { kind: source.kind, cause: source.cause, direct: source.direct, damage: 0.0f32, fall_distance: 0.0f32 }
+        if source.cause == con.player.entity_id {
+            if let p = con.profile {
+                killing.cause_name = some(self.player_name(p))
+            }
+            killing.weapon = named_weapon(held_in(con, 0), items)
+        } else {
+            killing.cause_name = self.entity_name_in(es, d, source.cause)
+            if source.cause >= 0 {
+                if es.list.is_mob(source.cause) {
+                    killing.weapon = named_weapon(es.list.mob(source.cause).living.equipment[0].copy(), items)
+                } else if let slot = self.slot_of_entity(source.cause) {
+                    if let c = self.connections[slot] {
+                        killing.weapon = named_weapon(held_in(c, 0), items)
+                    }
+                }
+            }
+        }
+        if source.direct == con.player.entity_id {
+            if let p = con.profile {
+                killing.direct_name = some(self.player_name(p))
+            }
+        } else {
+            killing.direct_name = self.entity_name_in(es, d, source.direct)
+        }
+        var credit: Component? = none
+        if m.living.hurt_by_player_memory > 0 {
+            if let u = m.living.hurt_by_player {
+                var matched = false
+                if let p = con.profile {
+                    if (p.id.most, p.id.least) == u {
+                        credit = some(self.player_name(p))
+                        matched = true
+                    }
+                }
+                if not matched {
+                    if let s = self.slot_of_uuid_anywhere(u) {
+                        if let other = self.connections[s] {
+                            if let p = other.profile {
+                                credit = some(self.player_name(p))
+                            }
+                        }
+                    }
+                }
+            } else if let p = con.profile {
+                credit = some(self.player_name(p))
+            }
+        } else if let u = m.living.hurt_by_mob {
+            if let who = es.list.id_with_uuid(u) {
+                credit = self.entity_name_in(es, d, who)
+            } else if let s = self.slot_of_uuid_anywhere(u) {
+                if let other = self.connections[s] {
+                    if let p = other.profile {
+                        credit = some(self.player_name(p))
+                    }
+                }
+            }
+        }
+        var missing = List<String>()
+        let message = localized_death_message(lf.damage, killing, victim, credit, mut missing)
+        return "Villager {self.villager_described(m)} died, message: '{message.get_string(self.lang)}'"
+    }
+
+    fn tell_witnesses_lent(mut self, con: mut Connection, d: usize, es: mut LevelEntities, items: ItemCodecs, lf: LivingFacts, villager: mut Mob, who: (i64, i64)) {
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        let held = self.movement.take() else return
+        var repriced = List<i32>()
+        for w in villager.visible_living() {
+            if not es.list.is_mob(w) or es.list.mob(w).species != VILLAGER {
+                continue
+            }
+            let near = self.attacker_near(es, w, VILLAGER, lf, f) else continue
+            if not villager.sees_visible(near, f, held, self.levels[d]) {
+                continue
+            }
+            var witness = es.list.lend_mob(w) else continue
+            if let t = witness.trading {
+                if t.id == con.player.entity_id {
+                    witness.tell_hero(t.id, hero_of(con.player.effects))
+                } else {
+                    self.tell_trader_hero(mut witness)
+                }
+            }
+            if witness.heard_killed(who) {
+                repriced.push(w)
+            }
+            es.list.give_back_mob(witness)
+        }
+        self.movement = some(held)
+        for w in repriced {
+            let (trading, _, _) = es.list.merchant(w) else continue
+            let player = trading else continue
+            let (offers, level, xp) = es.list.merchant_offers(w) else continue
+            if con.player.entity_id == player {
+                let fx = self.resold_offers(mut con, items, offers.copy())
+                for e in fx {
+                    if let Effect.TradeUpdated(valid) = e {
+                        var sounds = List<EntitySound>()
+                        if let lent = es.list.lend_mob(w) {
+                            var witness = lent
+                            witness.trade_updated(valid, mut sounds)
+                            es.list.give_back_mob(witness)
+                        }
+                        for s in sounds {
+                            self.play_item_sound(d, s)
+                        }
+                        self.send_level_events_with(d, mut con)
+                    }
+                }
+                self.send_offers(mut con, offers.copy(), level, xp, true)
+            } else if let slot = self.slot_of(player) {
+                var other = self.connections[slot].take() else continue
+                if other.player.dim == d {
+                    let fx = self.resold_offers(mut other, items, offers.copy())
+                    self.connections[slot] = some(other)
+                    for e in fx {
+                        if let Effect.TradeUpdated(valid) = e {
+                            var sounds = List<EntitySound>()
+                            if let lent = es.list.lend_mob(w) {
+                                var witness = lent
+                                witness.trade_updated(valid, mut sounds)
+                                es.list.give_back_mob(witness)
+                            }
+                            for s in sounds {
+                                self.play_item_sound(d, s)
+                            }
+                            self.send_level_events_with(d, mut con)
+                        }
+                    }
+                    if let again = self.connections[slot].take() {
+                        var c = again
+                        self.send_offers(mut c, offers.copy(), level, xp, true)
+                        self.connections[slot] = some(c)
+                    }
+                } else {
+                    self.connections[slot] = some(other)
+                }
+            }
+        }
     }
 
     // `Zombie.convertVillagerToZombieVillager` of the villager `id` of the level `d` that the
@@ -53807,7 +54045,7 @@ impl Network {
         let source = Damage { kind: lf.damage.id_named(name), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var es = self.take_entities(d)
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, source, amount, none, mut infested, mut missing)
+        let h = self.hurt_mob(mut con, d, mut es, mut m, lf, items, source, amount, none, mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         if h.dies {
@@ -65440,8 +65678,8 @@ impl Network {
             return none
         }
         let struck = match stab {
-            some((st, hand)) => self.stab_hurt(mut con, d, es, mut mob, st, hand),
-            none => self.player_attack(mut con, d, es, mut mob),
+            some((st, hand)) => self.stab_hurt(mut con, d, mut es, mut mob, st, hand),
+            none => self.player_attack(mut con, d, mut es, mut mob),
         }
         let s = struck else {
             es.list.give_back_mob(mob)
@@ -67101,7 +67339,7 @@ impl Network {
     // hurt by its damage, `hurtOrSimulate`, `hurt_mob`; then `swung`. The rest is
     // `extra_knockback`'s, `sweep_attack`'s and `follow_through`'s, once a kill's drops are out.
     // What it did, or none where it had no damage to do.
-    fn player_attack(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob) -> Struck? {
+    fn player_attack(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob) -> Struck? {
         let this = self.mob_brief_in_by(d, es.list, mob, con)
         var s = self.swing(mut con, d, mut mob.living, this) else return none
         let lf = self.living_facts.take() else return none
@@ -67111,7 +67349,7 @@ impl Network {
         }
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, none, mut infested, mut missing)
+        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, s.source, s.base + s.magic, none, mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         s.hurt = h.hurt
@@ -68317,7 +68555,7 @@ impl Network {
         }
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, some(part), mut infested, mut missing)
+        let hurt = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, s.source, s.base + s.magic, some(part), mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         // Its breath's cloud the hurt ended, discarded as its `setPhase` follows `reallyHurt`,
@@ -68455,7 +68693,7 @@ impl Network {
         let me = con.player.entity_id
         let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, amount, some(part), mut infested, mut missing)
+        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, source, amount, some(part), mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         let slot = con.conn.slot()
@@ -68919,7 +69157,7 @@ impl Network {
     // it as the level works it out, `Mob.ward` (D439), and the armor effectiveness of the player's
     // weapon, breach's, `weapon_armor` (D443). An ender dragon hurt through its part `part`,
     // `EnderDragonPart.hurtServer`, as `hurt_part` hurts it, else as the mob it is (CAL-167).
-    fn hurt_mob(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, lf: LivingFacts, items: ItemCodecs, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> Hurt {
+    fn hurt_mob(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob, lf: LivingFacts, items: ItemCodecs, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> Hurt {
         var sounds = List<EntitySound>()
         let now = self.world.game_time
         let me = self.brief_of(con)
@@ -69072,7 +69310,7 @@ impl Network {
             // their payments buy made again, and the offers sent them, `updateSpecialPrices`,
             // before its anger (CAL-160). Its yes or no there, where it said one, yes where the
             // payments buy something, `notifyTradeUpdated` (CAL-496).
-            let told = self.resold(mut con)
+            let told = self.resold_offers(mut con, items, mob.offers())
             if let i = h.trade_said {
                 var valid = false
                 for e in told {
@@ -69128,6 +69366,7 @@ impl Network {
         if h.totem and es.trackers.contains(id) {
             self.send_to_seen_with(es.trackers[id].seen_by.copy(), encode_play(ClientboundEntityEvent { entity_id: id, event: 35i8 }), mut con)
         }
+        var in_raid = mob.raid != none
         if h.dies {
             // A tame animal's death message told its owner first, `TamableAnimal.die`, and a
             // named mob's kept for its log, `LivingEntity.die` (CAL-701).
@@ -69144,7 +69383,7 @@ impl Network {
             }
             let logged = if named { message } else { none }
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed }
-            self.mob_dies(mut con, d, es, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as, logged)
+            in_raid = self.mob_dies(mut con, d, mut es, items, lf, mut mob, source, lf.damage.tags_of(source.kind), died_as, logged)
             // The grants its death held, which vanilla's `die` gives before its drops, those
             // after them the hurt's (CAL-1240).
             self.kill_grants = some(self.held_grants.len())
@@ -69160,7 +69399,8 @@ impl Network {
         // dealt it (CAL-164).
         if let me_looted = self.looted(con) {
             let hit = Hit { attacker: some(me_looted.copy()), direct: some(me_looted), is_direct: true, tags: lf.damage.tags_of(source.kind), kind: source.kind }
-            self.player_hurt_entity(mut con, mob.loot_entity(), h.dealt, h.taken, false, hit)
+            let hurt_victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, mob.living.body.x, mob.living.body.y, mob.living.body.z) ?? mob.loot_entity()
+            self.player_hurt_entity(mut con, hurt_victim, h.dealt, h.taken, false, hit)
         }
         if mob.species == HOGLIN or mob.species == ZOGLIN {
             // `Hoglin.hurtServer`'s end, `HoglinAi.wasHurtBy` of the player, and a zoglin's (CAL-200).
@@ -69674,7 +69914,7 @@ impl Network {
         }
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, s.source, amount, none, mut infested, mut missing)
+        let h = self.hurt_mob(mut con, d, mut es, mut m, lf, items, s.source, amount, none, mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         if h.dies {
@@ -69900,16 +70140,26 @@ impl Network {
     // of it, `getExperienceReward` (CAL-547). A named mob's death is logged by its message
     // `logged` before its killing blow, `LivingEntity.die` (CAL-701). The level's entities, `es`,
     // where they're out, as `lend_dying` puts it back among them (CAL-850).
-    fn mob_dies(mut self, con: mut Connection, d: usize, es: LevelEntities, items: ItemCodecs, mob: mut Mob, kind: i32, tags: u32, by: EventSource, logged: Component?) {
+    fn mob_dies(mut self, con: mut Connection, d: usize, es: mut LevelEntities, items: ItemCodecs, lf: LivingFacts, mob: mut Mob, source: Damage, tags: u32, by: EventSource, logged: Component?) -> bool {
+        // `Villager.die`: death log, witness murder gossip + repricing, and `releaseAllPois`,
+        // before `super.die` (CAL-1447).
+        if mob.species == VILLAGER {
+            self.villager_died_lent(mut con, d, mut es, items, lf, mut mob, source)
+        }
+        // `Raider.die`: remove leader, add hero of the village, remove from raid and clear
+        // `mob.raid`, updating the bossbar immediately, before `super.die` (CAL-1447).
+        let in_raid = self.raider_died_lent(mut con, d, es, mut mob, source.player)
+        let kind = source.kind
+        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         if mob.living.hurt_by_player_memory > 0 {
             let me = self.looted(con)
             let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
             // Its display name, for a score that follows it (CAL-1404).
             let shown = if self.world.scoreboard.follows_names() { some(self.mob_shown(d, mob_display_name(mob), mob)) } else { none }
-            self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), shown, blow)
+            let victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
+            self.killed_by_player(mut con, victim, some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), shown, blow)
         }
         con.player.stats.award(String("minecraft:killed"), mob.loot_entity().kind, 1)
-        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         // It stops what it uses before its killing blow, `stopUsingItem`, with its
         // `ITEM_INTERACT_FINISH` where what it used vibrates (CAL-535).
         if mob.living.stop_using_unposted() {
@@ -69928,18 +70178,18 @@ impl Network {
         if let (cat, at) = self.levels[d].take_catalyst_death(by.id) {
             caught = true
             let base = mob.reward_early.take() ?? mob.experience_reward()
-            let dying = mob.loot_entity()
-            let would = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
+            let dying = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
+            let would = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying.copy(), (x, y, z), base)
             if mob.experience_drops() and would > 0 {
                 if player_is(con, mob.living.hurt_by_mob, -1) {
                     // The player who dealt the blow, out of their slot, `tryAwardItSpreadsAdvancement`.
                     self.catalyst_cursors(d, cat, at, would, none, -1, none, Blow {})
                     let me = self.looted(con)
-                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", mob.loot_entity(), Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true })
+                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", dying, Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true })
                 } else {
                     let me = self.looted(con)
                     let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
-                    self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(mob.loot_entity()), blow)
+                    self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(dying), blow)
                 }
             }
         }
@@ -69952,7 +70202,8 @@ impl Network {
             let me = self.looted(con) ?? self.brief(con)
             let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
             let last_player: LootEntity? = if killed_by_player { some(me.copy()) } else { none }
-            let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(mob.loot_entity()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, attacking_player: last_player, damage_tags: some(tags), damage_kind: kind, luck: if killed_by_player { luck } else { 0.0f32 } }
+            let this_victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
+            let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(this_victim), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, attacking_player: last_player, damage_tags: some(tags), damage_kind: kind, luck: if killed_by_player { luck } else { 0.0f32 } }
             for s in self.roll_entity_loot(d, table, params, seed) {
                 if let stack = s {
                     stacks.push(stack.copy())
@@ -69998,7 +70249,7 @@ impl Network {
         }
         if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed {
             let base = mob.reward_early.take() ?? mob.experience_reward()
-            let dying = mob.loot_entity()
+            let dying = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
             let reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
             for value in orb_values(reward) {
                 let pick = self.levels[d].next_int_below(40)
@@ -70010,6 +70261,7 @@ impl Network {
         if mob.species == VILLAGER or mob.species == WANDERING_TRADER {
             mob.stop_trading()
         }
+        return in_raid
     }
 
     // Each of the mob's slots' chance of dropping what's there as the player kills it, its own,
@@ -99650,7 +99902,7 @@ impl Network {
             }
             var missing = List<String>()
             var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-            let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, base + magic, some(at), mut infested, mut missing)
+            let hurt = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, source, base + magic, some(at), mut infested, mut missing)
             self.items = some(items)
             self.living_facts = some(lf)
             // Its breath's cloud the hurt ended, as `attack_part` has it.
@@ -100797,7 +101049,7 @@ impl Network {
     // damage scaled by their attack's strength as an attack scales them, `baseDamageScaleFactor`;
     // where it hurts, the mob hurt by that, `hurt_mob`. What it did, its damage per attack its
     // `weapon` component's, which `hurtEnemy` takes hurt or not, or none where they hold nothing.
-    fn stab_hurt(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, st: Stab, hand: i32) -> Struck? {
+    fn stab_hurt(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob, st: Stab, hand: i32) -> Struck? {
         let held = held_in(con, hand) else return none
         let this = self.mob_brief_in_by(d, es.list, mob, con)
         let made = self.stab_source(con, held.copy())
@@ -100831,7 +101083,7 @@ impl Network {
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
         // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
         let body_part = if mob.species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf2, items2, source, base + magic, body_part, mut infested, mut missing)
+        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf2, items2, source, base + magic, body_part, mut infested, mut missing)
         self.items = some(items2)
         self.living_facts = some(lf2)
         s.hurt = h.hurt
@@ -110746,6 +110998,13 @@ impl Network {
 // the order they joined, as vanilla's `HashSet`, by identity hashes, can't be followed; one gone
 // from the level as it was when it went, which vanilla adds till `updateRaiders` takes it out;
 // and `hurt`'s, a raider and its health before its hurt, that health.
+fn update_raid_bar_in(es: LevelEntities, raid: mut Raid, sent: mut List<BossSent>) {
+    let health = raid_health(es.list, raid, none)
+    let p = health / raid.total_health
+    let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
+    raid.bar.set_progress(progress, mut sent)
+}
+
 fn raid_health(es: Entities, raid: Raid, hurt: (i32, f32)?) -> f32 {
     var waves = List<i32>()
     for (w, _) in raid.raiders {
