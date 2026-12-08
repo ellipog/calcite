@@ -84,8 +84,8 @@ import java.security.ProtectionDomain;
  * step runs is lit, where vanilla's lights it as air (CAL-546). Between ticks, before the server's
  * thread parks and as its wait for the next tick ends, it waits till the levels' chunk work, their
  * workers', the chunk steps' tasks on the shared background workers, light's, the ticket
- * throttler's, main-thread tasks' and IO reads', is done, {@link #settleWorkers} and
- * {@link #settled} (CAL-312, CAL-541, CAL-719).
+ * throttler's, main-thread tasks' and IO reads', is done and no holder has a generation task,
+ * {@link #settleWorkers} and {@link #settled} (CAL-312, CAL-541, CAL-719, CAL-1349).
  *
  * <p>This class names no game class, so loading it loads none: {@code ServerLevel} and
  * {@code LegacyRandomSource} must load after the transformer is in place to be changed.
@@ -1044,12 +1044,13 @@ public final class Agent {
     // tryScheduleUpdate hasn't handed over; its player ticket throttler, whose release goes from the
     // main thread to its dispatcher on the shared workers and back; its chunk source's main-thread
     // tasks; its entity deserializer; and every IO worker's reads, reading, not its writes, which
-    // would only slow the server's wall clock, which its keep-alives go by. Vanilla's own timing
-    // has a join's tickets come through the throttler a few a tick while the workers are busy
-    // loading the spawn ticket's holders, so its chunks came to tick 8 to 13 ticks after the join,
-    // a different tick each run; Calcite takes in all its chunk work before each tick, and so now
-    // does the rig's vanilla, as on a machine with time to spare. It doesn't change what vanilla
-    // does, only when its workers finish.
+    // would only slow the server's wall clock, which its keep-alives go by; then its holders'
+    // generation tasks, and all of it read again, as busy reads one part at a time (CAL-1349).
+    // Vanilla's own timing has a join's tickets come through the throttler a few a tick while the
+    // workers are busy loading the spawn ticket's holders, so its chunks came to tick 8 to 13
+    // ticks after the join, a different tick each run; Calcite takes in all its chunk work before
+    // each tick, and so now does the rig's vanilla, as on a machine with time to spare. It doesn't
+    // change what vanilla does, only when its workers finish.
     private static void settle(Object server) throws ReflectiveOperationException {
         ClassLoader from = server.getClass().getClassLoader();
         Class<?> mc = Class.forName("net.minecraft.server.MinecraftServer", false, from);
@@ -1070,7 +1071,19 @@ public final class Agent {
                 if (Fulls.release()) {
                     continue;
                 }
-                return;
+                // busy reads each part of the chunk work in turn, so work that went from a part
+                // not yet read to one read idle a moment before went unseen: a step ending on
+                // light's thread or a background worker's hands its chunk's generation back to
+                // the worldgen dispatcher, whose next layer hands light a neighbour's step, which
+                // only a poll runs, and the chunk came to be full in the next tick (CAL-1349).
+                // So it isn't done while a holder has a generation task, and is read again.
+                left = generating(levels, from);
+                if (left == null) {
+                    left = busy(levels, from, true);
+                }
+                if (left == null) {
+                    return;
+                }
             }
             // And so are they where all but the player ticket throttler has settled, as its tasks
             // wait for their chunks to tick their entities, which waits for the chunks about them
@@ -1145,6 +1158,29 @@ public final class Agent {
         }
         if (READS.get() > 0) {
             return "an IO read";
+        }
+        return null;
+    }
+
+    // GenerationChunkHolder.task, the holder's generation task, from when its generation is
+    // scheduled till the task's reached its status or been replaced (CAL-1349).
+    private static java.lang.reflect.Field generationTask;
+
+    // Whether any of the levels' holders has a generation task, or null where none (CAL-1349).
+    private static String generating(java.util.List<Object> levels, ClassLoader from) throws ReflectiveOperationException {
+        Class<?> chunkMapClass = Class.forName("net.minecraft.server.level.ChunkMap", false, from);
+        if (generationTask == null) {
+            generationTask = Lights.field(Class.forName("net.minecraft.server.level.GenerationChunkHolder", false, from), "task");
+        }
+        java.lang.reflect.Field updating = Lights.field(chunkMapClass, "updatingChunkMap");
+        for (Object level : levels) {
+            Object source = level.getClass().getMethod("getChunkSource").invoke(level);
+            Object map = source.getClass().getField("chunkMap").get(source);
+            for (Object holder : ((java.util.Map<?, ?>) updating.get(map)).values()) {
+                if (((java.util.concurrent.atomic.AtomicReference<?>) generationTask.get(holder)).get() != null) {
+                    return "a chunk's generation task";
+                }
+            }
         }
         return null;
     }
