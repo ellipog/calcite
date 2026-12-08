@@ -1,0 +1,693 @@
+/// Unit tests for CAL-1433 (Round 28 normal-play villager, wolf, and spear/Lunge parity fixes)
+/// and CAL-1426 (combat tracker recheck on player dimension change):
+/// 1. WanderingTrader shears + leashed llama cuts leash without prematurely generating `Offers`.
+/// 2. `ValidateNearbyPoi.bedIsOccupiedByVillager` queries the level at `new AABB(poiPos)` so a
+///    villager with `follow_range < 16` approaching an occupied bed at 14.6-15.99 blocks does not
+///    falsely release its POI ticket.
+/// 3. `Villager.thunderHit` -> `struck_into` drains cross-dimension `Shown.ReleasePoi` entries,
+///    releasing the villager's Overworld POI ticket when struck by lightning in the Nether.
+/// 4. `Wolf.wantsToAttack` respects the `pvp` game rule (`ServerPlayer.canHarmPlayer`).
+/// 5. `Wolf.actuallyHurt` preserves `InLove` when wolf armor absorbs the hit, and clears it when
+///    damage bypasses wolf armor.
+/// 6. `PiercingWeapon.attack` captures `swing_animation` before `stabAttack`/`postPiercingAttack`,
+///    so a spear breaking on final durability still sends `STAB` (kind 2) to watchers.
+/// 7. `ApplyEntityImpulse.apply` clears `sync_velocity = false` after sending
+///    `ClientboundSetEntityMotion`, preventing a duplicate motion packet at tick end when Thorns
+///    retaliates during a Lunge jab.
+/// 8. CAL-1426: changing dimension while in combat immediately sends `ClientboundPlayerCombatEnd`.
+module test.cal_1433
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundInteract, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.poi.{PoiChunk, PoiFormat}
+import storage.regions.{RegionStorage}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.digging.{STAB}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+
+const TEST_DIR: str = "build/test_cal_1433"
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn builtin_poi_format() -> PoiFormat {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    return PoiFormat.new(Registries { synced: [], builtin: builtin })!
+}
+
+fn read_poi_chunk_from_disk(folder: String, fmt: PoiFormat, pos: ChunkPos) -> PoiChunk? {
+    var storage = RegionStorage.new(folder, false)
+    var logged = List<Entry>()
+    let got = storage.read(pos, mut logged)!
+    storage.close()!
+    let tag = got else return none
+    let Tag.Compound(m) = tag else return none
+    var lines = List<Entry>()
+    return some(PoiChunk.read(fmt, -4, 24, m, mut lines))
+}
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    seen_packets: List<String> = List<String>()
+    added_entities: List<i32> = List<i32>()
+    swings: List<(i32, i32, i32, i32)> = List<(i32, i32, i32, i32)>()
+    motions: List<i32> = List<i32>()
+    combat_enters: i32 = 0
+    combat_ends: i32 = 0
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        self.seen_packets.push(name.copy())
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.added_entities.push(eid)
+                            }
+                        } else if name == "swing_animation" {
+                            if let ok(eid) = r.varint() {
+                                let hand = r.varint()!
+                                let kind = r.varint()!
+                                let dur = r.varint()!
+                                self.swings.push((eid, hand, kind, dur))
+                            }
+                        } else if name == "set_entity_motion" {
+                            if let ok(eid) = r.varint() {
+                                self.motions.push(eid)
+                            }
+                        } else if name == "player_combat_enter" {
+                            self.combat_enters += 1
+                        } else if name == "player_combat_end" {
+                            self.combat_ends += 1
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.seen_packets.clear()
+        self.added_entities.clear()
+        self.swings.clear()
+        self.motions.clear()
+        self.combat_enters = 0
+        self.combat_ends = 0
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1433"), 20, none), motd: "CAL-1433" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+fn run_all(v: Vanilla) {
+    let dir = "{TEST_DIR}/run"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    let bob = h.join(String("Bob"))
+    let alice_id = h.clients[alice].entity_id
+    assert(alice_id >= 0, "Alice did not receive login entity_id")
+
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule natural_health_regeneration false"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    h.tick()
+
+    // 1. WanderingTrader shears + leashed llama cuts leash without prematurely generating Offers.
+    h.clients[alice].clear_logs()
+    let wt_reply = h.console(String("summon minecraft:wandering_trader 0.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,DespawnDelay:48000,Tags:[\"wt\"],UUID:[I;101,102,103,104]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "wandering trader add_entity missing (reply={wt_reply} seen={h.clients[alice].seen_packets.len()})")
+    let trader_id = h.clients[alice].added_entities[0]
+    _ = h.console(String("summon minecraft:trader_llama 1.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,DespawnDelay:48000,Tags:[\"wtl\"],leash:\{UUID:[I;101,102,103,104]\}\}"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears 1"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundInteract { entity_id: trader_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    let llama_leash = h.console(String("data get entity @e[tag=wtl,limit=1] leash"))
+    assert(llama_leash.contains("Found no elements"), "expected trader llama leash cut by shears, got: {llama_leash}")
+    let offers_after_shear = h.console(String("data get entity @e[tag=wt,limit=1] Offers"))
+    assert(offers_after_shear.contains("Found no elements"), "shearing wandering trader prematurely generated Offers: {offers_after_shear}")
+    // Interacting with empty hand afterwards generates Offers normally.
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:air"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundInteract { entity_id: trader_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    let offers_after_trade = h.console(String("data get entity @e[tag=wt,limit=1] Offers"))
+    assert(not offers_after_trade.contains("Found no elements"), "empty-hand interact did not generate Offers: {offers_after_trade}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    println("ok 1 wandering trader shears no premature offers")
+
+    // 2. ValidateNearbyPoi.bedIsOccupiedByVillager queries level at new AABB(poiPos) beyond follow_range.
+    _ = h.console(String("time set 13000"))
+    _ = h.console(String("setblock 16 -60 0 minecraft:red_bed[facing=west,part=head,occupied=false]"))
+    _ = h.console(String("setblock 17 -60 0 minecraft:red_bed[facing=west,part=foot,occupied=false]"))
+    h.tick()
+    // Villager A claims and sleeps in the bed at (16, -60, 0), taking its POI ticket (free_tickets=0).
+    _ = h.console(String("summon minecraft:villager 16.5 -60 0.5 \{Tags:[\"sleeper\"]\}"))
+    for _ in 0..60 {
+        h.tick()
+        let sp = h.console(String("data get entity @e[tag=sleeper,limit=1] sleeping_pos"))
+        if not sp.contains("Found no elements") {
+            break
+        }
+    }
+    let sleeper_pos = h.console(String("data get entity @e[tag=sleeper,limit=1] sleeping_pos"))
+    assert(not sleeper_pos.contains("Found no elements"), "sleeper villager did not lie in bed: {sleeper_pos}")
+    // Villager B is 15.0 blocks away (< 16.0 validate range, > 14.0 follow_range) with the same home.
+    _ = h.console(String("summon minecraft:villager 1.5 -60 0.5 \{Tags:[\"approacher\"],attributes:[\{id:\"minecraft:follow_range\",base:14.0d\}],Brain:\{memories:\{\"minecraft:home\":\{value:\{dimension:\"minecraft:overworld\",pos:[I;16,-60,0]\}\}\}\}\}"))
+    for _ in 0..10 {
+        h.tick()
+    }
+    let approacher_home = h.console(String("data get entity @e[tag=approacher,limit=1] Brain.memories.\"minecraft:home\""))
+    assert(approacher_home.contains("Found no elements"), "approacher did not erase occupied bed home memory: {approacher_home}")
+    // Flush POIs and verify bed at (16, -60, 0) STILL has free_tickets == 0 (was NOT falsely released).
+    _ = h.console(String("save-all flush"))
+    let fmt = builtin_poi_format()
+    let bed_chunk = read_poi_chunk_from_disk("{dir}/dim0/poi", fmt.copy(), ChunkPos { x: 1, z: 0 }) else panic("poi chunk (1, 0) missing")
+    let bed_sec = bed_chunk.sections[0] else panic("poi section y=-4 missing")
+    let bed_rec = bed_sec.record_at(BlockPos { x: 16, y: -60, z: 0 }) else panic("bed poi record missing")
+    assert(bed_rec.free_tickets == 0, "occupied bed POI was falsely released beyond follow_range: free_tickets={bed_rec.free_tickets}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 16 -60 0 minecraft:air"))
+    _ = h.console(String("setblock 17 -60 0 minecraft:air"))
+    h.tick()
+    println("ok 2 validate nearby poi beyond follow_range")
+
+    // 3. Villager.thunderHit -> struck_into drains cross-dimension Shown.ReleasePoi.
+    _ = h.console(String("time set 1000"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:red_bed[facing=west,part=head,occupied=false]"))
+    _ = h.console(String("setblock 5 -60 4 minecraft:red_bed[facing=west,part=foot,occupied=false]"))
+    h.tick()
+    // Have a villager claim the Overworld bed POI so free_tickets == 0.
+    _ = h.console(String("summon minecraft:villager 4.5 -60 5.5 \{Tags:[\"zapv\"]\}"))
+    for _ in 0..60 {
+        h.tick()
+        let got = h.console(String("data get entity @e[tag=zapv,limit=1] Brain.memories.\"minecraft:home\""))
+        if not got.contains("Found no elements") {
+            break
+        }
+    }
+    _ = h.console(String("save-all flush"))
+    let before_chunk = read_poi_chunk_from_disk("{dir}/dim0/poi", fmt.copy(), ChunkPos { x: 0, z: 0 }) else panic("overworld poi chunk (0, 0) missing")
+    let before_sec = before_chunk.sections[0] else panic("overworld poi section y=-4 missing")
+    let before_rec = before_sec.record_at(BlockPos { x: 4, y: -60, z: 4 }) else panic("overworld bed poi missing")
+    assert(before_rec.free_tickets == 0, "villager did not claim overworld bed before teleport: free_tickets={before_rec.free_tickets}")
+    // Teleport the villager to the Nether, keep that Nether chunk loaded with Bob, and strike it with lightning.
+    _ = h.console(String("execute in minecraft:the_nether run tp Bob 0.5 64 0.5"))
+    h.ack_tp(bob)
+    _ = h.console(String("execute in minecraft:the_nether run fill -2 63 -2 2 63 2 minecraft:stone"))
+    _ = h.console(String("execute in minecraft:the_nether run fill -2 64 -2 2 67 2 minecraft:air"))
+    _ = h.console(String("execute in minecraft:the_nether run tp @e[tag=zapv] 0.5 64 2.5"))
+    h.tick()
+    _ = h.console(String("execute in minecraft:the_nether run summon minecraft:lightning_bolt 0.5 64 2.5"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    let witch_check = h.console(String("execute in minecraft:the_nether if entity @e[type=minecraft:witch]"))
+    assert(witch_check.contains("Test passed"), "villager did not convert to witch in the nether: {witch_check}")
+    _ = h.console(String("save-all flush"))
+    let after_chunk = read_poi_chunk_from_disk("{dir}/dim0/poi", fmt.copy(), ChunkPos { x: 0, z: 0 }) else panic("overworld poi chunk (0, 0) missing after lightning")
+    let after_sec = after_chunk.sections[0] else panic("overworld poi section y=-4 missing after lightning")
+    let after_rec = after_sec.record_at(BlockPos { x: 4, y: -60, z: 4 }) else panic("overworld bed poi missing after lightning")
+    assert(after_rec.free_tickets == 1, "cross-dimension bed POI leaked after villager thunderHit: free_tickets={after_rec.free_tickets}")
+    _ = h.console(String("execute in minecraft:overworld run tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:air"))
+    _ = h.console(String("setblock 5 -60 4 minecraft:air"))
+    h.tick()
+    println("ok 3 villager thunderHit cross-dimension poi release")
+
+    // 4. Wolf.wantsToAttack respects pvp=false (ServerPlayer.canHarmPlayer).
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("gamemode survival Bob"))
+    _ = h.console(String("gamerule pvp true"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    let alice_uuid_reply = h.console(String("data get entity Alice UUID"))
+    // Extract "[I;...]" from "Alice has the following entity data: [I; ...]"
+    let lb = alice_uuid_reply.find("[") ?? panic("missing UUID bracket: {alice_uuid_reply}")
+    let alice_uuid = alice_uuid_reply[lb..]
+    _ = h.console("summon minecraft:wolf 1.5 -60 1.5 \{Tags:[\"pvp_wolf\"],Sitting:1b,Owner:{alice_uuid}\}")
+    h.tick()
+    // Bob hurts Alice while pvp=true and wolf is sitting, then disable pvp and unsit the wolf.
+    _ = h.console(String("damage Alice 1 minecraft:player_attack by Bob"))
+    h.tick()
+    let bob_hp_before = h.console(String("data get entity Bob Health"))
+    _ = h.console(String("gamerule pvp false"))
+    _ = h.console(String("data merge entity @e[tag=pvp_wolf,limit=1] \{Sitting:0b\}"))
+    for _ in 0..30 {
+        h.tick()
+    }
+    let bob_hp_pvp_off = h.console(String("data get entity Bob Health"))
+    assert(bob_hp_pvp_off == bob_hp_before, "tamed wolf attacked Bob while pvp=false: before={bob_hp_before} after={bob_hp_pvp_off}")
+    // Turning pvp back on allows the wolf to attack Bob.
+    _ = h.console(String("gamerule pvp true"))
+    for _ in 0..35 {
+        h.tick()
+    }
+    let bob_hp_pvp_on = h.console(String("data get entity Bob Health"))
+    assert(bob_hp_pvp_on != bob_hp_before, "tamed wolf did not attack Bob after pvp=true: {bob_hp_pvp_on}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("effect give Bob minecraft:instant_health 1 10"))
+    h.tick()
+    println("ok 4 wolf wantsToAttack respects pvp gamerule")
+
+    // 5. Wolf.actuallyHurt preserves InLove when wolf armor absorbs the hit.
+    _ = h.console("summon minecraft:wolf 0.5 -60 2.5 \{NoAI:1b,Tags:[\"wlove\"],Owner:{alice_uuid},InLove:600,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1\}\}\}")
+    h.tick()
+    _ = h.console(String("damage @e[tag=wlove,limit=1] 4 minecraft:generic"))
+    h.tick()
+    let love_after_absorbed = h.console(String("data get entity @e[tag=wlove,limit=1] InLove"))
+    assert(not love_after_absorbed.ends_with(": 0"), "wolf armor absorption cleared InLove: {love_after_absorbed}")
+    // Damage bypassing wolf armor (magic > previous 4.0 to pass hurt cooldown) clears InLove to 0.
+    _ = h.console(String("damage @e[tag=wlove,limit=1] 5 minecraft:magic"))
+    h.tick()
+    let love_after_magic = h.console(String("data get entity @e[tag=wlove,limit=1] InLove"))
+    assert(love_after_magic.ends_with(": 0"), "bypassing damage did not clear InLove: {love_after_magic}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    println("ok 5 wolf armor preserves InLove")
+
+    // 6. PiercingWeapon.attack breaking spear on final durability sends STAB (kind 2) to watcher.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    _ = h.console(String("summon minecraft:husk 0.5 -60 3.0 \{NoAI:1b,Health:100f,Tags:[\"target\"]\}"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:wooden_spear[minecraft:damage=58]"))
+    for _ in 0..20 {
+        h.tick()
+    }
+    h.clients[bob].clear_logs()
+    h.send(alice, make_packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    h.tick()
+    let mainhand_after = h.console(String("data get entity Alice SelectedItem"))
+    assert(mainhand_after.contains("Found no elements"), "wooden spear with damage=58 did not break on jab: {mainhand_after}")
+    var saw_stab = false
+    for (eid, _, kind, dur) in h.clients[bob].swings {
+        if eid == alice_id {
+            assert(kind == 2, "expected STAB (kind=2) swing animation when spear breaks, got kind={kind} dur={dur}")
+            assert(dur != 6, "expected spear swing duration (not WHACK 6), got dur={dur}")
+            saw_stab = true
+        }
+    }
+    assert(saw_stab, "watcher Bob did not receive Alice's STAB swing_animation packet")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    println("ok 6 piercing attack break sends STAB swing")
+
+    // 7. ApplyEntityImpulse.apply clears sync_velocity=false so Thorns + Lunge sends one motion packet.
+    _ = h.console(String("effect give Alice minecraft:instant_health 1 10"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("summon minecraft:husk 0.5 -60 3.0 \{NoAI:1b,Health:200f,Tags:[\"thorns_husk\"],equipment:\{head:\{id:\"minecraft:diamond_helmet\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":3\}\}\},chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":3\}\}\},legs:\{id:\"minecraft:diamond_leggings\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":3\}\}\},feet:\{id:\"minecraft:diamond_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":3\}\}\}\}\}"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:iron_spear[minecraft:enchantments=\{\"minecraft:lunge\":2\}]"))
+    var thorns_triggered = false
+    for _ in 0..10 {
+        for _ in 0..20 {
+            h.tick()
+        }
+        _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+        h.ack_tp(alice)
+        let hp_before = h.console(String("data get entity Alice Health"))
+        h.clients[alice].clear_logs()
+        h.send(alice, make_packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        h.tick()
+        let hp_after = h.console(String("data get entity Alice Health"))
+        var self_motions = 0
+        for eid in h.clients[alice].motions {
+            if eid == alice_id {
+                self_motions += 1
+            }
+        }
+        assert(self_motions == 1, "expected exactly 1 set_entity_motion for Alice on Lunge jab tick, got {self_motions}")
+        if hp_after != hp_before {
+            thorns_triggered = true
+            break
+        }
+    }
+    assert(thorns_triggered, "Thorns III never triggered across 10 Lunge jabs")
+    println("ok 7 lunge impulse clears sync_velocity")
+
+    // 8. CAL-1426: combat tracker rechecks immediately on player dimension change.
+    // First clear any combat state left over from Test 7's Thorns hit via a round-trip.
+    _ = h.console(String("execute in minecraft:the_nether run tp Alice 0.5 64 0.5"))
+    h.ack_tp(alice)
+    _ = h.console(String("execute in minecraft:overworld run tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    for _ in 0..12 {
+        h.tick()
+    }
+    _ = h.console(String("effect give Alice minecraft:instant_health 1 10"))
+    h.clients[alice].clear_logs()
+    let dmg_reply = h.console(String("damage Alice 4 minecraft:mob_attack by @e[tag=thorns_husk,limit=1]"))
+    h.tick()
+    assert(h.clients[alice].combat_enters == 1, "expected player_combat_enter on mob hit, got {h.clients[alice].combat_enters} (reply={dmg_reply})")
+    assert(h.clients[alice].combat_ends == 0, "expected combat still active before dim change")
+    h.clients[alice].clear_logs()
+    _ = h.console(String("execute in minecraft:the_nether run tp Alice 0.5 64 0.5"))
+    h.ack_tp(alice)
+    assert(h.clients[alice].combat_ends == 1, "expected immediate player_combat_end on dimension change, got {h.clients[alice].combat_ends}")
+    var respawn_at: i32 = -1
+    var combat_end_at: i32 = -1
+    var pos_at: i32 = -1
+    for i in 0..h.clients[alice].seen_packets.len() {
+        let p = h.clients[alice].seen_packets[i].copy()
+        if p == "respawn" and respawn_at < 0 {
+            respawn_at = i32.wrap(i)
+        } else if p == "player_combat_end" and combat_end_at < 0 {
+            combat_end_at = i32.wrap(i)
+        } else if p == "player_position" and pos_at < 0 {
+            pos_at = i32.wrap(i)
+        }
+    }
+    assert(respawn_at >= 0 and combat_end_at > respawn_at and pos_at > combat_end_at, "expected player_combat_end between respawn ({respawn_at}) and player_position ({pos_at}), got {combat_end_at}")
+    println("ok 8 combat recheck on dimension change")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    run_all(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

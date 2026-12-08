@@ -22693,6 +22693,9 @@ impl Network {
         self.tell_waypoints(told, mut con)
         // `onTrackingEnd`'s: the old level's sleepers counted again, without them (D574).
         self.sleepers(from)
+        // `LivingEntity.remove(CHANGED_DIMENSION)` rechecks combat with `isAlive() == false`
+        // before `Player.remove` closes menus (CAL-1426).
+        self.recheck_combat(mut con, false)
         // `Player.remove` closes the inventory menu, then the container's menu they have open,
         // as they're removed changing dimension (D374, CAL-144, CAL-1109).
         self.close_changing_dimension(mut con)
@@ -41184,20 +41187,7 @@ impl Network {
             self.levels[d].give_back_pois(pois)
         }
         // Those in other dimensions given back by their levels, as it releases them (CAL-488).
-        var kept = List<Shown>()
-        var kept_after = List<usize>()
-        for k in 0..villager.living.shown.len() {
-            if k >= had {
-                if let Shown.ReleasePoi((dimension, at, kinds, told)) = villager.living.shown[k] {
-                    self.release_poi_in(dimension.copy(), at, kinds, told)
-                    continue
-                }
-            }
-            kept.push(villager.living.shown[k].copy())
-            kept_after.push(villager.living.shown_after[k])
-        }
-        villager.living.shown = kept
-        villager.living.shown_after = kept_after
+        self.drain_released_pois(mut villager, had)
         var back = self.take_entities(d)
         back.list.give_back_mob(villager)
         self.put_entities(d, back)
@@ -41246,6 +41236,25 @@ impl Network {
     // `world.poi`'s bits, given a ticket back, `release`, its chunk's points of interest read
     // first where they're not known, `getOrLoad` (CAL-696); then, where `told`, that level's
     // debug view `pois` told, `updatePoi` on `poiLevel` (CAL-960).
+    // Drains cross-dimension `Shown.ReleasePoi` entries added to `mob` from index `from` onward
+    // and releases each in its own level (CAL-488, CAL-1433).
+    fn drain_released_pois(mut self, mob: mut Mob, from: usize) {
+        var kept = List<Shown>()
+        var kept_after = List<usize>()
+        for k in 0..mob.living.shown.len() {
+            if k >= from {
+                if let Shown.ReleasePoi((dimension, at, kinds, told)) = mob.living.shown[k] {
+                    self.release_poi_in(dimension.copy(), at, kinds, told)
+                    continue
+                }
+            }
+            kept.push(mob.living.shown[k].copy())
+            kept_after.push(mob.living.shown_after[k])
+        }
+        mob.living.shown = kept
+        mob.living.shown_after = kept_after
+    }
+
     fn release_poi_in(mut self, dimension: String, at: (i32, i32, i32), kinds: u32, told: bool) {
         for d in 0..self.world.dims.len() {
             if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
@@ -41885,11 +41894,14 @@ impl Network {
                 self.levels[d].give_back_random(random)
                 made = some(w)
             }
+            old.dimension = self.world.dims[d].id.to_string()
             old.pois = some(self.levels[d].lend_pois())
+            let had = old.living.shown.len()
             old.release_all_pois(jobs)
             if let pois = old.pois.take() {
                 self.levels[d].give_back_pois(pois)
             }
+            self.drain_released_pois(mut old, had)
         }
         self.entity_ids = maker.ids
         self.entity_seeds = maker.seeds
@@ -70129,11 +70141,6 @@ impl Network {
                 tag_name = self.stack_component(s.copy(), String("minecraft:custom_name"))
             }
         }
-        // Its offers, which `mobInteract` asks for, so not where a name tag with a name took the
-        // use first (CAL-1385).
-        if tag_name == none and mob.offers_asked(stack_item(held.copy())) {
-            self.make_offers(d, mut mob)
-        }
         // A spawn egg of its own kind next, `spawnOffspringFromSpawnEgg`: its baby made once it's
         // back among the level's entities, `SUCCESS_SERVER`; one that can't be a baby made and let
         // go, and the use passed on. Its kind is its entity data's, `spawnsEntity`, which an egg
@@ -70397,6 +70404,12 @@ impl Network {
         // Whether the player holds a golden dandelion in either hand, `isHolding`, which a baby
         // horse, llama, camel or panda asks (CAL-1204).
         let dandelion = stack_item(held_in(con, 0)) == "minecraft:golden_dandelion" or stack_item(held_in(con, 1)) == "minecraft:golden_dandelion"
+        // Its offers, which `mobInteract` asks for, so only once `checkAndHandleImportantInteractions`
+        // (name tag, spawn egg) and `Entity.interact` (leashes, equipment shearing) have passed
+        // (CAL-1385, CAL-1433).
+        if tag_name == none and hatched == none and hatch_missing == none and leash_done == none and sheared_off == none and mob.offers_asked(item.copy()) {
+            self.make_offers(d, mut mob)
+        }
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         // A copper golem's waxing's level event, before its sound (CAL-317).
         if let (event, at) = done.level_event {
@@ -92304,6 +92317,7 @@ impl Network {
         let me = con.player.entity_id
         let (vx, vy, vz) = (con.player.vx, con.player.vy, con.player.vz)
         self.send(mut con, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+        con.player.sync_velocity = false
         con.player.impulse_grace = con.player.impulse_grace.max(10)
     }
 
@@ -98780,6 +98794,9 @@ impl Network {
         let always = KineticCondition { max_ticks: 0, min_speed: -f32.MAX, min_relative: 0.0f32 }
         let k = Kinetic { contact_cooldown: 0, delay: 0, dismount: if dismounts { some(always) } else { none }, knockback: if knocks { some(always) } else { none }, damage: some(always), multiplier: 0.0f32 }
         let damage = f64(f32.nearest(con.player.attributes.value(attribute_id(String("attack_damage")) ?? 0)))
+        // Capture `weaponItem.getAttackAnimation()` before `stabAttack`/`postPiercingAttack`, so
+        // breaking the spear on its final durability still sends its `STAB` swing (CAL-1433).
+        let (kind, duration) = self.swing_animation(con, 0, "minecraft:attack_animation")
         let stabs = self.player_stabs(mut con, held.copy(), k, 0, damage, false)
         var hit = false
         for s in stabs {
@@ -98799,7 +98816,6 @@ impl Network {
             }
         }
         self.send_level_events_with(d, mut con)
-        let (kind, duration) = self.swing_animation(con, 0, "minecraft:attack_animation")
         self.swing_and_reset(mut con, 0, kind, duration, false)
     }
 
