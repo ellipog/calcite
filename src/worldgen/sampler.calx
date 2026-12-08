@@ -1082,11 +1082,14 @@ pub struct Context {
     // Per-FindTop 2D XZ memoization across Y-bands and shared DAG edges.
     xz_memo_on: bool = false
     point_scale: bool = false
+    find_top_read_cells: bool = false
     xz_vol: Volume = Volume { size_x: 0, size_y: 0, size_z: 0, min_x: 0, min_y: 0, min_z: 0 }
     xz_slots: List<i32> = List<i32>()
     xz_items: List<List<f32>> = List<List<f32>>()
     // Whether each sampler is eligible for batched FindTop: 0 unknown, 1 ok, 2 differs.
     find_top_ok: List<u8> = List<u8>()
+    // Caching cell IDs reachable from each FindTop density sampler.
+    find_top_caches: Map<usize, List<usize>> = Map<usize, List<usize>>()
     // Per-chunk DAG memo for pure shared non-Caching samplers (`p.uses[s] >= 2`).
     dag_gen: u32 = 1u32
     dag_seen: List<u32> = List<u32>()
@@ -1110,6 +1113,7 @@ impl Context {
         self.exact_zero_sign = true
         self.xz_memo_on = false
         self.point_scale = false
+        self.find_top_read_cells = false
         if self.dag_gen == 0xFFFFFFFFu32 {
             for i in 0..self.dag_seen.len() {
                 self.dag_seen[i] = 0u32
@@ -1961,6 +1965,19 @@ fn find_top(p: Program, ctx: mut Context, density: usize, lower: i32, cell: i32,
     if top <= lower {
         return f32.nearest(lower)
     }
+    let allow_point_batch = not ctx.cached or not ctx.exact_zero_sign or (p.flags[density] & FLAG_HAS_CACHE) == 0
+    if allow_point_batch and cell > 0 and (top - lower) >= cell and not ctx.xz_memo_on and (p.flags[density] & FLAG_CAN_THROW) == 0 and not find_top_differs_cached(p, mut ctx, density) {
+        let state = find_top_cache_state(p, mut ctx, density)
+        if state != 2u8 {
+            let v1 = Volume { size_x: 1, size_y: 1, size_z: 1, min_x: x, min_y: 0, min_z: z }
+            var one = ctx.take_f32(1)
+            one[0] = upper
+            try run_find_top_batched(p, mut ctx, density, lower, cell, mut one, v1, state == 1u8)
+            let res = one[0]
+            ctx.put_f32(one)
+            return res
+        }
+    }
     var y = top
     while y >= lower {
         if try sample(p, mut ctx, density, x, y, z) > 0.0f32 {
@@ -1969,6 +1986,247 @@ fn find_top(p: Program, ctx: mut Context, density: usize, lower: i32, cell: i32,
         y -= cell
     }
     return f32.nearest(lower)
+}
+
+// Returns: 0 = no filled Caching cells in `density`, 1 = some filled (none with `whole`),
+// 2 = some cell has `whole != none` (bail to scalar `sample`).
+fn find_top_cache_state(p: Program, ctx: mut Context, density: usize) -> u8 {
+    if not ctx.cached {
+        return 0u8
+    }
+    if not ctx.find_top_caches.contains(density) {
+        var ids = List<usize>()
+        var seen: List<bool> = [false; p.samplers.len()]
+        var seen_curves: List<bool> = [false; p.curves.len()]
+        var samplers: List<usize> = [density]
+        var curves: List<usize> = []
+        while not samplers.is_empty() or not curves.is_empty() {
+            if let c = curves.pop() {
+                if not seen_curves[c] {
+                    seen_curves[c] = true
+                    children_of_curve(p, c, mut samplers, mut curves)
+                }
+                continue
+            }
+            let next = samplers.pop() else break
+            if seen[next] {
+                continue
+            }
+            seen[next] = true
+            match p.samplers[next] {
+                Caching { id, .. } => {
+                    if not ids.contains(id) {
+                        ids.push(id)
+                    }
+                },
+                _ => {},
+            }
+            children_of(p, next, mut samplers, mut curves)
+        }
+        ctx.find_top_caches.insert(density, ids)
+    }
+    var has_filled = false
+    if let ids = ctx.find_top_caches.find(density) {
+        let clen = ctx.cells.len()
+        for id in ids {
+            if id < clen {
+                if ctx.cells[id].whole != none {
+                    return 2u8
+                }
+                if ctx.cells[id].filled {
+                    has_filled = true
+                }
+            }
+        }
+    }
+    return if has_filled { 1u8 } else { 0u8 }
+}
+
+fn disjoint_xyz(a: Volume, b: Volume) -> bool {
+    return a.max_block_x() < b.min_x or b.max_block_x() < a.min_x or a.max_block_y() < b.min_y or b.max_block_y() < a.min_y or a.max_block_z() < b.min_z or b.max_block_z() < a.min_z
+}
+
+fn fill_from_cached_cell(p: Program, ctx: mut Context, id: usize, input: usize, out: mut List<f32>, v: Volume, mask: List<u8>) ! Thrown {
+    let cv = ctx.cells[id].volume
+    if covers(cv, v) {
+        let ox = (v.min_x - cv.min_x) / cv.step_x
+        let oy = (v.min_y - cv.min_y) / cv.step_y
+        let oz = (v.min_z - cv.min_z) / cv.step_z
+        var i: usize = 0
+        for z in 0..v.size_z {
+            for x in 0..v.size_x {
+                var j = at(cv.index(x + ox, oy, z + oz))
+                for _ in 0..v.size_y {
+                    out[i] = ctx.cells[id].buffer[j]
+                    i += 1
+                    j += 1
+                }
+            }
+        }
+        return
+    }
+    if disjoint_xyz(cv, v) {
+        if mask.is_empty() {
+            try fill(p, mut ctx, input, mut out, v)
+        } else {
+            try fill_masked(p, mut ctx, input, mut out, v, mask)
+        }
+        return
+    }
+    let n = out.len()
+    let has_mask = not mask.is_empty()
+    var rem = ctx.take_u8(n)
+    var any_rem = false
+    var idx: usize = 0
+    for z in 0..v.size_z {
+        let bz = v.block_z(z)
+        for x in 0..v.size_x {
+            let bx = v.block_x(x)
+            for y in 0..v.size_y {
+                if not has_mask or mask[idx] != 0u8 {
+                    let ci = cv.index_of_block(bx, v.block_y(y), bz)
+                    if ci != -1 {
+                        out[idx] = ctx.cells[id].buffer[at(ci)]
+                        rem[idx] = 0u8
+                    } else {
+                        rem[idx] = 1u8
+                        any_rem = true
+                    }
+                } else {
+                    rem[idx] = 0u8
+                }
+                idx += 1
+            }
+        }
+    }
+    if any_rem {
+        var tmp = ctx.take_f32(n)
+        try fill_masked(p, mut ctx, input, mut tmp, v, rem)
+        for i in 0..n {
+            if rem[i] != 0u8 {
+                out[i] = tmp[i]
+            }
+        }
+        ctx.put_f32(tmp)
+    }
+    ctx.put_u8(rem)
+}
+
+fn run_find_top_batched(p: Program, ctx: mut Context, density: usize, lower: i32, cell: i32, out: mut List<f32>, v: Volume, read_cells: bool) ! Thrown {
+    let n = out.len()
+    var tops = List<i32>()
+    tops.reserve(n)
+    var max_top = lower
+    var remaining: usize = 0
+    let cell_f = f32.nearest(cell)
+    for i in 0..n {
+        let top = i32.saturate(f64(out[i] / cell_f).floor()) * cell
+        tops.push(top)
+        if top > lower {
+            remaining += 1
+            if top > max_top {
+                max_top = top
+            }
+        }
+    }
+    let lower_f = f32.nearest(lower)
+    for i in 0..n {
+        out[i] = lower_f
+    }
+    if remaining == 0usize {
+        return
+    }
+    var found = ctx.take_u8(n)
+    for i in 0..n {
+        found[i] = if tops[i] > lower { 0u8 } else { 1u8 }
+    }
+    let outer_cached = ctx.cached
+    let outer_point_scale = ctx.point_scale
+    let outer_read_cells = ctx.find_top_read_cells
+    ctx.cached = false
+    ctx.point_scale = true
+    ctx.find_top_read_cells = read_cells
+    let ns = p.samplers.len()
+    if ctx.xz_slots.len() < ns {
+        ctx.xz_slots = [-1; ns]
+    } else {
+        unsafe {
+            let sp = ctx.xz_slots.as_mut_ptr()
+            for si in 0..ns {
+                sp.add(si).write(-1)
+            }
+        }
+    }
+    ctx.xz_vol = try volume(v.size_x, 1, v.size_z, v.min_x, 0, v.min_z, v.step_x, 1, v.step_z)
+    ctx.xz_memo_on = true
+    var y_top = max_top
+    while remaining > 0usize and y_top >= lower {
+        let steps_left = (y_top - lower) / cell + 1
+        let ny_i = steps_left.min(8)
+        let ny = usize.wrap(ny_i)
+        let band_min_y = y_top - (ny_i - 1) * cell
+        let bv = try volume(v.size_x, ny_i, v.size_z, v.min_x, band_min_y, v.min_z, v.step_x, cell, v.step_z)
+        let bn = usize.wrap(bv.size())
+        var mask = ctx.take_u8(bn)
+        var any_active = false
+        unsafe {
+            let mp = mask.as_mut_ptr()
+            for c in 0..n {
+                let base = c * ny
+                if found[c] != 0u8 or tops[c] < band_min_y {
+                    for iy in 0..ny {
+                        mp.add(base + iy).write(0u8)
+                    }
+                } else {
+                    let tc = tops[c]
+                    for iy in 0..ny {
+                        let by = band_min_y + i32.wrap(iy) * cell
+                        if by <= tc {
+                            mp.add(base + iy).write(1u8)
+                            any_active = true
+                        } else {
+                            mp.add(base + iy).write(0u8)
+                        }
+                    }
+                }
+            }
+        }
+        if any_active {
+            var dbuf = ctx.take_f32(bn)
+            try fill_masked(p, mut ctx, density, mut dbuf, bv, mask)
+            unsafe {
+                let dp = dbuf.as_ptr()
+                let mp = mask.as_ptr()
+                for c in 0..n {
+                    if found[c] != 0u8 {
+                        continue
+                    }
+                    let base = c * ny
+                    var iy = ny
+                    while iy > 0usize {
+                        iy -= 1usize
+                        if mp.add(base + iy).read() != 0u8 and dp.add(base + iy).read() > 0.0f32 {
+                            out[c] = f32.nearest(band_min_y + i32.wrap(iy) * cell)
+                            found[c] = 1u8
+                            remaining -= 1usize
+                            break
+                        }
+                    }
+                }
+            }
+            ctx.put_f32(dbuf)
+        }
+        ctx.put_u8(mask)
+        y_top = band_min_y - cell
+    }
+    ctx.xz_memo_on = false
+    ctx.point_scale = outer_point_scale
+    ctx.find_top_read_cells = outer_read_cells
+    while let b = ctx.xz_items.pop() {
+        ctx.put_f32(b)
+    }
+    ctx.cached = outer_cached
+    ctx.put_u8(found)
 }
 
 /// `sampleVolume`: sampler `s` over `v`, into `out`, which holds `v.size()` values.
@@ -1994,6 +2252,9 @@ fn broadcast_xz(src: List<f32>, out: mut List<f32>, cols: usize, ny: usize) {
 
 fn try_xz_memo(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volume) -> bool ! Thrown {
     if not ctx.xz_memo_on or (p.flags[s] & FLAG_XZ_ONLY) == 0 or p.cost[s] == 0u32 {
+        return false
+    }
+    if ctx.find_top_read_cells and (p.flags[s] & FLAG_HAS_CACHE) != 0 {
         return false
     }
     if v.min_x != ctx.xz_vol.min_x or v.min_z != ctx.xz_vol.min_z or v.size_x != ctx.xz_vol.size_x or v.size_z != ctx.xz_vol.size_z or v.step_x != ctx.xz_vol.step_x or v.step_z != ctx.xz_vol.step_z {
@@ -2943,6 +3204,10 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
         },
         Caching { id, input } => {
             if not ctx.cached {
+                if ctx.find_top_read_cells and id < ctx.cells.len() and ctx.cells[id].filled {
+                    try fill_from_cached_cell(p, mut ctx, id, input, mut out, v, List<u8>())
+                    return
+                }
                 try fill(p, mut ctx, input, mut out, v)
                 return
             }
@@ -3103,130 +3368,12 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             }
             try fill(p, mut ctx, upper, mut out, v)
             let n = out.len()
-            var any_filled = false
-            if ctx.cached {
-                for ci in 0..ctx.cells.len() {
-                    if ctx.cells[ci].filled {
-                        any_filled = true
-                        break
-                    }
-                }
-            }
-            if n > 1usize and cell > 0 and not any_filled and not ctx.xz_memo_on and (p.flags[density] & FLAG_CAN_THROW) == 0 and not find_top_differs_cached(p, mut ctx, density) {
-                var tops = List<i32>()
-                tops.reserve(n)
-                var max_top = lower
-                var remaining: usize = 0
-                let cell_f = f32.nearest(cell)
-                for i in 0..n {
-                    let top = i32.saturate(f64(out[i] / cell_f).floor()) * cell
-                    tops.push(top)
-                    if top > lower {
-                        remaining += 1
-                        if top > max_top {
-                            max_top = top
-                        }
-                    }
-                }
-                let lower_f = f32.nearest(lower)
-                for i in 0..n {
-                    out[i] = lower_f
-                }
-                if remaining == 0usize {
+            if n >= 1usize and cell > 0 and not ctx.xz_memo_on and (p.flags[density] & FLAG_CAN_THROW) == 0 and not find_top_differs_cached(p, mut ctx, density) {
+                let state = find_top_cache_state(p, mut ctx, density)
+                if state != 2u8 {
+                    try run_find_top_batched(p, mut ctx, density, lower, cell, mut out, v, state == 1u8)
                     return
                 }
-                var found = ctx.take_u8(n)
-                for i in 0..n {
-                    found[i] = if tops[i] > lower { 0u8 } else { 1u8 }
-                }
-                // Disable outer `ctx.cells` while `xz_memo_on` memoizes every 2D subtree across
-                // all Y-bands without disturbing any outer `Caching` cells, and match `sample()`'s
-                // exact `(f64(coord) * scale) * freq` noise scaling via `point_scale = true`.
-                let outer_cached = ctx.cached
-                let outer_point_scale = ctx.point_scale
-                ctx.cached = false
-                ctx.point_scale = true
-                let ns = p.samplers.len()
-                if ctx.xz_slots.len() < ns {
-                    ctx.xz_slots = [-1; ns]
-                } else {
-                    unsafe {
-                        let sp = ctx.xz_slots.as_mut_ptr()
-                        for si in 0..ns {
-                            sp.add(si).write(-1)
-                        }
-                    }
-                }
-                ctx.xz_vol = try volume(v.size_x, 1, v.size_z, v.min_x, 0, v.min_z, v.step_x, 1, v.step_z)
-                ctx.xz_memo_on = true
-                var y_top = max_top
-                while remaining > 0usize and y_top >= lower {
-                    let steps_left = (y_top - lower) / cell + 1
-                    let ny_i = steps_left.min(8)
-                    let ny = usize.wrap(ny_i)
-                    let band_min_y = y_top - (ny_i - 1) * cell
-                    let bv = try volume(v.size_x, ny_i, v.size_z, v.min_x, band_min_y, v.min_z, v.step_x, cell, v.step_z)
-                    let bn = usize.wrap(bv.size())
-                    var mask = ctx.take_u8(bn)
-                    var any_active = false
-                    unsafe {
-                        let mp = mask.as_mut_ptr()
-                        for c in 0..n {
-                            let base = c * ny
-                            if found[c] != 0u8 or tops[c] < band_min_y {
-                                for iy in 0..ny {
-                                    mp.add(base + iy).write(0u8)
-                                }
-                            } else {
-                                let tc = tops[c]
-                                for iy in 0..ny {
-                                    let by = band_min_y + i32.wrap(iy) * cell
-                                    if by <= tc {
-                                        mp.add(base + iy).write(1u8)
-                                        any_active = true
-                                    } else {
-                                        mp.add(base + iy).write(0u8)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if any_active {
-                        var dbuf = ctx.take_f32(bn)
-                        try fill_masked(p, mut ctx, density, mut dbuf, bv, mask)
-                        unsafe {
-                            let dp = dbuf.as_ptr()
-                            let mp = mask.as_ptr()
-                            for c in 0..n {
-                                if found[c] != 0u8 {
-                                    continue
-                                }
-                                let base = c * ny
-                                var iy = ny
-                                while iy > 0usize {
-                                    iy -= 1usize
-                                    if mp.add(base + iy).read() != 0u8 and dp.add(base + iy).read() > 0.0f32 {
-                                        out[c] = f32.nearest(band_min_y + i32.wrap(iy) * cell)
-                                        found[c] = 1u8
-                                        remaining -= 1usize
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                        ctx.put_f32(dbuf)
-                    }
-                    ctx.put_u8(mask)
-                    y_top = band_min_y - cell
-                }
-                ctx.xz_memo_on = false
-                ctx.point_scale = outer_point_scale
-                while let b = ctx.xz_items.pop() {
-                    ctx.put_f32(b)
-                }
-                ctx.cached = outer_cached
-                ctx.put_u8(found)
-                return
             }
             var i: usize = 0
             for z in 0..v.size_z {
@@ -3739,8 +3886,12 @@ fn fill_masked(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Vo
     }
     let n = out.len()
     match p.samplers[s] {
-        Caching { input, .. } => {
+        Caching { id, input } => {
             if not ctx.cached {
+                if ctx.find_top_read_cells and id < ctx.cells.len() and ctx.cells[id].filled {
+                    try fill_from_cached_cell(p, mut ctx, id, input, mut out, v, mask)
+                    return
+                }
                 try fill_masked(p, mut ctx, input, mut out, v, mask)
                 return
             }

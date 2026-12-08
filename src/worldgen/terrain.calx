@@ -532,11 +532,50 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
             while highest >= 0 and rows[usize.wrap(highest)] == SKY_AIR_Y {
                 highest -= 1
             }
+            // Write proven SOLID_Y and UNIFORM_FLUID_Y rows across all 4x4 columns of the tile in
+            // contiguous 4-block u64 stores before descending columns for heightmaps and FILLED_Y.
+            let tile_x0 = tx * tile
+            let tile_z0 = tz * tile
+            if tile == 4 and highest >= 0 {
+                let def_u16 = u16.wrap(s.default_block)
+                let def_air = s.default_block == AIR_STATE
+                unsafe {
+                    let sp = out.states.as_mut_ptr()
+                    let rows_ptr = rows.as_ptr()
+                    let rf_ptr = row_fluids.as_ptr()
+                    let tx_u = usize.wrap(tile_x0)
+                    for y in 0..highest + 1 {
+                        let rkind = rows_ptr.add(usize.wrap(y)).read()
+                        if rkind == SOLID_Y {
+                            if not def_air {
+                                let y_off = usize.wrap((low + y - level_min) << 8)
+                                for lz in 0..4usize {
+                                    let rp = sp.add(y_off | ((usize.wrap(tile_z0) + lz) << 4) | tx_u)
+                                    rp.write(def_u16)
+                                    rp.add(1).write(def_u16)
+                                    rp.add(2).write(def_u16)
+                                    rp.add(3).write(def_u16)
+                                }
+                            }
+                        } else if rkind == UNIFORM_FLUID_Y {
+                            let fv = u16.wrap(rf_ptr.add(usize.wrap(y)).read())
+                            let y_off = usize.wrap((low + y - level_min) << 8)
+                            for lz in 0..4usize {
+                                let rp = sp.add(y_off | ((usize.wrap(tile_z0) + lz) << 4) | tx_u)
+                                rp.write(fv)
+                                rp.add(1).write(fv)
+                                rp.add(2).write(fv)
+                                rp.add(3).write(fv)
+                            }
+                        }
+                    }
+                }
+            }
             for lz in 0..tile {
                 for lx in 0..tile {
-                    let x = tx * tile + lx
-                    let z = tz * tile + lz
-                    try fill_column(mut out, mut aquifer, mut marks, functions.program, mut ctx, s, states, density, tv, rows, row_fluids, highest, lx, lz, x, z, cx, cz, low, height, level_min)
+                    let x = tile_x0 + lx
+                    let z = tile_z0 + lz
+                    try fill_column(mut out, mut aquifer, mut marks, functions.program, mut ctx, s, states, density, tv, rows, row_fluids, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
                 }
             }
         }
@@ -632,7 +671,7 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
 // `tv` and what `rows` says is proven of each height outside it, from `highest`, above which it's
 // air: a solid block wherever the density is above 0, else what the aquifer says. Each fluid to
 // update is noted in `marks` by its column, `z` first, then from the top down.
-fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, highest: i32, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
+fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, highest: i32, prewritten: bool, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
     let column = usize.wrap(x + z * 16)
     // The air above the highest isn't set, and `substance` would only have said so.
     if highest < height - 1 and aquifer.enabled {
@@ -659,16 +698,16 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
             let by = low + y
             let row = rows_ptr.add(usize.wrap(y)).read()
             if row == SOLID_Y {
-                if not def_air {
+                if not prewritten and not def_air {
                     states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_u16)
-                    if need_of and def_of {
-                        out.ocean_floor[column] = by + 1
-                        need_of = false
-                    }
-                    if need_ws and def_ws {
-                        out.world_surface[column] = by + 1
-                        need_ws = false
-                    }
+                }
+                if need_of and def_of {
+                    out.ocean_floor[column] = by + 1
+                    need_of = false
+                }
+                if need_ws and def_ws {
+                    out.world_surface[column] = by + 1
+                    need_ws = false
                 }
                 y -= 1
                 continue
@@ -685,7 +724,9 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                     aquifer.schedule = false
                 }
                 let state = rf_ptr.add(usize.wrap(y)).read()
-                states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                if not prewritten {
+                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                }
                 if need_of and states.counts_in(OCEAN_FLOOR_WG, state) {
                     out.ocean_floor[column] = by + 1
                     need_of = false
@@ -1051,12 +1092,12 @@ impl Aquifer {
             self.schedule = false
             return SOLID
         }
-        let global = s.global(y)
         if y > self.skip_above {
             self.schedule = false
-            return global.at(y)
+            return s.global(y).at(y)
         }
-        if s.is_lava(global.at(y)) {
+        let lava_below = (-54).min(s.sea_level)
+        if y < lava_below or (s.fluid_lava and y < s.sea_level) {
             self.schedule = false
             return s.lava
         }
@@ -1068,7 +1109,7 @@ impl Aquifer {
             let bs = self.band_state[bidx]
             if bs == 2u8 {
                 let fluid = if y < self.band_level[bidx] { self.band_fluid[bidx] } else { AIR_STATE }
-                if not (s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1))) {
+                if not (s.is_water(fluid) and (y - 1 < lava_below or (s.fluid_lava and y - 1 < s.sea_level))) {
                     self.schedule = false
                     return fluid
                 }
@@ -1086,7 +1127,7 @@ impl Aquifer {
                 if hits == 2u8 {
                     if let st = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
                         let fluid = st.at(y)
-                        if not (s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1))) {
+                        if not (s.is_water(fluid) and (y - 1 < lava_below or (s.fluid_lava and y - 1 < s.sea_level))) {
                             self.schedule = false
                             return fluid
                         }
