@@ -270,6 +270,10 @@ const REFS_SAVED: u8 = 49
 // With `rig-unpaced`, whether the wait as a tick ends for each player's answers to its marker
 // went on after a round of reads, `answers_wait`, as it went by the clock (CAL-1389).
 const ANSWERS: u8 = 50
+// What `Level.load_starts_now` read synchronously for `STRUCTURE_STARTS` via `read_starts_now`,
+// so a replay takes it without invoking its generator and peeking chunks before their recorded
+// `Look`s arrive (CAL-1450).
+const FETCHED_STARTS: u8 = 51
 
 // What a record of each kind is, as a replay that went another way says.
 fn kind_name(tag: u8) -> String {
@@ -321,6 +325,7 @@ fn kind_name(tag: u8) -> String {
         CLOSING => String("closed a level's chunks as it stopped"),
         REFS_SAVED => String("took the generator's read back of a chunk's saved references"),
         ANSWERS => String("waited for the players' answers to a tick's end"),
+        FETCHED_STARTS => String("read a chunk's structure starts on the server's thread"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -998,16 +1003,40 @@ impl Link {
         self.put(SAVED_POIS, w)
     }
 
+    /// Records what `Level.load_starts_now` read synchronously for `STRUCTURE_STARTS` of the chunk
+    /// at `pos` of dimension `dim`, as `read_starts_now` returned it (CAL-1450): its starts
+    /// compound, or `none`.
+    pub fn fetched_starts_read(mut self, dim: usize, pos: ChunkPos, starts: Tag?) {
+        if not self.recording() {
+            return
+        }
+        var w = Writer.new()
+        w.varint(i32.wrap(dim))
+        w.varint(pos.x)
+        w.varint(pos.z)
+        if let t = starts {
+            w.u8(1u8)
+            var bytes = List<u8>()
+            t.write_unnamed(mut bytes)
+            w.raw(bytes)
+        } else {
+            w.u8(0u8)
+        }
+        self.put(FETCHED_STARTS, w)
+    }
+
     /// Replaying, the reads of saved structure starts the recording made as it handled what it
-    /// was handed last, in order, `starts_read`'s, each with its dimension and chunk; and its
-    /// reads of the chunks saved with points of interest, `saved_pois_read`'s, each with its
-    /// dimension. They're recorded after what else it asked for then, so they're taken from
-    /// ahead of those, which stay to be asked for.
-    pub fn starts_answers(mut self) -> (List<(usize, ChunkPos, StartsScan)>, List<(usize, List<(ChunkPos, Tag)>)>) {
+    /// was handed last, in order, `starts_read`'s, each with its dimension and chunk; its reads of
+    /// the chunks saved with points of interest, `saved_pois_read`'s, each with its dimension; and
+    /// its synchronous `STRUCTURE_STARTS` reads, `fetched_starts_read`'s (CAL-1450). They're
+    /// recorded after what else it asked for then, so they're taken from ahead of those, which
+    /// stay to be asked for.
+    pub fn starts_answers(mut self) -> (List<(usize, ChunkPos, StartsScan)>, List<(usize, List<(ChunkPos, Tag)>)>, List<(usize, ChunkPos, Tag?)>) {
         var out = List<(usize, ChunkPos, StartsScan)>()
         var pois = List<(usize, List<(ChunkPos, Tag)>)>()
+        var fetched = List<(usize, ChunkPos, Tag?)>()
         if not self.replaying() or self.stopped != none {
-            return (out, pois)
+            return (out, pois, fetched)
         }
         var passed = List<Record>()
         while let record = self.inputs.pop_first() {
@@ -1027,6 +1056,14 @@ impl Link {
                 }
                 continue
             }
+            if record.tag == FETCHED_STARTS {
+                var r = Reader.new(record.body)
+                match read_fetched_starts(mut r) {
+                    ok(got) => fetched.push(got),
+                    err(e) => self.damaged(e),
+                }
+                continue
+            }
             let answer = asked(record.tag)
             passed.push(record)
             if not answer {
@@ -1036,7 +1073,7 @@ impl Link {
         while let record = passed.pop() {
             self.inputs.push_first(record)
         }
-        return (out, pois)
+        return (out, pois, fetched)
     }
 
     /// Replaying, stops the replay where the server was handed something it didn't ask for, as
@@ -1935,10 +1972,32 @@ fn read_saved_pois(r: mut Reader) -> (usize, List<(ChunkPos, Tag)>) ! DecodeErro
     return (dim, out)
 }
 
+fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
+    let dim = usize.wrap(try r.varint())
+    let x = try r.varint()
+    let z = try r.varint()
+    let pos = ChunkPos { x: x, z: z }
+    let present = try r.u8()
+    if present == 0u8 {
+        return (dim, pos, none)
+    }
+    if present != 1u8 {
+        fail DecodeError { message: "no such fetched starts flag as {present}" }
+    }
+    let bytes = r.rest()
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    let tag = match read_unnamed(bytes, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => fail DecodeError { message: String("fetched structure starts aren't NBT") },
+    }
+    return (dim, pos, some(tag))
+}
+
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its

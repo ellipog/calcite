@@ -1,0 +1,328 @@
+/// Unit tests for Round 30 movement & fluids-lighting audit fixes (CAL-1444):
+/// 1. `HoneyBlock.fallOn` does not play `block.honey_block.fall` when a 0-damage mount lands on
+///    honey while its passenger takes fall damage (`Entity.causeFallDamage` returns `false`).
+/// 2. `handleMoveVehicle` (`steered_move`) for boats collides with other pushable players (and
+///    excludes passengers of the same boat and spectators).
+/// 3. `player_base_hurts` reads the post-dismount `(x, y, z)` after underwater `stop_riding_now`
+///    when checking and updating `last_pos` for `onChangedBlock`.
+/// 4. Removed players (`showEndCredits`) are invulnerable (`spares`) and skip `baseTick` alive
+///    checks (no fire/drowning/damage or air loss while watching End credits).
+/// 5. `BubbleColumnBlock` guards `setDeltaMovement` with `canSimulateMovement()` for player-steered
+///    mounts (above and inside) and submerged player-steered boats, while still resetting fall
+///    distance inside and pushing unsteered mounts/boats.
+module test.cal_1444
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    honey_fall_no_extra_sound(v, rsa)
+    steered_boat_collides_with_other_player(v, rsa)
+    underwater_dismount_on_changed_block_post_pos(v, rsa)
+    removed_player_end_credits_no_damage_or_air_loss(v, rsa)
+    bubble_column_can_simulate_movement_guard(v, rsa)
+    println("ok")
+}
+
+fn vehicle_move_ground(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.bool(ground)
+    return named(String("move_vehicle"), w)
+}
+
+fn tick_end() -> List<u8> {
+    return named(String("client_tick_end"), Writer.new())
+}
+
+fn count_heard(heard: List<String>, packet: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == packet {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1: 0-damage mount carrying a hurt passenger landing on honey does not play HoneyBlock.fallOn's
+// block fall sound (`block.honey_block.fall`).
+fn honey_fall_no_extra_sound(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1444-honey"), String("Listener"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Listener"))
+    rig.console(String("tp Listener 0.5 -60 4.5 0 0"))
+    rig.console(String("fill -2 -61 -2 2 -61 2 minecraft:honey_block"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Jump Boost 20 pig takes 0 fall damage; silent villager takes fall damage.
+    rig.console(String("summon minecraft:pig 0.5 -45 0.5 \{NoGravity:1b\}"))
+    rig.console(String("effect give @e[type=minecraft:pig,limit=1] minecraft:jump_boost 60 20 true"))
+    rig.console(String("summon minecraft:villager 0.5 -45 0.5 \{NoAI:1b,Silent:1b\}"))
+    rig.console(String("ride @e[type=minecraft:villager,limit=1] mount @e[type=minecraft:pig,limit=1]"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("data merge entity @e[type=minecraft:pig,limit=1] \{NoGravity:0b,Motion:[0.0d,-3.0d,0.0d]\}"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+
+    let sounds_zero_mount = count_heard(rig.clients[c].heard, "sound")
+    let pig_hp = answer(mut rig, String("data get entity @e[type=minecraft:pig,limit=1] Health"))
+    let vil_hp = answer(mut rig, String("data get entity @e[type=minecraft:villager,limit=1] Health"))
+    assert(pig_hp.ends_with(": 10.0f"), "jump-boosted pig should take 0 fall damage: {pig_hp}")
+    assert(not vil_hp.ends_with(": 20.0f"), "villager passenger should take fall damage: {vil_hp}")
+    assert(sounds_zero_mount == 1, "expected only block.honey_block.slide (1 sound), got {sounds_zero_mount}: {rig.clients[c].heard.join(" ")}")
+
+    // Contrast: unboosted pig taking fall damage on honey plays HoneyBlock.fallOn's fall sound too.
+    rig.console(String("kill @e[type=minecraft:pig]"))
+    rig.console(String("kill @e[type=minecraft:villager]"))
+    rig.tick()
+    rig.console(String("summon minecraft:pig 0.5 -45 0.5 \{NoGravity:1b\}"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("data merge entity @e[type=minecraft:pig,limit=1] \{NoGravity:0b,Motion:[0.0d,-3.0d,0.0d]\}"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let sounds_hurt_mount = count_heard(rig.clients[c].heard, "sound")
+    assert(sounds_hurt_mount >= 4, "expected mount taking fall damage on honey to play slide + fall + block fall + hurt + honey fallOn sounds, got {sounds_hurt_mount}")
+    stopped(mut rig)
+    println("ok honey fall no extra sound")
+}
+
+// Fix 2: Steered boat collides with other pushable players in handleMoveVehicle (`boat_others`).
+fn steered_boat_collides_with_other_player(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1444-boat"), String("Boater"))
+    var rig = made
+    let b = rig.join(String("Blocker"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Boater"))
+    rig.console(String("gamemode survival Blocker"))
+    rig.console(String("tp Boater 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Blocker 0.5 -60 2.0 0 0"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 0.5"))
+    rig.console(String("ride Boater mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.accept_pending(c)
+    rig.accept_pending(b)
+    rig.tick()
+    rig.tick()
+
+    // Case A: Steering boat directly into pushable Blocker at z=2.0 (box [1.7, 2.3]) must collide
+    // and rubber-band (`move_vehicle` packet sent back to Boater).
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 1.5, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.clients[c].listening = false
+
+    let refusals_pushable = count_heard(rig.clients[c].heard, "move_vehicle")
+    assert(refusals_pushable >= 1, "steered boat did not collide/rubber-band against pushable player Blocker: {rig.clients[c].heard.join(" ")}")
+
+    // Case B: Blocker in spectator mode is not pushable -> boat passes through without rubber-band.
+    rig.console(String("gamemode spectator Blocker"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 1.5, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.clients[c].listening = false
+    let refusals_spec = count_heard(rig.clients[c].heard, "move_vehicle")
+    assert(refusals_spec == 0, "steered boat wrongly collided with spectator Blocker: {rig.clients[c].heard.join(" ")}")
+
+    // Case C: Blocker in survival riding the SAME boat is excluded (`root_of(p.id) == root`).
+    rig.console(String("gamemode survival Blocker"))
+    rig.console(String("ride Blocker mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.accept_pending(b)
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 2.0, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.clients[c].listening = false
+    let refusals_same = count_heard(rig.clients[c].heard, "move_vehicle")
+    assert(refusals_same == 0, "steered boat wrongly collided with its own second player passenger: {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok steered boat collides with other player")
+}
+
+// Fix 3: `player_base_hurts` reads post-dismount (x, y, z) for `last_pos` / `onChangedBlock`.
+fn underwater_dismount_on_changed_block_post_pos(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1444-dismount"), String("Diver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Diver"))
+    // Build a 1x3x1 shaft at (0, -60..-58, 0) open only to +X (1, -60, 0) over soul_soil
+    // (full 1.0-tall #soul_speed_blocks block so DismountHelper can dismount onto it).
+    rig.console(String("setblock 0 -61 0 minecraft:stone"))
+    rig.console(String("setblock 1 -61 0 minecraft:soul_soil"))
+    rig.console(String("fill -1 -60 -1 -1 -58 1 minecraft:stone"))
+    rig.console(String("fill 0 -60 -1 1 -58 -1 minecraft:stone"))
+    rig.console(String("fill 0 -60 1 1 -58 1 minecraft:stone"))
+    rig.console(String("fill 2 -60 -1 2 -58 1 minecraft:stone"))
+    rig.console(String("item replace entity Diver armor.feet with minecraft:diamond_boots[minecraft:enchantments=\{\"minecraft:soul_speed\":3\}]"))
+    rig.console(String("tp Diver 0.5 -60 0.5 0 0"))
+    rig.console(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Diver mount @e[type=minecraft:pig,limit=1]"))
+    rig.accept_pending(c)
+    // Tick 1 (dry): records last_pos = (0, -60, 0) on stone -> no soul_speed modifier.
+    rig.tick()
+    let speed_before = answer(mut rig, String("attribute Diver minecraft:movement_speed get"))
+    assert(speed_before.contains("0.1"), "expected base movement_speed 0.1 before dismount: {speed_before}")
+    assert(not speed_before.contains("0.16"), "expected no soul_speed before dismount: {speed_before}")
+
+    // Tick 2: place water over Diver's eyes (-59..-58) -> underwater dismount teleports Diver to
+    // (1.5, -60.125, 0.5) over soul_sand. Post-dismount `onChangedBlock` must run on THIS tick!
+    rig.console(String("fill 0 -59 0 0 -58 0 minecraft:water"))
+    rig.tick()
+    let speed_after = answer(mut rig, String("attribute Diver minecraft:movement_speed get"))
+    assert(speed_after.contains("0.16"), "onChangedBlock did not run at post-dismount pos on dismount tick: {speed_after}")
+    rig.accept_pending(c)
+    rig.tick()
+    let pos_after = answer(mut rig, String("data get entity Diver Pos"))
+    assert(pos_after.contains("1.5d"), "expected Diver to dismount onto soul_soil at x=1.5: {pos_after}")
+    stopped(mut rig)
+    println("ok underwater dismount onChangedBlock post pos")
+}
+
+// Fix 4: Removed player (`showEndCredits`) takes no damage (`spares`) and loses no air (`baseTick`).
+fn removed_player_end_credits_no_damage_or_air_loss(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1444-credits"), String("Winner"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival Winner"))
+    // Send Winner to the End, then into an End exit portal while on fire and submerged in water.
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.console(String("tp Winner 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    rig.accept_pending(c)
+    let dim = answer(mut rig, String("data get entity Winner Dimension"))
+    assert(dim.contains("the_end"), "Winner did not enter the End: {dim}")
+
+    // Prepare water-covered exit portal at (102, 48, 0) and fire at (100, 49, 0).
+    rig.console(String("execute in minecraft:the_end run fill 100 47 -1 103 48 1 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_end run setblock 102 48 0 minecraft:end_portal"))
+    rig.console(String("execute in minecraft:the_end run setblock 101 49 0 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run setblock 103 49 0 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run setblock 102 49 -1 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run setblock 102 49 1 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run setblock 102 49 0 minecraft:water"))
+    rig.console(String("execute in minecraft:the_end run setblock 100 48 0 minecraft:netherrack"))
+    rig.console(String("execute in minecraft:the_end run setblock 100 49 0 minecraft:fire"))
+    rig.console(String("execute in minecraft:the_end run tp Winner 100.5 49 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    // Enter the End exit portal for the first time -> showEndCredits (`removed = true`).
+    rig.console(String("execute in minecraft:the_end run tp Winner 102.5 48.5 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    // While watching End credits (removed == true), run 25 ticks and try `/damage`:
+    // Health and Air must not drop during credits!
+    let hp_start = answer(mut rig, String("data get entity Winner Health"))
+    let air_start = answer(mut rig, String("data get entity Winner Air"))
+    rig.console(String("damage Winner 4 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    let hp_after = answer(mut rig, String("data get entity Winner Health"))
+    let air_after = answer(mut rig, String("data get entity Winner Air"))
+    assert(hp_after == hp_start, "removed player took damage during End credits: before={hp_start}, after={hp_after}")
+    assert(air_after == air_start, "removed player lost air during End credits: before={air_start}, after={air_after}")
+    stopped(mut rig)
+    println("ok removed player end credits no damage or air loss")
+}
+
+// Fix 5: BubbleColumnBlock `setDeltaMovement` guarded by `canSimulateMovement()` for player-steered
+// mounts (above & inside) and submerged player-steered boats.
+fn bubble_column_can_simulate_movement_guard(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1444-bubble"), String("Sailor"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Sailor"))
+    // Build a 3-tall upward bubble column at (0, -60..-58, 4) enclosed by glass.
+    rig.console(String("setblock 0 -61 4 minecraft:soul_sand"))
+    rig.console(String("fill -1 -60 3 1 -58 5 minecraft:glass"))
+    rig.console(String("fill 0 -60 4 0 -58 4 minecraft:bubble_column[drag=false]"))
+    rig.console(String("tp Sailor 0.5 -57 4.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Player-steered skeleton_horse INSIDE bubble column -> server Motion stays (0, 0, 0).
+    rig.console(String("summon minecraft:skeleton_horse 0.5 -60 4.5 \{Tame:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:skeleton_horse,limit=1]"))
+    rig.accept_pending(c)
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let sh_motion = answer(mut rig, String("data get entity @e[type=minecraft:skeleton_horse,limit=1] Motion"))
+    assert(sh_motion.contains("[0.0d, 0.0d, 0.0d]"), "steered skeleton_horse inside bubble column should keep zero server Motion: {sh_motion}")
+    rig.console(String("ride Sailor dismount"))
+    rig.console(String("kill @e[type=minecraft:skeleton_horse]"))
+    rig.tick()
+
+    // Case B: Player-steered horse ATOP bubble column -> server Motion stays (0, 0, 0).
+    rig.console(String("summon minecraft:horse 0.5 -58 4.5 \{Tame:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:horse,limit=1]"))
+    rig.accept_pending(c)
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let h_motion = answer(mut rig, String("data get entity @e[type=minecraft:horse,limit=1] Motion"))
+    assert(h_motion.contains("[0.0d, 0.0d, 0.0d]"), "steered horse atop bubble column should keep zero server Motion: {h_motion}")
+
+    // Contrast: unsteered horse in the same bubble column DOES get positive vy.
+    rig.console(String("ride Sailor dismount"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    let h_unsteered = answer(mut rig, String("data get entity @e[type=minecraft:horse,limit=1] Motion"))
+    assert(not h_unsteered.contains("[0.0d, 0.0d, 0.0d]"), "unsteered horse atop bubble column should receive bubble motion: {h_unsteered}")
+    rig.console(String("kill @e[type=minecraft:horse]"))
+    rig.tick()
+
+    // Case C: Submerged player-steered boat inside bubble column -> server Motion stays (0, 0, 0)
+    // and FallDistance is still reset to 0.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 4.5 \{fall_distance:5.0d\}"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.accept_pending(c)
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let boat_motion = answer(mut rig, String("data get entity @e[type=minecraft:oak_boat,limit=1] Motion"))
+    let boat_fall = answer(mut rig, String("data get entity @e[type=minecraft:oak_boat,limit=1] fall_distance"))
+    assert(boat_motion.contains("[0.0d, 0.0d, 0.0d]"), "submerged steered boat inside bubble column should keep zero server Motion: {boat_motion}")
+    assert(boat_fall.ends_with(": 0.0d"), "submerged steered boat inside bubble column should still reset fall_distance: {boat_fall}")
+
+    // Contrast: unsteered submerged boat DOES get positive vy.
+    rig.console(String("ride Sailor dismount"))
+    rig.accept_pending(c)
+    rig.tick()
+    let boat_unsteered = answer(mut rig, String("data get entity @e[type=minecraft:oak_boat,limit=1] Motion"))
+    assert(not boat_unsteered.contains("[0.0d, 0.0d, 0.0d]"), "unsteered submerged boat should receive bubble motion: {boat_unsteered}")
+
+    stopped(mut rig)
+    println("ok bubble column canSimulateMovement guard")
+}

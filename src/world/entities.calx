@@ -169,6 +169,7 @@ pub struct GoneName {
     pub uuid: (i64, i64)
     pub name: Tag?
     pub type_key: String?
+    pub hand: Tag? = none
     pub at: i64
 }
 
@@ -3579,11 +3580,13 @@ impl Entities {
                 if m.raid != none {
                     left = some((m.living.health(), m.patrol_leader, m.living.body.uuid))
                 }
-                gone = some(GoneName { kind: String(type_name(m.species)), uuid: m.living.body.uuid, name: custom_name_tag(m.living.body), type_key: m.type_name_key(), at: self.ticks })
+                let hand: Tag? = if m.living.equipment.is_empty() { none } else { m.living.equipment[0].copy() }
+                gone = some(GoneName { kind: String(type_name(m.species)), uuid: m.living.body.uuid, name: custom_name_tag(m.living.body), type_key: m.type_name_key(), hand: hand, at: self.ticks })
                 suspected = some(self.unloading or m.living.body.moved_away)
             }
             if let Entity.Stand(a) = e {
-                gone = some(GoneName { kind: String("minecraft:armor_stand"), uuid: a.living.body.uuid, name: custom_name_tag(a.living.body), type_key: none, at: self.ticks })
+                let hand: Tag? = if a.living.equipment.is_empty() { none } else { a.living.equipment[0].copy() }
+                gone = some(GoneName { kind: String("minecraft:armor_stand"), uuid: a.living.body.uuid, name: custom_name_tag(a.living.body), type_key: none, hand: hand, at: self.ticks })
                 suspected = some(self.unloading or a.living.body.moved_away)
             }
             owned_by = match e {
@@ -5861,12 +5864,17 @@ impl Entities {
     }
 
     /// Whether the horse `id` opens its inventory for the player `player`,
-    /// `openCustomInventoryScreen` (CAL-179): tamed, and with nothing riding it but them.
+    /// `openCustomInventoryScreen` (CAL-179): tamed, and with nothing riding it but them; a
+    /// camel's or camel husk's always opens, `Camel.openCustomInventoryScreen`, even when another
+    /// passenger rides it (CAL-1447).
     pub fn mount_opens(self, id: i32, player: i32) -> bool {
         if not self.at.contains(id) {
             return false
         }
         let Entity.Mob(mob) = self.all[self.at[id]] else return false
+        if camel_kind(mob.species) {
+            return true
+        }
         // A tame nautilus's, `AbstractNautilus.openCustomInventoryScreen` (CAL-316).
         let tame_nautilus = nautilus_kind(mob.species) and mob.is_tame()
         if not tame_nautilus and (not mob.equine() or not mob.horse_flag(2)) {
@@ -6514,7 +6522,7 @@ impl Entities {
     /// client says with its fall checked, `doCheckFallDamage`; floating where it didn't go down
     /// more than a thirty-second, didn't stand on anything before, flight's not allowed, it falls,
     /// and nothing's around it but air. What it showed is kept for the level.
-    pub fn steered_move<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, id: i32, to: (f64, f64, f64), y_rot: f32, x_rot: f32, ground: bool, first_good: (f64, f64, f64), last_good: (f64, f64, f64), allow_flight: bool, fast_lava: bool, rider: (f64, f64, f64), sounds: mut List<EntitySound>) -> Steered {
+    pub fn steered_move<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, id: i32, to: (f64, f64, f64), y_rot: f32, x_rot: f32, ground: bool, first_good: (f64, f64, f64), last_good: (f64, f64, f64), allow_flight: bool, fast_lava: bool, rider: (f64, f64, f64), players: List<Follower>, sounds: mut List<EntitySound>) -> Steered {
         if not self.at.contains(id) {
             return Steered.Nothing
         }
@@ -6523,8 +6531,8 @@ impl Entities {
         var it = match taken {
             Entity.Mob(mob) => mob,
             Entity.Boat(boat) => {
-                // What it collides with along the move, but the players, whom the network keeps
-                // (CAL-315).
+                // What it collides with along the move, including other pushable players
+                // (CAL-315, CAL-1444).
                 var bt = boat
                 let (tx, ty, tz) = to
                 let (lx, ly, lz) = last_good
@@ -6534,10 +6542,10 @@ impl Entities {
                 // and the server stuck there (CAL-1265).
                 let quick = moved_too_quickly(bt.body, to, first_good)
                 let reach = (tx - lx).abs() + (ty - ly).abs() + (tz - lz).abs() + 0.5
-                bt.body.others = if quick { List<Aabb>() } else { self.boat_others(lf, f, blocks, bt.body, bt.body.bounding_box().inflate(reach, reach, reach), List<Follower>()) }
+                bt.body.others = if quick { List<Aabb>() } else { self.boat_others(lf, f, blocks, bt.body, bt.body.bounding_box().inflate(reach, reach, reach), players) }
                 // And what it collides with where it was and where its client put it, which its
                 // move's checked against, `getEntityCollisions` by `canVehicleCollide` (CAL-948).
-                let checks = if quick { List<Aabb>() } else { self.boat_others(lf, f, blocks, bt.body, checked_area(bt.body, to), List<Follower>()) }
+                let checks = if quick { List<Aabb>() } else { self.boat_others(lf, f, blocks, bt.body, checked_area(bt.body, to), players) }
                 let (got, moved) = steered_boat(f, m, t, blocks, bt, to, y_rot, x_rot, ground, first_good, last_good, allow_flight, checks)
                 var back = moved
                 back.body.others.clear()
@@ -16413,20 +16421,6 @@ impl Entities {
         return some(id_of(e))
     }
 
-    /// Position, sound source, and silent flag of the living entity `id`, for `HoneyBlock.fallOn`
-    /// playing its fall sound when a passenger takes fall damage (CAL-1437).
-    pub fn living_sound_info(self, id: i32) -> (f64, f64, f64, i32, bool)? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let e = self.all[self.at[id]] else return none
-        return match e {
-            Entity.Mob(m) => some((m.living.body.x, m.living.body.y, m.living.body.z, m.living.body.sound_source, m.living.silent())),
-            Entity.Stand(s) => some((s.living.body.x, s.living.body.y, s.living.body.z, s.living.body.sound_source, s.living.silent())),
-            _ => none,
-        }
-    }
-
     /// Its entities in a portal as their ticks begin, whose ways may read this tick; of the
     /// entity `id` alone (CAL-527).
     pub fn portals_due(self, id: i32) -> List<PortalDue> {
@@ -16441,7 +16435,7 @@ impl Entities {
                 Entity.Stand(a) => due_of_living(mut out, a.living.body, a.living.alive() and a.living.sleeping == none, a.living.walks_on_snow()),
                 Entity.Mob(m) => due_of_living(mut out, m.living.body, m.living.alive() and m.living.sleeping == none, m.living.walks_on_snow()),
                 Entity.Arrow(a) => due_of(mut out, a.body, not a.body.removed),
-                Entity.Thrown(p) => due_of(mut out, p.body, true),
+                Entity.Thrown(p) => due_of(mut out, p.body, not p.bobber),
                 Entity.Cloud(_) => {},
                 Entity.Crystal(c) => due_of(mut out, c.body, not c.body.removed),
                 Entity.Eye(_) => {},

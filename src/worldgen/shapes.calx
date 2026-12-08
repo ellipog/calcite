@@ -9,13 +9,12 @@ module worldgen.shapes
 
 import random.source.{RandomSource}
 import worldgen.access.{BlockAccess}
-import world.collision.{Aabb, CollisionStates}
 import worldgen.facts.{DOWN, EAST, FULL, Facts, NORTH, RIGID, SOUTH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{find_any_shape}
 import worldgen.region.{Region}
 import worldgen.signals.{repeater_locked, wire_connections, wire_cross, wire_holds, wire_side}
-import worldgen.survive.{Env, attaches_state, can_survive, direction_property, facing_of, sturdy_face}
+import worldgen.survive.{Env, attaches_at, can_survive, direction_property, facing_of, sturdy_face}
 
 /// `BlockState.updateShape` of `state` at the block, toward `d`, where `neighbour` is.
 pub fn update_shape<R: BlockAccess + RandomSource>(e: Env, r: mut R, state: u32, x: i32, y: i32, z: i32, d: i32, neighbour: u32) -> u32 ! Thrown {
@@ -499,7 +498,7 @@ fn more_shape<R: BlockAccess + RandomSource>(e: Env, r: mut R, kind: String, sta
         if not multiface_any(f, state) {
             return f.ids.air_state
         }
-        if f.get_bool(state, direction_property(d)) and not attaches_state(f, neighbour, d) {
+        if f.get_bool(state, direction_property(d)) and not attaches_at(f, r, neighbour, x + step_x(d), y + step_y(d), z + step_z(d), d) {
             let fewer = try f.with_bool(state, direction_property(d), false)
             return if multiface_any(f, fewer) { fewer } else { f.ids.air_state }
         }
@@ -751,8 +750,9 @@ fn copy_properties(f: Facts, to: u32, from: u32, names: List<str>) -> u32 {
 /// holds no water.
 pub fn touches_liquid<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> bool ! Thrown {
     for d in [UP, NORTH, SOUTH, WEST, EAST] {
-        let s = try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
-        if f.fluid_in(s, "minecraft:water") and not f.sturdy(s, opposite(d), FULL) {
+        let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+        let s = try r.state(f, nx, ny, nz)
+        if f.fluid_in(s, "minecraft:water") and not sturdy_face(f, r, s, nx, ny, nz, opposite(d), FULL) {
             return true
         }
     }
@@ -1005,77 +1005,20 @@ fn wall_side(f: Facts, state: u32, d: i32) -> String {
 // x, y, z over a wall, covers, `isCovered` of `getCollisionShape(level, pos).getFaceShape(DOWN)`:
 // a bit for the post's, then the north, east, south and west wall's. A moving piston's is its
 // block entity's, `PistonMovingBlockEntity.getCollisionShape`, as it is now, which may be a
-// retracting piston's extended base or a block not yet where it goes (CAL-1087); every other
-// state's as its table has it, `wall_cover`, as is a moving piston's with no block entity, empty.
+// retracting piston's extended base or a block not yet where it goes (CAL-1087); an XZ-offset
+// collision block's (`bamboo`, `pointed_dripstone`, `sulfur_spike`) applies its `getOffset(pos)`
+// (CAL-1451); every other state's as its table has it, `wall_cover`, as is a moving piston's with
+// no block entity, empty.
 fn wall_cover_at<R: BlockAccess>(f: Facts, r: R, above: u32, x: i32, y: i32, z: i32) -> u32 {
-    if f.block(above) != f.ids.moving_piston {
-        return f.wall_cover(above)
+    if f.block(above) == f.ids.moving_piston {
+        let pieces = r.moving_pieces_at(x, y, z) else return f.wall_cover(above)
+        return f.pieces_wall_cover(pieces)
     }
-    let pieces = r.moving_pieces_at(x, y, z) else return f.wall_cover(above)
-    // `getFaceShape(DOWN)`: of the shape's boxes, those that hold its slice at 1.0E-7 up, each's
-    // across and along, `findIndex` and `SliceShape`.
-    let states = CollisionStates.new()
-    var face = List<Aabb>()
-    for (s, dx, dy, dz) in pieces {
-        for b in states.state_boxes(s) {
-            if b.min_y + dy <= 0.0000001 and b.max_y + dy > 0.0000001 {
-                face.push(Aabb { min_x: b.min_x + dx, min_y: 0.0, min_z: b.min_z + dz, max_x: b.max_x + dx, max_y: 1.0, max_z: b.max_z + dz })
-            }
-        }
+    if f.has_offset_collision(above) {
+        let (dx, dy, dz) = f.offset(above, x, z)
+        return f.pieces_wall_cover([(above, dx, dy, dz)])
     }
-    // `TEST_SHAPE_POST`, `Block.column(2, 0, 16)`, and `TEST_SHAPES_WALL`, `Block.boxZ(2, 16, 0, 9)`
-    // turned to each side, in sixteenths across and along.
-    let tests: List<(i32, i32, i32, i32)> = [(7, 7, 9, 9), (7, 0, 9, 9), (7, 7, 16, 9), (7, 7, 9, 16), (0, 7, 9, 9)]
-    var cover = 0u32
-    for i in 0..tests.len() {
-        let (x0, z0, x1, z1) = tests[i]
-        if face_covers(face, f64(x0) / 16.0, f64(z0) / 16.0, f64(x1) / 16.0, f64(z1) / 16.0) {
-            cover |= 1u32 << u32.wrap(i)
-        }
-    }
-    return cover
-}
-
-// Whether the boxes `face` together cover all of x0 to x1 across and z0 to z1 along, as
-// `!Shapes.joinIsNotEmpty(test, face, ONLY_FIRST)` finds it: each piece the boxes' edges cut it
-// into lies within one of them.
-fn face_covers(face: List<Aabb>, x0: f64, z0: f64, x1: f64, z1: f64) -> bool {
-    var xs: List<f64> = [x0, x1]
-    var zs: List<f64> = [z0, z1]
-    for b in face {
-        for v in [b.min_x, b.max_x] {
-            if v > x0 and v < x1 {
-                xs.push(v)
-            }
-        }
-        for v in [b.min_z, b.max_z] {
-            if v > z0 and v < z1 {
-                zs.push(v)
-            }
-        }
-    }
-    xs.sort_by(|a, b| a.total_cmp(b))
-    zs.sort_by(|a, b| a.total_cmp(b))
-    for i in 0..xs.len() - 1 {
-        for j in 0..zs.len() - 1 {
-            if xs[i + 1] - xs[i] <= 0.0000001 or zs[j + 1] - zs[j] <= 0.0000001 {
-                continue
-            }
-            let mx = (xs[i] + xs[i + 1]) / 2.0
-            let mz = (zs[j] + zs[j + 1]) / 2.0
-            var inside = false
-            for b in face {
-                if mx > b.min_x and mx < b.max_x and mz > b.min_z and mz < b.max_z {
-                    inside = true
-                    break
-                }
-            }
-            if not inside {
-                return false
-            }
-        }
-    }
-    return true
+    return f.wall_cover(above)
 }
 
 // `WallBlock.connectsTo` of `state`, the block beside at x, y, z, by its side toward the wall,
@@ -1245,7 +1188,7 @@ fn vine_updated<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i
     var s = state
     if f.get_bool(s, "up") {
         // `isAcceptableNeighbour(level, abovePos, Direction.DOWN)`, as vanilla writes it.
-        s = try f.with_bool(s, "up", attaches_state(f, try r.state(f, x, y + 1, z), DOWN))
+        s = try f.with_bool(s, "up", attaches_at(f, r, try r.state(f, x, y + 1, z), x, y + 1, z, DOWN))
     }
     var above: u32? = none
     for i in 0..4 {
@@ -1268,7 +1211,8 @@ fn vine_updated<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i
 
 // `VineBlock.canSupportAtFace`, of a horizontal face.
 fn vine_supported<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32) -> bool ! Thrown {
-    if attaches_state(f, try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), d) {
+    let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+    if attaches_at(f, r, try r.state(f, nx, ny, nz), nx, ny, nz, d) {
         return true
     }
     let above = try r.state(f, x, y + 1, z)
@@ -1282,7 +1226,7 @@ pub fn vine_supports_face<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32
         return false
     }
     if d == UP {
-        return attaches_state(f, try r.state(f, x, y + 1, z), d)
+        return attaches_at(f, r, try r.state(f, x, y + 1, z), x, y + 1, z, d)
     }
     return try vine_supported(f, r, x, y, z, d)
 }
@@ -1303,7 +1247,8 @@ pub fn mossy_updated<R: BlockAccess>(f: Facts, r: R, carpet: u32, state: u32, x:
         let d = horizontal(i)
         let name = direction_property(d)
         var side = String("none")
-        if attaches_state(f, try r.state(f, x + step_x(d), y, z + step_z(d)), d) {
+        let (nx, nz) = (x + step_x(d), z + step_z(d))
+        if attaches_at(f, r, try r.state(f, nx, y, nz), nx, y, nz, d) {
             side = if create { String("low") } else { f.get_name(s, name) ?? String("none") }
         }
         if side == "low" {
