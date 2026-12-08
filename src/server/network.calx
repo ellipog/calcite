@@ -223,7 +223,7 @@ import worldgen.state_providers.{get_state}
 import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
-import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
+import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, can_destroy, destroy_progress, durability_change, entity_in_reach, finish_break_block, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, will_destroy_body, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, DispenseSuccess, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BELL_TICKER, CONDUIT_TICKER, POTENT_SULFUR_TICKER}
 import world.beds.{BedRule}
@@ -2108,6 +2108,46 @@ impl Making for MobMaking {
             }
         }
     }
+}
+
+// `ProtoChunk.addEntity` / `Entity.save` of the mobs chunk generation made (CAL-1438): only root
+// mobs (`!entity.isPassenger()`) are written at top level, with mounted passengers nested
+// recursively inside `Passengers` so `EntityType.loadEntitiesRecursive` restores them seated.
+pub fn saved_generated_mobs(mobs: List<Mob>) -> List<Tag> {
+    var by_id = Map<i32, usize>()
+    for i in 0..mobs.len() {
+        by_id.insert(mobs[i].living.body.id, i)
+    }
+    var out = List<Tag>()
+    for i in 0..mobs.len() {
+        if let vid = mobs[i].living.body.vehicle {
+            if by_id.contains(vid) {
+                continue
+            }
+        }
+        out.push(saved_mob_tree(mobs, by_id, i))
+    }
+    return out
+}
+
+fn saved_mob_tree(mobs: List<Mob>, by_id: Map<i32, usize>, i: usize) -> Tag {
+    let base = mobs[i].saved()
+    if mobs[i].living.body.passengers.is_empty() {
+        return base
+    }
+    var riders = List<Tag>()
+    for pid in mobs[i].living.body.passengers {
+        if let idx = by_id.get(pid) {
+            riders.push(saved_mob_tree(mobs, by_id, idx))
+        }
+    }
+    if riders.is_empty() {
+        return base
+    }
+    let Tag.Compound(m) = base else return base
+    var data = m.copy()
+    data.insert(String("Passengers"), Tag.List(riders))
+    return Tag.Compound(data)
 }
 
 // How far, in sectors, a search for the nearest structure spread at random looks, as an eye of
@@ -12833,7 +12873,13 @@ impl Network {
         _ = self.mob_facts_ready()
         maker.facts = self.mob_facts.take()
         let zombie = self.entity_type("minecraft:zombie")
-        if let made = maker.make(zombie, 0.0, 0.0, 0.0) {
+        // `VillageSiege.trySpawn` instantiates `new Zombie(level)` directly, bypassing
+        // `EntityType.create`'s `isAllowedInPeaceful` check (CAL-1438).
+        let was_peaceful = maker.peaceful
+        maker.peaceful = false
+        let made_zombie = maker.make(zombie, 0.0, 0.0, 0.0)
+        maker.peaceful = was_peaceful
+        if let made = made_zombie {
             var mob = made
             // Made at the origin, where a jockey's chicken made with it is, and picks its
             // variant by the biome there, `SpawnContext.create`, which reads it only where it
@@ -17084,6 +17130,23 @@ impl Network {
     // `BasePressurePlateBlock.entityInside` of a pressure plate the player `con` went into, at
     // `at` (D701): pressed as the entities on it and the players press it now, they among them
     // where they aren't a spectator.
+    // `ButtonBlock.entityInside` of an unpowered arrow-activatable button the player `con` went
+    // into, at `at` (CAL-1438): scans `AbstractArrow` in the button's shape bounds in section order.
+    fn player_button(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
+        let (x, y, z) = at
+        let bounds = self.levels[d].button_arrow_bounds(x, y, z) else return
+        var found: EventSource? = none
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                found = es.list.first_arrow_in(bounds)
+            }
+        }
+        let by = found else return
+        self.send_level_events_with(d, mut con)
+        self.levels[d].press_by_arrow(x, y, z, by)
+        self.send_level_events_with(d, mut con)
+    }
+
     fn player_plate(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
         let (x, y, z) = at
         var counted = (0, 0)
@@ -26546,11 +26609,15 @@ impl Network {
 
     // `show_one`'s `Shown.Pressed`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_pressed(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), EventSource)) -> LevelEntities {
-        let ((x, y, z), by) = shown
-        self.send_level_events(d)
-        self.levels[d].press_by_arrow(x, y, z, by)
-        self.send_level_events(d)
+    fn shown_pressed(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32)) -> LevelEntities {
+        let (x, y, z) = shown
+        if let bounds = self.levels[d].button_arrow_bounds(x, y, z) {
+            if let by = es.list.first_arrow_in(bounds) {
+                self.send_level_events(d)
+                self.levels[d].press_by_arrow(x, y, z, by)
+                self.send_level_events(d)
+            }
+        }
         return es
     }
 
@@ -46912,7 +46979,7 @@ impl Network {
     // `RandomState`'s source, legacy if `legacy`. Each is saved as `ProtoChunk.addEntity` saves
     // it. A type Calcite doesn't make yet is reported, and ends the chunk's spawning.
     fn generation_spawn(mut self, d: usize, pos: ChunkPos, legacy: bool) -> List<Tag> {
-        var out = List<Tag>()
+        let out = List<Tag>()
         if not self.world.spawn_rules.mobs or not self.world.natural_ready() or not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return out
         }
@@ -46961,10 +47028,7 @@ impl Network {
             }
             self.levels[d].unimplemented("{name} among the mobs chunks spawn as they generate")
         }
-        for m in maker.made {
-            out.push(m.saved())
-        }
-        return out
+        return saved_generated_mobs(maker.made)
     }
 
     // `addEntity` of what the level `d` read, `got`: an item last in the tick list and paired
@@ -47291,15 +47355,8 @@ impl Network {
         var lines = List<Entry>()
         for tag in tags {
             let Tag.Compound(m) = tag else continue
-            var name = String()
-            if m.contains("id") {
-                if let Tag.Str(s) = m["id"] {
-                    name = s.copy()
-                }
-            }
-            let species = species_named(name) else continue
-            if let mb = self.loaded_mob(d, species, m, mut lines) {
-                self.add_mob(d, mb)
+            for got in self.entities_with_riders(d, m.copy(), mut lines) {
+                self.add_read(d, got.copy())
             }
         }
         for e in lines {
@@ -54789,6 +54846,7 @@ impl Network {
                 Touched.Honey(at) => self.player_honey(mut con, d, f, at),
                 Touched.Bubble((drag, at)) => self.player_bubble(mut con, d, f, drag, at),
                 Touched.Plate(at) => self.player_plate(mut con, d, at),
+                Touched.Button(at) => self.player_button(mut con, d, at),
                 Touched.Tripwire(at) => self.player_trip(mut con, d, at),
                 Touched.Dripleaf(at) => self.player_tilt(mut con, d, at),
                 Touched.Rail(at) => self.player_rail(mut con, d, at),
@@ -62102,11 +62160,10 @@ impl Network {
         let (sound, volume, pitch) = p.place_sound(placed)
         let heard = if kind == "SolidBucketItem" { String("item.bucket.empty_powder_snow") } else { sound }
         self.levels[d].play_sound_from(con.player.entity_id, c.x, c.y, c.z, heard, (volume + 1.0f32) / 2.0f32, pitch * 0.8f32)
-        // Its `BLOCK_PLACE` from the block's middle, of the state there now, the player its
-        // source (CAL-275).
-        let now = self.levels[d].collision_state(c.x, c.y, c.z) ?? placed
+        // Its `BLOCK_PLACE` from the block's middle, of `placedState` captured before
+        // `setPlacedBy`, the player its source (CAL-275, CAL-1438).
         let placer = event_source_of(con)
-        match post(f, mut self.levels[d], String("minecraft:block_place"), f64(c.x) + 0.5, f64(c.y) + 0.5, f64(c.z) + 0.5, placer, some(now)) {
+        match post(f, mut self.levels[d], String("minecraft:block_place"), f64(c.x) + 0.5, f64(c.y) + 0.5, f64(c.z) + 0.5, placer, some(placed)) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
@@ -63852,7 +63909,22 @@ impl Network {
         // Any container removed or comparator updated as the block breaks may roll an
         // exploration map, so the world's maps are moved to the level for the break (#10, CAL-1443).
         let lent_maps = self.maps_acquire(d)
-        let (changed, adjusted) = match break_block(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
+        let adjusted = match will_destroy_body(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
+            ok(r) => r,
+            err(thrown) => {
+                self.take_back_entity(d)
+                self.maps_release(d, lent_maps)
+                self.levels[d].unimplemented(thrown.message)
+                return false
+            },
+        }
+        // `Block.playerWillDestroy` of one of `#guarded_by_piglins` angers the piglins about them
+        // before `GameEvent.BLOCK_DESTROY` and `Level.removeBlock` / `preRemoveSideEffects`
+        // (CAL-386, CAL-1438).
+        if f.tag(String("minecraft:guarded_by_piglins")).contains(f.block(adjusted)) {
+            self.anger_piglins(con, d, false)
+        }
+        let changed = match finish_break_block(shared.value, mut self.levels[d], as_broken, adjusted, x, y, z, by) {
             ok(r) => r,
             err(thrown) => {
                 self.take_back_entity(d)
@@ -63863,11 +63935,6 @@ impl Network {
         }
         self.take_back_entity(d)
         self.maps_release(d, lent_maps)
-        // `Block.playerWillDestroy` of one of `#guarded_by_piglins` angers the piglins about them,
-        // seen or not (CAL-386).
-        if f.tag(String("minecraft:guarded_by_piglins")).contains(f.block(state)) {
-            self.anger_piglins(con, d, false)
-        }
         if instabuild {
             return true
         }
@@ -69082,7 +69149,11 @@ impl Network {
     fn anger_piglins(mut self, con: Connection, d: usize, only_seen: bool) {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
+        if self.movement == none {
+            self.movement = some(MovementStates.new(f))
+        }
         let held = self.movement.take() else return
+        _ = self.living_ready(d)
         let me = match self.living_facts {
             some(lf) => player_near(self.follower_of(con, lf, f), PIGLIN),
             none => {

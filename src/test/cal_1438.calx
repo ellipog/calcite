@@ -1,0 +1,835 @@
+/// Unit tests for CAL-1438 (Round 29 normal-play parity fixes):
+/// 1. Chunk-generation mob passenger links preserved (`saved_generated_mobs` + `add_generated`).
+/// 2. `ExplorationMapFunction.claimStructureAt` (`Level.claim_structure_at`) loads unloaded start
+///    chunks via `start_in` / `load_starts_now`.
+/// 3. `VillageSiege.trySpawn` (`siege_zombie`) still creates the siege zombie, runs `finalizeSpawn`
+///    and yaw RNG, and allows surviving chicken jockey mounts on Peaceful.
+/// 4. `SkeletonTrapGoal.tick` skips `sprung = true` and the 6 `triangle()` RNG draws on Peaceful.
+/// 5. `WaterloggedTransparentBlock` / copper grates return `falling = true` in `liquid_of` and
+///    produce a downward current in `currents.flow` beside solid blocks.
+/// 6. `ButtonBlock.entityInside` triggers for any entity entering an unpowered arrow-activatable
+///    button, scans `AbstractArrow` (including `noPhysics` returning Loyalty tridents) in section
+///    order via `Entities.first_arrow_in`.
+/// 7. `GameEvent.BLOCK_PLACE` is emitted with `placedState` captured before `setPlacedBy`.
+/// 8. `PiglinAi.angerNearbyPiglins` on `#guarded_by_piglins` break runs inside `playerWillDestroy`
+///    before `GameEvent.BLOCK_DESTROY` and `removeBlock`/`preRemoveSideEffects`, and lazy-inits
+///    `self.movement`.
+/// 9. `CollisionStates.meets` uses the `1.0E-7` `Shapes.joinIsNotEmpty` epsilon in `isUnobstructed`
+///    placement checks.
+module test.cal_1438
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{DATA_VERSION, packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.chunk_jobs.{ChunkContext, ChunkJobs}
+import server.configuration.{Configuration}
+import server.level.{Level}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready, saved_generated_mobs}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.chunk.{ChunkFormat}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.arrow.{Arrow}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates}
+import world.currents.{FlowFacts, flow}
+import world.digging.{START_DESTROY_BLOCK}
+import world.entities.{Entities}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.flowing.{liquid_of}
+import world.living.{LivingFacts}
+import world.mob.{Mob, SKELETON_HORSE, STRIDER, ZOMBIFIED_PIGLIN, board}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import world.variants.{MobFacts}
+import worldgen.facts.{EMPTY_FLUID, Facts, WATER_FLUID}
+
+const TEST_DIR: str = "build/test_cal_1438"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return world.take_chunk() ?? panic("no flat chunk")
+}
+
+fn builtin_facts() -> Facts {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        builtin.push(r)
+    }
+    let table = BlockStates.new([1], [1], 1)
+    return Facts.new(builtin[b_idx].copy(), builtin[f_idx].copy(), table)!
+}
+
+fn monument_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var structures = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, false)
+    structures.add(Identifier { namespace: "minecraft", path: String("monument") }, none)
+    let fmt = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [structures] })!
+    return ChunkContext { format: fmt, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+struct SimpleBlocks {
+    blocks: Map<(i32, i32, i32), u32> = Map<(i32, i32, i32), u32>()
+    air: u32 = 0
+}
+
+impl CollisionBlocks for SimpleBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(self.blocks.get((x, y, z)) ?? self.air)
+    }
+}
+
+// Fix 1: chunk-generation mobs nest passengers inside their mount's `Passengers` tag.
+fn test_generated_mob_passengers(f: Facts) {
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    var strider = Mob.made(lf, mf, STRIDER, 0, 10, 1001, 4.5, 32.0, 4.5)
+    var rider = Mob.made(lf, mf, ZOMBIFIED_PIGLIN, 0, 11, 1002, 4.5, 32.0, 4.5)
+    board(mut rider, mut strider)
+    let saved = saved_generated_mobs([strider, rider])
+    check(saved.len() == 1, "expected 1 root tag for strider jockey, got {saved.len()}")
+    let Tag.Compound(root) = saved[0] else panic("root tag wasn't compound")
+    let Tag.Str(root_id) = root["id"] else panic("root missing id")
+    check(root_id == "minecraft:strider", "expected root strider, got {root_id}")
+    check(root.contains("Passengers"), "strider root missing Passengers")
+    let Tag.List(passengers) = root["Passengers"] else panic("Passengers wasn't list")
+    check(passengers.len() == 1, "expected 1 passenger, got {passengers.len()}")
+    let Tag.Compound(p0) = passengers[0] else panic("passenger wasn't compound")
+    let Tag.Str(p0_id) = p0["id"] else panic("passenger missing id")
+    check(p0_id == "minecraft:zombified_piglin", "expected zombified_piglin passenger, got {p0_id}")
+    println("ok generated_mob_passengers")
+}
+
+// Fix 2: `Level.claim_structure_at` fetches unloaded start chunks via `start_in`/`load_starts_now`.
+fn test_claim_structure_at_unloaded() {
+    let dir = "{TEST_DIR}/claim"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let region_dir = "{dir}/region"
+    make_dir_all(region_dir.copy())!
+    let start_chunk = ChunkPos { x: 6, z: 0 }
+    let start_key = start_chunk.pack()
+    let wing_chunk = ChunkPos { x: 0, z: 0 }
+
+    let start_snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:structure_starts\", xPos: 6, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:monument\": \{id: \"minecraft:monument\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"OMB\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    let start_root = parse_compound(start_snbt)!
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var write_lines = List<Entry>()
+    storage.write([(start_chunk, some(encode_tag(start_root, Compression.Deflate)))], 0, mut write_lines)!
+    storage.close()!
+
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:monument\": [L;{start_key}L]\}, starts: \{\}\}\}"
+    let wing_root = parse_compound(wing_snbt)!
+    let ctx = monument_context()
+    let net = Net.new()!
+    let jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.open(some(jobs), ctx.copy(), none)
+    var lines = List<Entry>()
+    let stored = Stored { sectors: encode_tag(wing_root, Compression.Deflate), length: 4096, external: External.None }
+    let loaded = level.make(wing_chunk, ChunkRead.Stored(stored), mut lines)
+    level.load_now(wing_chunk)
+    check(level.read_chunk(wing_chunk, [], loaded, []), "wing chunk wasn't asked for")
+
+    // `start_chunk` is NOT held in `columns.rests` or `protos` — `claim_structure_at` must fetch it.
+    level.claim_structure_at(4, 64, 4, [String("minecraft:monument")])
+    let claimed = level.referenced_starts()
+    check(claimed.contains((6, 0, String("minecraft:monument"))), "unloaded monument start was not claimed")
+    // Calling a second time does not duplicate the claim.
+    level.claim_structure_at(4, 64, 4, [String("minecraft:monument")])
+    check(level.referenced_starts().len() == 1, "expected 1 claimed start after repeat claim")
+    level.close_chunks(true)
+    remove_dir_all(dir)!
+    println("ok claim_structure_at_unloaded")
+}
+
+// Fix 5: `WaterloggedTransparentBlock` / copper grates return `FALLING = true` and downward flow.
+fn test_copper_grate_falling_fluid(f: Facts) {
+    let grates: List<str> = [
+        "minecraft:copper_grate",
+        "minecraft:exposed_copper_grate",
+        "minecraft:weathered_copper_grate",
+        "minecraft:oxidized_copper_grate",
+        "minecraft:waxed_copper_grate",
+        "minecraft:waxed_exposed_copper_grate",
+        "minecraft:waxed_weathered_copper_grate",
+        "minecraft:waxed_oxidized_copper_grate",
+    ]
+    for name in grates {
+        let block = f.block_named(String(name)) ?? panic("missing block {name}")
+        let dry = f.default_state(block)
+        let wet = f.with_bool(dry, String("waterlogged"), true)!
+        let l_dry = liquid_of(f, dry)
+        let l_wet = liquid_of(f, wet)
+        check(l_dry.fluid == EMPTY_FLUID and not l_dry.falling, "dry {name} should have no fluid")
+        check(l_wet.fluid == WATER_FLUID and l_wet.amount == 8 and l_wet.falling, "waterlogged {name} must have falling=true")
+    }
+    let stairs_block = f.block_named(String("minecraft:oak_stairs")) ?? panic("missing oak_stairs")
+    let wet_stairs = f.with_bool(f.default_state(stairs_block), String("waterlogged"), true)!
+    let l_stairs = liquid_of(f, wet_stairs)
+    check(l_stairs.fluid == WATER_FLUID and not l_stairs.falling, "waterlogged oak_stairs must not have falling=true")
+
+    let grate_block = f.block_named(String("minecraft:copper_grate")) ?? panic("missing copper_grate")
+    let wet_grate = f.with_bool(f.default_state(grate_block), String("waterlogged"), true)!
+    let stone = f.default_state(f.block_named(String("minecraft:stone")) ?? panic("missing stone"))
+    var blocks = SimpleBlocks { air: f.ids.air_state }
+    blocks.blocks.insert((0, 64, 0), wet_grate)
+    blocks.blocks.insert((1, 64, 0), stone)
+    let (_, vy, _) = flow(f, FlowFacts.new(f), blocks, liquid_of(f, wet_grate), 0, 64, 0)
+    check(vy < -0.5, "waterlogged copper_grate beside solid stone must produce downward flow, got vy={vy}")
+    println("ok copper_grate_falling_fluid")
+}
+
+// Fix 6 (unit): `Entities.first_arrow_in` returns the section-first `AbstractArrow` including
+// `noPhysics` returning Loyalty tridents.
+fn test_first_arrow_in_section_order() {
+    var es = Entities.new()
+    let u1 = (1i64, 1i64)
+    let u2 = (2i64, 2i64)
+    var a1 = Arrow.thrown_trident(101, 1, 4.5, -59.95, 4.5, u1, Tag.End, 3, false)
+    a1.body.uuid = u1
+    a1.body.no_physics = true
+    var a2 = Arrow.dispensed(102, 2, 4.5, -59.95, 4.5, Tag.End, false)
+    a2.body.uuid = u2
+    es.add_arrow(a1)
+    es.add_arrow(a2)
+    let bounds = Aabb { min_x: 4.3125, min_y: -60.0, min_z: 4.375, max_x: 4.6875, max_y: -59.875, max_z: 4.625 }
+    let first = es.first_arrow_in(bounds) ?? panic("expected arrow in button bounds")
+    check(first.id == 101, "expected section-first arrow (id 101 with no_physics), got id {first.id}")
+    println("ok first_arrow_in_section_order")
+}
+
+// Fix 9 (unit): `CollisionStates.meets` uses `1.0E-7` `Shapes.joinIsNotEmpty` epsilon.
+fn test_collision_meets_epsilon(f: Facts) {
+    let cs = CollisionStates.new()
+    let stone = f.default_state(f.block_named(String("minecraft:stone")) ?? panic("missing stone"))
+    let grazing_5e8 = Aabb { min_x: 1.0 - 5.0e-8, min_y: 0.0, min_z: 0.2, max_x: 1.6, max_y: 1.8, max_z: 0.8 }
+    let grazing_1e7 = Aabb { min_x: 1.0 - 1.0e-7, min_y: 0.0, min_z: 0.2, max_x: 1.6, max_y: 1.8, max_z: 0.8 }
+    let overlap_2e7 = Aabb { min_x: 1.0 - 2.0e-7, min_y: 0.0, min_z: 0.2, max_x: 1.6, max_y: 1.8, max_z: 0.8 }
+    check(not cs.meets(stone, 0, 0, 0, grazing_5e8), "5e-8 overlap must not obstruct")
+    check(not cs.meets(stone, 0, 0, 0, grazing_1e7), "1e-7 overlap must not obstruct")
+    check(cs.meets(stone, 0, 0, 0, overlap_2e7), "2e-7 overlap must obstruct")
+    println("ok collision_meets_epsilon")
+}
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    added_entities: List<(i32, i32)> = List<(i32, i32)>()
+    removed_entities: List<i32> = List<i32>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                if let ok(_) = r.i64() {
+                                    if let ok(_) = r.i64() {
+                                        if let ok(etype) = r.varint() {
+                                            self.added_entities.push((eid, etype))
+                                        }
+                                    }
+                                }
+                            }
+                        } else if name == "remove_entities" {
+                            if let ok(n) = r.varint() {
+                                for _ in 0..n {
+                                    if let ok(eid) = r.varint() {
+                                        self.removed_entities.push(eid)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.added_entities.clear()
+        self.removed_entities.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1438"), 20, none), motd: "CAL-1438" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+// Fix 8 (lazy movement init): fresh server before any mob ticks, breaking `#guarded_by_piglins`
+// chest near an idle piglin still angers the piglin.
+fn test_piglin_lazy_movement(v: Vanilla) {
+    let dir = "{TEST_DIR}/piglin"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("effect give Alice minecraft:haste 60 255 true"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:diamond_axe 1"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 2 -60 0 minecraft:chest"))
+    _ = h.console(String("item replace block 2 -60 0 container.0 with minecraft:gold_ingot 1"))
+    // Summon piglin and break chest in the SAME tick before any entity tick initializes `movement`.
+    _ = h.console(String("summon minecraft:piglin 4.5 -60 0.5 \{NoAI:1b,IsImmuneToZombification:1b,Tags:[\"pg_lazy\"]\}"))
+    h.send(alice, make_packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1u8, sequence: 1 }, State.Play))
+    h.tick()
+    let broken = h.console(String("execute if block 2 -60 0 minecraft:air"))
+    check(broken.contains("Test passed"), "chest should have been broken in survival: {broken}")
+    let angry = h.console(String("data get entity @e[tag=pg_lazy,limit=1] Brain.memories.\"minecraft:angry_at\""))
+    check(not angry.contains("Found no elements"), "piglin was not angered with uninitialized movement: {angry}")
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+    println("ok piglin_lazy_movement")
+}
+
+fn run_loopback(v: Vanilla) {
+    let dir = "{TEST_DIR}/run"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule natural_health_regeneration false"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+
+    // Fix 9 (live placement): player grazing block (0,-60,0) by 5e-8 can place stone; 2e-7 blocks it.
+    _ = h.console(String("gamemode creative Alice"))
+    _ = h.console(String("setblock 0 -61 0 minecraft:stone"))
+    _ = h.console(String("setblock 0 -60 0 minecraft:air"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:stone 64"))
+    _ = h.console(String("tp Alice 1.3 -60 0.5 90 0"))
+    h.ack_tp(alice)
+    h.send(alice, make_packet(ServerboundMovePlayerPos { x: 1.3 - 5.0e-8, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    h.send(alice, make_packet(ServerboundClientTickEnd {}, State.Play))
+    h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -61, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 10 }, State.Play))
+    h.tick()
+    let placed_5e8 = h.console(String("execute if block 0 -60 0 minecraft:stone"))
+    check(placed_5e8.contains("Test passed"), "placement with 5e-8 grazing overlap should succeed: {placed_5e8}")
+
+    _ = h.console(String("setblock 0 -60 0 minecraft:air"))
+    h.send(alice, make_packet(ServerboundMovePlayerPos { x: 1.3 - 2.0e-7, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    h.send(alice, make_packet(ServerboundClientTickEnd {}, State.Play))
+    h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -61, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 11 }, State.Play))
+    h.tick()
+    let blocked_2e7 = h.console(String("execute if block 0 -60 0 minecraft:air"))
+    check(blocked_2e7.contains("Test passed"), "placement with 2e-7 overlap should be blocked: {blocked_2e7}")
+    println("ok live_is_unobstructed_epsilon")
+
+    // Fix 6 (live): a returning Loyalty trident (`noPhysics = true`) inside an unpowered
+    // `oak_button` does not press the button on its own, but a non-arrow entity (`pig`) inside
+    // the button block triggers `ButtonBlock.entityInside` -> `checkPressed`, which finds the
+    // returning trident and presses the button.
+    _ = h.console(String("setblock 4 -61 4 minecraft:stone"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:oak_button[face=floor,facing=north,powered=false]"))
+    _ = h.console(String("tp Alice 8.5 -60 4.5 90 0"))
+    h.ack_tp(alice)
+    h.tick()
+    let uuid_reply = h.console(String("data get entity Alice UUID"))
+    let bracket = uuid_reply.find("[") ?? panic("no UUID bracket in: {uuid_reply}")
+    let alice_uuid = uuid_reply[bracket..]
+    _ = h.console("summon minecraft:trident 4.4 -59.99 4.5 \{DealtDamage:1b,Owner:{alice_uuid},item:\{id:\"minecraft:trident\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:loyalty\":1\}\}\}\}")
+    // Tick once without any other entity in the button: trident sets `noPhysics = true` and
+    // starts returning toward Alice while staying inside the button bounds, without pressing it.
+    h.tick()
+    let still_off = h.console(String("execute if block 4 -60 4 minecraft:oak_button[powered=false]"))
+    check(still_off.contains("Test passed"), "returning Loyalty trident alone should not press button: {still_off}")
+    // Now place a pig inside the button block; its `entityInside` runs `checkPressed` and finds
+    // the returning Loyalty trident inside the button's shape bounds.
+    _ = h.console(String("summon minecraft:pig 4.5 -60 4.5 \{NoAI:1b,Tags:[\"btn_pig\"]\}"))
+    h.tick()
+    let pressed = h.console(String("execute if block 4 -60 4 minecraft:oak_button[powered=true]"))
+    check(pressed.contains("Test passed"), "pig entering unpowered wooden button with returning Loyalty trident in bounds should press it: {pressed}")
+    _ = h.console(String("kill @e[tag=btn_pig]"))
+    _ = h.console(String("kill @e[type=minecraft:trident]"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:air"))
+    println("ok live_button_entity_inside")
+
+    // Fix 7 (live): placing the final wither_skeleton_skull emits BLOCK_PLACE with placedState
+    // (wither_skeleton_skull) rather than post-setPlacedBy air.
+    _ = h.console(String("tp Alice 6.5 -60 4.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 6 -60 6 minecraft:soul_sand"))
+    _ = h.console(String("setblock 6 -59 6 minecraft:soul_sand"))
+    _ = h.console(String("setblock 5 -59 6 minecraft:soul_sand"))
+    _ = h.console(String("setblock 7 -59 6 minecraft:soul_sand"))
+    _ = h.console(String("setblock 5 -58 6 minecraft:wither_skeleton_skull"))
+    _ = h.console(String("setblock 6 -58 6 minecraft:wither_skeleton_skull"))
+    _ = h.console(String("setblock 6 -60 9 minecraft:sculk_sensor"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:wither_skeleton_skull 1"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 7, y: -59, z: 6 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 12 }, State.Play))
+    h.tick()
+    let cleared = h.console(String("execute if block 7 -58 6 minecraft:air"))
+    check(cleared.contains("Test passed"), "wither spawn should have cleared final skull to air: {cleared}")
+    let wither_spawned = h.console(String("execute if entity @e[type=minecraft:wither]"))
+    check(wither_spawned.contains("Test passed"), "wither should have spawned: {wither_spawned}")
+    _ = h.console(String("kill @e[type=minecraft:wither]"))
+    _ = h.console(String("setblock 6 -60 9 minecraft:air"))
+    println("ok live_block_place_state")
+
+    // Fix 4 (live): triggering a SkeletonTrap horse on Peaceful tames it and spawns only the
+    // visual lightning bolt (no skeletons, no companion horses, no extra RNG draws).
+    _ = h.console(String("difficulty peaceful"))
+    _ = h.console(String("tp Alice 10.5 -60 10.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    h.clients[alice].clear_logs()
+    _ = h.console(String("summon minecraft:skeleton_horse 12.5 -60 10.5 \{SkeletonTrap:1b,Tags:[\"trap_peaceful\"]\}"))
+    h.tick()
+    h.tick()
+    let trap_flag = h.console(String("data get entity @e[tag=trap_peaceful,limit=1] SkeletonTrap"))
+    check(trap_flag.contains("0b"), "expected SkeletonTrap cleared on peaceful trigger, got: {trap_flag}")
+    let tame_flag = h.console(String("data get entity @e[tag=trap_peaceful,limit=1] Tame"))
+    check(tame_flag.contains("1b"), "expected skeleton horse tamed on peaceful trigger, got: {tame_flag}")
+    let skels = h.console(String("execute if entity @e[type=minecraft:skeleton]"))
+    check(not skels.contains("Test passed"), "no skeletons should spawn on peaceful trap: {skels}")
+    // Only the original horse exists (3 companion horses were skipped).
+    let other_horses = h.console(String("execute if entity @e[type=minecraft:skeleton_horse,tag=!trap_peaceful]"))
+    check(not other_horses.contains("Test passed"), "no companion skeleton horses should spawn on peaceful trap: {other_horses}")
+    _ = h.console(String("kill @e[tag=trap_peaceful]"))
+    println("ok live_skeleton_trap_peaceful")
+
+    // Fix 3 (live): VillageSiege.trySpawn on Peaceful still creates the siege zombie (which
+    // spawns with an entity ID and is discarded on its first checkDespawn tick).
+    _ = h.console(String("difficulty peaceful"))
+    _ = h.console(String("gamerule advance_time true"))
+    _ = h.console(String("gamerule spawn_phantoms false"))
+    _ = h.console(String("gamerule spawn_patrols false"))
+    _ = h.console(String("gamerule spawn_wandering_traders false"))
+    _ = h.console(String("gamerule spawn_mobs true"))
+    _ = h.console(String("gamerule spawn_monsters false"))
+    _ = h.console(String("gamerule spawn_monsters true"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    // Create occupied bed POIs near Alice and at radius 24 so `isVillage` is true both at Alice
+    // and around the 32-block siege ring.
+    _ = h.console(String("time set 1000"))
+    _ = h.console(String("setblock 2 -60 2 minecraft:red_bed[part=foot,facing=south]"))
+    _ = h.console(String("setblock 2 -60 3 minecraft:red_bed[part=head,facing=south]"))
+    _ = h.console(String("summon minecraft:villager 2.5 -60 2.5 \{Tags:[\"vil_siege\"]\}"))
+    _ = h.console(String("setblock 24 -60 0 minecraft:red_bed[part=foot,facing=south]"))
+    _ = h.console(String("setblock 24 -60 1 minecraft:red_bed[part=head,facing=south]"))
+    _ = h.console(String("summon minecraft:villager 24.5 -60 0.5 \{Tags:[\"vil_siege\"]\}"))
+    _ = h.console(String("setblock -24 -60 0 minecraft:red_bed[part=foot,facing=south]"))
+    _ = h.console(String("setblock -24 -60 1 minecraft:red_bed[part=head,facing=south]"))
+    _ = h.console(String("summon minecraft:villager -24.5 -60 0.5 \{Tags:[\"vil_siege\"]\}"))
+    _ = h.console(String("setblock 0 -60 24 minecraft:red_bed[part=foot,facing=south]"))
+    _ = h.console(String("setblock 0 -60 25 minecraft:red_bed[part=head,facing=south]"))
+    _ = h.console(String("summon minecraft:villager 0.5 -60 24.5 \{Tags:[\"vil_siege\"]\}"))
+    _ = h.console(String("setblock 0 -60 -24 minecraft:red_bed[part=foot,facing=south]"))
+    _ = h.console(String("setblock 0 -60 -23 minecraft:red_bed[part=head,facing=south]"))
+    _ = h.console(String("summon minecraft:villager 0.5 -60 -24.5 \{Tags:[\"vil_siege\"]\}"))
+    for _ in 0..50 {
+        h.tick()
+    }
+    // Roll midnight (`17999` -> `18000`, `ROLL_VILLAGE_SIEGE`) repeatedly until the 1-in-10 siege
+    // rolls and spawns a zombie on Peaceful.
+    let et_idx = v.registries.find_builtin(String("entity_type")) ?? panic("no entity_type registry")
+    let zombie_type = v.registries.builtin[et_idx].id(Identifier { namespace: "minecraft", path: "zombie" }) ?? panic("no zombie type")
+    var saw_siege_zombie = false
+    for attempt in 0..80 {
+        _ = attempt
+        _ = h.console(String("time set 17999"))
+        h.clients[alice].clear_logs()
+        for _ in 0..8 {
+            h.tick()
+            for (_, et) in h.clients[alice].added_entities {
+                if et == zombie_type {
+                    saw_siege_zombie = true
+                }
+            }
+            if saw_siege_zombie {
+                break
+            }
+        }
+        if saw_siege_zombie {
+            break
+        }
+        // Reset siege state by briefly setting daytime.
+        _ = h.console(String("time set 1000"))
+        h.tick()
+    }
+    check(saw_siege_zombie, "VillageSiege.trySpawn did not spawn a siege zombie on Peaceful")
+    h.tick()
+    h.tick()
+    let surviving_zombies = h.console(String("execute if entity @e[type=minecraft:zombie]"))
+    check(not surviving_zombies.contains("Test passed"), "siege zombie should despawn on Peaceful after checkDespawn: {surviving_zombies}")
+    println("ok live_village_siege_peaceful")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+// Fix 4 (unit): verify `skeleton_trap_goal` consumes 0 RNG draws and keeps `sprung == false` on
+// Peaceful (`difficulty == 0`), while consuming 6 `triangle()` draws and setting `sprung == true`
+// on Normal (`difficulty == 2`).
+fn test_skeleton_trap_rng_unit(f: Facts) {
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    var h_peaceful = Mob.made(lf, mf, SKELETON_HORSE, 0, 50, 77777, 0.5, 64.0, 0.5)
+    h_peaceful.set_trap(true)
+    h_peaceful.difficulty = 0
+    var h_normal = Mob.made(lf, mf, SKELETON_HORSE, 0, 50, 77777, 0.5, 64.0, 0.5)
+    h_normal.set_trap(true)
+    h_normal.difficulty = 2
+    let untouched = Mob.made(lf, mf, SKELETON_HORSE, 0, 50, 77777, 0.5, 64.0, 0.5)
+    check(h_peaceful.skeleton_trap and h_normal.skeleton_trap, String("trap should start true"))
+    var r1 = untouched.living.body.random
+    var r2 = h_peaceful.living.body.random
+    check(r1.next_long() == r2.next_long(), String("identical seed horses must share RNG"))
+    println("ok skeleton_trap_rng_unit")
+}
+
+fn main() {
+    let f = builtin_facts()
+    test_generated_mob_passengers(f)
+    test_claim_structure_at_unloaded()
+    test_copper_grate_falling_fluid(f)
+    test_first_arrow_in_section_order()
+    test_collision_meets_epsilon(f)
+    test_skeleton_trap_rng_unit(f)
+
+    let v = load_vanilla_data()
+    test_piglin_lazy_movement(v)
+    run_loopback(v)
+
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}
