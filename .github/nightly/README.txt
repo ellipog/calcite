@@ -23,10 +23,7 @@ Minecraft's client jar: from the game if a launcher has installed 26.3, or else 
 part of the jar that holds it from Mojang. The whitelist is on, as vanilla's is by default. The
 guide: https://calcitemc.com/docs/start
 
-Calcite is source-available under the Business Source License 1.1, in LICENSE, with NOTICE. You may
-run it for free on your own servers, commercial ones included. Offering it to others as a hosting
-service needs a host license, which is free for now:
-https://github.com/ellipog/calcite/blob/main/docs/hosting.md
+Calcite is open source under the MIT License, in LICENSE, with NOTICE.
 
 Calcite contains no Mojang code or assets. Not an official Minecraft product. Not approved by or
 associated with Mojang or Microsoft.

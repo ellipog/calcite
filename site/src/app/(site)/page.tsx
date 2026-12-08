@@ -316,11 +316,11 @@ export default function Home() {
 							: start from a preset, list who may join, give it a name and an icon, and the download comes ready to start.
 						</p>
 						<p className="text-[17px] leading-normal">
-							Hosting companies can offer Calcite to their customers for free, under the{' '}
-							<Link href="/docs/hosting#the-free-host-license" className="link">
-								free host license
-							</Link>
-							.
+							Calcite is open source under the{' '}
+							<a href={`${SITE.blob}LICENSE`} className="link">
+								MIT License
+							</a>
+							: anyone can run it or offer it to customers, no separate license needed.
 						</p>
 						<Disclosure summary="Or build it from source">
 							<p className="mb-4 max-w-[62ch] text-[15px] leading-normal">Install Calx, then build Calcite with one command.</p>

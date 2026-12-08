@@ -171,7 +171,7 @@ export default async function Download() {
 					title="License"
 					lead={
 						<p>
-							Calcite is source-available under the Business Source License 1.1, and each version becomes MIT two years after it&apos;s published. It&apos;s free to run on your own servers, commercial ones included. A company that offers Calcite to its customers as a hosting service needs a host license, which is free for now. Each archive has LICENSE and NOTICE in it.
+							Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.
 						</p>
 					}
 				/>
@@ -182,8 +182,8 @@ export default async function Download() {
 					<Link href="/docs/start" className="link">
 						Getting started
 					</Link>
-					<a href={`${SITE.blob}docs/hosting.md`} className="link">
-						The host license
+					<a href={`${SITE.blob}LICENSE`} className="link">
+						MIT License
 					</a>
 					<a href={SITE.nightlyRelease} className="link">
 						The nightly on GitHub
