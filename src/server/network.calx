@@ -18077,6 +18077,26 @@ impl Network {
         return self.shown_in_team(d, shown, mob.living.body.uuid, mob.tame_owner())
     }
 
+    // The serial of the team of the entity `id` in `list`'s level, `getTeam` (CAL-1370): a mob's or
+    // armor stand's as its side has it, a tame animal's its owner's where it's on none; a player's;
+    // else the one its UUID is on.
+    fn entity_team_serial(self, list: Entities, id: i32) -> i32? {
+        if let side = list.side_of(id) {
+            return side.team
+        }
+        if list.is_player(id) {
+            for slot in 0..self.connections.len() {
+                let c = self.connections[slot] else continue
+                if c.player.entity_id == id and in_world(c) {
+                    return self.team_serial_of(c)
+                }
+            }
+            return none
+        }
+        let u = list.uuid_of(id) else return none
+        return list.team_of_uuid(u)
+    }
+
     // The name of the team of the mob, armor stand or player `id` in `list`'s level, `getTeam`
     // (CAL-517): a tame animal's its owner's where it's on none.
     fn entity_team_name(self, list: Entities, id: i32) -> String? {
@@ -38350,9 +38370,9 @@ impl Network {
     // within twice its radius, how much of each it sees worked out first, `getSeenPercent`, as
     // nothing's blocks change till all are hurt; then each hurt in that order, `blast_entity`,
     // `blast_player`. The ender dragons' parts it finds after them, but those of what it
-    // came from, `parts_reached`, each hurt after the players, its dragon through it (D667); and
-    // teams, which may keep what it came from from hurting them, `doTeamsAllowDamage`, come with
-    // them. The players it pushed but a spectator or one in
+    // came from, `parts_reached`, each hurt after the players, its dragon through it (D667). What
+    // it came from doesn't hurt one on its team where that allows no friendly fire, only pushes it,
+    // `doTeamsAllowDamage` (CAL-1370). The players it pushed but a spectator or one in
     // creative mode flying, `hitPlayers`, by entity ID, each with the push.
     fn blast_entities(mut self, d: usize, f: Facts, e: Explosion, source: Damage) -> List<(i32, f64, f64, f64)> {
         var hit = List<(i32, f64, f64, f64)>()
@@ -38445,6 +38465,19 @@ impl Network {
             }
         }
         self.movement = some(m)
+        // What it came from hurts only what its team allows, `doTeamsAllowDamage` (CAL-1370): none on
+        // its team where that doesn't allow friendly fire, as a team is allied only to itself.
+        let teamed = self.take_entities(d)
+        let from_team = match e.source {
+            some(s) => self.entity_team_serial(teamed.list, s),
+            none => none,
+        }
+        if from_team != none and not teamed.list.friendly_fire(from_team) {
+            for i in 0..blasted.len() {
+                blasted[i].spared = self.entity_team_serial(teamed.list, blasted[i].id) == from_team
+            }
+        }
+        self.put_entities(d, teamed)
         for b in blasted {
             if let slot = b.slot {
                 if let push = self.blast_player(slot, e, source, b) {
@@ -38501,7 +38534,7 @@ impl Network {
             // `mob_griefing`; or else by its push, `push`, where that's anything, made by itself
             // (CAL-179, CAL-961).
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
-            if damages(e) {
+            if damages(e) and not b.spared {
                 let k = all.list.lend_knot(b.id) else return all
                 let refused = (k.body.is_invulnerable() and not source.creative) or (source.mob_cause() and not self.world.mob_griefing)
                 all.list.give_back_knot(k)
@@ -38518,13 +38551,11 @@ impl Network {
         if b.kind == HANGING {
             // A hanging entity (CAL-354): hurt, `hurtServer`, killed and dropping all it has, none
             // of it where a player in creative mode caused it, `dropItem` of `getEntity` (CAL-1016),
-            // but a fixed frame, or one a mob caused without `mob_griefing`; else pushed, `push`,
-            // the same where that's anything, but a fixed frame.
+            // but a fixed frame, or one a mob caused without `mob_griefing`, which `hurtEntities`
+            // pushes all the same (CAL-1370); then pushed, `push`, the same where that's anything,
+            // but a fixed frame.
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
-            if damages(e) {
-                if source.mob_cause() and not self.world.mob_griefing {
-                    return all
-                }
+            if damages(e) and not b.spared and not (source.mob_cause() and not self.world.mob_griefing) {
                 let by = self.cause_source(d, all.list, source)
                 all = self.kill_hanging(all, d, b.id, source.creative, by)
             }
@@ -38533,12 +38564,14 @@ impl Network {
             }
             return all
         }
-        if (b.kind == BOATS or b.kind == CARTS) and source.mob_cause() and not self.world.mob_griefing {
-            // `VehicleEntity.ignoreExplosion`: what a mob caused, without `mob_griefing`, is
-            // nothing to a boat or a minecart (CAL-315).
+        if (b.kind == BOATS or b.kind == CARTS) and source.mob_cause() and e.indirect != none and not self.world.mob_griefing {
+            // `VehicleEntity.ignoreExplosion`: an explosion whose indirect source, `getIndirectSourceEntity`,
+            // is a mob, without `mob_griefing`, is nothing to a boat or a minecart (CAL-315). That's
+            // what caused its damage, but for an end crystal's, whose damage names who set it off and
+            // which has no indirect source (CAL-1370).
             return all
         }
-        if damages(e) {
+        if damages(e) and not b.spared {
             all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
         }
         let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
@@ -38610,7 +38643,11 @@ impl Network {
                 all = self.gone_now(all, d, id)
             }
             self.broken(d, after)
-            return all
+            // Its item added at once, as `spawnAtLocation` adds it, before what the explosion hurts
+            // next (CAL-1370).
+            self.put_entities(d, all)
+            self.make_drops(d)
+            return self.take_entities(d)
         }
         if kind == BOATS {
             // A boat, `VehicleEntity.hurtServer`, gone where that breaks it, its item dropped
@@ -38642,7 +38679,11 @@ impl Network {
                 all = self.gone_now(all, d, id)
             }
             self.broken(d, after)
-            return all
+            // Its item added at once, as `spawnAtLocation` adds it, before what the explosion hurts
+            // next (CAL-1370).
+            self.put_entities(d, all)
+            self.make_drops(d)
+            return self.take_entities(d)
         }
         if kind == 2 {
             var orb = all.list.lend_orb(id) else return all
@@ -38693,7 +38734,7 @@ impl Network {
     // they're among `hitPlayers`.
     fn blast_player(mut self, slot: usize, e: Explosion, source: Damage, b: Blasted) -> (i32, f64, f64, f64)? {
         var con = self.connections[slot].take() else return none
-        if damages(e) {
+        if damages(e) and not b.spared {
             let blame = self.blast_blame(con, source)
             if let lf = self.living_facts.take() {
                 _ = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame)
@@ -104290,6 +104331,9 @@ struct Blasted {
     way: (f64, f64, f64)
     resistance: f64
     flying: bool = false
+    // Whether what it came from is on its team, which doesn't allow friendly fire, so it isn't hurt,
+    // only pushed, `doTeamsAllowDamage` (CAL-1370).
+    spared: bool = false
 }
 
 // How the explosion `e` reaches the entity `r` among the blocks of the level `ground`
