@@ -1,0 +1,986 @@
+/// Unit tests for CAL-1451 (Round 31 normal-play parity fixes):
+/// 1. `moving_piston` live `isFaceSturdy`, `isFaceFull(getCollisionShape)`, `SeaPickleBlock`, and
+///    `CeilingHangingSignBlock.getStateForPlacement`.
+/// 2. `bamboo` XZ-offset `SupportType.CENTER` in `sturdy_face`.
+/// 3. `WallBlock` `wall_cover_at` XZ-offset blocks (`pointed_dripstone`, `sulfur_spike`, `bamboo`).
+/// 4. Remaining `maps_acquire` block-mutation sites (normal-play item/tool/container/player paths).
+/// 5. Crossbow charging (`loading_start`/`middle`/`end`) & Spyglass stop sound flushing order.
+/// 6. Tool & bottle block-use sound flush order before break event (`47`) / overflow drop.
+module test.cal_1451
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.source.{RandomSource}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.songs.{JukeboxSong}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.block_level.{MovingPiston}
+import world.chunk.{BlockStates}
+import world.digging.{RELEASE_USE_ITEM, SWAP_ITEM_WITH_OFFHAND}
+import world.pistons.{moving_pieces}
+import world.placing.{PlaceFacts, Placement, placement_state}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{CENTER, DOWN, EAST, FULL, Facts, NORTH, RIGID, SOUTH, UP, WEST}
+import worldgen.interval.{Thrown}
+import worldgen.providers.{GenContext}
+import worldgen.shapes.{update_shape}
+import worldgen.survive.{Env, attaches_at, can_survive, collision_face_full_at, collision_top_any_at, sturdy_face}
+
+const TEST_DIR: str = "build/test_cal_1451"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn builtin_facts() -> Facts {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        builtin.push(r)
+    }
+    return Facts.new(builtin[b_idx].copy(), builtin[f_idx].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: String) -> u32 {
+    return f.with_name(state, String(prop), value)!
+}
+
+fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    return BlockPos { x: x, y: y, z: z }.pack()
+}
+
+struct MockBlocks {
+    air: u32
+    states: Map<i64, u32> = Map<i64, u32>()
+    pieces: Map<i64, List<(u32, f64, f64, f64)>> = Map<i64, List<(u32, f64, f64, f64)>>()
+}
+
+impl MockBlocks {
+    fn put(mut self, x: i32, y: i32, z: i32, state: u32) {
+        self.states.insert(pack_pos(x, y, z), state)
+    }
+
+    fn put_moving(mut self, f: Facts, x: i32, y: i32, z: i32, m: MovingPiston) {
+        let mp = f.default_state(f.ids.moving_piston)
+        self.put(x, y, z, mp)
+        self.pieces.insert(pack_pos(x, y, z), moving_pieces(f, m, -1)!)
+    }
+}
+
+impl BlockAccess for MockBlocks {
+    fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+        _ = facts
+        return self.states.get(pack_pos(x, y, z)) ?? self.air
+    }
+
+    fn hive_fire(mut self, facts: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+        _ = facts
+        _ = state
+        _ = x + y + z
+        fail Thrown { exception: "Unimplemented", message: "hive_fire" }
+    }
+
+    fn schedule_block(mut self, block: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
+        _ = block
+        _ = x + y + z + delay + priority
+    }
+
+    fn schedule_fluid(mut self, fluid: u32, x: i32, y: i32, z: i32) {
+        _ = fluid
+        _ = x + y + z
+    }
+
+    fn has_block_tick(self, block: u32, x: i32, y: i32, z: i32) -> bool {
+        _ = block
+        _ = x + y + z
+        return false
+    }
+
+    fn block_entity(mut self, facts: Facts, x: i32, y: i32, z: i32) -> String? ! Thrown {
+        _ = facts
+        _ = x + y + z
+        return none
+    }
+
+    fn block_entity_tag(self, x: i32, y: i32, z: i32) -> Tag? {
+        _ = x + y + z
+        return none
+    }
+
+    fn moving_pieces_at(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        if let p = self.pieces.find(pack_pos(x, y, z)) {
+            return some(p.copy())
+        }
+        return none
+    }
+
+    fn raw_brightness(self, sky_light: bool, x: i32, y: i32, z: i32) -> i32 {
+        _ = sky_light
+        _ = x + y + z
+        return 15
+    }
+
+    fn jukebox_song(self, record: Tag) -> JukeboxSong? {
+        _ = record
+        return none
+    }
+
+    fn open_count(self, x: i32, y: i32, z: i32) -> i32 {
+        _ = x + y + z
+        return 0
+    }
+
+    fn frame_signal(self, x: i32, y: i32, z: i32, dir: i32) -> i32? {
+        _ = x + y + z + dir
+        return none
+    }
+
+    fn detector_output(self, x: i32, y: i32, z: i32) -> i32 {
+        _ = x + y + z
+        return 0
+    }
+}
+
+impl RandomSource for MockBlocks {
+    fn set_seed(mut self, seed: i64) { _ = seed }
+    fn next_int(mut self) -> i32 { return 0 }
+    fn next_int_below(mut self, bound: i32) -> i32 { _ = bound; return 0 }
+    fn next_long(mut self) -> i64 { return 0 }
+    fn next_boolean(mut self) -> bool { return false }
+    fn next_float(mut self) -> f32 { return 0.0f32 }
+    fn next_double(mut self) -> f64 { return 0.0 }
+    fn next_gaussian(mut self) -> f64 { return 0.0 }
+}
+
+// Fix 1: moving_piston live sturdy_face, collision_face_full_at, SeaPickleBlock, and
+// CeilingHangingSignBlock.getStateForPlacement.
+fn test_moving_piston_shapes(f: Facts) {
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    let p = PlaceFacts.new()
+    let mp = f.default_state(f.ids.moving_piston)
+    let stone = named(f, "stone")
+    let snow = named(f, "snow")
+    let pickle = named(f, "sea_pickle")
+    let fence = named(f, "oak_fence")
+    let hanging_sign_block = f.named_block(String("oak_hanging_sign"))!
+
+    var b = MockBlocks { air: f.ids.air_state }
+
+    // 1a. Retracting piston facing NORTH at progress=0.0: back face (SOUTH) is FULL/CENTER/RIGID
+    // sturdy and collision_face_full_at == true; front face (NORTH) is not sturdy.
+    let piston_north = with_prop(f, named(f, "piston"), "facing", String("north"))
+    b.put_moving(f, 0, 64, 0, MovingPiston { moved: piston_north, facing: NORTH, extending: false, source: true, progress: 0.0f32 })
+    check(sturdy_face(f, b, mp, 0, 64, 0, SOUTH, FULL), "retracting NORTH piston SOUTH back face must be FULL sturdy")
+    check(sturdy_face(f, b, mp, 0, 64, 0, SOUTH, CENTER), "retracting NORTH piston SOUTH back face must be CENTER sturdy")
+    check(sturdy_face(f, b, mp, 0, 64, 0, SOUTH, RIGID), "retracting NORTH piston SOUTH back face must be RIGID sturdy")
+    check(collision_face_full_at(f, b, mp, 0, 64, 0, SOUTH), "retracting NORTH piston SOUTH back face must be collision full")
+    check(attaches_at(f, b, mp, 0, 64, 0, NORTH), "multiface/vine on SOUTH of retracting NORTH piston must attach")
+    check(not sturdy_face(f, b, mp, 0, 64, 0, NORTH, FULL), "retracting NORTH piston front face must not be FULL sturdy")
+    check(not sturdy_face(f, b, mp, 0, 64, 0, UP, FULL), "retracting NORTH piston UP side at progress=0 must not be FULL sturdy")
+    check(sturdy_face(f, b, mp, 0, 64, 0, UP, CENTER), "retracting NORTH piston UP side at progress=0 must be CENTER sturdy")
+
+    // Fence on SOUTH of retracting NORTH piston stays connected north.
+    let fence_n = f.with_bool(fence, String("north"), true)!
+    b.put(0, 64, 1, fence_n)
+    let fence_after = update_shape(e, mut b, fence_n, 0, 64, 1, NORTH, mp)!
+    check(f.get_bool(fence_after, "north"), "fence behind retracting piston must stay connected")
+
+    // 1b. Retracting piston facing DOWN at progress=0.0: UP face is full -> snow & sea_pickle survive!
+    let piston_down = with_prop(f, named(f, "piston"), "facing", String("down"))
+    b.put_moving(f, 2, 64, 0, MovingPiston { moved: piston_down, facing: DOWN, extending: false, source: true, progress: 0.0f32 })
+    check(collision_face_full_at(f, b, mp, 2, 64, 0, UP), "retracting DOWN piston UP back face must be collision full")
+    check(can_survive(e, b, snow, 2, 65, 0)!, "snow on top of retracting DOWN piston must survive")
+    check(can_survive(e, b, pickle, 2, 65, 0)!, "sea_pickle on top of retracting DOWN piston must survive")
+
+    // 1c. Retracting piston facing UP at progress=0.0: DOWN back face is full -> CeilingHangingSignBlock
+    // placed underneath gets attached=false (not attached to middle).
+    let piston_up = with_prop(f, named(f, "piston"), "facing", String("up"))
+    b.put_moving(f, 4, 65, 0, MovingPiston { moved: piston_up, facing: UP, extending: false, source: true, progress: 0.0f32 })
+    check(collision_face_full_at(f, b, mp, 4, 65, 0, DOWN), "retracting UP piston DOWN back face must be collision full")
+    let ctx = Placement { x: 4, y: 64, z: 0, clicked_x: 4, clicked_y: 65, clicked_z: 0, face: DOWN, at_x: 4.5, at_y: 65.0, at_z: 0.5, y_rot: 0.0f32, x_rot: 0.0f32, sneaking: false, inside: false, game_master: false, item: 0 }
+    var missing = List<String>()
+    let placed_sign = placement_state(e, p, mut b, hanging_sign_block, ctx, mut missing)!
+    check(placed_sign != none, "ceiling hanging sign must place under retracting UP piston")
+    if let s = placed_sign {
+        check(not f.get_bool(s, "attached"), "ceiling hanging sign under retracting UP piston must have attached=false")
+    }
+
+    // 1d. Retracting piston at progress=1.0: all 6 faces are FULL sturdy & collision full.
+    b.put_moving(f, 6, 64, 0, MovingPiston { moved: piston_north, facing: NORTH, extending: false, source: true, progress: 1.0f32 })
+    for d in 0..6 {
+        check(sturdy_face(f, b, mp, 6, 64, 0, d, FULL), "retracting piston at progress=1.0 must be FULL sturdy on d={d}")
+        check(collision_face_full_at(f, b, mp, 6, 64, 0, d), "retracting piston at progress=1.0 must be collision full on d={d}")
+    }
+
+    // 1e. Moving full block (stone) pushed UP vs EAST:
+    // Pushed UP at progress=0.0 (y in [-1, 0]) -> top_any false; pushed EAST at progress=0.0
+    // (x in [-1, 0], y in [0, 1]) -> WEST not sturdy, UP not FULL, while getFaceShape(UP) is
+    // non-empty because y spans [0, 1] (`isCubeLikeAlong(Y)` returns `this`).
+    b.put_moving(f, 8, 64, 0, MovingPiston { moved: stone, facing: UP, extending: true, source: false, progress: 0.0f32 })
+    check(not collision_top_any_at(f, b, mp, 8, 64, 0), "moving stone pushed UP at progress=0.0 must not have top_any")
+    check(not sturdy_face(f, b, mp, 8, 64, 0, UP, FULL), "moving stone pushed UP at progress=0.0 must not be FULL sturdy")
+
+    b.put_moving(f, 8, 64, 0, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.0f32 })
+    check(not sturdy_face(f, b, mp, 8, 64, 0, WEST, FULL), "moving stone pushed EAST at progress=0.0 must not be sturdy on WEST")
+    check(not sturdy_face(f, b, mp, 8, 64, 0, UP, FULL), "moving stone pushed EAST at progress=0.0 must not be sturdy on UP")
+    check(collision_top_any_at(f, b, mp, 8, 64, 0), "moving stone pushed EAST at progress=0.0 has non-empty UP face shape")
+
+    b.put_moving(f, 8, 64, 0, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.5f32 })
+    check(sturdy_face(f, b, mp, 8, 64, 0, WEST, FULL), "moving stone pushed EAST at progress=0.5 must have FULL WEST trailing face")
+    check(collision_face_full_at(f, b, mp, 8, 64, 0, WEST), "moving stone pushed EAST at progress=0.5 must have full WEST face")
+    check(not sturdy_face(f, b, mp, 8, 64, 0, EAST, FULL), "moving stone pushed EAST at progress=0.5 must not have FULL EAST face")
+    check(not sturdy_face(f, b, mp, 8, 64, 0, UP, FULL), "moving stone pushed EAST at progress=0.5 must not have FULL UP face")
+    check(collision_top_any_at(f, b, mp, 8, 64, 0), "moving stone pushed EAST at progress=0.5 must have top_any=true")
+    check(can_survive(e, b, pickle, 8, 65, 0)!, "sea_pickle on moving stone at progress=0.5 must survive")
+    check(not can_survive(e, b, snow, 8, 65, 0)!, "snow on moving stone at progress=0.5 must not survive")
+
+    b.put_moving(f, 8, 64, 0, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 1.0f32 })
+    for d in 0..6 {
+        check(sturdy_face(f, b, mp, 8, 64, 0, d, FULL), "moving stone at progress=1.0 must be FULL sturdy on d={d}")
+        check(collision_face_full_at(f, b, mp, 8, 64, 0, d), "moving stone at progress=1.0 must be collision full on d={d}")
+    }
+    println("ok moving_piston_shapes")
+}
+
+// Fixes 2 & 3: bamboo XZ-offset SupportType.CENTER and WallBlock wall_cover_at on XZ-offset
+// bamboo, pointed_dripstone, and sulfur_spike.
+fn test_offset_sturdy_and_wall_cover(f: Facts) {
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    let bamboo = named(f, "bamboo")
+    let torch = named(f, "torch")
+    let candle = named(f, "candle")
+    let hanging_sign = named(f, "oak_hanging_sign")
+    let wall = named(f, "cobblestone_wall")
+    let stone = named(f, "stone")
+
+    var centered = (0, 0)
+    var off_center = (0, 0)
+    var found_c = false
+    var found_o = false
+    for x in 0..64 {
+        for z in 0..64 {
+            let (dx, _, dz) = f.offset(bamboo, x, z)
+            if dx.abs() <= 0.03125 and dz.abs() <= 0.03125 {
+                if not found_c {
+                    centered = (x, z)
+                    found_c = true
+                }
+            } else if not found_o {
+                off_center = (x, z)
+                found_o = true
+            }
+            if found_c and found_o {
+                break
+            }
+        }
+        if found_c and found_o {
+            break
+        }
+    }
+    check(found_c and found_o, "failed to find both centered and off-center bamboo columns")
+
+    var b = MockBlocks { air: f.ids.air_state }
+    let (cx, cz) = centered
+    let (ox, oz) = off_center
+    b.put(cx, 64, cz, bamboo)
+    b.put(ox, 64, oz, bamboo)
+
+    // Fix 2: bamboo CENTER sturdiness and dependent blocks.
+    check(sturdy_face(f, b, bamboo, cx, 64, cz, UP, CENTER), "centered bamboo UP must be CENTER sturdy")
+    check(sturdy_face(f, b, bamboo, cx, 64, cz, DOWN, CENTER), "centered bamboo DOWN must be CENTER sturdy")
+    check(not sturdy_face(f, b, bamboo, cx, 64, cz, UP, FULL), "centered bamboo UP must not be FULL sturdy")
+    check(can_survive(e, b, torch, cx, 65, cz)!, "torch must survive on centered bamboo")
+    check(can_survive(e, b, candle, cx, 65, cz)!, "candle must survive on centered bamboo")
+    check(can_survive(e, b, hanging_sign, cx, 63, cz)!, "ceiling hanging sign must survive under centered bamboo")
+
+    check(not sturdy_face(f, b, bamboo, ox, 64, oz, UP, CENTER), "off-center bamboo UP must not be CENTER sturdy")
+    check(not can_survive(e, b, torch, ox, 65, oz)!, "torch must not survive on off-center bamboo")
+    check(not can_survive(e, b, candle, ox, 65, oz)!, "candle must not survive on off-center bamboo")
+    check(not can_survive(e, b, hanging_sign, ox, 63, oz)!, "ceiling hanging sign must not survive under off-center bamboo")
+
+    // Fix 3a: straight east-west wall below bamboo raises post (up=true) ONLY at centered column.
+    let straight_wall = with_prop(f, with_prop(f, f.with_bool(wall, String("up"), false)!, "east", String("low")), "west", String("low"))
+    b.put(cx - 1, 63, cz, stone)
+    b.put(cx + 1, 63, cz, stone)
+    b.put(cx, 63, cz, straight_wall)
+    let wall_under_c = update_shape(e, mut b, straight_wall, cx, 63, cz, UP, bamboo)!
+    check(f.get_bool(wall_under_c, "up"), "wall under centered bamboo must raise post (up=true)")
+
+    b.put(ox - 1, 63, oz, stone)
+    b.put(ox + 1, 63, oz, stone)
+    b.put(ox, 63, oz, straight_wall)
+    let wall_under_o = update_shape(e, mut b, straight_wall, ox, 63, oz, UP, bamboo)!
+    check(not f.get_bool(wall_under_o, "up"), "wall under off-center bamboo must not raise post (up=false)")
+
+    // Fix 3b: WallBlock below pointed_dripstone / sulfur_spike base varies tall/low arms by XZ offset.
+    for sp_name in ["pointed_dripstone", "sulfur_spike"] {
+        let base = with_prop(f, with_prop(f, named(f, sp_name), "vertical_direction", String("up")), "thickness", String("base"))
+        var pos_x = (0, 0)
+        var neg_x = (0, 0)
+        var mid_x = (0, 0)
+        var fp = false
+        var fn_ = false
+        var fm = false
+        for x in 0..64 {
+            for z in 0..64 {
+                let (dx, _, _) = f.offset(base, x, z)
+                if dx >= 0.125 and not fp {
+                    pos_x = (x, z)
+                    fp = true
+                } else if dx <= -0.125 and not fn_ {
+                    neg_x = (x, z)
+                    fn_ = true
+                } else if dx.abs() < 0.05 and not fm {
+                    mid_x = (x, z)
+                    fm = true
+                }
+                if fp and fn_ and fm {
+                    break
+                }
+            }
+            if fp and fn_ and fm {
+                break
+            }
+        }
+        check(fp and fn_ and fm, "failed to find +0.125, -0.125, and mid X offsets for {sp_name}")
+
+        let (px, pz) = pos_x
+        b.put(px, 64, pz, base)
+        let w_pos = update_shape(e, mut b, straight_wall, px, 63, pz, UP, base)!
+        check(f.get_name(w_pos, "east") == some(String("tall")) and f.get_name(w_pos, "west") == some(String("low")), "{sp_name} at dx=+0.125 must make east=tall, west=low")
+
+        let (nx, nz) = neg_x
+        b.put(nx, 64, nz, base)
+        let w_neg = update_shape(e, mut b, straight_wall, nx, 63, nz, UP, base)!
+        check(f.get_name(w_neg, "west") == some(String("tall")) and f.get_name(w_neg, "east") == some(String("low")), "{sp_name} at dx=-0.125 must make west=tall, east=low")
+
+        let (mx, mz) = mid_x
+        b.put(mx, 64, mz, base)
+        let w_mid = update_shape(e, mut b, straight_wall, mx, 63, mz, UP, base)!
+        check(f.get_name(w_mid, "west") == some(String("low")) and f.get_name(w_mid, "east") == some(String("low")), "{sp_name} at |dx|<0.05 must make west=low, east=low")
+    }
+    println("ok offset_sturdy_and_wall_cover")
+}
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    events: List<String> = List<String>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.events.push("add_entity:{eid}")
+                            }
+                        } else if name == "entity_event" {
+                            if let ok(_) = r.i32() {
+                                if let ok(ev) = r.i8() {
+                                    self.events.push("entity_event:{ev}")
+                                }
+                            }
+                        } else if name == "set_equipment" {
+                            self.events.push(String("set_equipment"))
+                        } else if name == "sound" {
+                            self.events.push(String("sound"))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.events.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1451"), 20, none), motd: "CAL-1451" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+fn find_event(events: List<String>, prefix: String) -> i32 {
+    for i in 0..events.len() {
+        if events[i].starts_with(prefix.copy()) {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+fn use_on(pos: BlockPos, direction: i32, seq: i32) -> List<u8> {
+    return make_packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: direction, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+// Fixes 1 (retracting piston live), 4 (maps_acquire sweep), 5 (crossbow/spyglass sound flush),
+// and 6 (tool/bottle block-use sound flush order) on a live loopback server.
+fn run_loopback(v: Vanilla) {
+    let dir = "{TEST_DIR}/loopback"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    let bob = h.join(String("Bob"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule random_tick_speed 0"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    h.tick()
+
+    // Fix 1 (live): Retracting piston preserves lever, wall_torch, vine, fence on back face and
+    // snow on top of a downward-facing piston.
+    _ = h.console(String("setblock 4 -59 4 minecraft:piston[facing=down,extended=false]"))
+    _ = h.console(String("setblock 4 -58 4 minecraft:snow[layers=2]"))
+    _ = h.console(String("setblock 5 -59 4 minecraft:redstone_block"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    _ = h.console(String("setblock 5 -59 4 minecraft:air"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    let snow_ok = h.console(String("execute if block 4 -58 4 minecraft:snow[layers=2]"))
+    check(snow_ok.contains("Test passed"), "snow on top of retracting DOWN piston must survive: {snow_ok}")
+
+    _ = h.console(String("setblock 4 -60 8 minecraft:piston[facing=north,extended=false]"))
+    _ = h.console(String("setblock 4 -60 9 minecraft:oak_fence[north=true]"))
+    _ = h.console(String("setblock 4 -60 9 minecraft:lever[face=wall,facing=south]"))
+    _ = h.console(String("setblock 5 -60 8 minecraft:redstone_block"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    _ = h.console(String("setblock 5 -60 8 minecraft:air"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    let lever_ok = h.console(String("execute if block 4 -60 9 minecraft:lever[face=wall,facing=south]"))
+    check(lever_ok.contains("Test passed"), "lever on back of retracting NORTH piston must survive: {lever_ok}")
+    _ = h.console(String("fill 4 -60 4 5 -58 9 minecraft:air"))
+    println("ok live_retracting_piston")
+
+    // Fix 4: Remaining maps_acquire block-mutation sites (flint_on, transform_on, mud_on,
+    // carve_pumpkin, harvest_hive) unpack an exploration-map chest via comparator without losing
+    // map_loan.
+    var seq = 1
+    // 4a. transform_on (axe stripping oak_log next to comparator reading exploration-map chest).
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 0 -60 5 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:101L\}"))
+    _ = h.console(String("setblock 0 -60 4 minecraft:comparator[facing=south]"))
+    _ = h.console(String("setblock 0 -60 3 minecraft:oak_log"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:iron_axe 1"))
+    h.tick()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 3 }, 2, seq))
+    seq += 1
+    h.tick()
+    let c4a = h.console(String("data get block 0 -60 5 LootTable"))
+    check(c4a.contains("Found no elements"), "transform_on must unpack adjacent comparator's chest: {c4a}")
+
+    // 4b. flint_on (lighting fire next to comparator).
+    _ = h.console(String("fill 0 -60 2 0 -59 5 minecraft:air"))
+    _ = h.console(String("setblock 0 -60 5 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:102L\}"))
+    _ = h.console(String("setblock 0 -60 4 minecraft:comparator[facing=south]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:flint_and_steel 1"))
+    h.tick()
+    h.send(alice, use_on(BlockPos { x: 0, y: -61, z: 3 }, 1, seq))
+    seq += 1
+    h.tick()
+    let c4b = h.console(String("data get block 0 -60 5 LootTable"))
+    check(c4b.contains("Found no elements"), "flint_on must unpack adjacent comparator's chest: {c4b}")
+
+    // 4c. carve_pumpkin next to comparator.
+    _ = h.console(String("fill 0 -60 2 0 -59 5 minecraft:air"))
+    _ = h.console(String("setblock 0 -60 5 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:103L\}"))
+    _ = h.console(String("setblock 0 -60 4 minecraft:comparator[facing=south]"))
+    _ = h.console(String("setblock 0 -60 3 minecraft:pumpkin"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears 1"))
+    h.tick()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 3 }, 2, seq))
+    seq += 1
+    h.tick()
+    let c4c = h.console(String("data get block 0 -60 5 LootTable"))
+    check(c4c.contains("Found no elements"), "carve_pumpkin must unpack adjacent comparator's chest: {c4c}")
+
+    // 4d. harvest_hive next to comparator.
+    _ = h.console(String("fill 0 -60 2 0 -59 5 minecraft:air"))
+    _ = h.console(String("setblock 0 -60 5 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:104L\}"))
+    _ = h.console(String("setblock 0 -60 4 minecraft:comparator[facing=south]"))
+    _ = h.console(String("setblock 0 -60 3 minecraft:beehive[honey_level=5]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears 1"))
+    h.tick()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 3 }, 2, seq))
+    seq += 1
+    h.tick()
+    let c4d = h.console(String("data get block 0 -60 5 LootTable"))
+    check(c4d.contains("Found no elements"), "harvest_hive must unpack adjacent comparator's chest: {c4d}")
+    _ = h.console(String("fill 0 -60 2 0 -59 5 minecraft:air"))
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    println("ok maps_acquire_sweep")
+
+    // Fix 5a: Crossbow charging flushes loading_start/middle/end on exact tick, and loading_end
+    // arrives BEFORE set_equipment to nearby Bob!
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:crossbow 1"))
+    _ = h.console(String("item replace entity Alice hotbar.1 with minecraft:arrow 16"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    h.send(alice, make_packet(ServerboundUseItem { hand: 0, sequence: seq, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    seq += 1
+    var saw_start = false
+    var saw_mid = false
+    var saw_end_before_equip = false
+    for t in 0..30 {
+        h.clients[bob].clear_logs()
+        h.tick()
+        let evs = h.clients[bob].events.copy()
+        let s_idx = find_event(evs.copy(), String("sound"))
+        let eq_idx = find_event(evs.copy(), String("set_equipment"))
+        if t == 5 and s_idx >= 0 {
+            saw_start = true
+        }
+        if t == 13 and s_idx >= 0 {
+            saw_mid = true
+        }
+        if t >= 20 and eq_idx >= 0 {
+            check(s_idx >= 0 and s_idx < eq_idx, "crossbow loading_end sound must precede set_equipment on charge tick {t}, got {evs}")
+            saw_end_before_equip = true
+            break
+        }
+    }
+    check(saw_start, "crossbow loading_start sound did not flush on tick 5")
+    check(saw_mid, "crossbow loading_middle sound did not flush on tick 13")
+    check(saw_end_before_equip, "crossbow did not finish charging with loading_end before set_equipment")
+    h.send(alice, make_packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    h.tick()
+
+    // Fix 5b: Spyglass stop sound flushes immediately on RELEASE_USE_ITEM (before same-tick swap
+    // set_equipment and before next tick_world).
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:spyglass 1"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    h.send(alice, make_packet(ServerboundUseItem { hand: 0, sequence: seq, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    seq += 1
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, make_packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    h.send(alice, make_packet(ServerboundPlayerAction { action: SWAP_ITEM_WITH_OFFHAND, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    h.tick()
+    let spy_evs = h.clients[bob].events.copy()
+    let spy_snd = find_event(spy_evs.copy(), String("sound"))
+    let spy_swap = find_event(spy_evs.copy(), String("entity_event:55"))
+    check(spy_snd >= 0 and spy_swap > spy_snd, "spyglass stop_using sound must flush before same-tick swap entity_event:55, got {spy_evs}")
+    println("ok crossbow_and_spyglass_sounds")
+
+    // Fix 6: Tool & bottle block-use sound flush order before break event (47) / overflow drop.
+    // 6a. 1-durability flint_and_steel lighting fire -> sound before entity_event:47.
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:flint_and_steel[minecraft:damage=63] 1"))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -61, z: 2 }, 1, seq))
+    seq += 1
+    h.tick()
+    let f_evs = h.clients[bob].events.copy()
+    let f_snd = find_event(f_evs.copy(), String("sound"))
+    let f_brk = find_event(f_evs.copy(), String("entity_event:47"))
+    check(f_snd >= 0 and f_brk > f_snd, "flint_and_steel sound must precede break event 47: {f_evs}")
+    _ = h.console(String("setblock 0 -60 2 minecraft:air"))
+
+    // 6b. 1-durability shears cropping kelp[age=0] -> sound before entity_event:47.
+    _ = h.console(String("setblock 0 -60 2 minecraft:kelp[age=0]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears[minecraft:damage=237] 1"))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    seq += 1
+    h.tick()
+    let s_evs = h.clients[bob].events.copy()
+    let s_snd = find_event(s_evs.copy(), String("sound"))
+    let s_brk = find_event(s_evs.copy(), String("entity_event:47"))
+    check(s_snd >= 0 and s_brk > s_snd, "shears crop sound must precede break event 47: {s_evs}")
+    _ = h.console(String("setblock 0 -60 2 minecraft:air"))
+
+    // 6c. 1-durability shears carving pumpkin -> sound before entity_event:47.
+    _ = h.console(String("setblock 0 -60 2 minecraft:pumpkin"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears[minecraft:damage=237] 1"))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    seq += 1
+    h.tick()
+    let p_evs = h.clients[bob].events.copy()
+    let p_snd = find_event(p_evs.copy(), String("sound"))
+    let p_brk = find_event(p_evs.copy(), String("entity_event:47"))
+    check(p_snd >= 0 and p_brk > p_snd, "pumpkin carve sound must precede break event 47: {p_evs}")
+    _ = h.console(String("setblock 0 -60 2 minecraft:air"))
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+
+    // 6d. 1-durability shears harvesting beehive -> sound before entity_event:47.
+    _ = h.console(String("setblock 0 -60 2 minecraft:beehive[honey_level=5]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shears[minecraft:damage=237] 1"))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    seq += 1
+    h.tick()
+    let h_evs = h.clients[bob].events.copy()
+    let h_snd = find_event(h_evs.copy(), String("sound"))
+    let h_brk = find_event(h_evs.copy(), String("entity_event:47"))
+    check(h_snd >= 0 and h_brk > h_snd, "beehive shear sound must precede break event 47: {h_evs}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+
+    // 6e. Full inventory + 2 glass_bottle harvesting beehive -> item.bottle.fill before drop add_entity.
+    _ = h.console(String("setblock 0 -60 2 minecraft:beehive[honey_level=5]"))
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("give Alice minecraft:cobblestone 2304"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:glass_bottle 2"))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    h.tick()
+    let b_evs = h.clients[bob].events.copy()
+    let b_snd = find_event(b_evs.copy(), String("sound"))
+    let b_add = find_event(b_evs.copy(), String("add_entity:"))
+    check(b_snd >= 0 and b_add > b_snd, "beehive bottle fill sound must precede overflow honey_bottle drop: {b_evs}")
+    println("ok tool_and_bottle_sound_order")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    let f = builtin_facts()
+    test_moving_piston_shapes(f.copy())
+    test_offset_sturdy_and_wall_cover(f)
+    let v = load_vanilla_data()
+    run_loopback(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

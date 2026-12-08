@@ -9,7 +9,9 @@ import registry.registry.{Registry}
 import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
 import world.block_flags.{AIR, BLOCK_ENTITY, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, SOLID_RENDER, state_flags}
 import world.chunk.{BlockStates}
+import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
 import world.fluid_faces.{COVER_WORDS, FACE_FLOOR, FACE_UNIT, FLUID_FACE_BITS, face_rects, face_starts, fluid_covers, moving_boxes, moving_grids, moving_starts, moving_states, offset_blocks, state_fluid_faces}
+import world.movement_shapes.{shape_boxes as move_shape_boxes, shape_starts as move_shape_starts, state_shapes as move_state_shapes}
 import world.states.{Prop, StateCodec}
 import worldgen.interval.{Thrown}
 
@@ -70,6 +72,48 @@ fn inside(xs: mut List<f64>, x: f64) {
     if x > 0.0 and x < 1.0 {
         xs.push(x)
     }
+}
+
+// Whether the rectangles, four numbers each, from u, v to u, v, cover the rectangle from u0, v0
+// to u1, v1 between them: as `!Shapes.joinIsNotEmpty(test, face, ONLY_FIRST)` finds it, each cell
+// between their coordinates and the target's edges lies within one of them.
+fn rects_cover(rects: List<f64>, u0: f64, v0: f64, u1: f64, v1: f64) -> bool {
+    var us: List<f64> = [u0, u1]
+    var vs: List<f64> = [v0, v1]
+    var r: usize = 0
+    while r + 3 < rects.len() {
+        if rects[r] > u0 and rects[r] < u1 {
+            us.push(rects[r])
+        }
+        if rects[r + 2] > u0 and rects[r + 2] < u1 {
+            us.push(rects[r + 2])
+        }
+        if rects[r + 1] > v0 and rects[r + 1] < v1 {
+            vs.push(rects[r + 1])
+        }
+        if rects[r + 3] > v0 and rects[r + 3] < v1 {
+            vs.push(rects[r + 3])
+        }
+        r += 4
+    }
+    let grid_u = merged(us)
+    let grid_v = merged(vs)
+    for i in 0..grid_u.len() - 1 {
+        let cu = (grid_u[i] + grid_u[i + 1]) / 2.0
+        for j in 0..grid_v.len() - 1 {
+            let cv = (grid_v[j] + grid_v[j + 1]) / 2.0
+            var covered = false
+            var q: usize = 0
+            while q + 3 < rects.len() and not covered {
+                covered = rects[q] < cu and cu < rects[q + 2] and rects[q + 1] < cv and cv < rects[q + 3]
+                q += 4
+            }
+            if not covered {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // Whether the rectangles, four numbers each, from u, v to u, v, cover a block's face, from 0, 0
@@ -549,6 +593,12 @@ struct Tables {
     instruments: List<u8>
     instrument_names: List<String>
     instruments_above: u64
+    // Each state's empty-context collision shape (before position offset), as
+    // `world.movement_shapes` has them, for live face sturdiness, face fullness, and wall cover
+    // on moving pistons and XZ-offset blocks (CAL-1451).
+    move_shapes: List<u16>
+    move_starts: List<u16>
+    move_boxes: List<u8>
 }
 
 // The block and fluid tags as a registry binds them, which every copy of the facts made with them
@@ -910,6 +960,9 @@ impl Facts {
                 instruments: instruments,
                 instrument_names: played,
                 instruments_above: above,
+                move_shapes: move_state_shapes(),
+                move_starts: move_shape_starts(),
+                move_boxes: move_shape_boxes(),
             }),
             tags: Shared(TagTables.of(blocks, fluids, count)),
         }
@@ -984,6 +1037,119 @@ impl Facts {
     // Whether the state is one that moves: offset by its position, with a collision shape.
     fn moves(self, state: u32) -> bool {
         return self.t.value.flag_bits[usize(state)] & OFFSET != 0 and self.t.value.moving.contains(state)
+    }
+
+    /// Whether the state has both a position offset and a non-empty collision shape (`bamboo`,
+    /// `pointed_dripstone`, `sulfur_spike`), so its face sturdiness and wall cover vary by `(x, z)`
+    /// (CAL-1451).
+    pub fn has_offset_collision(self, state: u32) -> bool {
+        return self.moves(state)
+    }
+
+    fn move_coord(self, at: usize) -> f64 {
+        return f64(i32(self.t.value.move_boxes[at]) + BOX_FLOOR) / f64(BOX_UNIT)
+    }
+
+    // `getFaceShape(d)` of a union of shifted state collision shapes (`pieces`), as 2D rectangles
+    // `(u0, v0, u1, v1)` on the face's orthogonal axes: `(X, Z)` for DOWN/UP, `(X, Y)` for
+    // NORTH/SOUTH, `(Y, Z)` for WEST/EAST (CAL-1451).
+    fn pieces_face_rects(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> List<f64> {
+        let c = if d % 2 == 1 { 0.9999999 } else { 1.0e-7 }
+        var rects = List<f64>()
+        for (s, dx, dy, dz) in pieces {
+            let shape = usize(self.t.value.move_shapes[usize(s)])
+            for i in usize(self.t.value.move_starts[shape])..usize(self.t.value.move_starts[shape + 1]) {
+                let at = i * 6
+                let x0 = self.move_coord(at) + dx
+                let y0 = self.move_coord(at + 1) + dy
+                let z0 = self.move_coord(at + 2) + dz
+                let x1 = self.move_coord(at + 3) + dx
+                let y1 = self.move_coord(at + 4) + dy
+                let z1 = self.move_coord(at + 5) + dz
+                if d == DOWN or d == UP {
+                    if y0 <= c and y1 > c {
+                        rects.push(x0)
+                        rects.push(z0)
+                        rects.push(x1)
+                        rects.push(z1)
+                    }
+                } else if d == NORTH or d == SOUTH {
+                    if z0 <= c and z1 > c {
+                        rects.push(x0)
+                        rects.push(y0)
+                        rects.push(x1)
+                        rects.push(y1)
+                    }
+                } else if x0 <= c and x1 > c {
+                    rects.push(y0)
+                    rects.push(z0)
+                    rects.push(y1)
+                    rects.push(z1)
+                }
+            }
+        }
+        return rects
+    }
+
+    /// `Block.isFaceFull(shape, d)` for a union of shifted state collision shapes (CAL-1451).
+    pub fn pieces_face_full(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> bool {
+        let rects = self.pieces_face_rects(pieces, d)
+        return not rects.is_empty() and rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
+    }
+
+    /// `!shape.getFaceShape(d).isEmpty()` for a union of shifted state collision shapes (CAL-1451).
+    pub fn pieces_face_non_empty(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> bool {
+        return not self.pieces_face_rects(pieces, d).is_empty()
+    }
+
+    /// `SupportType.isSupporting` of a union of shifted state collision shapes toward `d` for
+    /// `support` (`FULL`, `CENTER`, or `RIGID`) (CAL-1451).
+    pub fn pieces_face_sturdy(self, pieces: List<(u32, f64, f64, f64)>, d: i32, support: i32) -> bool {
+        let rects = self.pieces_face_rects(pieces, d)
+        if rects.is_empty() {
+            return false
+        }
+        if support == FULL {
+            return rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
+        }
+        if support == CENTER {
+            if d == DOWN or d == UP {
+                return rects_cover(rects, 7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0)
+            }
+            if d == NORTH or d == SOUTH {
+                return rects_cover(rects, 7.0 / 16.0, 0.0, 9.0 / 16.0, 10.0 / 16.0)
+            }
+            return rects_cover(rects, 0.0, 7.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0)
+        }
+        if d == DOWN or d == UP {
+            return rects_cover(rects, 0.0, 0.0, 2.0 / 16.0, 1.0) and rects_cover(rects, 14.0 / 16.0, 0.0, 1.0, 1.0) and rects_cover(rects, 2.0 / 16.0, 0.0, 14.0 / 16.0, 2.0 / 16.0) and rects_cover(rects, 2.0 / 16.0, 14.0 / 16.0, 14.0 / 16.0, 1.0)
+        }
+        return rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
+    }
+
+    /// `isFaceSturdy` of an XZ-offset collision block (`bamboo`, `pointed_dripstone`,
+    /// `sulfur_spike`) at `(x, z)` toward `d` for `support` (CAL-1451).
+    pub fn offset_face_sturdy(self, state: u32, x: i32, z: i32, d: i32, support: i32) -> bool {
+        let (dx, dy, dz) = self.offset(state, x, z)
+        return self.pieces_face_sturdy([(state, dx, dy, dz)], d, support)
+    }
+
+    /// `WallBlock`'s 5-bit bottom face cover mask (`POST`, `NORTH`, `EAST`, `SOUTH`, `WEST`) for
+    /// a union of shifted state collision shapes (CAL-1451).
+    pub fn pieces_wall_cover(self, pieces: List<(u32, f64, f64, f64)>) -> u32 {
+        let rects = self.pieces_face_rects(pieces, DOWN)
+        if rects.is_empty() {
+            return 0u32
+        }
+        let tests: List<(i32, i32, i32, i32)> = [(7, 7, 9, 9), (7, 0, 9, 9), (7, 7, 16, 9), (7, 7, 9, 16), (0, 7, 9, 9)]
+        var cover = 0u32
+        for i in 0..tests.len() {
+            let (x0, z0, x1, z1) = tests[i]
+            if rects_cover(rects, f64(x0) / 16.0, f64(z0) / 16.0, f64(x1) / 16.0, f64(z1) / 16.0) {
+                cover |= 1u32 << u32.wrap(i)
+            }
+        }
+        return cover
     }
 
     // The rectangles of the state's face toward `d`, four numbers each, from u, v to u, v: its
