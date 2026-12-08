@@ -12309,6 +12309,10 @@ impl Network {
             }
         }
         let trader = self.world.spawners.traders(view, mut random)
+        // What reading the trader's data logged, as its spawner first reads it (CAL-1404).
+        for e in self.world.spawners.trader_logs() {
+            self.logs.push(e.copy())
+        }
         self.levels[d].give_back_random(random)
         if let i = trader {
             self.spawn_trader(d, players.copy(), i)
@@ -12698,7 +12702,15 @@ impl Network {
         let zombie = self.entity_type("minecraft:zombie")
         if let made = maker.make(zombie, 0.0, 0.0, 0.0) {
             var mob = made
+            // Made at the origin, where a jockey's chicken made with it is, and picks its
+            // variant by the biome there, `SpawnContext.create`, which reads it only where it
+            // makes one (CAL-1404).
+            maker.spawning_at(mut mob, SpawnAt { biome: self.levels[d].biome_unasked(0, 0, 0) })
+            let before = maker.made.len()
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
+            if maker.made.len() > before {
+                self.levels[d].ask_biome_at(0, 0, 0)
+            }
             let yaw = random.next_float() * 360.0f32
             mob.living.snap_to(fx, fy, fz, yaw, 0.0f32)
             maker.add(mob)
@@ -12707,6 +12719,8 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        // A chicken a baby took up given its rider, `startRiding` (D709).
+        self.seat_boarded(d, mut maker)
         for m in maker.made {
             self.add_mob(d, m.copy())
         }
@@ -17951,9 +17965,10 @@ impl Network {
     }
 
     // `forAllObjectives` of the criteria `criteria` for the holder `holder`, each of their scores
-    // of it one more, `ScoreAccess.increment`, as a team kill counts (CAL-164).
-    fn score_holder(mut self, con: mut Connection, criteria: String, holder: String) {
-        let sent = self.world.scoreboard.add_for(criteria, holder, none, 1)
+    // of it one more, `ScoreAccess.increment`, as a team kill counts (CAL-164). `shown` is the
+    // holder's display name, which an objective that follows it sets on its score (CAL-1404).
+    fn score_holder(mut self, con: mut Connection, criteria: String, holder: String, shown: Tag?) {
+        let sent = self.world.scoreboard.add_for(criteria, holder, shown, 1)
         self.send_all(mut con, score_packets(sent))
     }
 
@@ -40591,7 +40606,14 @@ impl Network {
                     tags = lf.damage.tags_of(death.damage)
                 }
                 let blow = Blow { known: true, kind: death.damage, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
-                self.player_killed(who, victim, name, blow)
+                // Its display name, for a score that follows it (CAL-1404).
+                var shown: Component? = none
+                if self.world.scoreboard.follows_names() {
+                    let es = self.take_entities(d)
+                    shown = self.entity_name_in(es, d, id)
+                    self.put_entities(d, es)
+                }
+                self.player_killed(who, victim, name, shown, blow)
             }
         }
         // A named mob's death logged, `LivingEntity.die`, after its credit's `awardKillScore`
@@ -41659,7 +41681,7 @@ impl Network {
     // `CriteriaTriggers.PLAYER_KILLED_ENTITY.trigger`, each criterion listening whose `entity`
     // holds of the victim, tested in `EntityPredicate.createContext` of it where the player is, and
     // whose player's condition holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
-    fn player_killed(mut self, who: (i64, i64), victim: LootEntity, victim_name: String?, blow: Blow) {
+    fn player_killed(mut self, who: (i64, i64), victim: LootEntity, victim_name: String?, victim_shown: Component?, blow: Blow) {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -41671,7 +41693,7 @@ impl Network {
                 found = p.id.most == most and p.id.least == least
             }
             if found {
-                self.killed_by_player(mut con, victim.copy(), victim_name.copy(), blow.copy())
+                self.killed_by_player(mut con, victim.copy(), victim_name.copy(), victim_shown.copy(), blow.copy())
             }
             self.connections[slot] = some(con)
             if found {
@@ -41685,8 +41707,10 @@ impl Network {
     // `playerKillCount` where it's a player, else their `MOB_KILLS`; then, `handleTeamKill`, their
     // scores of `teamkill.` the color of the victim's team, and the victim's of `killedByTeam.`
     // the color of theirs, the victim by their name on the scoreboard, `victim_name`, a mob's its
-    // UUID; then the kill trigger.
-    fn killed_by_player(mut self, con: mut Connection, victim: LootEntity, victim_name: String?, blow: Blow) {
+    // UUID, each score given its holder's display name, the player's or the victim's,
+    // `victim_shown`, for an objective that follows it, `ScoreAccess.set`'s `getDisplayName`
+    // (CAL-1404); then the kill trigger.
+    fn killed_by_player(mut self, con: mut Connection, victim: LootEntity, victim_name: String?, victim_shown: Component?, blow: Blow) {
         self.score_criteria(mut con, String("totalKillCount"), 1, none)
         let by_player = victim.kind == "minecraft:player"
         con.player.stats.award_custom(if by_player { "player_kills" } else { "mob_kills" }, 1)
@@ -41695,14 +41719,22 @@ impl Network {
         }
         if let killed = victim_name {
             if let p = con.profile.copy() {
+                let follows = self.world.scoreboard.follows_names()
                 if let t = self.world.scoreboard.team(killed.copy()) {
                     if let c = t.color {
-                        self.score_holder(mut con, "teamkill.{color_name(c)}", p.name.copy())
+                        let shown = if follows { some(self.player_name(p.copy()).to_nbt()) } else { none }
+                        self.score_holder(mut con, "teamkill.{color_name(c)}", p.name.copy(), shown)
                     }
                 }
                 if let t = self.world.scoreboard.team(p.name.copy()) {
                     if let c = t.color {
-                        self.score_holder(mut con, "killedByTeam.{color_name(c)}", killed.copy())
+                        var shown: Tag? = none
+                        if follows {
+                            if let n = victim_shown.copy() {
+                                shown = some(n.to_nbt())
+                            }
+                        }
+                        self.score_holder(mut con, "killedByTeam.{color_name(c)}", killed.copy(), shown)
                     }
                 }
             }
@@ -54797,8 +54829,10 @@ impl Network {
             leads = exit != none
         }
         if leads {
+            // `setCamera(player)`, given, so their chunks move with them, `ChunkSource.move`.
             if camera_id(con) != con.player.entity_id {
-                self.set_camera(mut con, none, 0, false)
+                let self_id = con.player.entity_id
+                self.set_camera(mut con, none, self_id, true)
             }
             if gateway {
                 self.gateway_travel(mut con, process)
@@ -60825,7 +60859,7 @@ impl Network {
     // `EmptyMapItem.use` of the empty map `held` in the player's hand `hand` (CAL-167): one of it
     // used unless they've infinite materials, `consume`; its `ITEM_USED`; the cartography table's
     // sound from them, sent at once to all near, among the players' sounds; a new map about where they
-    // stand, its scale 0, tracking players without limit, `MapItem.create`, with the next ID,
+    // stand, its scale 0, tracking players but not unlimited, `MapItem.create`, with the next ID,
     // `getFreeMapId`, which reads the index the first time; in their hand where that used the
     // last, else given them, `Inventory.add`, or dropped, `Prediction.SERVER_ONLY`. Their
     // inventory's sent again where what's in their hand changed, as `useItem` sends it.
@@ -68604,7 +68638,9 @@ impl Network {
         if mob.living.hurt_by_player_memory > 0 {
             let me = self.looted(con)
             let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
-            self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), blow)
+            // Its display name, for a score that follows it (CAL-1404).
+            let shown = if self.world.scoreboard.follows_names() { some(self.mob_shown(d, mob_display_name(mob), mob)) } else { none }
+            self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), shown, blow)
         }
         con.player.stats.award(String("minecraft:killed"), mob.loot_entity().kind, 1)
         let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
@@ -82062,8 +82098,8 @@ impl Network {
         if mode == GameType.Spectator {
             // `setGameMode`'s for a spectator, after the game event: what sits on their shoulders
             // let go, `removeEntitiesOnShoulder`, and off what they ride, `stopRiding` (CAL-745);
-            // what they use let be (D519), and their enchantments' location-based effects
-            // stopped, `stopLocationBasedEffects`.
+            // what they use stopped, `stopUsingItem`, and their enchantments' location-based
+            // effects stopped, `stopLocationBasedEffects`.
             self.shoulders_off(mut con)
             if con.player.vehicle != none {
                 self.stop_riding_now(d, mut con)
@@ -100147,11 +100183,16 @@ impl Network {
             some(p) => some(p.name.copy()),
             none => none,
         }
+        // Their display name, for a score that follows it (CAL-1404).
+        let victim_shown = match con.profile.copy() {
+            some(p) => some(self.player_name(p)),
+            none => none,
+        }
         var other = self.connections[slot].take() else return
         // The scores their kill sends every player, sent them too once it's done, as they're
         // out of the connections meanwhile (CAL-164).
         self.held_scores = some(List<List<u8>>())
-        self.killed_by_player(mut other, me, victim_name, blow)
+        self.killed_by_player(mut other, me, victim_name, victim_shown, blow)
         let held = self.held_scores.take() ?? List<List<u8>>()
         self.connections[slot] = some(other)
         for packet in held {
