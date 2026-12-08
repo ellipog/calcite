@@ -86,6 +86,17 @@ pub struct Tree {
     // Where a leaf's part along the offset is in `boxes`; its least value of the first value
     // is `WIDE` after it, the rest `WIDE * 2` apart, and its greatest values `WIDE` after those.
     leaf_at: List<u32> = List<u32>()
+    // True when every bound in the tree has `|v| < 500_000_000`, so squared distances for
+    // in-range targets can never wrap negative and `distance == root_distance` is globally optimal.
+    safe_zero: bool = false
+    // Bounding box of the root node (the union of every leaf), for computing the global distance floor.
+    root_lo: [i64; 7] = [0; 7]
+    root_hi: [i64; 7] = [0; 7]
+    // Compact 64-byte-per-leaf bounds `[lo0, hi0, ..., lo6, hi6, 0, 0]` when `safe_zero` is true.
+    leaf_bounds: List<i32> = List<i32>()
+    // Compact `i32` child boxes (`12 * WIDE` per internal node: lo/hi for dims 0..6) when `safe_zero`.
+    boxes32: List<i32> = List<i32>()
+    boxes32_at: List<u32> = List<u32>()
 }
 
 /// How many children a node's boxes have room for: `CHILDREN` and one more, so that a pass over
@@ -121,22 +132,48 @@ impl Tree {
         tree.mins.reserve(n * 14)
         tree.maxs.reserve(n * 14)
         var leaves = List<i32>()
+        var safe = true
         for i in 0..n {
             let seven: usize = 7
             for d in 0..seven {
-                tree.mins.push(points[i].mins[d])
-                tree.maxs.push(points[i].maxs[d])
+                let lo = points[i].mins[d]
+                let hi = points[i].maxs[d]
+                if lo <= -500000000 or lo >= 500000000 or hi <= -500000000 or hi >= 500000000 {
+                    safe = false
+                }
+                tree.mins.push(lo)
+                tree.maxs.push(hi)
             }
             tree.first.push(0)
             tree.count.push(0)
             leaves.push(i32.wrap(i))
         }
+        tree.safe_zero = safe
+        if safe {
+            tree.leaf_bounds.reserve(n * 16)
+            let seven: usize = 7
+            for i in 0..n {
+                for d in 0..seven {
+                    tree.leaf_bounds.push(i32.wrap(points[i].mins[d]))
+                    tree.leaf_bounds.push(i32.wrap(points[i].maxs[d]))
+                }
+                tree.leaf_bounds.push(0)
+                tree.leaf_bounds.push(0)
+            }
+        }
         tree.root = tree.build(leaves)
+        let root_base = usize.wrap(tree.root) * 7
+        let seven_r: usize = 7
+        for d in 0..seven_r {
+            tree.root_lo[d] = tree.mins[root_base + d]
+            tree.root_hi[d] = tree.maxs[root_base + d]
+        }
         let nodes = tree.count.len()
         tree.leaf_at = [0u32; n]
         for node in 0..nodes {
             let k = usize.wrap(tree.count[node])
             tree.boxes_at.push(u32.wrap(tree.boxes.len()))
+            tree.boxes32_at.push(u32.wrap(tree.boxes32.len()))
             if k == 0 {
                 continue
             }
@@ -158,6 +195,17 @@ impl Tree {
                 }
                 for j in 0..WIDE {
                     tree.boxes.push(if j < k { tree.maxs[usize.wrap(tree.kids[first + j]) * 7 + d] } else { 0 })
+                }
+            }
+            if safe {
+                let six: usize = 6
+                for d in 0..six {
+                    for j in 0..WIDE {
+                        tree.boxes32.push(if j < k { i32.wrap(tree.mins[usize.wrap(tree.kids[first + j]) * 7 + d]) } else { 0 })
+                    }
+                    for j in 0..WIDE {
+                        tree.boxes32.push(if j < k { i32.wrap(tree.maxs[usize.wrap(tree.kids[first + j]) * 7 + d]) } else { 0 })
+                    }
                 }
             }
             for j in 0..k {
@@ -333,6 +381,79 @@ impl Tree {
         return total
     }
 
+    /// Fast leaf distance using the single-cache-line `leaf_bounds` table when `safe_zero` holds.
+    fn leaf_distance_fast(self, leaf: i32, t: Target) -> i64 {
+        var total: i64 = 0
+        unsafe {
+            let p = self.leaf_bounds.as_ptr().add(usize.wrap(leaf) * 16)
+            let seven: usize = 7
+            for d in 0..seven {
+                let v = i32.wrap(t.values[d])
+                let lo = p.add(d * 2).read()
+                let hi = p.add(d * 2 + 1).read()
+                let a = (v - hi).max(lo - v).max(0)
+                let a64 = i64(a)
+                total += a64 * a64
+            }
+        }
+        return total
+    }
+
+    /// Lower bound on any leaf's distance to `t`: distance to the root's bounding box.
+    fn root_distance(self, t: Target) -> i64 {
+        var total: i64 = 0
+        let seven: usize = 7
+        for d in 0..seven {
+            let v = t.values[d]
+            let away = (v - self.root_hi[d]).max(self.root_lo[d] - v).max(0)
+            total += away * away
+        }
+        return total
+    }
+
+    /// True when `self.safe_zero` holds, `t` is safe and `t.values[6] == 0`, `t.values[4] <= root_lo[4]`,
+    /// and `leaf` has zero distance on all 5 non-depth axes plus offset and `leaf.lo[4] == root_lo[4]`.
+    pub fn is_zero_5d_low_depth(self, leaf: i32, t: Target) -> bool {
+        if not self.safe_zero or leaf < 0 or t.values[6] != 0 or not target_safe_zero(t) {
+            return false
+        }
+        if t.values[4] > self.root_lo[4] {
+            return false
+        }
+        unsafe {
+            let p = self.leaf_bounds.as_ptr().add(usize.wrap(leaf) * 16)
+            if i64(p.add(8).read()) != self.root_lo[4] {
+                return false
+            }
+            if p.add(12).read() != 0 or p.add(13).read() != 0 {
+                return false
+            }
+            for d in 0..6usize {
+                if d == 4 {
+                    continue
+                }
+                let v = i32.wrap(t.values[d])
+                if v < p.add(d * 2).read() or v > p.add(d * 2 + 1).read() {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// True when `last >= 0` attains the global `root_distance(t)` under `safe_zero`.
+    pub fn last_is_optimal(self, last: i32, t: Target) -> bool {
+        if last < 0 or not self.safe_zero or not target_safe_zero(t) {
+            return false
+        }
+        return self.leaf_distance_fast(last, t) == self.root_distance(t)
+    }
+
+    /// Root lower bound along the depth axis (dimension 4).
+    pub fn root_depth_lo(self) -> i64 {
+        return self.root_lo[4]
+    }
+
     /// `RTree.search`: the leaf nearest `t`, starting from `last`, the leaf found last or -1,
     /// which it then sets to the leaf found. Gives -1 if no leaf is nearer than `i64.MAX`, where
     /// vanilla throws.
@@ -344,10 +465,21 @@ impl Tree {
             last = self.root
             return self.root
         }
+        let safe = self.safe_zero and target_safe_zero(t)
         // Vanilla works out how far the leaf found so far is at each node it searches; it's
         // the nearest found, so it's carried down instead (D250).
-        var least = if last < 0 { i64.MAX } else { self.leaf_distance(last, t) }
-        let found = self.search_in(usize.wrap(self.root), t, last, mut least)
+        var least = if last < 0 {
+            i64.MAX
+        } else if safe {
+            self.leaf_distance_fast(last, t)
+        } else {
+            self.leaf_distance(last, t)
+        }
+        let floor_dist = if safe { self.root_distance(t) } else { -1 }
+        if safe and least == floor_dist {
+            return last
+        }
+        let found = self.search_in(usize.wrap(self.root), t, last, mut least, safe, floor_dist)
         last = found
         return found
     }
@@ -355,38 +487,40 @@ impl Tree {
     // `Node.search` of the node `node`, which has children, with `candidate` the leaf found so
     // far and `least` how far it is, `i64.MAX` for none; `least` becomes how far the leaf it
     // gives is.
-    fn search_in(self, node: usize, t: Target, candidate: i32, least: mut i64) -> i32 {
+    fn search_in(self, node: usize, t: Target, candidate: i32, least: mut i64, safe: bool, floor_dist: i64) -> i32 {
         // How far each child is, all at once: the sums `Node.distance` works out for each, which
-        // wrap, so their order doesn't matter. The offset's part was worked out as the tree was
-        // built, and a square is one 32-bit multiply while every child is less than 2^32 away
-        // along every value, as real climates are; otherwise the node is worked out again whole.
+        // wrap, so their order doesn't matter. When every bound and target value is within
+        // `(-5e8, 5e8)` and `t.values[6] == 0`, the compact `i32` box layout halves cache traffic
+        // and vectorizes with 8-wide 32-bit ops without overflow.
         var away: [i64; 20] = [0; 20]
-        unsafe {
-            let p = self.boxes.as_ptr().add(usize(self.boxes_at[node]))
-            for j in 0..WIDE {
-                away[j] = p.add(j).read()
-            }
-            var outside: i64 = 0
-            let six: usize = 6
-            for d in 0..six {
-                let v = t.values[d]
-                let lo = p.add(WIDE + d * WIDE * 2)
-                let hi = lo.add(WIDE)
+        if safe and t.values[6] == 0 {
+            unsafe {
+                let p64 = self.boxes.as_ptr().add(usize(self.boxes_at[node]))
                 for j in 0..WIDE {
-                    let above = v - hi.add(j).read()
-                    let below = lo.add(j).read() - v
-                    let a = if above > 0 { above } else if below > 0 { below } else { 0 }
-                    outside |= a
-                    let low = a & 0xFFFFFFFF
-                    away[j] += low * low
+                    away[j] = p64.add(j).read()
+                }
+                let p32 = self.boxes32.as_ptr().add(usize(self.boxes32_at[node]))
+                let six: usize = 6
+                for d in 0..six {
+                    let v = i32.wrap(t.values[d])
+                    let lo = p32.add(d * WIDE * 2)
+                    let hi = lo.add(WIDE)
+                    for j in 0..WIDE {
+                        let a = (v - hi.add(j).read()).max(lo.add(j).read() - v).max(0)
+                        let a64 = i64(a)
+                        away[j] += a64 * a64
+                    }
                 }
             }
-            if outside >> 32 != 0 or t.values[6] != 0 {
-                let seven: usize = 7
+        } else {
+            unsafe {
+                let p = self.boxes.as_ptr().add(usize(self.boxes_at[node]))
                 for j in 0..WIDE {
-                    away[j] = 0
+                    away[j] = p.add(j).read()
                 }
-                for d in 0..seven {
+                var outside: i64 = 0
+                let six: usize = 6
+                for d in 0..six {
                     let v = t.values[d]
                     let lo = p.add(WIDE + d * WIDE * 2)
                     let hi = lo.add(WIDE)
@@ -394,7 +528,26 @@ impl Tree {
                         let above = v - hi.add(j).read()
                         let below = lo.add(j).read() - v
                         let a = if above > 0 { above } else if below > 0 { below } else { 0 }
-                        away[j] += a * a
+                        outside |= a
+                        let low = a & 0xFFFFFFFF
+                        away[j] += low * low
+                    }
+                }
+                if outside >> 32 != 0 or t.values[6] != 0 {
+                    let seven: usize = 7
+                    for j in 0..WIDE {
+                        away[j] = 0
+                    }
+                    for d in 0..seven {
+                        let v = t.values[d]
+                        let lo = p.add(WIDE + d * WIDE * 2)
+                        let hi = lo.add(WIDE)
+                        for j in 0..WIDE {
+                            let above = v - hi.add(j).read()
+                            let below = lo.add(j).read() - v
+                            let a = if above > 0 { above } else if below > 0 { below } else { 0 }
+                            away[j] += a * a
+                        }
                     }
                 }
             }
@@ -411,12 +564,26 @@ impl Tree {
                     closest = child
                 } else {
                     // A child gives back the leaf it's given unless it finds a nearer one.
-                    closest = self.search_in(c, t, closest, mut least)
+                    closest = self.search_in(c, t, closest, mut least, safe, floor_dist)
+                }
+                if safe and least == floor_dist {
+                    break
                 }
             }
         }
         return closest
     }
+}
+
+fn target_safe_zero(t: Target) -> bool {
+    let seven: usize = 7
+    for d in 0..seven {
+        let v = t.values[d]
+        if v <= -500000000 or v >= 500000000 {
+            return false
+        }
+    }
+    return true
 }
 
 // How far 0, a target's offset, is outside a range, as `Node.distance` works it out.

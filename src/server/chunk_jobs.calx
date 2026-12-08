@@ -55,7 +55,7 @@ import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, StructureIndex, Upgrade, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
 import world.block_entity_updates.{pos_from_tag}
@@ -92,7 +92,7 @@ pub fn gen_thread() -> String {
     return String("Worldgen")
 }
 
-// The most chunk workers, whatever the processors.
+// The most chunk workers/savers, whatever the processors.
 const MOST_WORKERS: usize = 8
 
 // The most chunks the IO thread holds to write together.
@@ -117,14 +117,14 @@ const TERRAIN_BATCH: usize = 4
 // outside the marked cells, the scheduler starts again.
 const CELL_SHIFT: i32 = 4
 const REACH: i32 = 18
-const RECENT: usize = 1024
+const RECENT: usize = 8192
 const RECENT_NANOS: u64 = 30000000000
 // The most chunks kept as read again, a few at most.
-const MOST_REREAD: usize = 4096
+const MOST_REREAD: usize = 8192
 // The most chunks kept as let go before they came to the generator's thread (D243).
-const MOST_DROPPED: usize = 4096
-const CHECK_EVERY: usize = 256
-const MOST_FAR: usize = 1024
+const MOST_DROPPED: usize = 8192
+const CHECK_EVERY: usize = 1024
+const MOST_FAR: usize = 8192
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -1872,19 +1872,32 @@ impl Task for ChunkWorker {
         var encodes = Budget.new(Site.ChunkEncode)
         // The context, shared with the jobs isolated with what they own.
         let shared = Shared(self.context)
+        var save_cache = SaveCache.new()
         while let w = work.wait() {
             match w {
                 Work.Save(pos, n, whole, light) => {
-                    let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light }, saved_job) {
-                        ok(b) => b,
-                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: save_cache }, saved_job) {
+                        ok((b, returned)) => {
+                            save_cache = returned
+                            b
+                        },
+                        err(p) => {
+                            save_cache = SaveCache.new()
+                            not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
+                        },
                     }
                     to_io.send(Ask.Saved(pos, n, bytes))
                 },
                 Work.Park(pos, n, parked) => {
-                    let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked }, parked_job) {
-                        ok(b) => b,
-                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked, cache: save_cache }, parked_job) {
+                        ok((b, returned)) => {
+                            save_cache = returned
+                            b
+                        },
+                        err(p) => {
+                            save_cache = SaveCache.new()
+                            not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
+                        },
                     }
                     to_io.send(Ask.Saved(pos, n, bytes))
                 },
@@ -2198,12 +2211,15 @@ struct SaveJob {
     pos: ChunkPos
     whole: Whole
     light: LightData?
+    cache: SaveCache
 }
 
-fn saved_job(job: own SaveJob) -> List<u8>? {
-    let SaveJob { context: shared, pos: pos, whole: whole, light: light } = job
+fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
+    let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given } = job
+    var cache = given
     encode_test(shared.value, pos)
-    return saved_bytes(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy())
+    let bytes = saved_bytes_cached(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), mut cache)
+    return (bytes, cache)
 }
 
 // A chunk the generator let go of part-way, to encode, for `isolate_owned`.
@@ -2211,12 +2227,15 @@ struct ParkJob {
     context: Shared<ChunkContext>
     pos: ChunkPos
     parked: Parked
+    cache: SaveCache
 }
 
-fn parked_job(job: own ParkJob) -> List<u8>? {
-    let ParkJob { context: shared, pos: pos, parked: parked } = job
+fn parked_job(job: own ParkJob) -> (List<u8>?, SaveCache) {
+    let ParkJob { context: shared, pos: pos, parked: parked, cache: given } = job
+    var cache = given
     encode_test(shared.value, pos)
-    return encoded(shared.value, parked_data(shared.value.format, shared.value.table, parked))
+    let bytes = encoded_cached(shared.value, parked_data(shared.value.format, shared.value.table, parked), mut cache)
+    return (bytes, cache)
 }
 
 // What a chunk that panicked as it was encoded comes to (CAL-1046): it isn't saved this time, as
@@ -2400,6 +2419,11 @@ pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List
 }
 
 pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?) -> List<u8>? {
+    var cache = SaveCache.new()
+    return saved_bytes_cached(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, mut cache)
+}
+
+fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, cache: mut SaveCache) -> List<u8>? {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
         var data = p.value.copy()
@@ -2409,7 +2433,7 @@ pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own
         data.light_correct = false
         data.last_update = last_update
         data.inhabited_time = inhabited
-        return encoded(context, data)
+        return encoded_cached(context, data, mut cache)
     }
     var data = match light {
         some(l) => ChunkData.lit(context.format, pos, chunk, rest, per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count)),
@@ -2423,7 +2447,7 @@ pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own
     if spawn_due {
         data.status = context.format.unspawned_status()
     }
-    return encoded(context, data)
+    return encoded_cached(context, data, mut cache)
 }
 
 // `data` as its region file holds it, or none if it can't be encoded: its NBT written straight to
@@ -2435,6 +2459,16 @@ fn encoded(context: ChunkContext, data: own ChunkData) -> List<u8>? {
         ok => some(encode(payload, context.compression)),
         err(_) => none,
     }
+}
+
+fn encoded_cached(context: ChunkContext, data: own ChunkData, cache: mut SaveCache) -> List<u8>? {
+    var payload = cache.take_payload()
+    let out = match data.write_bytes_cached(context.format, mut payload, mut cache) {
+        ok => some(encode(payload, context.compression)),
+        err(_) => none,
+    }
+    cache.put_payload(payload)
+    return out
 }
 
 // Room for a saved chunk's NBT, which is about 30 to 40 KB, so it's written without growing.
@@ -2965,8 +2999,9 @@ struct GenState {
     // The searches for the nearest structure waiting for the rings to be whole (D599).
     locates: List<LocateAsk> = List<LocateAsk>()
     // The chunks read for `STRUCTURE_STARTS` waiting for their starts (CAL-526).
-    protos: List<ProtoWork> = List<ProtoWork>()
+    protos: Deque<ProtoWork> = Deque<ProtoWork>()
     protos_now: List<ProtoNowAsk> = List<ProtoNowAsk>()
+    protos_dirty: bool = false
     // Whether a new world's spawn is to be found, and its search, once its origin's found.
     spawn_wanted: bool = false
     spawn: SpawnFind? = none
@@ -3313,6 +3348,9 @@ impl GenOut {
                 s.stage_nanos[stage] += nanos
                 s.stages_changed = true
                 if epoch == s.epoch {
+                    if stage == 1 {
+                        s.protos_dirty = true
+                    }
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
@@ -3357,7 +3395,8 @@ impl GenOut {
                     sched.want_starts(w.pos.x, w.pos.z)
                     s.sched = some(sched)
                 }
-                s.protos.push(w)
+                s.protos.push_last(w)
+                s.protos_dirty = true
             },
             GenIn.ProtoNow(w) => {
                 if let g = s.sched.take() {
@@ -3366,6 +3405,7 @@ impl GenOut {
                     s.sched = some(sched)
                 }
                 s.protos_now.push(w)
+                s.protos_dirty = true
             },
             GenIn.Written(keys, lines) => {
                 for e in lines {
@@ -3555,8 +3595,8 @@ impl GenOut {
                 any = true
             }
             // Nothing makes starts, so a chunk read for them has none (CAL-526).
-            while not s.protos.is_empty() {
-                var w = s.protos.remove(0)
+            while let taken = s.protos.pop_first() {
+                var w = taken
                 w.proto.started = true
                 self.hand_back_proto(mut s, w)
                 any = true
@@ -3629,40 +3669,43 @@ impl GenOut {
         }
         // The chunks read for `STRUCTURE_STARTS` whose starts are made go back, each kept to be
         // saved at `minecraft:structure_starts` as the scheduler lets go of it (CAL-526).
-        if not s.protos.is_empty() {
-            var waiting = List<ProtoWork>()
-            while not s.protos.is_empty() {
-                var w = s.protos.remove(0)
-                match sched.starts_tag(w.pos.x, w.pos.z, true) {
-                    some(t) => {
-                        w.proto.starts = starts_of(t)
-                        w.proto.started = true
-                        self.hand_back_proto(mut s, w)
-                        progressed = true
-                    },
-                    none => waiting.push(w),
+        if s.protos_dirty {
+            s.protos_dirty = false
+            if not s.protos.is_empty() {
+                var waiting = Deque<ProtoWork>()
+                while let taken = s.protos.pop_first() {
+                    var w = taken
+                    match sched.starts_tag(w.pos.x, w.pos.z, true) {
+                        some(t) => {
+                            w.proto.starts = starts_of(t)
+                            w.proto.started = true
+                            self.hand_back_proto(mut s, w)
+                            progressed = true
+                        },
+                        none => waiting.push_last(w),
+                    }
                 }
+                s.protos = waiting
             }
-            s.protos = waiting
-        }
-        if not s.protos_now.is_empty() {
-            var waiting = List<ProtoNowAsk>()
-            while not s.protos_now.is_empty() {
-                let w = s.protos_now.remove(0)
-                match sched.starts_tag(w.pos.x, w.pos.z, true) {
-                    some(t) => {
-                        let ProtoNowAsk { proto: given, reply: back, .. } = w
-                        var p = given
-                        p.starts = starts_of(t)
-                        p.started = true
-                        var reply = back
-                        reply.send(p)
-                        progressed = true
-                    },
-                    none => waiting.push(w),
+            if not s.protos_now.is_empty() {
+                var waiting = List<ProtoNowAsk>()
+                while not s.protos_now.is_empty() {
+                    let w = s.protos_now.remove(0)
+                    match sched.starts_tag(w.pos.x, w.pos.z, true) {
+                        some(t) => {
+                            let ProtoNowAsk { proto: given, reply: back, .. } = w
+                            var p = given
+                            p.starts = starts_of(t)
+                            p.started = true
+                            var reply = back
+                            reply.send(p)
+                            progressed = true
+                        },
+                        none => waiting.push(w),
+                    }
                 }
+                s.protos_now = waiting
             }
-            s.protos_now = waiting
         }
         // The looks at what's saved the scheduler asks for go first, as what they find makes
         // jobs ready (D334).
@@ -3686,7 +3729,7 @@ impl GenOut {
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
             let batch = if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1 }
-            while s.tasks_out < s.workers * 2 and not s.renew_due and not s.closing {
+            while s.tasks_out < s.workers * 3 and not s.renew_due and not s.closing {
                 let job = sched.next() else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
@@ -4109,11 +4152,14 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
         }
     }
     // The starts still waited for (CAL-526).
-    for w in s.protos {
-        fresh.want_starts(w.pos.x, w.pos.z)
+    for i in 0..s.protos.len() {
+        fresh.want_starts(s.protos[i].pos.x, s.protos[i].pos.z)
     }
     for w in s.protos_now {
         fresh.want_starts(w.pos.x, w.pos.z)
+    }
+    if not s.protos.is_empty() or not s.protos_now.is_empty() {
+        s.protos_dirty = true
     }
     return fresh
 }
@@ -4684,6 +4730,11 @@ impl ChunkJobs {
     /// How many chunk workers have started.
     pub fn threads(self) -> usize {
         return self.started
+    }
+
+    /// How many worldgen worker threads this dimension runs, or 0 if it has no generator.
+    pub fn gen_worker_count(self) -> usize {
+        return if self.to_gen != none { self.gen_workers } else { 0 }
     }
 
     /// Has the IO thread, if it's started, write every chunk it's been handed and close the

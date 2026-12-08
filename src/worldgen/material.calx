@@ -14,8 +14,8 @@ import pack.data.{Data}
 import random.any.{AnyPositional, AnyRandom}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import world.block_flags.{FLUID}
-import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+import world.block_flags.{AIR, FLUID}
+import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG, heightmap_mask}
 import world.states.{StateCodec}
 import worldgen.biome_manager.{BlockBiomes}
 import worldgen.biome_source.{holder_set}
@@ -25,7 +25,7 @@ import worldgen.interval.{Thrown}
 import worldgen.noise.{Layer, Stack, Volume}
 import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
-import worldgen.sampler.{Context, Program, fill, sample, volume, zeros}
+import worldgen.sampler.{Context, Program, fill, ore_may_be_positive, sample, volume}
 import worldgen.temperature.{Temperatures}
 import worldgen.terrain.{Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, update}
 
@@ -541,6 +541,7 @@ struct OreBuffers {
     richness: usize
     gap: usize
     density_values: List<f32>
+    any_positive: bool = true
 }
 
 /// A rule compiled for a chunk: the volume its prefilled densities cover, the preliminary
@@ -576,14 +577,32 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
             // it's read, the same value (D237). Its first point is worked out here, so what the
             // prefill throws is thrown where vanilla throws it.
             let ds = try functions.sampler(rules.ores[k].density)
-            var dv = try zeros(c.narrowed.size())
-            try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
+            var any_pos = false
+            var dv = List<f32>()
+            if try ore_may_be_positive(functions.program, mut ctx, ds, c.narrowed) {
+                let sz = c.narrowed.size()
+                if sz < 0 {
+                    fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
+                }
+                dv = ctx.take_f32(usize.wrap(sz))
+                try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
+                for vi in 0..dv.len() {
+                    if dv[vi] > 0.0f32 {
+                        any_pos = true
+                        break
+                    }
+                }
+                if not any_pos {
+                    ctx.put_f32(dv)
+                    dv = List<f32>()
+                }
+            }
             let rs = try functions.sampler(rules.ores[k].richness)
             if c.narrowed.size() > 0 {
                 _ = try sample(functions.program, mut ctx, rs, c.narrowed.block_x(0), c.narrowed.block_y(0), c.narrowed.block_z(0))
             }
             let gs = try functions.sampler(rules.ores[k].gap)
-            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: dv }
+            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: dv, any_positive: any_pos }
         },
         _ => {},
     }
@@ -621,10 +640,17 @@ struct Cursor {
     xz: i64 = 0
     secondary_at: i64 = -1
     secondary: f64 = 0.0
+    secondary_hits: u8 = 0
+    secondary_grid: List<f32> = List<f32>()
     min_at: i64 = -1
     min_surface: i32 = 0
+    in_chunk: bool = false
+    chunk_x: i32 = 0
+    chunk_z: i32 = 0
     noise2_at: List<i64>
     noise2: List<f64>
+    noise2_hits: List<u8>
+    noise2_grids: List<List<f32>>
     /// Each 3D noise's value at the column's blocks, from its lowest, and the update each was
     /// worked out at, sampled where a condition first asks for it (D299).
     noise3: List<List<f32>> = List<List<f32>>()
@@ -691,12 +717,32 @@ impl Cursor {
         self.gz = gz
         self.depth = surface_depth(mat, bx, bz)
     }
+
+    fn update_xz_depth(mut self, bx: i32, bz: i32, gx: i32, gz: i32, depth: i32) {
+        self.xz += 1
+        self.bx = bx
+        self.bz = bz
+        self.gx = gx
+        self.gz = gz
+        self.depth = depth
+    }
 }
 
 /// `getSurfaceSecondary`.
 fn secondary(mat: Materials, cur: mut Cursor) -> f64 {
     if cur.secondary_at != cur.xz {
-        cur.secondary = f64(mat.secondary.get(f64(cur.bx), 0.0, f64(cur.bz)))
+        if not cur.secondary_grid.is_empty() {
+            let idx = usize.wrap((cur.bx - cur.chunk_x) * 16 + (cur.bz - cur.chunk_z))
+            cur.secondary = f64(cur.secondary_grid[idx])
+        } else if cur.in_chunk and cur.secondary_hits >= 1u8 {
+            cur.secondary_grid = [0.0f32; 256]
+            mat.secondary.eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut cur.secondary_grid)
+            let idx = usize.wrap((cur.bx - cur.chunk_x) * 16 + (cur.bz - cur.chunk_z))
+            cur.secondary = f64(cur.secondary_grid[idx])
+        } else {
+            cur.secondary = f64(mat.secondary.get(f64(cur.bx), 0.0, f64(cur.bz)))
+            cur.secondary_hits = 1u8
+        }
         cur.secondary_at = cur.xz
     }
     return cur.secondary
@@ -716,7 +762,11 @@ fn min_surface(c: Compiled, p: Program, cur: mut Cursor, ctx: mut Context) -> i3
     var level: f32 = 0.0
     if index != -1 {
         if not cur.preliminary_filled {
-            var buffer = try zeros(c.preliminary_volume.size())
+            let sz = c.preliminary_volume.size()
+            if sz < 0 {
+                fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
+            }
+            var buffer = ctx.take_f32(usize.wrap(sz))
             try fill(p, mut ctx, c.preliminary, mut buffer, c.preliminary_volume)
             cur.preliminary = buffer
             cur.preliminary_filled = true
@@ -733,7 +783,19 @@ fn min_surface(c: Compiled, p: Program, cur: mut Cursor, ctx: mut Context) -> i3
 /// `getNoiseSampler`: the noise at the column.
 fn noise_value(rules: Rules, cur: mut Cursor, n: usize) -> f64 {
     if cur.noise2_at[n] != cur.xz {
-        cur.noise2[n] = f64(rules.stacks[n].get(f64(cur.bx), 0.0, f64(cur.bz)))
+        if not cur.noise2_grids[n].is_empty() {
+            let idx = usize.wrap((cur.bx - cur.chunk_x) * 16 + (cur.bz - cur.chunk_z))
+            cur.noise2[n] = f64(cur.noise2_grids[n][idx])
+        } else if cur.in_chunk and cur.noise2_hits[n] >= 1u8 {
+            var g: List<f32> = [0.0f32; 256]
+            rules.stacks[n].eval_grid_16x16_2d(cur.chunk_x, cur.chunk_z, mut g)
+            let idx = usize.wrap((cur.bx - cur.chunk_x) * 16 + (cur.bz - cur.chunk_z))
+            cur.noise2[n] = f64(g[idx])
+            cur.noise2_grids[n] = g
+        } else {
+            cur.noise2[n] = f64(rules.stacks[n].get(f64(cur.bx), 0.0, f64(cur.bz)))
+            cur.noise2_hits[n] = 1u8
+        }
         cur.noise2_at[n] = cur.xz
     }
     return cur.noise2[n]
@@ -794,6 +856,7 @@ struct Runs {
     biomes: List<i32>
     asked: bool = false
     holds: List<bool>
+    span_pool: List<List<Span>> = List<List<Span>>()
 }
 
 /// A part of the stretch `run`, from `top` down to `bottom`.
@@ -831,13 +894,30 @@ impl Runs {
         self.water.push(water)
     }
 
-    /// Every stretch, whole.
-    fn spans(self) -> List<Span> {
-        var all = List<Span>()
+    /// Every stretch, whole, using a pooled span buffer.
+    fn spans(mut self) -> List<Span> {
+        var all = self.take_spans()
         for r in 0..self.top.len() {
             all.push(Span { run: u32.wrap(r), top: self.top[r], bottom: self.bottom[r] })
         }
         return all
+    }
+
+    fn take_spans(mut self) -> List<Span> {
+        match self.span_pool.pop() {
+            some(s) => {
+                var out = s
+                out.clear()
+                return out
+            },
+            none => return List<Span>(),
+        }
+    }
+
+    fn put_spans(mut self, s: own List<Span>) {
+        if self.span_pool.len() < 32 {
+            self.span_pool.push(s)
+        }
     }
 }
 
@@ -931,10 +1011,12 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     y -= 1
                 }
             }
-            return List<Span>()
+            var empty = spans
+            empty.clear()
+            return empty
         },
         Rule.Bands => {
-            var rest = List<Span>()
+            var rest = col.take_spans()
             for s in spans {
                 var y = s.top
                 while y >= s.bottom {
@@ -943,6 +1025,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                 }
                 unmade(col, s, mut rest)
             }
+            col.put_spans(spans)
             return rest
         },
         Rule.Sequence(list) => {
@@ -967,27 +1050,42 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
             if all == ALL_HOLD {
                 return try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, spans)
             }
-            var holding = List<Span>()
-            var failing = List<Span>()
+            var holding = col.take_spans()
+            var failing = col.take_spans()
             try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
+            col.put_spans(spans)
             if holding.is_empty() {
+                col.put_spans(holding)
                 return failing
             }
             let rest = try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, holding)
             for s in rest {
                 failing.push(s)
             }
+            col.put_spans(rest)
             return failing
         },
         Rule.Ore(k) => {
-            // Where the block's prefilled density is at most 0 the vein gives nothing, so only
-            // the blocks above 0 are worked out.
+            // Where no block of the chunk's narrowed volume has a positive vein density, no block
+            // inside `narrowed` can place ore.
             let nv = c.narrowed
             let rx = cur.bx - nv.min_x
             let rz = cur.bz - nv.min_z
             let flat = nv.step_x == 1 and nv.step_y == 1 and nv.step_z == 1 and rx >= 0 and rz >= 0 and rx < nv.size_x and rz < nv.size_z
+            if not c.ores[k].any_positive and flat {
+                var all_in = true
+                for s in spans {
+                    if s.bottom < nv.min_y or s.top >= nv.min_y + nv.size_y {
+                        all_in = false
+                        break
+                    }
+                }
+                if all_in {
+                    return spans
+                }
+            }
             let first = if flat { nv.index(rx, 0, rz) } else { 0 }
-            var rest = List<Span>()
+            var rest = col.take_spans()
             for s in spans {
                 var any = false
                 var y = s.top
@@ -999,6 +1097,10 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                         var ry = y - nv.min_y
                         if ry >= 0 and ry < nv.size_y {
                             let stop = s.bottom.max(nv.min_y) - nv.min_y
+                            if not c.ores[k].any_positive {
+                                y = nv.min_y + stop - 1
+                                continue
+                            }
                             ry = last_positive(c.ores[k].density_values, first, ry, stop)
                             y = nv.min_y + ry
                             if ry < stop {
@@ -1019,6 +1121,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     rest.push(s)
                 }
             }
+            col.put_spans(spans)
             return rest
         },
     }
@@ -1066,7 +1169,7 @@ const NOTHING: usize = 0xFFFFFFFF
 /// sequence becomes part of it, ending at a block it always gives. What's left is the same rule
 /// for the chunk's blocks, the conditions it keeps worked out where they were, so each block is
 /// given what it was; the columns walk less of it (D303).
-fn prune<B: BlockBiomes>(rules: Rules, biomes: mut B, cur: mut Cursor, tree: mut List<Rule>, i: usize) -> usize ! Thrown {
+fn prune<B: BlockBiomes>(rules: Rules, c: Compiled, all_in_narrowed: bool, biomes: mut B, cur: mut Cursor, tree: mut List<Rule>, i: usize) -> usize ! Thrown {
     match rules.rules[i] {
         Rule.Block(state) => {
             tree.push(Rule.Block(state))
@@ -1077,13 +1180,16 @@ fn prune<B: BlockBiomes>(rules: Rules, biomes: mut B, cur: mut Cursor, tree: mut
             return tree.len() - 1
         },
         Rule.Ore(k) => {
+            if all_in_narrowed and not c.ores[k].any_positive {
+                return NOTHING
+            }
             tree.push(Rule.Ore(k))
             return tree.len() - 1
         },
         Rule.Sequence(list) => {
             var kept = List<usize>()
             for r in list {
-                let at = try prune(rules, mut biomes, mut cur, mut tree, r)
+                let at = try prune(rules, c, all_in_narrowed, mut biomes, mut cur, mut tree, r)
                 if at == NOTHING {
                     continue
                 }
@@ -1118,7 +1224,7 @@ fn prune<B: BlockBiomes>(rules: Rules, biomes: mut B, cur: mut Cursor, tree: mut
             if verdict == NONE_HOLD {
                 return NOTHING
             }
-            var then_at = try prune(rules, mut biomes, mut cur, mut tree, then_run)
+            var then_at = try prune(rules, c, all_in_narrowed, mut biomes, mut cur, mut tree, then_run)
             if verdict == ALL_HOLD {
                 return then_at
             }
@@ -1401,11 +1507,19 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
     let preliminary = try volume(16, 1, 16, cx << 4, 0, cz << 4, 1, 1, 1)
     let c = try compile(mut functions, mat, rules, mut ctx, narrowed, preliminary)
     var cur = cursor(rules)
+    cur.in_chunk = true
+    cur.chunk_x = cx << 4
+    cur.chunk_z = cz << 4
     var col = Runs.new(level_min, f.height)
     // The rule as the chunk's biomes leave it, made at the first column with blocks to give.
     var tree = List<Rule>()
     var root = NOTHING
     var pruned = false
+    let all_in_narrowed = level_min >= c.narrowed.min_y and max_block_y < c.narrowed.min_y + c.narrowed.size_y
+    // Batch-evaluate the 16x16 2D surface-depth noise once for the whole chunk.
+    var depth_noise: List<f32> = [0.0f32; 256]
+    mat.surface.eval_grid_16x16_2d(cx << 4, cz << 4, mut depth_noise)
+    let f_top = level_min + f.height
     for x in 0..16 {
         for z in 0..16 {
             let bx = (cx << 4) + x
@@ -1419,7 +1533,9 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             let height = f.world_surface[column]
             let gx = f.world_surface[usize.wrap((x + 1).min(15) + z * 16)] - f.world_surface[usize.wrap((x - 1).max(0) + z * 16)]
             let gz = f.world_surface[usize.wrap(x + (z + 1).min(15) * 16)] - f.world_surface[usize.wrap(x + (z - 1).max(0) * 16)]
-            cur.update_xz(mat, bx, bz, gx, gz)
+            var dr = mat.noise_random.at(bx, 0, bz)
+            let d = i32.saturate(f64(depth_noise[usize.wrap(x * 16 + z)]) * 2.75 + 3.0 + dr.next_double() * 0.25)
+            cur.update_xz_depth(bx, bz, gx, gz, d)
             // The column's stretches of stone are read before any block is placed, as each
             // block's place is worked out from the blocks as they were.
             col.clear()
@@ -1431,43 +1547,83 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             var top_above = 0
             var top_water = 0
             var y = height
-            while y >= level_min {
-                let old = block_at(f, mat.void_air, x, z, y)
-                if states.is_air(old) {
-                    if top != i32.MIN {
-                        col.add(top, y + 1, top_above, top_water)
-                        top = i32.MIN
+            if y >= f_top {
+                while y >= f_top {
+                    let old = mat.void_air
+                    if states.is_air(old) {
+                        if top != i32.MIN {
+                            col.add(top, y + 1, top_above, top_water)
+                            top = i32.MIN
+                        }
+                        above = 0
+                        water = i32.MIN
+                    } else if states.flags(old) & FLUID != 0 {
+                        if top != i32.MIN {
+                            col.add(top, y + 1, top_above, top_water)
+                            top = i32.MIN
+                        }
+                        if water == i32.MIN {
+                            water = y + 1
+                        }
+                    } else {
+                        above += 1
+                        if top == i32.MIN {
+                            top = y
+                            top_above = above
+                            top_water = water
+                        }
                     }
-                    above = 0
-                    water = i32.MIN
-                } else if states.flags(old) & FLUID != 0 {
-                    if top != i32.MIN {
-                        col.add(top, y + 1, top_above, top_water)
-                        top = i32.MIN
-                    }
-                    if water == i32.MIN {
-                        water = y + 1
-                    }
-                } else {
-                    above += 1
-                    if top == i32.MIN {
-                        top = y
-                        top_above = above
-                        top_water = water
+                    y -= 1
+                }
+            }
+            if y >= level_min {
+                let col_off = usize.wrap((z << 4) | x)
+                var idx = (usize.wrap(y - level_min) << 8) | col_off
+                unsafe {
+                    let sp = f.states.as_ptr()
+                    let ep = states.entries_ptr()
+                    while y >= level_min {
+                        let st = usize(sp.add(idx).read())
+                        let flags = ep.add(st).read()
+                        if (flags & AIR) != 0 {
+                            if top != i32.MIN {
+                                col.add(top, y + 1, top_above, top_water)
+                                top = i32.MIN
+                            }
+                            above = 0
+                            water = i32.MIN
+                        } else if (flags & FLUID) != 0 {
+                            if top != i32.MIN {
+                                col.add(top, y + 1, top_above, top_water)
+                                top = i32.MIN
+                            }
+                            if water == i32.MIN {
+                                water = y + 1
+                            }
+                        } else {
+                            above += 1
+                            if top == i32.MIN {
+                                top = y
+                                top_above = above
+                                top_water = water
+                            }
+                        }
+                        y -= 1
+                        idx = idx.wrapping_sub(256usize)
                     }
                 }
-                y -= 1
             }
             if top != i32.MIN {
                 col.add(top, level_min, top_above, top_water)
             }
             if not pruned and not col.top.is_empty() {
-                root = try prune(rules, mut biomes, mut cur, mut tree, rules.root)
+                root = try prune(rules, c, all_in_narrowed, mut biomes, mut cur, mut tree, rules.root)
                 pruned = true
             }
             if root != NOTHING and not col.top.is_empty() {
                 let all = col.spans()
-                _ = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
+                let leftover = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
+                col.put_spans(leftover)
                 for r in 0..col.top.len() {
                     var at_y = col.top[r]
                     while at_y >= col.bottom[r] {
@@ -1487,6 +1643,15 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             }
         }
     }
+    if cur.preliminary_filled {
+        ctx.put_f32(cur.preliminary)
+    }
+    var compiled_out = c
+    while let ob = compiled_out.ores.pop() {
+        if not ob.density_values.is_empty() {
+            ctx.put_f32(ob.density_values)
+        }
+    }
 }
 
 /// The rule compiled over `narrowed`, the volume its ore veins prefill, with the preliminary
@@ -1498,7 +1663,22 @@ fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Cont
     }
     var seen: List<bool> = [false; rules.rules.len()]
     var seen_conditions: List<bool> = [false; rules.conditions.len()]
-    try compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root)
+    let prev_whole = ctx.whole
+    let prev_zero = ctx.exact_zero_sign
+    if narrowed.size_x == 16 and narrowed.size_z == 16 {
+        ctx.whole = some(narrowed)
+        ctx.exact_zero_sign = false
+    }
+    var err_out: Thrown? = none
+    match compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root) {
+        ok => {},
+        err(t) => err_out = some(t),
+    }
+    ctx.whole = prev_whole
+    ctx.exact_zero_sign = prev_zero
+    if let t = err_out {
+        fail t
+    }
     match functions.sampler(mat.preliminary) {
         ok(s) => c.preliminary = s,
         err(thrown) => c.preliminary_thrown = some(thrown),
@@ -1509,9 +1689,16 @@ fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Cont
 /// A new context's cursor, with nothing worked out yet.
 fn cursor(rules: Rules) -> Cursor {
     let noises = rules.stacks.len()
+    var grids = List<List<f32>>()
+    grids.reserve(noises)
+    for _ in 0..noises {
+        grids.push(List<f32>())
+    }
     return Cursor {
         noise2_at: [-1; noises],
         noise2: [0.0; noises],
+        noise2_hits: [0u8; noises],
+        noise2_grids: grids,
     }
 }
 
@@ -1573,10 +1760,29 @@ pub fn place(f: mut Filled, states: BlockStates, x: i32, z: i32, y: i32, state: 
     if y < f.min_y or y >= f.min_y + f.height {
         return
     }
-    let column = usize.wrap(x + z * 16)
     f.states[usize.wrap(((y - f.min_y) << 8) | (z << 4) | x)] = u16.wrap(state)
-    update(mut f.ocean_floor, f.states, states, OCEAN_FLOOR_WG, column, x, z, y, state, f.min_y)
-    update(mut f.world_surface, f.states, states, WORLD_SURFACE_WG, column, x, z, y, state, f.min_y)
+    let column = usize.wrap(x + z * 16)
+    let of_first = f.ocean_floor[column]
+    let ws_first = f.world_surface[column]
+    if y >= of_first - 1 or y >= ws_first - 1 {
+        let entry = states.entry(state)
+        let m_of = heightmap_mask(OCEAN_FLOOR_WG)
+        let m_ws = heightmap_mask(WORLD_SURFACE_WG)
+        if y >= of_first {
+            if (entry & m_of) != 0 {
+                f.ocean_floor[column] = y + 1
+            }
+        } else if y == of_first - 1 and (entry & m_of) == 0 {
+            update(mut f.ocean_floor, f.states, states, OCEAN_FLOOR_WG, column, x, z, y, state, f.min_y)
+        }
+        if y >= ws_first {
+            if (entry & m_ws) != 0 {
+                f.world_surface[column] = y + 1
+            }
+        } else if y == ws_first - 1 and (entry & m_ws) == 0 {
+            update(mut f.world_surface, f.states, states, WORLD_SURFACE_WG, column, x, z, y, state, f.min_y)
+        }
+    }
 }
 
 /// `markPosForPostProcessing`: inside the world, the block marked, by its section.
