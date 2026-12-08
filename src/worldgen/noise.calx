@@ -291,6 +291,188 @@ impl Lattice {
             unsafe {
                 let bp_base = buffer.as_mut_ptr()
                 let mp_base = mask.as_ptr()
+                if nruns == ny and nx * ny <= 512 {
+                    // Hoist all `nx * ny` XY-permutes out of the Z loop (5x fewer permutes for 5xNy x5 grids).
+                    var xy00_t: [u8; 512] = [0u8; 512]
+                    var xy01_t: [u8; 512] = [0u8; 512]
+                    var xy10_t: [u8; 512] = [0u8; 512]
+                    var xy11_t: [u8; 512] = [0u8; 512]
+                    for ix in 0..nx {
+                        let x0 = x_p0[ix]
+                        let x1 = x_p1[ix]
+                        let xbase = ix * ny
+                        for iy in 0..ny {
+                            let fy = cells[iy]
+                            xy00_t[xbase + iy] = u8.wrap(self.permute(x0 + fy))
+                            xy01_t[xbase + iy] = u8.wrap(self.permute(x0 + fy + 1))
+                            xy10_t[xbase + iy] = u8.wrap(self.permute(x1 + fy))
+                            xy11_t[xbase + iy] = u8.wrap(self.permute(x1 + fy + 1))
+                        }
+                    }
+                    var d00: [f32; 16] = [0.0f32; 16]
+                    var d10: [f32; 16] = [0.0f32; 16]
+                    var d01: [f32; 16] = [0.0f32; 16]
+                    var d11: [f32; 16] = [0.0f32; 16]
+                    for iz in 0..v.size_z {
+                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let fz = floor(z)
+                        let rz = f32.nearest(z - f64(fz))
+                        let rz1 = rz - 1.0f32
+                        let az = smoothstep(rz)
+                        for ix in 0..nx {
+                            let rx = x_rx[ix]
+                            let rx1 = rx - 1.0f32
+                            let ax = x_ax[ix]
+                            for g in 0..16usize {
+                                let gx = GRAD_X[g]
+                                let gz = GRAD_Z[g]
+                                d00[g] = gx * rx + gz * rz
+                                d10[g] = gx * rx1 + gz * rz
+                                d01[g] = gx * rx + gz * rz1
+                                d11[g] = gx * rx1 + gz * rz1
+                            }
+                            let xbase = ix * ny
+                            let bp = bp_base.add(index)
+                            if not masked {
+                                var iy: usize = 0
+                                while iy + 8 <= ny {
+                                    var c000: [f32; 8] = [0.0f32; 8]
+                                    var c100: [f32; 8] = [0.0f32; 8]
+                                    var c010: [f32; 8] = [0.0f32; 8]
+                                    var c110: [f32; 8] = [0.0f32; 8]
+                                    var c001: [f32; 8] = [0.0f32; 8]
+                                    var c101: [f32; 8] = [0.0f32; 8]
+                                    var c011: [f32; 8] = [0.0f32; 8]
+                                    var c111: [f32; 8] = [0.0f32; 8]
+                                    var y000: [f32; 8] = [0.0f32; 8]
+                                    var y100: [f32; 8] = [0.0f32; 8]
+                                    var y010: [f32; 8] = [0.0f32; 8]
+                                    var y110: [f32; 8] = [0.0f32; 8]
+                                    var y001: [f32; 8] = [0.0f32; 8]
+                                    var y101: [f32; 8] = [0.0f32; 8]
+                                    var y011: [f32; 8] = [0.0f32; 8]
+                                    var y111: [f32; 8] = [0.0f32; 8]
+                                    for k in 0..8usize {
+                                        let m = xbase + iy + k
+                                        let xy00 = i32(xy00_t[m])
+                                        let xy01 = i32(xy01_t[m])
+                                        let xy10 = i32(xy10_t[m])
+                                        let xy11 = i32(xy11_t[m])
+                                        let g000 = self.grad(xy00 + fz)
+                                        let g100 = self.grad(xy10 + fz)
+                                        let g010 = self.grad(xy01 + fz)
+                                        let g110 = self.grad(xy11 + fz)
+                                        let g001 = self.grad(xy00 + fz + 1)
+                                        let g101 = self.grad(xy10 + fz + 1)
+                                        let g011 = self.grad(xy01 + fz + 1)
+                                        let g111 = self.grad(xy11 + fz + 1)
+                                        c000[k] = d00[g000]
+                                        c100[k] = d10[g100]
+                                        c010[k] = d00[g010]
+                                        c110[k] = d10[g110]
+                                        c001[k] = d01[g001]
+                                        c101[k] = d11[g101]
+                                        c011[k] = d01[g011]
+                                        c111[k] = d11[g111]
+                                        y000[k] = GRAD_Y[g000]
+                                        y100[k] = GRAD_Y[g100]
+                                        y010[k] = GRAD_Y[g010]
+                                        y110[k] = GRAD_Y[g110]
+                                        y001[k] = GRAD_Y[g001]
+                                        y101[k] = GRAD_Y[g101]
+                                        y011[k] = GRAD_Y[g011]
+                                        y111[k] = GRAD_Y[g111]
+                                    }
+                                    for k in 0..8usize {
+                                        let ry = fractions[iy + k]
+                                        let ry1 = ry - 1.0f32
+                                        let value = lerp3(
+                                            ax, steps[iy + k], az,
+                                            c000[k] + y000[k] * ry,
+                                            c100[k] + y100[k] * ry,
+                                            c010[k] + y010[k] * ry1,
+                                            c110[k] + y110[k] * ry1,
+                                            c001[k] + y001[k] * ry,
+                                            c101[k] + y101[k] * ry,
+                                            c011[k] + y011[k] * ry1,
+                                            c111[k] + y111[k] * ry1,
+                                        )
+                                        let q = bp.add(iy + k)
+                                        q.write(q.read() + amplitude * value)
+                                    }
+                                    iy += 8
+                                }
+                                while iy < ny {
+                                    let m = xbase + iy
+                                    let xy00 = i32(xy00_t[m])
+                                    let xy01 = i32(xy01_t[m])
+                                    let xy10 = i32(xy10_t[m])
+                                    let xy11 = i32(xy11_t[m])
+                                    let g000 = self.grad(xy00 + fz)
+                                    let g100 = self.grad(xy10 + fz)
+                                    let g010 = self.grad(xy01 + fz)
+                                    let g110 = self.grad(xy11 + fz)
+                                    let g001 = self.grad(xy00 + fz + 1)
+                                    let g101 = self.grad(xy10 + fz + 1)
+                                    let g011 = self.grad(xy01 + fz + 1)
+                                    let g111 = self.grad(xy11 + fz + 1)
+                                    let ry = fractions[iy]
+                                    let ry1 = ry - 1.0f32
+                                    let value = lerp3(
+                                        ax, steps[iy], az,
+                                        d00[g000] + GRAD_Y[g000] * ry,
+                                        d10[g100] + GRAD_Y[g100] * ry,
+                                        d00[g010] + GRAD_Y[g010] * ry1,
+                                        d10[g110] + GRAD_Y[g110] * ry1,
+                                        d01[g001] + GRAD_Y[g001] * ry,
+                                        d11[g101] + GRAD_Y[g101] * ry,
+                                        d01[g011] + GRAD_Y[g011] * ry1,
+                                        d11[g111] + GRAD_Y[g111] * ry1,
+                                    )
+                                    let q = bp.add(iy)
+                                    q.write(q.read() + amplitude * value)
+                                    iy += 1
+                                }
+                            } else {
+                                for iy in 0..ny {
+                                    if mp_base.add(index + iy).read() == 0u8 {
+                                        continue
+                                    }
+                                    let m = xbase + iy
+                                    let xy00 = i32(xy00_t[m])
+                                    let xy01 = i32(xy01_t[m])
+                                    let xy10 = i32(xy10_t[m])
+                                    let xy11 = i32(xy11_t[m])
+                                    let g000 = self.grad(xy00 + fz)
+                                    let g100 = self.grad(xy10 + fz)
+                                    let g010 = self.grad(xy01 + fz)
+                                    let g110 = self.grad(xy11 + fz)
+                                    let g001 = self.grad(xy00 + fz + 1)
+                                    let g101 = self.grad(xy10 + fz + 1)
+                                    let g011 = self.grad(xy01 + fz + 1)
+                                    let g111 = self.grad(xy11 + fz + 1)
+                                    let ry = fractions[iy]
+                                    let ry1 = ry - 1.0f32
+                                    let value = lerp3(
+                                        ax, steps[iy], az,
+                                        d00[g000] + GRAD_Y[g000] * ry,
+                                        d10[g100] + GRAD_Y[g100] * ry,
+                                        d00[g010] + GRAD_Y[g010] * ry1,
+                                        d10[g110] + GRAD_Y[g110] * ry1,
+                                        d01[g001] + GRAD_Y[g001] * ry,
+                                        d11[g101] + GRAD_Y[g101] * ry,
+                                        d01[g011] + GRAD_Y[g011] * ry1,
+                                        d11[g111] + GRAD_Y[g111] * ry1,
+                                    )
+                                    let q = bp.add(iy)
+                                    q.write(q.read() + amplitude * value)
+                                }
+                            }
+                            index += ny
+                        }
+                    }
+                    return
+                }
                 if nruns == ny {
                     for iz in 0..v.size_z {
                         let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z

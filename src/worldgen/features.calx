@@ -1437,7 +1437,7 @@ impl Decorating {
         var has_extra = false
         var last_b = -1
         for c in 0..r.zoom.chunks.len() {
-            for b in r.zoom.chunks[c] {
+            for b in r.zoom.chunks[c].value {
                 if b == last_b {
                     continue
                 }
@@ -1953,6 +1953,43 @@ fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<
     let z_start = oz - ceil_f32(spread) - max_radius
     let size_xz = 2 * (ceil_f32(spread) + max_radius)
     let size_y = 2 * (2 + max_radius)
+    let x_end = x_start + size_xz
+    let z_end = z_start + size_xz
+    let reach = r.chunk_reach
+    let x_lo_chunk = r.cx - reach
+    let x_hi_chunk = r.cx + reach
+    let z_lo_chunk = r.cz - reach
+    let z_hi_chunk = r.cz + reach
+    if (x_start >> 4) >= x_lo_chunk and (x_end >> 4) <= x_hi_chunk and (z_start >> 4) >= z_lo_chunk and (z_end >> 4) <= z_hi_chunk {
+        let stride = 2 * reach + 1
+        var xp = x_start
+        while xp <= x_end {
+            let cx = xp >> 4
+            let cx_off = cx - x_lo_chunk
+            let xp_chunk_end = (((cx + 1) << 4) - 1).min(x_end)
+            var zp = z_start
+            while zp <= z_end {
+                let cz = zp >> 4
+                let cz_off = cz - z_lo_chunk
+                let zp_chunk_end = (((cz + 1) << 4) - 1).min(z_end)
+                let cu = usize.wrap(cz_off * stride + cx_off)
+                r.chunks[cu].floor_wg_read = true
+                if y_start <= r.chunks[cu].max_ocean_floor {
+                    for x2 in xp..xp_chunk_end + 1 {
+                        let xl = x2 & 15
+                        for z2 in zp..zp_chunk_end + 1 {
+                            if y_start <= r.chunks[cu].filled.ocean_floor[usize.wrap(xl + ((z2 & 15) << 4))] {
+                                return try ore_vein(g, mut r, mut rand, targets, size, discard, x0, x1, z0, z1, y0, y1, x_start, y_start, z_start, size_xz, size_y)
+                            }
+                        }
+                    }
+                }
+                zp = zp_chunk_end + 1
+            }
+            xp = xp_chunk_end + 1
+        }
+        return false
+    }
     for xp in x_start..x_start + size_xz + 1 {
         for zp in z_start..z_start + size_xz + 1 {
             if y_start <= try r.get_height(f, OCEAN_FLOOR_WG, xp, zp) {
@@ -2031,7 +2068,10 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
     }
     var all_pure = true
     var any_plain_air = false
+    var any_air_target = false
     let plain_air = f.ids.air_state
+    let cave_air = if let cb = f.block_named(String("minecraft:cave_air")) { f.default_state(cb) } else { plain_air }
+    let void_air = f.ids.void_air_state
     for t in targets {
         if not is_pure_ore_rule(t.rule) {
             all_pure = false
@@ -2039,6 +2079,10 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
         }
         if test_pure_ore_rule(f, t.rule, plain_air) {
             any_plain_air = true
+            any_air_target = true
+        }
+        if test_pure_ore_rule(f, t.rule, cave_air) or test_pure_ore_rule(f, t.rule, void_air) {
+            any_air_target = true
         }
     }
     var last_state = u32.MAX
@@ -2083,144 +2127,157 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
         while tested.len() < need_words {
             tested.push(0u64)
         }
-        for x in x_min..x_max + 1 {
-            let xd = (f64(x) + 0.5 - xx) / radius
-            let x_square = xd * xd
-            if not (x_square < 1.0) {
-                continue
-            }
-            let cx_off = (x >> 4) - r.cx
-            if cx_off < -reach or cx_off > reach {
-                continue
-            }
-            let x_local = usize.wrap(x & 15)
-            let x_inner = x_local >= 1 and x_local <= 14
-            for y in y_min..y_max + 1 {
-                let xy = x_square + y_squares[usize.wrap(y - y_min)]
-                if not (xy < 1.0) or y < min_y or y > max_y {
+        let no_wrap = (x_max - x_start) < size_xz and (y_max - y_start) < size_y
+        unsafe {
+            let tested_ptr = tested.as_mut_ptr()
+            let z_sq_ptr = z_squares.as_ptr()
+            for x in x_min..x_max + 1 {
+                let xd = (f64(x) + 0.5 - xx) / radius
+                let x_square = xd * xd
+                if not (x_square < 1.0) {
                     continue
                 }
-                if r.below_zero_only and (y < -64 or y >= 0) {
+                let cx_off = (x >> 4) - r.cx
+                if cx_off < -reach or cx_off > reach {
                     continue
                 }
-                let y_off = usize.wrap((y - min_y) << 8)
-                let sec = usize.wrap((y - min_y) >> 4)
-                let y_inner = y > min_y and y < max_y
-                let row = x - x_start + (y - y_start) * size_xz
-                var cur_cz = i32.MIN
-                var cur_c: i32 = -1
-                var cur_len: usize = 0
-                var cur_fast_w = false
-                for z in z_min..z_max + 1 {
-                    let bit = usize.wrap(row + (z - z_start) * z_step)
-                    let word_idx = bit >> 6
-                    let bit_mask = 1u64 << u64(bit & 63)
-                    let fresh = unsafe { xy + z_squares.as_ptr().add(usize.wrap(z - z_min)).read() < 1.0 and (tested.as_ptr().add(word_idx).read() & bit_mask) == 0u64 }
-                    if not fresh {
+                let x_local = usize.wrap(x & 15)
+                let x_inner = x_local >= 1 and x_local <= 14
+                for y in y_min..y_max + 1 {
+                    let xy = x_square + y_squares[usize.wrap(y - y_min)]
+                    if not (xy < 1.0) or y < min_y or y > max_y {
                         continue
                     }
-                    unsafe {
-                        let wp = tested.as_mut_ptr().add(word_idx)
-                        wp.write(wp.read() | bit_mask)
+                    if r.below_zero_only and (y < -64 or y >= 0) {
+                        continue
                     }
-                    let cz = z >> 4
-                    if cz != cur_cz {
-                        cur_cz = cz
-                        let cz_off = cz - r.cz
-                        if cz_off < -reach or cz_off > reach {
-                            cur_c = -1
-                        } else {
-                            cur_c = (cz_off + reach) * stride + (cx_off + reach)
-                            let cu = usize.wrap(cur_c)
-                            cur_len = r.chunks[cu].filled.states.len()
-                            cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
+                    let y_off = usize.wrap((y - min_y) << 8)
+                    let sec = usize.wrap((y - min_y) >> 4)
+                    let y_inner = y > min_y and y < max_y
+                    let row = x - x_start + (y - y_start) * size_xz
+                    var cur_cz = i32.MIN
+                    var cur_c: i32 = -1
+                    var cur_len: usize = 0
+                    var cur_fast_w = false
+                    var cur_empty_skip = false
+                    var cur_ptr = r.chunks[0].filled.states.as_mut_ptr()
+                    var z = z_min
+                    while z <= z_max {
+                        let cz = z >> 4
+                        if cz != cur_cz {
+                            cur_cz = cz
+                            let cz_off = cz - r.cz
+                            if cz_off < -reach or cz_off > reach {
+                                cur_c = -1
+                                cur_empty_skip = false
+                            } else {
+                                cur_c = (cz_off + reach) * stride + (cx_off + reach)
+                                let cu = usize.wrap(cur_c)
+                                cur_len = r.chunks[cu].filled.states.len()
+                                cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
+                                cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
+                                cur_empty_skip = no_wrap and all_pure and not any_air_target and r.chunks[cu].non_air[sec] == 0
+                            }
                         }
-                    }
-                    if cur_c < 0 {
-                        continue
-                    }
-                    let cu = usize.wrap(cur_c)
-                    let z_local = usize.wrap(z & 15)
-                    let idx = y_off | (z_local << 4) | x_local
-                    let state = if idx < cur_len {
-                        unsafe { u32(r.chunks[cu].filled.states.as_ptr().add(idx).read()) }
-                    } else {
-                        if all_pure and not any_plain_air {
+                        if cur_c < 0 or cur_empty_skip {
+                            // Skip the rest of this chunk along Z.
+                            z = (cz + 1) << 4
                             continue
                         }
-                        plain_air
-                    }
-                    if all_pure {
-                        if state != last_state {
-                            last_state = state
-                            last_state_air = f.is_air(state)
-                            last_hit = -1
-                            last_multi = false
-                            for k in 0..targets.len() {
-                                if test_pure_ore_rule(f, targets[k].rule, state) {
-                                    if last_hit < 0 {
-                                        last_hit = i32.wrap(k)
-                                        last_target_state = targets[k].state
-                                        last_target_air = f.is_air(last_target_state)
-                                        if discard <= 0.0f32 {
+                        let bit = usize.wrap(row + (z - z_start) * z_step)
+                        let word_idx = bit >> 6
+                        let bit_mask = 1u64 << u64(bit & 63)
+                        let fresh = xy + z_sq_ptr.add(usize.wrap(z - z_min)).read() < 1.0 and (tested_ptr.add(word_idx).read() & bit_mask) == 0u64
+                        if not fresh {
+                            z += 1
+                            continue
+                        }
+                        let wp = tested_ptr.add(word_idx)
+                        wp.write(wp.read() | bit_mask)
+                        let cu = usize.wrap(cur_c)
+                        let z_local = usize.wrap(z & 15)
+                        let idx = y_off | (z_local << 4) | x_local
+                        let state = if idx < cur_len {
+                            u32(cur_ptr.add(idx).read())
+                        } else {
+                            if all_pure and not any_plain_air {
+                                z += 1
+                                continue
+                            }
+                            plain_air
+                        }
+                        if all_pure {
+                            if state != last_state {
+                                last_state = state
+                                last_state_air = f.is_air(state)
+                                last_hit = -1
+                                last_multi = false
+                                for k in 0..targets.len() {
+                                    if test_pure_ore_rule(f, targets[k].rule, state) {
+                                        if last_hit < 0 {
+                                            last_hit = i32.wrap(k)
+                                            last_target_state = targets[k].state
+                                            last_target_air = f.is_air(last_target_state)
+                                            if discard <= 0.0f32 {
+                                                break
+                                            }
+                                        } else {
+                                            last_multi = true
                                             break
                                         }
-                                    } else {
-                                        last_multi = true
-                                        break
                                     }
                                 }
                             }
-                        }
-                        if last_hit < 0 {
-                            continue
-                        }
-                        if not last_multi {
-                            var ok_place = true
-                            if discard > 0.0f32 {
-                                if discard >= 1.0f32 or rand.next_float() < discard {
-                                    if x_inner and y_inner and z_local >= 1 and z_local <= 14 and y_off >= 256 and y_off + 512 <= cur_len {
-                                        unsafe {
-                                            let sp = r.chunks[cu].filled.states.as_ptr()
-                                            if f.is_air(u32(sp.add(idx - 256).read())) or f.is_air(u32(sp.add(idx + 256).read())) or f.is_air(u32(sp.add(idx - 16).read())) or f.is_air(u32(sp.add(idx + 16).read())) or f.is_air(u32(sp.add(idx - 1).read())) or f.is_air(u32(sp.add(idx + 1).read())) {
+                            if last_hit < 0 {
+                                z += 1
+                                continue
+                            }
+                            if not last_multi {
+                                var ok_place = true
+                                if discard > 0.0f32 {
+                                    if discard >= 1.0f32 or rand.next_float() < discard {
+                                        if x_inner and y_inner and z_local >= 1 and z_local <= 14 and y_off >= 256 and y_off + 512 <= cur_len {
+                                            if f.is_air(u32(cur_ptr.add(idx - 256).read())) or f.is_air(u32(cur_ptr.add(idx + 256).read())) or f.is_air(u32(cur_ptr.add(idx - 16).read())) or f.is_air(u32(cur_ptr.add(idx + 16).read())) or f.is_air(u32(cur_ptr.add(idx - 1).read())) or f.is_air(u32(cur_ptr.add(idx + 1).read())) {
+                                                ok_place = false
+                                            }
+                                        } else {
+                                            if f.is_air(try r.section_state(f, x, y - 1, z)) or f.is_air(try r.section_state(f, x, y + 1, z)) or f.is_air(try r.section_state(f, x, y, z - 1)) or f.is_air(try r.section_state(f, x, y, z + 1)) or f.is_air(try r.section_state(f, x - 1, y, z)) or f.is_air(try r.section_state(f, x + 1, y, z)) {
                                                 ok_place = false
                                             }
                                         }
-                                    } else {
-                                        if f.is_air(try r.section_state(f, x, y - 1, z)) or f.is_air(try r.section_state(f, x, y + 1, z)) or f.is_air(try r.section_state(f, x, y, z - 1)) or f.is_air(try r.section_state(f, x, y, z + 1)) or f.is_air(try r.section_state(f, x - 1, y, z)) or f.is_air(try r.section_state(f, x + 1, y, z)) {
-                                            ok_place = false
+                                    }
+                                }
+                                if ok_place {
+                                    if cur_fast_w {
+                                        cur_ptr.add(idx).write(u16.wrap(last_target_state))
+                                        if last_state_air and not last_target_air {
+                                            r.chunks[cu].non_air[sec] += 1
+                                        } else if not last_state_air and last_target_air {
+                                            r.chunks[cu].non_air[sec] -= 1
                                         }
+                                    } else {
+                                        r.set_section(f, x, y, z, last_target_state)
+                                        cur_len = r.chunks[cu].filled.states.len()
+                                        cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
+                                        cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
                                     }
+                                    placed += 1
                                 }
+                                z += 1
+                                continue
                             }
-                            if ok_place {
-                                if cur_fast_w {
-                                    unsafe {
-                                        r.chunks[cu].filled.states.as_mut_ptr().add(idx).write(u16.wrap(last_target_state))
-                                    }
-                                    if last_state_air and not last_target_air {
-                                        r.chunks[cu].non_air[sec] += 1
-                                    } else if not last_state_air and last_target_air {
-                                        r.chunks[cu].non_air[sec] -= 1
-                                    }
-                                } else {
-                                    r.set_section(f, x, y, z, last_target_state)
-                                    cur_len = r.chunks[cu].filled.states.len()
-                                    cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
-                                }
+                        }
+                        for t in targets {
+                            if try can_place_ore(f, r, mut rand, t.rule, state, discard, x, y, z, true) {
+                                r.set_section(f, x, y, z, t.state)
+                                cur_len = r.chunks[cu].filled.states.len()
+                                cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
+                                cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
                                 placed += 1
+                                break
                             }
-                            continue
                         }
-                    }
-                    for t in targets {
-                        if try can_place_ore(f, r, mut rand, t.rule, state, discard, x, y, z, true) {
-                            r.set_section(f, x, y, z, t.state)
-                            cur_len = r.chunks[cu].filled.states.len()
-                            cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
-                            placed += 1
-                            break
-                        }
+                        z += 1
                     }
                 }
             }

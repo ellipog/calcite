@@ -109,6 +109,44 @@ impl BlockStates {
         return self.entries[usize(state)]
     }
 
+    /// Computes `(non_empty, ticking, fluid, ticking_fluid, light, poi)` counts for a section
+    /// from its palette entries and their per-entry block counts.
+    pub fn count_palette(self, palette: List<u32>, counts: List<i32>) -> (i32, i32, i32, i32, i32, i32) {
+        var non_empty = 0
+        var ticking = 0
+        var fluid = 0
+        var ticking_fluid = 0
+        var light = 0
+        var poi = 0
+        for p in 0..palette.len() {
+            let n = counts[p]
+            if n == 0 {
+                continue
+            }
+            let flags = self.entries[usize(palette[p])]
+            if flags & AIR != 0 {
+                continue
+            }
+            non_empty += n
+            if (flags >> LIGHT_EMISSION_SHIFT) & 15 != 0 {
+                light += n
+            }
+            if flags & POI != 0 {
+                poi += n
+            }
+            if flags & RANDOMLY_TICKING != 0 {
+                ticking += n
+            }
+            if flags & FLUID != 0 {
+                fluid += n
+                if flags & FLUID_RANDOMLY_TICKING != 0 {
+                    ticking_fluid += n
+                }
+            }
+        }
+        return (non_empty, ticking, fluid, ticking_fluid, light, poi)
+    }
+
     /// The block whose state `state` is, by its ID. Panics past the last state.
     @track_caller
     pub fn block_of(self, state: u32) -> u32 {
@@ -196,6 +234,11 @@ impl Section {
         var s = Section { block_container: states, biome_container: biomes, non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
         s.recount(table)
         return s
+    }
+
+    /// A section of the given containers with precomputed counts.
+    pub fn from_counted(states: own PalettedContainer, biomes: own PalettedContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
+        return Section { block_container: states, biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi }
     }
 
     /// The state at `x`, `y`, `z`, each from 0 to 15.
@@ -859,6 +902,75 @@ impl Chunk {
                         }
                     }
                     y -= 1
+                }
+            }
+        }
+    }
+
+    /// Primes the four final heightmaps directly from a flat `Filled.states` array and its
+    /// per-section `non_air` counts in one top-down pass, avoiding paletted-container decoding.
+    pub fn prime_finals_flat(mut self, table: BlockStates, states: List<u16>, non_air: List<i32>) {
+        let m_ws = heightmap_bit(WORLD_SURFACE)
+        let m_of = heightmap_bit(OCEAN_FLOOR)
+        let m_mb = heightmap_bit(MOTION_BLOCKING)
+        let m_mn = heightmap_bit(MOTION_BLOCKING_NO_LEAVES)
+        let want = m_ws | m_of | m_mb | m_mn
+        if (table.entries[usize(AIR_STATE)] & want) != 0 {
+            self.prime_heightmaps(table, [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES])
+            return
+        }
+        let stored_secs = states.len() / 4096
+        var top_sec = non_air.len().min(stored_secs)
+        while top_sec > 0 and non_air[top_sec - 1] == 0 {
+            top_sec -= 1
+        }
+        if top_sec == 0 {
+            return
+        }
+        let min_y = self.bottom
+        let max_y = min_y + i32.wrap(top_sec) * 16 - 1
+        let idx_ws = usize.wrap(WORLD_SURFACE)
+        let idx_of = usize.wrap(OCEAN_FLOOR)
+        let idx_mb = usize.wrap(MOTION_BLOCKING)
+        let idx_mn = usize.wrap(MOTION_BLOCKING_NO_LEAVES)
+        unsafe {
+            let sp = states.as_ptr()
+            let ep = table.entries.as_ptr()
+            for col in 0..256usize {
+                var rem = want
+                var y = max_y
+                while y >= min_y and rem != 0 {
+                    let sec = usize.wrap((y - min_y) >> 4)
+                    if non_air[sec] == 0 {
+                        y = ((y - min_y) & ~15) + min_y - 1
+                        continue
+                    }
+                    let sec_bottom = ((y - min_y) & ~15) + min_y
+                    var idx = usize.wrap((y - min_y) << 8) | col
+                    var cy = y
+                    while cy >= sec_bottom {
+                        let st = usize(sp.add(idx).read())
+                        if st != usize(AIR_STATE) {
+                            let hit = ep.add(st).read() & rem
+                            if hit != 0 {
+                                let v = u32.wrap(cy + 1 - min_y)
+                                if (hit & m_ws) != 0 { self.heightmaps[idx_ws].set(col, v) }
+                                if (hit & m_of) != 0 { self.heightmaps[idx_of].set(col, v) }
+                                if (hit & m_mb) != 0 { self.heightmaps[idx_mb].set(col, v) }
+                                if (hit & m_mn) != 0 { self.heightmaps[idx_mn].set(col, v) }
+                                rem = rem & ~hit
+                                if rem == 0 {
+                                    break
+                                }
+                            }
+                        }
+                        if cy == sec_bottom {
+                            break
+                        }
+                        idx -= 256
+                        cy -= 1
+                    }
+                    y = sec_bottom - 1
                 }
             }
         }

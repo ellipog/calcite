@@ -195,7 +195,7 @@ pub struct Scheduler {
     // The maps' claims of starts not made yet, each its chunk x, z and its structure's ID, each
     // claimed as its starts are made (CAL-449).
     claims: List<(i32, i32, String)> = List<(i32, i32, String)>()
-    biomes: Map<i64, List<i32>>
+    biomes: Map<i64, Shared<List<i32>>>
     // The finished chunks whose biomes are kept, as a chunk 1 or less from each may still have
     // its terrain made, which reads them (CAL-476).
     kept_biomes: Map<i64, bool> = Map<i64, bool>()
@@ -219,7 +219,7 @@ pub struct Scheduler {
     // Each full chunk's save read whole, till its terrain goes out to be read from it, and its
     // biomes as saved, which are its own in place of those made fresh (CAL-1185).
     wholes: Map<i64, WholeChunk> = Map<i64, WholeChunk>()
-    full_biomes: Map<i64, List<i32>> = Map<i64, List<i32>>()
+    full_biomes: Map<i64, Shared<List<i32>>> = Map<i64, Shared<List<i32>>>()
     /// The chunks this run parked with their terrain alone (CAL-114), whose decorations go by
     /// rank as they would have had they been kept, not first as a save's do.
     pub own_terrain: Map<i64, bool> = Map<i64, bool>()
@@ -294,7 +294,8 @@ pub struct Scheduler {
     init_wanted: Map<i64, bool> = Map<i64, bool>()
     // Those of them the server has as they are, not to hand back till a decoration changes them.
     init_quiet: Map<i64, bool> = Map<i64, bool>()
-    snapshots_due: List<i64> = List<i64>()
+    snapshots_due: Deque<i64> = Deque<i64>()
+    snapshots_set: Set<i64> = Set<i64>()
     // What it parked, or the scheduler it was started again from did, carries on with of each
     // chunk, by chunk, put back on it as its terrain's read again from what was saved (CAL-1322).
     carried: Map<i64, Carried> = Map<i64, Carried>()
@@ -341,7 +342,7 @@ impl Scheduler {
             queues: ready,
             out: 0,
             starts: StartMap.new(),
-            biomes: Map<i64, List<i32>>(),
+            biomes: Map<i64, Shared<List<i32>>>(),
             refs: Map<i64, List<Refs>>(),
             protos: Map<i64, RegionChunk>(),
             seeds: Map<i64, u8>(),
@@ -408,7 +409,7 @@ impl Scheduler {
         let k = chunk_key(x, z)
         _ = self.init_wanted.remove(k)
         _ = self.init_quiet.remove(k)
-        without(mut self.snapshots_due, k)
+        self.snapshots_set.remove(k)
         self.drop_node(node(DECORATE, x, z))
     }
 
@@ -418,8 +419,9 @@ impl Scheduler {
         if self.init_quiet.remove(k) != none {
             return
         }
-        if not self.snapshots_due.contains(k) {
-            self.snapshots_due.push(k)
+        if not self.snapshots_set.contains(k) {
+            self.snapshots_set.insert(k)
+            self.snapshots_due.push_last(k)
         }
     }
 
@@ -430,8 +432,11 @@ impl Scheduler {
     pub fn take_snapshot(mut self) -> Parked? {
         var waiting = List<i64>()
         var found: Parked? = none
-        while not self.snapshots_due.is_empty() {
-            let k = self.snapshots_due.remove(0)
+        while let k = self.snapshots_due.pop_first() {
+            if not self.snapshots_set.contains(k) {
+                continue
+            }
+            self.snapshots_set.remove(k)
             let x = i32.wrap(k)
             let z = i32.wrap(k >> 32)
             let finish = node(FINISH, x, z)
@@ -446,7 +451,8 @@ impl Scheduler {
             break
         }
         for k in waiting {
-            self.snapshots_due.push(k)
+            self.snapshots_set.insert(k)
+            self.snapshots_due.push_last(k)
         }
         return found
     }
@@ -460,7 +466,7 @@ impl Scheduler {
         }
         let refs = if self.refs.contains(k) { self.refs[k].copy() } else { self.made_refs(x, z) }
         let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
-        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].copy(), structures: structures_tag(self.structures, refs, starts, x, z), decorated: true, blending: self.blending_kept(x, z) })
+        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].value.copy(), structures: structures_tag(self.structures, refs, starts, x, z), decorated: true, blending: self.blending_kept(x, z) })
     }
 
     /// Whether the chunk at `x`, `z` is decorated.
@@ -585,7 +591,7 @@ impl Scheduler {
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
             let refs = self.refs.remove(k) ?? self.made_refs(x, z)
             let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
-            out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts, x, z), decorated: decorated, blending: self.blending_kept(x, z) })
+            out.push(Parked { x: x, z: z, made: made, biomes: biomes.value.copy(), structures: structures_tag(self.structures, refs, starts, x, z), decorated: decorated, blending: self.blending_kept(x, z) })
         }
         return out
     }
@@ -719,7 +725,7 @@ impl Scheduler {
                 continue
             }
             let refs = self.made_refs(x, z)
-            out.push((x, z, self.biomes[k].copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy(), x, z)))
+            out.push((x, z, self.biomes[k].value.copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy(), x, z)))
             _ = self.changed.remove(k)
         }
         return out
@@ -922,9 +928,10 @@ impl Scheduler {
         if let w = whole {
             let quarts = usize.wrap(self.level_height / 16) * 64
             if w.biomes.len() == quarts {
-                self.full_biomes.insert(key, w.biomes.copy())
+                let sb = Shared(w.biomes.copy())
+                self.full_biomes.insert(key, sb.copy())
                 if self.biomes.contains(key) {
-                    self.biomes.insert(key, w.biomes.copy())
+                    self.biomes.insert(key, sb)
                 }
             }
             self.wholes.insert(key, w)
@@ -1252,12 +1259,12 @@ impl Scheduler {
                         // An old chunk at `minecraft:biomes` or after has the biomes it saved,
                         // from before 26.3's generator (CAL-502).
                         } else if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
-                            self.biomes.insert(key, self.olds[key].biomes.copy())
+                            self.biomes.insert(key, Shared(self.olds[key].biomes.copy()))
                         } else if self.retros.contains(key) and self.olds.contains(key) and self.olds[key].biomes.len() == fresh.len() {
                             let kept = self.retro_biomes(fresh, self.olds[key].biomes)
-                            self.biomes.insert(key, kept)
+                            self.biomes.insert(key, Shared(kept))
                         } else {
-                            self.biomes.insert(key, fresh)
+                            self.biomes.insert(key, Shared(fresh))
                         }
                     }
                 }
@@ -1519,13 +1526,13 @@ impl Scheduler {
             }
             // One whose terrain was saved is read from what was (D334).
             if let data = self.saved.remove(chunk_key(x, z)) {
-                return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<List<i32>>(), saved: some(data) })
+                return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<Shared<List<i32>>>(), saved: some(data) })
             }
             // A full one's is its save read whole, read-only, or, where that couldn't be read,
             // made, read-only (CAL-1185).
             if self.seeds.get(chunk_key(x, z)) == some(SAVED_FULL) {
                 if let w = self.wholes.remove(chunk_key(x, z)) {
-                    return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<List<i32>>(), saved: some(w.data), imposter: true })
+                    return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<Shared<List<i32>>>(), saved: some(w.data), imposter: true })
                 }
                 let refs = self.refs_of(x, z)
                 let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
@@ -1974,8 +1981,9 @@ impl Scheduler {
     }
 
     // The biomes of the chunk and the eight around it, from the lower corner, `x` fastest.
-    fn around(self, x: i32, z: i32) -> List<List<i32>> {
-        var out = List<List<i32>>()
+    fn around(self, x: i32, z: i32) -> List<Shared<List<i32>>> {
+        var out = List<Shared<List<i32>>>()
+        out.reserve(9)
         for dz in -1..2 {
             for dx in -1..2 {
                 out.push(self.biomes[chunk_key(x + dx, z + dz)].copy())
