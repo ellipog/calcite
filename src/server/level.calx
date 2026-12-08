@@ -1128,6 +1128,12 @@ pub struct Level {
     // `clock` (CAL-1325, CAL-1346).
     waves: bool = false
     full_ranks: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // Of those ranked, each not full before, the wave that ranked it, counted by `waves_ranked`,
+    // and the reach of the promotion it waits for at the levels that wave's tickets gave it, as
+    // the rig's vanilla's chunks of a wave are full and promoted before the next wave's tickets
+    // change their levels (CAL-1392).
+    wave_reach: OpenHashMap<i64, (u64, i32)> = OpenHashMap<i64, (u64, i32)>()
+    waves_ranked: u64 = 0
     // Of those ranked, the chunks still held full that came back to a full level, ranked as their
     // levels came back, in the order the distance manager's update reached them, as the rig's
     // vanilla's `updateFutures` promotes them then, `scheduleFullChunkPromotion`, its
@@ -3077,9 +3083,14 @@ impl Level {
                 j -= 1
             }
         }
-        for (_, _, pos) in wave {
+        self.waves_ranked += 1
+        for (level, _, pos) in wave {
+            let k = pos.pack()
             let rank = self.clock_tick()
-            self.full_ranks.insert(pos.pack(), rank)
+            self.full_ranks.insert(k, rank)
+            if not self.been_full.contains(k) {
+                self.wave_reach.insert(k, (self.waves_ranked, level_reach(level)))
+            }
         }
         self.dm.let_releases_go()
         return true
@@ -3318,12 +3329,25 @@ impl Level {
 
     /// The reach of the chunks around the chunk at `k` whose promotion it waits for, as
     /// `promotion_order` takes it: 0 where its promotion to full was confirmed, else 2 where what's
-    /// left is the one to tick entities, else 1, the one to tick blocks (CAL-1193, CAL-1387).
+    /// left is the one to tick entities, else 1, the one to tick blocks (CAL-1193, CAL-1387). One
+    /// a wave ranked has the reach it had at the levels that wave gave it, `wave_reach`, where a
+    /// later wave's tickets came before it was full here (CAL-1392).
     pub fn promotion_reach(self, k: i64) -> i32 {
+        if let (_, reach) = self.wave_reach.get(k) {
+            return reach
+        }
         if not self.unconfirmed.contains(k) {
             return 0
         }
         return if self.entity_confirmed.contains(k) { 2 } else { 1 }
+    }
+
+    /// The wave that ranked the chunk at `k`, not full before, 0 where none did (CAL-1392).
+    pub fn promotion_wave(self, k: i64) -> u64 {
+        if let (wave, _) = self.wave_reach.get(k) {
+            return wave
+        }
+        return 0
     }
 
     /// Whether the chunk at `k` has come to be full, told so, accessible or hidden (CAL-1387).
@@ -3585,8 +3609,35 @@ impl Level {
     /// `broadcastChangedChunks` goes over the holders with changes once the chunks have ticked, a
     /// section at a time from the bottom (D321). The chunks go in the order they first had one, as
     /// vanilla's go in the order of a set of holders by their identity. Those that don't tick by
-    /// now have theirs dropped.
+    /// now have theirs dropped. Each is as `take_watched_changes` gives it to a player who has
+    /// its chunk.
     pub fn take_changes(mut self) -> List<SectionChanges> {
+        var watched = OpenHashSet<i64>()
+        for k in self.to_broadcast {
+            watched.insert(k)
+        }
+        return self.take_watched_changes(watched)
+    }
+
+    /// The chunks with blocks set since the last broadcast, in the order they first had one, for
+    /// the network to tell which of them a player has, `take_watched_changes`.
+    pub fn broadcast_chunks(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.to_broadcast {
+            out.push(unpacked(k))
+        }
+        return out
+    }
+
+    /// `take_changes`, where only the chunks in `watched` have a player who has them, as
+    /// `broadcastChanges` reads the blocks only where `getPlayers` finds one: a section's block
+    /// alone with `getBlockState`, its chunk asked of the chunk cache, which tickets it where it
+    /// isn't among the 4 last asked for (CAL-525); more than one as the section holds them,
+    /// `ClientboundSectionBlocksUpdatePacket`, the chunk asked for only where one has a block
+    /// entity, `Level.getBlockEntity`. The others' blocks are dropped unread, as vanilla clears
+    /// them, so a fluid that flows on in a chunk the player's left doesn't ticket it again after
+    /// the chunk source's tick has run the tickets down (CAL-1392).
+    pub fn take_watched_changes(mut self, watched: OpenHashSet<i64>) -> List<SectionChanges> {
         var out = List<SectionChanges>()
         if self.to_broadcast.is_empty() {
             return out
@@ -3599,11 +3650,13 @@ impl Level {
         for k in chunks {
             let pos = unpacked(k)
             let ticks = self.sendable(pos)
+            let seen = watched.contains(k)
             for section_y in self.min_section..self.min_section + self.sections {
                 let set = self.changed_blocks.remove(section_key(pos.x, section_y, pos.z)) else continue
-                if not ticks {
+                if not ticks or not seen {
                     continue
                 }
+                let lone = set.len() == 1
                 var places = List<i16>()
                 var states = List<u32>()
                 var entities = List<ClientboundBlockEntityData>()
@@ -3611,8 +3664,11 @@ impl Level {
                     let place = i32(p)
                     places.push(p)
                     let at = BlockPos { x: pos.x * 16 + ((place >> 8) & 15), y: section_y * 16 + (place & 15), z: pos.z * 16 + ((place >> 4) & 15) }
-                    let state = self.spawn_state(at.x, at.y, at.z)
+                    let state = if lone { self.spawn_state(at.x, at.y, at.z) } else { self.own_state(k, at.x, at.y, at.z) ?? AIR_STATE }
                     states.push(state)
+                    if not lone and self.state_has_block_entity(state) {
+                        self.read_block_chunk(at.x, at.y, at.z)
+                    }
                     if let packet = self.update_packet(k, at, state) {
                         entities.push(packet)
                     }
@@ -8154,6 +8210,15 @@ impl Level {
         return self.update_packet(k, BlockPos { x: x, y: y, z: z }, state)
     }
 
+    // Whether `state` has a block entity, `hasBlockEntity`, with the level's block facts; not
+    // without them.
+    fn state_has_block_entity(self, state: u32) -> bool {
+        let some_env = self.env.copy()
+        let shared = some_env else return false
+        let Env { facts: f, .. } = shared.value
+        return f.has_block_entity(state)
+    }
+
     // `broadcastBlockEntityIfNeeded`: where `state`, at `pos` in the chunk at `k`, has a block
     // entity whose class sends one, its update packet, with the level's block facts. The block
     // entity is as `Level.getBlockEntity` gives it, made where there's none, as `IMMEDIATE` makes
@@ -11125,6 +11190,7 @@ impl Level {
         self.confirm_at(k, level)
         if level > FULL {
             self.full_back.remove(k)
+            _ = self.wave_reach.remove(k)
         } else if not was_full and self.been_full.contains(k) and self.full_now(k) and not self.told_or_ranked(k) {
             let rank = self.clock_tick()
             self.full_ranks.insert(k, rank)
@@ -11458,6 +11524,7 @@ impl Level {
     fn unloaded(mut self, k: i64) {
         self.drop_proto(k)
         _ = self.full_ranks.remove(k)
+        _ = self.wave_reach.remove(k)
         // Held decorated and no further, it's so no more (CAL-901).
         self.full_back.remove(k)
         self.init_bodies.remove(k)
@@ -17267,21 +17334,34 @@ fn nearer(a: (i32, i32, ChunkPos), b: (i32, i32, ChunkPos)) -> bool {
 
 /// The order vanilla's chunks are promoted in as a run of them comes to be full, `made`, each
 /// with the reach of the chunks around it its promotion waits for, as `promotion_reach` gives
-/// it, after those still `waiting` from before, with the chunks `full` before; which is the order
-/// what's in each is tracked in, `startTracking`'s `ChunkMap.addEntity` into its `entityMap`
-/// (CAL-1387). One promoted to full, reach 0, is promoted as it's made, `prepareAccessibleChunk`.
-/// One to tick entities, reach 2, is promoted with the last chunk of its 5×5 to be made, its
-/// range future done with that chunk's `FULL` future, `prepareEntityTickingChunk`, those done
-/// with the same one the last to come to wait first, `CompletableFuture.postComplete`. One to
-/// tick blocks, reach 1, likewise with the last of its 3×3, but after one more hop of the main
-/// thread, `prepareTickingChunk`'s `thenApplyAsync`, so after all the rest of the run. Those
-/// promoted in order, and those still waiting.
-pub fn promotion_order(made: List<(i64, i32)>, waiting: List<(i64, i32)>, full: OpenHashSet<i64>) -> (List<i64>, List<i64>) {
+/// it, and the wave of tickets that ranked it, `promotion_wave`, after those still `waiting` from
+/// before, with the chunks `full` before; which is the order what's in each is tracked in,
+/// `startTracking`'s `ChunkMap.addEntity` into its `entityMap` (CAL-1387). One promoted to full,
+/// reach 0, is promoted as it's made, `prepareAccessibleChunk`. One to tick entities, reach 2, is
+/// promoted with the last chunk of its 5×5 to be made, its range future done with that chunk's
+/// `FULL` future, `prepareEntityTickingChunk`, those done with the same one the last to come to
+/// wait first, `CompletableFuture.postComplete`. One to tick blocks, reach 1, likewise with the
+/// last of its 3×3, but after one more hop of the main thread, `prepareTickingChunk`'s
+/// `thenApplyAsync`, so after all the rest of the run; or, where the run holds more than one wave,
+/// after the rest of its wave, as the rig's vanilla's main thread runs that hop before the next
+/// wave's tickets go and its chunks are made (CAL-1392). Those promoted in order, and those still
+/// waiting.
+pub fn promotion_order(made: List<(i64, i32, u64)>, waiting: List<(i64, i32)>, full: OpenHashSet<i64>) -> (List<i64>, List<i64>) {
     var have = full.copy()
     var left = waiting.copy()
     var first = List<i64>()
     var second = List<i64>()
-    for (k, reach) in made {
+    var wave_now: u64 = 0
+    for (k, reach, wave) in made {
+        if wave != 0 {
+            if wave_now != 0 and wave != wave_now {
+                for w in second {
+                    first.push(w)
+                }
+                second.clear()
+            }
+            wave_now = wave
+        }
         have.insert(k)
         if reach == 0 {
             first.push(k)
@@ -17330,6 +17410,16 @@ fn all_around(have: OpenHashSet<i64>, k: i64, reach: i32) -> bool {
         }
     }
     return true
+}
+
+// The reach of the promotion a chunk not yet full waits for where its holder's at `level`, as
+// `confirm_at` keeps it: 2 where it's to tick entities, 1 where it's to tick blocks, else 0, its
+// promotion to full confirmed as it's made (CAL-1392).
+fn level_reach(level: i32) -> i32 {
+    if level <= ENTITY_TICKING {
+        return 2
+    }
+    return if level <= TICKING { 1 } else { 0 }
 }
 
 // A pregen task's chunks, each held with a `pregen` ticket, which loads it full, so it's lit, and
