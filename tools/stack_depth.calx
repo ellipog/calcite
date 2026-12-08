@@ -27,7 +27,8 @@ import std.fs.{exists, glob, make_dir_all, metadata, read, read_text, real_path,
 import std.hash.{sha1}
 import std.io.{flush}
 import std.path
-import std.process.{Child, Command, Stdio, exit, processors, which}
+import std.process.{Command, exit, processors, which}
+import std.thread.{Task}
 import std.time.{Timestamp}
 import tools.repo.{die, find_calx, root, under}
 
@@ -144,19 +145,24 @@ fn file_hash(file: String, extra: String) -> String {
     return hex(sha1(bytes))
 }
 
-/// What a frame depends on but a module's C: the clang that compiles it, by its path, size and
-/// time, and the runtime's header, which every module includes.
+/// What a frame depends on besides a module's C: clang's version (ignoring `InstalledDir`, which
+/// changes whenever CI unpacks a release into `$RUNNER_TEMP`) and the runtime's header, which
+/// every module includes.
 fn compiler_id(clang: String, runtime: String) -> String {
-    let real = match real_path(clang.copy()) {
-        ok(p) => p,
-        err(e) => die("stack_depth: finding {clang}: {e}"),
+    let raw = match Command.new(clang.copy()).arg("--version").read() {
+        ok(v) => v,
+        err(e) => die("stack_depth: running {clang} --version: {e}"),
     }
-    let m = match metadata(real.copy()) {
-        ok(m) => m,
-        err(e) => die("stack_depth: reading {real}: {e}"),
+    var parts = List<String>()
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if not trimmed.is_empty() and not trimmed.starts_with("InstalledDir:") {
+            parts.push(trimmed.copy())
+        }
     }
+    let version = parts.join("|")
     let header = file_hash(path.join(runtime, "calx_rt.h"), String(""))
-    return "{real}|{m.size}|{m.modified.unix_ms}|{header}"
+    return "{version}|{header}"
 }
 
 /// Each function's frame in the .su files named, the biggest where one's in several.
@@ -184,6 +190,63 @@ fn frames(files: List<String>) -> Map<String, i64> {
     return out
 }
 
+struct CompileJob {
+    source: String
+    key: String
+    size: u64
+}
+
+struct CompileWorker {
+    clang: String
+    runtime: String
+    su_dir: String
+    tasks: Receiver<CompileJob>
+    out: Sender<String?>
+}
+
+impl Task for CompileWorker {
+    fn run(own self) {
+        while let job = self.tasks.wait() {
+            let obj = path.join(self.su_dir.copy(), "{job.key}.o")
+            // The flags calx compiles a debug module with on Windows, but for the line tables and
+            // sections, which don't change a frame.
+            var flags: List<String> = [String("--target=x86_64-w64-windows-gnu"), String("-std=gnu17"), String("-fwrapv"), String("-ffp-contract=off"), String("-fno-math-errno"), String("-w"), String("-fsigned-char"), String("-O0"), String("-DCX_DEBUG")]
+            flags.push(String("-I"))
+            flags.push(self.runtime.copy())
+            for rest in ["-isystem", "/usr/include", "-fstack-usage", "-c"] {
+                flags.push(String(rest))
+            }
+            flags.push(job.source.copy())
+            flags.push(String("-o"))
+            flags.push(obj.copy())
+            let err_msg: String? = match Command.new(self.clang.copy()).args(flags).output() {
+                ok(out) => {
+                    if not out.status.success() {
+                        some("stack_depth: compiling {job.source} for Windows failed:\n{out.error_text()}")
+                    } else {
+                        // A module with no functions, such as an `embed`'s bytes, gets no .su file from clang.
+                        let made = path.join(self.su_dir.copy(), "{job.key}.su")
+                        var write_err: String? = none
+                        if not exists(made.copy()) {
+                            if let err(e) = write_text(made.copy(), String("")) {
+                                write_err = some("stack_depth: writing {made}: {e}")
+                            }
+                        }
+                        if write_err == none {
+                            if let err(e) = remove_file(obj.copy()) {
+                                write_err = some("stack_depth: removing {obj}: {e}")
+                            }
+                        }
+                        write_err
+                    }
+                },
+                err(e) => some("stack_depth: starting clang: {e}"),
+            }
+            self.out.send(err_msg)
+        }
+    }
+}
+
 /// Compiles each of the suite's modules for Windows with -fstack-usage, those not done already,
 /// `jobs` at once, and gives the .su files of them all.
 fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String) -> List<String> {
@@ -203,8 +266,7 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
         err(e) => die("stack_depth: listing {c_dir}: {e}"),
     }
     var su_files = List<String>()
-    var running = List<(Child, String, String)>()
-    var compiled = 0
+    var to_compile = List<CompileJob>()
     for source in sources {
         let key = file_hash(source.copy(), id.copy())
         let su = path.join(su_dir.copy(), "{key}.su")
@@ -212,32 +274,44 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
         if exists(su.copy()) {
             continue
         }
-        if running.len() >= jobs {
-            let (child, done_key, done_su) = running.remove(0)
-            finish_compile(child, done_key, done_su, su_dir.copy())
+        let size = match metadata(source.copy()) {
+            ok(m) => m.size,
+            err(_) => 0u64,
         }
-        let obj = path.join(su_dir.copy(), "{key}.o")
-        // The flags calx compiles a debug module with on Windows, but for the line tables and
-        // sections, which don't change a frame.
-        var flags: List<String> = [String("--target=x86_64-w64-windows-gnu"), String("-std=gnu17"), String("-fwrapv"), String("-ffp-contract=off"), String("-fno-math-errno"), String("-w"), String("-fsigned-char"), String("-O0"), String("-DCX_DEBUG")]
-        flags.push(String("-I"))
-        flags.push(runtime.copy())
-        for rest in ["-isystem", "/usr/include", "-fstack-usage", "-c"] {
-            flags.push(String(rest))
-        }
-        flags.push(source.copy())
-        flags.push(String("-o"))
-        flags.push(obj)
-        let child = match Command.new(clang.copy()).args(flags).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn() {
-            ok(c) => c,
-            err(e) => die("stack_depth: starting clang: {e}"),
-        }
-        running.push((child, key, source.copy()))
-        compiled += 1
+        to_compile.push(CompileJob { source: source.copy(), key: key, size: size })
     }
-    while not running.is_empty() {
-        let (child, done_key, done_su) = running.remove(0)
-        finish_compile(child, done_key, done_su, su_dir.copy())
+    let compiled = to_compile.len()
+    if compiled > 0 {
+        // Compile biggest modules first so large files like server_network.c never stall the tail.
+        to_compile.sort_by(|a, b| b.size.cmp(a.size))
+        let workers = jobs.min(compiled)
+        let queue = Receiver<CompileJob>()
+        var done = Receiver<String?>()
+        var to_workers = queue.sender()
+        var threads = List<Thread>()
+        for _ in 0..workers {
+            threads.push(unsafe { Thread.spawn(CompileWorker { clang: clang.copy(), runtime: runtime.copy(), su_dir: su_dir.copy(), tasks: queue.share(), out: done.sender() }) })
+        }
+        queue.close()
+        for job in to_compile {
+            to_workers.send(job.copy())
+        }
+        to_workers.close()
+        var first_err: String? = none
+        var left = compiled
+        while left > 0 {
+            let msg = done.wait() ?? some(String("stack_depth: compile workers stopped early"))
+            left -= 1
+            if first_err == none and msg != none {
+                first_err = msg
+            }
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        if let e = first_err {
+            die(e)
+        }
     }
     // Frames no module has now, so a cache CI keeps doesn't grow without end.
     var keep = Set<String>()
@@ -258,25 +332,6 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
     println("windows frames: {sources.len()} modules, {compiled} compiled")
     flush()
     return su_files
-}
-
-/// Waits for one Windows compile and keeps its .su file by the module's hash.
-fn finish_compile(child: own Child, key: String, source: String, su_dir: String) {
-    let out = child.wait()
-    if not out.status.success() {
-        die("stack_depth: compiling {source} for Windows failed:\n{out.error_text()}")
-    }
-    // A module with no functions, such as an `embed`'s bytes, gets no .su file from clang.
-    let made = path.join(su_dir.copy(), "{key}.su")
-    if not exists(made.copy()) {
-        if let err(e) = write_text(made.copy(), String("")) {
-            die("stack_depth: writing {made}: {e}")
-        }
-    }
-    let obj = path.join(su_dir, "{key}.o")
-    if let err(e) = remove_file(obj.copy()) {
-        die("stack_depth: removing {obj}: {e}")
-    }
 }
 
 /// The stack in one report from tools/stack_hook.c.
@@ -403,6 +458,13 @@ pub fn main() {
     if not exists(hook.copy()) {
         must(Command.new(clang.copy()).args(["-c", "-O1", "-fPIC", hook_src.copy(), "-o", hook.copy()]), String("compiling tools/stack_hook.c"))
     }
+    if let ok(old_hooks) = glob(path.join(work.copy(), "stack_hook-*.o")) {
+        for f in old_hooks {
+            if f != hook {
+                if let err(_) = remove_file(f) {}
+            }
+        }
+    }
     // The compiler wrapper. Calx keys each object by its compiler's path, size and modified time,
     // so it's named by the hash of its source and the clang it runs, and given a set time: a
     // cached object is used again on another run, or another machine, until either changes.
@@ -410,6 +472,13 @@ pub fn main() {
     let cc = path.join(work.copy(), "stack-cc-{file_hash(cc_src, id.copy())[..12]}")
     if not exists(cc.copy()) {
         must(Command.new(calx.copy()).args(["build", "--release", "tools/stack_cc.calx", "-o", cc.copy()]).dir(root()), String("building tools/stack_cc.calx"))
+    }
+    if let ok(old_ccs) = glob(path.join(work.copy(), "stack-cc-*")) {
+        for f in old_ccs {
+            if f != cc {
+                if let err(_) = remove_file(f) {}
+            }
+        }
     }
     if let err(e) = set_modified(cc.copy(), Timestamp { unix_ms: 1767225600000 }) {
         die("stack_depth: setting {cc}'s time: {e}")

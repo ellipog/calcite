@@ -22,7 +22,42 @@ import rig.nbt.{load_language}
 import world.item.{ItemStack}
 import world.states.{StateCodec}
 
+/// Reusable item codecs and streams for the `items` probe, built once per adapter process.
+pub struct ItemProbeCache {
+    codecs: Codecs
+    at: usize
+    streams: Streams
+}
+
+impl ItemProbeCache {
+    pub fn new(registries: Registries, lang: own Language) -> ItemProbeCache ! String {
+        var codecs = Codecs.new()
+        if let b = registries.find_builtin(String("block")) {
+            codecs.states = some(StateCodec.new(registries.builtin[b]))
+        }
+        codecs.lang = some(lang)
+        codecs.frozen = true
+        let at = item_stack(mut codecs)
+        codecs.item_defaults = try read_item_defaults(codecs, registries)
+        return ItemProbeCache { codecs: codecs, at: at, streams: Streams.new() }
+    }
+}
+
 pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Registries, lang: mut Language?) -> Outcome {
+    if lang == none {
+        match load_language() {
+            ok(l) => lang = some(l),
+            err(message) => return Outcome.Failed(message),
+        }
+    }
+    var cache = match ItemProbeCache.new(registries, lang.copy() ?? Language.empty()) {
+        ok(c) => c,
+        err(message) => return Outcome.Failed(message),
+    }
+    return run_items_cached(input, blobs, registries, mut cache)
+}
+
+pub fn run_items_cached(input: own List<Member>, blobs: List<List<u8>>, registries: Registries, cache: mut ItemProbeCache) -> Outcome {
     var fields = input
     let from = as_string(take(mut fields, "from") ?? Json.Null) ?? String()
     let to = as_string(take(mut fields, "to") ?? Json.Null) ?? String()
@@ -32,27 +67,11 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
     if to != "nbt" and to != "wire" and to != "hash" {
         return Outcome.Failed("`to` must be `nbt`, `wire` or `hash`, not `{to}`")
     }
-    if lang == none {
-        match load_language() {
-            ok(l) => lang = some(l),
-            err(message) => return Outcome.Failed(message),
-        }
-    }
-    var codecs = Codecs.new()
-    if let b = registries.find_builtin(String("block")) {
-        codecs.states = some(StateCodec.new(registries.builtin[b]))
-    }
-    codecs.lang = lang.copy()
-    codecs.frozen = true
-    let at = item_stack(mut codecs)
-    match read_item_defaults(codecs, registries) {
-        ok(d) => codecs.item_defaults = d,
-        err(message) => return Outcome.Failed(message),
-    }
     // The defaults are JSON; what's read from a save or the network is NBT, which the stream
     // codecs decode with the codecs as they read it.
-    codecs.nbt = from != "json"
-    let streams = Streams.new()
+    cache.codecs.writing = false
+    cache.codecs.nbt = from != "json"
+    let at = cache.at
     var output = List<Member>()
     var wire_stack: WireStack? = none
     var value = Json.Null
@@ -63,9 +82,9 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
         let total = blobs[0].len()
         var rd = Reader.new(blobs[0].copy())
         if to == "wire" {
-            return sent_again(mut rd, total, streams, mut codecs, registries)
+            return sent_again(mut rd, total, cache.streams, mut cache.codecs, registries)
         }
-        let decoded = streams.read_stack(mut rd, codecs, registries)
+        let decoded = cache.streams.read_stack(mut rd, cache.codecs, registries)
         // Vanilla says what's left before whether it's empty.
         match decoded {
             Decoded.Bad(message) => {
@@ -98,32 +117,32 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
         }
     }
     if let s = wire_stack {
-        let applied = apply_wire(mut codecs, s, registries)
+        let applied = apply_wire(mut cache.codecs, s, registries)
         output.push(Member { key: "empty", value: Json.Bool(false) })
         if to == "hash" {
             // What vanilla's encoder can't write, a type that isn't saved or a value its codec
             // doesn't take, hashes as the encoder's error.
             var patch = List<(String, Tag)>()
             var errors = List<(String, String)>()
-            codecs.writing = true
+            cache.codecs.writing = true
             for (k, v, raw) in applied.patch {
                 patch.push((k.copy(), v.copy()))
                 if k.starts_with("!") {
                     continue
                 }
-                match codecs.find("component {k}") {
+                match cache.codecs.find("component {k}") {
                     some(place) => {
                         var refs = Refs.new()
-                        if let e = codecs.read(place, raw, registries, mut refs).error {
+                        if let e = cache.codecs.read(place, raw, registries, mut refs).error {
                             errors.push((k.copy(), "error: {e}"))
                         }
                     },
                     none => errors.push((k.copy(), "error: Component of type {k} is not encodable")),
                 }
             }
-            codecs.writing = false
-            codecs.nbt = true
-            output.push(Member { key: "hash", value: hashed(codecs, registries, s.item, s.count, patch, errors) })
+            cache.codecs.writing = false
+            cache.codecs.nbt = true
+            output.push(Member { key: "hash", value: hashed(cache.codecs, registries, s.item, s.count, patch, errors) })
             return Outcome.Done { output: output, blobs: [] }
         }
         if let e = applied.error {
@@ -133,7 +152,7 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
         return written(output, applied.nbt ?? Tag.End)
     }
     var refs = Refs.new()
-    var read = codecs.read(at, value, registries, mut refs)
+    var read = cache.codecs.read(at, value, registries, mut refs)
     if let e = read.error.take() {
         output.push(Member { key: "error", value: Json.Str(e) })
         output.push(Member { key: "partial", value: Json.Bool(read.value != none) })
@@ -143,7 +162,7 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
     output.push(Member { key: "empty", value: Json.Bool(false) })
     if to == "hash" {
         // An alternative is picked by reading what was written back, as NBT.
-        codecs.nbt = true
+        cache.codecs.nbt = true
         let Tag.Compound(m) = tag else return Outcome.Failed(String("the stack read isn't a compound"))
         let item = match m["id"] {
             Tag.Str(i) => i.copy(),
@@ -166,12 +185,12 @@ pub fn run_items(input: own List<Member>, blobs: List<List<u8>>, registries: Reg
                 _ => {},
             }
         }
-        output.push(Member { key: "hash", value: hashed(codecs, registries, item, count, patch, List<(String, String)>()) })
+        output.push(Member { key: "hash", value: hashed(cache.codecs, registries, item, count, patch, List<(String, String)>()) })
         return Outcome.Done { output: output, blobs: [] }
     }
     if to == "wire" {
         var w = Writer.new()
-        streams.write_stack(some(tag), value, registries, mut w)
+        cache.streams.write_stack(some(tag), value, registries, mut w)
         if let problem = w.problem() {
             output.push(Member { key: "write_error", value: Json.Str(problem) })
             return Outcome.Done { output: output, blobs: [] }

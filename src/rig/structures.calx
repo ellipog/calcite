@@ -3,10 +3,11 @@
 /// case's settings and biome source.
 module rig.structures
 
-import json.tree.{Json, Member, as_i32, as_string, get, take}
+import json.tree.{Json, Member, as_i32, as_string, get, take, write as write_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import registry.registry.{Registry}
+import rig.features.{WorldgenCache, possible_key}
 import rig.frame.{Outcome}
 import rig.surface.{invalid, put_u32, rejected}
 import rig.terrain.{write_filled}
@@ -18,6 +19,7 @@ import worldgen.density.{Functions, data_json, qualified}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Pools}
+import worldgen.pieces.{Start}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.references.{StartMap, beardifier_for, chunk_key, create_references}
 import worldgen.structures.{Placement, StructureState, Structures, create_structures}
@@ -46,6 +48,112 @@ struct World {
     state: StructureState
     gen: StructureWorld
     pools: Pools
+}
+
+pub fn run_structures_cached(input: own List<Member>, blobs: List<List<u8>>, zip: Data, cache: mut WorldgenCache) -> Outcome {
+    if blobs.len() != 0 {
+        return Outcome.Failed("`structures` takes no blobs")
+    }
+    var fields = input
+    let seed_value = take(mut fields, "seed") else return Outcome.Failed("missing field `seed`")
+    let seed_text = as_string(seed_value) else return Outcome.Failed("`seed` must be a string")
+    let seed = i64.parse(seed_text) else return Outcome.Failed("`seed` must be a decimal 64-bit integer")
+    let settings_value = take(mut fields, "settings") else return Outcome.Failed("missing field `settings`")
+    let name = as_string(settings_value) else return Outcome.Failed("`settings` must be an identifier")
+    let settings_id = qualified(name)
+    let members = match cache.get_noise_settings(zip, settings_id.copy(), name.copy()) {
+        ok(m) => m,
+        err(e) => return Outcome.Failed(e),
+    }
+    let legacy = match get(members, "legacy_random_source") {
+        some(Json.Bool(b)) => b,
+        _ => return Outcome.Failed("noise settings `{name}` have no `legacy_random_source`"),
+    }
+    let level = match take(mut fields, "level") {
+        some(Json.Array(items)) => items,
+        _ => return Outcome.Failed("`level` must be [min_y, height]"),
+    }
+    if level.len() != 2 {
+        return Outcome.Failed("`level` must be [min_y, height]")
+    }
+    let min_y = as_i32(level[0]) else return Outcome.Failed("`level`[0] must be an int")
+    let height = as_i32(level[1]) else return Outcome.Failed("`level`[1] must be an int")
+    if min_y % 16 != 0 or height % 16 != 0 or height <= 0 or min_y < -2032 or min_y + height > 2032 {
+        return Outcome.Failed("`level` must be whole sections within the world")
+    }
+    let op_list = take(mut fields, "ops") else return Outcome.Failed("missing field `ops`")
+    let items = match op_list {
+        Json.Array(a) => a,
+        _ => return Outcome.Failed("`ops` must be an array"),
+    }
+    if items.len() > MAX_OPS {
+        return Outcome.Failed("at most {MAX_OPS} ops")
+    }
+    var ops = List<Op>()
+    for i in 0..items.len() {
+        match read_op(items[i], i) {
+            ok(op) => ops.push(op),
+            err(e) => return Outcome.Failed(e),
+        }
+    }
+    let source_value = take(mut fields, "source") else return Outcome.Failed("missing field `source`")
+    var source_bytes = List<u8>()
+    write_json(mut source_bytes, source_value)
+    let source_key = String.from_utf8(source_bytes) ?? String()
+    let source = match read_source(zip, cache.biomes, source_value) {
+        ok(s) => s,
+        err(_) => return invalid("source"),
+    }
+    cache.select_world("{seed}|{settings_id}|{min_y}|{height}|{source_key}")
+    let possible = source.possible()
+    let structures = match cache.ensure_structures(zip) {
+        ok(s) => s,
+        err(e) => return Outcome.Failed(e),
+    }
+    var functions = Functions.new(legacy, seed)
+    let router = match get(members, "noise_router") {
+        some(Json.Object(m)) => m,
+        _ => return Outcome.Failed("noise settings `{name}` have no router"),
+    }
+    let climate = match climate_of(mut functions, zip, router) {
+        ok(c) => c,
+        err(e) => return Outcome.Failed(e),
+    }
+    let shape = match read_shape(mut functions, zip, members, cache.facts.codec, cache.facts.table) {
+        ok(sh) => sh,
+        err(e) => return Outcome.Failed(e),
+    }
+    let temps = match cache.get_temps(zip, possible_key(possible), possible) {
+        ok(t) => t,
+        err(e) => return Outcome.Failed(e),
+    }
+    let state = StructureState.new(structures, possible, seed)
+    let templates = cache.templates.take() ?? Templates.new()
+    let pools = cache.pools.take() ?? Pools.new()
+    let gen = StructureWorld { functions: functions, shape: shape, facts: cache.facts.copy(), biomes: SourceBiomes.new(source, climate, seed), templates: templates, temps: temps, level_min: min_y, level_height: height, seed: seed }
+    var world = World { structures: structures, state: state, gen: gen, pools: pools }
+    var out = List<u8>()
+    var result: Outcome? = none
+    for op in ops {
+        match run_op_cached(mut world, zip, op, mut out, cache.kernel, mut cache.starts_chunks) {
+            ok => {},
+            err(thrown) => {
+                result = some(if thrown.exception == "Unimplemented" {
+                    Outcome.Unimplemented(thrown.message.copy())
+                } else {
+                    rejected(thrown)
+                })
+                break
+            },
+        }
+    }
+    cache.templates = some(world.gen.templates)
+    cache.pools = some(world.pools)
+    if let early = result {
+        return early
+    }
+    let output: List<Member> = []
+    return Outcome.Done { output: output, blobs: [out] }
 }
 
 pub fn run_structures(input: own List<Member>, blobs: List<List<u8>>, zip: Data, blocks: Registry, fluids: Registry, biomes: Registry, table: own BlockStates) -> Outcome {
@@ -209,6 +317,11 @@ fn read_op(value: Json, i: usize) -> Op ! String {
 }
 
 fn run_op(w: mut World, zip: Data, op: Op, out: mut List<u8>) ! Thrown {
+    var empty = Map<i64, List<Start>>()
+    try run_op_cached(mut w, zip, op, mut out, beard_kernel(), mut empty)
+}
+
+fn run_op_cached(w: mut World, zip: Data, op: Op, out: mut List<u8>, kernel: List<f32>, starts_cache: mut Map<i64, List<Start>>) ! Thrown {
     match op {
         Op.Placement { x, z, size } => {
             put_u32(mut out, u32.wrap(w.state.possible.len()))
@@ -247,8 +360,8 @@ fn run_op(w: mut World, zip: Data, op: Op, out: mut List<u8>) ! Thrown {
                 }
             }
         },
-        Op.Starts { x, z } => try starts(mut w, zip, x, z, mut out),
-        Op.Bearded { x, z } => try bearded(mut w, zip, x, z, mut out),
+        Op.Starts { x, z } => try starts(mut w, zip, x, z, mut out, mut starts_cache),
+        Op.Bearded { x, z } => try bearded(mut w, zip, x, z, mut out, kernel, mut starts_cache),
         Op.RingBearded(k) => {
             for set in ring_sets(w) {
                 let positions = try w.state.ring_positions(w.structures, mut w.gen.biomes, w.gen.functions.program, set) ?? List<(i32, i32)>()
@@ -256,7 +369,7 @@ fn run_op(w: mut World, zip: Data, op: Op, out: mut List<u8>) ! Thrown {
                 out.push(if has { 1u8 } else { 0u8 })
                 if has {
                     let (rx, rz) = positions[usize.wrap(k)]
-                    try bearded(mut w, zip, rx, rz, mut out)
+                    try bearded(mut w, zip, rx, rz, mut out, kernel, mut starts_cache)
                 }
             }
         },
@@ -267,7 +380,7 @@ fn run_op(w: mut World, zip: Data, op: Op, out: mut List<u8>) ! Thrown {
                 put_u32(mut out, u32.wrap(n))
                 for k in 0..n {
                     let (rx, rz) = positions[k]
-                    try starts(mut w, zip, rx, rz, mut out)
+                    try starts(mut w, zip, rx, rz, mut out, mut starts_cache)
                 }
             }
         },
@@ -287,8 +400,15 @@ fn ring_sets(w: World) -> List<usize> {
 }
 
 // `createStructures` on a chunk with no starts: the starts a chunk saves, as one compound.
-fn starts(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>) ! Thrown {
-    let made = try create_structures(mut w.gen, mut w.pools, zip, w.structures, mut w.state, x, z)
+fn starts(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>, starts_cache: mut Map<i64, List<Start>>) ! Thrown {
+    let ck = chunk_key(x, z)
+    let made = if let cached = starts_cache.find(ck) {
+        cached.copy()
+    } else {
+        let fresh = try create_structures(mut w.gen, mut w.pools, zip, w.structures, mut w.state, x, z)
+        starts_cache.insert(ck, fresh.copy())
+        fresh
+    }
     var tag = JavaHashMap<String, Tag>()
     for start in made {
         tag.insert(start.id.copy(), start.tag())
@@ -301,12 +421,19 @@ fn starts(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>) ! Thrown {
 
 // The starts of every chunk within 8 of the chunk, its references to them in the structure
 // registry's order, then its terrain filled with their beardifier, as the `terrain` probe writes it.
-fn bearded(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>) ! Thrown {
+fn bearded(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>, kernel: List<f32>, starts_cache: mut Map<i64, List<Start>>) ! Thrown {
     var around = StartMap.new()
     for sx in x - 8..x + 9 {
         for sz in z - 8..z + 9 {
-            let made = try create_structures(mut w.gen, mut w.pools, zip, w.structures, mut w.state, sx, sz)
-            around.chunks.insert(chunk_key(sx, sz), made)
+            let ck = chunk_key(sx, sz)
+            let made = if let cached = starts_cache.find(ck) {
+                cached.copy()
+            } else {
+                let fresh = try create_structures(mut w.gen, mut w.pools, zip, w.structures, mut w.state, sx, sz)
+                starts_cache.insert(ck, fresh.copy())
+                fresh
+            }
+            around.chunks.insert(ck, made)
         }
     }
     let refs = create_references(w.structures, around, x, z)
@@ -320,7 +447,7 @@ fn bearded(w: mut World, zip: Data, x: i32, z: i32, out: mut List<u8>) ! Thrown 
             put_u32(mut out, u32.wrap(k))
         }
     }
-    let beard = beardifier_for(w.structures, around, refs, x, z, beard_kernel())
+    let beard = beardifier_for(w.structures, around, refs, x, z, kernel.copy())
     let f = try fill_bearded(mut w.gen.functions, w.gen.shape, w.gen.facts.table, beard, x, z, w.gen.level_min, w.gen.level_height)
     write_filled(f, mut out)
 }

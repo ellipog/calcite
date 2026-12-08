@@ -1,0 +1,203 @@
+/// Vanilla-data play regressions (pack overrides, cross-dimension credit, combat) split from
+/// `play_hostile.calx` so the unit suite and stack-depth check run them in parallel.
+module test.play_hostile_packs
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer_fast, barter_emptied, hooks_redirect, load_vanilla_data, named, one_player, sharpness_experience, stopped, ticked_answer, use_item, with_enchantment_effect}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    barter_swing(v, rsa)
+    catalyst_last_damage(v, rsa)
+    credit_elsewhere(v, rsa)
+    rose_warded(v, rsa)
+    blast_hook_link(v, rsa)
+    println("ok")
+}
+
+// A piglin given gold swings its off hand as it barters, `throwItemsTowardPos`, only where its
+// table gave something (CAL-1386): with vanilla's table it swings, with one a pack empties it
+// doesn't. Calcite's swung before the table was rolled.
+fn barter_swing(v: Vanilla, rsa: RsaKey) {
+    let given = barter_swings(v.copy(), rsa, String("barter-swing"))
+    assert(given == 1, "the bartering piglin swung {given} times, not once")
+    let empty = barter_swings(barter_emptied(v), rsa, String("barter-swing-empty"))
+    assert(empty == 0, "the piglin whose barter gave nothing swung {empty} times")
+    println("ok barter swing")
+}
+
+// How many swings the player sees of a piglin given a gold ingot in the 300 ticks after.
+fn barter_swings(v: Vanilla, rsa: RsaKey, folder: String) -> i32 {
+    let (made, c) = one_player(v, rsa, folder, String("Trader"))
+    var rig = made
+    // In creative, which a piglin doesn't attack, so its swings are its barter's.
+    rig.console_fast(String("gamemode creative Trader"))
+    rig.console(String("tp Trader 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console_fast(String("summon minecraft:piglin 0.5 -60 4.5 \{IsImmuneToZombification:1b,PersistenceRequired:1b\}"))
+    rig.console(String("summon minecraft:item 0.5 -60 4.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick_n(300)
+    rig.clients[c].listening = false
+    var swings = 0
+    for name in rig.clients[c].heard {
+        if name == "swing_animation" {
+            swings += 1
+        }
+    }
+    stopped(mut rig)
+    return swings
+}
+
+// A player who dies by a hurt of no one's a catalyst takes in by the hurt before, which
+// `getLastDamageSource` still gives in `die` (CAL-1386): a zombie's sword with a pack's
+// `mob_experience` hurts them, `kill` kills them, and the catalyst's cursor has their 70 and the
+// sword's 50. Calcite's read the killing blow, no one's, and took in 70.
+fn catalyst_last_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(sharpness_experience(v), rsa, String("catalyst-last-damage"), String("Victim"))
+    var rig = made
+    rig.console_fast(String("tp Victim 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("setblock 0 -60 3 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:zombie 3.5 -60 0.5 \{NoAI:1b,equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\}\}\}\}\}"))
+    rig.accept_pending(c)
+    rig.tick()
+    _ = answer_fast(mut rig, String("xp set Victim 10 levels"))
+    _ = answer_fast(mut rig, String("damage Victim 1 minecraft:mob_attack by @e[type=minecraft:zombie,limit=1]"))
+    rig.tick_step()
+    _ = answer_fast(mut rig, String("kill Victim"))
+    let cursors = answer_fast(mut rig, String("data get block 0 -60 3 cursors"))
+    assert(cursors.contains("charge: 120"), "the catalyst didn't take in the player by the hurt before their death: {cursors}")
+    stopped(mut rig)
+    println("ok catalyst last damage")
+}
+
+// A player in a wither rose who what they wear wards off its `wither` damage isn't withered,
+// as `WitherRoseBlock.entityInside` asks `isInvulnerableTo` (CAL-1398): with a pack's
+// protection warding off all damage, `damage_immunity`, one in protected boots stays clear while
+// one without is withered. Calcite asked only whether their client had loaded.
+fn rose_warded(v: Vanilla, rsa: RsaKey) {
+    let warded = with_enchantment_effect(v, "minecraft:protection", "minecraft:damage_immunity", "[\{effect:\{\}\}]")
+    let (made, c) = one_player(warded, rsa, String("rose-warded"), String("Rose"))
+    var rig = made
+    rig.console_fast(String("difficulty normal"))
+    rig.console_fast(String("setblock 0 -60 3 minecraft:wither_rose"))
+    rig.console(String("tp Rose 5.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    for boots in [false, true] {
+        _ = answer_fast(mut rig, String("effect clear Rose"))
+        if boots {
+            _ = answer_fast(mut rig, String("item replace entity Rose armor.feet with minecraft:iron_boots[minecraft:enchantments=\{\"minecraft:protection\":1\}]"))
+        }
+        rig.console(String("tp Rose 0.5 -60 3.5 0 0"))
+        rig.accept_pending(c)
+        rig.tick_n(3)
+        let effects = answer_fast(mut rig, String("data get entity Rose active_effects"))
+        let withered = effects.contains("minecraft:wither")
+        if boots and withered {
+            panic("a player warded off all damage was withered by a wither rose: {effects}")
+        }
+        if not boots and not withered {
+            panic("a player in a wither rose wasn't withered: {effects}")
+        }
+        rig.console(String("tp Rose 5.5 -60 0.5 0 0"))
+        rig.accept_pending(c)
+        rig.tick()
+    }
+    stopped(mut rig)
+    println("ok rose warded")
+}
+
+// A player hurt by another who's gone to the End before they die credits them as vanilla does,
+// `getKillCredit` finding the attacker in any level, `getPlayerInAnyDimension` (CAL-1396): the
+// death message's "whilst fighting" them and their `playerKillCount` one more; and a zombie they
+// hurt before they went, killed after, counts in their `totalKillCount` too. Calcite looked for
+// the attacker in the victim's level only, so gave none of them.
+fn credit_elsewhere(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("credit-elsewhere"), String("Victim"))
+    var rig = made
+    let a = rig.join(String("Attacker"))
+    rig.accept_pending(c)
+    rig.accept_pending(a)
+    rig.tick()
+    _ = answer_fast(mut rig, String("scoreboard objectives add kills playerKillCount"))
+    _ = answer_fast(mut rig, String("scoreboard objectives add total totalKillCount"))
+    _ = answer_fast(mut rig, String("summon minecraft:zombie 3.5 -60 3.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    rig.tick_step()
+    _ = answer_fast(mut rig, String("damage Victim 1 minecraft:player_attack by Attacker"))
+    _ = answer_fast(mut rig, String("damage @e[type=minecraft:zombie,limit=1] 1 minecraft:player_attack by Attacker"))
+    rig.tick_step()
+    _ = answer_fast(mut rig, String("execute in minecraft:the_end run tp Attacker 100 60 100"))
+    for _ in 0..3 {
+        rig.tick()
+        rig.accept_pending(a)
+    }
+    let there = answer_fast(mut rig, String("data get entity Attacker Dimension"))
+    assert(there.contains("the_end"), "the attacker didn't go to the End: {there}")
+    _ = rig.server.take_logs()
+    _ = answer_fast(mut rig, String("kill Victim"))
+    rig.tick_step()
+    var lines = List<String>()
+    for e in rig.server.take_logs() {
+        lines.push(e.message.copy())
+    }
+    let said = lines.join(" | ")
+    assert(said.contains("Victim was killed while fighting Attacker"), "the victim's death didn't credit the attacker in the End: {said}")
+    let score = answer_fast(mut rig, String("scoreboard players get Attacker kills"))
+    assert(score.contains("has 1"), "the attacker in the End wasn't given the kill: {score}")
+    // A zombie they hurt before they left, killed now, theirs too, `awardKillScore`.
+    _ = answer_fast(mut rig, String("kill @e[type=minecraft:zombie]"))
+    rig.tick_step()
+    let total = answer_fast(mut rig, String("scoreboard players get Attacker total"))
+    assert(total.contains("has 2"), "the attacker in the End wasn't given the zombie's kill: {total}")
+    stopped(mut rig)
+    println("ok credit elsewhere")
+}
+
+// A fishing hook an end crystal's blast makes the player's who attacked it, with a pack putting
+// `minecraft:fishing_bobber` in `#redirectable_projectile` (CAL-1373): `FishingHook.setOwner`
+// makes it what they fish with at once, so their rod's next use reels it in, as `FishingRodItem.use`
+// retrieves `player.fishing`, and casts none. The crystal's blast comes with the attacker's
+// connection back among the others (CAL-182), where `set_owner_of` finds them.
+fn blast_hook_link(v: Vanilla, rsa: RsaKey) {
+    let (made, angler) = one_player(hooks_redirect(v), rsa, String("blast-hook-link"), String("Angler"))
+    var rig = made
+    let bomber = rig.join(String("Bomber"))
+    rig.console_fast(String("gamemode creative @a"))
+    rig.console_fast(String("item replace entity @a weapon.mainhand with minecraft:fishing_rod"))
+    rig.console_fast(String("tp Angler 0.5 -60 0.5 0 90"))
+    rig.console(String("tp Bomber 4.5 -60 0.5 90 0"))
+    rig.accept_pending(angler)
+    rig.accept_pending(bomber)
+    rig.tick()
+    rig.send(angler, use_item(1, 0.0f32, 90.0f32))
+    rig.tick_n(10)
+    let cast = answer_fast(mut rig, String("execute if entity @e[type=minecraft:fishing_bobber]"))
+    assert(cast.contains("Count: 1"), "the angler's hook wasn't cast: {cast}")
+    // `settle` stops after a few quiet milliseconds, so on a busy machine a packet can come a tick
+    // late: wait for the crystal's `add_entity`, and for each step's effect, a few ticks at most.
+    let before = rig.clients[bomber].seen.len()
+    rig.console(String("summon minecraft:end_crystal 2.5 -60 2.5 \{ShowBottom:0b\}"))
+    for _ in 0..20 {
+        rig.tick()
+        if rig.clients[bomber].seen.len() > before {
+            break
+        }
+    }
+    assert(rig.clients[bomber].seen.len() > before, "the bomber wasn't shown the crystal")
+    let crystal = rig.clients[bomber].seen[before]
+    var w = Writer.new()
+    w.varint(crystal)
+    rig.send(bomber, named(String("attack"), w))
+    let blown = ticked_answer(mut rig, String("execute if entity @e[type=minecraft:end_crystal]"))
+    assert(blown.contains("failed"), "the crystal wasn't blown up: {blown}")
+    rig.send(bomber, use_item(2, 90.0f32, 0.0f32))
+    let hooks = ticked_answer(mut rig, String("execute if entity @e[type=minecraft:fishing_bobber]"))
+    assert(hooks.contains("failed"), "the bomber's rod didn't reel in the hook the blast made theirs: {hooks}")
+    stopped(mut rig)
+    println("ok blast hook link")
+}

@@ -13,7 +13,7 @@
 /// after its last op, so the same chunks decorated in two orders can be compared (CAL-33).
 module rig.features
 
-import json.tree.{Json, Member, as_i32, as_string, get, take}
+import json.tree.{Json, Member, as_i32, as_string, get, take, write as write_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import random.worldgen.{WorldgenRandom}
@@ -38,7 +38,8 @@ import worldgen.facts.{Facts}
 import worldgen.features.{Catalog, Decoration, Gen, decorate, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Pools}
-import worldgen.material.{Materials, Rules, build_surface, materials, read_rules}
+import worldgen.material.{Materials, Rules, build_surface, materials_with_temps, read_rules}
+import worldgen.pieces.{Start}
 import worldgen.placing.{Placer, decorate_structured}
 import worldgen.pool_pieces.{ElementCache}
 import worldgen.predicates.{Readers}
@@ -48,6 +49,7 @@ import worldgen.sampler.{Context}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.structures.{Structure, StructureSet, StructureState, Structures, create_structures}
 import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
 import worldgen.template.{Templates}
 import worldgen.terrain.{SurfaceLevels, clamped, fill_noise, read_shape}
 
@@ -67,8 +69,162 @@ struct Op {
     seed: i64
 }
 
+/// Immutable vanilla worldgen metadata cached once per rig adapter process across `features`
+/// and `structures` cases (never holds seed-dependent or per-case mutable state).
+pub struct WorldgenCache {
+    pub blocks: Registry
+    pub fluids: Registry
+    pub biomes: Registry
+    pub facts: Facts
+    pub living_facts: LivingFacts
+    pub rd: Readers
+    pub uncarvable: List<i32>
+    pub mob_facts: MobFacts
+    pub structures: Structures? = none
+    pub structure_order: List<usize> = List<usize>()
+    pub mineshaft_blocking: List<i32> = List<i32>()
+    pub mob_facts_structured: MobFacts? = none
+    pub mob_facts_plain: MobFacts? = none
+    pub templates: Templates?
+    pub pools: Pools?
+    pub noise_settings: Map<String, List<Member>> = Map<String, List<Member>>()
+    pub decorations: Map<String, (Catalog, Decoration)> = Map<String, (Catalog, Decoration)>()
+    pub carvers: Map<String, Carvers> = Map<String, Carvers>()
+    pub temps: Map<String, Temperatures> = Map<String, Temperatures>()
+    pub kernel: List<f32>
+    // Single-world chunk memo (cleared whenever seed/settings/source/level changes).
+    pub world_key: String = String()
+    pub starts_chunks: Map<i64, List<Start>> = Map<i64, List<Start>>()
+    pub biome_chunks: Map<i64, List<i32>> = Map<i64, List<i32>>()
+    pub base_plain: Map<i64, RegionChunk> = Map<i64, RegionChunk>()
+    pub base_structured: Map<i64, RegionChunk> = Map<i64, RegionChunk>()
+}
+
+impl WorldgenCache {
+    pub fn new(blocks: Registry, fluids: Registry, biomes: Registry, table: own BlockStates, uncarvable: List<i32>, mob_facts: own MobFacts) -> WorldgenCache ! String {
+        let facts = try Facts.new(blocks, fluids, table)
+        let living_facts = LivingFacts.new(facts)
+        let rd = Readers { blocks: blocks.copy(), fluids: fluids.copy(), biomes: biomes.copy() }
+        return WorldgenCache {
+            blocks: blocks.copy(),
+            fluids: fluids.copy(),
+            biomes: biomes.copy(),
+            facts: facts,
+            living_facts: living_facts,
+            rd: rd,
+            uncarvable: uncarvable.copy(),
+            mob_facts: mob_facts,
+            templates: some(Templates.new()),
+            pools: some(Pools.new()),
+            kernel: beard_kernel(),
+        }
+    }
+
+    pub fn select_world(mut self, key: own String) {
+        if self.world_key != key {
+            self.world_key = key
+            self.starts_chunks = Map<i64, List<Start>>()
+            self.biome_chunks = Map<i64, List<i32>>()
+            self.base_plain = Map<i64, RegionChunk>()
+            self.base_structured = Map<i64, RegionChunk>()
+        }
+    }
+
+    pub fn get_noise_settings(mut self, zip: Data, settings_id: own String, name: String) -> List<Member> ! String {
+        if let found = self.noise_settings.find(settings_id) {
+            return found.copy()
+        }
+        let json = try data_json(zip, settings_id.copy(), "noise_settings")
+        let members = match json {
+            Json.Object(m) => m,
+            _ => fail "noise settings `{name}` isn't an object",
+        }
+        self.noise_settings.insert(settings_id, members.copy())
+        return members
+    }
+
+    pub fn ensure_structures(mut self, zip: Data) -> Structures ! String {
+        if let s = self.structures {
+            return s.copy()
+        }
+        let s = try Structures.read(zip, self.biomes)
+        self.structure_order = registry_order(s)
+        self.mineshaft_blocking = try holder_set(self.biomes, Json.Str(String("#minecraft:mineshaft_blocking")))
+        self.mob_facts_structured = some(with_structure_tags(self.mob_facts.copy(), zip, s, none))
+        self.structures = some(s.copy())
+        return s
+    }
+
+    pub fn get_plain_mob_facts(mut self, zip: Data) -> MobFacts {
+        if let mf = self.mob_facts_plain {
+            return mf.copy()
+        }
+        let empty = Structures { sets: List<StructureSet>(), registered: 0, structures: List<Structure>(), structure_ids: Map<String, usize>() }
+        let mf = with_structure_tags(self.mob_facts.copy(), zip, empty, none)
+        self.mob_facts_plain = some(mf.copy())
+        return mf
+    }
+
+    pub fn get_temps(mut self, zip: Data, key: own String, possible: List<i32>) -> Temperatures ! String {
+        if let found = self.temps.find(key) {
+            return found.copy()
+        }
+        let t = try Temperatures.read(zip, self.biomes, possible)
+        self.temps.insert(key, t.copy())
+        return t
+    }
+
+    pub fn get_carvers(mut self, zip: Data, key: own String, possible: List<i32>) -> Carvers ! String {
+        if let found = self.carvers.find(key) {
+            return found.copy()
+        }
+        let c = try Carvers.of_biomes(zip, self.biomes, possible, self.facts.codec, self.uncarvable)
+        self.carvers.insert(key, c.copy())
+        return c
+    }
+
+    pub fn take_decoration(mut self, zip: Data, key: own String, possible: List<i32>) -> (Catalog, Decoration) ! String {
+        if let found = self.decorations.remove(key) {
+            return found
+        }
+        var catalog = Catalog.new()
+        let dec = try Decoration.of_biomes(mut catalog, zip, self.facts, self.rd, possible)
+        return (catalog, dec)
+    }
+
+    pub fn get_decoration(mut self, zip: Data, key: own String, possible: List<i32>) -> (Catalog, Decoration) ! String {
+        if let found = self.decorations.find(key) {
+            return found.copy()
+        }
+        var catalog = Catalog.new()
+        let dec = try Decoration.of_biomes(mut catalog, zip, self.facts, self.rd, possible)
+        self.decorations.insert(key, (catalog.copy(), dec.copy()))
+        return (catalog, dec)
+    }
+}
+
+pub fn possible_key(possible: List<i32>) -> String {
+    var out = String()
+    for i in 0..possible.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{possible[i]}")
+    }
+    return out
+}
+
 /// The registries the probe reads: blocks, fluids and biomes.
 pub fn run_features(input: own List<Member>, blobs: List<List<u8>>, zip: Data, blocks: Registry, fluids: Registry, biomes: Registry, table: own BlockStates, uncarvable: List<i32>, item_codecs: Shared<ItemCodecs>, mob_facts: own MobFacts) -> Outcome {
+    var cache = match WorldgenCache.new(blocks, fluids, biomes, table, uncarvable, mob_facts) {
+        ok(c) => c,
+        err(e) => return Outcome.Failed(e),
+    }
+    return run_features_cached(input, blobs, zip, item_codecs, mut cache)
+}
+
+/// Runs one `features` case reusing immutable vanilla metadata from `cache`.
+pub fn run_features_cached(input: own List<Member>, blobs: List<List<u8>>, zip: Data, item_codecs: Shared<ItemCodecs>, cache: mut WorldgenCache) -> Outcome {
     if blobs.len() != 0 {
         return Outcome.Failed("`features` takes no blobs")
     }
@@ -79,13 +235,9 @@ pub fn run_features(input: own List<Member>, blobs: List<List<u8>>, zip: Data, b
     let settings_value = take(mut fields, "settings") else return Outcome.Failed("missing field `settings`")
     let name = as_string(settings_value) else return Outcome.Failed("`settings` must be an identifier")
     let settings_id = qualified(name)
-    let json = match data_json(zip, settings_id.copy(), "noise_settings") {
-        ok(j) => j,
+    let members = match cache.get_noise_settings(zip, settings_id.copy(), name.copy()) {
+        ok(m) => m,
         err(e) => return Outcome.Failed(e),
-    }
-    let members = match json {
-        Json.Object(m) => m,
-        _ => return Outcome.Failed("noise settings `{name}` isn't an object"),
     }
     let legacy = match get(members, "legacy_random_source") {
         some(Json.Bool(b)) => b,
@@ -146,114 +298,198 @@ pub fn run_features(input: own List<Member>, blobs: List<List<u8>>, zip: Data, b
     }
     // A source or feature that doesn't read is compared only as that.
     let source_value = take(mut fields, "source") else return Outcome.Failed("missing field `source`")
-    let source = match read_source(zip, biomes, source_value) {
+    var source_bytes = List<u8>()
+    write_json(mut source_bytes, source_value)
+    let source_key = String.from_utf8(source_bytes) ?? String()
+    let source = match read_source(zip, cache.biomes, source_value) {
         ok(s) => s,
         err(_) => return invalid("source"),
     }
-    let facts = match Facts.new(blocks, fluids, table) {
-        ok(f) => f,
-        err(e) => return Outcome.Failed(e),
-    }
-    let rd = Readers { blocks: blocks.copy(), fluids: fluids.copy(), biomes: biomes.copy() }
+    cache.select_world("{seed}|{settings_id}|{min_y}|{height}|{source_key}")
+    let possible = source.possible()
+    let bkey = possible_key(possible)
+    let has_feature = fields.any(|m| m.key == "feature")
+    let borrow_dec = decorates and not structured and not has_feature
     var catalog = Catalog.new()
+    var decoration = Decoration.empty()
+    if decorates {
+        if borrow_dec {
+            match cache.take_decoration(zip, bkey.copy(), possible) {
+                ok((c, d)) => {
+                    catalog = c
+                    decoration = d
+                },
+                err(e) => return Outcome.Failed(e),
+            }
+        } else {
+            match cache.get_decoration(zip, bkey.copy(), possible) {
+                ok((c, d)) => {
+                    catalog = c
+                    decoration = d
+                },
+                err(e) => return Outcome.Failed(e),
+            }
+        }
+    }
     var feature: usize? = none
     if let value = take(mut fields, "feature") {
-        match catalog.read_placed(zip, facts, rd, value) {
+        match catalog.read_placed(zip, cache.facts, cache.rd, value) {
             ok(p) => feature = some(p),
             err(_) => return invalid("feature"),
         }
     } else if places {
+        if borrow_dec {
+            cache.decorations.insert(bkey.copy(), (catalog, decoration))
+        }
         return Outcome.Failed("a `place` op needs `feature`")
     }
-    var decoration = Decoration.empty()
-    if decorates {
-        match Decoration.of_biomes(mut catalog, zip, facts, rd, source.possible()) {
-            ok(d) => decoration = d,
-            err(e) => return Outcome.Failed(e),
-        }
-    }
     var functions = Functions.new(legacy, seed)
-    let rule_value = get(members, "material_rule") else return Outcome.Failed("noise settings `{name}` have no `material_rule`")
-    let rules = match read_rules(mut functions, zip, biomes, facts.codec, rule_value) {
-        ok(r) => r,
-        err(e) => return Outcome.Failed(e),
+    let rule_value = get(members, "material_rule") else {
+        if borrow_dec {
+            cache.decorations.insert(bkey.copy(), (catalog, decoration))
+        }
+        return Outcome.Failed("noise settings `{name}` have no `material_rule`")
     }
-    let carvers = match Carvers.of_biomes(zip, biomes, source.possible(), facts.codec, uncarvable) {
+    let rules = match read_rules(mut functions, zip, cache.biomes, cache.facts.codec, rule_value) {
+        ok(r) => r,
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
+    }
+    let carvers = match cache.get_carvers(zip, bkey.copy(), possible) {
         ok(c) => c,
-        err(e) => return Outcome.Failed(e),
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
     }
     let router = match get(members, "noise_router") {
         some(Json.Object(m)) => m,
-        _ => return Outcome.Failed("noise settings `{name}` have no router"),
+        _ => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed("noise settings `{name}` have no router")
+        },
     }
     let climate = match climate_of(mut functions, zip, router) {
         ok(c) => c,
-        err(e) => return Outcome.Failed(e),
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
     }
-    let shape = match read_shape(mut functions, zip, members, facts.codec, facts.table) {
+    let shape = match read_shape(mut functions, zip, members, cache.facts.codec, cache.facts.table) {
         ok(s) => s,
-        err(e) => return Outcome.Failed(e),
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
     }
-    let mat = match materials(mut functions, zip, members, shape, facts.codec, biomes, source.possible(), min_y, height) {
+    let temps = match cache.get_temps(zip, bkey.copy(), possible) {
+        ok(t) => t,
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
+    }
+    let mat = match materials_with_temps(mut functions, zip, members, shape, cache.facts.codec, cache.biomes, temps, min_y, height) {
         ok(m) => m,
-        err(e) => return Outcome.Failed(e),
+        err(e) => {
+            if borrow_dec {
+                cache.decorations.insert(bkey.copy(), (catalog, decoration))
+            }
+            return Outcome.Failed(e)
+        },
     }
     // The structures, read only for a case that places them.
     var structures = Structures { sets: List<StructureSet>(), registered: 0, structures: List<Structure>(), structure_ids: Map<String, usize>() }
-    if structured {
-        match Structures.read(zip, biomes) {
-            ok(s) => structures = s,
-            err(e) => return Outcome.Failed(e),
-        }
-    }
-    var state = StructureState.new(structures, source.possible(), seed)
-    let order = registry_order(structures)
+    var order = List<usize>()
     var blocking = List<i32>()
-    if structured {
-        match holder_set(biomes, Json.Str(String("#minecraft:mineshaft_blocking"))) {
-            ok(set) => blocking = set,
+    let mf = if structured {
+        match cache.ensure_structures(zip) {
+            ok(s) => {
+                structures = s
+                order = cache.structure_order.copy()
+                blocking = cache.mineshaft_blocking.copy()
+                cache.mob_facts_structured.copy() ?? cache.mob_facts.copy()
+            },
             err(e) => return Outcome.Failed(e),
         }
+    } else {
+        cache.get_plain_mob_facts(zip)
     }
-    var placer = Placer { structures: structures, pools: Pools.new(), order: order, elements: ElementCache.new(), mineshaft_blocking: blocking }
+    var state = StructureState.new(structures, possible, seed)
+    var pools = Pools.new()
+    var templates = Templates.new()
+    if structured {
+        pools = cache.pools.take() ?? Pools.new()
+        templates = cache.templates.take() ?? Templates.new()
+    }
+    var placer = Placer { structures: structures, pools: pools, order: order, elements: ElementCache.new(), mineshaft_blocking: blocking }
     // The dimension's sky light, as the settings' world has it: the Nether and the End have none.
     let sky_light = settings_id != "minecraft:nether" and settings_id != "minecraft:end"
-    let world_facts = facts.copy()
     // What makes the structures' mobs whole, on normal at time 0, in the settings' dimension, as
     // the vanilla adapter's level has it (CAL-87, CAL-318).
-    var mobs = WorldgenMobs.new(LivingFacts.new(world_facts), with_structure_tags(mob_facts, zip, placer.structures, none), Occasion { local: LocalDifficulty.new(Difficulty.Normal, 0, 0, 0.0f32), natural: false, structure: true })
+    var mobs = WorldgenMobs.new(cache.living_facts.copy(), mf, Occasion { local: LocalDifficulty.new(Difficulty.Normal, 0, 0, 0.0f32), natural: false, structure: true })
     mobs.dimension = String(if settings_id == "minecraft:nether" { "minecraft:the_nether" } else if settings_id == "minecraft:end" { "minecraft:the_end" } else { "minecraft:overworld" })
-    let env = Env { facts: facts, ctx: mat.gen, sky_light: sky_light, gen_depth: shape.height, items: some(item_codecs.copy()) }
+    let env = Env { facts: cache.facts.copy(), ctx: mat.gen, sky_light: sky_light, gen_depth: shape.height, items: some(item_codecs.copy()) }
     var g = Gen.new(env, catalog, decoration, mat.temps.copy())
-    var w = StructureWorld { functions: functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, seed), templates: Templates.new(), temps: mat.temps.copy(), level_min: min_y, level_height: height, seed: seed }
+    var w = StructureWorld { functions: functions, shape: shape, facts: cache.facts.copy(), biomes: SourceBiomes.new(source, climate, seed), templates: templates, temps: mat.temps.copy(), level_min: min_y, level_height: height, seed: seed }
     var out = List<u8>()
     var world = Map<i64, RegionChunk>()
     var pois = List<(i32, i32, i32, i32, i32)>()
     var any_structured = false
+    var result: Outcome? = none
     for op in ops {
         any_structured = any_structured or op.structured
         // With structures: the starts out to 9 chunks, and what their pieces need loaded.
         var starts = StartMap.new()
         if op.structured {
-            match make_starts(mut g, mut w, mut placer, mut state, zip, rd, op) {
+            match make_starts(mut g, mut w, mut placer, mut state, zip, cache.rd, op, mut cache.starts_chunks) {
                 ok(made) => starts = made,
                 err(thrown) => {
-                    if thrown.exception == "Unimplemented" {
-                        return Outcome.Unimplemented(thrown.message.copy())
-                    }
-                    return rejected(thrown)
+                    result = some(if thrown.exception == "Unimplemented" {
+                        Outcome.Unimplemented(thrown.message.copy())
+                    } else {
+                        rejected(thrown)
+                    })
+                    break
                 },
             }
         }
-        match run_op(g, mut w, placer, mobs, starts, mat, rules, carvers, op, feature, shared, final_only, mut world, mut pois, mut out) {
+        match run_op(g, mut w, placer, mobs, starts, mat, rules, carvers, op, feature, shared, final_only, mut world, mut pois, mut out, cache.kernel, mut cache.biome_chunks, mut cache.base_plain, mut cache.base_structured) {
             ok => {},
             err(thrown) => {
-                if thrown.exception == "Unimplemented" {
-                    return Outcome.Unimplemented(thrown.message.copy())
-                }
-                return rejected(thrown)
+                result = some(if thrown.exception == "Unimplemented" {
+                    Outcome.Unimplemented(thrown.message.copy())
+                } else {
+                    rejected(thrown)
+                })
+                break
             },
         }
+    }
+    if structured {
+        cache.templates = some(w.templates)
+        cache.pools = some(placer.pools)
+    }
+    if borrow_dec {
+        cache.decorations.insert(bkey, (g.catalog, g.decoration))
+    }
+    if let early = result {
+        return early
     }
     if final_only {
         match write_world(g.env.facts, mut world, pois, any_structured, mut out) {
@@ -292,15 +528,22 @@ fn write_world(f: Facts, world: mut Map<i64, RegionChunk>, pois: List<(i32, i32,
 
 // The starts of the chunks within 9 of the op's, and what the jigsaw pieces among them need
 // loaded: their templates, processor lists and placed features.
-fn make_starts(g: mut Gen, w: mut StructureWorld, placer: mut Placer, state: mut StructureState, zip: Data, rd: Readers, op: Op) -> StartMap ! Thrown {
+fn make_starts(g: mut Gen, w: mut StructureWorld, placer: mut Placer, state: mut StructureState, zip: Data, rd: Readers, op: Op, starts_cache: mut Map<i64, List<Start>>) -> StartMap ! Thrown {
     var starts = StartMap.new()
     for sx in op.cx - 9..op.cx + 10 {
         for sz in op.cz - 9..op.cz + 10 {
-            let made = try create_structures(mut w, mut placer.pools, zip, placer.structures, mut state, sx, sz)
+            let ck = chunk_key(sx, sz)
+            let made = if let cached = starts_cache.find(ck) {
+                cached.copy()
+            } else {
+                let fresh = try create_structures(mut w, mut placer.pools, zip, placer.structures, mut state, sx, sz)
+                starts_cache.insert(ck, fresh.copy())
+                fresh
+            }
             for start in made {
                 try placer.elements.prepare(mut g.catalog, mut w, placer.pools, zip, g.env.facts, rd, start.pieces)
             }
-            starts.chunks.insert(chunk_key(sx, sz), made)
+            starts.chunks.insert(ck, made)
         }
     }
     return starts
@@ -308,7 +551,7 @@ fn make_starts(g: mut Gen, w: mut StructureWorld, placer: mut Placer, state: mut
 
 // One op: the region's chunks made, or taken from the shared world, the op run in it, and the nine
 // chunks written, and kept in the world if it's shared.
-fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, starts_made: own StartMap, mat: Materials, rules: Rules, carvers: Carvers, op: Op, feature: usize?, shared: bool, final_only: bool, world: mut Map<i64, RegionChunk>, pois: mut List<(i32, i32, i32, i32, i32)>, out: mut List<u8>) ! Thrown {
+fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, starts_made: own StartMap, mat: Materials, rules: Rules, carvers: Carvers, op: Op, feature: usize?, shared: bool, final_only: bool, world: mut Map<i64, RegionChunk>, pois: mut List<(i32, i32, i32, i32, i32)>, out: mut List<u8>, kernel: List<f32>, biome_cache: mut Map<i64, List<i32>>, base_plain: mut Map<i64, RegionChunk>, base_structured: mut Map<i64, RegionChunk>) ! Thrown {
     let Gen { env: Env { facts: Facts { table: states, .. }, .. }, .. } = g
     let min_y = w.level_min
     let height = w.level_height
@@ -317,9 +560,17 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
     var around = List<List<i32>>()
     for dz in -2..3 {
         for dx in -2..3 {
-            var b = List<i32>()
-            try w.biomes.chunk(w.functions.program, op.cx + dx, op.cz + dz, min_y, height, mut b)
-            around.push(b)
+            let bx = op.cx + dx
+            let bz = op.cz + dz
+            let bk = chunk_key(bx, bz)
+            if let cached = biome_cache.find(bk) {
+                around.push(cached.copy())
+            } else {
+                var b = List<i32>()
+                try w.biomes.chunk(w.functions.program, bx, bz, min_y, height, mut b)
+                biome_cache.insert(bk, b.copy())
+                around.push(b)
+            }
         }
     }
     // With structures: the 3×3's references and beardifiers.
@@ -329,10 +580,19 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
     if op.structured {
         for dz in -1..2 {
             for dx in -1..2 {
-                let refs = create_references(placer.structures, starts, op.cx + dx, op.cz + dz)
-                beards.push(beardifier_for(placer.structures, starts, refs, op.cx + dx, op.cz + dz, beard_kernel()))
+                let cx = op.cx + dx
+                let cz = op.cz + dz
+                let ck = chunk_key(cx, cz)
+                let need_beard = not (shared and world.contains(ck)) and not base_structured.contains(ck)
                 if dx == 0 and dz == 0 {
+                    let refs = create_references(placer.structures, starts, cx, cz)
+                    beards.push(if need_beard { beardifier_for(placer.structures, starts, refs, cx, cz, kernel.copy()) } else { none })
                     center_refs = refs
+                } else if need_beard {
+                    let refs = create_references(placer.structures, starts, cx, cz)
+                    beards.push(beardifier_for(placer.structures, starts, refs, cx, cz, kernel.copy()))
+                } else {
+                    beards.push(none)
                 }
             }
         }
@@ -342,13 +602,25 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
         for dx in -1..2 {
             let x = op.cx + dx
             let z = op.cz + dz
+            let ck = chunk_key(x, z)
             var ctx = Context.new(true)
             if not beards.is_empty() {
                 ctx.beard = beards.remove(0)
             }
             if shared {
-                if let kept = world.remove(chunk_key(x, z)) {
+                if let kept = world.remove(ck) {
                     region_chunks.push(kept)
+                    continue
+                }
+            }
+            if op.structured {
+                if let cached = base_structured.find(ck) {
+                    region_chunks.push(cached.copy())
+                    continue
+                }
+            } else {
+                if let cached = base_plain.find(ck) {
+                    region_chunks.push(cached.copy())
                     continue
                 }
             }
@@ -362,7 +634,13 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
                 var corners = Corners.new()
                 try carve_chunk(mut f, mut w.functions, w.shape, mat, rules, states, mut ctx, mut aquifer, mut w.biomes, mut corners, carvers, seed, x, z, false)
             }
-            region_chunks.push(RegionChunk.of(g.env.facts, f))
+            let rc = RegionChunk.of(g.env.facts, f)
+            if op.structured {
+                base_structured.insert(ck, rc.copy())
+            } else {
+                base_plain.insert(ck, rc.copy())
+            }
+            region_chunks.push(rc)
         }
     }
     let center = zoom_of(around, op.cx, op.cz, op.cx, op.cz, min_y, height, w.biomes.seed)

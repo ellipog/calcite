@@ -19,10 +19,10 @@ import rig.density.{run_density}
 import rig.distance.{run_distance}
 import rig.entities_poi.{run_entities_poi}
 import rig.environment.{run_environment}
-import rig.features.{run_features}
+import rig.features.{WorldgenCache, run_features_cached}
 import json.tree.{Json, Member, as_string, take}
 import rig.levels.{run_levels}
-import rig.items.{run_items}
+import rig.items.{ItemProbeCache, run_items_cached}
 import rig.stats.{run_stats}
 import rig.light.{run_light}
 import rig.nbt.{load_language, run_nbt}
@@ -37,7 +37,7 @@ import rig.registries.{Loaded, load_vanilla, run_registries}
 import rig.math.{run_math, run_mth}
 import rig.rng.{run_rng}
 import rig.spawn.{run_spawn}
-import rig.structures.{run_structures}
+import rig.structures.{run_structures_cached}
 import rig.surface.{run_carvers, run_surface}
 import rig.terrain.{run_terrain}
 import rig.tickets.{run_tickets}
@@ -47,7 +47,85 @@ import rig.allow_list.{run_allow_list}
 import rig.text.{run_text}
 import server.play.{block_states, flat_blocks, mob_facts_of}
 import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
 import world.states.{StateCodec}
+
+struct AdapterCache {
+    table: BlockStates? = none
+    state_codec: StateCodec? = none
+    uncarvable: List<i32>? = none
+    plains: u32? = none
+    items: ItemProbeCache? = none
+    worldgen: WorldgenCache? = none
+}
+
+impl AdapterCache {
+    fn get_table(mut self, loaded: Loaded) -> BlockStates ! String {
+        if let t = self.table {
+            return t.copy()
+        }
+        let t = try block_states(loaded.registries)
+        self.table = some(t.copy())
+        return t
+    }
+
+    fn get_state_codec(mut self, loaded: Loaded) -> StateCodec ! String {
+        if let sc = self.state_codec {
+            return sc.copy()
+        }
+        let b = loaded.registries.find_builtin(String("block")) else fail String("there's no block registry")
+        let sc = StateCodec.new(loaded.registries.builtin[b])
+        self.state_codec = some(sc.copy())
+        return sc
+    }
+
+    fn get_uncarvable(mut self, loaded: Loaded) -> List<i32> ! String {
+        if let u = self.uncarvable {
+            return u.copy()
+        }
+        let b = loaded.registries.find_builtin(String("block")) else fail String("there's no block registry")
+        let u = loaded.registries.builtin[b].tag_values(String("uncarvable"))
+        self.uncarvable = some(u.copy())
+        return u
+    }
+
+    fn get_plains(mut self, loaded: Loaded) -> u32 ! String {
+        if let p = self.plains {
+            return p
+        }
+        let b = try flat_blocks(loaded.registries)
+        self.plains = some(b.biome)
+        return b.biome
+    }
+
+    fn ensure_worldgen(mut self, loaded: Loaded) -> String? {
+        if self.worldgen != none {
+            return none
+        }
+        let b = loaded.registries.find_builtin(String("block")) else return some(String("there's no block registry"))
+        let f = loaded.registries.find_builtin(String("fluid")) else return some(String("there's no fluid registry"))
+        let biomes = loaded.registries.find(String("worldgen/biome")) else return some(String("there's no biome registry"))
+        let table = match self.get_table(loaded) {
+            ok(t) => t,
+            err(m) => return some(m),
+        }
+        let uncarvable = match self.get_uncarvable(loaded) {
+            ok(u) => u,
+            err(m) => return some(m),
+        }
+        let mob_facts = match mob_facts_of(loaded.registries) {
+            ok(m) => m,
+            err(m) => return some(m),
+        }
+        match WorldgenCache.new(loaded.registries.builtin[b], loaded.registries.builtin[f], loaded.registries.synced[biomes], table, uncarvable, mob_facts) {
+            ok(c) => {
+                self.worldgen = some(c)
+                return none
+            },
+            err(m) => return some(m),
+        }
+    }
+}
 
 pub fn main() {
     // The registries, the language, the chunk format and vanilla's data load on the first case
@@ -59,6 +137,7 @@ pub fn main() {
     // The same jar as worldgen reads it.
     var gen: Data? = none
     var commands: Tree? = none
+    var cache = AdapterCache {}
     loop {
         let frame = read_frame() else return
         var header = frame.header
@@ -66,7 +145,7 @@ pub fn main() {
         if kind == "hello" {
             hello()
         } else if kind == "run" {
-            run(header, frame.blobs, mut loaded, mut lang, mut format, mut data, mut gen, mut commands)
+            run(header, frame.blobs, mut loaded, mut lang, mut format, mut data, mut gen, mut commands, mut cache)
         } else if kind == "bye" {
             write_frame([Member { key: "type", value: Json.Str("bye") }], [])
             return
@@ -132,7 +211,7 @@ fn hello() {
     write_frame(header, [])
 }
 
-fn run(header: own List<Member>, blobs: own List<List<u8>>, loaded: mut Loaded?, lang: mut Language?, format: mut ChunkFormat?, data: mut Zip?, gen: mut Data?, commands: mut Tree?) {
+fn run(header: own List<Member>, blobs: own List<List<u8>>, loaded: mut Loaded?, lang: mut Language?, format: mut ChunkFormat?, data: mut Zip?, gen: mut Data?, commands: mut Tree?, cache: mut AdapterCache) {
     var h = header
     let id = take(mut h, "id") ?? Json.Null
     let probe = as_string(take(mut h, "probe") ?? Json.Null) ?? String()
@@ -214,13 +293,13 @@ fn run(header: own List<Member>, blobs: own List<List<u8>>, loaded: mut Loaded?,
                 some(l) => if probe == "biomes" {
                     biomes_with(input, blobs, z, l)
                 } else if probe == "terrain" {
-                    terrain_with(input, blobs, z, l)
+                    terrain_with(input, blobs, z, l, mut cache)
                 } else if probe == "features" {
-                    features_with(input, blobs, z, l)
+                    features_with(input, blobs, z, l, mut cache)
                 } else if probe == "structures" {
-                    structures_with(input, blobs, z, l)
+                    structures_with(input, blobs, z, l, mut cache)
                 } else {
-                    surface_with(input, blobs, z, l, probe == "carvers")
+                    surface_with(input, blobs, z, l, probe == "carvers", mut cache)
                 },
                 none => Outcome.Failed(String("the registries didn't load")),
             },
@@ -281,21 +360,21 @@ fn run(header: own List<Member>, blobs: own List<List<u8>>, loaded: mut Loaded?,
             some(l) => if probe == "registries" {
                 run_registries(input, l)
             } else if probe == "chunk" {
-                chunk_with(input, blobs, l)
+                chunk_with(input, blobs, l, mut cache)
             } else if probe == "entities_poi" {
                 run_entities_poi(input, blobs, l.registries)
             } else if probe == "environment" {
                 run_environment(input, blobs, l.registries)
             } else if probe == "items" {
-                run_items(input, blobs, l.registries, mut lang)
+                items_with(input, blobs, l, mut lang, mut cache)
             } else if probe == "block_entity" {
                 run_block_entity(input, l.items)
             } else if probe == "stats" {
                 run_stats(input, l.items)
             } else if probe == "block_state" {
-                match l.registries.find_builtin(String("block")) {
-                    some(b) => run_block_state(input, BlockNames { states: StateCodec.new(l.registries.builtin[b]), entities: List<u32>() }, mut lang),
-                    none => Outcome.Failed(String("there's no block registry")),
+                match cache.get_state_codec(l) {
+                    ok(sc) => run_block_state(input, BlockNames { states: sc, entities: List<u32>() }, mut lang),
+                    err(message) => Outcome.Failed(message),
                 }
             } else if probe == "command_parse" {
                 if commands == none {
@@ -318,7 +397,7 @@ fn run(header: own List<Member>, blobs: own List<List<u8>>, loaded: mut Loaded?,
             } else if probe == "text" {
                 run_text(input, l.registries, mut lang)
             } else if probe == "spawn" {
-                match block_states(l.registries) {
+                match cache.get_table(l) {
                     ok(table) => run_spawn(input, blobs, table),
                     err(message) => Outcome.Failed(message),
                 }
@@ -351,70 +430,100 @@ fn biomes_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded
     return run_biomes(input, blobs, zip, loaded.registries.synced[b])
 }
 
+fn items_with(input: own List<Member>, blobs: List<List<u8>>, loaded: Loaded, lang: mut Language?, cache: mut AdapterCache) -> Outcome {
+    if cache.items == none {
+        if lang == none {
+            match load_language() {
+                ok(l) => lang = some(l),
+                err(message) => return Outcome.Failed(message),
+            }
+        }
+        match ItemProbeCache.new(loaded.registries, lang.copy() ?? Language.empty()) {
+            ok(ic) => cache.items = some(ic),
+            err(message) => return Outcome.Failed(message),
+        }
+    }
+    if let ic = cache.items.take() {
+        var c = ic
+        let out = run_items_cached(input, blobs, loaded.registries, mut c)
+        cache.items = some(c)
+        return out
+    }
+    return Outcome.Failed(String("item codecs didn't load"))
+}
+
 // The `terrain` probe, with vanilla's data, and the block states and block tags of the loaded
 // registries.
-fn terrain_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded) -> Outcome {
-    let b = loaded.registries.find_builtin(String("block")) else return Outcome.Failed(String("there's no block registry"))
-    let table = match block_states(loaded.registries) {
+fn terrain_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded, cache: mut AdapterCache) -> Outcome {
+    let table = match cache.get_table(loaded) {
         ok(t) => t,
         err(message) => return Outcome.Failed(message),
     }
-    return run_terrain(input, blobs, zip, StateCodec.new(loaded.registries.builtin[b]), table)
+    let sc = match cache.get_state_codec(loaded) {
+        ok(s) => s,
+        err(message) => return Outcome.Failed(message),
+    }
+    return run_terrain(input, blobs, zip, sc, table)
 }
 
 // The `surface` probe, or the `carvers` probe if `carve`, with vanilla's data, the block states
 // and block tags, and the biome registry.
-fn surface_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded, carve: bool) -> Outcome {
-    let b = loaded.registries.find_builtin(String("block")) else return Outcome.Failed(String("there's no block registry"))
+fn surface_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded, carve: bool, cache: mut AdapterCache) -> Outcome {
     let biomes = loaded.registries.find(String("worldgen/biome")) else return Outcome.Failed(String("there's no biome registry"))
-    let table = match block_states(loaded.registries) {
+    let table = match cache.get_table(loaded) {
         ok(t) => t,
+        err(message) => return Outcome.Failed(message),
+    }
+    let sc = match cache.get_state_codec(loaded) {
+        ok(s) => s,
         err(message) => return Outcome.Failed(message),
     }
     if carve {
-        let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
-        return run_carvers(input, blobs, zip, StateCodec.new(loaded.registries.builtin[b]), table, loaded.registries.synced[biomes], uncarvable)
+        let uncarvable = match cache.get_uncarvable(loaded) {
+            ok(u) => u,
+            err(message) => return Outcome.Failed(message),
+        }
+        return run_carvers(input, blobs, zip, sc, table, loaded.registries.synced[biomes], uncarvable)
     }
-    return run_surface(input, blobs, zip, StateCodec.new(loaded.registries.builtin[b]), table, loaded.registries.synced[biomes])
+    return run_surface(input, blobs, zip, sc, table, loaded.registries.synced[biomes])
 }
 
 // The `features` probe, with vanilla's data and the block, fluid and biome registries.
-fn features_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded) -> Outcome {
-    let b = loaded.registries.find_builtin(String("block")) else return Outcome.Failed(String("there's no block registry"))
-    let f = loaded.registries.find_builtin(String("fluid")) else return Outcome.Failed(String("there's no fluid registry"))
-    let biomes = loaded.registries.find(String("worldgen/biome")) else return Outcome.Failed(String("there's no biome registry"))
-    let table = match block_states(loaded.registries) {
-        ok(t) => t,
-        err(message) => return Outcome.Failed(message),
+fn features_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded, cache: mut AdapterCache) -> Outcome {
+    if let err_msg = cache.ensure_worldgen(loaded) {
+        return Outcome.Failed(err_msg)
     }
-    let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
-    let mob_facts = match mob_facts_of(loaded.registries) {
-        ok(m) => m,
-        err(message) => return Outcome.Failed(message),
+    if let wg = cache.worldgen.take() {
+        var c = wg
+        let out = run_features_cached(input, blobs, zip, loaded.items, mut c)
+        cache.worldgen = some(c)
+        return out
     }
-    return run_features(input, blobs, zip, loaded.registries.builtin[b], loaded.registries.builtin[f], loaded.registries.synced[biomes], table, uncarvable, loaded.items, mob_facts)
+    return Outcome.Failed(String("worldgen cache didn't load"))
 }
 
 // The `structures` probe, with vanilla's data and the block, fluid and biome registries.
-fn structures_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded) -> Outcome {
-    let b = loaded.registries.find_builtin(String("block")) else return Outcome.Failed(String("there's no block registry"))
-    let f = loaded.registries.find_builtin(String("fluid")) else return Outcome.Failed(String("there's no fluid registry"))
-    let biomes = loaded.registries.find(String("worldgen/biome")) else return Outcome.Failed(String("there's no biome registry"))
-    let table = match block_states(loaded.registries) {
-        ok(t) => t,
-        err(message) => return Outcome.Failed(message),
+fn structures_with(input: own List<Member>, blobs: List<List<u8>>, zip: Data, loaded: Loaded, cache: mut AdapterCache) -> Outcome {
+    if let err_msg = cache.ensure_worldgen(loaded) {
+        return Outcome.Failed(err_msg)
     }
-    return run_structures(input, blobs, zip, loaded.registries.builtin[b], loaded.registries.builtin[f], loaded.registries.synced[biomes], table)
+    if let wg = cache.worldgen.take() {
+        var c = wg
+        let out = run_structures_cached(input, blobs, zip, mut c)
+        cache.worldgen = some(c)
+        return out
+    }
+    return Outcome.Failed(String("worldgen cache didn't load"))
 }
 
 // The `chunk` probe, with the block tags and biomes of the loaded registries.
-fn chunk_with(input: own List<Member>, blobs: List<List<u8>>, loaded: Loaded) -> Outcome {
-    let table = match block_states(loaded.registries) {
+fn chunk_with(input: own List<Member>, blobs: List<List<u8>>, loaded: Loaded, cache: mut AdapterCache) -> Outcome {
+    let table = match cache.get_table(loaded) {
         ok(t) => t,
         err(message) => return Outcome.Failed(message),
     }
-    let plains = match flat_blocks(loaded.registries) {
-        ok(b) => b.biome,
+    let plains = match cache.get_plains(loaded) {
+        ok(b) => b,
         err(message) => return Outcome.Failed(message),
     }
     return run_chunk(input, blobs, table, plains)
