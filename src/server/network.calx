@@ -76,7 +76,7 @@ import server.config.{RESTART_REJOIN}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.layout.{Layout, Placed}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, promotion_order, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -1230,6 +1230,9 @@ struct ActiveLocated {
 struct LevelEntities {
     list: Entities = Entities()
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
+    // What each chunk's coming to be full added, waiting for its promotion to be tracked, in the
+    // order they came, as `promotion_order` has them tracked (CAL-1387).
+    unpromoted: LinkedMap<i64, List<(i32, bool)>> = LinkedMap<i64, List<(i32, bool)>>()
     trackers: Map<i32, Tracker> = Map<i32, Tracker>()
     visible: OpenHashSet<i64> = OpenHashSet<i64>()
     loads: OpenHashMap<i64, bool> = OpenHashMap<i64, bool>()
@@ -46407,6 +46410,124 @@ impl Network {
         }
     }
 
+    // The trackers of the level `d` in `entityMap`, as they are now.
+    fn tracked_now(mut self, d: usize) -> OpenHashMap<i32, bool> {
+        let es = self.take_entities(d)
+        let now = es.tracked.copy()
+        self.put_entities(d, es)
+        return now
+    }
+
+    // What the chunk at `k` of the level `d` added as it came to be full, tracked since `before`,
+    // held back to be tracked as it's promoted, `promote_run` (CAL-1387): `entityMap` goes back to
+    // `before`, but for what the adds took out or changed.
+    fn hold_unpromoted(mut self, d: usize, k: i64, before: own OpenHashMap<i32, bool>) {
+        var es = self.take_entities(d)
+        var added = List<(i32, bool)>()
+        var changed = List<(i32, bool)>()
+        for (id, player) in es.tracked {
+            if let was = before.get(id) {
+                if was != player {
+                    changed.push((id, player))
+                }
+            } else {
+                added.push((id, player))
+            }
+        }
+        if added.is_empty() {
+            self.put_entities(d, es)
+            return
+        }
+        var taken = List<i32>()
+        for (id, _) in before {
+            if not es.tracked.contains(id) {
+                taken.push(id)
+            }
+        }
+        var back = before
+        for id in taken {
+            _ = back.remove(id)
+        }
+        for (id, player) in changed {
+            back.insert(id, player)
+        }
+        es.tracked = back
+        if let held = mut es.unpromoted.find(k) {
+            for a in added {
+                held.push(a)
+            }
+        } else {
+            es.unpromoted.insert(k, added)
+        }
+        self.put_entities(d, es)
+    }
+
+    // `startTracking` of what the chunk at `k` of the level `d` added as it came to be full, held
+    // back till its promotion, `ChunkMap.addEntity` into `entityMap`: section by section, then in
+    // each one's order, `getExistingSectionsInChunk`; what's left the chunk since after, if it's
+    // still tracked (CAL-1387).
+    fn track_unpromoted(mut self, d: usize, k: i64) {
+        var es = self.take_entities(d)
+        let held = es.unpromoted.remove(k) else {
+            self.put_entities(d, es)
+            return
+        }
+        var left = Map<i32, bool>()
+        for (id, player) in held {
+            left.insert(id, player)
+        }
+        for id in es.list.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
+            if let player = left.remove(id) {
+                es.tracked.insert(id, player)
+            }
+        }
+        for (id, player) in held {
+            if left.contains(id) and es.trackers.contains(id) {
+                es.tracked.insert(id, player)
+            }
+        }
+        self.put_entities(d, es)
+    }
+
+    // What the `run` of chunks that came to be full added is tracked in the order they're
+    // promoted, `promotion_order`, with the rest still waiting before them (CAL-1387).
+    fn promote_run(mut self, d: usize, run: List<(i64, i32)>) {
+        let es = self.take_entities(d)
+        var in_run = OpenHashSet<i64>()
+        for (k, _) in run {
+            in_run.insert(k)
+        }
+        var waiting = List<(i64, i32)>()
+        for (k, _) in es.unpromoted {
+            if not in_run.contains(k) {
+                waiting.push((k, self.levels[d].promotion_reach(k)))
+            }
+        }
+        self.put_entities(d, es)
+        // Of the chunks whose promotions the run could finish, those full before it.
+        var full = OpenHashSet<i64>()
+        var around = run.copy()
+        for w in waiting {
+            around.push(w)
+        }
+        for (k, _) in around {
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            for dz in -2..3 {
+                for dx in -2..3 {
+                    let n = ChunkPos { x: x + dx, z: z + dz }.pack()
+                    if not in_run.contains(n) and self.levels[d].is_told_full(n) {
+                        full.insert(n)
+                    }
+                }
+            }
+        }
+        let (order, _) = promotion_order(run, waiting, full)
+        for k in order {
+            self.track_unpromoted(d, k)
+        }
+    }
+
     // `startTracking` of what's in the chunk at `pos` of the level `d` as it opens after the pass
     // that made it full (CAL-1378): section by section, then in each one's order,
     // `getExistingSectionsInChunk`, each tracker's `updatePlayers` for the level's players.
@@ -46642,8 +46763,21 @@ impl Network {
             }
         }
         let changes = self.levels[d].take_full_changes()
+        // The run that came to be full, each with the reach its promotion waits for, whose
+        // entities are tracked in the order they're promoted once it's all added (CAL-1387).
+        var run = List<(i64, i32)>()
+        for (pos, change) in changes {
+            if change == FullChange.Came or change == FullChange.Hidden {
+                run.push((pos.pack(), self.levels[d].promotion_reach(pos.pack())))
+            }
+        }
+        var run_promoted = run.is_empty()
         for (pos, change) in changes {
             let k = pos.pack()
+            if change == FullChange.Shown and not run_promoted {
+                self.promote_run(d, run)
+                run_promoted = true
+            }
             // Full now, its entities accessible; or full with them hidden, what its generation
             // made added, `postLoadProtoChunk`, but not tracked till its promotion's confirmed
             // (CAL-1193); or, hidden till now, they're tracked now.
@@ -46665,6 +46799,7 @@ impl Network {
             // What was in one that stopped being full stops being tracked (CAL-934); one that came
             // hidden keeps its status, its confirmation cancelled (CAL-1193).
             if change == FullChange.Gone {
+                self.track_unpromoted(d, k)
                 self.stop_tracking_chunk(d, pos)
             }
             var es = self.take_entities(d)
@@ -46696,12 +46831,18 @@ impl Network {
                 if full {
                     self.pair_come_full(d, pos)
                 }
+                // What it adds is tracked as it's promoted, `startTracking`, not as it's added:
+                // the order they go into `entityMap` is the order its tick sends their changes
+                // in, where their IDs share a place in its table (CAL-1387).
+                let before = self.tracked_now(d)
                 self.add_world_entities(d, pos)
                 self.add_generated(d, pos)
+                self.hold_unpromoted(d, k, before)
                 self.coming_full = none
             } else if full {
                 // Its confirmation tracks what's in it, `updatePlayers`, the chunk ready to send
                 // by then, `onChunkReadyToSend`, so what it made pairs only where it's been sent.
+                self.track_unpromoted(d, k)
                 self.pair_come_full(d, pos)
             }
             // Its saved entities are asked for as it's accessible, not while it's hidden, as
@@ -46710,6 +46851,9 @@ impl Network {
             if full and fresh {
                 self.ask_entities(d, pos)
             }
+        }
+        if not run_promoted {
+            self.promote_run(d, run)
         }
         // The entities of each chunk come to tick its entities go to the tick list's end, as
         // `updateChunkStatus` has each start ticking, `startTicking`, after the players there are
@@ -46747,6 +46891,7 @@ impl Network {
         }
         for pos in self.levels[d].take_full_drops() {
             let k = pos.pack()
+            self.track_unpromoted(d, k)
             self.stop_tracking_chunk(d, pos)
             var es = self.take_entities(d)
             es.visible.remove(k)
