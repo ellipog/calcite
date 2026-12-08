@@ -704,12 +704,14 @@ impl Program {
                 }
             },
             Spline { curve: cv, .. } => {
-                let (sf, sc, used_s) = spline_meta(self, cv)
+                let (sf, sc, used_s, slo, shi) = spline_meta(self, cv)
                 for us in used_s {
                     self.bump_use(us)
                 }
                 fl = sf
                 c = sc
+                lo = slo
+                hi = shi
             },
             Caching { id: _, input } => {
                 self.bump_use(input)
@@ -873,7 +875,84 @@ fn unary_static_range(op: UnaryOp, lo: f32, hi: f32) -> (f32, f32, bool, bool) {
     }
 }
 
-fn spline_meta(p: Program, c: usize) -> (u16, u32, List<usize>) {
+fn curve_static_range(p: Program, c: usize) -> (f64, f64, bool) {
+    match p.curves[c] {
+        Curve.Constant(v) => {
+            if v.is_finite() and f64(v).abs() < 1e12 {
+                return (f64(v), f64(v), true)
+            }
+            return (0.0, 0.0, false)
+        },
+        Curve.Points { coordinate: _, sampler, locations, derivatives, values, constants: _ } => {
+            if (p.flags[sampler] & FLAG_FINITE) == 0 {
+                return (0.0, 0.0, false)
+            }
+            let slo = f64(p.range_lo[sampler])
+            let shi = f64(p.range_hi[sampler])
+            if not slo.is_finite() or not shi.is_finite() or slo.abs().max(shi.abs()) > 1e8 {
+                return (0.0, 0.0, false)
+            }
+            let n = p.floats[locations].len()
+            if n == 0 or p.floats[derivatives].len() != n or p.lists[values].len() != n {
+                return (0.0, 0.0, false)
+            }
+            var vlo = f64.INFINITY
+            var vhi = f64.NEG_INFINITY
+            var v0_lo = 0.0
+            var v0_hi = 0.0
+            var vn_lo = 0.0
+            var vn_hi = 0.0
+            for i in 0..n {
+                let l = f64(p.floats[locations][i])
+                let d = f64(p.floats[derivatives][i])
+                if not l.is_finite() or not d.is_finite() or l.abs() > 1e8 or d.abs() > 1e8 {
+                    return (0.0, 0.0, false)
+                }
+                if i > 0 and not (f64(p.floats[locations][i - 1]) < l) {
+                    return (0.0, 0.0, false)
+                }
+                let (clo, chi, valid) = curve_static_range(p, p.lists[values][i])
+                if not valid {
+                    return (0.0, 0.0, false)
+                }
+                if i == 0 {
+                    v0_lo = clo
+                    v0_hi = chi
+                }
+                if i == n - 1 {
+                    vn_lo = clo
+                    vn_hi = chi
+                }
+                vlo = vlo.min(clo)
+                vhi = vhi.max(chi)
+            }
+            var rlo = vlo
+            var rhi = vhi
+            if slo < f64(p.floats[locations][0]) {
+                let ext = f64(p.floats[derivatives][0]).abs() * (f64(p.floats[locations][0]) - slo)
+                rlo = rlo.min(v0_lo - ext)
+                rhi = rhi.max(v0_hi + ext)
+            }
+            if shi > f64(p.floats[locations][n - 1]) {
+                let ext = f64(p.floats[derivatives][n - 1]).abs() * (shi - f64(p.floats[locations][n - 1]))
+                rlo = rlo.min(vn_lo - ext)
+                rhi = rhi.max(vn_hi + ext)
+            }
+            for i in 0..n - 1 {
+                let dx = f64(p.floats[locations][i + 1]) - f64(p.floats[locations][i])
+                let bump = (f64(p.floats[derivatives][i]).abs() + f64(p.floats[derivatives][i + 1]).abs()) * dx * 0.25 + (vhi - vlo) * 0.25
+                rlo = rlo.min(vlo - bump)
+                rhi = rhi.max(vhi + bump)
+            }
+            if not rlo.is_finite() or not rhi.is_finite() or rlo.abs().max(rhi.abs()) > 1e15 {
+                return (0.0, 0.0, false)
+            }
+            return (rlo, rhi, true)
+        },
+    }
+}
+
+fn spline_meta(p: Program, c: usize) -> (u16, u32, List<usize>, f32, f32) {
     var fl: u16 = 0
     var all_y = true
     var all_xz = true
@@ -904,7 +983,21 @@ fn spline_meta(p: Program, c: usize) -> (u16, u32, List<usize>) {
     if all_xz {
         fl = fl | FLAG_XZ_ONLY
     }
-    return (fl, cost, seen_s)
+    var lo = f32.NEG_INFINITY
+    var hi = f32.INFINITY
+    let (rlo, rhi, valid) = curve_static_range(p, c)
+    if valid {
+        let (wlo, whi, fin) = widen_f32(rlo, rhi)
+        if fin {
+            lo = wlo
+            hi = whi
+            fl = fl | FLAG_FINITE
+            if lo > 0.0f32 {
+                fl = fl | FLAG_NON_NEG
+            }
+        }
+    }
+    return (fl, cost, seen_s, lo, hi)
 }
 
 // Whether `root` gives the exact same bits for every finite value of `target` (and `inner`)
@@ -1096,6 +1189,15 @@ pub struct Context {
     dag_vol: List<Volume> = List<Volume>()
     dag_buf: List<List<f32>> = List<List<f32>>()
     dag_exact_zero: List<bool> = List<bool>()
+    // Per-chunk 1-column 2D point cache for pure `FLAG_XZ_ONLY` nodes in `sample()`.
+    pt2d_gen: List<u32> = List<u32>()
+    pt2d_xz: List<i64> = List<i64>()
+    pt2d_val: List<f32> = List<f32>()
+    // Exact `(x.to_bits(), z.to_bits())` memo for 2D `ShiftedXz` (`ys == 0.0`) in `sample()`.
+    pt2d_sh_gen: List<u32> = List<u32>()
+    pt2d_sh_x: List<u64> = List<u64>()
+    pt2d_sh_z: List<u64> = List<u64>()
+    pt2d_sh_val: List<f32> = List<f32>()
 }
 
 impl Context {
@@ -1117,6 +1219,12 @@ impl Context {
         if self.dag_gen == 0xFFFFFFFFu32 {
             for i in 0..self.dag_seen.len() {
                 self.dag_seen[i] = 0u32
+            }
+            for i in 0..self.pt2d_gen.len() {
+                self.pt2d_gen[i] = 0u32
+            }
+            for i in 0..self.pt2d_sh_gen.len() {
+                self.pt2d_sh_gen[i] = 0u32
             }
             self.dag_gen = 1u32
         } else {
@@ -1715,6 +1823,30 @@ fn select(x: f32, thresholds: List<f32>, functions: List<usize>) -> usize {
 
 /// `sampleValue`: sampler `s` at the block.
 pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32) -> f32 ! Thrown {
+    let fl = p.flags[s]
+    if (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW | FLAG_CONTEXT_DEP | FLAG_HAS_CACHE)) == FLAG_XZ_ONLY and p.cost[s] >= 1u32 {
+        let ns = p.samplers.len()
+        if ctx.pt2d_gen.len() < ns {
+            while ctx.pt2d_gen.len() < ns {
+                ctx.pt2d_gen.push(0u32)
+                ctx.pt2d_xz.push(0)
+                ctx.pt2d_val.push(0.0f32)
+            }
+        }
+        let key = (i64(bx) << 32) | (i64(bz) & 0xFFFFFFFF)
+        if ctx.pt2d_gen[s] == ctx.dag_gen and ctx.pt2d_xz[s] == key {
+            return ctx.pt2d_val[s]
+        }
+        let v = try sample_body(p, mut ctx, s, bx, by, bz)
+        ctx.pt2d_xz[s] = key
+        ctx.pt2d_val[s] = v
+        ctx.pt2d_gen[s] = ctx.dag_gen
+        return v
+    }
+    return try sample_body(p, mut ctx, s, bx, by, bz)
+}
+
+fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32) -> f32 ! Thrown {
     match p.samplers[s] {
         Constant(v) => return v,
         Beard => {
@@ -1745,8 +1877,30 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
         Noise { noise, xz, ys } => return p.noises[noise].get(f64(bx) * xz, f64(by) * ys, f64(bz) * xz),
         ShiftedXz { sx, sz, noise, xz, ys } => {
             let x = f64(bx) * xz + f64(try sample(p, mut ctx, sx, bx, by, bz))
-            let y = f64(by) * ys
             let z = f64(bz) * xz + f64(try sample(p, mut ctx, sz, bx, by, bz))
+            if ys == 0.0 {
+                let ns = p.samplers.len()
+                if ctx.pt2d_sh_gen.len() < ns {
+                    while ctx.pt2d_sh_gen.len() < ns {
+                        ctx.pt2d_sh_gen.push(0u32)
+                        ctx.pt2d_sh_x.push(0u64)
+                        ctx.pt2d_sh_z.push(0u64)
+                        ctx.pt2d_sh_val.push(0.0f32)
+                    }
+                }
+                let xb = x.to_bits()
+                let zb = z.to_bits()
+                if ctx.pt2d_sh_gen[s] == ctx.dag_gen and ctx.pt2d_sh_x[s] == xb and ctx.pt2d_sh_z[s] == zb {
+                    return ctx.pt2d_sh_val[s]
+                }
+                let v = p.noises[noise].get(x, 0.0, z)
+                ctx.pt2d_sh_x[s] = xb
+                ctx.pt2d_sh_z[s] = zb
+                ctx.pt2d_sh_val[s] = v
+                ctx.pt2d_sh_gen[s] = ctx.dag_gen
+                return v
+            }
+            let y = f64(by) * ys
             return p.noises[noise].get(x, y, z)
         },
         ShiftedXyz { sx, sy, sz, noise, xz, ys } => {
@@ -1794,12 +1948,26 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
             if l <= bound {
                 return l
             }
+            let rf = p.flags[right]
+            if (rf & (FLAG_FINITE | FLAG_CAN_THROW)) == FLAG_FINITE and ((rf & FLAG_HAS_CACHE) == 0 or not ctx.cached or not ctx.exact_zero_sign) {
+                let tight = p.range_lo[right]
+                if l < tight or (l <= tight and (l != 0.0f32 or not ctx.exact_zero_sign)) {
+                    return l
+                }
+            }
             return l.min(try sample(p, mut ctx, right, bx, by, bz))
         },
         Max { left, right, bound } => {
             let l = try sample(p, mut ctx, left, bx, by, bz)
             if l >= bound {
                 return l
+            }
+            let rf = p.flags[right]
+            if (rf & (FLAG_FINITE | FLAG_CAN_THROW)) == FLAG_FINITE and ((rf & FLAG_HAS_CACHE) == 0 or not ctx.cached or not ctx.exact_zero_sign) {
+                let tight = p.range_hi[right]
+                if l > tight or (l >= tight and (l != 0.0f32 or not ctx.exact_zero_sign)) {
+                    return l
+                }
             }
             return l.max(try sample(p, mut ctx, right, bx, by, bz))
         },
