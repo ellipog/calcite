@@ -791,6 +791,9 @@ pub enum Removal {
     Gust(f64, f64, f64, f32)
     Ooze(f64, f64, f64, Aabb)
     Webs(List<(i32, i32, i32)>)
+    /// `WeavingMobEffect.spawnCobwebsRandomlyAround` deferred past an earlier `Gust`, so it reads
+    /// the blocks after the `TRIGGER` explosion changed them (CAL-1417).
+    Weave((i32, i32, i32), LegacyRandom)
 }
 
 /// What a living entity's effects do as it's taken out killed, `triggerOnDeathMobEffects`
@@ -2075,6 +2078,10 @@ pub struct Living {
     /// `ArmorStand.updateInvisibilityStatus`.
     pub effects: List<ActiveEffect> = List<ActiveEffect>()
     pub effects_dirty: bool = false
+    /// Structural changes to `effects` (push, remove, clear), mirroring Java `HashMap.modCount`
+    /// so `tick_effects` exits cleanly like vanilla's `ConcurrentModificationException` catch when
+    /// a totem pop replaces the effect list (CAL-1417).
+    pub effects_mod: u64 = 0u64
     pub stand: bool = false
     /// Whether a player rides it, and what of its effects changed since for the server to tell the
     /// players riding it, in its order, `sendEffectToPassengers` and `onEffectsRemoved` (CAL-701).
@@ -2620,6 +2627,7 @@ impl Living {
     pub fn remove_effect(mut self, lf: LivingFacts, id: i32) -> bool {
         let at = self.effect_at(id) else return false
         _ = self.effects.remove(at)
+        self.effects_mod += 1u64
         self.effect_removed(lf, id)
         return true
     }
@@ -2631,6 +2639,7 @@ impl Living {
         }
         let all = self.effects.copy()
         self.effects.clear()
+        self.effects_mod += 1u64
         for e in all {
             self.effect_removed(lf, e.id)
         }
@@ -3461,17 +3470,26 @@ impl Living {
     /// the same from run to run, so where it has two of them they come in the order they came.
     pub fn removal_effects<B: CollisionBlocks>(mut self, f: Facts, blocks: B, weaves: bool) -> List<Removal> {
         var out = List<Removal>()
+        var gusted = false
         for e in self.effects.copy() {
             if e.id == WIND_CHARGED {
                 let strength = 3.0f32 + self.body.random.next_float() * 2.0f32
                 out.push(Removal.Gust(self.body.x, self.body.y + f64(self.body.height / 2.0f32), self.body.z, strength))
+                gusted = true
             } else if e.id == OOZING {
                 out.push(Removal.Ooze(self.body.x, self.body.y + 0.5, self.body.z, self.body.bounding_box().inflate(2.0, 2.0, 2.0)))
             } else if e.id == WEAVING and weaves {
-                out.push(Removal.Webs(webs_about(f, blocks, mut self.body.random, self.body.block())))
+                if gusted {
+                    out.push(Removal.Weave(self.body.block(), self.body.random))
+                } else {
+                    out.push(Removal.Webs(webs_about(f, blocks, mut self.body.random, self.body.block())))
+                }
             }
         }
-        self.effects.clear()
+        if not self.effects.is_empty() {
+            self.effects.clear()
+            self.effects_mod += 1u64
+        }
         return out
     }
 
@@ -3525,6 +3543,7 @@ impl Living {
             }
         } else {
             self.effects.push(e.copy())
+            self.effects_mod += 1u64
             self.effects_dirty = true
             self.modifiers_on(lf, e.id, e.amplifier())
             self.tell_riders(RiderTold.Shown(e.copy()))
@@ -4831,6 +4850,21 @@ impl Living {
     pub fn show(mut self, what: own Shown, heard: usize) {
         self.shown.push(what)
         self.shown_after.push(heard)
+    }
+
+    /// Shows `what` at `heard`, inserted before any entry from `from` on whose sound index is
+    /// later than `heard` (CAL-1417): keeps `Shown.Damaged` before `Shown.Infested` queued at the
+    /// end of `Mob.hurt`.
+    pub fn show_in_order(mut self, what: own Shown, heard: usize, from: usize) {
+        var at = self.shown.len()
+        for i in from..self.shown.len() {
+            if self.shown_after[i] > heard {
+                at = i
+                break
+            }
+        }
+        self.shown.insert(at, what)
+        self.shown_after.insert(at, heard)
     }
 
     // `calculateFallPower`: how far past its safe distance it fell.

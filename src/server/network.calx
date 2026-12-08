@@ -17772,6 +17772,17 @@ impl Network {
         return true
     }
 
+    // Whether the level `d`'s entities are currently in `self.entities` (not lent out).
+    fn entities_in(self, d: usize) -> bool {
+        if d >= self.entities.len() {
+            return true
+        }
+        return match self.entities[d] {
+            some(_) => true,
+            none => false,
+        }
+    }
+
     // Whether every level's entities, the items and the living facts are in, as an advancement's
     // loot and function need them (CAL-1240).
     fn world_whole(self) -> bool {
@@ -31187,6 +31198,11 @@ impl Network {
                         self.create_or_extend_raid(mut con, at)
                     }
                 },
+                EffectEvent.RefreshAttributes => {
+                    if self.entities_in(d) {
+                        self.waypoint_ranges(mut con)
+                    }
+                },
             }
         }
     }
@@ -35041,8 +35057,15 @@ impl Network {
             // (CAL-1071).
             let kept = acted and not (e.id == RAID_OMEN and omen_at and con.player.raid_omen_at == none)
             if hurt != NO_HURT {
+                let mod_before = con.player.effects.mod_count
                 let name = if hurt == WITHER_HURT { "wither" } else { "magic" }
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, name), amount)
+                // If the hurt mutated the active effects (e.g. a totem pop's `ClearAll` +
+                // `Apply`), exit cleanly as vanilla's `ConcurrentModificationException` catch does
+                // (CAL-1417).
+                if con.player.effects.mod_count != mod_before {
+                    break
+                }
             }
             if i >= con.player.effects.list.len() {
                 break
@@ -40433,6 +40456,14 @@ impl Network {
                 Removal.Gust(x, y, z, strength) => _ = self.gust(d, id, r.copy(), x, y, z, strength),
                 Removal.Ooze(x, y, z, near) => self.ooze(d, id, x, y, z, near),
                 Removal.Webs(places) => self.weave(d, places),
+                Removal.Weave(at, rng) => {
+                    if let shared = self.levels[d].shared_env() {
+                        let Env { facts: f, .. } = shared.value
+                        var random = rng
+                        let places = webs_about(f, self.levels[d], mut random, at)
+                        self.weave(d, places)
+                    }
+                },
             }
         }
     }
@@ -52949,15 +52980,25 @@ impl Network {
         let me = con.player.entity_id
         let source = Damage { kind: lf.damage.id_named(name), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var es = self.take_entities(d)
-        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, source, amount, none, mut missing)
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, source, amount, none, mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         if h.dies {
             es.list.give_back_mob(m)
             self.put_entities(d, es)
             self.after_kill(mut con, d, id)
+            if not infested.is_empty() {
+                self.let_out_infested_now(d, infested, mut con)
+            }
             es = self.take_entities(d)
             m = es.list.lend_mob(id) ?? panic("a mob thorns killed went missing")
+        } else if not infested.is_empty() {
+            es.list.give_back_mob(m)
+            self.put_entities(d, es)
+            self.let_out_infested_now(d, infested, mut con)
+            es = self.take_entities(d)
+            m = es.list.lend_mob(id) ?? panic("an infested mob thorns hurt went missing")
         }
         if let t = h.reinforce {
             es.list.give_back_mob(m)
@@ -64552,9 +64593,19 @@ impl Network {
             let killed = self.kill_grants.take() ?? self.held_grants.len()
             self.grants_due_first(mut con, killed)
             self.after_kill(mut con, d, id)
+            if not s.infested.is_empty() {
+                self.let_out_infested_now(d, s.infested.copy(), mut con)
+            }
             self.grants_due(mut con)
             es = self.take_entities(d)
             mob = es.list.lend_mob(id) ?? panic("a mob killed went missing")
+        } else if not s.infested.is_empty() {
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            self.let_out_infested_now(d, s.infested.copy(), mut con)
+            self.grants_due(mut con)
+            es = self.take_entities(d)
+            mob = es.list.lend_mob(id) ?? panic("an infested mob went missing")
         }
         // The reinforcements a zombie called, after its death, as `Zombie.hurtServer` calls them,
         // the attacker among the level's players while their connection's out.
@@ -66155,12 +66206,14 @@ impl Network {
             return none
         }
         var missing = List<String>()
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, none, mut missing)
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, none, mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         s.hurt = h.hurt
         s.dies = h.dies
         s.reinforce = h.reinforce
+        s.infested = infested
         self.swung(mut con, d, mut s)
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -67346,7 +67399,8 @@ impl Network {
             return
         }
         var missing = List<String>()
-        let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, some(part), mut missing)
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+        let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, s.source, s.base + s.magic, some(part), mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         // Its breath's cloud the hurt ended, discarded as its `setPhase` follows `reallyHurt`,
@@ -67368,8 +67422,17 @@ impl Network {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             self.after_kill(mut con, d, owner)
+            if not infested.is_empty() {
+                self.let_out_infested_now(d, infested, mut con)
+            }
             es = self.take_entities(d)
             mob = es.list.lend_mob(owner) ?? panic("an ender dragon killed went missing")
+        } else if not infested.is_empty() {
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            self.let_out_infested_now(d, infested, mut con)
+            es = self.take_entities(d)
+            mob = es.list.lend_mob(owner) ?? panic("an infested ender dragon went missing")
         }
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
@@ -67472,7 +67535,8 @@ impl Network {
         let who = player_id(con)
         let me = con.player.entity_id
         let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, amount, some(part), mut missing)
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+        let h = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, amount, some(part), mut infested, mut missing)
         self.items = some(items)
         self.living_facts = some(lf)
         let slot = con.conn.slot()
@@ -67487,6 +67551,9 @@ impl Network {
         self.put_entities(d, es)
         if h.dies {
             self.after_kill(mut con, d, dragon)
+        }
+        if not infested.is_empty() {
+            self.let_out_infested_now(d, infested, mut con)
         }
     }
 
@@ -67933,7 +68000,7 @@ impl Network {
     // it as the level works it out, `Mob.ward` (D439), and the armor effectiveness of the player's
     // weapon, breach's, `weapon_armor` (D443). An ender dragon hurt through its part `part`,
     // `EnderDragonPart.hurtServer`, as `hurt_part` hurts it, else as the mob it is (CAL-167).
-    fn hurt_mob(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, lf: LivingFacts, items: ItemCodecs, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> Hurt {
+    fn hurt_mob(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, lf: LivingFacts, items: ItemCodecs, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> Hurt {
         var sounds = List<EntitySound>()
         let now = self.world.game_time
         let me = self.brief_of(con)
@@ -68041,21 +68108,33 @@ impl Network {
         var ink = List<Shown>()
         var saved = List<Shown>()
         var saved_after = List<usize>()
-        if squid_kind(mob.species) or h.totem {
+        if mob.living.shown.len() > shown_before {
             var kept = List<Shown>()
             var kept_after = List<usize>()
+            var took_any = false
             for n in 0..mob.living.shown.len() {
-                if n >= shown_before and squid_kind(mob.species) and is_spread(mob.living.shown[n]) {
-                    ink.push(mob.living.shown[n].copy())
-                } else if n >= shown_before and h.totem and is_teleport_shown(mob.living.shown[n]) {
-                    saved.push(mob.living.shown[n].copy())
-                    saved_after.push(mob.living.shown_after[n])
-                } else {
-                    kept.push(mob.living.shown[n].copy())
-                    kept_after.push(mob.living.shown_after[n])
+                if n >= shown_before {
+                    if let Shown.Infested(fish) = mob.living.shown[n] {
+                        for each in fish {
+                            infested.push(each)
+                        }
+                        took_any = true
+                        continue
+                    } else if squid_kind(mob.species) and is_spread(mob.living.shown[n]) {
+                        ink.push(mob.living.shown[n].copy())
+                        took_any = true
+                        continue
+                    } else if h.totem and is_teleport_shown(mob.living.shown[n]) {
+                        saved.push(mob.living.shown[n].copy())
+                        saved_after.push(mob.living.shown_after[n])
+                        took_any = true
+                        continue
+                    }
                 }
+                kept.push(mob.living.shown[n].copy())
+                kept_after.push(mob.living.shown_after[n])
             }
-            if not ink.is_empty() or not saved.is_empty() {
+            if took_any {
                 mob.living.shown = kept
                 mob.living.shown_after = kept_after
             }
@@ -68671,7 +68750,8 @@ impl Network {
             return
         }
         var missing = List<String>()
-        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, s.source, amount, none, mut missing)
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+        let h = self.hurt_mob(mut con, d, es, mut m, lf, items, s.source, amount, none, mut infested, mut missing)
         var heard = List<EntitySound>()
         if h.hurt {
             // A sulfur cube's holding a block its own, by the sweep's damage, its hit sound heard
@@ -68683,6 +68763,13 @@ impl Network {
         }
         self.items = some(items)
         self.living_facts = some(lf)
+        if not h.dies and not infested.is_empty() {
+            es.list.give_back_mob(m)
+            self.put_entities(d, es)
+            self.let_out_infested_now(d, infested.copy(), mut con)
+            es = self.take_entities(d)
+            m = es.list.lend_mob(id) ?? panic("an infested mob swept went missing")
+        }
         var here = true
         if h.hurt {
             self.put_entities(d, es)
@@ -68698,6 +68785,9 @@ impl Network {
         self.put_entities(d, es)
         if h.dies {
             self.after_kill(mut con, d, id)
+            if not infested.is_empty() {
+                self.let_out_infested_now(d, infested, mut con)
+            }
         }
     }
 
@@ -92662,8 +92752,11 @@ impl Network {
             let height = f32.nearest(f64(scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale).1))
             let fish = infested_silverfish(mut random, con.player.x, con.player.y, con.player.z, height, con.player.x_rot, con.player.y_rot)
             con.player.random = some(random)
-            let into = self.hurt_in ?? d
-            self.let_out_infested(into, fish)
+            if not fish.is_empty() {
+                self.send_level_events_with(d, mut con)
+                let into = self.hurt_in ?? d
+                self.let_out_infested_with(into, fish, lf, mut con)
+            }
         }
         // `ENTITY_HURT_PLAYER`, then the `PLAYER_HURT_ENTITY` of the player who caused it, as
         // `hurtServer` ends (CAL-164), whether it was blocked with them, and what was blocked,
@@ -97101,8 +97194,48 @@ impl Network {
             silverfish.living.body.vz = f64(mz)
             self.add_mob(d, silverfish)
             self.levels[d].play_sound_from_source(String("entity.silverfish.hurt"), x, y, z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
+            self.send_level_events(d)
         }
-        self.send_level_events(d)
+    }
+
+    // `let_out_infested` while the player `con` is taken out of `self.connections` and `lf` is
+    // lent out by the caller (CAL-1417): adds each silverfish with `add_mob_with` and flushes its
+    // hurt sound immediately after so `con` gets immediate pairing, hears the sound, and sees
+    // vanilla per-silverfish packet order when two spawn.
+    fn let_out_infested_with(mut self, d: usize, fish: List<((f64, f64, f64), (f32, f32, f32))>, lf: LivingFacts, con: mut Connection) {
+        if fish.is_empty() or not self.items_ready() or not self.mob_facts_ready() {
+            return
+        }
+        let kind = self.entity_type("minecraft:silverfish")
+        for (at, way) in fish {
+            let (x, y, z) = at
+            let (mx, my, mz) = way
+            let facts = self.mob_facts.take() else return
+            self.entity_ids += 1
+            let id = self.entity_ids
+            let seed = self.entity_seed(id)
+            var silverfish = Mob.made(lf, facts, SILVERFISH, u32.wrap(kind), id, seed, x, y, z)
+            self.mob_facts = some(facts)
+            let yaw = self.levels[d].next_float() * 360.0f32
+            silverfish.living.snap_to(x, y, z, yaw, 0.0f32)
+            silverfish.living.body.vx = f64(mx)
+            silverfish.living.body.vy = f64(my)
+            silverfish.living.body.vz = f64(mz)
+            self.add_mob_with(d, silverfish, mut con)
+            self.levels[d].play_sound_from_source(String("entity.silverfish.hurt"), x, y, z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
+            self.send_level_events_with(d, mut con)
+        }
+    }
+
+    // `let_out_infested_with` when `self.living_facts` is in `self` (CAL-1417).
+    fn let_out_infested_now(mut self, d: usize, fish: List<((f64, f64, f64), (f32, f32, f32))>, con: mut Connection) {
+        if fish.is_empty() or not self.living_ready(d) {
+            return
+        }
+        let lf = self.living_facts.take() else return
+        let into = self.hurt_in ?? d
+        self.let_out_infested_with(into, fish, lf, mut con)
+        self.living_facts = some(lf)
     }
 
     fn let_out(mut self, d: usize, x: f64, y: f64, z: f64) -> i32? {
@@ -98132,7 +98265,8 @@ impl Network {
                 return false
             }
             var missing = List<String>()
-            let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, base + magic, some(at), mut missing)
+            var infested = List<((f64, f64, f64), (f32, f32, f32))>()
+            let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, base + magic, some(at), mut infested, mut missing)
             self.items = some(items)
             self.living_facts = some(lf)
             // Its breath's cloud the hurt ended, as `attack_part` has it.
@@ -98152,6 +98286,9 @@ impl Network {
             self.put_entities(d, es)
             if st.dies {
                 self.after_kill(mut con, d, owner)
+            }
+            if not infested.is_empty() {
+                self.let_out_infested_now(d, infested, mut con)
             }
         }
         if s.knocks {
@@ -99302,14 +99439,16 @@ impl Network {
             return none
         }
         var missing = List<String>()
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
         // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
         let body_part = if mob.species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf2, items2, source, base + magic, body_part, mut missing)
+        let h = self.hurt_mob(mut con, d, es, mut mob, lf2, items2, source, base + magic, body_part, mut infested, mut missing)
         self.items = some(items2)
         self.living_facts = some(lf2)
         s.hurt = h.hurt
         s.dies = h.dies
         s.reinforce = h.reinforce
+        s.infested = infested
         for miss in missing {
             self.levels[d].unimplemented(miss)
         }
@@ -101115,7 +101254,9 @@ impl Network {
             let old_id = con.player.entity_id
             con.player.entity_id = made
             for e in old_effects {
-                _ = self.effect_player(mut con, e, none)
+                // `ServerPlayer.restoreFrom`: `new MobEffectInstance(effect)` copies `now`
+                // without `hiddenEffect` (`setDetailsFrom`, CAL-1417).
+                _ = self.effect_player(mut con, ActiveEffect { id: e.id, now: e.now }, none)
             }
             con.player.entity_id = old_id
         }
@@ -101360,44 +101501,33 @@ impl Network {
         let (_, height) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
         let r = Removed { at: (con.player.x, con.player.y, con.player.z), uuid: (who.most, who.least), silent: silent, player: true, effects: List<Removal>(), wet: con.player.in_water }
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(id))
-        var effects = List<Removal>()
+        self.send_level_events_with(d, mut con)
+        // Run each effect's `onMobRemoved` in order so `WindCharged`'s `TRIGGER` explosion
+        // updates blocks before `Weaving` inspects them (CAL-1417).
         for k in kinds {
             if k == WIND_CHARGED {
                 let strength = 3.0f32 + random.next_float() * 2.0f32
-                effects.push(Removal.Gust(con.player.x, con.player.y + f64(height / 2.0f32), con.player.z, strength))
+                let (e, look) = self.gust(d, id, r.copy(), con.player.x, con.player.y + f64(height / 2.0f32), con.player.z, strength) else continue
+                let (dx, dy, dz) = (con.player.x - e.x, con.player.y - e.y, con.player.z - e.z)
+                if dx * dx + dy * dy + dz * dz < 4096.0 {
+                    let particle = blast_particle(look, e.small(), self.particle_id(if e.small() { look.small.copy() } else { look.large.copy() }))
+                    let sound = self.blast_sound(look)
+                    let count = self.blast_count
+                    self.send(mut con, ClientboundExplode { center: Point { x: e.x, y: e.y, z: e.z }, radius: e.radius, block_count: count, knockback: none, particle: particle, sound: sound, block_particles: List<BlastParticle>(), play_sound: not silent }, State.Play)
+                }
             } else if k == OOZING {
-                effects.push(Removal.Ooze(con.player.x, con.player.y + 0.5, con.player.z, box.inflate(2.0, 2.0, 2.0)))
+                var slimes = self.ooze_slimes(d, id, con.player.x, con.player.y + 0.5, con.player.z, box.inflate(2.0, 2.0, 2.0))
+                while not slimes.is_empty() {
+                    self.add_mob_with(d, slimes.remove(0), mut con)
+                }
             } else {
                 let at = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
-                effects.push(Removal.Webs(webs_about(f, self.levels[d], mut random, at)))
+                let places = webs_about(f, self.levels[d], mut random, at)
+                self.weave_held(d, places)
+                self.send_level_events_with(d, mut con)
             }
         }
         con.player.random = some(random)
-        self.send_level_events_with(d, mut con)
-        for each in effects {
-            match each {
-                Removal.Gust(x, y, z, strength) => {
-                    let (e, look) = self.gust(d, id, r.copy(), x, y, z, strength) else continue
-                    let (dx, dy, dz) = (con.player.x - e.x, con.player.y - e.y, con.player.z - e.z)
-                    if dx * dx + dy * dy + dz * dz < 4096.0 {
-                        let particle = blast_particle(look, e.small(), self.particle_id(if e.small() { look.small.copy() } else { look.large.copy() }))
-                        let sound = self.blast_sound(look)
-                        let count = self.blast_count
-                        self.send(mut con, ClientboundExplode { center: Point { x: e.x, y: e.y, z: e.z }, radius: e.radius, block_count: count, knockback: none, particle: particle, sound: sound, block_particles: List<BlastParticle>(), play_sound: not silent }, State.Play)
-                    }
-                },
-                Removal.Ooze(x, y, z, near) => {
-                    var slimes = self.ooze_slimes(d, id, x, y, z, near)
-                    while not slimes.is_empty() {
-                        self.add_mob_with(d, slimes.remove(0), mut con)
-                    }
-                },
-                Removal.Webs(places) => {
-                    self.weave_held(d, places)
-                    self.send_level_events_with(d, mut con)
-                },
-            }
-        }
     }
 
     // `remove_dead` of the player, `killed` where they're removed as one that died is, `KILLED`,
@@ -105838,6 +105968,7 @@ struct Struck {
     magic: f32
     armored: bool
     reinforce: i32? = none
+    infested: List<((f64, f64, f64), (f32, f32, f32))> = List<((f64, f64, f64), (f32, f32, f32))>()
     // Whether what it struck is living, which an ender dragon's part isn't, so its damage isn't
     // counted dealt nor its hearts shown, `damageStatsAndHearts` (CAL-167).
     living: bool = true
