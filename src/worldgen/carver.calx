@@ -33,6 +33,10 @@ const PROTECTED_ON_TOP: i32 = 7
 // The side of the window of chunks whose corners' biomes `Corners` keeps, and its places.
 const CORNER_SIDE: i32 = 128
 const CORNER_PLACES: usize = 16384
+// The side of the window of chunks whose simulated carver paths `Corners` keeps, and its places.
+const CARVE_SIDE: i32 = 64
+const CARVE_PLACES: usize = 4096
+const NO_CARVE_KEY: i64 = i64(i32.MIN) << 32
 /// `(float) (Math.PI * 2)`, `(float) (Math.PI / 2)` and `(float) Math.PI`.
 const TURN: f32 = 6.2831855f32
 const QUARTER_TURN: f32 = 1.5707964f32
@@ -263,20 +267,64 @@ impl Carvers {
 // Carving.
 
 /// `CarvingMask`: the blocks the carvers carve, in the chunk's columns from `min_y` up to
-/// `max_y`, each column's run of heights after the one before, the columns `z` fastest.
+/// `max_y`, stored as `words_per_col` `u64` words per column (`z` fastest, then `x`).
 struct Mask {
     min_y: i32
     max_y: i32
     height: i32
-    bits: List<bool>
+    words_per_col: usize
+    bits: List<u64>
     any: bool
 }
 
 impl Mask {
     fn carve(mut self, x: i32, y: i32, z: i32) {
-        self.bits[usize.wrap(y - self.min_y + (z + (x << 4)) * self.height)] = true
+        let col = usize.wrap(z + (x << 4))
+        let ry = usize.wrap(y - self.min_y)
+        let wi = col * self.words_per_col + (ry >> 6)
+        self.bits[wi] = self.bits[wi] | (1u64 << u64(ry & 63))
         self.any = true
     }
+
+    fn has(self, col: usize, ry: i32) -> bool {
+        let r = usize.wrap(ry)
+        return (self.bits[col * self.words_per_col + (r >> 6)] & (1u64 << u64(r & 63))) != 0u64
+    }
+}
+
+// One ellipsoid step recorded from a source chunk's cave or canyon simulation.
+struct CachedEll {
+    x: f64
+    y: f64
+    z: f64
+    hr: f64
+    vr: f64
+    step: i32
+}
+
+// One recorded cave room, cave tunnel segment (with optional split children), or canyon, with its
+// conservative chunk bounding box for O(1) rejection on non-overlapping target chunks.
+struct CachedTunnel {
+    min_cx: i32
+    max_cx: i32
+    min_cz: i32
+    max_cz: i32
+    dist: i32
+    thick: f32
+    is_canyon: bool
+    floor_level: f64
+    widths_idx: usize
+    first_ell: usize
+    ell_count: usize
+    split_left: i32
+    split_right: i32
+    is_root: bool
+}
+
+struct CarveSlot {
+    tunnels: List<CachedTunnel> = List<CachedTunnel>()
+    ells: List<CachedEll> = List<CachedEll>()
+    widths: List<List<f32>> = List<List<f32>>()
 }
 
 /// What keeps a carver from a block of its ellipsoid: the cave's floor, or the canyon's widths.
@@ -301,12 +349,38 @@ struct Carving {
 pub struct Corners {
     keys: List<i64> = List<i64>()
     biomes: List<i32> = List<i32>()
+    // Direct-mapped 64x64 cache of each source chunk's simulated cave/canyon paths, avoiding
+    // 289x redundant tunnel simulation across surrounding chunks.
+    carve_keys: List<i64> = List<i64>()
+    carve_seed: i64 = 0
+    carve_min_y: i32 = 0
+    carve_depth: i32 = 0
+    carve_ready: bool = false
+    carve_slots: List<CarveSlot> = List<CarveSlot>()
+    mask_words: List<u64> = List<u64>()
 }
 
 impl Corners {
     /// No biomes kept.
     pub fn new() -> Corners {
         return Corners {}
+    }
+
+    fn ensure_carve_cache(mut self, seed: i64, min_y: i32, depth: i32) {
+        if self.carve_ready and self.carve_seed == seed and self.carve_min_y == min_y and self.carve_depth == depth {
+            return
+        }
+        self.carve_seed = seed
+        self.carve_min_y = min_y
+        self.carve_depth = depth
+        self.carve_ready = true
+        self.carve_keys = [NO_CARVE_KEY; CARVE_PLACES]
+        if self.carve_slots.len() != CARVE_PLACES {
+            self.carve_slots.clear()
+            for _ in 0..CARVE_PLACES {
+                self.carve_slots.push(CarveSlot {})
+            }
+        }
     }
 
     // The biome kept for the chunk at `x`, `z`, whose `chunk_key` is `key`, if it's kept.
@@ -337,6 +411,10 @@ impl Corners {
 // Where the chunk at `x`, `z` is kept in `Corners`.
 fn corner_place(x: i32, z: i32) -> usize {
     return usize.wrap((x & (CORNER_SIDE - 1)) | ((z & (CORNER_SIDE - 1)) * CORNER_SIDE))
+}
+
+fn carve_place(x: i32, z: i32) -> usize {
+    return usize.wrap((x & (CARVE_SIDE - 1)) | ((z & (CARVE_SIDE - 1)) * CARVE_SIDE))
 }
 
 /// `buildTerrain` of the chunk at `cx`, `cz` saved before the world grew down, `f` holding what was
@@ -383,13 +461,27 @@ pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: M
     let max_y = gen.min_y + gen.depth - 1 - (if upgrading { 0 } else { PROTECTED_ON_TOP })
     let min_y = gen.min_y + 1
     let height = max_y - min_y + 1
+    let words_per_col = usize.wrap((height + 63) >> 6)
+    let total_words = 256 * words_per_col
+    var mask_bits = List<u64>()
+    if corners.mask_words.len() == total_words {
+        for i in 0..total_words {
+            corners.mask_words[i] = 0u64
+        }
+        mask_bits = corners.mask_words.copy()
+    } else {
+        mask_bits = [0u64; total_words]
+    }
     var c = Carving {
         chunk_x: cx,
         chunk_z: cz,
         gen: gen,
-        mask: Mask { min_y: min_y, max_y: max_y, height: height, bits: [false; usize.wrap(256 * height)], any: false },
+        mask: Mask { min_y: min_y, max_y: max_y, height: height, words_per_col: words_per_col, bits: mask_bits, any: false },
     }
     var random = WorldgenRandom.new(LegacyRandom.new(0))
+    if not carvers.fixed {
+        corners.ensure_carve_cache(seed, gen.min_y, gen.depth)
+    }
     for dx in -RANGE..RANGE + 1 {
         for dz in -RANGE..RANGE + 1 {
             let sx = cx + dx
@@ -398,19 +490,313 @@ pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: M
                 try start(carvers, carvers.everywhere, mut random, mut c, seed, sx, sz)
             } else {
                 let key = i64(u32.wrap(sx)) | (i64(u32.wrap(sz)) << 32)
-                var biome = 0
-                if let known = corners.get(sx, sz, key) {
-                    biome = known
-                } else {
-                    biome = try biomes.at(functions.program, (sx << 4) >> 2, 0, (sz << 4) >> 2)
-                    corners.put(sx, sz, key, biome)
+                let slot_idx = carve_place(sx, sz)
+                if corners.carve_keys[slot_idx] != key or key == NO_CARVE_KEY {
+                    var biome = 0
+                    if let known = corners.get(sx, sz, key) {
+                        biome = known
+                    } else {
+                        biome = try biomes.at(functions.program, (sx << 4) >> 2, 0, (sz << 4) >> 2)
+                        corners.put(sx, sz, key, biome)
+                    }
+                    corners.carve_slots[slot_idx].tunnels.clear()
+                    corners.carve_slots[slot_idx].ells.clear()
+                    corners.carve_slots[slot_idx].widths.clear()
+                    try record_start(carvers, carvers.by_biome[usize.wrap(biome)], mut random, gen, seed, sx, sz, mut corners.carve_slots[slot_idx])
+                    if key != NO_CARVE_KEY {
+                        corners.carve_keys[slot_idx] = key
+                    }
                 }
-                try start(carvers, carvers.by_biome[usize.wrap(biome)], mut random, mut c, seed, sx, sz)
+                replay_slot(corners.carve_slots[slot_idx], mut c)
             }
         }
     }
     if c.mask.any {
         try apply_mask(mut f, mut functions, shape, mat, rules, states, mut ctx, mut aquifer, mut biomes, carvers, c.mask, cx, cz)
+    }
+    corners.mask_words = c.mask.bits
+}
+
+// Records all caves and canyons starting in `(sx, sz)` into `slot` once, for reuse across all
+// 289 target chunks within range 8.
+fn record_start(carvers: Carvers, list: List<usize>, r: mut WorldgenRandom<LegacyRandom>, gen: GenContext, seed: i64, sx: i32, sz: i32, slot: mut CarveSlot) ! Thrown {
+    var index: i64 = 0
+    for k in list {
+        r.set_large_feature_seed(seed + index, sx, sz)
+        if carvers.table[k].starts(mut r) {
+            match carvers.table[k] {
+                Carver.Cave(cave) => try record_cave(cave, carvers.sin, mut r, gen, sx, sz, mut slot),
+                Carver.Canyon(canyon) => try record_canyon(canyon, carvers.sin, mut r, gen, sx, sz, mut slot),
+            }
+        }
+        index += 1
+    }
+}
+
+fn record_cave(cave: CaveCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRandom>, gen: GenContext, sx: i32, sz: i32, slot: mut CarveSlot) ! Thrown {
+    let count = try cave.count.sample(mut r)
+    for _ in 0..count {
+        let x = f64((sx << 4) + r.next_int_below(16))
+        let y = f64(try cave.y.sample(mut r, gen))
+        let z = f64((sz << 4) + r.next_int_below(16))
+        let horizontal = f64(cave.horizontal.sample(mut r))
+        let vertical = f64(cave.vertical.sample(mut r))
+        let start_vertical = f64(cave.start_vertical.sample(mut r))
+        let floor_level = f64(cave.floor_level.sample(mut r))
+        var tunnels = 1
+        if r.next_int_below(4) == 0 {
+            let y_scale = f64(cave.room_vertical.sample(mut r))
+            let thickness = 1.0f32 + r.next_float() * 6.0f32
+            let hr = 1.5 + f64(sin.sin(f64(QUARTER_TURN)) * thickness)
+            let vr = hr * y_scale
+            let rx = x + 1.0
+            let first = slot.ells.len()
+            slot.ells.push(CachedEll { x: rx, y: y, z: z, hr: hr, vr: vr, step: -1 })
+            slot.tunnels.push(CachedTunnel {
+                min_cx: (floor(rx - hr) - 16) >> 4,
+                max_cx: (floor(rx + hr) + 16) >> 4,
+                min_cz: (floor(z - hr) - 16) >> 4,
+                max_cz: (floor(z + hr) + 16) >> 4,
+                dist: 0,
+                thick: 0.0f32,
+                is_canyon: false,
+                floor_level: floor_level,
+                widths_idx: 0,
+                first_ell: first,
+                ell_count: 1,
+                split_left: -1,
+                split_right: -1,
+                is_root: true,
+            })
+            tunnels += r.next_int_below(4)
+        }
+        for _ in 0..tunnels {
+            let horizontal_rotation = r.next_float() * TURN
+            let vertical_rotation = (r.next_float() - 0.5f32) / 4.0f32
+            var thickness = cave.thickness.sample(mut r)
+            if cave.weird_thickness_bias and r.next_int_below(10) == 0 {
+                let a = r.next_float()
+                let b = r.next_float()
+                thickness *= a * b * 3.0f32 + 1.0f32
+            }
+            let distance = MAX_DISTANCE - r.next_int_below(MAX_DISTANCE / 4)
+            let tunnel_seed = r.next_long()
+            let t = Tunnel { x: x, y: y, z: z, horizontal: horizontal, vertical: vertical, thickness: thickness, horizontal_rotation: horizontal_rotation, vertical_rotation: vertical_rotation, step: 0, distance: distance, y_scale: start_vertical }
+            _ = record_tunnel(sin, tunnel_seed, t, floor_level, true, mut slot)
+        }
+    }
+}
+
+fn record_tunnel(sin: SinTable, seed: i64, t: Tunnel, floor_level: f64, is_root: bool, slot: mut CarveSlot) -> i32 {
+    var r = LegacyRandom.new(seed)
+    let split = r.next_int_below(t.distance / 2) + t.distance / 4
+    let steep = r.next_int_below(6) == 0
+    var y_rota = 0.0f32
+    var x_rota = 0.0f32
+    var x = t.x
+    var y = t.y
+    var z = t.z
+    var horizontal_rotation = t.horizontal_rotation
+    var vertical_rotation = t.vertical_rotation
+    var step = t.step
+    let first = slot.ells.len()
+    var min_cx = i32.MAX
+    var max_cx = i32.MIN
+    var min_cz = i32.MAX
+    var max_cz = i32.MIN
+    var split_left: i32 = -1
+    var split_right: i32 = -1
+    var ell_count: usize = 0
+    while step < t.distance {
+        let horizontal_radius = 1.5 + f64(sin.sin(f64(HALF_TURN * f32.nearest(step) / f32.nearest(t.distance))) * t.thickness)
+        let vertical_radius = horizontal_radius * t.y_scale
+        let cos_x = sin.cos(f64(vertical_rotation))
+        x += f64(sin.cos(f64(horizontal_rotation)) * cos_x)
+        y += f64(sin.sin(f64(vertical_rotation)))
+        z += f64(sin.sin(f64(horizontal_rotation)) * cos_x)
+        vertical_rotation *= if steep { 0.92f32 } else { 0.7f32 }
+        vertical_rotation += x_rota * 0.1f32
+        horizontal_rotation += y_rota * 0.1f32
+        x_rota *= 0.9f32
+        y_rota *= 0.75f32
+        let a = r.next_float()
+        let b = r.next_float()
+        let d = r.next_float()
+        x_rota += (a - b) * d * 2.0f32
+        let e = r.next_float()
+        let g = r.next_float()
+        let h = r.next_float()
+        y_rota += (e - g) * h * 4.0f32
+        if step == split and t.thickness > 1.0f32 {
+            let left_seed = r.next_long()
+            let left_thickness = r.next_float() * 0.5f32 + 0.5f32
+            let left = Tunnel { x: x, y: y, z: z, horizontal: t.horizontal, vertical: t.vertical, thickness: left_thickness, horizontal_rotation: horizontal_rotation - QUARTER_TURN, vertical_rotation: vertical_rotation / 3.0f32, step: step, distance: t.distance, y_scale: 1.0 }
+            let right_seed = r.next_long()
+            let right_thickness = r.next_float() * 0.5f32 + 0.5f32
+            let right = Tunnel { x: x, y: y, z: z, horizontal: t.horizontal, vertical: t.vertical, thickness: right_thickness, horizontal_rotation: horizontal_rotation + QUARTER_TURN, vertical_rotation: vertical_rotation / 3.0f32, step: step, distance: t.distance, y_scale: 1.0 }
+            // Record parent ellipsoids contiguous before children append theirs!
+            ell_count = slot.ells.len() - first
+            let tid = slot.tunnels.len()
+            slot.tunnels.push(CachedTunnel {
+                min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
+                dist: t.distance, thick: t.thickness, is_canyon: false, floor_level: floor_level,
+                widths_idx: 0, first_ell: first, ell_count: ell_count,
+                split_left: -1, split_right: -1, is_root: is_root,
+            })
+            split_left = record_tunnel(sin, left_seed, left, floor_level, false, mut slot)
+            split_right = record_tunnel(sin, right_seed, right, floor_level, false, mut slot)
+            if split_left >= 0 {
+                let lt = slot.tunnels[usize.wrap(split_left)]
+                min_cx = min_cx.min(lt.min_cx)
+                max_cx = max_cx.max(lt.max_cx)
+                min_cz = min_cz.min(lt.min_cz)
+                max_cz = max_cz.max(lt.max_cz)
+            }
+            if split_right >= 0 {
+                let rt = slot.tunnels[usize.wrap(split_right)]
+                min_cx = min_cx.min(rt.min_cx)
+                max_cx = max_cx.max(rt.max_cx)
+                min_cz = min_cz.min(rt.min_cz)
+                max_cz = max_cz.max(rt.max_cz)
+            }
+            slot.tunnels[tid].min_cx = min_cx
+            slot.tunnels[tid].max_cx = max_cx
+            slot.tunnels[tid].min_cz = min_cz
+            slot.tunnels[tid].max_cz = max_cz
+            slot.tunnels[tid].split_left = split_left
+            slot.tunnels[tid].split_right = split_right
+            return i32.wrap(tid)
+        }
+        if r.next_int_below(4) != 0 {
+            let hr = horizontal_radius * t.horizontal
+            let vr = vertical_radius * t.vertical
+            slot.ells.push(CachedEll { x: x, y: y, z: z, hr: hr, vr: vr, step: step })
+            min_cx = min_cx.min((floor(x - hr) - 16) >> 4)
+            max_cx = max_cx.max((floor(x + hr) + 16) >> 4)
+            min_cz = min_cz.min((floor(z - hr) - 16) >> 4)
+            max_cz = max_cz.max((floor(z + hr) + 16) >> 4)
+        }
+        step += 1
+    }
+    ell_count = slot.ells.len() - first
+    if ell_count == 0 {
+        return -1
+    }
+    let tid = slot.tunnels.len()
+    slot.tunnels.push(CachedTunnel {
+        min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
+        dist: t.distance, thick: t.thickness, is_canyon: false, floor_level: floor_level,
+        widths_idx: 0, first_ell: first, ell_count: ell_count,
+        split_left: -1, split_right: -1, is_root: is_root,
+    })
+    return i32.wrap(tid)
+}
+
+fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRandom>, gen: GenContext, sx: i32, sz: i32, slot: mut CarveSlot) ! Thrown {
+    let x = f64((sx << 4) + r.next_int_below(16))
+    let y = try canyon.y.sample(mut r, gen)
+    let z = f64((sz << 4) + r.next_int_below(16))
+    let horizontal_rotation = r.next_float() * TURN
+    let vertical_rotation = canyon.vertical_rotation.sample(mut r)
+    let y_scale = f64(canyon.y_scale.sample(mut r))
+    let thickness = canyon.thickness.sample(mut r)
+    let distance = i32.saturate(f64(f32.nearest(MAX_DISTANCE) * canyon.distance_factor.sample(mut r)))
+    let tunnel_seed = r.next_long()
+    var t = LegacyRandom.new(tunnel_seed)
+    let widths = width_factors(canyon, gen, mut t)
+    var x_now = x
+    var y_now = f64(y)
+    var z_now = z
+    var horizontal = horizontal_rotation
+    var vertical = vertical_rotation
+    var y_rota = 0.0f32
+    var x_rota = 0.0f32
+    var step = 0
+    let first = slot.ells.len()
+    var min_cx = i32.MAX
+    var max_cx = i32.MIN
+    var min_cz = i32.MAX
+    var max_cz = i32.MIN
+    while step < distance {
+        var horizontal_radius = 1.5 + f64(sin.sin(f64(f32.nearest(step) * HALF_TURN / f32.nearest(distance))) * thickness)
+        var vertical_radius = horizontal_radius * y_scale
+        horizontal_radius *= f64(canyon.horizontal_factor.sample(mut t))
+        let multiplier = 1.0f32 - (0.5f32 - f32.nearest(step) / f32.nearest(distance)).abs() * 2.0f32
+        let factor = canyon.vertical_default + canyon.vertical_center * multiplier
+        let between = t.next_float() * (1.0f32 - 0.75f32) + 0.75f32
+        vertical_radius = f64(factor) * vertical_radius * f64(between)
+        let xc = sin.cos(f64(vertical))
+        let xs = sin.sin(f64(vertical))
+        x_now += f64(sin.cos(f64(horizontal)) * xc)
+        y_now += f64(xs)
+        z_now += f64(sin.sin(f64(horizontal)) * xc)
+        vertical *= 0.7f32
+        vertical += x_rota * 0.05f32
+        horizontal += y_rota * 0.05f32
+        x_rota *= 0.8f32
+        y_rota *= 0.5f32
+        let a = t.next_float()
+        let b = t.next_float()
+        let d = t.next_float()
+        x_rota += (a - b) * d * 2.0f32
+        let e = t.next_float()
+        let g = t.next_float()
+        let h = t.next_float()
+        y_rota += (e - g) * h * 4.0f32
+        if t.next_int_below(4) != 0 {
+            slot.ells.push(CachedEll { x: x_now, y: y_now, z: z_now, hr: horizontal_radius, vr: vertical_radius, step: step })
+            min_cx = min_cx.min((floor(x_now - horizontal_radius) - 16) >> 4)
+            max_cx = max_cx.max((floor(x_now + horizontal_radius) + 16) >> 4)
+            min_cz = min_cz.min((floor(z_now - horizontal_radius) - 16) >> 4)
+            max_cz = max_cz.max((floor(z_now + horizontal_radius) + 16) >> 4)
+        }
+        step += 1
+    }
+    let ell_count = slot.ells.len() - first
+    if ell_count == 0 {
+        return
+    }
+    let w_idx = slot.widths.len()
+    slot.widths.push(widths)
+    slot.tunnels.push(CachedTunnel {
+        min_cx: min_cx, max_cx: max_cx, min_cz: min_cz, max_cz: max_cz,
+        dist: distance, thick: thickness, is_canyon: true, floor_level: 0.0,
+        widths_idx: w_idx, first_ell: first, ell_count: ell_count,
+        split_left: -1, split_right: -1, is_root: true,
+    })
+}
+
+fn replay_slot(slot: CarveSlot, c: mut Carving) {
+    for i in 0..slot.tunnels.len() {
+        if slot.tunnels[i].is_root {
+            replay_tunnel(slot, i, mut c)
+        }
+    }
+}
+
+fn replay_tunnel(slot: CarveSlot, tid: usize, c: mut Carving) {
+    let t = slot.tunnels[tid]
+    if c.chunk_x < t.min_cx or c.chunk_x > t.max_cx or c.chunk_z < t.min_cz or c.chunk_z > t.max_cz {
+        return
+    }
+    let skip = if t.is_canyon { Skip.Canyon } else { Skip.Cave(t.floor_level) }
+    let end = t.first_ell + t.ell_count
+    for i in t.first_ell..end {
+        let e = slot.ells[i]
+        if e.step >= 0 and not can_reach(c, e.x, e.z, e.step, t.dist, t.thick) {
+            return
+        }
+        if t.is_canyon {
+            carve_ellipsoid(mut c, e.x, e.y, e.z, e.hr, e.vr, skip, slot.widths[t.widths_idx])
+        } else {
+            carve_ellipsoid(mut c, e.x, e.y, e.z, e.hr, e.vr, skip, [])
+        }
+    }
+    if t.split_left >= 0 {
+        replay_tunnel(slot, usize.wrap(t.split_left), mut c)
+    }
+    if t.split_right >= 0 {
+        replay_tunnel(slot, usize.wrap(t.split_right), mut c)
     }
 }
 
@@ -670,15 +1056,33 @@ fn carve_ellipsoid(c: mut Carving, x: f64, y: f64, z: f64, horizontal_radius: f6
 /// mycelium down to dirt, the dirt gets the rule's top material.
 fn apply_mask(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, aquifer: mut Aquifer, biomes: mut SourceBiomes, carvers: Carvers, mask: Mask, cx: i32, cz: i32) ! Thrown {
     let h = mask.height
+    let wpc = mask.words_per_col
     for column in 0..256 {
+        let col = usize.wrap(column)
+        let base_w = col * wpc
+        var any_col = false
+        for w in 0..wpc {
+            if mask.bits[base_w + w] != 0u64 {
+                any_col = true
+                break
+            }
+        }
+        if not any_col {
+            continue
+        }
         let x = column >> 4
         let z = column & 15
-        let base = column * h
         var i = 0
         while i < h {
-            if mask.bits[usize.wrap(base + i)] {
+            let wi = usize.wrap(i >> 6)
+            let word = mask.bits[base_w + wi]
+            if word == 0u64 {
+                i = ((i >> 6) + 1) << 6
+                continue
+            }
+            if mask.has(col, i) {
                 var end = i
-                while end + 1 < h and mask.bits[usize.wrap(base + end + 1)] {
+                while end + 1 < h and mask.has(col, end + 1) {
                     end += 1
                 }
                 try fill_run(mut f, mut functions, shape, mat, rules, states, mut ctx, mut aquifer, mut biomes, carvers, cx, cz, x, z, mask.min_y + i, mask.min_y + end)

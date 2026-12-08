@@ -541,6 +541,7 @@ struct OreBuffers {
     richness: usize
     gap: usize
     density_values: List<f32>
+    any_positive: bool = true
 }
 
 /// A rule compiled for a chunk: the volume its prefilled densities cover, the preliminary
@@ -578,12 +579,19 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
             let ds = try functions.sampler(rules.ores[k].density)
             var dv = try zeros(c.narrowed.size())
             try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
+            var any_pos = false
+            for vi in 0..dv.len() {
+                if dv[vi] > 0.0f32 {
+                    any_pos = true
+                    break
+                }
+            }
             let rs = try functions.sampler(rules.ores[k].richness)
             if c.narrowed.size() > 0 {
                 _ = try sample(functions.program, mut ctx, rs, c.narrowed.block_x(0), c.narrowed.block_y(0), c.narrowed.block_z(0))
             }
             let gs = try functions.sampler(rules.ores[k].gap)
-            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: dv }
+            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: if any_pos { dv } else { [] }, any_positive: any_pos }
         },
         _ => {},
     }
@@ -690,6 +698,15 @@ impl Cursor {
         self.gx = gx
         self.gz = gz
         self.depth = surface_depth(mat, bx, bz)
+    }
+
+    fn update_xz_depth(mut self, bx: i32, bz: i32, gx: i32, gz: i32, depth: i32) {
+        self.xz += 1
+        self.bx = bx
+        self.bz = bz
+        self.gx = gx
+        self.gz = gz
+        self.depth = depth
     }
 }
 
@@ -980,12 +997,24 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
             return failing
         },
         Rule.Ore(k) => {
-            // Where the block's prefilled density is at most 0 the vein gives nothing, so only
-            // the blocks above 0 are worked out.
+            // Where no block of the chunk's narrowed volume has a positive vein density, no block
+            // inside `narrowed` can place ore.
             let nv = c.narrowed
             let rx = cur.bx - nv.min_x
             let rz = cur.bz - nv.min_z
             let flat = nv.step_x == 1 and nv.step_y == 1 and nv.step_z == 1 and rx >= 0 and rz >= 0 and rx < nv.size_x and rz < nv.size_z
+            if not c.ores[k].any_positive and flat {
+                var all_in = true
+                for s in spans {
+                    if s.bottom < nv.min_y or s.top >= nv.min_y + nv.size_y {
+                        all_in = false
+                        break
+                    }
+                }
+                if all_in {
+                    return spans
+                }
+            }
             let first = if flat { nv.index(rx, 0, rz) } else { 0 }
             var rest = List<Span>()
             for s in spans {
@@ -999,6 +1028,10 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                         var ry = y - nv.min_y
                         if ry >= 0 and ry < nv.size_y {
                             let stop = s.bottom.max(nv.min_y) - nv.min_y
+                            if not c.ores[k].any_positive {
+                                y = nv.min_y + stop - 1
+                                continue
+                            }
                             ry = last_positive(c.ores[k].density_values, first, ry, stop)
                             y = nv.min_y + ry
                             if ry < stop {
@@ -1406,6 +1439,9 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
     var tree = List<Rule>()
     var root = NOTHING
     var pruned = false
+    // Batch-evaluate the 16x16 2D surface-depth noise once for the whole chunk.
+    var depth_noise: List<f32> = [0.0f32; 256]
+    mat.surface.eval_grid_16x16_2d(cx << 4, cz << 4, mut depth_noise)
     for x in 0..16 {
         for z in 0..16 {
             let bx = (cx << 4) + x
@@ -1419,7 +1455,9 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             let height = f.world_surface[column]
             let gx = f.world_surface[usize.wrap((x + 1).min(15) + z * 16)] - f.world_surface[usize.wrap((x - 1).max(0) + z * 16)]
             let gz = f.world_surface[usize.wrap(x + (z + 1).min(15) * 16)] - f.world_surface[usize.wrap(x + (z - 1).max(0) * 16)]
-            cur.update_xz(mat, bx, bz, gx, gz)
+            var dr = mat.noise_random.at(bx, 0, bz)
+            let d = i32.saturate(f64(depth_noise[usize.wrap(x * 16 + z)]) * 2.75 + 3.0 + dr.next_double() * 0.25)
+            cur.update_xz_depth(bx, bz, gx, gz, d)
             // The column's stretches of stone are read before any block is placed, as each
             // block's place is worked out from the blocks as they were.
             col.clear()
@@ -1498,7 +1536,22 @@ fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Cont
     }
     var seen: List<bool> = [false; rules.rules.len()]
     var seen_conditions: List<bool> = [false; rules.conditions.len()]
-    try compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root)
+    let prev_whole = ctx.whole
+    let prev_zero = ctx.exact_zero_sign
+    if narrowed.size_x == 16 and narrowed.size_z == 16 {
+        ctx.whole = some(narrowed)
+        ctx.exact_zero_sign = false
+    }
+    var err_out: Thrown? = none
+    match compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root) {
+        ok => {},
+        err(t) => err_out = some(t),
+    }
+    ctx.whole = prev_whole
+    ctx.exact_zero_sign = prev_zero
+    if let t = err_out {
+        fail t
+    }
     match functions.sampler(mat.preliminary) {
         ok(s) => c.preliminary = s,
         err(thrown) => c.preliminary_thrown = some(thrown),
@@ -1573,10 +1626,24 @@ pub fn place(f: mut Filled, states: BlockStates, x: i32, z: i32, y: i32, state: 
     if y < f.min_y or y >= f.min_y + f.height {
         return
     }
-    let column = usize.wrap(x + z * 16)
     f.states[usize.wrap(((y - f.min_y) << 8) | (z << 4) | x)] = u16.wrap(state)
-    update(mut f.ocean_floor, f.states, states, OCEAN_FLOOR_WG, column, x, z, y, state, f.min_y)
-    update(mut f.world_surface, f.states, states, WORLD_SURFACE_WG, column, x, z, y, state, f.min_y)
+    let column = usize.wrap(x + z * 16)
+    let of_first = f.ocean_floor[column]
+    if y >= of_first {
+        if states.counts_in(OCEAN_FLOOR_WG, state) {
+            f.ocean_floor[column] = y + 1
+        }
+    } else if y == of_first - 1 and not states.counts_in(OCEAN_FLOOR_WG, state) {
+        update(mut f.ocean_floor, f.states, states, OCEAN_FLOOR_WG, column, x, z, y, state, f.min_y)
+    }
+    let ws_first = f.world_surface[column]
+    if y >= ws_first {
+        if states.counts_in(WORLD_SURFACE_WG, state) {
+            f.world_surface[column] = y + 1
+        }
+    } else if y == ws_first - 1 and not states.counts_in(WORLD_SURFACE_WG, state) {
+        update(mut f.world_surface, f.states, states, WORLD_SURFACE_WG, column, x, z, y, state, f.min_y)
+    }
 }
 
 /// `markPosForPostProcessing`: inside the world, the block marked, by its section.

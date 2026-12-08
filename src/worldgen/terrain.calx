@@ -14,7 +14,7 @@ import worldgen.beardifier.{Beardifier}
 import worldgen.density.{Functions}
 import worldgen.interval.{Thrown}
 import worldgen.noise.{Volume}
-import worldgen.sampler.{Boxes, Context, Program, bounds_over, cells_of, fill, fill_part, filled_whole_elsewhere, reads_beardifier, sample, volume, zeros}
+import worldgen.sampler.{Boxes, Context, Program, bounds_over, cells_of, fill, fill_part, filled_whole_elsewhere, is_pure_sampler, pre_sky_top, reads_beardifier, sample, volume, zeros}
 
 /// What `computeSubstance` gives for a block the density makes solid: `null`, the default block.
 const SOLID: u32 = 0xFFFFFFFF
@@ -362,11 +362,12 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
     // The density is filled a column of cells at a time, small enough for what each step of it
     // works out to stay near at hand, with each interpolated function's corners worked out once
     // for the chunk; a point's density is the same whatever part it's filled with.
-    ctx.whole = some(v)
     // Vanilla fills the density over the chunk's volume, `sampleVolume(noiseChunk.volume())`, which
     // the caches under it hold, where Calcite fills tiles of it and proves some of it filled with
     // none (CAL-1080).
     filled_whole_elsewhere(functions.program, mut ctx, fd, v)
+    let prev_zero_sign = ctx.exact_zero_sign
+    ctx.exact_zero_sign = false
     let tile = TILE
     let across = 16 / tile
     // The layers of cells up a tile, each from a multiple of `g` or the bottom of the volume, so
@@ -375,6 +376,34 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
     let base = low.floor_div(g) * g
     let layers = (low + height - base + g - 1) / g
     var cells = Cells { kinds: [UNKNOWN_CELL; usize.wrap(across * across * layers)], base: base, g: g, layers: layers }
+    // Prove sky layers above every aquifer BEFORE any interpolated corner grid is computed, so
+    // `ctx.whole` shrinks vertically and high sky corners are never evaluated.
+    var active_layers = layers
+    var sky_from = layers
+    for j in 0..layers {
+        let bottom = low.max(base + j * g)
+        if not aquifer.enabled or bottom > aquifer.skip_above {
+            sky_from = j
+            break
+        }
+    }
+    if sky_from < layers {
+        let top_j = try pre_sky_top(functions.program, mut ctx, fd, cx << 4, cz << 4, base, g, low, height, sky_from, layers, PROOF_MARGIN)
+        if top_j < layers - 1 {
+            active_layers = top_j + 1
+            for t in 0..across * across {
+                for j in active_layers..layers {
+                    cells.kinds[usize.wrap(t * layers + j)] = SKY_CELL
+                }
+            }
+        }
+    }
+    let active_top = if active_layers <= 0 { low } else { (low + height).min(base + active_layers * g) }
+    if active_top > low {
+        ctx.whole = some(try volume(16, active_top - low, 16, cx << 4, low, cz << 4, 1, 1, 1))
+    } else {
+        ctx.whole = some(v)
+    }
     var density = List<f32>()
     var part = List<f32>()
     var rows: List<u8> = [FILLED_Y; usize.wrap(height)]
@@ -382,10 +411,10 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
     for tz in 0..across {
         for tx in 0..across {
             let tile_index = tz * across + tx
-            if tile_index == 1 {
+            if tile_index == 1 and active_layers > 0 {
                 // The first tile kept the corners of the interpolated samplers it filled, which
-                // bound the density over every other tile's cells.
-                prove(mut cells, functions.program, ctx, fd, aquifer, cx, cz, tile, across, low, height)
+                // bound the density over every other tile's unproven cells.
+                prove(mut cells, functions.program, ctx, fd, aquifer, cx, cz, tile, across, low, height, active_layers)
             }
             // Only the layers from the lowest to the highest not proven are filled.
             var first = -1
@@ -473,6 +502,7 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
         }
     }
     ctx.whole = none
+    ctx.exact_zero_sign = prev_zero_sign
     // The fluids to update, marked in the order the chunk's columns are filled whole.
     marks.sort()
     for m in marks {
@@ -513,12 +543,12 @@ const PROOF_MARGIN: f64 = 0.0001
 /// The layers of every tile but the first proven, where the final density's bounds over them,
 /// from the corners the first tile kept, are above 0, or at most 0 above every aquifer, where
 /// `substance` reads only the density's sign (D241).
-fn prove(cells: mut Cells, p: Program, ctx: Context, fd: usize, aquifer: Aquifer, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32) {
+fn prove(cells: mut Cells, p: Program, ctx: Context, fd: usize, aquifer: Aquifer, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32, active_layers: i32) {
     var boxes = Boxes.new(tile, tile)
     for t in 1..across * across {
         let x = (cx << 4) + (t % across) * tile
         let z = (cz << 4) + (t / across) * tile
-        for j in 0..cells.layers {
+        for j in 0..active_layers {
             let bottom = low.max(cells.base + j * cells.g)
             let top = (low + height).min(cells.base + (j + 1) * cells.g)
             boxes.add(x, bottom, z, top - bottom)
@@ -527,7 +557,7 @@ fn prove(cells: mut Cells, p: Program, ctx: Context, fd: usize, aquifer: Aquifer
     let bounds = bounds_over(p, ctx, fd, boxes)
     var k: usize = 0
     for t in 1..across * across {
-        for j in 0..cells.layers {
+        for j in 0..active_layers {
             let at = usize.wrap(t * cells.layers + j)
             if bounds.low[k] > PROOF_MARGIN {
                 cells.kinds[at] = SOLID_CELL
@@ -544,55 +574,85 @@ fn prove(cells: mut Cells, p: Program, ctx: Context, fd: usize, aquifer: Aquifer
 // air: a solid block wherever the density is above 0, else what the aquifer says. Each fluid to
 // update is noted in `marks` by its column, `z` first, then from the top down.
 fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, highest: i32, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
-    {
-        {
-            let column = usize.wrap(x + z * 16)
-            // The air above the highest isn't set, and `substance` would only have said so.
-            if highest < height - 1 and aquifer.enabled {
+    let column = usize.wrap(x + z * 16)
+    // The air above the highest isn't set, and `substance` would only have said so.
+    if highest < height - 1 and aquifer.enabled {
+        aquifer.schedule = false
+    }
+    var y = highest
+    let column_at = tv.index(lx, 0, lz) - tv.min_y
+    let def_block = s.default_block
+    let def_u16 = u16.wrap(def_block)
+    let def_air = def_block == AIR_STATE
+    let def_of = not def_air and states.counts_in(OCEAN_FLOOR_WG, def_block)
+    let def_ws = not def_air and states.counts_in(WORLD_SURFACE_WG, def_block)
+    let wx = (cx << 4) + x
+    let wz = (cz << 4) + z
+    let xz_off = usize.wrap((z << 4) | x)
+    var need_of = true
+    var need_ws = true
+    while y >= 0 {
+        let by = low + y
+        let row = rows[usize.wrap(y)]
+        if row == SOLID_Y {
+            if not def_air {
+                out.states[usize.wrap((by - level_min) << 8) | xz_off] = def_u16
+                if need_of and def_of {
+                    out.ocean_floor[column] = by + 1
+                    need_of = false
+                }
+                if need_ws and def_ws {
+                    out.world_surface[column] = by + 1
+                    need_ws = false
+                }
+            }
+            y -= 1
+            continue
+        }
+        // `computeSubstance` gives a solid block wherever the density is above 0, and
+        // what it notes for the fluid's update is noted afresh with each block it's asked.
+        var state = def_block
+        var may_mark = false
+        if row == FILLED_Y {
+            let d = f64(density[usize.wrap(column_at + by)])
+            if not (d > 0.0) {
+                if aquifer.enabled and by > aquifer.skip_above {
+                    // Above every aquifer it gives the global fluid, as `substance` would.
+                    aquifer.schedule = false
+                    state = s.global(by).at(by)
+                } else {
+                    state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
+                    if state == SOLID {
+                        state = def_block
+                    } else {
+                        may_mark = true
+                    }
+                }
+            }
+        } else {
+            // At most 0 where only its sign is read: the global fluid, as `substance`
+            // gives it, whether the aquifer is on or not.
+            if aquifer.enabled {
                 aquifer.schedule = false
             }
-            var y = highest
-            let column_at = tv.index(lx, 0, lz) - tv.min_y
-            while y >= 0 {
-                let by = low + y
-                let row = rows[usize.wrap(y)]
-                // `computeSubstance` gives a solid block wherever the density is above 0, and
-                // what it notes for the fluid's update is noted afresh with each block it's asked.
-                var state = s.default_block
-                if row == FILLED_Y {
-                    let d = f64(density[usize.wrap(column_at + by)])
-                    if not (d > 0.0) {
-                        if aquifer.enabled and by > aquifer.skip_above {
-                            // Above every aquifer it gives the global fluid, as `substance` would.
-                            aquifer.schedule = false
-                            state = s.global(by).at(by)
-                        } else {
-                            state = try aquifer.substance(p, mut ctx, s, (cx << 4) + x, by, (cz << 4) + z, d)
-                            if state == SOLID {
-                                state = s.default_block
-                            }
-                        }
-                    }
-                } else if row != SOLID_Y {
-                    // At most 0 where only its sign is read: the global fluid, as `substance`
-                    // gives it, whether the aquifer is on or not.
-                    if aquifer.enabled {
-                        aquifer.schedule = false
-                    }
-                    state = if row == SKY_AIR_Y { AIR_STATE } else { s.global(by).at(by) }
-                }
-                if state != AIR_STATE {
-                    out.states[usize.wrap(((by - level_min) << 8) | (z << 4) | x)] = u16.wrap(state)
-                    update(mut out.ocean_floor, out.states, states, OCEAN_FLOOR_WG, column, x, z, by, state, level_min)
-                    update(mut out.world_surface, out.states, states, WORLD_SURFACE_WG, column, x, z, by, state, level_min)
-                    if aquifer.schedule and states.flags(state) & FLUID != 0 {
-                        let packed = x | ((by & 15) << 4) | (z << 8)
-                        marks.push((u64(column) << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
-                    }
-                }
-                y -= 1
+            state = if row == SKY_AIR_Y { AIR_STATE } else { s.global(by).at(by) }
+        }
+        if state != AIR_STATE {
+            out.states[usize.wrap((by - level_min) << 8) | xz_off] = u16.wrap(state)
+            if need_of and states.counts_in(OCEAN_FLOOR_WG, state) {
+                out.ocean_floor[column] = by + 1
+                need_of = false
+            }
+            if need_ws and states.counts_in(WORLD_SURFACE_WG, state) {
+                out.world_surface[column] = by + 1
+                need_ws = false
+            }
+            if may_mark and aquifer.schedule and states.flags(state) & FLUID != 0 {
+                let packed = x | ((by & 15) << 4) | (z << 8)
+                marks.push((u64(column) << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
             }
         }
+        y -= 1
     }
 }
 
@@ -689,6 +749,17 @@ pub struct Aquifer {
     near_x: [i32; 12]
     near_y: [i32; 12]
     near_z: [i32; 12]
+    // Horizontal squared distance `dx*dx + dz*dz` to the 12 near cells, hoisted across the up to
+    // 12 vertical blocks of a column sharing `(x, ya, z)`.
+    xz_at: (i32, i32, i32)
+    near_xz2: [i32; 12]
+    // Uniform-band fast path: once a `(xa, ya, za)` band has >= 4 queries and the aquifer's
+    // samplers are pure, learning all 12 cells checks whether all 12 hold the exact same
+    // `FluidStatus`, skipping distance/similarity/pressure for every remaining block in the band.
+    pure_samplers: bool
+    near_hits: i32
+    near_uniform: bool
+    uniform_status: FluidStatus
 }
 
 impl Aquifer {
@@ -715,6 +786,12 @@ impl Aquifer {
             near_x: [0; 12],
             near_y: [0; 12],
             near_z: [0; 12],
+            xz_at: (i32.MIN, i32.MIN, i32.MIN),
+            near_xz2: [0; 12],
+            pure_samplers: false,
+            near_hits: 0,
+            near_uniform: false,
+            uniform_status: FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE },
         }
     }
 
@@ -731,6 +808,7 @@ impl Aquifer {
             exclusion: try functions.sampler(f.exclusion),
             surface: try functions.sampler(f.surface),
         }
+        a.pure_samplers = is_pure_sampler(functions.program, a.samplers.barrier) and is_pure_sampler(functions.program, a.samplers.floodedness) and is_pure_sampler(functions.program, a.samplers.spread) and is_pure_sampler(functions.program, a.samplers.lava) and is_pure_sampler(functions.program, a.samplers.exclusion)
         a.min_gx = (v.min_x + -5) >> 4
         let max_gx = ((v.max_block_x() + -5) >> 4) + 1
         a.size_x = max_gx - a.min_gx + 1
@@ -879,35 +957,77 @@ impl Aquifer {
         let za = (z + -5) >> 4
         if self.near_at != (xa, ya, za) {
             try self.find_near(xa, ya, za)
+            self.xz_at = (i32.MIN, i32.MIN, i32.MIN)
+            self.near_hits = 0
+            self.near_uniform = false
         }
-        // The four nearest, as vanilla's insertion keeps them: by distance, and of two as near,
-        // the later first. Each cell's key is its distance, then 15 less its place, so the four
-        // least keys are those four in that order. A cell is at most 25 blocks away on each
-        // axis, so a key fits easily. Each next key is the least of the keys above the last, found
-        // a pair at a time so its steps overlap (D296).
+        if self.near_uniform {
+            let fluid = self.uniform_status.at(y)
+            if not (s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1))) {
+                self.schedule = false
+                return fluid
+            }
+        }
+        self.near_hits += 1
+        if self.near_hits == 4 and self.pure_samplers {
+            let c0 = self.near_index[0]
+            if not self.known[c0] {
+                try self.learn(p, mut ctx, s, c0)
+            }
+            let st0 = self.status(c0)
+            var same = true
+            for k in 1..12usize {
+                let ck = self.near_index[k]
+                if not self.known[ck] {
+                    try self.learn(p, mut ctx, s, ck)
+                }
+                if not st0.same(self.status(ck)) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                self.near_uniform = true
+                self.uniform_status = st0
+                let fluid = st0.at(y)
+                if not (s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1))) {
+                    self.schedule = false
+                    return fluid
+                }
+            }
+        }
+        if self.xz_at != (x, ya, z) {
+            for k in 0..12usize {
+                let dx = self.near_x[k] - x
+                let dz = self.near_z[k] - z
+                self.near_xz2[k] = dx * dx + dz * dz
+            }
+            self.xz_at = (x, ya, z)
+        }
+        // Branchless AVX2-friendly key computation + pairwise min/least_above reduction.
         var keys: [i32; 12] = [0; 12]
         for k in 0..12usize {
-            let dx = self.near_x[k] - x
             let dy = self.near_y[k] - y
-            let dz = self.near_z[k] - z
-            keys[k] = ((dx * dx + dy * dy + dz * dz) << 4) | (15 - i32.wrap(k))
+            keys[k] = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
         }
-        var k1 = i32.MAX
-        for k in 0..12usize {
-            k1 = k1.min(keys[k])
-        }
+        let k1 = keys[0].min(keys[1]).min(keys[2].min(keys[3])).min(keys[4].min(keys[5])).min(keys[6].min(keys[7])).min(keys[8].min(keys[9])).min(keys[10].min(keys[11]))
         let k2 = least_above(keys, k1)
         let d1 = k1 >> 4
         let d2 = k2 >> 4
         let c1 = self.near_index[usize.wrap(15 - (k1 & 15))]
-        let c2 = self.near_index[usize.wrap(15 - (k2 & 15))]
         if not self.known[c1] {
             try self.learn(p, mut ctx, s, c1)
         }
         let st1 = self.status(c1)
-        let sim12 = similarity(d1, d2)
         let fluid = st1.at(y)
-        if sim12 <= 0.0 {
+        let diff12 = d2 - d1
+        if diff12 >= 45 {
+            self.schedule = false
+            return fluid
+        }
+        let c2 = self.near_index[usize.wrap(15 - (k2 & 15))]
+        let sim12 = similarity(d1, d2)
+        if diff12 >= 25 {
             if sim12 >= FLOWING {
                 if not self.known[c2] {
                     try self.learn(p, mut ctx, s, c2)
@@ -923,7 +1043,6 @@ impl Aquifer {
             self.schedule = true
             return fluid
         }
-        // The third and fourth nearest, which only what's left needs.
         let k3 = least_above(keys, k2)
         let k4 = least_above(keys, k3)
         let d3 = k3 >> 4
@@ -1145,7 +1264,7 @@ impl Aquifer {
     }
 }
 
-/// The least of the keys above `last`, `i32.MAX` if none is, a pair at a time.
+/// The least of the keys above `last`, `i32.MAX` if none is, branchlessly a pair at a time.
 fn least_above(keys: [i32; 12], last: i32) -> i32 {
     let a = past(keys[0], last).min(past(keys[1], last))
     let b = past(keys[2], last).min(past(keys[3], last))

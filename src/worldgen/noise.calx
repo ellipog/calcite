@@ -136,7 +136,294 @@ impl Lattice {
         if masked and mask.len() < usize.wrap(v.size_x) * usize.wrap(v.size_y) * usize.wrap(v.size_z) {
             panic("a mask of {mask.len()} for a noise volume of {v.size_x}x{v.size_y}x{v.size_z}")
         }
+        if v.size_x == 0 or v.size_y == 0 or v.size_z == 0 {
+            return
+        }
         let ny = usize.wrap(v.size_y)
+        let nx = usize.wrap(v.size_x)
+        // Fast 2D path: `ny == 1` or (`y_scale == 0.0` and not smeared) — single constant Y cell
+        // across the entire volume, and X lattice/XY-permutes hoisted out of the Z loop.
+        if (ny == 1 or (y_scale == 0.0 and not smeared)) and nx <= 16 {
+            let original = f64(v.block_y(0)) * y_scale
+            let y = wrap(original) + self.y
+            let fy = floor(y)
+            let exact = y - f64(fy)
+            let ay = smoothstep(f32.nearest(exact))
+            let ry = if smeared { f32.nearest(exact - fudge_y(fudge, original, exact)) } else { f32.nearest(exact) }
+            let ry1 = ry - 1.0f32
+            var x_rx: [f32; 16] = [0.0f32; 16]
+            var x_ax: [f32; 16] = [0.0f32; 16]
+            var x_xy00: [i32; 16] = [0; 16]
+            var x_xy01: [i32; 16] = [0; 16]
+            var x_xy10: [i32; 16] = [0; 16]
+            var x_xy11: [i32; 16] = [0; 16]
+            for ix in 0..nx {
+                let x = wrap(f64(v.block_x(i32.wrap(ix))) * xz_scale) + self.x
+                let fx = floor(x)
+                let rx = f32.nearest(x - f64(fx))
+                let x0 = self.permute(fx)
+                let x1 = self.permute(fx + 1)
+                x_rx[ix] = rx
+                x_ax[ix] = smoothstep(rx)
+                x_xy00[ix] = self.permute(x0 + fy)
+                x_xy01[ix] = self.permute(x0 + fy + 1)
+                x_xy10[ix] = self.permute(x1 + fy)
+                x_xy11[ix] = self.permute(x1 + fy + 1)
+            }
+            var index: usize = 0
+            unsafe {
+                let bp_base = buffer.as_mut_ptr()
+                let mp_base = mask.as_ptr()
+                for iz in 0..v.size_z {
+                    let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                    let fz = floor(z)
+                    let rz = f32.nearest(z - f64(fz))
+                    let rz1 = rz - 1.0f32
+                    let az = smoothstep(rz)
+                    for ix in 0..nx {
+                        if masked {
+                            if ny == 1 {
+                                if mp_base.add(index).read() == 0u8 {
+                                    index += 1
+                                    continue
+                                }
+                            } else {
+                                var wanted = false
+                                for k in 0..ny {
+                                    if mp_base.add(index + k).read() != 0u8 {
+                                        wanted = true
+                                        break
+                                    }
+                                }
+                                if not wanted {
+                                    index += ny
+                                    continue
+                                }
+                            }
+                        }
+                        let rx = x_rx[ix]
+                        let rx1 = rx - 1.0f32
+                        let ax = x_ax[ix]
+                        let xy00 = x_xy00[ix]
+                        let xy01 = x_xy01[ix]
+                        let xy10 = x_xy10[ix]
+                        let xy11 = x_xy11[ix]
+                        let g000 = self.grad(xy00 + fz)
+                        let g100 = self.grad(xy10 + fz)
+                        let g010 = self.grad(xy01 + fz)
+                        let g110 = self.grad(xy11 + fz)
+                        let g001 = self.grad(xy00 + fz + 1)
+                        let g101 = self.grad(xy10 + fz + 1)
+                        let g011 = self.grad(xy01 + fz + 1)
+                        let g111 = self.grad(xy11 + fz + 1)
+                        let val = lerp3(
+                            ax, ay, az,
+                            dot_xz(g000, rx, rz) + GRAD_Y[g000] * ry,
+                            dot_xz(g100, rx1, rz) + GRAD_Y[g100] * ry,
+                            dot_xz(g010, rx, rz) + GRAD_Y[g010] * ry1,
+                            dot_xz(g110, rx1, rz) + GRAD_Y[g110] * ry1,
+                            dot_xz(g001, rx, rz1) + GRAD_Y[g001] * ry,
+                            dot_xz(g101, rx1, rz1) + GRAD_Y[g101] * ry,
+                            dot_xz(g011, rx, rz1) + GRAD_Y[g011] * ry1,
+                            dot_xz(g111, rx1, rz1) + GRAD_Y[g111] * ry1,
+                        )
+                        let add = amplitude * val
+                        if ny == 1 {
+                            let q = bp_base.add(index)
+                            q.write(q.read() + add)
+                        } else {
+                            let bp = bp_base.add(index)
+                            for k in 0..ny {
+                                let q = bp.add(k)
+                                q.write(q.read() + add)
+                            }
+                        }
+                        index += ny
+                    }
+                }
+            }
+            return
+        }
+        // Small stack-allocated 3D path for `ny <= 64` (covers all 4x8 terrain corner grids,
+        // `ny = 2..49`, with only ~1 KB stack footprint and zero heap allocations).
+        if ny <= 64 and nx <= 16 {
+            var cells: [i32; 64] = [0; 64]
+            var steps: [f32; 64] = [0.0f32; 64]
+            var fractions: [f32; 64] = [0.0f32; 64]
+            for iy in 0..ny {
+                let original = f64(v.block_y(i32.wrap(iy))) * y_scale
+                let y = wrap(original) + self.y
+                let fy = floor(y)
+                let exact = y - f64(fy)
+                cells[iy] = fy
+                steps[iy] = smoothstep(f32.nearest(exact))
+                fractions[iy] = if smeared { f32.nearest(exact - fudge_y(fudge, original, exact)) } else { f32.nearest(exact) }
+            }
+            var run_start: [u8; 64] = [0u8; 64]
+            var run_end: [u8; 64] = [0u8; 64]
+            var nruns: usize = 0
+            var r_iy: usize = 0
+            while r_iy < ny {
+                let fy = cells[r_iy]
+                var end = r_iy + 1
+                while end < ny and cells[end] == fy {
+                    end += 1
+                }
+                run_start[nruns] = u8.wrap(r_iy)
+                run_end[nruns] = u8.wrap(end)
+                nruns += 1
+                r_iy = end
+            }
+            var x_rx: [f32; 16] = [0.0f32; 16]
+            var x_ax: [f32; 16] = [0.0f32; 16]
+            var x_p0: [i32; 16] = [0; 16]
+            var x_p1: [i32; 16] = [0; 16]
+            for ix in 0..nx {
+                let x = wrap(f64(v.block_x(i32.wrap(ix))) * xz_scale) + self.x
+                let fx = floor(x)
+                let rx = f32.nearest(x - f64(fx))
+                x_rx[ix] = rx
+                x_ax[ix] = smoothstep(rx)
+                x_p0[ix] = self.permute(fx)
+                x_p1[ix] = self.permute(fx + 1)
+            }
+            var index: usize = 0
+            unsafe {
+                let bp_base = buffer.as_mut_ptr()
+                let mp_base = mask.as_ptr()
+                if nruns == ny {
+                    for iz in 0..v.size_z {
+                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let fz = floor(z)
+                        let rz = f32.nearest(z - f64(fz))
+                        let rz1 = rz - 1.0f32
+                        let az = smoothstep(rz)
+                        for ix in 0..nx {
+                            let rx = x_rx[ix]
+                            let rx1 = rx - 1.0f32
+                            let ax = x_ax[ix]
+                            let x0 = x_p0[ix]
+                            let x1 = x_p1[ix]
+                            let bp = bp_base.add(index)
+                            for iy in 0..ny {
+                                if masked and mp_base.add(index + iy).read() == 0u8 {
+                                    continue
+                                }
+                                let fy = cells[iy]
+                                let xy00 = self.permute(x0 + fy)
+                                let xy01 = self.permute(x0 + fy + 1)
+                                let xy10 = self.permute(x1 + fy)
+                                let xy11 = self.permute(x1 + fy + 1)
+                                let g000 = self.grad(xy00 + fz)
+                                let g100 = self.grad(xy10 + fz)
+                                let g010 = self.grad(xy01 + fz)
+                                let g110 = self.grad(xy11 + fz)
+                                let g001 = self.grad(xy00 + fz + 1)
+                                let g101 = self.grad(xy10 + fz + 1)
+                                let g011 = self.grad(xy01 + fz + 1)
+                                let g111 = self.grad(xy11 + fz + 1)
+                                let ry = fractions[iy]
+                                let ry1 = ry - 1.0f32
+                                let value = lerp3(
+                                    ax, steps[iy], az,
+                                    dot_xz(g000, rx, rz) + GRAD_Y[g000] * ry,
+                                    dot_xz(g100, rx1, rz) + GRAD_Y[g100] * ry,
+                                    dot_xz(g010, rx, rz) + GRAD_Y[g010] * ry1,
+                                    dot_xz(g110, rx1, rz) + GRAD_Y[g110] * ry1,
+                                    dot_xz(g001, rx, rz1) + GRAD_Y[g001] * ry,
+                                    dot_xz(g101, rx1, rz1) + GRAD_Y[g101] * ry,
+                                    dot_xz(g011, rx, rz1) + GRAD_Y[g011] * ry1,
+                                    dot_xz(g111, rx1, rz1) + GRAD_Y[g111] * ry1,
+                                )
+                                let q = bp.add(iy)
+                                q.write(q.read() + amplitude * value)
+                            }
+                            index += ny
+                        }
+                    }
+                    return
+                }
+                for iz in 0..v.size_z {
+                    let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                    let fz = floor(z)
+                    let rz = f32.nearest(z - f64(fz))
+                    let rz1 = rz - 1.0f32
+                    let az = smoothstep(rz)
+                    for ix in 0..nx {
+                        let rx = x_rx[ix]
+                        let rx1 = rx - 1.0f32
+                        let ax = x_ax[ix]
+                        let x0 = x_p0[ix]
+                        let x1 = x_p1[ix]
+                        let bp = bp_base.add(index)
+                        for r in 0..nruns {
+                            let iy = usize(run_start[r])
+                            let end = usize(run_end[r])
+                            if masked {
+                                var wanted = false
+                                for k in iy..end {
+                                    if mp_base.add(index + k).read() != 0u8 {
+                                        wanted = true
+                                        break
+                                    }
+                                }
+                                if not wanted {
+                                    continue
+                                }
+                            }
+                            let fy = cells[iy]
+                            let xy00 = self.permute(x0 + fy)
+                            let xy01 = self.permute(x0 + fy + 1)
+                            let xy10 = self.permute(x1 + fy)
+                            let xy11 = self.permute(x1 + fy + 1)
+                            let g000 = self.grad(xy00 + fz)
+                            let g100 = self.grad(xy10 + fz)
+                            let g010 = self.grad(xy01 + fz)
+                            let g110 = self.grad(xy11 + fz)
+                            let g001 = self.grad(xy00 + fz + 1)
+                            let g101 = self.grad(xy10 + fz + 1)
+                            let g011 = self.grad(xy01 + fz + 1)
+                            let g111 = self.grad(xy11 + fz + 1)
+                            let d000 = dot_xz(g000, rx, rz)
+                            let d100 = dot_xz(g100, rx1, rz)
+                            let d010 = dot_xz(g010, rx, rz)
+                            let d110 = dot_xz(g110, rx1, rz)
+                            let d001 = dot_xz(g001, rx, rz1)
+                            let d101 = dot_xz(g101, rx1, rz1)
+                            let d011 = dot_xz(g011, rx, rz1)
+                            let d111 = dot_xz(g111, rx1, rz1)
+                            let y000 = GRAD_Y[g000]
+                            let y100 = GRAD_Y[g100]
+                            let y010 = GRAD_Y[g010]
+                            let y110 = GRAD_Y[g110]
+                            let y001 = GRAD_Y[g001]
+                            let y101 = GRAD_Y[g101]
+                            let y011 = GRAD_Y[g011]
+                            let y111 = GRAD_Y[g111]
+                            for k in iy..end {
+                                let ry = fractions[k]
+                                let ry1 = ry - 1.0f32
+                                let value = lerp3(
+                                    ax, steps[k], az,
+                                    d000 + y000 * ry,
+                                    d100 + y100 * ry,
+                                    d010 + y010 * ry1,
+                                    d110 + y110 * ry1,
+                                    d001 + y001 * ry,
+                                    d101 + y101 * ry,
+                                    d011 + y011 * ry1,
+                                    d111 + y111 * ry1,
+                                )
+                                let q = bp.add(k)
+                                q.write(q.read() + amplitude * value)
+                            }
+                        }
+                        index += ny
+                    }
+                }
+            }
+            return
+        }
         var cells: List<i32> = [0; ny]
         var steps: List<f32> = [0.0f32; ny]
         var fractions: List<f32> = [0.0f32; ny]
@@ -210,8 +497,6 @@ impl Lattice {
                     let y101 = GRAD_Y[g101]
                     let y011 = GRAD_Y[g011]
                     let y111 = GRAD_Y[g111]
-                    // Unchecked: `end` is at most `ny`, the length of `fractions` and `steps`,
-                    // and `index + ny` at most the buffer's, as checked above.
                     unsafe {
                         let fp = fractions.as_ptr()
                         let sp = steps.as_ptr()
@@ -236,6 +521,136 @@ impl Lattice {
                     iy = end
                 }
                 index += ny
+            }
+        }
+    }
+
+    /// Evaluates `amplitude * self.perlin(xs[i] * freq, 0.0, zs[i] * freq)` for `i in 0..n` and
+    /// adds into `out[i]`, hoisting the constant `y == 0.0` setup and vectorizing 8 points at a
+    /// time with exact `grad_dot` (`(gx*rx + gy*ry) + gz*rz`) addition order.
+    fn add_shifted_2d(self, xs: List<f64>, zs: List<f64>, n: usize, freq: f64, amplitude: f32, out: mut List<f32>) {
+        if xs.len() < n or zs.len() < n or out.len() < n {
+            panic("shifted_2d buffer too small")
+        }
+        let py = self.y
+        let fy = floor(py)
+        let ry = f32.nearest(py - f64(fy))
+        let ry1 = ry - 1.0f32
+        let ay = smoothstep(ry)
+        var rx_a: [f32; 8] = [0.0f32; 8]
+        var rz_a: [f32; 8] = [0.0f32; 8]
+        var ax_a: [f32; 8] = [0.0f32; 8]
+        var az_a: [f32; 8] = [0.0f32; 8]
+        var g000_x: [f32; 8] = [0.0f32; 8]
+        var g000_y: [f32; 8] = [0.0f32; 8]
+        var g000_z: [f32; 8] = [0.0f32; 8]
+        var g100_x: [f32; 8] = [0.0f32; 8]
+        var g100_y: [f32; 8] = [0.0f32; 8]
+        var g100_z: [f32; 8] = [0.0f32; 8]
+        var g010_x: [f32; 8] = [0.0f32; 8]
+        var g010_y: [f32; 8] = [0.0f32; 8]
+        var g010_z: [f32; 8] = [0.0f32; 8]
+        var g110_x: [f32; 8] = [0.0f32; 8]
+        var g110_y: [f32; 8] = [0.0f32; 8]
+        var g110_z: [f32; 8] = [0.0f32; 8]
+        var g001_x: [f32; 8] = [0.0f32; 8]
+        var g001_y: [f32; 8] = [0.0f32; 8]
+        var g001_z: [f32; 8] = [0.0f32; 8]
+        var g101_x: [f32; 8] = [0.0f32; 8]
+        var g101_y: [f32; 8] = [0.0f32; 8]
+        var g101_z: [f32; 8] = [0.0f32; 8]
+        var g011_x: [f32; 8] = [0.0f32; 8]
+        var g011_y: [f32; 8] = [0.0f32; 8]
+        var g011_z: [f32; 8] = [0.0f32; 8]
+        var g111_x: [f32; 8] = [0.0f32; 8]
+        var g111_y: [f32; 8] = [0.0f32; 8]
+        var g111_z: [f32; 8] = [0.0f32; 8]
+        unsafe {
+            let xp = xs.as_ptr()
+            let zp = zs.as_ptr()
+            let op = out.as_mut_ptr()
+            var i: usize = 0
+            while i + 8 <= n {
+                for lane in 0..8usize {
+                    let px = wrap(xp.add(i + lane).read() * freq) + self.x
+                    let pz = wrap(zp.add(i + lane).read() * freq) + self.z
+                    let fx = floor(px)
+                    let fz = floor(pz)
+                    let rx = f32.nearest(px - f64(fx))
+                    let rz = f32.nearest(pz - f64(fz))
+                    rx_a[lane] = rx
+                    rz_a[lane] = rz
+                    ax_a[lane] = smoothstep(rx)
+                    az_a[lane] = smoothstep(rz)
+                    let x0 = self.permute(fx)
+                    let x1 = self.permute(fx + 1)
+                    let xy00 = self.permute(x0 + fy)
+                    let xy01 = self.permute(x0 + fy + 1)
+                    let xy10 = self.permute(x1 + fy)
+                    let xy11 = self.permute(x1 + fy + 1)
+                    let h000 = self.grad(xy00 + fz)
+                    let h100 = self.grad(xy10 + fz)
+                    let h010 = self.grad(xy01 + fz)
+                    let h110 = self.grad(xy11 + fz)
+                    let h001 = self.grad(xy00 + fz + 1)
+                    let h101 = self.grad(xy10 + fz + 1)
+                    let h011 = self.grad(xy01 + fz + 1)
+                    let h111 = self.grad(xy11 + fz + 1)
+                    g000_x[lane] = GRAD_X[h000]
+                    g000_y[lane] = GRAD_Y[h000]
+                    g000_z[lane] = GRAD_Z[h000]
+                    g100_x[lane] = GRAD_X[h100]
+                    g100_y[lane] = GRAD_Y[h100]
+                    g100_z[lane] = GRAD_Z[h100]
+                    g010_x[lane] = GRAD_X[h010]
+                    g010_y[lane] = GRAD_Y[h010]
+                    g010_z[lane] = GRAD_Z[h010]
+                    g110_x[lane] = GRAD_X[h110]
+                    g110_y[lane] = GRAD_Y[h110]
+                    g110_z[lane] = GRAD_Z[h110]
+                    g001_x[lane] = GRAD_X[h001]
+                    g001_y[lane] = GRAD_Y[h001]
+                    g001_z[lane] = GRAD_Z[h001]
+                    g101_x[lane] = GRAD_X[h101]
+                    g101_y[lane] = GRAD_Y[h101]
+                    g101_z[lane] = GRAD_Z[h101]
+                    g011_x[lane] = GRAD_X[h011]
+                    g011_y[lane] = GRAD_Y[h011]
+                    g011_z[lane] = GRAD_Z[h011]
+                    g111_x[lane] = GRAD_X[h111]
+                    g111_y[lane] = GRAD_Y[h111]
+                    g111_z[lane] = GRAD_Z[h111]
+                }
+                for lane in 0..8usize {
+                    let rx = rx_a[lane]
+                    let rx1 = rx - 1.0f32
+                    let rz = rz_a[lane]
+                    let rz1 = rz - 1.0f32
+                    let d000 = (g000_x[lane] * rx + g000_y[lane] * ry) + g000_z[lane] * rz
+                    let d100 = (g100_x[lane] * rx1 + g100_y[lane] * ry) + g100_z[lane] * rz
+                    let d010 = (g010_x[lane] * rx + g010_y[lane] * ry1) + g010_z[lane] * rz
+                    let d110 = (g110_x[lane] * rx1 + g110_y[lane] * ry1) + g110_z[lane] * rz
+                    let d001 = (g001_x[lane] * rx + g001_y[lane] * ry) + g001_z[lane] * rz1
+                    let d101 = (g101_x[lane] * rx1 + g101_y[lane] * ry) + g101_z[lane] * rz1
+                    let d011 = (g011_x[lane] * rx + g011_y[lane] * ry1) + g011_z[lane] * rz1
+                    let d111 = (g111_x[lane] * rx1 + g111_y[lane] * ry1) + g111_z[lane] * rz1
+                    let v = lerp3(ax_a[lane], ay, az_a[lane], d000, d100, d010, d110, d001, d101, d011, d111)
+                    let q = op.add(i + lane)
+                    q.write(q.read() + amplitude * v)
+                }
+                i += 8
+            }
+            while i < n {
+                let px = wrap(xp.add(i).read() * freq) + self.x
+                let pz = wrap(zp.add(i).read() * freq) + self.z
+                let fx = floor(px)
+                let fz = floor(pz)
+                let rx = f32.nearest(px - f64(fx))
+                let rz = f32.nearest(pz - f64(fz))
+                let v = self.sample(fx, fy, fz, rx, ry, rz, ry)
+                let q = op.add(i)
+                q.write(q.read() + amplitude * v)
+                i += 1
             }
         }
     }
@@ -534,6 +949,84 @@ impl Stack {
         return value
     }
 
+    /// Evaluates `self.get(f64(x0 + x), 0.0, f64(z0 + z))` for `x in 0..16, z in 0..16` into
+    /// `out[x * 16 + z]`, hoisting the constant `y == 0.0` and `x` setup across the 16x16 grid
+    /// with exact `grad_dot` addition order.
+    pub fn eval_grid_16x16_2d(self, x0: i32, z0: i32, out: mut List<f32>) {
+        if out.len() < 256 {
+            panic("eval_grid_16x16_2d buffer too small")
+        }
+        if self.smeared {
+            var idx: usize = 0
+            for x in 0..16 {
+                let fx = f64(x0 + x)
+                for z in 0..16 {
+                    out[idx] = self.get(fx, 0.0, f64(z0 + z))
+                    idx += 1
+                }
+            }
+            return
+        }
+        for i in 0..256usize {
+            out[i] = 0.0f32
+        }
+        var z_rz: [f32; 16] = [0.0f32; 16]
+        var z_az: [f32; 16] = [0.0f32; 16]
+        var z_fz: [i32; 16] = [0; 16]
+        for layer in self.layers {
+            let f = layer.frequency
+            let amp = layer.amplitude
+            let lat = layer.lattice
+            let py = lat.y
+            let fy = floor(py)
+            let ry = f32.nearest(py - f64(fy))
+            let ry1 = ry - 1.0f32
+            let ay = smoothstep(ry)
+            for z in 0..16usize {
+                let pz = wrap(f64(z0 + i32.wrap(z)) * f) + lat.z
+                let fz = floor(pz)
+                let rz = f32.nearest(pz - f64(fz))
+                z_fz[z] = fz
+                z_rz[z] = rz
+                z_az[z] = smoothstep(rz)
+            }
+            unsafe {
+                let op = out.as_mut_ptr()
+                for x in 0..16usize {
+                    let px = wrap(f64(x0 + i32.wrap(x)) * f) + lat.x
+                    let fx = floor(px)
+                    let rx = f32.nearest(px - f64(fx))
+                    let rx1 = rx - 1.0f32
+                    let ax = smoothstep(rx)
+                    let x0p = lat.permute(fx)
+                    let x1p = lat.permute(fx + 1)
+                    let xy00 = lat.permute(x0p + fy)
+                    let xy01 = lat.permute(x0p + fy + 1)
+                    let xy10 = lat.permute(x1p + fy)
+                    let xy11 = lat.permute(x1p + fy + 1)
+                    let row = op.add(x * 16)
+                    for z in 0..16usize {
+                        let fz = z_fz[z]
+                        let rz = z_rz[z]
+                        let rz1 = rz - 1.0f32
+                        let az = z_az[z]
+                        let d000 = grad_dot(lat.permute(xy00 + fz), rx, ry, rz)
+                        let d100 = grad_dot(lat.permute(xy10 + fz), rx1, ry, rz)
+                        let d010 = grad_dot(lat.permute(xy01 + fz), rx, ry1, rz)
+                        let d110 = grad_dot(lat.permute(xy11 + fz), rx1, ry1, rz)
+                        let d001 = grad_dot(lat.permute(xy00 + fz + 1), rx, ry, rz1)
+                        let d101 = grad_dot(lat.permute(xy10 + fz + 1), rx1, ry, rz1)
+                        let d011 = grad_dot(lat.permute(xy01 + fz + 1), rx, ry1, rz1)
+                        let d111 = grad_dot(lat.permute(xy11 + fz + 1), rx1, ry1, rz1)
+                        let val = lerp3(ax, ay, az, d000, d100, d010, d110, d001, d101, d011, d111)
+                        let q = row.add(z)
+                        q.write(q.read() + amp * val)
+                    }
+                }
+            }
+        }
+    }
+
     pub fn add_to_volume(self, buffer: mut List<f32>, v: Volume, xz_scale: f64, y_scale: f64, amplitude: f32, mask: List<u8>) {
         for layer in self.layers {
             let f = layer.frequency
@@ -622,12 +1115,94 @@ impl Noise {
         }
     }
 
+    /// Evaluates `self.get(xs[i], 0.0, zs[i])` for `i in 0..n` into `out[0..n]` using the
+    /// vectorized octave-outer 2D batch kernel when possible, returning `true` if handled.
+    pub fn eval_shifted_2d(self, xs: List<f64>, zs: List<f64>, n: usize, out: mut List<f32>) -> bool {
+        match self {
+            Noise.Perlin(l) => {
+                for i in 0..n {
+                    out[i] = 0.0f32
+                }
+                l.add_shifted_2d(xs, zs, n, 1.0, 1.0f32, mut out)
+                return true
+            },
+            Noise.Stack(s) => {
+                if s.smeared {
+                    return false
+                }
+                for i in 0..n {
+                    out[i] = 0.0f32
+                }
+                for layer in s.layers {
+                    layer.lattice.add_shifted_2d(xs, zs, n, layer.frequency, layer.amplitude, mut out)
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+
     pub fn range(self) -> Interval {
         return match self {
             Noise.Perlin(_) => Interval.symmetric(SAMPLE_RANGE)!,
             Noise.Smeared(_, fudge) => smeared_range(fudge),
             Noise.Simplex(_) => Interval.symmetric(SAMPLE_RANGE)!,
             Noise.Stack(s) => s.range,
+        }
+    }
+
+    /// Sound, tight finite bounds `(lo, hi)` of this noise over all coordinates, exploiting
+    /// `0 <= fudge_y <= relative` for smeared Perlin octaves.
+    pub fn tight_range(self) -> (f32, f32) {
+        match self {
+            Noise.Perlin(_) => return (-2.002f32, 2.002f32),
+            Noise.Simplex(_) => return (-2.002f32, 2.002f32),
+            Noise.Smeared(_, fudge) => {
+                if fudge > 0.0 and fudge.is_finite() {
+                    let b = f32.nearest((2.002 + 3.0e-7 * fudge) * 1.0001 + 1e-4)
+                    if b.is_finite() {
+                        return (-b, b)
+                    }
+                }
+                let r = smeared_range(fudge)
+                if r.is_nai() {
+                    return (f32.NEG_INFINITY, f32.INFINITY)
+                }
+                return (r.min, r.max)
+            },
+            Noise.Stack(s) => {
+                var sum = 0.0
+                for layer in s.layers {
+                    let amp = f64(layer.amplitude).abs()
+                    if not amp.is_finite() {
+                        return (f32.NEG_INFINITY, f32.INFINITY)
+                    }
+                    if s.smeared {
+                        if not (layer.fudge > 0.0 and layer.fudge.is_finite()) {
+                            if s.range.is_nai() {
+                                return (f32.NEG_INFINITY, f32.INFINITY)
+                            }
+                            return (s.range.min, s.range.max)
+                        }
+                        sum += amp * (2.002 + 3.0e-7 * layer.fudge)
+                    } else {
+                        sum += amp * 2.002
+                    }
+                }
+                let hi = f32.nearest(sum * 1.0001 + 1e-4)
+                if not hi.is_finite() {
+                    return (f32.NEG_INFINITY, f32.INFINITY)
+                }
+                return (-hi, hi)
+            },
+        }
+    }
+
+    /// Number of noise octaves evaluated per point.
+    pub fn octave_count(self) -> u32 {
+        return match self {
+            Noise.Stack(s) => u32.wrap(s.layers.len()),
+            _ => 1u32,
         }
     }
 }

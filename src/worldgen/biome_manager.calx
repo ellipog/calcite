@@ -174,24 +174,27 @@ pub struct SourceBiomes {
     uncached: Context
     // The samplers with their caches on, as a search's are, `createCachingResolver` (D601).
     caching: Context
+    // Reused across `chunk` / `chunk_fixed` calls so scratch buffers and cache tables aren't
+    // reallocated on every chunk.
+    chunk_ctx: Context
 }
 
 impl SourceBiomes {
     /// The source's biomes in a world of seed `seed`.
     pub fn new(source: own BiomeSource, climate: own ClimateSampler, seed: i64) -> SourceBiomes {
-        return SourceBiomes { source: source, climate: climate, seed: obfuscate_seed(seed), uncached: Context.new(false), caching: Context.new(true) }
+        return SourceBiomes { source: source, climate: climate, seed: obfuscate_seed(seed), uncached: Context.new(false), caching: Context.new(true), chunk_ctx: Context.new(true) }
     }
 
     /// `ChunkGenerator.createBiomes` of the chunk at `x`, `z` in a world `height` blocks tall
     /// from `min_y`, as `BiomeSource.chunk` gives them.
     pub fn chunk(mut self, p: Program, x: i32, z: i32, min_y: i32, height: i32, out: mut List<i32>) ! Thrown {
-        try self.source.chunk(p, self.climate, x, z, min_y, height, mut self.last, mut out)
+        try self.source.chunk_fixed_in(p, self.climate, mut self.chunk_ctx, x, z, min_y, height, List<i32>(), mut self.last, mut out)
     }
 
     /// `chunk`, with the biomes `fixed` gives where it gives one, as `BiomeSource.chunk_fixed`
     /// (CAL-502).
     pub fn chunk_fixed(mut self, p: Program, x: i32, z: i32, min_y: i32, height: i32, fixed: List<i32>, out: mut List<i32>) ! Thrown {
-        try self.source.chunk_fixed(p, self.climate, x, z, min_y, height, fixed, mut self.last, mut out)
+        try self.source.chunk_fixed_in(p, self.climate, mut self.chunk_ctx, x, z, min_y, height, fixed, mut self.last, mut out)
     }
 
     /// The uncached resolver's biome at a quart.
@@ -281,8 +284,52 @@ impl Zoom {
 
     /// `BiomeManager.getBiome` through the nine chunks' quarts.
     pub fn at(self, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        let px = (x - 2) >> 2
+        let py = (y - 2) >> 2
+        let pz = (z - 2) >> 2
+        let min_qx = (self.chunk_x - 1) * 4
+        let max_qx = min_qx + 11
+        let min_qz = (self.chunk_z - 1) * 4
+        let max_qz = min_qz + 11
+        if px >= min_qx and px < max_qx and pz >= min_qz and pz < max_qz {
+            let low = self.min_y >> 2
+            let high = low + (self.height >> 2) - 1
+            let cy0 = if py < low { low } else { py.min(high) }
+            let cy1 = if py + 1 < low { low } else { (py + 1).min(high) }
+            let cx0 = (px >> 2) - self.chunk_x + 1
+            let cx1 = ((px + 1) >> 2) - self.chunk_x + 1
+            let cz0 = (pz >> 2) - self.chunk_z + 1
+            let cz1 = ((pz + 1) >> 2) - self.chunk_z + 1
+            let s0 = (cy0 >> 2) - (self.min_y >> 4)
+            let s1 = (cy1 >> 2) - (self.min_y >> 4)
+            if cx0 == cx1 and cz0 == cz1 and s0 == s1 {
+                let c = usize.wrap(cz0 * 3 + cx0)
+                let base = usize.wrap(((s0 * 4 + (px & 3)) * 4 + (cy0 & 3)) * 4 + (pz & 3))
+                let same = uniform_in_section(self.chunks[c], base, cy0 == cy1)
+                if same >= 0 {
+                    return same
+                }
+            } else {
+                let b0 = self.quart_clamped(px, cy0, pz)
+                if self.quart_clamped(px, cy0, pz + 1) == b0 and self.quart_clamped(px + 1, cy0, pz) == b0 and self.quart_clamped(px + 1, cy0, pz + 1) == b0 {
+                    if cy0 == cy1 {
+                        return b0
+                    }
+                    if self.quart_clamped(px, cy1, pz) == b0 and self.quart_clamped(px, cy1, pz + 1) == b0 and self.quart_clamped(px + 1, cy1, pz) == b0 and self.quart_clamped(px + 1, cy1, pz + 1) == b0 {
+                        return b0
+                    }
+                }
+            }
+        }
         let (qx, qy, qz) = corner(self.seed, x, y, z)
         return try self.quart(qx, qy, qz)
+    }
+
+    // Fast quart lookup when `(qx, qz)` is already known in the 3x3 chunk region and `cy` is clamped.
+    fn quart_clamped(self, qx: i32, cy: i32, qz: i32) -> i32 {
+        let c = usize.wrap(((qz >> 2) - self.chunk_z + 1) * 3 + ((qx >> 2) - self.chunk_x + 1))
+        let i = ((((cy >> 2) - (self.min_y >> 4)) * 4 + (qx & 3)) * 4 + (cy & 3)) * 4 + (qz & 3)
+        return self.chunks[c][usize.wrap(i)]
     }
 
     /// `getNoiseBiomeAtPosition`: the biome of the block's own quart, unzoomed, through the nine
@@ -386,4 +433,20 @@ fn fiddle(r: i64) -> f64 {
 
 fn square(v: f64) -> f64 {
     return v * v
+}
+
+// Returns the uniform biome ID if all 4 (when `same_y`) or 8 corners of the quart cell inside a
+// single chunk section share the same biome, else -1.
+fn uniform_in_section(chunk: List<i32>, base: usize, same_y: bool) -> i32 {
+    let b0 = chunk[base]
+    if chunk[base + 1] != b0 or chunk[base + 16] != b0 or chunk[base + 17] != b0 {
+        return -1
+    }
+    if same_y {
+        return b0
+    }
+    if chunk[base + 4] != b0 or chunk[base + 5] != b0 or chunk[base + 20] != b0 or chunk[base + 21] != b0 {
+        return -1
+    }
+    return b0
 }
