@@ -128,6 +128,8 @@ pub enum Placing {
 pub struct RegionChunk {
     pub filled: Filled
     pub non_air: List<i32>
+    /// Bitmask of sections `< 64` with `non_air[s] > 0`, avoiding heap pointer chase on block reads.
+    pub non_air_mask: u64 = 0u64
     /// Cached maximum of `filled.ocean_floor` across all 256 columns, for O(1) sky-vein rejection.
     pub max_ocean_floor: i32 = i32.MAX
     // The final heightmaps, by kind, each made when it's first asked for.
@@ -797,11 +799,13 @@ impl RegionChunk {
         let air = u16.wrap(facts.ids.air_state)
         let air_is_zero = air == 0u16 and (facts.table.entry(0u32) & AIR) != 0
         var non_air = List<i32>()
+        var non_air_mask: u64 = 0u64
         var kept: usize = 0
         let sections = f.states.len() / 4096
         non_air.reserve(sections)
         unsafe {
             let sp = f.states.as_ptr()
+            let ep = facts.table.entries_ptr()
             for s in 0..sections {
                 var n = 0
                 var plain = true
@@ -816,10 +820,10 @@ impl RegionChunk {
                         let b3 = sp.add(i + 3).read()
                         if (b0 | b1 | b2 | b3) != 0u16 {
                             plain = false
-                            if b0 != 0u16 and (facts.table.entry(u32(b0)) & AIR) == 0 { n += 1 }
-                            if b1 != 0u16 and (facts.table.entry(u32(b1)) & AIR) == 0 { n += 1 }
-                            if b2 != 0u16 and (facts.table.entry(u32(b2)) & AIR) == 0 { n += 1 }
-                            if b3 != 0u16 and (facts.table.entry(u32(b3)) & AIR) == 0 { n += 1 }
+                            if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
+                            if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
+                            if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
+                            if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
                         }
                         i += 4
                     }
@@ -829,12 +833,15 @@ impl RegionChunk {
                         if v != air {
                             plain = false
                         }
-                        if (facts.table.entry(u32(v)) & AIR) == 0 {
+                        if (ep.add(usize(v)).read() & AIR) == 0 {
                             n += 1
                         }
                     }
                 }
                 non_air.push(n)
+                if n > 0 and s < 64usize {
+                    non_air_mask = non_air_mask | (1u64 << u64(s))
+                }
                 if not plain {
                     kept = s + 1
                 }
@@ -853,6 +860,7 @@ impl RegionChunk {
         var rc = RegionChunk {
             filled: f,
             non_air: non_air,
+            non_air_mask: non_air_mask,
             finals: finals,
             primed: primed,
             block_entities: List<BlockEntity>(),
@@ -1051,9 +1059,17 @@ impl Region {
 
     /// The index of the chunk holding `x`, `z` among the nine, or `none` past them.
     fn chunk_at(self, x: i32, z: i32) -> usize? {
+        let r = self.chunk_reach
+        if r == 1 {
+            let dx = u32.wrap((x >> 4) - self.cx + 1)
+            let dz = u32.wrap((z >> 4) - self.cz + 1)
+            if dx >= 3u32 or dz >= 3u32 {
+                return none
+            }
+            return some(usize(dz * 3u32 + dx))
+        }
         let dx = (x >> 4) - self.cx
         let dz = (z >> 4) - self.cz
-        let r = self.chunk_reach
         if dx < -r or dx > r or dz < -r or dz > r {
             return none
         }
@@ -1159,8 +1175,15 @@ impl Region {
         let section = usize.wrap((y - self.min_y) >> 4)
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
+            if section < 64usize {
+                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask | (1u64 << u64(section))
+            }
         } else if not facts.is_air(old) and facts.is_air(state) {
-            self.chunks[c].non_air[section] -= 1
+            let rem = self.chunks[c].non_air[section] - 1
+            self.chunks[c].non_air[section] = rem
+            if rem == 0 and section < 64usize {
+                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+            }
         }
     }
 
@@ -1314,8 +1337,15 @@ impl Region {
         self.chunks[c].filled.states[i] = u16.wrap(state)
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
+            if section < 64usize {
+                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask | (1u64 << u64(section))
+            }
         } else if not facts.is_air(old) and facts.is_air(state) {
-            self.chunks[c].non_air[section] -= 1
+            let rem = self.chunks[c].non_air[section] - 1
+            self.chunks[c].non_air[section] = rem
+            if rem == 0 and section < 64usize {
+                self.chunks[c].non_air_mask = self.chunks[c].non_air_mask & ~(1u64 << u64(section))
+            }
         }
         // The final heightmaps: each kept one updated, the others made now, after the block.
         if self.chunks[c].all_primed {
@@ -1913,14 +1943,21 @@ impl BlockAccess for Region {
             try self.check_far(x, z)
             return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
         }
-        if self.outside(y) {
+        let ry = y - self.min_y
+        if u32.wrap(ry) >= u32.wrap(self.height) {
             return facts.ids.void_air_state
         }
-        let section = usize.wrap((y - self.min_y) >> 4)
-        if self.chunks[c].non_air[section] == 0 {
+        let section = usize.wrap(ry >> 4)
+        let empty = if section < 64usize {
+            (self.chunks[c].non_air_mask & (1u64 << u64(section))) == 0u64
+        } else {
+            self.chunks[c].non_air[section] == 0
+        }
+        if empty {
             return facts.ids.air_state
         }
-        return u32(self.chunks[c].filled.states[index(self.min_y, x, y, z)])
+        let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+        return unsafe { u32(self.chunks[c].filled.states.as_ptr().add(idx).read()) }
     }
 
     // `BeehiveBlock.updateShape` of a hive a placed feature or template sets fire beside,

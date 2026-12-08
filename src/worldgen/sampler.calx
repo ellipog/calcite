@@ -4763,6 +4763,287 @@ pub fn bounds_over(p: Program, ctx: Context, s: usize, b: Boxes) -> Bounds {
     }
 }
 
+/// Like `bounds_over`, but lazily populates missing `Interpolated` corner grids on `ctx.whole`
+/// only for branches reachable by `b`, and uses static finite ranges for leaf noises.
+fn bounds_over_ensured(p: Program, ctx: mut Context, s: usize, b: Boxes) -> Bounds ! Thrown {
+    let n = b.len()
+    match p.samplers[s] {
+        Constant(v) => {
+            var out = exactly(n, f64(v), f64(v))
+            for i in 0..n {
+                widen(mut out, i)
+            }
+            return out
+        },
+        Noise { .. } | ShiftedXz { .. } | ShiftedXyz { .. } | ShiftB { .. } | EndIslands { .. } => {
+            if (p.flags[s] & FLAG_FINITE) != 0 {
+                return exactly(n, f64(p.range_lo[s]), f64(p.range_hi[s]))
+            }
+            return unbounded(n)
+        },
+        BlendDensity { input } => {
+            if blended(ctx) {
+                return unbounded(n)
+            }
+            return try bounds_over_ensured(p, mut ctx, input, b)
+        },
+        Caching { input, .. } => return try bounds_over_ensured(p, mut ctx, input, b),
+        Interpolated { input, xz, ys, .. } => {
+            var has = false
+            for i in 0..ctx.grids.len() {
+                if ctx.grids[i].sampler == s {
+                    has = true
+                    break
+                }
+            }
+            if not has {
+                if let w = ctx.whole {
+                    let wc = try corners_of(w, xz, ys)
+                    _ = try ensure_grid(p, mut ctx, s, input, xz, ys, wc)
+                }
+            }
+            return corner_bounds(ctx, s, xz, ys, b)
+        },
+        Add { left, right } => {
+            var out = try bounds_over_ensured(p, mut ctx, left, b)
+            let r = try bounds_over_ensured(p, mut ctx, right, b)
+            for i in 0..n {
+                out.low[i] = out.low[i] + r.low[i]
+                out.high[i] = out.high[i] + r.high[i]
+                widen(mut out, i)
+            }
+            return out
+        },
+        Sub { left, right } => {
+            var out = try bounds_over_ensured(p, mut ctx, left, b)
+            let r = try bounds_over_ensured(p, mut ctx, right, b)
+            for i in 0..n {
+                out.low[i] = out.low[i] - r.high[i]
+                out.high[i] = out.high[i] - r.low[i]
+                widen(mut out, i)
+            }
+            return out
+        },
+        Mul { left, right } => {
+            var out = try bounds_over_ensured(p, mut ctx, left, b)
+            let r = try bounds_over_ensured(p, mut ctx, right, b)
+            for i in 0..n {
+                let a = out.low[i]
+                let c = out.high[i]
+                products(mut out, i, a, c, r.low[i], r.high[i])
+            }
+            return out
+        },
+        Min { left, right, .. } => {
+            var out = try bounds_over_ensured(p, mut ctx, left, b)
+            let r = try bounds_over_ensured(p, mut ctx, right, b)
+            for i in 0..n {
+                out.low[i] = out.low[i].min(r.low[i])
+                out.high[i] = out.high[i].min(r.high[i])
+            }
+            return out
+        },
+        Max { left, right, .. } => {
+            var out = try bounds_over_ensured(p, mut ctx, left, b)
+            let r = try bounds_over_ensured(p, mut ctx, right, b)
+            for i in 0..n {
+                out.low[i] = out.low[i].max(r.low[i])
+                out.high[i] = out.high[i].max(r.high[i])
+            }
+            return out
+        },
+        Const { op, input, value } => {
+            var out = try bounds_over_ensured(p, mut ctx, input, b)
+            let v = f64(value)
+            for i in 0..n {
+                let a = out.low[i]
+                let c = out.high[i]
+                match op {
+                    ConstOp.Add => {
+                        out.low[i] = a + v
+                        out.high[i] = c + v
+                        widen(mut out, i)
+                    },
+                    ConstOp.Sub => {
+                        out.low[i] = v - c
+                        out.high[i] = v - a
+                        widen(mut out, i)
+                    },
+                    ConstOp.Mul => products(mut out, i, a, c, v, v),
+                    ConstOp.Min => {
+                        out.low[i] = a.min(v)
+                        out.high[i] = c.min(v)
+                    },
+                    ConstOp.Max => {
+                        out.low[i] = a.max(v)
+                        out.high[i] = c.max(v)
+                    },
+                    ConstOp.Div => {
+                        out.low[i] = f64.NEG_INFINITY
+                        out.high[i] = f64.INFINITY
+                    },
+                }
+            }
+            return out
+        },
+        Unary { op, input } => {
+            var out = try bounds_over_ensured(p, mut ctx, input, b)
+            for i in 0..n {
+                unary_bounds(op, mut out, i)
+            }
+            return out
+        },
+        Clamp { input, low, high } => {
+            var out = try bounds_over_ensured(p, mut ctx, input, b)
+            let lo = f64(low)
+            let hi = f64(high)
+            for i in 0..n {
+                let a = out.low[i]
+                let c = out.high[i]
+                out.low[i] = if a < lo { lo } else { a.min(hi) }
+                out.high[i] = if c < lo { lo } else { c.min(hi) }
+            }
+            return out
+        },
+        ChoiceConst { input, low, high, inside, outside } => {
+            var out = try bounds_over_ensured(p, mut ctx, input, b)
+            let i_v = f64(inside)
+            let o_v = f64(outside)
+            for i in 0..n {
+                let side = choice_side(out.low[i], out.high[i], f64(low), f64(high))
+                if side == INSIDE_ONLY {
+                    out.low[i] = i_v
+                    out.high[i] = i_v
+                } else if side == OUTSIDE_ONLY {
+                    out.low[i] = o_v
+                    out.high[i] = o_v
+                } else {
+                    out.low[i] = i_v.min(o_v)
+                    out.high[i] = i_v.max(o_v)
+                }
+            }
+            return out
+        },
+        Choice { input, low, high, inside, outside } => {
+            var out = try bounds_over_ensured(p, mut ctx, input, b)
+            var any_in = false
+            var any_out = false
+            var sides = List<i32>()
+            sides.reserve(n)
+            for i in 0..n {
+                let side = choice_side(out.low[i], out.high[i], f64(low), f64(high))
+                sides.push(side)
+                any_in = any_in or (side & INSIDE_ONLY) != 0
+                any_out = any_out or (side & OUTSIDE_ONLY) != 0
+            }
+            let ins = if any_in { try bounds_over_ensured(p, mut ctx, inside, b) } else { unbounded(n) }
+            let outs = if any_out { try bounds_over_ensured(p, mut ctx, outside, b) } else { unbounded(n) }
+            for i in 0..n {
+                let side = sides[i]
+                if side == INSIDE_ONLY {
+                    out.low[i] = ins.low[i]
+                    out.high[i] = ins.high[i]
+                } else if side == OUTSIDE_ONLY {
+                    out.low[i] = outs.low[i]
+                    out.high[i] = outs.high[i]
+                } else {
+                    out.low[i] = ins.low[i].min(outs.low[i])
+                    out.high[i] = ins.high[i].max(outs.high[i])
+                }
+            }
+            return out
+        },
+        Lerp { alpha, first, second } => {
+            let a = try bounds_over_ensured(p, mut ctx, alpha, b)
+            var out = try bounds_over_ensured(p, mut ctx, first, b)
+            let r = try bounds_over_ensured(p, mut ctx, second, b)
+            for i in 0..n {
+                out.low[i] = out.low[i].min(r.low[i])
+                out.high[i] = out.high[i].max(r.high[i])
+                lerp_bounds(mut out, i, a.low[i], a.high[i])
+            }
+            return out
+        },
+        LerpConstFirst { alpha, first, second } => {
+            let a = try bounds_over_ensured(p, mut ctx, alpha, b)
+            var out = try bounds_over_ensured(p, mut ctx, second, b)
+            for i in 0..n {
+                out.low[i] = out.low[i].min(f64(first))
+                out.high[i] = out.high[i].max(f64(first))
+                lerp_bounds(mut out, i, a.low[i], a.high[i])
+            }
+            return out
+        },
+        LerpConstSecond { alpha, first, second } => {
+            let a = try bounds_over_ensured(p, mut ctx, alpha, b)
+            var out = try bounds_over_ensured(p, mut ctx, first, b)
+            for i in 0..n {
+                out.low[i] = out.low[i].min(f64(second))
+                out.high[i] = out.high[i].max(f64(second))
+                lerp_bounds(mut out, i, a.low[i], a.high[i])
+            }
+            return out
+        },
+        _ => return bounds_over(p, ctx, s, b),
+    }
+}
+
+/// Soundly proves whether a pure sampler `s` can exceed `0.0f32` anywhere inside `v` (such as
+/// an ore-vein density rule), lazily populating only reachable `Interpolated` corner grids.
+/// Returns `false` only when every block in `v` is guaranteed `<= 0.0f32`.
+pub fn ore_may_be_positive(p: Program, ctx: mut Context, s: usize, v: Volume) -> bool ! Thrown {
+    if (p.flags[s] & (FLAG_HAS_CACHE | FLAG_CAN_THROW)) != 0 or v.size() <= 64 or v.step_x != 1 or v.step_y != 1 or v.step_z != 1 {
+        return true
+    }
+    var slices = Boxes { sx: v.size_x, sz: v.size_z }
+    var y = v.min_y
+    let y_end = v.min_y + v.size_y
+    while y < y_end {
+        let sy = (y_end - y).min(8)
+        slices.x.push(v.min_x)
+        slices.y.push(y)
+        slices.z.push(v.min_z)
+        slices.sy.push(sy)
+        y += sy
+    }
+    let coarse = try bounds_over_ensured(p, mut ctx, s, slices)
+    var need_refine = false
+    for i in 0..slices.len() {
+        if not (coarse.high[i] <= 0.0) {
+            need_refine = true
+            break
+        }
+    }
+    if not need_refine {
+        return false
+    }
+    if v.size_x == 16 and v.size_z == 16 {
+        var cells = Boxes { sx: 4, sz: 4 }
+        for i in 0..slices.len() {
+            if not (coarse.high[i] <= 0.0) {
+                let by = slices.y[i]
+                let bsy = slices.sy[i]
+                for dz in 0..4 {
+                    for dx in 0..4 {
+                        cells.x.push(v.min_x + dx * 4)
+                        cells.y.push(by)
+                        cells.z.push(v.min_z + dz * 4)
+                        cells.sy.push(bsy)
+                    }
+                }
+            }
+        }
+        let fine = try bounds_over_ensured(p, mut ctx, s, cells)
+        for i in 0..cells.len() {
+            if not (fine.high[i] <= 0.0) {
+                return true
+            }
+        }
+        return false
+    }
+    return true
+}
+
 // Which sides of a range choice an input from `a` to `b` can take.
 const INSIDE_ONLY: i32 = 1
 const OUTSIDE_ONLY: i32 = 2
