@@ -424,6 +424,9 @@ enum MainTask {
     RemoveTicket(i64)
     // Lets the dispatcher go on, once the chunk ticks its entities.
     Release(i64)
+    // Lets the dispatcher go on at once, the chunk ticking its entities with no chunk about it
+    // still to come to be full, even where releases are held, `hold_releases` (CAL-1346).
+    Free(i64)
 }
 
 // The dispatcher's tasks, as `ChunkTaskPriorityQueue` keeps them: each chunk's at one of 46
@@ -748,7 +751,9 @@ impl DistanceManager {
                 if self.trackers.holders.updating[chunk].ticking == Ticking.Waiting {
                     self.trackers.holders.updating[chunk].waiting += 1
                 } else {
-                    self.main.push_last(MainTask.Release(chunk))
+                    // Its chunk ticks its entities already, so nothing about it is still to come
+                    // to be full (CAL-1346).
+                    self.main.push_last(MainTask.Free(chunk))
                 }
             }
             self.to_release.clear()
@@ -1100,6 +1105,9 @@ impl DistanceManager {
                     self.dispatcher.schedule(Job.Release { chunk: chunk, clear: false, remove_ticket: false })
                 }
             },
+            MainTask.Free(chunk) => {
+                self.dispatcher.schedule(Job.Release { chunk: chunk, clear: false, remove_ticket: false })
+            },
         }
         return true
     }
@@ -1108,7 +1116,9 @@ impl DistanceManager {
     /// `hold` (CAL-1325), so the level can rank the chunks full so far before the next wave's
     /// tickets change their levels: the rig's vanilla, whose agent holds each full step till the
     /// rest of its chunk work has settled (CAL-1313), makes the chunks its tickets in execution
-    /// bring full a wave at a time, at the levels those tickets give them.
+    /// bring full a wave at a time, at the levels those tickets give them. A release whose chunk
+    /// waited for none of them, `entity_ticking_ready_at_once`, goes at once, as vanilla's does
+    /// while the agent holds its full steps (CAL-1346).
     pub fn hold_releases(mut self, hold: bool) {
         self.holding = hold
     }
@@ -1135,11 +1145,22 @@ impl DistanceManager {
     /// `chunk`'s holder's chunk now ticks its entities, which lets go of what waited for it.
     /// Whether the holder, in use or waiting to unload, was waiting for that.
     pub fn entity_ticking_ready(mut self, chunk: i64) -> bool {
+        return self.ticking_ready(chunk, false)
+    }
+
+    /// `entity_ticking_ready`, where the chunk came to tick its entities waiting for no chunk
+    /// about it still to come to be full, so what waited for it is let go at once, even where
+    /// releases are held, `hold_releases` (CAL-1346).
+    pub fn entity_ticking_ready_at_once(mut self, chunk: i64) -> bool {
+        return self.ticking_ready(chunk, true)
+    }
+
+    fn ticking_ready(mut self, chunk: i64, at_once: bool) -> bool {
         if self.trackers.holders.updating.contains(chunk) {
-            return ready(mut self.trackers.holders.updating[chunk], chunk, mut self.main)
+            return ready(mut self.trackers.holders.updating[chunk], chunk, mut self.main, at_once)
         }
         if self.trackers.holders.pending_unloads.contains(chunk) {
-            return ready(mut self.trackers.holders.pending_unloads[chunk], chunk, mut self.main)
+            return ready(mut self.trackers.holders.pending_unloads[chunk], chunk, mut self.main, at_once)
         }
         return false
     }
@@ -1196,13 +1217,14 @@ impl DistanceManager {
     }
 }
 
-// The future completing: each release that waited on it is queued on the main thread.
-fn ready(holder: mut Holder, chunk: i64, main: mut Deque<MainTask>) -> bool {
+// The future completing: each release that waited on it is queued on the main thread, to go
+// at once where `at_once`.
+fn ready(holder: mut Holder, chunk: i64, main: mut Deque<MainTask>, at_once: bool) -> bool {
     if holder.ticking != Ticking.Waiting {
         return false
     }
     for _ in 0..holder.waiting {
-        main.push_last(MainTask.Release(chunk))
+        main.push_last(if at_once { MainTask.Free(chunk) } else { MainTask.Release(chunk) })
     }
     holder.waiting = 0
     holder.ticking = Ticking.Ready

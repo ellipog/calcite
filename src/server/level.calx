@@ -1124,10 +1124,10 @@ pub struct Level {
     full_held: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     // Where players' tickets load 4 chunks at once, as the rig's vanilla's do, the chunks come
     // to be full a wave of tickets at a time, `waves`: each full chunk of a wave ranked in the
-    // order it's told as the wave lets its tickets go on, `full_ranks` (CAL-1325).
+    // order it's told as the wave lets its tickets go on, `full_ranks`, a place on the level's
+    // `clock` (CAL-1325, CAL-1346).
     waves: bool = false
-    full_ranks: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
-    next_full_rank: i64 = 0
+    full_ranks: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     // The chunks told full whose holders dropped below full since, though they may be back
     // (CAL-193).
     full_dropped: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -1146,12 +1146,17 @@ pub struct Level {
     saves_waiting: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
-    // each with its place in the order they came to wait, and the next place to give; and those
-    // that may have come to be ready, or to wait no more, since `ready_waiting` last looked: only
-    // those can have, so only those are looked at again (D252).
+    // each with its place on the level's `clock` as it came to wait; and those that may have
+    // come to be ready, or to wait no more, since `ready_waiting` last looked: only those can
+    // have, so only those are looked at again (D252). Those that waited and are ready, with that
+    // place, till they're listed (CAL-1346).
     waiting: Map<i64, u64> = Map<i64, u64>()
-    next_place: u64 = 0
     recheck: Set<i64> = Set<i64>()
+    waited: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // The level's count of what the order its chunks tick their entities in goes by, `clock_tick`:
+    // each holder come to wait for its 5×5, each chunk a wave ranked, each told full unranked;
+    // from 1, so 0 is none (CAL-1346).
+    clock: u64 = 1
     // The chunks held whole whose light isn't saved as the engine has it: lit since they were
     // saved, or changed by a run since they were lit. Each is saved as it unloads, and as the
     // server stops, as vanilla saves a chunk it's marked unsaved (D258).
@@ -1298,11 +1303,10 @@ pub struct Level {
     // The chunks listed since the network last took them, whose entities go to the tick list's
     // end (CAL-184).
     newly_listed: List<i64> = List<i64>()
-    // Each chunk told full, `take_full_changes`, by its place in the count of those told, till it
-    // unloads, so the chunks listed together go in the order their 5×5s came to be full
-    // (CAL-1327).
+    // Each chunk told full, `take_full_changes`, by its place on the level's `clock` as it came
+    // to be full, till it unloads, so the chunks listed together go in the order their 5×5s came
+    // to be full (CAL-1327, CAL-1346).
     full_places: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
-    next_full_place: u64 = 0
     // The chunks no longer listed since the network last took them, which its entities are told,
     // as they are of those listed, so a move between the two is told apart (CAL-1108).
     newly_unlisted: List<i64> = List<i64>()
@@ -3063,17 +3067,17 @@ impl Level {
             }
         }
         for (_, _, pos) in wave {
-            self.full_ranks.insert(pos.pack(), self.next_full_rank)
-            self.next_full_rank += 1
+            let rank = self.clock_tick()
+            self.full_ranks.insert(pos.pack(), rank)
         }
         self.dm.let_releases_go()
         return true
     }
 
-    // The lowest rank of a ranked chunk still to come to be full, `i64.MAX` where none is; one
+    // The lowest rank of a ranked chunk still to come to be full, `u64.MAX` where none is; one
     // whose level has gone past full isn't to come, and its rank goes.
-    fn first_pending_rank(mut self) -> i64 {
-        var first = i64.MAX
+    fn first_pending_rank(mut self) -> u64 {
+        var first = u64.MAX
         var gone = List<i64>()
         for (k, rank) in self.full_ranks {
             if self.full_now(k) {
@@ -3187,7 +3191,7 @@ impl Level {
         // wave of players' tickets ranked as the wave let them go on comes in that rank, before
         // the rest, once each ranked before it has, at most a second (CAL-1325).
         let first_pending = self.first_pending_rank()
-        var ranked = List<(i64, ChunkPos)>()
+        var ranked = List<(u64, ChunkPos)>()
         var ready = List<(i32, i32, ChunkPos)>()
         for (level, pos) in came {
             let k = pos.pack()
@@ -3237,13 +3241,17 @@ impl Level {
         }
         for pos in order {
             let k = pos.pack()
-            _ = self.full_ranks.remove(k)
+            // Its place on the clock: its rank's, where a wave ranked it, as the rig's vanilla
+            // queues the full steps in that order then, else now (CAL-1346).
+            let place = match self.full_ranks.remove(k) {
+                some(rank) => rank,
+                none => self.clock_tick(),
+            }
             // Its confirmation may be in already, after what it waited for came in a pass before
             // this ask: it's shown after, as its entities were added before.
             let hidden = self.unconfirmed.contains(k)
             self.been_full.insert(k)
-            self.next_full_place += 1
-            self.full_places.insert(k, self.next_full_place)
+            self.full_places.insert(k, place)
             if hidden {
                 self.full_hidden.insert(k)
                 if self.confirmed(k) {
@@ -11112,8 +11120,8 @@ impl Level {
         }
         if waits {
             if not self.waiting.contains(k) {
-                self.waiting.insert(k, self.next_place)
-                self.next_place += 1
+                let place = self.clock_tick()
+                self.waiting.insert(k, place)
             }
             self.recheck.insert(k)
         } else if self.waiting.contains(k) {
@@ -11336,6 +11344,14 @@ impl Level {
         _ = self.waiting.remove(k)
     }
 
+    // The next place on the level's clock, which the order its chunks tick their entities in
+    // goes by (CAL-1346).
+    fn clock_tick(mut self) -> u64 {
+        let at = self.clock
+        self.clock += 1
+        return at
+    }
+
     // The holder at `k` unloaded: light's told it isn't full, and its chunk goes, with its light,
     // unless it's still being read, when it goes as it comes back, with no holder to have it, and
     // the generator's told nothing wants it, unless a far read does, so it doesn't make it if it
@@ -11350,6 +11366,7 @@ impl Level {
         self.full_level.remove(k)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
+        _ = self.waited.remove(k)
         _ = self.unconfirmed.remove(k)
         self.entity_confirmed.remove(k)
         self.full_maybe.push(k)
@@ -13079,7 +13096,7 @@ impl Level {
         self.recheck.clear()
         keys.sort()
         var any = false
-        for (_, k) in keys {
+        for (place, k) in keys {
             let still = match self.dm.holder(k) {
                 some(h) => h.ticking == Ticking.Waiting,
                 none => false,
@@ -13088,8 +13105,18 @@ impl Level {
                 self.stop_waiting(k)
             } else if self.loaded_around(unpacked(k), 2) {
                 self.stop_waiting(k)
-                if self.dm.entity_ticking_ready(k) {
+                // One whose 5×5 was all full on the level's clock as it came to wait, told or
+                // ranked by a wave, was done as it registered, as vanilla's range future is where
+                // its chunks' `FULL` futures were done, so its release goes at once; one that
+                // waited for a chunk still to be ranked waits for the wave, as vanilla's waits for
+                // the full step the agent holds (CAL-1346).
+                let last = self.last_full_around(unpacked(k), 2)
+                let at_once = not last.pending and last.place < place
+                let ready = if at_once { self.dm.entity_ticking_ready_at_once(k) } else { self.dm.entity_ticking_ready(k) }
+                if ready {
                     any = true
+                    // Where it came to wait, for the order it's listed in (CAL-1346).
+                    self.waited.insert(k, place)
                     // Its entities are listed at the next main-thread pass (D452).
                     self.to_entity_list.insert(k)
                 }
@@ -13279,22 +13306,31 @@ impl Level {
 
     /// The chunks whose entities came to be in the tick list since this was last asked, whose
     /// entities start ticking, `startTicking`, at its end (CAL-184), in the order vanilla's
-    /// promotions come to its main thread: as the last chunk of each one's 5×5 came to be full,
-    /// as its entity ticking future, `getChunkRangeFuture`'s, is done with that chunk's `FULL`
-    /// future, and those of the same last chunk in the order they came to be listed (CAL-1327).
-    /// A chunk listed with its 5×5 lit but not all told full yet, `take_full_changes`, goes by
-    /// where the rest come in the order they're told, `nearer`'s, after all told before.
+    /// promotions to entity ticking come to its main thread (CAL-1327, CAL-1346). A holder's
+    /// entity ticking future is registered on the `FULL` futures of its 5×5 as its level makes
+    /// it entity ticking, `prepareEntityTickingChunk`, and is done as the last of them is: at its
+    /// registration where all were done already, else with that chunk's `FULL` future, whose
+    /// dependents complete last registered first, `CompletableFuture.postComplete`. So each goes
+    /// by the later of where it came to wait, `waiting`'s place, and where the last chunk of its
+    /// 5×5 came to be full, its rank's where a wave ranked it, as the rig's vanilla queues its
+    /// full steps in that order, else where it was told full, `take_full_changes`, all places on
+    /// the level's `clock`; those done with the same chunk, the last to come to wait first; then
+    /// the order they came to be listed. A chunk listed with its 5×5 lit but not all told or
+    /// ranked yet goes by where the rest come in the order they're told, `nearer`'s, after all
+    /// the others.
     pub fn take_newly_listed(mut self) -> List<i64> {
-        var keys = List<(LastFull, usize, i64)>()
+        var keys = List<(Listed, usize, i64)>()
         for i in 0..self.newly_listed.len() {
             let k = self.newly_listed[i]
-            keys.push((self.last_full_around(unpacked(k), 2), i, k))
+            let last = self.last_full_around(unpacked(k), 2)
+            let came = self.waited.remove(k) ?? 0
+            keys.push((Listed { last: last, came: came }, i, k))
         }
         self.newly_listed.clear()
-        // An insertion sort, as there are few, by the last chunk to come, then the order listed.
+        // An insertion sort, as there are few, by when each was done, then the order listed.
         for i in 1..keys.len() {
             var j = i
-            while j > 0 and later_full(keys[j - 1].0, keys[j].0) {
+            while j > 0 and later_listed(keys[j - 1].0, keys[j].0) {
                 let held = keys[j - 1]
                 keys[j - 1] = keys[j]
                 keys[j] = held
@@ -13308,18 +13344,20 @@ impl Level {
         return out
     }
 
-    // The chunk within `radius` of `pos` to come to be full last: the one told latest, by its
-    // place in `full_places`, or, where some aren't told yet, the last of those as `nearer` will
-    // tell them.
+    // The chunk within `radius` of `pos` to come to be full last: the one latest on the clock,
+    // by its place in `full_places`, or its rank where a wave ranked it and it isn't told yet;
+    // or, where some are neither, the last of those as `nearer` will tell them.
     fn last_full_around(self, pos: ChunkPos, radius: i32) -> LastFull {
         var last = LastFull { pending: false, place: 0, level: 0, queued: 0, pos: pos }
         for x in pos.x - radius..pos.x + radius + 1 {
             for z in pos.z - radius..pos.z + radius + 1 {
                 let at = ChunkPos { x: x, z: z }
                 let k = at.pack()
-                let this = match self.full_places.get(k) {
-                    some(place) => LastFull { pending: false, place: place, level: 0, queued: 0, pos: at },
-                    none => LastFull { pending: true, place: 0, level: self.dm.chunk_level(k, false), queued: self.dm.queued_level(k), pos: at },
+                var this = LastFull { pending: true, place: 0, level: self.dm.chunk_level(k, false), queued: self.dm.queued_level(k), pos: at }
+                if let place = self.full_places.get(k) {
+                    this = LastFull { pending: false, place: place, level: 0, queued: 0, pos: at }
+                } else if let rank = self.full_ranks.get(k) {
+                    this = LastFull { pending: false, place: rank, level: 0, queued: 0, pos: at }
                 }
                 if later_full(this, last) {
                     last = this
@@ -17058,6 +17096,38 @@ struct LastFull {
     level: i32
     queued: i32
     pos: ChunkPos
+}
+
+// A chunk listed, as `take_newly_listed` orders them: the last chunk of its 5×5 to come to be
+// full, and where it came to wait on the level's clock, 0 where it didn't (CAL-1346).
+struct Listed {
+    last: LastFull
+    came: u64
+}
+
+// Whether the chunk listed `a` ticks its entities after `b`, as vanilla's promotions to entity
+// ticking come to its main thread: each done where it came to wait, if its 5×5 was full by then,
+// else with the last of its 5×5's `FULL` futures, those done with the same one the last to come
+// to wait first; one whose 5×5 isn't all full yet after the rest, by `later_full` (CAL-1346).
+fn later_listed(a: Listed, b: Listed) -> bool {
+    if a.last.pending or b.last.pending {
+        return later_full(a.last, b.last)
+    }
+    let (at_a, then_a) = done_at(a)
+    let (at_b, then_b) = done_at(b)
+    if at_a != at_b {
+        return at_a > at_b
+    }
+    return then_a > then_b
+}
+
+// Where the chunk listed `l`'s promotion to entity ticking was done on the level's clock, and
+// its place among those done there.
+fn done_at(l: Listed) -> (u64, u64) {
+    if l.came > l.last.place {
+        return (l.came, 0)
+    }
+    return (l.last.place, u64.MAX - l.came)
 }
 
 // Whether `a` comes to be full after `b`: one still to be after any told, those told by their

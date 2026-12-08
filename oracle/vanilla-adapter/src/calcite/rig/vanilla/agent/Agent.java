@@ -11,6 +11,7 @@ import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
@@ -70,6 +71,10 @@ import java.security.ProtectionDomain;
  * {@code ChunkMap} saves chunks by
  * {@link Levels#saveMillis}, the game time's clock, where vanilla's is the wall clock's (D673),
  * and its eager saves 20 a tick whatever its IO worker has in flight (CAL-1276).
+ * {@code DistanceManager} keeps the holders a distance update changed the levels of,
+ * {@code chunksToUpdateFutures}, in fastutil's linked set, so their futures are updated in the
+ * order the update reached them, as Calcite updates them (D177), where vanilla's open hash set
+ * goes by their identity hashes (CAL-1346).
  * The server's thread waits, as it hands the light engine what makes 1,000 tasks, for the light
  * thread to run them, so that run reads the blocks as the server's thread left them,
  * {@link Lights} (CAL-546). A chunk's {@code INITIALIZE_LIGHT} step hands it its light engine
@@ -112,6 +117,7 @@ public final class Agent {
     private static final String TRACING = "net/minecraft/TracingExecutor";
     private static final String CRITERION = "net/minecraft/advancements/CriterionProgress";
     private static final String LOOP = "net/minecraft/util/thread/BlockableEventLoop";
+    private static final String DISTANCE = "net/minecraft/server/level/DistanceManager";
 
     private Agent() {
     }
@@ -195,7 +201,7 @@ public final class Agent {
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
                     && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
-                    && !TRACING.equals(name) && !CRITERION.equals(name) && !LOOP.equals(name)) {
+                    && !TRACING.equals(name) && !CRITERION.equals(name) && !LOOP.equals(name) && !DISTANCE.equals(name)) {
                 return null;
             }
             try {
@@ -217,6 +223,7 @@ public final class Agent {
                         : TRACING.equals(name) ? tracing(cf, bytes)
                         : CRITERION.equals(name) ? criterion(cf, bytes)
                         : LOOP.equals(name) ? loop(cf, bytes)
+                        : DISTANCE.equals(name) ? distance(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -1149,6 +1156,47 @@ public final class Agent {
         return (boolean) dispatcherClass.getMethod("hasWork").invoke(d)
                 || Lights.executing(Lights.field(dispatcherClass, "dispatcher").get(d))
                 || Lights.executing(Lights.field(dispatcherClass, "executor").get(d));
+    }
+
+    // DistanceManager keeps the holders whose levels a distance update changed,
+    // chunksToUpdateFutures, in a ReferenceLinkedOpenHashSet, so runAllUpdates updates their
+    // futures in the order the update reached them, LoadingChunkTracker.setLevel's, as Calcite
+    // takes them (D177), where vanilla's ReferenceOpenHashSet iterates by identity hash, different
+    // every run (CAL-1346). A holder's entity ticking future registers on the FULL futures of its
+    // 5×5 as its update makes it entity ticking, ChunkMap.prepareEntityTickingChunk, and those
+    // registered on the one whose completion finishes them complete last registered first,
+    // CompletableFuture.postComplete, so the order their chunks tick their entities in turned on
+    // those hashes.
+    private static byte[] distance(ClassFile cf, byte[] bytes) {
+        ClassDesc plain = ClassDesc.of("it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet");
+        ClassDesc linked = ClassDesc.of("it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet");
+        int[] made = {0};
+        int[] built = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof NewObjectInstruction n && n.className().asSymbol().equals(plain)) {
+                b.new_(linked);
+                made[0]++;
+            } else if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESPECIAL && i.name().equalsString("<init>")
+                    && i.owner().asSymbol().equals(plain)) {
+                b.invokespecial(linked, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                built[0]++;
+            } else {
+                b.with(e);
+            }
+        };
+        ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("<init>")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(swap));
+            } else {
+                cb.with(ce);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (made[0] != 1 || built[0] != 1) {
+            throw new IllegalStateException("DistanceManager's constructor makes " + made[0] + " ReferenceOpenHashSets and builds "
+                    + built[0] + ", not one: chunksToUpdateFutures");
+        }
+        return out;
     }
 
     // ServerCommonPacketListenerImpl.send(Packet, ChannelFutureListener), which every packet a
