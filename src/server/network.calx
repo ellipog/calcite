@@ -46352,6 +46352,27 @@ impl Network {
         }
     }
 
+    // `startTracking` of what's in the chunk at `pos` of the level `d` as it opens after the pass
+    // that made it full (CAL-1378): section by section, then in each one's order,
+    // `getExistingSectionsInChunk`, each tracker's `updatePlayers` for the level's players.
+    fn pair_opened(mut self, d: usize, pos: ChunkPos) {
+        let es = self.take_entities(d)
+        var ids = List<i32>()
+        for id in es.list.in_chunk(pos) {
+            if es.trackers.contains(id) {
+                ids.push(id)
+            }
+        }
+        self.put_entities(d, es)
+        for id in ids {
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                self.item_sees(d, id, mut con)
+                self.connections[slot] = some(con)
+            }
+        }
+    }
+
     fn add_world_entities(mut self, d: usize, pos: ChunkPos) {
         let tags = self.levels[d].take_world_entities(pos)
         if tags.is_empty() {
@@ -46537,20 +46558,33 @@ impl Network {
     // only once its promotion's run, `scheduleFullChunkPromotion`, after the entity manager's tick,
     // so its entities come back read again, with new IDs, as the chunk around a dead player's body
     // does as they respawn (CAL-193).
+    //
+    // One that came to be full in a pass before opens at this poll, a pass's or not, as the
+    // promotion `scheduleFullChunkPromotion` queued, `thenRunAsync`, runs at the main thread's
+    // next `pollTask`, in a later `managedBlock` too, as a spawn state's read of a chunk not yet
+    // loaded waits in the next tick. Its `startTracking` tracks what's in it, `ChunkMap.addEntity`,
+    // each tracker's `updatePlayers` for the level's players as they are then: a player whose
+    // move loaded it sees it from their view moved since, the chunk not yet ready to send, though
+    // in the pass their view hadn't come to it (CAL-1378).
     fn entity_visibility(mut self, d: usize) {
         self.generation_spawns(d)
-        if not self.passing and not self.opening.is_empty() {
+        if not self.opening.is_empty() {
             var later = List<(usize, i64)>()
+            var opened = List<ChunkPos>()
             var es = self.take_entities(d)
             for (at, k) in self.opening {
                 if at != d {
                     later.push((at, k))
                 } else if es.visible.contains(k) {
                     es.list.set_accessible(k, true)
+                    opened.push(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
                 }
             }
             self.put_entities(d, es)
             self.opening = later
+            for pos in opened {
+                self.pair_opened(d, pos)
+            }
         }
         let changes = self.levels[d].take_full_changes()
         for (pos, change) in changes {
@@ -88833,10 +88867,15 @@ impl Network {
         // block under a player teleported back into an unloaded chunk, loaded there and then, as
         // vanilla's `getChunk` waits for it, so it's full for their next tick (CAL-886). Not what
         // the rest of the handling reads, such as `doCheckFallDamage`, which reads nothing where
-        // the player touches an unloaded chunk, `touchingUnloadedChunk`. Not for a spectator, whose
-        // `noPhysics` Calcite can have stale where it touched unloaded chunks and didn't tick, and
-        // whose move vanilla's `spectator-chunks` shows loads nothing.
-        if con.player.mode == GameType.Spectator {
+        // the player touches an unloaded chunk, `touchingUnloadedChunk`. Not for a spectator who's
+        // had a tick of their own, whose `noPhysics` Calcite can have stale where it touched
+        // unloaded chunks and didn't tick, and whose move vanilla's `spectator-chunks` shows loads
+        // nothing. One made anew by a respawn or a join who hasn't, `firstTick` still, moves with
+        // physics in vanilla too, a new `ServerPlayer`'s `noPhysics` being false till
+        // `Player.tick` sets it, so its reads load there and then: the chunk is full, its
+        // promotion confirmed, and what's in it paired as it comes, before it's ready to send
+        // (CAL-1378).
+        if con.player.mode == GameType.Spectator and con.player.based {
             return
         }
         for pos in move_reads {
