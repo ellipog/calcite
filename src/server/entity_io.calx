@@ -20,6 +20,7 @@ import std.time.{Timestamp}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
+import world.poi.{PoiSource}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
 
@@ -286,15 +287,15 @@ fn recorded(storage: mut RegionStorage) -> List<(ChunkPos, Tag)> {
     return out
 }
 
-// Those of `chunks` saved in the folder's region files with a record in a section, as `recorded`
-// finds them, with their NBT, in the order asked (CAL-960).
+// Those of `chunks` saved in the folder's region files with any section data, with their NBT,
+// in the order asked (CAL-960, CAL-1418).
 fn recorded_of(storage: mut RegionStorage, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
     var out = List<(ChunkPos, Tag)>()
     var ignored = List<Entry>()
     for pos in chunks {
         match storage.read(pos, mut ignored) {
             ok(some(t)) => {
-                if has_records(t) {
+                if has_sections(t) {
                     out.push((pos, t))
                 }
             },
@@ -302,6 +303,14 @@ fn recorded_of(storage: mut RegionStorage, chunks: List<ChunkPos>) -> List<(Chun
         }
     }
     return out
+}
+
+// Whether a `poi` chunk's NBT `t` has at least one section entry.
+fn has_sections(t: Tag) -> bool {
+    let Tag.Compound(root) = t else return false
+    let sections = root.find("Sections") else return false
+    let Tag.Compound(each) = sections else return false
+    return not each.is_empty()
 }
 
 // Whether a `poi` chunk's NBT `t` has a section with a record in it.
@@ -381,6 +390,21 @@ impl EntityFlush {
         let reply = Receiver<bool>()
         self.to.send(Ask.Flush(reply.sender()))
         return reply
+    }
+}
+
+/// Synchronous on-demand reader for `poi/` region chunks backed by an `EntityJobs` IO thread,
+/// used by `Pois` for `SectionStorage.getOrLoad` (CAL-1418).
+pub struct PoiJobsReader {
+    to: Sender<Ask>
+}
+
+impl PoiSource for PoiJobsReader {
+    fn read_chunks(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+        var reply = Receiver<List<(ChunkPos, Tag)>>()
+        self.to.send(Ask.ReadNow(chunks.copy(), reply.sender()))
+        let got = reply.wait() else return List<(ChunkPos, Tag)>()
+        return got
     }
 }
 
@@ -507,6 +531,13 @@ impl EntityJobs {
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Flush(reply.sender()))
         _ = reply.wait()
+    }
+
+    /// Synchronous on-demand reader handle backed by this IO thread, for `Pois` to load unloaded
+    /// chunks directly (`SectionStorage.getOrLoad`). Starts the IO thread if not yet started.
+    pub fn reader(mut self) -> PoiJobsReader {
+        self.start()
+        return PoiJobsReader { to: self.to_asks.copy() }
     }
 
     /// What the crash keeper holds to ask the thread to write what it was handed, once it's

@@ -2120,6 +2120,9 @@ const POST_WAITS: i32 = -2147483648
 // Who the steps light took as a level's generator drained are recorded as, where one lost light's
 // engine, less the level's index, between `CLOSING_WAITS`' and `POST_WAITS` (CAL-1321).
 const DRAINED_WAITS: i32 = -1073741824
+// Who the steps light took while waiting for chunk saves during `/save-all flush` are recorded as,
+// less the level's index (CAL-1418).
+const FLUSH_WAITS: i32 = -536870912
 
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
@@ -6316,9 +6319,10 @@ impl Network {
     }
 
     // `saveEverything` with nothing logged (CAL-165): each player, then each level's saved data,
-    // its chunks changed in play and its entities, but those of a level that's not to save,
-    // `noSave`, unless `force`, whose data stays marked (CAL-957), then the world; with `flush`,
-    // all of it on the disk before the save's done, `saved_synced` (CAL-1130).
+    // its chunks and its entities, but those of a level that's not to save, `noSave`, unless
+    // `force`, whose data stays marked (CAL-957), then the world; with `flush`, runs the full
+    // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
+    // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
     fn save_all(mut self, force: bool, flush: bool) {
         self.save_players()
         self.rpc_notify("server/saving", none)
@@ -6328,9 +6332,20 @@ impl Network {
             }
             // Its saved data first, `saveLevelData`, which a level not to save keeps marked (CAL-957).
             self.save_dimension(d)
-            self.levels[d].save_eagerly(self.save_clock(), true)
-            // Then its entities, `entityManager.autoSave` (CAL-148).
-            self.save_entity_chunks(d)
+            if flush {
+                self.levels[d].pump()
+                self.entity_drops(d)
+                let who = FLUSH_WAITS - i32.wrap(d)
+                self.light_waits_from_log(d, who)
+                self.levels[d].save_all_flush()
+                self.light_waits_back(d)
+                self.light_waits_taken(d, who, "as a flush saved")
+                self.save_all_entity_chunks(d)
+            } else {
+                self.levels[d].save_eagerly(self.save_clock(), true)
+                // Then its entities, `entityManager.autoSave` (CAL-148).
+                self.save_entity_chunks(d)
+            }
         }
         self.save_level()
         self.journal_base()
@@ -9243,11 +9258,14 @@ impl Network {
             ids.push(l.id)
         }
         if let t = ticking {
-            if not ids.contains(t) and all.list.is_mob(t) and all.list.mob(t).listener() != none {
+            if not ids.contains(t) and all.list.is_mob(t) and not all.list.hidden(t) and all.list.mob(t).listener() != none {
                 ids.push(t)
             }
         }
         for id in ids {
+            if all.list.hidden(id) {
+                continue
+            }
             let lent = all.list.lend_mob(id) else continue
             var mob = lent
             if mob.living.listener_moved() {
@@ -10416,16 +10434,11 @@ impl Network {
         self.group_ranges.clear()
         var order = List<(i32, bool)>()
         for (id, player) in es.tracked {
-            // One that came into a chunk whose entities aren't accessible yet, as a portal or a
-            // command puts it in one still loading, has no tracker in vanilla's map till the chunk
-            // comes to be full: `addEntity` starts tracking only what its section's status lets
-            // it, and the rest as `updateChunkStatus` does, `pair_come_full`. So it doesn't run
-            // here, nor count its runs, before then (CAL-1221).
-            if not player and es.trackers.contains(id) {
-                let (sx, _, sz) = es.trackers[id].section
-                if not es.list.chunk_accessible(ChunkPos { x: sx, z: sz }.pack()) {
-                    continue
-                }
+            // One in a chunk whose entities aren't accessible yet (hidden) has no active tracking
+            // in vanilla's map till the chunk becomes accessible or it moves into an accessible
+            // chunk; check its live section rather than cached `tr.section` (CAL-1221, CAL-1418).
+            if not player and es.list.hidden(id) {
+                continue
             }
             order.push((id, player))
         }
@@ -12359,7 +12372,7 @@ impl Network {
     fn spawn_trader(mut self, d: usize, players: own List<SpawnerPlayer>, i: usize) {
         let p = players[i]
         let (bx, by, bz) = (i32.saturate(p.x.floor()), i32.saturate(p.y.floor()), i32.saturate(p.z.floor()))
-        let pois = self.levels[d].lend_pois()
+        var pois = self.levels[d].lend_pois()
         let meeting = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), BlockPos { x: bx, y: by, z: bz }, 48, Occupancy.Any)
         self.levels[d].give_back_pois(pois)
         let (rx, ry, rz) = if meeting.is_empty() { (bx, by, bz) } else { (meeting[0].pos.x, meeting[0].pos.y, meeting[0].pos.z) }
@@ -34973,8 +34986,9 @@ impl Network {
         if not self.attribute_at(d, can_start_raid(), ax, ay, az).flag {
             return
         }
-        let pois = self.levels[d].lend_pois()
-        let found = pois.in_range(pois.village_types(), BlockPos { x: ax, y: ay, z: az }, 64, Occupancy.IsOccupied)
+        var pois = self.levels[d].lend_pois()
+        let village = pois.village_types()
+        let found = pois.in_range(village, BlockPos { x: ax, y: ay, z: az }, 64, Occupancy.IsOccupied)
         self.levels[d].give_back_pois(pois)
         var center = at
         if not found.is_empty() {
@@ -41084,7 +41098,7 @@ impl Network {
                 continue
             }
             self.levels[d].read_pois_now(pos.chunk())
-            let pois = self.levels[d].lend_pois()
+            var pois = self.levels[d].lend_pois()
             let at = pois.type_at(pos)
             self.levels[d].give_back_pois(pois)
             return at ?? -1
@@ -44420,12 +44434,20 @@ impl Network {
         // The `ENTITY_DISMOUNT`s of what got off something as it or that was taken away,
         // `setRemoved` (CAL-518).
         let dismounts = all.list.take_dismounts()
+        let vis_changes = all.list.take_visibility_changes()
         self.entities[d] = some(all)
         for (slots, held, v, told) in rider_told {
             self.tell_riders(slots, held, v, told)
         }
         for (by, at) in dismounts {
             self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+        }
+        for (id, became_accessible) in vis_changes {
+            if became_accessible {
+                self.start_tracking_entity(d, id)
+            } else {
+                self.stop_tracking_entity(d, id)
+            }
         }
     }
 
@@ -46782,22 +46804,14 @@ impl Network {
     fn pair_come_full(mut self, d: usize, pos: ChunkPos) {
         let es = self.take_entities(d)
         var ids = List<i32>()
-        for (id, player) in es.tracked {
-            if player or not es.trackers.contains(id) {
-                continue
-            }
-            let (sx, _, sz) = es.trackers[id].section
-            if sx == pos.x and sz == pos.z {
+        for id in es.list.in_chunk(pos) {
+            if id >= 0 and not es.list.is_player(id) {
                 ids.push(id)
             }
         }
         self.put_entities(d, es)
         for id in ids {
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.item_sees(d, id, mut con)
-                self.connections[slot] = some(con)
-            }
+            self.start_tracking_entity(d, id)
         }
     }
 
@@ -46960,17 +46974,13 @@ impl Network {
         let es = self.take_entities(d)
         var ids = List<i32>()
         for id in es.list.in_chunk(pos) {
-            if es.trackers.contains(id) {
+            if id >= 0 and not es.list.is_player(id) {
                 ids.push(id)
             }
         }
         self.put_entities(d, es)
         for id in ids {
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.item_sees(d, id, mut con)
-                self.connections[slot] = some(con)
-            }
+            self.start_tracking_entity(d, id)
         }
     }
 
@@ -47332,29 +47342,284 @@ impl Network {
     }
 
     // `stopTracking` of what's in the chunk at `pos` of the level `d` as it stops being
-    // accessible (CAL-934): each entity but a player loses its tracker, `ChunkMap.removeEntity`,
-    // those who saw it told it's gone and let go of its boss bar, `broadcastRemoved`. It stays in
-    // the level, not found, till its chunk unloads, `processUnloads`, which saves it. A chunk
-    // whose entities are still being read, which can't unload yet, keeps its trackers till it
-    // does, as before.
+    // accessible (CAL-934, CAL-1418): each entity but a player loses its tracker,
+    // `ChunkMap.removeEntity`, those who saw it told it's gone and let go of its boss bar,
+    // `broadcastRemoved`, and dynamic game event listeners (wardens and allays) are removed,
+    // regardless of whether the chunk's async `entities/` read is still `PENDING`.
     fn stop_tracking_chunk(mut self, d: usize, pos: ChunkPos) {
         var es = self.take_entities(d)
-        let k = pos.pack()
-        if es.loads.contains(k) and not es.loads[k] {
-            self.put_entities(d, es)
-            return
-        }
-        for id in es.list.in_chunk(pos) {
-            if id < 0 {
+        let ids = es.list.in_chunk(pos)
+        var removed = List<(i32, Tracker)>()
+        var gone_listeners = Set<i32>()
+        for id in ids {
+            if id < 0 or es.list.is_player(id) {
                 continue
             }
             _ = es.tracked.remove(id)
             if let tr = es.trackers.remove(id) {
-                self.bar_gone(tr.seen_by, tr.bar)
-                self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+                removed.push((id, tr))
+            }
+            if let mb = es.list.lend_mob(id) {
+                var mob = mb
+                mob.living.listener_removed()
+                es.list.give_back_mob(mob)
+                gone_listeners.insert(id)
             }
         }
         self.put_entities(d, es)
+        if not gone_listeners.is_empty() {
+            self.levels[d].listening = self.levels[d].listening.filter(|l| not gone_listeners.contains(l.id))
+        }
+        for (id, tr) in removed {
+            self.bar_gone(tr.seen_by, tr.bar)
+            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        }
+    }
+
+    // `stopTracking` of one non-player entity `id` in level `d` as it moves from an accessible
+    // chunk into a `HIDDEN` chunk (`PersistentEntitySectionManager.Callback.updateStatus`, CAL-1418).
+    fn stop_tracking_entity(mut self, d: usize, id: i32) {
+        if id < 0 {
+            return
+        }
+        var es = self.take_entities(d)
+        if es.list.is_player(id) {
+            self.put_entities(d, es)
+            return
+        }
+        _ = es.tracked.remove(id)
+        let dropped = es.trackers.remove(id)
+        var had_mob = false
+        if let mb = es.list.lend_mob(id) {
+            var mob = mb
+            mob.living.listener_removed()
+            es.list.give_back_mob(mob)
+            had_mob = true
+        }
+        self.put_entities(d, es)
+        if had_mob {
+            self.levels[d].listening = self.levels[d].listening.filter(|l| l.id != id)
+        }
+        if let tr = dropped {
+            self.bar_gone(tr.seen_by, tr.bar)
+            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        }
+    }
+
+    // Builds a fresh `Tracker` for entity `id` in `es` when `startTracking` runs on an entity
+    // whose tracker was previously removed (`ChunkMap.addEntity`, CAL-1418). Returns `none` for
+    // entities with tracking range 0 (markers) or absent entities.
+    fn make_tracker(mut self, es: mut LevelEntities, id: i32) -> Tracker? {
+        if let e = es.list.lend(id) {
+            var tr = Tracker.new(e.body, e.stack.copy())
+            tr.flags = e.flags
+            tr.frozen = e.body.frozen()
+            tr.named = e.named.non_default_entries()
+            tr.floating = e.body.no_gravity
+            es.list.give_back(e)
+            return some(tr)
+        }
+        if let o = es.list.lend_orb(id) {
+            var tr = Tracker.of_orb(o.body, Tag.Int(o.value))
+            tr.flags = o.flags
+            tr.frozen = o.body.frozen()
+            tr.named = o.named.non_default_entries()
+            tr.floating = o.body.no_gravity
+            es.list.give_back_orb(o)
+            return some(tr)
+        }
+        if let a = es.list.lend_stand(id) {
+            let tr = Tracker.of_stand(a.living.body, a.living.y_head_rot, a.living.data.pack_non_default())
+            es.list.give_back_stand(a)
+            return some(tr)
+        }
+        if let mb = es.list.lend_mob(id) {
+            var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
+            tr.range = mb.tracking_range()
+            tr.interval = mb.update_interval()
+            tr.deltas = mb.species != BAT and mb.species != WITHER_BOSS
+            tr.bar = mb.living.body.bar
+            tr.no_steps = mb.species == SHULKER
+            es.list.give_back_mob(mb)
+            return some(tr)
+        }
+        if let a = es.list.lend_arrow(id) {
+            let tr = Tracker.of_arrow(a.body, a.data.pack_non_default())
+            es.list.give_back_arrow(a)
+            return some(tr)
+        }
+        if let thrown = es.list.lend_thrown(id) {
+            let tr = if thrown.spit { Tracker.of_spit(thrown.body, thrown.data.pack_non_default()) } else if thrown.bobber { Tracker.of_hook(thrown.body, thrown.data.pack_non_default()) } else { Tracker.of_thrown(thrown.body, some(rocket_values(self.thrown_values(thrown.data.pack_non_default(), thrown.item), thrown.attached, thrown.at_angle))) }
+            es.list.give_back_thrown(thrown)
+            return some(tr)
+        }
+        if let cloud = es.list.lend_cloud(id) {
+            let tr = Tracker.of_cloud(cloud.body, cloud.data.pack_non_default())
+            es.list.give_back_cloud(cloud)
+            return some(tr)
+        }
+        if let crystal = es.list.lend_crystal(id) {
+            let tr = Tracker.of_crystal(crystal.body, crystal.data.pack_non_default())
+            es.list.give_back_crystal(crystal)
+            return some(tr)
+        }
+        if let eye = es.list.lend_eye(id) {
+            let values = self.thrown_values(eye.data.pack_non_default(), eye.item)
+            let tr = Tracker.of_eye(eye.body, some(values))
+            es.list.give_back_eye(eye)
+            return some(tr)
+        }
+        if let fireball = es.list.lend_fireball(id) {
+            let values = match fireball.item { some(stack) => some(self.thrown_values(fireball.data.pack_non_default(), stack.copy())), none => fireball.data.pack_non_default() }
+            var tr = Tracker.of_thrown(fireball.body, values)
+            if fireball.kind == SHULKER_BULLET {
+                tr.range = 8
+                tr.interval = 3
+            }
+            es.list.give_back_fireball(fireball)
+            return some(tr)
+        }
+        if let tnt = es.list.lend_tnt(id) {
+            let tr = Tracker.of_tnt(tnt.body, tnt.data.pack_non_default())
+            es.list.give_back_tnt(tnt)
+            return some(tr)
+        }
+        if let falling = es.list.lend_falling(id) {
+            let tr = Tracker.of_falling(falling.body, falling.data.pack_non_default())
+            es.list.give_back_falling(falling)
+            return some(tr)
+        }
+        if let boat = es.list.lend_boat(id) {
+            let tr = Tracker.of_boat(boat.body, boat.data.pack_non_default())
+            es.list.give_back_boat(boat)
+            return some(tr)
+        }
+        if let cart = es.list.lend_cart(id) {
+            let tr = Tracker.of_cart(cart.body, cart.data.pack_non_default())
+            es.list.give_back_cart(cart)
+            return some(tr)
+        }
+        if let knot = es.list.lend_knot(id) {
+            var tr = Tracker.of_knot(knot.body)
+            tr.values = knot.data.pack_non_default()
+            es.list.give_back_knot(knot)
+            return some(tr)
+        }
+        if let hanging = es.list.lend_hanging(id) {
+            let tr = hanging_tracker(hanging)
+            es.list.give_back_hanging(hanging)
+            return some(tr)
+        }
+        if let fangs = es.list.lend_fangs(id) {
+            var tr = Tracker.of_fangs(fangs.body)
+            tr.values = fangs.data.pack_non_default()
+            es.list.give_back_fangs(fangs)
+            return some(tr)
+        }
+        if let bolt = es.list.lend_bolt(id) {
+            var tr = Tracker.of_bolt(bolt.body)
+            tr.values = bolt.data.pack_non_default()
+            es.list.give_back_bolt(bolt)
+            return some(tr)
+        }
+        if let omen = es.list.lend_omen(id) {
+            var tr = Tracker.of_omen(omen.body)
+            tr.values = omen.data.pack_non_default()
+            es.list.give_back_omen(omen)
+            return some(tr)
+        }
+        if let prop = es.list.lend_prop(id) {
+            var made: Tracker? = none
+            if prop.kind != MARKER {
+                let interval = if prop.kind == INTERACTION { INTERACTION_UPDATE_INTERVAL } else { DISPLAY_UPDATE_INTERVAL }
+                made = some(Tracker.of_prop(prop.body, prop.data.pack_non_default(), interval, PROP_TRACKING_RANGE))
+            }
+            es.list.give_back_prop(prop)
+            return made
+        }
+        return none
+    }
+
+    // `startTracking` of one non-player entity `id` in level `d` when its chunk becomes accessible
+    // or it moves from a `HIDDEN` chunk into an accessible chunk (CAL-1418): ensures a tracker
+    // exists at its live section, pairs it with the level's players, and registers dynamic game
+    // event listeners for wardens and allays.
+    fn start_tracking_entity(mut self, d: usize, id: i32) {
+        if id < 0 {
+            return
+        }
+        var es = self.take_entities(d)
+        if es.list.is_player(id) or not es.list.present(id) {
+            self.put_entities(d, es)
+            return
+        }
+        let sec = es.list.live_section(id)
+        var held_unpromoted = false
+        if let (sx, _, sz) = sec {
+            let ck = ChunkPos { x: sx, z: sz }.pack()
+            if es.unpromoted.contains(ck) {
+                for (uid, _) in es.unpromoted[ck] {
+                    if uid == id {
+                        held_unpromoted = true
+                        break
+                    }
+                }
+            }
+        }
+        if not es.trackers.contains(id) {
+            if let tr = self.make_tracker(mut es, id) {
+                if not held_unpromoted {
+                    es.tracked.insert(id, false)
+                }
+                es.trackers.insert(id, tr)
+            }
+        } else {
+            if not held_unpromoted and not es.tracked.contains(id) {
+                es.tracked.insert(id, false)
+            }
+            if let now = sec {
+                es.trackers[id].section = now
+            }
+        }
+        let has_tracker = es.trackers.contains(id)
+        var new_listener: EntityListener? = none
+        var listener_radii: List<i32>? = none
+        if let mb = es.list.lend_mob(id) {
+            var mob = mb
+            if mob.living.listening == none {
+                mob.living.listening = mob.listeners_made()
+            }
+            if mob.living.listener_unregistered() and mob.living.listener_added() {
+                new_listener = mob.listener()
+                if let ls = mob.living.listening.copy() {
+                    listener_radii = some(ls.radii)
+                }
+            }
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+        if has_tracker {
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                self.item_sees(d, id, mut con)
+                self.connections[slot] = some(con)
+            }
+        }
+        if let l = new_listener {
+            var already = false
+            for existing in self.levels[d].listening {
+                if existing.id == id {
+                    already = true
+                    break
+                }
+            }
+            if not already {
+                self.levels[d].listening.push(l)
+            }
+        }
+        if let radii = listener_radii {
+            self.debug_listener_radii(d, id, radii)
+        }
     }
 
     // Whether the entities of each full chunk within `radius` of `center` in the level `d` are in,
@@ -47545,6 +47810,75 @@ impl Network {
                 var after = self.take_entities(d)
                 after.to_unload.remove(k)
                 self.put_entities(d, after)
+            }
+        }
+    }
+
+    // `PersistentEntitySectionManager.saveAll()` for `/save-all flush` and management RPC
+    // `minecraft:server/save` with `flush: true` (CAL-1418): loops until all `PENDING`/`FRESH`
+    // entity chunks finish loading and are stored or unloaded before `saved_synced` syncs disk.
+    fn save_all_entity_chunks(mut self, d: usize) {
+        let es = self.take_entities(d)
+        var chunks = List<i64>()
+        var seen = Set<i64>()
+        for pos in es.list.chunks() {
+            let k = pos.pack()
+            seen.insert(k)
+            chunks.push(k)
+        }
+        for (k, done) in es.loads {
+            if done and not seen.contains(k) {
+                seen.insert(k)
+                chunks.push(k)
+            }
+        }
+        self.put_entities(d, es)
+        loop {
+            _ = self.take_in_entities(d)
+            var left = List<i64>()
+            for k in chunks {
+                let now = self.take_entities(d)
+                let visible = now.visible.contains(k)
+                self.put_entities(d, now)
+                let done = if visible {
+                    self.store_entity_chunk(d, k) != none
+                } else if self.unload_entity_chunk(d, k) {
+                    var after = self.take_entities(d)
+                    after.to_unload.remove(k)
+                    self.put_entities(d, after)
+                    true
+                } else {
+                    false
+                }
+                if not done {
+                    left.push(k)
+                }
+            }
+            if left.is_empty() {
+                break
+            }
+            chunks = left
+            var before_wait = self.take_entities(d)
+            if let held = before_wait.jobs.take() {
+                var jobs = held
+                jobs.flush()
+                before_wait.jobs = some(jobs)
+            }
+            let inbox_ready = not before_wait.inbox.is_empty()
+            let reading_before = before_wait.reading
+            self.put_entities(d, before_wait)
+            if inbox_ready {
+                continue
+            }
+            if not self.entity_reads_out() {
+                break
+            }
+            self.entities_wait()
+            let after_wait = self.take_entities(d)
+            let progressed = not after_wait.inbox.is_empty() or after_wait.reading < reading_before
+            self.put_entities(d, after_wait)
+            if not progressed {
+                break
             }
         }
     }
@@ -48999,7 +49333,7 @@ impl Network {
         self.levels[d].ask_column(x, z)
         let cy = self.levels[d].height_at(MOTION_BLOCKING, x, z) ?? y
         let center = BlockPos { x: x, y: cy, z: z }
-        let pois = self.levels[d].lend_pois()
+        var pois = self.levels[d].lend_pois()
         let rods = pois.in_range(types_of(1u32 << u32.wrap(LIGHTNING_ROD)), center, 128, Occupancy.Any)
         self.levels[d].give_back_pois(pois)
         var rod: BlockPos? = none
@@ -51949,6 +52283,15 @@ impl Network {
                 back_in = some(raid)
             }
         }
+        let mob_chunk = ChunkPos { x: mth_floor(mb.living.body.x) >> 4, z: mth_floor(mb.living.body.z) >> 4 }.pack()
+        let accessible = if d < self.entities.len() {
+            match self.entities[d] {
+                some(es) => es.list.chunk_accessible(mob_chunk),
+                none => true,
+            }
+        } else {
+            true
+        }
         var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
         tr.range = mb.tracking_range()
         tr.interval = mb.update_interval()
@@ -51957,17 +52300,19 @@ impl Network {
         tr.deltas = mb.species != BAT and mb.species != WITHER_BOSS
         tr.bar = mb.living.body.bar
         tr.no_steps = mb.species == SHULKER
-        for slot in self.level_slots(d) {
-            var con = self.connections[slot].take() else continue
-            self.living_seen(mut tr, mb.living, mut con)
-            self.connections[slot] = some(con)
+        if accessible {
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                self.living_seen(mut tr, mb.living, mut con)
+                self.connections[slot] = some(con)
+            }
         }
         // What rode it as it was added is sent once, as it's added (CAL-1296).
         mb.living.body.paired_riders = none
-        // Its listeners registered where it is, `onTrackingStart`'s last, after those who see
-        // it now do, `DynamicGameEventListener.add` (CAL-613).
+        // Its listeners registered where it is only when its chunk is accessible, `onTrackingStart`'s
+        // `DynamicGameEventListener.add` (CAL-613, CAL-1418).
         mb.living.listening = mb.listeners_made()
-        let listens = mb.living.listener_added()
+        let listens = accessible and mb.living.listener_added()
         // Heard from at once, as vanilla registers it in its sections then, not once the level
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
@@ -51980,8 +52325,10 @@ impl Network {
             none => List<i32>(),
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
-        es.trackers.insert(id, tr)
+        if accessible or self.coming_full == some((d, mob_chunk)) {
+            es.tracked.insert(id, false)
+            es.trackers.insert(id, tr)
+        }
         let here = self.mob_activities(d, mb)
         es.list.add_mob_scheduled(mb, here)
         if back_in != none {
@@ -52029,6 +52376,15 @@ impl Network {
             self.send_level_events_with(d, mut con)
         }
         let id = mb.living.body.id
+        let mob_chunk = ChunkPos { x: mth_floor(mb.living.body.x) >> 4, z: mth_floor(mb.living.body.z) >> 4 }.pack()
+        let accessible = if d < self.entities.len() {
+            match self.entities[d] {
+                some(es) => es.list.chunk_accessible(mob_chunk),
+                none => true,
+            }
+        } else {
+            true
+        }
         var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
         tr.range = mb.tracking_range()
         tr.interval = mb.update_interval()
@@ -52036,17 +52392,19 @@ impl Network {
         tr.deltas = mb.species != BAT and mb.species != WITHER_BOSS
         tr.bar = mb.living.body.bar
         tr.no_steps = mb.species == SHULKER
-        for slot in self.level_slots(d) {
-            var other = self.connections[slot].take() else continue
-            self.living_seen(mut tr, mb.living, mut other)
-            self.connections[slot] = some(other)
+        if accessible {
+            for slot in self.level_slots(d) {
+                var other = self.connections[slot].take() else continue
+                self.living_seen(mut tr, mb.living, mut other)
+                self.connections[slot] = some(other)
+            }
+            if con.player.dim == d {
+                self.living_seen(mut tr, mb.living, mut con)
+            }
         }
-        if con.player.dim == d {
-            self.living_seen(mut tr, mb.living, mut con)
-        }
-        // Its listeners registered where it is, as `add_mob` has them (CAL-613).
+        // Its listeners registered where it is only when its chunk is accessible, as `add_mob` has them (CAL-613, CAL-1418).
         mb.living.listening = mb.listeners_made()
-        let listens = mb.living.listener_added()
+        let listens = accessible and mb.living.listener_added()
         // Heard from at once, as vanilla registers it in its sections then, not once the level
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
@@ -52059,8 +52417,10 @@ impl Network {
             none => List<i32>(),
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
-        es.trackers.insert(id, tr)
+        if accessible or self.coming_full == some((d, mob_chunk)) {
+            es.tracked.insert(id, false)
+            es.trackers.insert(id, tr)
+        }
         let here = self.mob_activities(d, mb)
         es.list.add_mob_scheduled(mb, here)
         self.put_entities(d, es)
@@ -54459,7 +54819,7 @@ impl Network {
     // points of interest, `getInSquare` of `NETHER_PORTAL` whether they're taken or not, in its
     // order, within its world border (D577).
     fn portal_points(mut self, to: usize, aim: BlockPos, radius: i32) -> List<BlockPos> {
-        let pois = self.levels[to].lend_pois()
+        var pois = self.levels[to].lend_pois()
         let records = pois.in_square(types_of(1u32 << u32.wrap(NETHER_PORTAL)), aim, radius, Occupancy.Any)
         self.levels[to].give_back_pois(pois)
         let (west, north, east, south) = self.border_of(to)
@@ -57542,7 +57902,7 @@ impl Network {
             }
         }
         self.levels[d].read_pois_now_of(square)
-        let pois = self.levels[d].lend_pois()
+        var pois = self.levels[d].lend_pois()
         let records = pois.in_range(types_of(1u32 << u32.wrap(TEST_INSTANCE)), center, radius, Occupancy.Any)
         self.levels[d].give_back_pois(pois)
         var out = List<BlockPos>()
@@ -61227,12 +61587,12 @@ impl Network {
     fn lodestone_ticked(mut self, d: usize, stack: Tag?) -> Tag? {
         let dimension = self.world.dims[d].id.to_string()
         var pois = self.levels[d].lend_pois()
-        var ticked = lodestone_tick(stack.copy(), dimension.copy(), pois)
+        var ticked = lodestone_tick(stack.copy(), dimension.copy(), mut pois)
         self.levels[d].give_back_pois(pois)
         if let TrackerTick.Unknown(chunk) = ticked {
             self.levels[d].read_pois_now(chunk)
             pois = self.levels[d].lend_pois()
-            ticked = lodestone_tick(stack, dimension, pois)
+            ticked = lodestone_tick(stack, dimension, mut pois)
             self.levels[d].give_back_pois(pois)
         }
         return match ticked {

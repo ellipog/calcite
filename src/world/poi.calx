@@ -11,11 +11,18 @@
 /// goes over types by their holders' identity hashes, which a run sets, and Calcite by their IDs.
 module world.poi
 
+import nbt.tag.{Tag}
 import server.log.{Entry}
-import storage.poi.{PoiChunk, PoiRecord, PoiSection}
+import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
 import world.chunk.{Chunk}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.facts.{Facts}
+
+/// On-demand synchronous reader for unloaded chunks' `poi/` region data, mirroring
+/// `SectionStorage.getOrLoad`. Implemented by the level's `poi` IO thread or a test double.
+pub interface PoiSource {
+    fn read_chunks(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)>
+}
 
 /// The types of points of interest, `PoiTypes`, by their IDs in `point_of_interest_type`.
 pub const ARMORER: i32 = 0
@@ -164,12 +171,82 @@ pub struct Pois {
     /// its level's given the world's, `set_tags` (CAL-1344).
     village: u32 = VILLAGE_TYPES
     bee_home: u32 = BEE_HOME_TYPES
+    /// Optional on-demand disk reader and format for loading unloaded chunks from `poi/`
+    /// (`SectionStorage.getOrLoad`), plus replay queue and recorded reads for `Link`.
+    source: dyn PoiSource? = none
+    format: PoiFormat? = none
+    replay: bool = false
+    pub replay_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
+    pub disk_reads: List<List<(ChunkPos, Tag)>> = List<List<(ChunkPos, Tag)>>()
 }
 
 impl Pois {
     /// A level's, `sections` sections high from `min_section`, with none known.
     pub fn new(min_section: i32, sections: i32) -> Pois {
         return Pois { min_section: min_section, sections: sections }
+    }
+
+    /// Configures on-demand disk loading for unloaded chunks (`SectionStorage.getOrLoad`).
+    pub fn set_loader(mut self, source: own dyn PoiSource?, replay: bool, format: own PoiFormat?) {
+        self.source = source
+        self.replay = replay
+        self.format = format
+    }
+
+    /// Whether on-demand loading is configured (live `poi/` IO thread, test double, or replay).
+    pub fn has_loader(self) -> bool {
+        return (self.source != none or self.replay) and self.format != none
+    }
+
+    /// Loads `pos` from `poi/` on disk if not already known and a loader is configured,
+    /// mirroring `SectionStorage.getOrLoad`.
+    pub fn ensure_loaded(mut self, pos: ChunkPos) {
+        if self.knows(pos) or not self.has_loader() {
+            return
+        }
+        self.ensure_loaded_many([pos])
+    }
+
+    /// Loads any unknown chunks in `chunks` from `poi/` on disk in a single batched read if a
+    /// loader is configured, mirroring `SectionStorage.getOrLoad`.
+    pub fn ensure_loaded_many(mut self, chunks: List<ChunkPos>) {
+        if not self.has_loader() {
+            return
+        }
+        var unknown = List<ChunkPos>()
+        var seen = Set<i64>()
+        for c in chunks {
+            let k = c.pack()
+            if not self.loaded.contains(k) and not seen.contains(k) {
+                seen.insert(k)
+                unknown.push(c)
+            }
+        }
+        if unknown.is_empty() {
+            return
+        }
+        let format = self.format.copy() else return
+        var got = List<(ChunkPos, Tag)>()
+        if self.replay {
+            if let g = self.replay_answers.pop_first() {
+                got = g
+            }
+        } else if let src = self.source.take() {
+            var reader = src
+            got = reader.read_chunks(unknown.copy())
+            self.source = some(reader)
+        }
+        self.disk_reads.push(got.copy())
+        var saved = Map<i64, PoiChunk?>()
+        for (at, t) in got {
+            let Tag.Compound(m) = t else continue
+            var ignored = List<Entry>()
+            saved.insert(at.pack(), some(PoiChunk.read(format, self.min_section, self.sections, m.copy(), mut ignored)))
+        }
+        for pos in unknown {
+            let chunk = if saved.contains(pos.pack()) { saved[pos.pack()].copy() } else { none }
+            self.load(pos, chunk)
+        }
     }
 
     /// The types in `#village` and in `#bee_home` as the world's tags have them now, as bits by
@@ -331,6 +408,11 @@ impl Pois {
         return PoiChunk { min_section: self.min_section, sections: list }
     }
 
+    /// Whether any chunk's records changed since they were last saved.
+    pub fn has_dirty(self) -> bool {
+        return not self.dirty.is_empty()
+    }
+
     /// The chunks whose records changed since they were last saved, in the order they did, each
     /// then counted as saved, as `flushAll` writes them.
     pub fn take_dirty(mut self) -> List<ChunkPos> {
@@ -380,6 +462,7 @@ impl Pois {
             return false
         }
         let chunk = pos.chunk()
+        self.ensure_loaded(chunk)
         if not self.knows(chunk) {
             return false
         }
@@ -406,6 +489,7 @@ impl Pois {
         if self.outside(sy) {
             return
         }
+        self.ensure_loaded(pos.chunk())
         let key = section_key(pos.x >> 4, sy, pos.z >> 4)
         if not self.stored.contains(key) {
             return
@@ -420,13 +504,14 @@ impl Pois {
     }
 
     /// The type of the record at `pos`, `getType`, if there's one.
-    pub fn type_at(self, pos: BlockPos) -> i32? {
+    pub fn type_at(mut self, pos: BlockPos) -> i32? {
         let record = self.record_at(pos) else return none
         return some(i32.wrap(record.kind))
     }
 
-    /// The record at `pos`, if there's one in a section that's known.
-    pub fn record_at(self, pos: BlockPos) -> PoiRecord? {
+    /// The record at `pos`, loading its chunk from disk on demand if needed (`getOrLoad`).
+    pub fn record_at(mut self, pos: BlockPos) -> PoiRecord? {
+        self.ensure_loaded(pos.chunk())
         let key = section_key(pos.x >> 4, pos.y >> 4, pos.z >> 4)
         if not self.stored.contains(key) {
             return none
@@ -436,14 +521,15 @@ impl Pois {
     }
 
     /// `exists`: whether there's a record at `pos` of one of the types `wanted` holds.
-    pub fn exists(self, pos: BlockPos, wanted: List<bool>) -> bool {
+    pub fn exists(mut self, pos: BlockPos, wanted: List<bool>) -> bool {
         let kind = self.type_at(pos) else return false
         return kind >= 0 and kind < i32.wrap(wanted.len()) and wanted[usize.wrap(kind)]
     }
 
     /// `getInChunk`: the records of the types `wanted` holds that `occupancy` counts in the chunk
-    /// at `pos`, its sections from the bottom, of those known.
-    pub fn in_chunk(self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy) -> List<PoiRecord> {
+    /// at `pos`, its sections from the bottom, loading the chunk from disk on demand if needed.
+    pub fn in_chunk(mut self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy) -> List<PoiRecord> {
+        self.ensure_loaded(pos)
         var out = List<PoiRecord>()
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
@@ -463,9 +549,23 @@ impl Pois {
 
     /// `getInSquare`: those in the chunks within `radius` blocks across of `center`, a chunk more
     /// each way, in `ChunkPos.rangeClosed`'s order, then within `radius` of it each way across.
-    pub fn in_square(self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
+    pub fn in_square(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
         let r = floor_div(radius, 16) + 1
         let c = center.chunk()
+        if self.has_loader() {
+            var unknown = List<ChunkPos>()
+            for z in (c.z - r)..(c.z + r + 1) {
+                for x in (c.x - r)..(c.x + r + 1) {
+                    let pos = ChunkPos { x: x, z: z }
+                    if not self.knows(pos) {
+                        unknown.push(pos)
+                    }
+                }
+            }
+            if not unknown.is_empty() {
+                self.ensure_loaded_many(unknown)
+            }
+        }
         var out = List<PoiRecord>()
         for z in (c.z - r)..(c.z + r + 1) {
             for x in (c.x - r)..(c.x + r + 1) {
@@ -483,7 +583,7 @@ impl Pois {
     /// `locate poi` (D602): within `LOCATE_RANGE`, `findClosestWithType`'s, the first nearest of
     /// `getInRange`'s, as vanilla's is; else the nearest of every section known, which vanilla's
     /// doesn't look at, as nothing beyond is nearer.
-    pub fn nearest(self, wanted: List<bool>, center: BlockPos) -> PoiRecord? {
+    pub fn nearest(mut self, wanted: List<bool>, center: BlockPos) -> PoiRecord? {
         var best: PoiRecord? = none
         var best_d = i64.MAX
         var found = false
@@ -513,7 +613,7 @@ impl Pois {
     }
 
     /// `getInRange`: those of the square within `radius` of `center`, `distSqr`.
-    pub fn in_range(self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
+    pub fn in_range(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
         let most = i64(radius) * i64(radius)
         var out = List<PoiRecord>()
         for record in self.in_square(wanted, center, radius, occupancy) {
@@ -546,9 +646,11 @@ impl Pois {
         return none
     }
 
-    /// `release`: one of the tickets of the record at `pos` given back. Whether one was, or
-    /// `none` where there's no record there, which vanilla throws for.
+    /// `release`: one of the tickets of the record at `pos` given back. Loads the chunk from disk
+    /// on demand if needed (`getOrLoad`). Whether one was, or `none` where there's no record
+    /// there, which vanilla throws for.
     pub fn release(mut self, pos: BlockPos) -> bool? {
+        self.ensure_loaded(pos.chunk())
         let key = section_key(pos.x >> 4, pos.y >> 4, pos.z >> 4)
         if not self.stored.contains(key) {
             return none

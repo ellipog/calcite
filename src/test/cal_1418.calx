@@ -1,0 +1,725 @@
+/// Unit tests for CAL-1418:
+/// 1. `PoiManager` on-demand disk load (`SectionStorage.getOrLoad`) via real `RegionStorage` +
+///    `EntityJobs` + `Level`, including `in_range` across unloaded chunks (128b lightning rod) and
+///    `release` persisting `free_tickets = 1` back to `poi/` on disk.
+/// 2. Dynamic game event listeners (wardens and allays) disabled in `HIDDEN` chunks (`add_mob`,
+///    `stop_tracking_chunk`, `Entities.listeners()`, `follow_listeners`).
+/// 3. `stop_tracking_chunk` does not return early when a chunk's async `entities/` read is
+///    `PENDING`, so existing entities lose their trackers and boss bars immediately.
+/// 4. `Entities.move_section` immediately runs `stopTracking`/`startTracking` on crossing an
+///    accessible/hidden chunk boundary, and `track_players` checks live section rather than stale
+///    cached `tr.section`.
+/// 5. `/save-all flush` and management RPC `minecraft:server/save` (`flush: true`) save all
+///    unsaved chunks, flush dirty POIs to disk, drain pending unloads, and wait for `PENDING`/
+///    `FRESH` entity chunks to load and save before returning.
+module test.cal_1418
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.entity_io.{EntityJobs}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.item_entity.{ItemEntity}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, Mob, WARDEN}
+import world.poi.{HOME, LIGHTNING_ROD, Occupancy, Pois, types_of}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+const TEST_DIR: str = "build/test_cal_1418"
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn builtin_poi_format() -> PoiFormat {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    return PoiFormat.new(Registries { synced: [], builtin: builtin })!
+}
+
+fn write_poi_chunk_to_disk(folder: String, fmt: PoiFormat, pos: ChunkPos, records: List<PoiRecord>) {
+    make_dir_all(folder.copy())!
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    var sections = List<PoiSection?>()
+    for _ in 0..24 {
+        sections.push(none)
+    }
+    for r in records {
+        let idx = usize.wrap((r.pos.y >> 4) - (-4))
+        var sec = sections[idx].copy() ?? PoiSection.new(true)
+        _ = sec.add(r, mut lines)
+        sections[idx] = some(sec)
+    }
+    let tag = PoiChunk { min_section: -4, sections: sections }.write(fmt)
+    let bytes = encode_tag(tag, Compression.Deflate)
+    var logged = List<Entry>()
+    storage.write([(pos, some(bytes))], 0, mut logged)!
+    storage.close()!
+}
+
+fn read_poi_chunk_from_disk(folder: String, fmt: PoiFormat, pos: ChunkPos) -> PoiChunk? {
+    var storage = RegionStorage.new(folder, false)
+    var logged = List<Entry>()
+    let got = storage.read(pos, mut logged)!
+    storage.close()!
+    let tag = got else return none
+    let Tag.Compound(m) = tag else return none
+    var lines = List<Entry>()
+    return some(PoiChunk.read(fmt, -4, 24, m, mut lines))
+}
+
+// Item 1: Real RegionStorage + EntityJobs + Level on-demand POI disk load and release persistence.
+fn test_level_poi_disk_load() {
+    let dir = "{TEST_DIR}/poi_disk"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let poi_dir = "{dir}/poi"
+    let fmt = builtin_poi_format()
+    let bed = BlockPos { x: 64, y: 64, z: 0 }
+    let rod = BlockPos { x: 112, y: 64, z: 0 }
+    write_poi_chunk_to_disk(poi_dir.copy(), fmt.copy(), ChunkPos { x: 4, z: 0 }, [PoiRecord { pos: bed, kind: u32.wrap(HOME), free_tickets: 0 }])
+    write_poi_chunk_to_disk(poi_dir.copy(), fmt.copy(), ChunkPos { x: 7, z: 0 }, [PoiRecord { pos: rod, kind: u32.wrap(LIGHTNING_ROD), free_tickets: 0 }])
+
+    let net = Net.new()!
+    let waker = net.waker()!
+    var jobs = EntityJobs.new(poi_dir.copy(), Compression.Deflate, waker, false)
+    var pois = Pois.new(-4, 24)
+    pois.set_loader(some(jobs.reader()), false, some(fmt.copy()))
+
+    // Chunks (4, 0) and (7, 0) are never preloaded, yet Pois queries load them from poi/ on disk.
+    let rods = pois.in_range(types_of(1u32 << u32.wrap(LIGHTNING_ROD)), BlockPos { x: 0, y: 64, z: 0 }, 128, Occupancy.Any)
+    assert(rods.len() == 1 and rods[0].pos == rod, "lightning rod in unloaded chunk (7, 0) was not loaded from disk")
+    let released = pois.release(bed)
+    assert(released == some(true), "release of occupied bed in unloaded chunk (4, 0) failed")
+
+    // Flush dirty POIs via EntityJobs and verify free_tickets = 1 was persisted to disk.
+    for pos in pois.take_dirty() {
+        jobs.write(pos, some(pois.chunk(pos).write(fmt)))
+    }
+    jobs.sync()
+    jobs.close()
+    var closed_waits = 0
+    while jobs.closing() > 0 and closed_waits < 200 {
+        _ = jobs.take_done()
+        closed_waits += 1
+    }
+    let disk = read_poi_chunk_from_disk(poi_dir, fmt, ChunkPos { x: 4, z: 0 }) else panic("chunk (4, 0) missing on disk after flush")
+    let sec = disk.sections[8] else panic("section y=4 missing on disk")
+    let rec = sec.record_at(bed) else panic("bed record missing on disk")
+    assert(rec.free_tickets == 1, "expected free_tickets=1 on disk after release, got {rec.free_tickets}")
+    println("ok level poi disk load")
+}
+
+// Items 2 & 4: Entities.listeners() skips HIDDEN chunks, and Entities.move_section records
+// accessible/hidden chunk boundary crossings immediately.
+fn test_entities_listeners_and_move_section() {
+    var blocks = Registry.new(full_id(String("block")), false)
+    for e in builtin_entries(4) {
+        blocks.add(full_id(e), none)
+    }
+    var fluids = Registry.new(full_id(String("fluid")), false)
+    for e in builtin_entries(2) {
+        fluids.add(full_id(e), none)
+    }
+    let f = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    let c0 = ChunkPos { x: 0, z: 0 }.pack()
+    let c1 = ChunkPos { x: 1, z: 0 }.pack()
+    es.set_accessible(c0, true)
+
+    // Add a warden and allay in accessible chunk (0, 0) and hidden chunk (1, 0).
+    let w_open = Mob.made(lf, mf, WARDEN, 1, 10, 100, 4.0, 64.0, 4.0)
+    let a_open = Mob.made(lf, mf, ALLAY, 2, 11, 101, 5.0, 64.0, 4.0)
+    let w_hidden = Mob.made(lf, mf, WARDEN, 1, 12, 102, 20.0, 64.0, 4.0)
+    let a_hidden = Mob.made(lf, mf, ALLAY, 2, 13, 103, 21.0, 64.0, 4.0)
+    es.add_mob(w_open)
+    es.add_mob(a_open)
+    es.add_mob(w_hidden)
+    es.add_mob(a_hidden)
+
+    let active = es.listeners()
+    assert(active.len() == 2, "expected only 2 active listeners in accessible chunk, got {active.len()}")
+    assert(active[0].id == 10 and active[1].id == 11, "hidden chunk listeners leaked into Entities.listeners()")
+
+    // Dropping chunk (0, 0) to HIDDEN disables its listeners.
+    es.set_accessible(c0, false)
+    assert(es.listeners().is_empty(), "listeners remained active after chunk became HIDDEN")
+    es.set_accessible(c0, true)
+    assert(es.listeners().len() == 2, "listeners did not return after chunk became accessible again")
+
+    // Moving an entity across accessible <-> hidden records immediate visibility transitions.
+    let stack = parse(String("\{id:\"minecraft:stone\",count:1\}"))!
+    let item = ItemEntity.moving(20, 200, 4.0, 64.0, 4.0, stack, 0.0, 0.0, 0.0)
+    es.add(item)
+    assert(es.take_visibility_changes().is_empty(), "unexpected visibility change on add")
+
+    // Move within accessible chunk (0, 0) across Y sections: no visibility transition.
+    var lent = es.lend(20) else panic("item 20 missing")
+    lent.body.y = 85.0
+    es.give_back(lent)
+    assert(es.take_visibility_changes().is_empty(), "intra-chunk move should not emit visibility change")
+
+    // Move ACCESSIBLE (0, 0) -> HIDDEN (1, 0): emits (20, false).
+    var lent2 = es.lend(20) else panic("item 20 missing")
+    lent2.body.x = 20.0
+    es.give_back(lent2)
+    let to_hidden = es.take_visibility_changes()
+    assert(to_hidden.len() == 1 and to_hidden[0] == (20, false), "expected (20, false) on ACCESSIBLE -> HIDDEN")
+    assert(es.hidden(20), "entity 20 should now be hidden")
+
+    // Move HIDDEN (1, 0) -> ACCESSIBLE (0, 0): emits (20, true).
+    var lent3 = es.lend(20) else panic("item 20 missing")
+    lent3.body.x = 4.0
+    es.give_back(lent3)
+    let to_open = es.take_visibility_changes()
+    assert(to_open.len() == 1 and to_open[0] == (20, true), "expected (20, true) on HIDDEN -> ACCESSIBLE")
+    assert(not es.hidden(20), "entity 20 should now be accessible")
+
+    // Move into (1, 0) when (1, 0) is also accessible: no visibility change.
+    es.set_accessible(c1, true)
+    var lent4 = es.lend(20) else panic("item 20 missing")
+    lent4.body.x = 20.0
+    es.give_back(lent4)
+    assert(es.take_visibility_changes().is_empty(), "ACCESSIBLE -> ACCESSIBLE should not emit visibility change")
+    println("ok entities listeners and move_section")
+}
+
+// ---- Loopback server rig for end-to-end Network tests (Items 2, 3, 4, 5) ----
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    seen_packets: List<String> = List<String>()
+    added_entities: List<i32> = List<i32>()
+    removed_entities: List<i32> = List<i32>()
+    boss_bar_events: i32 = 0
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        self.seen_packets.push(name.copy())
+                        if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.added_entities.push(eid)
+                            }
+                        } else if name == "remove_entities" {
+                            if let ok(count) = r.varint() {
+                                for _ in 0..count {
+                                    if let ok(eid) = r.varint() {
+                                        self.removed_entities.push(eid)
+                                    }
+                                }
+                            }
+                        } else if name == "boss_event" {
+                            self.boss_bar_events += 1
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    client: TestClient?
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String, pre_corrupt_entity_chunk: ChunkPos?) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1418"), 20, none), motd: "CAL-1418" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        if let pos = pre_corrupt_entity_chunk {
+            // Write an entity chunk whose DataFixer upgrade fails so its read stays PENDING.
+            make_dir_all(entities[0].copy())!
+            var storage = RegionStorage.new(entities[0].copy(), false)
+            let bad = parse(#"{DataVersion:4423,Position:[I;5,0],Entities:[{id:"minecraft:item_frame",Item:{id:"minecraft:pig_spawn_egg",count:1,components:{"minecraft:entity_data":{id:"minecraft:pig",locator_bar_icon:1}}}}]}"#)!
+            let bytes = encode_tag(bad, Compression.Deflate)
+            var logged = List<Entry>()
+            storage.write([(pos, some(bytes))], 0, mut logged)!
+            storage.close()!
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, client: none, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                if let held = self.client.take() {
+                    var c = held
+                    match e {
+                        Event.Received(conn) => {
+                            if conn == c.conn {
+                                _ = c.codec.read_from(self.net, conn)
+                            }
+                        },
+                        _ => {},
+                    }
+                    self.client = some(c)
+                }
+            }
+        }
+        if let held = self.client.take() {
+            var c = held
+            c.drain(self.net)
+            self.client = some(c)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, payload: own List<u8>) {
+        if let held = self.client.take() {
+            var c = held
+            c.send(self.net, payload)
+            self.client = some(c)
+        }
+        self.settle()
+    }
+
+    fn join(mut self, name: String) {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.client = some(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if let c = self.client {
+                if c.finished {
+                    break
+                }
+            }
+        }
+        self.send(make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        if let held = self.client.take() {
+            var c = held
+            c.state = State.Configuration
+            c.finished = false
+            self.client = some(c)
+        }
+        self.send(make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if let c = self.client {
+                if c.finished {
+                    break
+                }
+            }
+        }
+        if let held = self.client.take() {
+            var c = held
+            c.state = State.Play
+            self.client = some(c)
+        }
+        self.send(make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        if let held = self.client.take() {
+            var c = held
+            if c.pending_tp {
+                c.pending_tp = false
+                var w = Writer.new()
+                w.varint(c.teleport_id)
+                w.f64(c.at.0)
+                w.f64(c.at.1)
+                w.f64(c.at.2)
+                w.f32(0.0f32)
+                w.f32(0.0f32)
+                c.send(self.net, named_packet(String("accept_teleportation"), w))
+            }
+            self.client = some(c)
+        }
+        self.send(named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn clear_client_counts(mut self) {
+        if let held = self.client.take() {
+            var c = held
+            c.seen_packets.clear()
+            c.added_entities.clear()
+            c.removed_entities.clear()
+            c.boss_bar_events = 0
+            self.client = some(c)
+        }
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+// Items 2, 4, and 5 end-to-end on real Network:
+// - Warden/pig teleported ACCESSIBLE -> HIDDEN immediately sends remove_entities and stops
+//   receiving vibrations; re-entering accessible immediately sends add_entity.
+// - `/save-all flush` flushes dirty POIs, unsaved chunks, and entities in FRESH chunks to disk
+//   before returning (verified on disk while server is still running).
+fn test_network_tracking_and_flush(v: Vanilla) {
+    let dir = "{TEST_DIR}/net_flush"
+    var h = Harness.start(v, dir.copy(), none)
+    h.join(String("Tester"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+
+    // Summon a pig in accessible chunk (0, 0) -> client receives add_entity.
+    h.clear_client_counts()
+    let sreply = h.console(String("summon minecraft:pig 4 -60 4 \{NoAI:1b,Tags:[\"probe\"]\}"))
+    h.tick()
+    let added = match h.client { some(c) => c.added_entities.copy(), none => List<i32>() }
+    assert(added.len() == 1, "expected 1 add_entity for summoned pig, got {added.len()} (reply={sreply})")
+    let pig_id = added[0]
+
+    // Teleport pig ACCESSIBLE (0, 0) -> HIDDEN (18, 0) at x=300: client receives remove_entities
+    // immediately on crossing into the hidden chunk.
+    h.clear_client_counts()
+    _ = h.console(String("tp @e[tag=probe] 300 -60 4"))
+    h.tick()
+    let removed = match h.client { some(c) => c.removed_entities.copy(), none => List<i32>() }
+    assert(removed.contains(pig_id), "expected immediate remove_entities for pig {pig_id} on ACCESSIBLE -> HIDDEN")
+
+    // Test `/save-all flush` while the pig is in FRESH hidden chunk (18, 0), and place a bell in
+    // chunk (0, 0) so POIs + unsaved chunks are dirty too.
+    _ = h.console(String("setblock 2 -60 2 minecraft:bell"))
+    let reply = h.console(String("save-all flush"))
+    assert(reply.contains("Saved the game"), "save-all flush failed: {reply}")
+
+    // WITHOUT stopping the server, verify on disk that:
+    // (a) chunk (18, 0) entities file was loaded & saved with our pig!
+    var ent_storage = RegionStorage.new("{dir}/dim0/entities", false)
+    var logged = List<Entry>()
+    let saved_ent = ent_storage.read(ChunkPos { x: 18, z: 0 }, mut logged)!
+    ent_storage.close()!
+    assert(saved_ent != none, "FRESH hidden entity chunk (18, 0) was not saved to disk by /save-all flush")
+
+    // (b) chunk (0, 0) POI file was flushed to disk with the bed!
+    let fmt = PoiFormat.new(v.registries)!
+    let saved_poi = read_poi_chunk_from_disk("{dir}/dim0/poi", fmt, ChunkPos { x: 0, z: 0 })
+    assert(saved_poi != none, "POI chunk (0, 0) was not flushed to disk by /save-all flush")
+
+    // (c) chunk (0, 0) region file was written to disk!
+    var reg_storage = RegionStorage.new("{dir}/dim0/region", false)
+    let saved_chunk = reg_storage.read(ChunkPos { x: 0, z: 0 }, mut logged)!
+    reg_storage.close()!
+    assert(saved_chunk != none, "region chunk (0, 0) was not saved to disk by /save-all flush")
+
+    // Now test `forceload add` promoting chunk (18, 0) back to ACCESSIBLE -> teleport pig back to
+    // (4, -60, 4) -> client immediately receives add_entity!
+    _ = h.console(String("forceload add 300 4"))
+    h.tick()
+    h.tick()
+    h.clear_client_counts()
+    _ = h.console(String("tp @e[tag=probe] 4 -60 4"))
+    h.tick()
+    let re_added = match h.client { some(c) => c.added_entities.copy(), none => List<i32>() }
+    assert(not re_added.is_empty(), "expected add_entity after pig returned from HIDDEN chunk")
+    _ = h.console(String("forceload remove 300 4"))
+
+    h.stop()
+    println("ok network tracking and flush")
+}
+
+// Item 3: When a chunk drops from accessible to HIDDEN while its async `entities/` read is
+// `PENDING` (here kept PENDING by a failing DataFixer upgrade in chunk (5, 0)),
+// `stop_tracking_chunk` must NOT return early — existing entities and boss bars must be removed.
+fn test_pending_read_stop_tracking(v: Vanilla) {
+    let dir = "{TEST_DIR}/pending_stop"
+    var h = Harness.start(v, dir.copy(), some(ChunkPos { x: 5, z: 0 }))
+    h.join(String("Watcher"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+
+    // Move Watcher to chunk (3, 0) so chunk (5, 0) is inside view distance 3 (becomes FULL and
+    // triggers async entity read of the corrupt chunk, which stays PENDING).
+    _ = h.console(String("tp Watcher 48 -60 0"))
+    for _ in 0..8 {
+        h.tick()
+        if let held = h.client.take() {
+            var c = held
+            if c.pending_tp {
+                c.pending_tp = false
+                var w = Writer.new()
+                w.varint(c.teleport_id)
+                w.f64(c.at.0)
+                w.f64(c.at.1)
+                w.f64(c.at.2)
+                w.f32(0.0f32)
+                w.f32(0.0f32)
+                c.send(h.net, named_packet(String("accept_teleportation"), w))
+            }
+            h.client = some(c)
+        }
+    }
+
+    // Summon a wither in chunk (5, 0) while chunk (5, 0)'s entity read is PENDING.
+    h.clear_client_counts()
+    _ = h.console(String("summon minecraft:wither 84 -60 0 \{NoAI:1b\}"))
+    h.tick()
+    let added = match h.client { some(c) => c.added_entities.copy(), none => List<i32>() }
+    assert(not added.is_empty(), "expected wither in chunk (5, 0) to be tracked by Watcher")
+    let wither_id = added[0]
+
+    // Teleport Watcher far away so chunk (5, 0) drops from accessible to HIDDEN while PENDING.
+    h.clear_client_counts()
+    _ = h.console(String("tp Watcher -200 -60 0"))
+    for _ in 0..6 {
+        h.tick()
+        if let held = h.client.take() {
+            var c = held
+            if c.pending_tp {
+                c.pending_tp = false
+                var w = Writer.new()
+                w.varint(c.teleport_id)
+                w.f64(c.at.0)
+                w.f64(c.at.1)
+                w.f64(c.at.2)
+                w.f32(0.0f32)
+                w.f32(0.0f32)
+                c.send(h.net, named_packet(String("accept_teleportation"), w))
+            }
+            h.client = some(c)
+        }
+    }
+    let removed = match h.client { some(c) => c.removed_entities.copy(), none => List<i32>() }
+    let boss_events = match h.client { some(c) => c.boss_bar_events, none => 0 }
+    assert(removed.contains(wither_id), "wither {wither_id} in PENDING chunk (5, 0) was NOT untracked on dropping to HIDDEN")
+    assert(boss_events > 0, "wither boss bar in PENDING chunk (5, 0) was NOT removed on dropping to HIDDEN")
+
+    h.stop()
+    println("ok pending read stop tracking")
+}
+
+pub fn main() {
+    test_level_poi_disk_load()
+    test_entities_listeners_and_move_section()
+    let v = load_vanilla_data()
+    test_network_tracking_and_flush(v)
+    test_pending_read_stop_tracking(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

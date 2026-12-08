@@ -502,6 +502,9 @@ pub struct Entities {
     /// What's in the rest isn't found, as `stopTracking` takes it out of `visibleEntityStorage`
     /// and `forEachAccessibleNonEmptySection` passes over its section (CAL-782).
     pub accessible: OpenHashSet<i64>? = none
+    // Entities that crossed an accessible/hidden chunk boundary in `move_section`, `(id, became_accessible)`,
+    // drained by `Network.put_entities` to run `startTracking`/`stopTracking` immediately (CAL-1418).
+    visibility_changes: List<(i32, bool)> = List<(i32, bool)>()
     // The players in the sections, by their IDs, each where the server last placed them, as
     // vanilla keeps them among the rest, which `found` gives in their places (CAL-190).
     players_in: OpenHashSet<i32> = OpenHashSet<i32>()
@@ -1543,12 +1546,16 @@ impl Entities {
         return out
     }
 
-    /// The listeners of the allays here, `Mob.listener`, in the order they came (CAL-275).
+    /// The listeners of the wardens and allays in accessible chunks here, `Mob.listener`, in the
+    /// order they came (CAL-275, CAL-1418).
     pub fn listeners(self) -> List<EntityListener> {
         var out = List<EntityListener>()
         for i in 0..self.all.len() {
             let slot = self.all[i] else continue
             let Entity.Mob(m) = slot else continue
+            if self.hidden(m.living.body.id) {
+                continue
+            }
             if let l = m.listener() {
                 out.push(l)
             }
@@ -2167,6 +2174,21 @@ impl Entities {
     fn section_hidden(self, key: i64) -> bool {
         let open = self.accessible else return false
         return not open.contains(section_chunk(key).pack())
+    }
+
+    /// Whether the entity `id` is currently stored here and not removed (CAL-1418).
+    pub fn present(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.all[self.at[id]] else return false
+        return not body_of(slot).removed
+    }
+
+    /// The live section `(sx, sy, sz)` of entity `id` in `section_of`, if present (CAL-1418).
+    pub fn live_section(self, id: i32) -> (i32, i32, i32)? {
+        let key = self.section_of.get(id) else return none
+        return some((i32.wrap(key >> 42), i32.wrap((key << 44) >> 44), i32.wrap((key << 22) >> 42)))
     }
 
     /// Whether the entity `id`, which isn't a player, is in a section that isn't accessible, so
@@ -16335,10 +16357,10 @@ impl Entities {
         if not ticks {
             return
         }
-        let pois = self.pois.take() else return
+        var pois = self.pois.take() else return
         for slot in 0..living.equipment.len() {
             let stack = living.equipment[slot].copy()
-            match lodestone_tick(stack.copy(), self.dimension.copy(), pois) {
+            match lodestone_tick(stack.copy(), self.dimension.copy(), mut pois) {
                 TrackerTick.Lost(s) => living.equipment[slot] = some(s),
                 TrackerTick.Unknown(c) => self.poi_asks.push(c),
                 TrackerTick.Kept => {},
@@ -17562,14 +17584,35 @@ impl Entities {
             }
             self.out_of_section(id, old)
             let (was, now) = (section_chunk(old).pack(), section_chunk(key).pack())
-            if was != now and not self.listed_chunks.contains(was) and self.listed_chunks.contains(now) and self.tick_place.contains(id) {
-                self.out_of_tick_list(id)
-                self.tick_place.insert(id, self.tick_list.len())
-                self.tick_list.push(some(id))
-                self.requeued.push(id)
+            if was != now {
+                if not self.players_in.contains(id) {
+                    let was_open = self.chunk_accessible(was)
+                    let now_open = self.chunk_accessible(now)
+                    if was_open and not now_open {
+                        self.visibility_changes.push((id, false))
+                    } else if not was_open and now_open {
+                        if id >= 0 and self.arrival.contains(id) {
+                            self.arrive(id)
+                        }
+                        self.visibility_changes.push((id, true))
+                    }
+                }
+                if not self.listed_chunks.contains(was) and self.listed_chunks.contains(now) and self.tick_place.contains(id) {
+                    self.out_of_tick_list(id)
+                    self.tick_place.insert(id, self.tick_list.len())
+                    self.tick_list.push(some(id))
+                    self.requeued.push(id)
+                }
             }
         }
         self.into_section(id, key)
+    }
+
+    /// Entities that crossed an accessible/hidden chunk boundary since last drained, `(id, became_accessible)` (CAL-1418).
+    pub fn take_visibility_changes(mut self) -> List<(i32, bool)> {
+        let out = self.visibility_changes.copy()
+        self.visibility_changes.clear()
+        return out
     }
 
     /// Whether the chunk `k`, packed, ticks its entities, `Visibility.TICKING`, as its level lists

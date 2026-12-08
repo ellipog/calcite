@@ -1046,6 +1046,7 @@ pub struct Level {
     // they're here.
     poi_jobs: EntityJobs? = none
     poi_reads: bool = false
+    poi_loader_set: bool = false
     poi_format: PoiFormat? = none
     poi_asked: Set<i64> = Set<i64>()
     poi_asks: List<ChunkPos> = List<ChunkPos>()
@@ -2814,7 +2815,7 @@ impl Level {
     /// `locate poi` (D602); where there's none within `LOCATE_RANGE`, the nearer of that and the
     /// nearest saved in a chunk not read since the level opened, `nearest_saved_poi` (CAL-450).
     pub fn nearest_poi(mut self, wanted: List<bool>, center: BlockPos) -> PoiRecord? {
-        let pois = self.lend_pois()
+        var pois = self.lend_pois()
         let found = pois.nearest(wanted.copy(), center)
         self.give_back_pois(pois)
         let most = i64(LOCATE_RANGE) * i64(LOCATE_RANGE)
@@ -2915,7 +2916,12 @@ impl Level {
     /// `read_pois_now` of each chunk of `chunks` in turn, from one read of the `poi` folder, for
     /// a search that `getOrLoad`s every chunk of a square (CAL-960).
     pub fn read_pois_now_of(mut self, chunks: List<ChunkPos>) {
-        let pois = self.lend_pois()
+        var pois = self.lend_pois()
+        if pois.has_loader() {
+            pois.ensure_loaded_many(chunks)
+            self.give_back_pois(pois)
+            return
+        }
         var wanted = List<ChunkPos>()
         for c in chunks {
             if not pois.knows(c) {
@@ -2989,7 +2995,7 @@ impl Level {
     /// The type of the point of interest at `pos`, `getType`, if there's one in a section that's
     /// known, for a lodestone compass (D603).
     pub fn poi_type_at(mut self, pos: BlockPos) -> i32? {
-        let pois = self.lend_pois()
+        var pois = self.lend_pois()
         let kind = pois.type_at(pos)
         self.give_back_pois(pois)
         return kind
@@ -9114,7 +9120,7 @@ impl Level {
 
     /// The points of interest in the chunk at `pos`, of any type, taken or not, `getInChunk`.
     pub fn pois_in_chunk(mut self, pos: ChunkPos) -> List<PoiRecord> {
-        let pois = self.lend_pois()
+        var pois = self.lend_pois()
         var all = List<bool>()
         for _ in 0..POI_TYPES {
             all.push(true)
@@ -9178,7 +9184,7 @@ impl Level {
         if not self.debug_views.awake {
             return
         }
-        let pois = self.lend_pois()
+        var pois = self.lend_pois()
         let r = pois.record_at(pos)
         self.give_back_pois(pois)
         let record = r else return
@@ -9256,6 +9262,12 @@ impl Level {
             self.poi_jobs = some(j)
         }
         self.poi_format = format
+        self.poi_loader_set = false
+        if let held = self.pois.take() {
+            var pois = held
+            pois.set_loader(none, false, none)
+            self.pois = some(pois)
+        }
     }
 
     // Asks for what's saved of the points of interest of the chunk at `k`, unless they're known
@@ -9283,7 +9295,25 @@ impl Level {
             panic("the level's points of interest are lent out already")
         }
         self.pois_lent = true
-        return self.pois.take() ?? Pois.new(self.min_section, self.sections)
+        var pois = self.pois.take() ?? Pois.new(self.min_section, self.sections)
+        if not self.poi_loader_set and self.poi_reads and self.poi_format != none {
+            if self.starts_from_log {
+                pois.set_loader(none, true, self.poi_format.copy())
+                self.poi_loader_set = true
+            } else if let held = self.poi_jobs.take() {
+                var jobs = held
+                let reader = jobs.reader()
+                self.poi_jobs = some(jobs)
+                pois.set_loader(some(reader), false, self.poi_format.copy())
+                self.poi_loader_set = true
+            }
+        }
+        if self.starts_from_log and not self.pois_answers.is_empty() {
+            while let a = self.pois_answers.pop_first() {
+                pois.replay_answers.push_last(a)
+            }
+        }
+        return pois
     }
 
     /// The types in `#village` and `#bee_home` as the world's tags have them, as bits by type,
@@ -9305,6 +9335,15 @@ impl Level {
         var given = pois
         let updates = given.debug_updates.copy()
         given.debug_updates.clear()
+        for r in given.disk_reads {
+            self.saved_pois_read.push(r.copy())
+        }
+        given.disk_reads.clear()
+        if self.starts_from_log and not given.replay_answers.is_empty() {
+            while let a = given.replay_answers.pop_first() {
+                self.pois_answers.push_last(a)
+            }
+        }
         let (village, bee_home) = self.poi_tags
         given.set_tags(village, bee_home)
         self.pois = some(given)
@@ -9351,10 +9390,12 @@ impl Level {
             return
         }
         var value: DebugValue? = none
-        if let held = self.pois {
-            if let r = held.record_at(pos) {
+        if not self.pois_lent {
+            var pois = self.lend_pois()
+            if let r = pois.record_at(pos) {
                 value = some(poi_value(r))
             }
+            self.give_back_pois(pois)
         }
         self.debug_poi_sent(pos, value)
     }
@@ -9480,6 +9521,13 @@ impl Level {
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
+        let dirty = match self.pois {
+            some(p) => p.has_dirty(),
+            none => false,
+        }
+        if not dirty {
+            return
+        }
         let held = self.poi_jobs.take() else return
         var jobs = held
         let some_format = self.poi_format.copy()
@@ -9662,6 +9710,50 @@ impl Level {
         self.save_pois()
     }
 
+    /// `ChunkMap.saveAllChunks(true)` for `/save-all flush` and management RPC `server/save` with
+    /// `flush: true` (CAL-1418): saves every unsaved chunk (not only eager ones), flushes all
+    /// dirty points of interest (`poiManager.flushAll`), drains pending unloads
+    /// (`processUnloads(() -> true)`), and waits for chunks pending light in `self.saving` so
+    /// `sync_saves` writes them all to disk before returning.
+    pub fn save_all_flush(mut self) {
+        self.eager_join()
+        if self.opened {
+            var keys = List<i64>()
+            for k in self.unsaved {
+                keys.push(k)
+            }
+            for k in keys {
+                if not self.unsaved.contains(k) {
+                    continue
+                }
+                self.flush_pois(k)
+                self.promote_for_save(k, true)
+                let snapped = self.snapshot(k)
+                _ = self.columns.save_orders.remove(k)
+                let whole = snapped else continue
+                self.unsaved.remove(k)
+                self.eager.remove(k)
+                _ = self.next_save.remove(k)
+                self.save_lit(k, whole, false)
+            }
+        }
+        self.save_pois()
+        _ = self.dm.drop_unloaded()
+        while self.dm.unload_next() {
+        }
+        var any_unloaded = false
+        for k in self.dm.take_unloaded() {
+            self.unloaded(k)
+            any_unloaded = true
+        }
+        if any_unloaded {
+            self.wake_light()
+        } else {
+            self.flush_light()
+        }
+        self.wait_light_saves()
+    }
+
     /// How many chunks saved wait for their light before they go to the IO thread (CAL-909).
     pub fn saves_lighting(self) -> usize {
         return self.saving.len()
@@ -9681,15 +9773,19 @@ impl Level {
         return (chunks, pois)
     }
 
-    /// Has the chunk IO thread write every chunk it's been handed and force its region files to the
-    /// disk, and waits till it has, as `saveAllChunks(true)` ends with `synchronize(true).join()`
-    /// (CAL-1130). Its points of interest are written as they are, as `poiManager.flushAll` hands
-    /// them to their worker and waits for nothing.
+    /// Has the chunk and POI IO threads write every chunk they've been handed and force their
+    /// region files to the disk, and waits till they have, as `saveAllChunks(true)` ends with
+    /// `synchronize(true).join()` (CAL-1130, CAL-1418).
     pub fn sync_saves(mut self) {
         if let held = self.jobs.take() {
             var jobs = held
             jobs.sync()
             self.jobs = some(jobs)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            jobs.sync()
+            self.poi_jobs = some(jobs)
         }
     }
 
@@ -13161,6 +13257,63 @@ impl Level {
             if let done = d {
                 self.take_in(done)
                 any = true
+            }
+        }
+    }
+
+    // Waits for every chunk in `self.saving` to receive its light and be handed to `self.jobs`
+    // during `/save-all flush` without closing light (CAL-1418). Records the steps taken so
+    // replay stays in sync with `light_covered`.
+    fn wait_light_saves(mut self) {
+        if self.saving.is_empty() {
+            return
+        }
+        self.wake_light()
+        if let held = self.light_back.take() {
+            var back = held
+            var steps = List<u64>()
+            var lost = List<List<Entry>>()
+            while not self.saving.is_empty() and (self.light_covered < self.light_sent or not self.light_held.is_empty()) {
+                let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                let d = got else break
+                if d.reset {
+                    steps.push(d.covered | RESET_STEP)
+                    lost.push(d.logged.copy())
+                } else {
+                    steps.push(d.covered)
+                }
+                self.take_in(d)
+            }
+            self.light_back = some(back)
+            self.light_going = 0
+            if not steps.is_empty() {
+                self.light_waited.push((steps, true))
+                self.light_waited_lost.extend(lost)
+            }
+            return
+        }
+        if not self.light_eager and not self.light_to_wait.is_empty() {
+            let (recorded, got) = self.light_to_wait.remove(0)
+            for covered in recorded {
+                var d: LightDone? = none
+                if covered & RESET_STEP != 0 {
+                    let logged = self.next_lost_lines()
+                    d = self.reset_as_recorded(covered & (RESET_STEP - 1), logged)
+                } else {
+                    d = self.step_as_recorded(covered)
+                }
+                let done = d else {
+                    self.light_wait_lost = true
+                    break
+                }
+                self.take_in(done)
+            }
+            self.light_waited.push((recorded, got))
+            return
+        }
+        while not self.saving.is_empty() {
+            if not self.step_here() {
+                break
             }
         }
     }

@@ -8,10 +8,119 @@
 /// section's key as `SectionPos.asLong` packs it.
 module test.poi
 
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.poi.{PoiChunk, PoiRecord, PoiSection}
-import world.poi.{BEE_NEST, BEEHIVE, HOME, MEETING, Occupancy, Pois, Scanned, max_tickets, section_key, valid_range}
+import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
+import world.poi.{BEE_NEST, BEEHIVE, HOME, LIGHTNING_ROD, MEETING, Occupancy, PoiSource, Pois, Scanned, max_tickets, section_key, types_of, valid_range}
 import world.pos.{BlockPos, ChunkPos}
+
+struct MockPoiSource {
+    saved: Map<i64, Tag>
+    calls: Shared<i32>
+}
+
+impl PoiSource for MockPoiSource {
+    fn read_chunks(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        for c in chunks {
+            let k = c.pack()
+            if self.saved.contains(k) {
+                out.push((c, self.saved[k].copy()))
+            }
+        }
+        return out
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn test_poi_format() -> PoiFormat {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    return PoiFormat.new(Registries { synced: [], builtin: builtin })!
+}
+
+fn make_saved_poi_chunk(fmt: PoiFormat, records: List<PoiRecord>) -> Tag {
+    var lines = List<Entry>()
+    var sections = List<PoiSection?>()
+    for _ in 0..24 {
+        sections.push(none)
+    }
+    for r in records {
+        let idx = usize.wrap((r.pos.y >> 4) - (-4))
+        var sec = sections[idx].copy() ?? PoiSection.new(true)
+        _ = sec.add(r, mut lines)
+        sections[idx] = some(sec)
+    }
+    return PoiChunk { min_section: -4, sections: sections }.write(fmt)
+}
+
+fn on_demand_disk_load() {
+    let fmt = test_poi_format()
+    var disk = Map<i64, Tag>()
+    // Occupied HOME bed in unloaded chunk (4, 0) at (64, 64, 0), free_tickets = 0.
+    disk.insert(ChunkPos { x: 4, z: 0 }.pack(), make_saved_poi_chunk(fmt, [PoiRecord { pos: at(64, 64, 0), kind: u32.wrap(HOME), free_tickets: 0 }]))
+    // Lightning rod in unloaded chunk (7, 0) at (112, 64, 0), within 128 blocks of (0, 64, 0).
+    disk.insert(ChunkPos { x: 7, z: 0 }.pack(), make_saved_poi_chunk(fmt, [PoiRecord { pos: at(112, 64, 0), kind: u32.wrap(LIGHTNING_ROD), free_tickets: 0 }]))
+    // Meeting bell in unloaded chunk (3, 0) at (48, 64, 0), within 48 blocks of (0, 64, 0).
+    disk.insert(ChunkPos { x: 3, z: 0 }.pack(), make_saved_poi_chunk(fmt, [PoiRecord { pos: at(48, 64, 0), kind: u32.wrap(MEETING), free_tickets: 32 }]))
+
+    var pois = Pois.new(-4, 24)
+    pois.set_loader(some(MockPoiSource { saved: disk.copy(), calls: Shared(0) }), false, some(fmt.copy()))
+
+    // 1. Lightning rod query within 128b loads unloaded chunk (7, 0) on demand in one batched read.
+    let rods = pois.in_range(types_of(1u32 << u32.wrap(LIGHTNING_ROD)), at(0, 64, 0), 128, Occupancy.Any)
+    check(places(rods), "112,64,0 ", "on-demand lightning rod in unloaded chunk within 128b")
+    check("{pois.disk_reads.len()}", "1", "single batched read for entire 128b square")
+
+    // 2. Meeting bell query within 48b uses already-loaded chunk (3, 0) with no extra disk read.
+    let bells = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), at(0, 64, 0), 48, Occupancy.Any)
+    check(places(bells), "48,64,0 ", "on-demand meeting bell within 48b")
+    check("{pois.disk_reads.len()}", "1", "cached chunks need no second disk read")
+
+    // 3. Releasing an occupied bed in a fresh Pois whose chunk (4, 0) was never loaded on restart.
+    var fresh = Pois.new(-4, 24)
+    fresh.set_loader(some(MockPoiSource { saved: disk.copy(), calls: Shared(0) }), false, some(fmt.copy()))
+    check("{fresh.knows(ChunkPos { x: 4, z: 0 })}", "false", "chunk (4, 0) initially unloaded")
+    check("{fresh.exists(at(64, 64, 0), types_of(1u32 << u32.wrap(HOME)))}", "true", "exists loads chunk (4, 0) on demand")
+    check("{fresh.release(at(64, 64, 0)) ?? false}", "true", "release succeeds on previously unloaded chunk")
+    let after = fresh.record_at(at(64, 64, 0)) else panic("released record missing")
+    check("{after.free_tickets}", "1", "free_tickets incremented from 0 to 1")
+    check("{fresh.take_dirty().len()}", "1", "released chunk marked dirty for save")
+
+    // 4. Direct release() without prior exists() also loads unloaded chunk on demand.
+    var direct = Pois.new(-4, 24)
+    direct.set_loader(some(MockPoiSource { saved: disk.copy(), calls: Shared(0) }), false, some(fmt.copy()))
+    check("{direct.release(at(64, 64, 0)) ?? false}", "true", "direct release loads chunk on demand")
+    let after2 = direct.record_at(at(64, 64, 0)) else panic("direct released record missing")
+    check("{after2.free_tickets}", "1", "direct release incremented free_tickets to 1")
+
+    // 5. Replay mode consumes recorded disk_reads identically without calling a live source.
+    var replayed = Pois.new(-4, 24)
+    replayed.set_loader(none, true, some(fmt))
+    for r in direct.disk_reads {
+        replayed.replay_answers.push_last(r.copy())
+    }
+    check("{replayed.release(at(64, 64, 0)) ?? false}", "true", "replay mode release matches live")
+    let after3 = replayed.record_at(at(64, 64, 0)) else panic("replay released record missing")
+    check("{after3.free_tickets}", "1", "replay free_tickets matches live")
+}
 
 fn check(got: String, want: String, what: str) {
     if got != want {
@@ -274,5 +383,6 @@ pub fn main() {
     check(shown(bells.take(wanting([HOME]), none, at(0, 0, 0), 4)), "1,0,0", "the bed claimed where it's no village's")
     check("{bells.sections_to_village(0, 0, 0)}", "7", "a claimed bed a village where `#village` is the bell's alone")
     refreshed_order()
+    on_demand_disk_load()
     println("ok")
 }
