@@ -1,0 +1,208 @@
+/// Unit tests for GitHub issues #14 (CAL-1442) and #10 (CAL-1443):
+/// 1. `use_item_on` matches vanilla 26.3 `ServerGamePacketListenerImpl.handleUseItemOn`:
+///    - `awaiting == true` (unconfirmed teleport) sends `build.tooHigh` (319) + block updates.
+///    - outside world border sends `build.tooHigh` (319) + block updates.
+///    - placing at `y == max_y` face `UP` sends `build.tooHigh` twice; at `y == min_y` face `DOWN`
+///      sends `build.tooLow` once.
+/// 2. Exploration-map loans cover every remaining loot-roll / container-unpack / container-remove
+///    path (`setblock`, `fill`, `clone`, `place_block_item` comparator, `block_used` decorated pot,
+///    `break_struck` projectile on decorated pot, `shown_hopper` item entity into loot hopper,
+///    `roll_entity_loot`, `vault_cycle_display`, `/item modify`) with zero `"can't make one"`
+///    warnings.
+module test.issue14_10
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    use_item_on_vanilla_limits(v, rsa)
+    map_loan_all_paths(v, rsa)
+    println("ok")
+}
+
+fn use_on_packet(x: i32, y: i32, z: i32, face: i32, seq: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(BlockPos { x: x, y: y, z: z }.pack())
+    w.varint(face)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(seq)
+    return named(String("use_item_on"), w)
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Issue #14 (CAL-1442): Vanilla 26.3 `ServerGamePacketListenerImpl.handleUseItemOn` sends
+// `build.tooHigh` in its final `else` branch when `awaitingPositionFromClient != null` or
+// `!level.mayInteract(player, pos)` (outside world border), sends `build.tooHigh` twice at
+// `y == max_y` face `UP` (lines 1446 & 1453), and sends `build.tooLow` once at `y == min_y`
+// face `DOWN` (line 1455).
+fn use_item_on_vanilla_limits(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("issue14-limits"), String("Farmer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Farmer"))
+    rig.console(String("setblock 0 -61 1 minecraft:farmland"))
+    rig.console(String("item replace entity Farmer weapon.mainhand with minecraft:wooden_hoe"))
+    rig.console(String("tp Farmer 0.5 -60 0.5 0 0"))
+    // Do NOT accept the pending teleport: `awaiting` stays true.
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_on_packet(0, -61, 1, 1, 1))
+    rig.tick()
+    rig.clients[c].listening = false
+    let awaiting_chats = count_heard(rig.clients[c].heard, "system_chat")
+    assert(awaiting_chats == 1, "expected 1 build.tooHigh system_chat while awaiting == true (vanilla 26.3), got {awaiting_chats}: {rig.clients[c].heard.join(" ")}")
+
+    // Once teleportation is accepted, clicking farmland at ground level sends no build_limit chat.
+    rig.accept_pending(c)
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_on_packet(0, -61, 1, 1, 2))
+    rig.tick()
+    rig.clients[c].listening = false
+    let normal_chats = count_heard(rig.clients[c].heard, "system_chat")
+    assert(normal_chats == 0, "expected 0 system_chat after accepting teleport, got {normal_chats}: {rig.clients[c].heard.join(" ")}")
+
+    // Outside world border (`!level.mayInteract`) also hits vanilla's final `else` branch.
+    rig.console(String("worldborder center 0 0"))
+    rig.console(String("worldborder set 2"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_on_packet(2, -61, 0, 1, 3))
+    rig.tick()
+    rig.clients[c].listening = false
+    let border_chats = count_heard(rig.clients[c].heard, "system_chat")
+    assert(border_chats == 1, "expected 1 build.tooHigh system_chat outside world border (vanilla 26.3), got {border_chats}: {rig.clients[c].heard.join(" ")}")
+    rig.console(String("worldborder set 10000"))
+
+    // Placement attempt at `y == max_y` (319) face `UP` (1) sends `build.tooHigh` twice, and at
+    // `y == min_y` (-64) face `DOWN` (0) sends `build.tooLow` once, matching vanilla 26.3 lines
+    // 1442-1459.
+    rig.console(String("gamemode creative Farmer"))
+    rig.console(String("item replace entity Farmer weapon.mainhand with minecraft:stone"))
+    rig.console(String("setblock 0 319 1 minecraft:stone"))
+    rig.console(String("tp Farmer 0.5 319 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_on_packet(0, 319, 1, 1, 4))
+    rig.tick()
+    rig.clients[c].listening = false
+    let max_chats = count_heard(rig.clients[c].heard, "system_chat")
+    assert(max_chats == 2, "expected 2 build.tooHigh system_chat at max_y UP (vanilla 26.3), got {max_chats}: {rig.clients[c].heard.join(" ")}")
+
+    rig.console(String("tp Farmer 0.5 -63 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_on_packet(0, -64, 1, 0, 5))
+    rig.tick()
+    rig.clients[c].listening = false
+    let min_chats = count_heard(rig.clients[c].heard, "system_chat")
+    assert(min_chats == 1, "expected 1 build.tooLow system_chat at min_y DOWN (vanilla 26.3), got {min_chats}: {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok use_item_on_vanilla_limits")
+}
+
+// Issue #10 (CAL-1443): Every loot roll / container unpack / container remove path lends maps to
+// the level so `Level.explore` never returns `none` ("An exploration map rolled where its level
+// can't make one").
+fn map_loan_all_paths(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("issue10-map-loans"), String("Explorer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Explorer"))
+    rig.console(String("tp Explorer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    _ = rig.server.take_logs()
+
+    // 1. `/setblock ... destroy` on an unopened `abandoned_camp_secret_chest` copper chest.
+    rig.console(String("setblock 2 -60 0 minecraft:oxidized_copper_chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:42L\}"))
+    rig.console(String("setblock 2 -60 0 minecraft:air destroy"))
+
+    // 2. `/fill ... destroy` on an unopened `abandoned_camp_secret_chest` copper chest.
+    rig.console(String("setblock 3 -60 0 minecraft:oxidized_copper_chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:7L\}"))
+    rig.console(String("fill 3 -60 0 3 -60 0 minecraft:air destroy"))
+
+    // 3. `/clone ... replace move` moving an unopened `abandoned_camp_secret_chest` copper chest.
+    rig.console(String("setblock 4 -60 0 minecraft:oxidized_copper_chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:9L\}"))
+    rig.console(String("clone 4 -60 0 4 -60 0 5 -60 0 replace move"))
+
+    // 4. Player placing a comparator next to an unopened `abandoned_camp_secret_chest` (`place_block_item`).
+    rig.console(String("setblock 0 -60 2 minecraft:oxidized_copper_chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:11L\}"))
+    rig.console(String("item replace entity Explorer weapon.mainhand with minecraft:comparator"))
+    rig.send(c, use_on_packet(0, -61, 3, 1, 1))
+    rig.tick()
+
+    // 5. Player inserting an item into a `decorated_pot` with a `LootTable` (`block_used`).
+    rig.console(String("setblock -2 -60 0 minecraft:decorated_pot\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:13L\}"))
+    rig.console(String("item replace entity Explorer weapon.mainhand with minecraft:stick"))
+    rig.send(c, use_on_packet(-2, -60, 0, 1, 2))
+    rig.tick()
+
+    // 6. Projectile hitting a `decorated_pot` with a `LootTable` (`break_struck`).
+    rig.console(String("setblock -3 -60 0 minecraft:decorated_pot\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:15L\}"))
+    rig.console(String("summon minecraft:arrow -3.0 -59.5 1.5 \{Motion:[0.0d,0.0d,-1.0d]\}"))
+    rig.tick_n(5)
+
+    // 7. Item entity entering a `hopper` whose block entity itself has a `LootTable` (`shown_hopper`).
+    rig.console(String("setblock 0 -60 -2 minecraft:hopper\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:17L\}"))
+    rig.console(String("summon minecraft:item 0.5 -59.2 -1.5 \{Item:\{id:\"minecraft:stick\",count:1\}\}"))
+    rig.tick_n(5)
+
+    // 8. Mob death rolling `DeathLootTable` (`roll_entity_loot`).
+    rig.console(String("summon minecraft:pig 0.5 -60 4.5 \{NoAI:1b,DeathLootTable:\"minecraft:chests/abandoned_camp_secret_chest\"\}"))
+    rig.console(String("kill @e[type=minecraft:pig]"))
+    rig.tick()
+
+    // 9. Vault cycling its display item from a table with `exploration_map` (`vault_cycle_display`).
+    rig.console(String("setblock 2 -60 2 minecraft:vault[vault_state=active]\{config:\{loot_table:\"minecraft:chests/abandoned_camp_secret_chest\"\}\}"))
+    rig.tick_n(25)
+
+    // 10. `/item modify` running `exploration_map` (`modified` -> `modify_stack_exploring_or_throw`).
+    rig.console(String("item replace entity Explorer weapon.mainhand with minecraft:woodland_mansion_map"))
+    let mod_reply = answer(mut rig, String("item modify entity Explorer weapon.mainhand \{function:\"minecraft:exploration_map\",destination:\"#minecraft:on_woodland_mansion_maps\"\}"))
+    assert(not mod_reply.contains("failed"), "item modify exploration_map failed: {mod_reply}")
+
+    // 11. Player breaking a block supporting a loot container / adjacent to comparator (`destroy_block`).
+    rig.console(String("setblock 0 -60 -4 minecraft:oxidized_copper_chest\{LootTable:\"minecraft:chests/abandoned_camp_secret_chest\",LootTableSeed:19L\}"))
+    rig.console(String("setblock 0 -60 -5 minecraft:stone"))
+    rig.tick()
+
+    let logs = rig.server.take_logs()
+    var missing_loans = List<String>()
+    for e in logs {
+        if e.message.contains("can't make one") {
+            missing_loans.push(e.message.copy())
+        }
+    }
+    assert(missing_loans.is_empty(), "expected zero missing map-loan warnings, got {missing_loans.len()}: {missing_loans.join(" | ")}")
+
+    stopped(mut rig)
+    println("ok map_loan_all_paths")
+}
