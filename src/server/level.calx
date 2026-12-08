@@ -1071,6 +1071,15 @@ pub struct Level {
     light_handed: u64 = 0
     // Whether what light's told waits for the main thread's next wake, `park_light` (CAL-183).
     light_parked: bool = false
+    // With `rig-gate`, whether light's steps wait as they come back till the level's chunk work
+    // has settled, `hold_light_steps`; those waiting, in the order they came, with the asks the
+    // last had taken and whether light had more after it; and how many of them are still to be
+    // taken in, now they go (CAL-1346).
+    light_wait: bool = false
+    light_held: Deque<LightDone> = Deque<LightDone>()
+    held_covered: u64 = 0
+    held_more: bool = false
+    light_going: usize = 0
     // For each chunk light's been told came and not that it went, which ask told it: a step that
     // hadn't taken that ask is about the chunk before, which went.
     came_at: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
@@ -3032,7 +3041,8 @@ impl Level {
     // pass, where vanilla's all are before its next tick; each is told in its rank instead,
     // `take_full_changes`. Whether any went.
     fn wave_done(mut self) -> bool {
-        if not self.dm.releases_held() {
+        // With `rig-gate`, not while light's steps are held, `hold_light_steps` (CAL-1346).
+        if not self.dm.releases_held() or self.light_steps_held() {
             return false
         }
         var wave = List<(i32, i32, ChunkPos)>()
@@ -7771,12 +7781,61 @@ impl Level {
     }
 
     /// The next step light's thread has done, which the network records, then hands to
-    /// `light_done`, or `none` if it's done none since this was last asked.
+    /// `light_done`, or `none` if it's done none since this was last asked. With `rig-gate`, the
+    /// steps wait as they come till the level's chunk work has settled, `hold_light_steps`: none
+    /// of its chunks out with the generator, and light with no ask it hasn't taken and nothing
+    /// more to light. Then those waiting go, one at a time, and those that come meanwhile wait
+    /// for the next time (CAL-1346). Where they're no longer held, those still waiting go first.
     pub fn take_light(mut self) -> LightDone? {
         var back = self.light_back.take() else return none
-        let d = back.next()
+        if not self.light_wait {
+            self.light_going = 0
+            if not self.light_held.is_empty() {
+                self.light_back = some(back)
+                return self.light_held.pop_first()
+            }
+            let d = back.next()
+            self.light_back = some(back)
+            return d
+        }
+        if self.light_going == 0 {
+            while let d = back.next() {
+                self.held_covered = d.covered
+                self.held_more = d.more
+                self.light_held.push_last(d)
+            }
+        }
         self.light_back = some(back)
-        return d
+        if self.light_going == 0 {
+            if self.light_held.is_empty() or self.chunks_away() > 0 or self.held_covered < self.light_handed or self.held_more {
+                return none
+            }
+            self.light_going = self.light_held.len()
+        }
+        self.light_going -= 1
+        return self.light_held.pop_first()
+    }
+
+    /// With `rig-gate`, has light's steps wait as they come back till the level's chunk work has
+    /// settled, then go together, `take_light`, and what they'd let happen of the chunks around
+    /// them wait with them, `light_steps_held`: a chunk ready to tick its entities, a wave's
+    /// releases, a chunk come to tick, a fresh chunk's spawn step (CAL-1346). The rig's alone:
+    /// vanilla's main thread takes its light engine's work as it's done, and it's the rig's agent
+    /// that holds vanilla's full steps till its light engine and its workers have none left, and
+    /// queues them together then (CAL-1313), so the rig's vanilla's chunks come to be full a
+    /// settled batch at a time. Calcite's light answered as its thread got to the asks, so
+    /// whether a chunk was ready in one main-thread pass or the next went another way run to run,
+    /// and with it the waves a player's arrival came in and the order a wave's chunks ticked
+    /// their entities in. None's held while the server's thread waits in a main-thread pass, as
+    /// the agent holds no full step while vanilla's is blocked, `managedBlock`.
+    pub fn hold_light_steps(mut self, hold: bool) {
+        self.light_wait = hold
+    }
+
+    // Whether light's steps wait for the level's chunk work to settle, or are going, so what
+    // they'd let happen waits for them all, `hold_light_steps` (CAL-1346).
+    fn light_steps_held(self) -> bool {
+        return self.light_wait and not self.light_held.is_empty()
     }
 
     /// Takes in a step of light: the chunks it initialized and lit, those whose light changed,
@@ -12448,9 +12507,18 @@ impl Level {
         }
         if self.light_to != none {
             while not self.light_data.contains(k) {
-                var back = self.light_back.take() else break
-                let got = unsafe { back.wait_for(WAIT_FOR_LIGHT_NANOS) }
-                self.light_back = some(back)
+                // Those waiting for the chunk work to settle first, as they came (CAL-1346).
+                var got: LightDone? = none
+                if not self.light_held.is_empty() {
+                    got = self.light_held.pop_first()
+                    if self.light_going > 0 {
+                        self.light_going -= 1
+                    }
+                } else {
+                    var back = self.light_back.take() else break
+                    got = unsafe { back.wait_for(WAIT_FOR_LIGHT_NANOS) }
+                    self.light_back = some(back)
+                }
                 let d = got else break
                 // One that lost light's engine is marked so, with what was logged of it, for a
                 // replay to lose it there too (CAL-1050).
@@ -12852,8 +12920,10 @@ impl Level {
             // (CAL-1050); otherwise a replay steps light here as it likes.
             var steps = List<u64>()
             var lost = List<List<Entry>>()
-            while self.light_covered < self.light_sent {
-                let d = back.wait() else break
+            while self.light_covered < self.light_sent or not self.light_held.is_empty() {
+                // Those waiting for the chunk work to settle first, as they came (CAL-1346).
+                let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                let d = got else break
                 if d.reset {
                     steps.push(d.covered | RESET_STEP)
                     lost.push(d.logged.copy())
@@ -12863,6 +12933,7 @@ impl Level {
                 self.take_in(d)
             }
             self.light_back = some(back)
+            self.light_going = 0
             if not lost.is_empty() {
                 self.light_waited.push((steps, true))
                 self.light_waited_lost.extend(lost)
@@ -12995,7 +13066,8 @@ impl Level {
     // a read chunk comes to be full only between ticks, as its light comes, as vanilla's `FULL`
     // step runs on its main-thread executor (CAL-184).
     fn ready_waiting(mut self) -> bool {
-        if self.recheck.is_empty() {
+        // With `rig-gate`, not while light's steps are held, `hold_light_steps` (CAL-1346).
+        if self.recheck.is_empty() or self.light_steps_held() {
             return false
         }
         var keys = List<(u64, i64)>()
@@ -13061,7 +13133,8 @@ impl Level {
     /// rules read; it's asked for where it isn't here yet, and the chunk waits for it.
     pub fn take_spawn_ready(mut self) -> List<(ChunkPos, bool)> {
         var out = List<(ChunkPos, bool)>()
-        if self.spawn_next.is_empty() {
+        // With `rig-gate`, none while light's steps are held, `hold_light_steps` (CAL-1346).
+        if self.spawn_next.is_empty() or self.light_steps_held() {
             return out
         }
         var keys = List<i64>()
@@ -13151,7 +13224,8 @@ impl Level {
     // daylight detector's sky light among them, and vanilla's ticking chunks are lit; one sent
     // later would have none till then (CAL-347).
     fn come_to_tick(mut self) {
-        if self.in_tick or self.to_tick.is_empty() {
+        // With `rig-gate`, not while light's steps are held, `hold_light_steps` (CAL-1346).
+        if self.in_tick or self.to_tick.is_empty() or self.light_steps_held() {
             return
         }
         var keys = List<i64>()
