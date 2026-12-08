@@ -23,7 +23,7 @@ export const SOFTWARE: Thing = {
 	url: SITE.url,
 	applicationCategory: 'GameApplication',
 	applicationSubCategory: 'Minecraft: Java Edition server',
-	softwareRequirements: `Minecraft: Java Edition ${SITE.minecraft} to join`,
+	softwareRequirements: 'Minecraft: Java Edition to join',
 	isAccessibleForFree: true,
 	license: `${SITE.blob}LICENSE`,
 	author: { '@id': id('studio') },

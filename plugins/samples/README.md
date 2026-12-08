@@ -110,7 +110,7 @@ These are the design results. The ones that are now decisions are logged in [`..
 - **Messages:** to a player (drop or keep when offline), to `global`, to a position (load or wait), `@receive` handlers
 - **Server:** the player directory, `broadcast` (optionally to a permission), `broadcast_sound`, `now`, `tick`
 - **Randomness:** `region.random()`, `global.random()`
-- **Registries:** typed constants for entity kinds, items, blocks, enchantments, sounds, particles and heightmaps, generated from the 26.3 data (Phase 2)
+- **Registries:** typed constants for entity kinds, items, blocks, enchantments, sounds, particles and heightmaps, generated from vanilla's data (Phase 2)
 
 ## Open questions
 

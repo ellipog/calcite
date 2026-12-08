@@ -263,7 +263,7 @@ What each part does, and how to turn it off, in calcite.properties:
 
 Unlike vanilla:
 
-| | Vanilla 26.3 | Calcite |
+| | Vanilla | Calcite |
 | --- | --- | --- |
 | After a crash | The process ends. Something else has to start it again | The supervisor starts it again, in about a second |
 | Players | Disconnected. They join again once the server is back | Held, and back in play in about a second |

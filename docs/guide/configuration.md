@@ -11,7 +11,7 @@ A Calcite server's folder looks like a vanilla server's, and Calcite reads vanil
 
 Vanilla's file, read as vanilla reads it: UTF-8, or ISO-8859-1 if it isn't, with Java's rules for escapes, continued lines and comments. A setting that's missing or doesn't parse is its default.
 
-As the server starts, it writes the file back as vanilla does, so a new server gets one with every setting vanilla has, at its default, byte for byte what the 26.3 jar writes but for line ends. Keys vanilla doesn't read are kept as they are.
+As the server starts, it writes the file back as vanilla does, so a new server gets one with every setting vanilla has, at its default, byte for byte what vanilla's jar writes but for line ends. Keys vanilla doesn't read are kept as they are.
 
 The settings Calcite reads so far:
 

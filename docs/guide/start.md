@@ -1,6 +1,6 @@
 ---
 title: Getting started
-description: Download a nightly build of Calcite or build it from source, start it and join it with Minecraft: Java Edition 26.3.
+description: Download a nightly build of Calcite or build it from source, start it and join it with Minecraft: Java Edition.
 ---
 
 # Getting started
@@ -37,7 +37,7 @@ Desktop installs and most server images have both already. Minimal container ima
 - Windows or Linux, on x86-64.
 - [Calx](https://calxlang.com), with clang and lld from LLVM 18 or later, which Calx builds programs with. [Install Calx](https://calxlang.com/guide/install/) says how to get them.
 - Git.
-- Minecraft: Java Edition 26.3, to join with.
+- Minecraft: Java Edition, to join with.
 
 ## Install Calx
 
@@ -75,7 +75,7 @@ cd server
 The first time, it writes `server.properties` with every setting vanilla has, at its default, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
 
 - writes `calcite.properties` with Calcite's own settings ([Configuration](configuration.md));
-- reads vanilla's data from Minecraft's client jar: from the game, if Mojang's launcher, Prism Launcher or the Modrinth App has installed 26.3, or else by downloading only the 5.6 MB of the jar that hold it from Mojang, checked against its pinned hash and kept in `cache/`;
+- reads vanilla's data from Minecraft's client jar: from the game, if Mojang's launcher, Prism Launcher or the Modrinth App has installed it, or else by downloading only the 5.6 MB of the jar that hold it from Mojang, checked against its pinned hash and kept in `cache/`;
 - writes `banned-players.json`, `banned-ips.json`, `ops.json` and `whitelist.json`, each empty;
 - makes the world in `world/`, or the folder `level-name` names, from `level-seed` and `level-type`.
 
@@ -108,7 +108,7 @@ The lists are read as the server starts, so restart it after changing one. Opera
 
 ## Join
 
-In Minecraft 26.3, open Multiplayer, Add Server, and give it `localhost`, or the machine's address from another one. Calcite listens on 25565 unless `server-port` says otherwise.
+In Minecraft, open Multiplayer, Add Server, and give it `localhost`, or the machine's address from another one. Calcite listens on 25565 unless `server-port` says otherwise.
 
 To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which `docker stop`, `systemctl stop` and `kill` send, SIGINT and SIGHUP stop it the same way: it saves the world and its players, and exits with status 0. Another signal while it's stopping changes nothing, so the saves always finish.
 

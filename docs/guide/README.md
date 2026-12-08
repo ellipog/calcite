@@ -9,7 +9,7 @@ This guide is for whoever runs a Calcite server. It's written as Calcite is now,
 
 ## What works today
 
-Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md), and Phase 6, simulation, is closing. A Minecraft: Java Edition 26.3 client can:
+Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md), and Phase 6, simulation, is closing. A Minecraft: Java Edition client can:
 
 - find it in the server list and join, in online mode with Mojang's accounts or in offline mode, directly or through a Velocity proxy;
 - chat, with signed chat checked as vanilla checks it;

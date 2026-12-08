@@ -18,7 +18,6 @@ export const SITE = {
 	/** Aaen Studios, which makes Calcite and Calx. */
 	studio: 'https://aaenz.no',
 	calxInstall: 'https://calxlang.com/guide/install/',
-	minecraft: '26.3',
 	/** The home page's lead, which the README's banner (scripts/banner.tsx) sets beside the name too. */
 	lead: 'A Minecraft server written from scratch in Calx. It runs the world on every core, updates without disconnecting anyone, and has players back in play a second after a crash.',
 } as const;

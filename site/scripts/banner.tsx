@@ -36,7 +36,7 @@ const img = new ImageResponse(
 				<div style={{ display: 'flex', flexDirection: 'column' }}>
 					{/* the kicker, its dotted rule after it */}
 					<div style={{ display: 'flex', alignItems: 'center', gap: 20, fontFamily: 'DM Mono', fontSize: 20, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-						Minecraft: Java Edition {SITE.minecraft}
+						Minecraft: Java Edition
 						<div style={{ display: 'flex', gap: 6 }}>
 							{Array.from({ length: 9 }, (_, i) => (
 								<div key={i} style={{ width: 2, height: 2, background: INK }} />

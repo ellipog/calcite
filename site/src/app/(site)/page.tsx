@@ -142,7 +142,7 @@ export default function Home() {
 			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col pt-8 md:pt-[min(3.5rem,5svh)]">
 				<div className="wrap grid grid-cols-1 items-end gap-6 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10">
 					<div>
-						<Kicker>Minecraft: Java Edition {SITE.minecraft}</Kicker>
+						<Kicker>Minecraft: Java Edition</Kicker>
 						<h1 className="font-display text-[clamp(64px,min(13vw,20svh),240px)] leading-[0.8] font-extrabold tracking-display">
 							calcite<span className="sr-only">, a Minecraft: Java Edition server written in Calx</span>
 						</h1>

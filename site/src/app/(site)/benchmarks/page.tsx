@@ -161,7 +161,7 @@ export default function Benchmarks() {
 							title="Joining and flying"
 							lead={
 								<p>
-									Bots wait for the server, but a real client asks for chunks as fast as it can take them, so this one uses Mojang&apos;s own {SITE.minecraft} client at render and view distance {C.view}, on a new world. It joins, waits, and then flies straight ahead for {C.seconds} seconds. A relay between them counts, four times a second, how much of the circle of {C.view} chunks around the player the client has.
+									Bots wait for the server, but a real client asks for chunks as fast as it can take them, so this one uses Mojang&apos;s own client at render and view distance {C.view}, on a new world. It joins, waits, and then flies straight ahead for {C.seconds} seconds. A relay between them counts, four times a second, how much of the circle of {C.view} chunks around the player the client has.
 								</p>
 							}
 						/>
@@ -346,7 +346,7 @@ export default function Benchmarks() {
 
 					{/* ---- run them ---- */}
 					<Section>
-						<SectionHead split id="run" title="Running them" lead={<p>From the repo, with Python 3.10 or later and nothing else. Each one builds the release server with Calx first. The client benchmark needs a desktop with Minecraft {SITE.minecraft} installed.</p>} />
+						<SectionHead split id="run" title="Running them" lead={<p>From the repo, with Python 3.10 or later and nothing else. Each one builds the release server with Calx first. The client benchmark needs a desktop with Minecraft: Java Edition installed.</p>} />
 						<div className={SPLIT_XL}>
 							<CodeBlock
 								lang="sh"

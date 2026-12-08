@@ -5,7 +5,7 @@ description: How Calcite matches vanilla, how that's checked, where it deliberat
 
 # Worlds and vanilla
 
-Calcite means to do what vanilla 26.3 does, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are vanilla's bugs and exploits, which it fixes and lists.
+Calcite means to do what vanilla does, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are vanilla's bugs and exploits, which it fixes and lists.
 
 ## How it's checked
 
@@ -13,7 +13,7 @@ An oracle rig runs the same inputs through vanilla's server code and through Cal
 
 - **Worldgen.** The Overworld, the Nether and the End pass the worldgen suites on the rig's grid of seeds, block for block. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Light.** Every block gets the same light level, from 0 to 15, as in vanilla, in every workload.
-- **The protocol.** The login and configuration suites match vanilla packet for packet, and Mojang's own 26.3 client joins, walks and chats.
+- **The protocol.** The login and configuration suites match vanilla packet for packet, and Mojang's own client joins, walks and chats.
 - **Saves.** A world vanilla made, loaded and saved by Calcite, reads back in vanilla.
 - **Lockstep.** A session recorded on many threads, replayed on one, gives the same packets and lines.
 
@@ -21,9 +21,9 @@ How the rig works, and how to run it, is in [its README](../../rig/README.md).
 
 ## Moving a world
 
-Worlds round-trip: Calcite reads and writes vanilla 26.3's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla to Calcite and back. Keep a backup anyway: Calcite is pre-release.
+Worlds round-trip: Calcite reads and writes vanilla's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla to Calcite and back. Keep a backup anyway: Calcite is pre-release.
 
-Calcite upgrades a world saved by 1.16 or later as vanilla 26.3 upgrades it. A world from an older version goes through vanilla 26.3 first.
+Calcite upgrades a world saved by 1.16 or later as vanilla upgrades it. A world from an older version goes through vanilla first.
 
 ## Data packs
 

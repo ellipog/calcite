@@ -154,7 +154,7 @@ export default async function Download() {
 				<div className="grid grid-cols-1 gap-5 md:grid-cols-3">
 					{[
 						['Settings', 'It writes server.properties with every setting vanilla has, at its default, and eula.txt, and stops, as vanilla does. Set eula=true in eula.txt to agree to Minecraft’s EULA, and start it again. Then it writes calcite.properties with its own settings.'],
-						["Vanilla's data", "It reads vanilla's data from Minecraft 26.3's client jar: the game's copy if a launcher has installed it, or else just the part of the jar that holds it, downloaded from Mojang and checked against its pinned hash."],
+						["Vanilla's data", "It reads vanilla's data from Minecraft's client jar: the game's copy if a launcher has installed it, or else just the part of the jar that holds it, downloaded from Mojang and checked against its pinned hash."],
 						['Players', 'The whitelist is on, as vanilla’s is by default. List the players in the setup above, or turn it off with white-list=false, or list each player in whitelist.json, then restart it.'],
 					].map(([title, text]) => (
 						<div key={title} className="grid content-start gap-2 rule p-5">

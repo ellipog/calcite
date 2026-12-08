@@ -162,7 +162,7 @@ const SCALE: [string, string, string, string][] = [
 	['Heading', '800 · 44 / 1 · −0.04em', 'font-display text-[clamp(32px,4.4vw,44px)] leading-none font-extrabold tracking-title', 'Pregenerating chunks'],
 	['Subhead', '600 · 26 / 1.25 · −0.02em', 'font-display text-[26px] leading-tight font-semibold tracking-tight', 'Every region on its own core, ticking in lockstep.'],
 	['Text', '400 · 17 / 1.6', 'max-w-[62ch]', "With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's. The blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either."],
-	['Small', '400 · 14 / 1.5', 'max-w-[70ch] text-sm leading-normal', "On the benchmarks' reference machine, an i9-13900K. Calcite targets Minecraft Java Edition 26.3."],
+	['Small', '400 · 14 / 1.5', 'max-w-[70ch] text-sm leading-normal', "On the benchmarks' reference machine, an i9-13900K. Calcite targets Minecraft: Java Edition."],
 ];
 
 export function Type() {

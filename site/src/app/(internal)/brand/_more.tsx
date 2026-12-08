@@ -387,7 +387,7 @@ export function InUse() {
 						<Flight seed={BANNER_SEED} className="absolute inset-x-0 bottom-0 h-[59.66%] w-full" />
 						<div className="absolute inset-x-[4cqi] top-[3.5cqi] flex items-end justify-between">
 							<div>
-								<p className="font-mono text-[1.25cqi] leading-none tracking-label uppercase">Minecraft: Java Edition {SITE.minecraft}</p>
+								<p className="font-mono text-[1.25cqi] leading-none tracking-label uppercase">Minecraft: Java Edition</p>
 								<b className="mt-[1.4cqi] -ml-[0.5cqi] block font-display text-[14.75cqi] leading-[0.8] font-extrabold tracking-display">calcite</b>
 							</div>
 							<p className="w-[40cqi] text-[1.875cqi] leading-[1.45]">{SITE.lead}</p>
@@ -422,7 +422,7 @@ export function InUse() {
 								<div className="mt-1 overflow-hidden text-[13px] leading-[1.45] whitespace-nowrap text-[#a8a8a8]">
 									<span className="text-[#8fa2ff]">worlds, one dot at a time</span>
 									<br />
-									written in Calx · 26.3
+									written in Calx
 								</div>
 							</div>
 							<div className="flex items-center gap-2 text-xs leading-[1.4] text-[#a8a8a8] max-sm:hidden">

@@ -224,13 +224,13 @@ A task's closure can capture only values that can be sent (D43). The library enc
 
 - `@item("id") const X = CustomItem { base: Item.x, components: [...] }` declares an item made from a vanilla item and data components. Clients need no mod and no resource pack.
 - The host marks each stack with `{"calcite:item": "<plugin>:<id>"}` in `custom_data`. `stack.is(X)` checks for it, and `X.stack(count:)` makes one.
-- `Component.*` covers vanilla's data components (name, lore, rarity, glint, max stack size, consumable, food, item model, and the rest), generated from the 26.3 registries.
+- `Component.*` covers vanilla's data components (name, lore, rarity, glint, max stack size, consumable, food, item model, and the rest), generated from vanilla's registries.
 - Later (`P9.7`): dialogs, item models from a plugin-supplied resource pack, and data-pack registry entries (enchantments, loot tables, damage types).
 - Plugins can ship a data pack in `plugins/<id>/data/`, loaded with the world's. The supply-drop loot table is one.
 
 ## Registries
 
-Typed constants for everything in vanilla's registries, generated from the 26.3 data (Phase 2): `Block`, `Item`, `EntityKind`, `Enchantment`, `Sound`, `Particle`, `Heightmap`, `MobEffect`, and keys like `LootTableKey`, `WorldKey`. They're named by vanilla ID (`Item.red_dye`). Data-pack entries that aren't known at compile time are looked up by key at load.
+Typed constants for everything in vanilla's registries, generated from vanilla's data (Phase 2): `Block`, `Item`, `EntityKind`, `Enchantment`, `Sound`, `Particle`, `Heightmap`, `MobEffect`, and keys like `LootTableKey`, `WorldKey`. They're named by vanilla ID (`Item.red_dye`). Data-pack entries that aren't known at compile time are looked up by key at load.
 
 ## Plugin I/O
 
