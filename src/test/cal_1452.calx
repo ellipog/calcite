@@ -1,0 +1,550 @@
+/// Unit tests for CAL-1452 (Round 31 normal-play combat, commands/advancements, vehicles/leads,
+/// and movement parity fixes):
+/// 1. Breach armor penetration on Thorns (`DamageEntity`) damage from players, mobs, and armor
+///    stands against armored players and mobs.
+/// 2. Iron Golem upward knockback on Shulker respects `body.still` (`hold_still()`), keeping
+///    Shulker velocity at `(0, 0, 0)`.
+/// 3. `player_base_hurts` / `living_state_any_dim` preserves `hurt_by_mob` for self-damage
+///    (delayed self-kill near Sculk Catalyst) and across dimension changes (escape death message,
+///    `killed_by` stat, Wither Rose drop, expiration after 100 ticks).
+/// 4. `kill_credited` uses `any_looted_any_dim` so surviving Thorns from a live `ArmorStand` and
+///    dying within 100 ticks awards `minecraft:killed_by` (`minecraft:armor_stand`) and
+///    `entity_killed_player`.
+/// 5. Boat yaw clamp (`±105°`) inside `board_with` on the same tick as boarding.
+/// 6. `FishingHook` `canUsePortal(false)` in `projectile_blocks_act_delayed` and `portals_due`
+///    prevents End Gateway cooldown/exit generation and spurious portal processing.
+module test.cal_1452
+
+import nbt.snbt.{parse}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundInteract, ServerboundMovePlayerPosRot}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped, use_item}
+import world.advancements.{Advancements}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    thorns_breach_armor_penetration(v, rsa)
+    iron_golem_shulker_no_upward_vy(v, rsa)
+    hurt_by_mob_self_damage_and_cross_dim(v, rsa)
+    kill_credited_live_armor_stand_thorns(v, rsa)
+    boat_yaw_clamp_on_board(v, rsa)
+    fishing_bobber_no_portal_or_gateway_effect(v, rsa)
+    println("ok")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn parse_health(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in health output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad health float in: {out}")
+}
+
+fn with_stand_advancement(v: Vanilla) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    let snbt = "\{display:\{icon:\{id:\"minecraft:armor_stand\",count:1\},title:\"Stand Killer\",description:\"Killed by stand\",frame:\"task\",show_toast:1b,announce_to_chat:1b,hidden:0b\},criteria:\{by_stand:\{trigger:\"minecraft:entity_killed_player\",conditions:\{entity:\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:entity_type\":\"minecraft:armor_stand\"\}\}\}\}\},requirements:[[\"by_stand\"]]\}"
+    let tag = parse(String(snbt))!
+    var bytes = List<u8>()
+    tag.write_any(mut bytes)!
+    regs.reloadable[at].add(Identifier { namespace: "test", path: String("stand_killed_player") }, none)
+    regs.reloadable[at].contents.push(bytes)
+    let shared_reg = Shared(regs)
+    var logs = List<Entry>()
+    let advs = Shared(Advancements.of(shared_reg.value, mut logs))
+    var world = v.world.copy()
+    world.registries = some(shared_reg.copy())
+    world.advancements = some(advs.copy())
+    return Vanilla {
+        registries: shared_reg,
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: advs,
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+fn equip_netherite(rig: mut Rig, who: str) {
+    rig.console("item replace entity {who} armor.head with minecraft:netherite_helmet")
+    rig.console("item replace entity {who} armor.chest with minecraft:netherite_chestplate")
+    rig.console("item replace entity {who} armor.legs with minecraft:netherite_leggings")
+    rig.console("item replace entity {who} armor.feet with minecraft:netherite_boots")
+}
+
+// Fix 1: Thorns (`DamageEntity`) applies Breach armor penetration from the Thorns wearer's held
+// weapon across PvP (`worn_on_player`), player-vs-mob (`worn_post_attack`), player-vs-stand
+// (`worn_post_attack`), mob-vs-mob (`mob_damaged_by`), and mob-vs-stand (`mob_damaged_by_stand`).
+fn thorns_breach_armor_penetration(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1452-thorns"), String("Attacker"))
+    var rig = made
+    let b = rig.join(String("Defender"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival Attacker"))
+    rig.console(String("gamemode survival Defender"))
+    rig.console(String("tp Attacker 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Defender 0.5 -60 2.0 180 0"))
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Case A: PvP `worn_on_player` — full netherite Attacker punches Defender wearing Thorns 7
+    // with Breach IV mace vs plain mace.
+    equip_netherite(mut rig, "Attacker")
+    rig.console(String("item replace entity Defender armor.chest with minecraft:netherite_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":7\}]"))
+    rig.console(String("item replace entity Defender weapon.mainhand with minecraft:mace"))
+    rig.tick()
+    let def_id = rig.clients[b].id
+    var plain_pvp = 0.0
+    for _ in 0..4 {
+        rig.console(String("effect give Attacker minecraft:instant_health 1 10 true"))
+        rig.console(String("effect give Defender minecraft:instant_health 1 10 true"))
+        rig.tick()
+        let before = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        rig.send(a, packet(ServerboundAttack { entity_id: def_id }, State.Play))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        plain_pvp += before - after
+        for _ in 0..12 {
+            rig.tick()
+        }
+    }
+    rig.console(String("item replace entity Defender weapon.mainhand with minecraft:mace[minecraft:enchantments=\{\"minecraft:breach\":4\}]"))
+    rig.tick()
+    var breach_pvp = 0.0
+    for _ in 0..4 {
+        rig.console(String("effect give Attacker minecraft:instant_health 1 10 true"))
+        rig.console(String("effect give Defender minecraft:instant_health 1 10 true"))
+        rig.tick()
+        let before = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        rig.send(a, packet(ServerboundAttack { entity_id: def_id }, State.Play))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        breach_pvp += before - after
+        for _ in 0..12 {
+            rig.tick()
+        }
+    }
+    assert(plain_pvp > 0.0 and plain_pvp < 3.8, "unexpected plain PvP thorns total: {plain_pvp}")
+    assert(breach_pvp > 4.0 and breach_pvp > plain_pvp * 2.0, "expected Breach IV PvP thorns > 2x plain: breach={breach_pvp}, plain={plain_pvp}")
+
+    // Case B: Player attacking Mob (`worn_post_attack`) wearing Thorns 7 + Breach IV mace.
+    rig.console(String("tp Defender 20.5 -60 20.5"))
+    rig.accept_pending(b)
+    rig.tick()
+    let seen_before_mob = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:husk 0.5 -60 2.0 \{NoAI:1b,Invulnerable:0b,equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\},mainhand:\{id:\"minecraft:mace\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:breach\":4\}\}\}\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before_mob, "husk not seen by Attacker")
+    let husk_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    var breach_mob = 0.0
+    for _ in 0..4 {
+        rig.console(String("effect give Attacker minecraft:instant_health 1 10 true"))
+        rig.console(String("data merge entity @e[type=minecraft:husk,limit=1] \{Health:20.0f\}"))
+        rig.tick()
+        let before = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        rig.send(a, packet(ServerboundAttack { entity_id: husk_id }, State.Play))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        breach_mob += before - after
+        for _ in 0..12 {
+            rig.tick()
+        }
+    }
+    assert(breach_mob > 4.0, "expected Breach IV mob thorns > 4.0 over 4 hits: {breach_mob}")
+    rig.console(String("kill @e[type=minecraft:husk]"))
+    rig.tick()
+
+    // Case C: Player attacking ArmorStand (`worn_post_attack`) wearing Thorns 7 + Breach IV mace.
+    let seen_before_stand = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:armor_stand 0.5 -60 2.0 \{ShowArms:1b,equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\},mainhand:\{id:\"minecraft:mace\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:breach\":4\}\}\}\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before_stand, "armor stand not seen by Attacker")
+    let stand_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    var breach_stand = 0.0
+    for _ in 0..4 {
+        rig.console(String("effect give Attacker minecraft:instant_health 1 10 true"))
+        rig.tick()
+        let before = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        rig.send(a, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+        breach_stand += before - after
+        for _ in 0..12 {
+            rig.tick()
+        }
+    }
+    assert(breach_stand > 4.0, "expected Breach IV armor stand thorns > 4.0 over 4 hits: {breach_stand}")
+
+    // Case D: Mob attacking Mob (`mob_damaged_by`) wearing Thorns 7 + Breach IV mace.
+    // A Johnny Vindicator wearing full netherite armor attacks a NoAI Husk wearing Thorns 7 + Breach IV mace.
+    rig.console(String("kill @e[type=minecraft:armor_stand]"))
+    rig.console(String("gamemode spectator Attacker"))
+    rig.tick()
+    rig.console(String("summon minecraft:vindicator 4.5 -60 4.5 \{Johnny:1b,CustomName:\"Johnny\",Tags:[\"armored\"],equipment:\{head:\{id:\"minecraft:netherite_helmet\",count:1\},chest:\{id:\"minecraft:netherite_chestplate\",count:1\},legs:\{id:\"minecraft:netherite_leggings\",count:1\},feet:\{id:\"minecraft:netherite_boots\",count:1\}\}\}"))
+    rig.console(String("summon minecraft:husk 4.5 -60 5.5 \{NoAI:1b,Tags:[\"thorny\"],equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\},mainhand:\{id:\"minecraft:mace\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:breach\":4\}\}\}\}\}"))
+    var breach_mvm = 0.0
+    var mvm_hits = 0
+    for _ in 0..80 {
+        let before = parse_health(answer(mut rig, String("data get entity @e[tag=armored,limit=1] Health")))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity @e[tag=armored,limit=1] Health")))
+        if after < before {
+            breach_mvm += before - after
+            mvm_hits += 1
+            rig.console(String("data merge entity @e[tag=armored,limit=1] \{Health:24.0f\}"))
+            rig.console(String("data merge entity @e[tag=thorny,limit=1] \{Health:20.0f\}"))
+            if mvm_hits >= 3 {
+                break
+            }
+        }
+    }
+    assert(mvm_hits >= 3 and breach_mvm > 3.0, "expected Breach IV mob-vs-mob thorns > 3.0 over {mvm_hits} hits: {breach_mvm}")
+
+    // Case E: Mob spear hitting ArmorStand (`mob_damaged_by_stand`) wearing Thorns 7 + Breach IV mace.
+    rig.console(String("kill @e[tag=armored]"))
+    rig.console(String("kill @e[tag=thorny]"))
+    rig.tick()
+    rig.console(String("fill 3 -60 3 3 -58 13 minecraft:stone"))
+    rig.console(String("fill 5 -60 3 5 -58 13 minecraft:stone"))
+    rig.console(String("summon minecraft:villager 4.5 -60 11.5 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}]\}"))
+    rig.console(String("summon minecraft:armor_stand 4.5 -60 10.0 \{ShowArms:1b,equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\},mainhand:\{id:\"minecraft:mace\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:breach\":4\}\}\}\}\}"))
+    rig.console(String("summon minecraft:zombie 4.5 -60 4.5 \{Tags:[\"spearman\"],equipment:\{head:\{id:\"minecraft:netherite_helmet\",count:1\},chest:\{id:\"minecraft:netherite_chestplate\",count:1\},legs:\{id:\"minecraft:netherite_leggings\",count:1\},feet:\{id:\"minecraft:netherite_boots\",count:1\},mainhand:\{id:\"minecraft:iron_spear\",count:1\}\}\}"))
+    var breach_mvs = 0.0
+    var mvs_hits = 0
+    for _ in 0..200 {
+        let before = parse_health(answer(mut rig, String("data get entity @e[tag=spearman,limit=1] Health")))
+        rig.tick()
+        let after = parse_health(answer(mut rig, String("data get entity @e[tag=spearman,limit=1] Health")))
+        if after < before {
+            breach_mvs += before - after
+            mvs_hits += 1
+            rig.console(String("data merge entity @e[tag=spearman,limit=1] \{Health:20.0f\}"))
+            if mvs_hits >= 1 {
+                break
+            }
+        }
+    }
+    assert(mvs_hits >= 1 and breach_mvs > 0.95, "expected Breach IV mob-vs-stand thorns > 0.95 on hit ({mvs_hits} hits): {breach_mvs}")
+
+    stopped(mut rig)
+    println("ok thorns breach armor penetration")
+}
+
+// Fix 2: Iron Golem hitting a Shulker must not impart upward `vy` (`t.living.body.hold_still()`).
+fn iron_golem_shulker_no_upward_vy(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1452-golem"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode spectator Watcher"))
+    rig.console(String("tp Watcher 0.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Summon a Shulker and an Iron Golem right beside it so the Golem immediately attacks it.
+    rig.console(String("summon minecraft:shulker 0.5 -60 0.5 \{NoAI:1b,Peek:30b\}"))
+    rig.console(String("summon minecraft:iron_golem 1.5 -60 0.5"))
+    var hit = false
+    for _ in 0..40 {
+        rig.tick()
+        let hp = parse_health(answer(mut rig, String("data get entity @e[type=minecraft:shulker,limit=1] Health")))
+        if hp < 30.0 {
+            let motion = answer(mut rig, String("data get entity @e[type=minecraft:shulker,limit=1] Motion"))
+            assert(motion.contains("[0.0d, 0.0d, 0.0d]"), "Iron Golem imparted non-zero motion to Shulker: {motion}")
+            hit = true
+            break
+        }
+    }
+    assert(hit, "Iron Golem never hit the Shulker within 40 ticks")
+
+    // Contrast: Iron Golem hitting a Zombie imparts upward vy > 0.0.
+    rig.console(String("kill @e[type=minecraft:shulker]"))
+    rig.console(String("kill @e[type=minecraft:iron_golem]"))
+    rig.tick()
+    rig.console(String("summon minecraft:husk 0.5 -60 0.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}]\}"))
+    rig.console(String("summon minecraft:iron_golem 1.5 -60 0.5"))
+    var z_hit = false
+    for _ in 0..40 {
+        rig.tick()
+        let hp = parse_health(answer(mut rig, String("data get entity @e[type=minecraft:husk,limit=1] Health")))
+        if hp < 100.0 {
+            let motion = answer(mut rig, String("data get entity @e[type=minecraft:husk,limit=1] Motion"))
+            assert(not motion.contains(", 0.0d, "), "expected Iron Golem to launch Husk upward: {motion}")
+            z_hit = true
+            break
+        }
+    }
+    assert(z_hit, "Iron Golem never hit the Husk within 40 ticks")
+
+    stopped(mut rig)
+    println("ok iron golem shulker no upward vy")
+}
+
+// Fix 3: `player_base_hurts` / `living_state_any_dim` keeps `hurt_by_mob` alive for 100 ticks for
+// self-damage and across dimension changes, and expires it after 100 ticks.
+fn hurt_by_mob_self_damage_and_cross_dim(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1452-hurts"), String("Traveler"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("gamemode survival Traveler"))
+    rig.console(String("tp Traveler 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Delayed self-damage near Sculk Catalyst awards `kill_mob_near_sculk_catalyst`.
+    rig.console(String("setblock 0 -61 2 minecraft:sculk_catalyst"))
+    rig.console(String("xp set Traveler 5 levels"))
+    rig.console(String("advancement revoke Traveler everything"))
+    rig.tick()
+    rig.console(String("damage Traveler 2 minecraft:arrow by Traveler"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    rig.console(String("damage Traveler 50 minecraft:lava"))
+    rig.tick()
+    let rev = answer(mut rig, String("advancement revoke Traveler only minecraft:adventure/kill_mob_near_sculk_catalyst"))
+    assert(rev.contains("Revoked"), "expected delayed self-kill near Sculk Catalyst to grant It Spreads, got: {rev}")
+
+    // Respawn Traveler for Case B.
+    let (made2, c2) = one_player(v, rsa, String("cal1452-xdim"), String("Wanderer"))
+    var rig2 = made2
+    rig2.console(String("gamerule spawn_mobs false"))
+    rig2.console(String("gamemode survival Wanderer"))
+    rig2.console(String("scoreboard objectives add kb_zom minecraft.killed_by:minecraft.zombie"))
+    rig2.console(String("tp Wanderer 0.5 -60 0.5 0 0"))
+    rig2.accept_pending(c2)
+    rig2.tick()
+
+    // Case B: Cross-dimension mob killer preserves `hurt_by_mob`, `.player` escape credit, and `killed_by`.
+    rig2.console(String("summon minecraft:zombie 4.5 -60 0.5 \{NoAI:1b,CustomName:\"OverworldFoe\"\}"))
+    rig2.tick()
+    rig2.console(String("damage Wanderer 2 minecraft:mob_attack by @e[type=minecraft:zombie,limit=1]"))
+    rig2.tick()
+    rig2.console(String("execute in minecraft:the_nether run tp Wanderer 0.5 64 0.5 0 0"))
+    rig2.accept_pending(c2)
+    for _ in 0..10 {
+        rig2.tick()
+    }
+    rig2.console(String("damage Wanderer 50 minecraft:lava"))
+    rig2.tick()
+    let kb = answer(mut rig2, String("scoreboard players get Wanderer kb_zom"))
+    assert(kb.contains("1"), "expected cross-dim zombie killed_by stat == 1, got: {kb}")
+
+    // Case C: Cross-dimension Wither Rose drop on death in the Nether within 100 ticks.
+    let (made3, c3) = one_player(v, rsa, String("cal1452-wither"), String("RoseVictim"))
+    var rig3 = made3
+    rig3.console(String("gamerule spawn_mobs false"))
+    rig3.console(String("gamemode survival RoseVictim"))
+    rig3.console(String("tp RoseVictim 0.5 -60 0.5 0 0"))
+    rig3.accept_pending(c3)
+    rig3.tick()
+    rig3.console(String("summon minecraft:wither 4.5 -60 0.5 \{NoAI:1b\}"))
+    rig3.tick()
+    rig3.console(String("damage RoseVictim 2 minecraft:mob_attack by @e[type=minecraft:wither,limit=1]"))
+    rig3.tick()
+    rig3.console(String("execute in minecraft:the_nether run tp RoseVictim 0.5 64 0.5 0 0"))
+    rig3.accept_pending(c3)
+    rig3.tick()
+    rig3.console(String("execute in minecraft:the_nether run setblock 0 63 0 minecraft:dirt"))
+    rig3.console(String("execute in minecraft:the_nether run setblock 0 64 0 minecraft:air"))
+    rig3.console(String("execute in minecraft:the_nether run tp RoseVictim 0.5 64 0.5 0 0"))
+    rig3.accept_pending(c3)
+    for _ in 0..5 {
+        rig3.tick()
+    }
+    rig3.console(String("damage RoseVictim 50 minecraft:lava"))
+    rig3.tick()
+    let rose = answer(mut rig3, String("execute in minecraft:the_nether if block 0 64 0 minecraft:wither_rose"))
+    assert(rose.contains("Test passed"), "expected cross-dim Wither to plant wither_rose in the Nether: {rose}")
+
+    // Case D: `hurt_by_mob` expires after > 100 ticks.
+    let (made4, c4) = one_player(v, rsa, String("cal1452-expire"), String("Survivor"))
+    var rig4 = made4
+    rig4.console(String("gamerule spawn_mobs false"))
+    rig4.console(String("gamemode survival Survivor"))
+    rig4.console(String("scoreboard objectives add kb_zom minecraft.killed_by:minecraft.zombie"))
+    rig4.console(String("tp Survivor 0.5 -60 0.5 0 0"))
+    rig4.accept_pending(c4)
+    rig4.tick()
+    rig4.console(String("summon minecraft:zombie 4.5 -60 0.5 \{NoAI:1b\}"))
+    rig4.tick()
+    rig4.console(String("damage Survivor 2 minecraft:mob_attack by @e[type=minecraft:zombie,limit=1]"))
+    for _ in 0..105 {
+        rig4.tick()
+    }
+    rig4.console(String("damage Survivor 50 minecraft:lava"))
+    rig4.tick()
+    let kb_exp = answer(mut rig4, String("scoreboard players get Survivor kb_zom"))
+    assert(not kb_exp.contains("has 1"), "expected zombie credit to expire after >100 ticks, got: {kb_exp}")
+
+    stopped(mut rig)
+    stopped(mut rig2)
+    stopped(mut rig3)
+    stopped(mut rig4)
+    println("ok hurt_by_mob self-damage and cross-dim")
+}
+
+// Fix 4: Live `ArmorStand` Thorns killer awards `minecraft:killed_by` (`minecraft:armor_stand`)
+// and triggers `entity_killed_player` when the victim survives Thorns and dies within 100 ticks.
+fn kill_credited_live_armor_stand_thorns(v: Vanilla, rsa: RsaKey) {
+    let custom = with_stand_advancement(v)
+    let (made, c) = one_player(custom, rsa, String("cal1452-stand-kill"), String("Victim"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Victim"))
+    rig.console(String("scoreboard objectives add kb_stand minecraft.killed_by:minecraft.armor_stand"))
+    rig.console(String("tp Victim 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    let seen_before = rig.clients[c].seen.len()
+    rig.console(String("summon minecraft:armor_stand 0.5 -60 2.0 \{equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}"))
+    rig.tick()
+    assert(rig.clients[c].seen.len() > seen_before, "armor stand not seen")
+    let stand_id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+
+    rig.send(c, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let hp = parse_health(answer(mut rig, String("data get entity Victim Health")))
+    assert(hp < 20.0 and hp > 0.0, "expected Victim to survive Thorns from ArmorStand: hp={hp}")
+
+    rig.console(String("damage Victim 50 minecraft:lava"))
+    rig.tick()
+    let kb = answer(mut rig, String("scoreboard players get Victim kb_stand"))
+    assert(kb.contains("1"), "expected killed_by minecraft:armor_stand == 1, got: {kb}")
+    let adv = answer(mut rig, String("advancement revoke Victim only test:stand_killed_player"))
+    assert(adv.contains("Revoked"), "expected entity_killed_player for ArmorStand, got: {adv}")
+
+    stopped(mut rig)
+    println("ok kill_credited live armor stand thorns")
+}
+
+// Fix 5: Boarding a boat clamps `con.player.y_rot` to ±105° of the boat's yaw immediately inside
+// `board_with`, on the same tick before any `player_ride_tick`.
+fn boat_yaw_clamp_on_board(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1452-boat-yaw"), String("Sailor"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Sailor"))
+    rig.console(String("tp Sailor 0.5 -60 2.0 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    let seen_before = rig.clients[c].seen.len()
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 0.5 \{Rotation:[0.0f,0.0f]\}"))
+    rig.tick()
+    assert(rig.clients[c].seen.len() > seen_before, "boat not seen")
+    let boat_id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+
+    // 1. Immediate zero-tick check via `ride mount` (no server tick, so `player_ride_tick` has
+    // NOT run): facing 180° -> clamped to ±105.0f immediately inside `board_with`.
+    rig.console(String("tp Sailor 0.5 -60 2.0 180 0"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:oak_boat,limit=1]"))
+    let rot_pos = answer(mut rig, String("data get entity Sailor Rotation"))
+    assert(rot_pos.contains("105.0f") or rot_pos.contains("-105.0f"), "expected immediate boat yaw clamp to ±105.0f on board, got: {rot_pos}")
+
+    // 2. Negative angle (-150° -> -105.0f) via `ride mount` with zero ticks after.
+    rig.console(String("ride Sailor dismount"))
+    rig.console(String("tp Sailor 0.5 -60 2.0 -150 0"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:oak_boat,limit=1]"))
+    let rot_neg = answer(mut rig, String("data get entity Sailor Rotation"))
+    assert(rot_neg.contains("-105.0f"), "expected immediate boat yaw clamp to -105.0f from -150°, got: {rot_neg}")
+
+    // 3. Within-range angle (45° -> stays 45.0f) with zero ticks after.
+    rig.console(String("ride Sailor dismount"))
+    rig.console(String("tp Sailor 0.5 -60 2.0 45 0"))
+    rig.console(String("ride Sailor mount @e[type=minecraft:oak_boat,limit=1]"))
+    let rot_in = answer(mut rig, String("data get entity Sailor Rotation"))
+    assert(rot_in.contains("45.0f"), "expected in-range boat yaw 45.0f unchanged, got: {rot_in}")
+
+    // 4. Right-click boarding via ServerboundInteract while facing 160° -> clamped to 105.0f.
+    rig.console(String("ride Sailor dismount"))
+    rig.console(String("tp Sailor 0.5 -60 2.0 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.send(c, packet(ServerboundMovePlayerPosRot { x: 0.5, y: -60.0, z: 2.0, y_rot: 160.0f32, x_rot: 0.0f32, flags: ON_GROUND }, State.Play))
+    rig.tick()
+    rig.send(c, packet(ServerboundInteract { entity_id: boat_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let rot_use = answer(mut rig, String("data get entity Sailor Rotation"))
+    assert(rot_use.contains("105.0f"), "expected ServerboundInteract boat yaw clamp to 105.0f, got: {rot_use}")
+
+    stopped(mut rig)
+    println("ok boat yaw clamp on board")
+}
+
+// Fix 6: `FishingHook` `canUsePortal(false)` prevents End Gateway cooldown/beam and portal
+// destination work in `projectile_blocks_act_delayed` and `portals_due`.
+fn fishing_bobber_no_portal_or_gateway_effect(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1452-bobber"), String("Angler"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Angler"))
+    // Place an open End Gateway with an explicit exit_portal right in front of Angler.
+    rig.console(String("setblock 0 -59 2 minecraft:end_gateway\{Age:200L,ExactTeleport:1b,exit_portal:[I;10,-60,10]\}"))
+    rig.console(String("item replace entity Angler weapon.mainhand with minecraft:fishing_rod"))
+    rig.console(String("tp Angler 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Cast the fishing bobber directly into the End Gateway and listen for block_event (cooldown beam).
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_item(1, 0.0f32, 0.0f32))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let gw_events = count_heard(rig.clients[c].heard, "block_event")
+    assert(gw_events == 0, "fishing bobber wrongly triggered End Gateway cooldown block_event: {gw_events}")
+
+    // Verify the gateway is still open (not cooling down) by throwing a snowball into it.
+    rig.console(String("item replace entity Angler weapon.mainhand with minecraft:snowball 16"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_item(2, 0.0f32, 0.0f32))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let snow_events = count_heard(rig.clients[c].heard, "block_event")
+    assert(snow_events >= 1, "expected snowball to trigger End Gateway cooldown block_event: {snow_events}")
+
+    // Cast bobber into a Nether portal block — must stay in Overworld and not enter portal.
+    rig.console(String("setblock 0 -59 -2 minecraft:nether_portal"))
+    rig.console(String("item replace entity Angler weapon.mainhand with minecraft:fishing_rod"))
+    rig.console(String("tp Angler 0.5 -60 0.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.send(c, use_item(3, 180.0f32, 0.0f32))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let bobber_here = answer(mut rig, String("execute if entity @e[type=minecraft:fishing_bobber]"))
+    assert(bobber_here.contains("Test passed"), "fishing bobber should remain in Overworld after hitting nether_portal: {bobber_here}")
+
+    stopped(mut rig)
+    println("ok fishing bobber no portal or gateway effect")
+}
