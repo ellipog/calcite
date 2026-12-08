@@ -1,0 +1,400 @@
+/// Unit tests for Round 28 movement audit fixes (CAL-1430):
+/// 1. Player-steered living mounts (horse and pig) take fall damage and pass fall damage to the
+///    steering player, sending damage events and sounds to the steering player too.
+/// 2. Gliding through `#can_glide_through` (vines) does not cancel elytra flight.
+/// 3. `Server.fits` uses `MovementStates` with `Mover`, keeping `STANDING` pose inside scaffolding.
+/// 4. Sleeping players and sleeping villagers are exempt from `in_wall` suffocation.
+/// 5. `SweetBerryBushBlock` and `PowderSnowBlock` use `getKnownMovement()` for player-steered
+///    mounts and for players riding unsteered vehicles (minecarts).
+/// 6. `handleMoveVehicle` calls `chunk_move`, sending `set_chunk_cache_center` immediately.
+/// 8. `box_free` checks `border_collides` so a player intersecting a world border isn't
+///    rubber-banded when `moved wrongly` fires.
+/// 9. `HoneyBlock.entityInside` triggers `slide_down_block` before `reset_fall`.
+/// 10. Portal dimension change sends level event 1032 before `spectators_follow`.
+module test.movement_28
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    steered_mount_fall_damage(v, rsa)
+    gliding_through_vines(v, rsa)
+    scaffolding_pose_fits(v, rsa)
+    sleeping_exempt_from_in_wall(v, rsa)
+    steered_and_cart_berry_bush(v, rsa)
+    move_vehicle_chunk_move(v, rsa)
+    border_collides_no_rollback(v, rsa)
+    portal_spectators_after_sound(v, rsa)
+    println("ok")
+}
+
+fn vehicle_move_ground(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.bool(ground)
+    return named(String("move_vehicle"), w)
+}
+
+fn player_pos(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.u8(if ground { 1u8 } else { 0u8 })
+    return named(String("move_player_pos"), w)
+}
+
+fn player_cmd(action: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.varint(action)
+    w.varint(0)
+    return named(String("player_command"), w)
+}
+
+fn tick_end() -> List<u8> {
+    return named(String("client_tick_end"), Writer.new())
+}
+
+// Fix 1: Player-steered horse and pig take fall damage and pass fall damage to the steering player.
+fn steered_mount_fall_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-steered-fall"), String("Jockey"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Jockey"))
+    rig.console(String("setblock 0 -51 2 minecraft:stone"))
+    rig.console(String("tp Jockey 0.5 -50 2.5 0 0"))
+    rig.console(String("summon minecraft:horse 0.5 -50 2.5 \{Tame:1b,NoAI:1b,Health:20.0f,attributes:[\{id:\"minecraft:max_health\",base:20.0d\}],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Jockey mount @e[type=minecraft:horse,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    // Walk off the ledge (horse width is 1.396, so z=4.0 clears the stone block at z=2..3)
+    // and fall 10 blocks onto y=-60 (horse SAFE_FALL_DISTANCE is 6.0, multiplier 0.5 -> 2 dmg).
+    rig.send(c, vehicle_move_ground(0.5, -50.0, 3.25, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, vehicle_move_ground(0.5, -50.0, 4.0, false))
+    rig.send(c, tick_end())
+    rig.tick()
+    let ys: List<f64> = [-51.0, -52.5, -54.0, -55.5, -57.0, -58.5, -60.0]
+    for i in 0..ys.len() {
+        let ground = i == ys.len() - 1
+        rig.send(c, vehicle_move_ground(0.5, ys[i], 4.0, ground))
+        rig.send(c, tick_end())
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+
+    let horse_hp = answer(mut rig, String("data get entity @e[type=minecraft:horse,limit=1] Health"))
+    let player_hp = answer(mut rig, String("data get entity Jockey Health"))
+    assert(not horse_hp.ends_with(": 20.0f"), "steered horse took no fall damage: {horse_hp}")
+    assert(not player_hp.ends_with(": 20.0f"), "steering player took no passed fall damage from horse: {player_hp}")
+    var damage_events = 0
+    for h in rig.clients[c].heard {
+        if h == "damage_event" {
+            damage_events += 1
+        }
+    }
+    assert(damage_events >= 2, "expected damage_event for both horse and steering player, got {damage_events}: {rig.clients[c].heard.join(" ")}")
+
+    // Also test a player-steered pig (LivingEntity.causeFallDamage path, not AbstractHorse).
+    rig.console(String("ride Jockey dismount"))
+    rig.console(String("kill @e[type=minecraft:horse]"))
+    rig.console(String("effect give Jockey minecraft:instant_health 1 10 true"))
+    rig.console(String("item replace entity Jockey weapon.mainhand with minecraft:carrot_on_a_stick"))
+    rig.console(String("tp Jockey 0.5 -50 2.5 0 0"))
+    rig.console(String("summon minecraft:pig 0.5 -50 2.5 \{NoAI:1b,Health:10.0f,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Jockey mount @e[type=minecraft:pig,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    rig.send(c, vehicle_move_ground(0.5, -50.0, 3.25, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, vehicle_move_ground(0.5, -50.0, 4.0, false))
+    rig.send(c, tick_end())
+    rig.tick()
+    for i in 0..ys.len() {
+        let ground = i == ys.len() - 1
+        rig.send(c, vehicle_move_ground(0.5, ys[i], 4.0, ground))
+        rig.send(c, tick_end())
+        rig.tick()
+    }
+    let pig_hp = answer(mut rig, String("data get entity @e[type=minecraft:pig,limit=1] Health"))
+    let player_hp2 = answer(mut rig, String("data get entity Jockey Health"))
+    assert(not pig_hp.ends_with(": 10.0f"), "steered pig took no fall damage: {pig_hp}")
+    assert(not player_hp2.ends_with(": 20.0f"), "steering player took no passed fall damage from pig: {player_hp2}")
+    stopped(mut rig)
+    println("ok steered mount fall damage")
+}
+
+// Fix 2: Gliding through vines (`#can_glide_through`) does not cancel elytra flight.
+fn gliding_through_vines(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-glide-vines"), String("Glider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Glider"))
+    rig.console(String("item replace entity Glider armor.chest with minecraft:elytra"))
+    rig.console(String("setblock 0 -55 1 minecraft:stone"))
+    rig.console(String("setblock 0 -55 2 minecraft:vine[north=true]"))
+    rig.console(String("tp Glider 0.5 -54 2.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Start falling off ground, begin gliding, then pass into the vine block at y=-55.
+    rig.send(c, player_pos(0.5, -54.2, 2.5, false))
+    rig.send(c, player_cmd(6))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, player_pos(0.5, -54.8, 2.5, false))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, player_pos(0.5, -55.2, 2.5, false))
+    rig.send(c, tick_end())
+    rig.tick()
+
+    // Check eye height via marker anchored at eyes: FALL_FLYING eye height is 0.4, STANDING is 1.62.
+    rig.console(String("execute as Glider at @s anchored eyes run summon minecraft:marker ^ ^ ^ \{Tags:[\"eye\"]\}"))
+    rig.tick()
+    let eye_y = answer(mut rig, String("data get entity @e[type=minecraft:marker,tag=eye,limit=1] Pos[1]"))
+    // Player is at y ~ -55.2; if still gliding (eye height 0.4), eye_y is around -54.8, not -53.58.
+    assert(eye_y.contains("-54."), "gliding through vine stopped fall-flying, eye_y={eye_y}")
+    stopped(mut rig)
+    println("ok gliding through vines")
+}
+
+// Fix 3: `Server.fits` uses `MovementStates` with `Mover`, so standing inside scaffolding keeps
+// `STANDING` pose (eye height 1.62) instead of forcing crouching/swimming.
+fn scaffolding_pose_fits(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-scaffold-pose"), String("Climber"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Climber"))
+    rig.console(String("setblock 0 -60 2 minecraft:scaffolding"))
+    rig.console(String("setblock 0 -59 2 minecraft:scaffolding"))
+    rig.console(String("tp Climber 0.5 -60 2.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    rig.console(String("execute as Climber at @s anchored eyes run summon minecraft:marker ^ ^ ^ \{Tags:[\"scaf_eye\"]\}"))
+    rig.tick()
+    let eye_y = answer(mut rig, String("data get entity @e[type=minecraft:marker,tag=scaf_eye,limit=1] Pos[1]"))
+    // -60.0 + f64(1.62f32) = -58.37999999523163 (STANDING); CROUCHING would be -58.73, SWIMMING -59.6.
+    assert(eye_y.contains("-58.379") or eye_y.contains("-58.38"), "player inside scaffolding was forced out of STANDING pose: eye_y={eye_y}")
+    stopped(mut rig)
+    println("ok scaffolding pose fits")
+}
+
+// Fix 4: Sleeping players and sleeping villagers are exempt from `in_wall` suffocation.
+fn sleeping_exempt_from_in_wall(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-sleep-wall"), String("Sleeper"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("time set 14000"))
+    rig.console(String("gamemode survival Sleeper"))
+    // Villager sleeping with sleeping_pos set and eyes overlapping an adjacent stone block.
+    rig.console(String("setblock 3 -60 2 minecraft:stone"))
+    rig.console(String("setblock 4 -60 2 minecraft:red_bed[facing=north,part=head,occupied=true]"))
+    rig.console(String("setblock 4 -60 3 minecraft:red_bed[facing=north,part=foot,occupied=true]"))
+    rig.console(String("summon minecraft:villager 4.02 -59.3125 2.5 \{NoAI:1b,sleeping_pos:[I;4,-60,2]\}"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    let vil_hp = answer(mut rig, String("data get entity @e[type=minecraft:villager,limit=1] Health"))
+    assert(vil_hp.ends_with(": 20.0f"), "sleeping villager took in_wall damage: {vil_hp}")
+
+    // Player sleeping in a bed whose block is replaced with stone: on the tick before bed_tick
+    // wakes them, `player_base_hurts` must NOT deal `in_wall` damage while `sleeping != none`.
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[facing=north,part=head]"))
+    rig.console(String("setblock 0 -60 3 minecraft:red_bed[facing=north,part=foot]"))
+    rig.console(String("tp Sleeper 0.5 -60 3.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(BlockPos { x: 0, y: -60, z: 2 }.pack())
+    w.varint(1)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(1)
+    rig.send(c, named(String("use_item_on"), w))
+    rig.tick()
+    rig.tick()
+    // Put solid stone intersecting the sleeping player's eye box (at bed head).
+    rig.console(String("setblock 0 -60 2 minecraft:stone"))
+    rig.tick()
+    rig.tick()
+    let player_hp = answer(mut rig, String("data get entity Sleeper Health"))
+    assert(player_hp.ends_with(": 20.0f"), "sleeping player took in_wall damage: {player_hp}")
+    stopped(mut rig)
+    println("ok sleeping exempt from in_wall")
+}
+
+// Fix 5: Player-steered horse moving through sweet berry bush hurts the horse, and a player
+// riding an unsteered minecart through a sweet berry bush hurts the player.
+fn steered_and_cart_berry_bush(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-berry-known"), String("Forager"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Forager"))
+    rig.console(String("setblock 0 -60 3 minecraft:sweet_berry_bush[age=3]"))
+    rig.console(String("setblock 0 -60 4 minecraft:sweet_berry_bush[age=3]"))
+    rig.console(String("tp Forager 0.5 -60 2.5 0 0"))
+    rig.console(String("summon minecraft:horse 0.5 -60 2.5 \{Tame:1b,NoAI:1b,Health:20.0f,attributes:[\{id:\"minecraft:max_health\",base:20.0d\}],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Forager mount @e[type=minecraft:horse,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    // Steer horse across the berry bush.
+    for k in 1..=6 {
+        rig.send(c, vehicle_move_ground(0.5, -60.0, 2.5 + 0.25 * f64(k), true))
+        rig.tick()
+    }
+    let horse_hp = answer(mut rig, String("data get entity @e[type=minecraft:horse,limit=1] Health"))
+    assert(not horse_hp.ends_with(": 20.0f"), "steered horse moving through sweet berry bush took no damage: {horse_hp}")
+
+    // Unsteered minecart rolling through a sweet berry bush hurts the riding player.
+    rig.console(String("ride Forager dismount"))
+    rig.console(String("kill @e[type=minecraft:horse]"))
+    rig.console(String("effect give Forager minecraft:instant_health 1 10 true"))
+    rig.console(String("fill 4 -60 1 4 -60 2 minecraft:rail"))
+    rig.console(String("setblock 4 -60 3 minecraft:sweet_berry_bush[age=3]"))
+    rig.console(String("setblock 4 -60 4 minecraft:sweet_berry_bush[age=3]"))
+    rig.console(String("summon minecraft:minecart 4.5 -60 2.0 \{Motion:[0.0d,0.0d,0.35d]\}"))
+    rig.console(String("ride Forager mount @e[type=minecraft:minecart,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick_n(8)
+    let player_hp = answer(mut rig, String("data get entity Forager Health"))
+    assert(not player_hp.ends_with(": 20.0f"), "player riding minecart through sweet berry bush took no damage: {player_hp}")
+    stopped(mut rig)
+    println("ok steered and cart berry bush")
+}
+
+// Fix 6: `handleMoveVehicle` calls `chunk_move`, sending `set_chunk_cache_center` without
+// waiting for a `MovePlayer` packet.
+fn move_vehicle_chunk_move(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-vehicle-chunk"), String("Driver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Driver"))
+    rig.console(String("tp Driver 0.5 -60 15.5 0 0"))
+    rig.console(String("summon minecraft:horse 0.5 -60 15.5 \{Tame:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Driver mount @e[type=minecraft:horse,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    // First MoveVehicle crosses into chunk z=1 (z=16.5); tick positions player at z=16.5;
+    // second MoveVehicle calls `chunk_move` and sends `set_chunk_cache_center`.
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 16.5, true))
+    rig.tick()
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 17.0, true))
+    rig.tick()
+    rig.clients[c].listening = false
+
+    var centered = false
+    for h in rig.clients[c].heard {
+        if h == "set_chunk_cache_center" {
+            centered = true
+        }
+    }
+    assert(centered, "MoveVehicle across chunk boundary never sent set_chunk_cache_center: {rig.clients[c].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok move vehicle chunk move")
+}
+
+// Fix 8: `box_free` checks `border_collides` so a player intersecting a world border is not
+// rubber-banded on "moved wrongly".
+fn border_collides_no_rollback(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-border-box"), String("Edger"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Edger"))
+    rig.console(String("worldborder center 0 0"))
+    rig.console(String("worldborder set 2"))
+    rig.console(String("tp Edger 0.9 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Player box at x=0.9 is [0.6, 1.2], intersecting border east=1.0. Stepping 0.4 east triggers
+    // `moved wrongly` (>0.0625), but `noCollision(player, oldAABB)` is false due to border_collides,
+    // so the server logs moved wrongly and does NOT rubber-band with `player_position`.
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, player_pos(1.3, -60.0, 0.5, true))
+    rig.tick()
+    rig.clients[c].listening = false
+
+    var rolled_back = false
+    for h in rig.clients[c].heard {
+        if h == "player_position" {
+            rolled_back = true
+        }
+    }
+    assert(not rolled_back, "player intersecting world border was rubber-banded: {rig.clients[c].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok border collides no rollback")
+}
+
+// Fix 10: Portal dimension change sends level event 1032 before `spectators_follow`.
+fn portal_spectators_after_sound(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m28-portal-spec"), String("Traveler"))
+    var rig = made
+    let w = rig.join(String("Watcher"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Traveler"))
+    rig.console(String("gamemode spectator Watcher"))
+    rig.console(String("tp Traveler 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Watcher 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.accept_pending(w)
+    rig.tick()
+    rig.console(String("spectate Traveler Watcher"))
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.clients[w].heard = List<String>()
+    rig.clients[w].listening = true
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.tick()
+    rig.tick()
+    rig.clients[c].listening = false
+    rig.clients[w].listening = false
+
+    var got_portal_sound = false
+    for h in rig.clients[c].heard {
+        if h == "level_event" {
+            got_portal_sound = true
+        }
+    }
+    var watcher_followed = false
+    for h in rig.clients[w].heard {
+        if h == "respawn" {
+            watcher_followed = true
+        }
+    }
+    assert(got_portal_sound, "traveler did not receive portal level_event 1032: {rig.clients[c].heard.join(" ")}")
+    assert(watcher_followed, "spectator did not follow traveler through end portal: {rig.clients[w].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok portal spectators after sound")
+}

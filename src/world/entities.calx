@@ -40,7 +40,7 @@ import server.log.{Entry}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
-import world.clip.{box_within_border, clip_collider, clip_including_border, widest_border}
+import world.clip.{border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
@@ -256,9 +256,14 @@ pub enum Steered {
     /// room, or into what it didn't meet before; how far across from where its client put it it
     /// ended, squared, which moved it wrongly past 0.0625, as vanilla logs with its root (CAL-1398).
     Refused((f64, f64, f64), f32, f32, f64)
-    /// Taken: from where to where, how far across from where its client put it it ended, squared,
-    /// as `Refused` has it, and whether its client has it floating, `clientVehicleIsFloating`.
+    /// Taken (boat): from where to where, how far across from where its client put it it ended,
+    /// squared, as `Refused` has it, and whether its client has it floating,
+    /// `clientVehicleIsFloating`.
     Taken((f64, f64, f64), (f64, f64, f64), f64, bool)
+    /// Taken (living mount): from where to where, how far across squared, and whether it rested on
+    /// something before the move (`verticalCollisionBelow`), awaiting `steered_land` after
+    /// `chunk_move` and known-movement update.
+    TakenLiving((f64, f64, f64), (f64, f64, f64), f64, bool)
 }
 
 /// Who uses a spear whose hits `stabs_along` finds (CAL-214): their ID, what they ride, what
@@ -6562,7 +6567,11 @@ impl Entities {
         // The boats, living shulkers and solid happy ghasts it collides with where it was and
         // where its client put it, `getEntityCollisions` by `canCollideWith` (CAL-948).
         let checks = self.boat_boxes_in(it, checked_area(it.living.body, to))
-        let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box)
+        let bordered = match blocks.collision_border() {
+            some(border) => border_collides(border, it.living.body.x, it.living.body.z, old_box),
+            none => false,
+        }
+        let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box) and not bordered
         let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
         if (wrong and room) or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz, checks) {
             snap_body(mut it.living, ox, oy, oz, yr, xr)
@@ -6573,16 +6582,50 @@ impl Entities {
         }
         snap_body(mut it.living, tx, ty, tz, yr, xr)
         let (cx, cy, cz) = (it.living.body.x, it.living.body.y, it.living.body.z)
-        it.living.client_landed(lf, f, m, t, blocks, cx - ox, cy - oy, cz - oz, ground, fast_lava, mut sounds)
-        let griefing = self.mob_griefing
-        self.tramples(mut it.living, griefing, false)
-        // A grown happy ghast is a flying vehicle, which never floats, `isFlyingVehicle` (CAL-384).
-        let flies = it.species == HAPPY_GHAST and not it.baby()
-        let floating = ty - ly >= -0.03125 and not rests and not allow_flight and not flies and not it.living.body.no_gravity and no_blocks_around(f, blocks, it.living.body.bounding_box())
         _ = self.keep_shown(id, mut it)
         self.all[i] = some(Entity.Mob(it))
         self.move_section(id, section_key(cx, cy, cz))
-        return Steered.Taken((ox, oy, oz), (cx, cy, cz), wx * wx + wz * wz, floating)
+        return Steered.TakenLiving((ox, oy, oz), (cx, cy, cz), wx * wx + wz * wz, rests)
+    }
+
+    /// The landing half of `handleMoveVehicle` for a player-steered living mount, run after
+    /// `chunk_move` and `handlePlayerKnownMovement`: `setOnGroundWithMovement`, `doCheckFallDamage`
+    /// (`client_landed`), farmland trample draws, `fall_hurt` (`causeFallDamage`'s hurt), and
+    /// `clientVehicleIsFloating`. Returns whether it floats and its position after landing.
+    pub fn steered_land<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, id: i32, delta: (f64, f64, f64), ground: bool, dy_last: f64, rests: bool, allow_flight: bool, fast_lava: bool, sounds: mut List<EntitySound>) -> (bool, (f64, f64, f64)) {
+        if not self.at.contains(id) {
+            return (false, (0.0, 0.0, 0.0))
+        }
+        let i = self.at[id]
+        let taken = self.all[i].take() else return (false, (0.0, 0.0, 0.0))
+        var it = match taken {
+            Entity.Mob(mob) => mob,
+            other => {
+                let b = body_of(other)
+                let pos = (b.x, b.y, b.z)
+                self.all[i] = some(other)
+                return (false, pos)
+            },
+        }
+        let (dx, dy, dz) = delta
+        it.living.client_landed(lf, f, m, t, blocks, dx, dy, dz, ground, fast_lava, mut sounds)
+        let griefing = self.mob_griefing
+        self.tramples(mut it.living, griefing, false)
+        it.game_time = self.game_time
+        it.hard = self.hard
+        it.difficulty = self.difficulty
+        it.level_random = self.level_random.take()
+        it.fall_hurt(lf, f, m, blocks, items, mut sounds)
+        self.level_random = it.level_random.take()
+        it.living.fell_on = none
+        // A grown happy ghast is a flying vehicle, which never floats, `isFlyingVehicle` (CAL-384).
+        let flies = it.species == HAPPY_GHAST and not it.baby()
+        let floating = dy_last >= -0.03125 and not rests and not allow_flight and not flies and not it.living.body.no_gravity and no_blocks_around(f, blocks, it.living.body.bounding_box())
+        _ = self.keep_shown(id, mut it)
+        let (cx, cy, cz) = (it.living.body.x, it.living.body.y, it.living.body.z)
+        self.all[i] = some(Entity.Mob(it))
+        self.move_section(id, section_key(cx, cy, cz))
+        return (floating, (cx, cy, cz))
     }
 
     // `snapTo` of the entity `id` to `at` as it looks, there last tick too, and what rides it
@@ -19325,7 +19368,11 @@ fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, b
     let (wx, wz) = (tx - it.body.x, tz - it.body.z)
     let wrong = wx * wx + wz * wz > 0.0625
     let mover = it.body.mover()
-    let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box)
+    let bordered = match blocks.collision_border() {
+        some(border) => border_collides(border, it.body.x, it.body.z, old_box),
+        none => false,
+    }
+    let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box) and not bordered
     let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
     if (wrong and room) or meets_new(f, m, blocks, it.body, old_box, tx, ty, tz, checks) {
         snap_plain(mut it.body, ox, oy, oz, yr, xr)
