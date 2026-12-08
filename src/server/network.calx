@@ -20663,8 +20663,9 @@ impl Network {
             let slots = self.container_slots(con)
             var current = stack_in(slots, n)
             if gone and not of_inventory(slots, n) {
+                let crafter_result = slots.kind == CRAFTER_MENU and n == slots.container.len() + 36
                 let per_part: usize = if parts_emptied.is_empty() { 0 } else { slots.container.len() / parts_emptied.len() }
-                let part: usize = if per_part == 0 { 0 } else { n / per_part }
+                let part: usize = if crafter_result { 0 } else if per_part == 0 { 0 } else { n / per_part }
                 if part >= parts_emptied.len() or not parts_emptied[part] {
                     continue
                 }
@@ -51562,6 +51563,7 @@ impl Network {
             self.put_entities(d, all)
             return
         }
+        let (kind, duration) = self.interact_animation(con, hand)
         let held = held_in(con, hand)
         let item = stack_item(held.copy())
         let who = player_id(con)
@@ -51633,7 +51635,67 @@ impl Network {
             if let seen = self.entity_looted(d, kid, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
+            self.send_level_events_with(d, mut con)
+            self.swing_and_reset(mut con, hand, kind, duration, false)
         }
+    }
+
+    // `Entity.interact` -> `shearOffAllLeashConnections` of another online player in `slot` of the
+    // level `d`, in `es`, by the player `con` with shears in `hand` (CAL-1420): inside the border
+    // and within reach, not as a spectator; each mob or boat within the 32 block cube about them
+    // that they lead let go, `dropAllLeashConnections`, its lead dropped and link ended, `SHEAR`
+    // posted at their position by `con`, `item.shears.snip` heard at their block's middle, shears
+    // worn by 1, `PLAYER_INTERACTED_WITH_ENTITY`, and `SUCCESS` swung for those who see `con`.
+    fn use_player(mut self, con: mut Connection, d: usize, es: own LevelEntities, slot: usize, hand: i32) {
+        let (target_dim, target_id, target_joined, tx, ty, tz, tb) = match self.connections[slot] {
+            some(c) => {
+                let t_pose = c.player.entity_data.number(POSE_ID)
+                let box = scaled_pose_box(t_pose, c.player.scale, c.player.x, c.player.y, c.player.z)
+                (c.player.dim, c.player.entity_id, c.player.joined, c.player.x, c.player.y, c.player.z, box)
+            },
+            none => {
+                self.put_entities(d, es)
+                return
+            },
+        }
+        if target_dim != d {
+            self.put_entities(d, es)
+            return
+        }
+        let bx = f64(i32.saturate(tx.floor()))
+        let bz = f64(i32.saturate(tz.floor()))
+        let pose = con.player.entity_data.number(POSE_ID)
+        let near = entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, tb, 3.0)
+        if not self.world.dims[d].border.within(bx, bz) or not near or con.player.mode == GameType.Spectator {
+            self.put_entities(d, es)
+            return
+        }
+        let (kind, duration) = self.interact_animation(con, hand)
+        let held = held_in(con, hand)
+        if stack_item(held.copy()) != "minecraft:shears" {
+            self.put_entities(d, es)
+            return
+        }
+        var all = es
+        var steps = List<LeashStep>()
+        for other in all.list.leashed_to(target_id, true, target_joined, leash_area(tb)) {
+            if let at = all.list.tether_untie(other) {
+                steps.push(LeashStep { source: other, dest: 0, drop: some(at) })
+            }
+        }
+        self.put_entities(d, all)
+        if steps.is_empty() {
+            return
+        }
+        self.send_leash_steps(d, steps, mut con)
+        self.post_by_player_at(con, "minecraft:shear", (tx, ty, tz))
+        self.play_item_sound(d, EntitySound { sound: String("item.shears.snip"), x: tx.floor() + 0.5, y: ty.floor() + 0.5, z: tz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
+        self.send_level_events_with(d, mut con)
+        self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
+        if let seen = self.entity_looted(d, target_id, con) {
+            self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
+        }
+        self.swing_and_reset(mut con, hand, kind, duration, false)
     }
 
     // `BlockAttachedEntity.hurtServer` or `push` of the knot `knot` of the level `d`, in `es`, as a
@@ -59815,6 +59877,7 @@ impl Network {
             self.start_using(mut con, hand, 200)
         }
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
+        self.quiet_use = true
         return true
     }
 
@@ -60562,6 +60625,7 @@ impl Network {
             return false
         }
         con.player.stats.award(String("minecraft:used"), item, 1)
+        self.quiet_use = true
         return true
     }
 
@@ -61001,6 +61065,7 @@ impl Network {
         let dimension = self.world.dims[d].id.to_string()
         self.world.maps.set(id, MapData.fresh(con.player.x.floor(), con.player.z.floor(), 0, true, false, dimension))
         let map = filled_map(id)
+        self.use_swung = true
         if left == none {
             set_held(mut con, hand, some(map))
             self.after_use(mut con, hand, held)
@@ -69242,16 +69307,17 @@ impl Network {
             }
             if let hanging = es.list.lend_hanging(p.entity_id) {
                 // A cushion sat on swings their arm for them too, `SUCCESS_SERVER` (CAL-469); a
-                // frame's use, `SUCCESS`, leaves it to their client.
+                // frame's use, `SUCCESS`, swings for those who see them and resets attack strength
+                // (CAL-1420).
                 let (kind, duration) = self.interact_animation(con, hand)
                 let cushion = hanging.is_cushion()
                 self.server_swing = false
                 self.use_hanging(mut con, d, es, hanging, hand)
-                if cushion and self.server_swing {
-                    // Its sit heard first, as `Cushion.interact` plays it before the swing.
+                if self.server_swing {
+                    // What the use heard is sent first, before the swing.
                     let here = con.player.dim
                     self.send_level_events_with(here, mut con)
-                    self.swing_and_reset(mut con, hand, kind, duration, true)
+                    self.swing_and_reset(mut con, hand, kind, duration, cushion)
                 }
                 self.server_swing = false
                 return true
@@ -69271,6 +69337,10 @@ impl Network {
             }
             if es.list.prop_kind(p.entity_id) == some(INTERACTION) {
                 self.use_interaction(mut con, d, es, p.entity_id, hand)
+                return true
+            }
+            if let slot = self.slot_of_entity(p.entity_id) {
+                self.use_player(mut con, d, es, slot, hand)
                 return true
             }
             self.put_entities(d, es)
@@ -93726,6 +93796,7 @@ impl Network {
         if not self.place_block_item(mut con, hand, held.copy(), placement) {
             return
         }
+        self.use_swung = true
         // `ItemStack.use`'s, as it's used at once (CAL-495).
         self.after_use(mut con, hand, held)
         let after = match held_in(con, hand) {
