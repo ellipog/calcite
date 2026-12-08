@@ -244,12 +244,12 @@ impl Lattice {
             }
             return
         }
-        // Small stack-allocated 3D path for `ny <= 64` (covers all 4x8 terrain corner grids,
-        // `ny = 2..49`, with only ~1 KB stack footprint and zero heap allocations).
-        if ny <= 64 and nx <= 16 {
-            var cells: [i32; 64] = [0; 64]
-            var steps: [f32; 64] = [0.0f32; 64]
-            var fractions: [f32; 64] = [0.0f32; 64]
+        // Stack-allocated 3D path for `ny <= 384` (covers both 4x8 terrain corner grids `ny <= 49`
+        // and block-resolution 4xYx4 cave/biome tiles `ny <= 384` with zero heap allocations).
+        if ny <= 384 and nx <= 16 {
+            var cells: [i32; 384] = [0; 384]
+            var steps: [f32; 384] = [0.0f32; 384]
+            var fractions: [f32; 384] = [0.0f32; 384]
             for iy in 0..ny {
                 let original = f64(v.block_y(i32.wrap(iy))) * y_scale
                 let y = wrap(original) + self.y
@@ -259,8 +259,8 @@ impl Lattice {
                 steps[iy] = smoothstep(f32.nearest(exact))
                 fractions[iy] = if smeared { f32.nearest(exact - fudge_y(fudge, original, exact)) } else { f32.nearest(exact) }
             }
-            var run_start: [u8; 64] = [0u8; 64]
-            var run_end: [u8; 64] = [0u8; 64]
+            var run_start: [u16; 384] = [0u16; 384]
+            var run_end: [u16; 384] = [0u16; 384]
             var nruns: usize = 0
             var r_iy: usize = 0
             while r_iy < ny {
@@ -269,8 +269,8 @@ impl Lattice {
                 while end < ny and cells[end] == fy {
                     end += 1
                 }
-                run_start[nruns] = u8.wrap(r_iy)
-                run_end[nruns] = u8.wrap(end)
+                run_start[nruns] = u16.wrap(r_iy)
+                run_end[nruns] = u16.wrap(end)
                 nruns += 1
                 r_iy = end
             }
@@ -291,12 +291,12 @@ impl Lattice {
             unsafe {
                 let bp_base = buffer.as_mut_ptr()
                 let mp_base = mask.as_ptr()
-                if nruns == ny and nx * ny <= 512 {
-                    // Hoist all `nx * ny` XY-permutes out of the Z loop (5x fewer permutes for 5xNy x5 grids).
-                    var xy00_t: [u8; 512] = [0u8; 512]
-                    var xy01_t: [u8; 512] = [0u8; 512]
-                    var xy10_t: [u8; 512] = [0u8; 512]
-                    var xy11_t: [u8; 512] = [0u8; 512]
+                if nruns == ny and nx * ny <= 1024 {
+                    // Hoist all `nx * ny` XY-permutes out of the Z loop (4-5x fewer permutes).
+                    var xy00_t: [u8; 1024] = [0u8; 1024]
+                    var xy01_t: [u8; 1024] = [0u8; 1024]
+                    var xy10_t: [u8; 1024] = [0u8; 1024]
+                    var xy11_t: [u8; 1024] = [0u8; 1024]
                     for ix in 0..nx {
                         let x0 = x_p0[ix]
                         let x1 = x_p1[ix]
@@ -519,6 +519,116 @@ impl Lattice {
                                 )
                                 let q = bp.add(iy)
                                 q.write(q.read() + amplitude * value)
+                            }
+                            index += ny
+                        }
+                    }
+                    return
+                }
+                if nx * nruns <= 1024 {
+                    // Hoist all `nx * nruns` XY-permutes out of the Z loop and precompute 16-entry
+                    // `dot_xz` tables per `(iz, ix)` so each constant-Y run runs vectorizable `lerp3`.
+                    var xy00_r: [u8; 1024] = [0u8; 1024]
+                    var xy01_r: [u8; 1024] = [0u8; 1024]
+                    var xy10_r: [u8; 1024] = [0u8; 1024]
+                    var xy11_r: [u8; 1024] = [0u8; 1024]
+                    for ix in 0..nx {
+                        let x0 = x_p0[ix]
+                        let x1 = x_p1[ix]
+                        let xbase = ix * nruns
+                        for r in 0..nruns {
+                            let fy = cells[usize(run_start[r])]
+                            xy00_r[xbase + r] = u8.wrap(self.permute(x0 + fy))
+                            xy01_r[xbase + r] = u8.wrap(self.permute(x0 + fy + 1))
+                            xy10_r[xbase + r] = u8.wrap(self.permute(x1 + fy))
+                            xy11_r[xbase + r] = u8.wrap(self.permute(x1 + fy + 1))
+                        }
+                    }
+                    var d00: [f32; 16] = [0.0f32; 16]
+                    var d10: [f32; 16] = [0.0f32; 16]
+                    var d01: [f32; 16] = [0.0f32; 16]
+                    var d11: [f32; 16] = [0.0f32; 16]
+                    for iz in 0..v.size_z {
+                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let fz = floor(z)
+                        let rz = f32.nearest(z - f64(fz))
+                        let rz1 = rz - 1.0f32
+                        let az = smoothstep(rz)
+                        for ix in 0..nx {
+                            let rx = x_rx[ix]
+                            let rx1 = rx - 1.0f32
+                            let ax = x_ax[ix]
+                            for g in 0..16usize {
+                                let gx = GRAD_X[g]
+                                let gz = GRAD_Z[g]
+                                d00[g] = gx * rx + gz * rz
+                                d10[g] = gx * rx1 + gz * rz
+                                d01[g] = gx * rx + gz * rz1
+                                d11[g] = gx * rx1 + gz * rz1
+                            }
+                            let xbase = ix * nruns
+                            let bp = bp_base.add(index)
+                            for r in 0..nruns {
+                                let iy = usize(run_start[r])
+                                let end = usize(run_end[r])
+                                if masked {
+                                    var wanted = false
+                                    for k in iy..end {
+                                        if mp_base.add(index + k).read() != 0u8 {
+                                            wanted = true
+                                            break
+                                        }
+                                    }
+                                    if not wanted {
+                                        continue
+                                    }
+                                }
+                                let m = xbase + r
+                                let xy00 = i32(xy00_r[m])
+                                let xy01 = i32(xy01_r[m])
+                                let xy10 = i32(xy10_r[m])
+                                let xy11 = i32(xy11_r[m])
+                                let g000 = self.grad(xy00 + fz)
+                                let g100 = self.grad(xy10 + fz)
+                                let g010 = self.grad(xy01 + fz)
+                                let g110 = self.grad(xy11 + fz)
+                                let g001 = self.grad(xy00 + fz + 1)
+                                let g101 = self.grad(xy10 + fz + 1)
+                                let g011 = self.grad(xy01 + fz + 1)
+                                let g111 = self.grad(xy11 + fz + 1)
+                                let d000 = d00[g000]
+                                let d100 = d10[g100]
+                                let d010 = d00[g010]
+                                let d110 = d10[g110]
+                                let d001 = d01[g001]
+                                let d101 = d11[g101]
+                                let d011 = d01[g011]
+                                let d111 = d11[g111]
+                                let y000 = GRAD_Y[g000]
+                                let y100 = GRAD_Y[g100]
+                                let y010 = GRAD_Y[g010]
+                                let y110 = GRAD_Y[g110]
+                                let y001 = GRAD_Y[g001]
+                                let y101 = GRAD_Y[g101]
+                                let y011 = GRAD_Y[g011]
+                                let y111 = GRAD_Y[g111]
+                                for k in iy..end {
+                                    let ry = fractions[k]
+                                    let ry1 = ry - 1.0f32
+                                    let value = lerp3(
+                                        ax, steps[k], az,
+                                        d000 + y000 * ry,
+                                        d100 + y100 * ry,
+                                        d010 + y010 * ry1,
+                                        d110 + y110 * ry1,
+                                        d001 + y001 * ry,
+                                        d101 + y101 * ry,
+                                        d011 + y011 * ry1,
+                                        d111 + y111 * ry1,
+                                    )
+                                    let q = bp.add(k)
+                                    q.write(q.read() + amplitude * value)
+                                }
                             }
                             index += ny
                         }
