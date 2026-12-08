@@ -100,6 +100,10 @@ fn port3() -> u16 {
     return server_port() + 4
 }
 
+fn port4() -> u16 {
+    return server_port() + 8
+}
+
 // The management server's secret: 40 letters and digits.
 const SECRET: str = "calcitehotrestartcheck0123456789abcdefgh"
 
@@ -1753,7 +1757,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only the crash guard's phases, `crash`.
+    /// Only the crash guard's phases, `crash`, or multi-hop restarts, `hops`.
     only: String?
 }
 
@@ -1840,8 +1844,13 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
+    if args.only == some(String("hops")) {
+        multi_hop_server(program, discovery, dir)
+        return
+    }
     if args.only != some(String("crash")) {
         main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
+        multi_hop_server(program.copy(), discovery.copy(), dir.copy())
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
     }
@@ -2491,12 +2500,161 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     let total = counted[(counted.find("total: entities ") ?? 0) + 16..].trim()
     println("entities: no UUID added twice across the restarts, and the world saves {total}")
 
+    if not reports(world.copy()).is_empty() or c.count("The server crashed") != 0 {
+        c.abort("hot restarts under the supervisor wrote crash reports: {reports(world.copy()).join(", ")}")
+    }
     c.enter(String("stop"))
     let ended = c.server.wait()
     if not ended.status.success() {
         die("hot_restart: the process the check started ended with {ended.status}")
     }
     println("stop: the process the check started ({started}) ended with status 0")
+}
+
+// Line index of the first line at or after `from` holding `text`, or `lines.len()`.
+fn first_line_since(lines: List<String>, from: usize, text: str) -> usize {
+    for i in from..lines.len() {
+        if lines[i].contains(text) {
+            return i
+        }
+    }
+    return lines.len()
+}
+
+// Consecutive multi-hop hot restarts and a queued second SIGUSR2 during the 3-second probation
+// window, in both holder mode (`crash-guard=false`) and supervisor mode (`crash-guard=true`,
+// default `crash-loop-limit=3`) (GitHub #16, CAL-1425, CAL-1427).
+fn multi_hop_server(program: String, discovery: String, dir: String) {
+    // 1. Holder mode (`crash-guard=false`): 3 consecutive restarts + queued SIGUSR2 during
+    //    probation. The waiter on the first PID must stay alive across every hop and exit 0 on
+    //    `stop`.
+    let holder_world = path.join(dir.copy(), "world-hops-holder")
+    prepare(holder_world.copy(), Props { port: port4() })
+    calcite_properties(holder_world.copy(), 10, "crash-guard=false\n")
+    var h = Check { net: Net.new()!, slow_net: Net.new()!, port: port4(), server: start_server(program.copy(), holder_world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    h.expect("Done (")
+    let kira = h.connect("Kira", false)
+    h.expect("Kira joined the game")
+    h.pump(1500)
+    h.all_in("as she joined holder server")
+    for hop in 1..4 {
+        let from = h.lines.len()
+        h.enter(String("restart"))
+        h.expect_since(from, "Took over 1 players")
+        h.expect_since(from, "is running, so this one lets go")
+        h.pump(1000)
+        if h.server.ended() {
+            h.abort("holder waiter exited during hop {hop}")
+        }
+        h.all_in("after holder hop")
+        if h.players[kira].logins.len() != 1 {
+            h.abort("Kira was logged in {h.players[kira].logins.len()} times across holder hop {hop}")
+        }
+        if h.count("RESTART FAILED") != 0 or h.count("Stopping server") != 0 {
+            h.abort("holder hop {hop} failed or stopped the server")
+        }
+    }
+    // Queued second SIGUSR2 1.5s into the 3s probation window (CAL-1427).
+    let q_from = h.lines.len()
+    if let err(e) = h.server.signal(usr2()) {
+        h.abort("couldn't send holder SIGUSR2 #1: {e}")
+    }
+    h.expect_since(q_from, "Took over 1 players")
+    h.pump(1500)
+    if let err(e) = h.server.signal(usr2()) {
+        h.abort("couldn't send holder queued SIGUSR2 #2: {e}")
+    }
+    h.expect_since(q_from, "is running, so this one lets go")
+    let q2_from = first_line_since(h.lines, q_from, "is running, so this one lets go") + 1
+    h.expect_since(q2_from, "Restarting into")
+    h.expect_since(q2_from, "Took over 1 players")
+    h.expect_since(q2_from, "is running, so this one lets go")
+    h.pump(1000)
+    if h.server.ended() {
+        h.abort(String("holder waiter exited after queued SIGUSR2"))
+    }
+    h.all_in("after queued SIGUSR2 in holder mode")
+    if h.players[kira].logins.len() != 1 {
+        h.abort("Kira was logged in {h.players[kira].logins.len()} times across queued SIGUSR2")
+    }
+    if h.count("RESTART FAILED") != 0 or h.count("Stopping server") != 0 {
+        h.abort(String("queued SIGUSR2 in holder mode failed or stopped the server"))
+    }
+    h.enter(String("stop"))
+    let h_ended = h.server.wait()
+    if not h_ended.status.success() {
+        die("hot_restart: holder multi-hop waiter ended with {h_ended.status}")
+    }
+    println("hops, holder: 3 consecutive restarts and a queued SIGUSR2 during probation kept Kira connected and the holder alive, then `stop` exited 0")
+
+    // 2. Supervisor mode (`crash-guard=true`, default `crash-loop-limit=3`): 3 consecutive
+    //    restarts + queued SIGUSR2 during probation (5 hops total). Zero crash reports, zero
+    //    `Stopping server` on the new process, and the crash-loop guard must not trip.
+    let sup_world = path.join(dir.copy(), "world-hops-supervisor")
+    prepare(sup_world.copy(), Props { port: port4() })
+    var s = Check { net: Net.new()!, slow_net: Net.new()!, port: port4(), server: start_server(program.copy(), sup_world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    s.expect("Done (")
+    let liam = s.connect("Liam", false)
+    s.expect("Liam joined the game")
+    s.pump(1500)
+    s.all_in("as he joined supervised server")
+    for hop in 1..4 {
+        let from = s.lines.len()
+        s.enter(String("restart"))
+        s.expect_since(from, "Took over 1 players")
+        s.expect_since(from, "is running, so this one lets go")
+        s.pump(1000)
+        if s.server.ended() {
+            s.abort("supervisor exited during hop {hop}")
+        }
+        s.all_in("after supervisor hop")
+        if s.players[liam].logins.len() != 1 {
+            s.abort("Liam was logged in {s.players[liam].logins.len()} times across supervisor hop {hop}")
+        }
+        if s.count("Stopping server") != 0 or s.count("The server crashed") != 0 or s.count("RESTART FAILED") != 0 {
+            s.abort("supervisor hop {hop} stopped or counted a crash")
+        }
+        if not reports(sup_world.copy()).is_empty() {
+            s.abort("supervisor hop {hop} wrote crash reports: {reports(sup_world.copy()).join(", ")}")
+        }
+    }
+    let sq_from = s.lines.len()
+    if let err(e) = s.server.signal(usr2()) {
+        s.abort("couldn't send supervisor SIGUSR2 #1: {e}")
+    }
+    s.expect_since(sq_from, "Took over 1 players")
+    s.pump(1500)
+    if let err(e) = s.server.signal(usr2()) {
+        s.abort("couldn't send supervisor queued SIGUSR2 #2: {e}")
+    }
+    s.expect_since(sq_from, "is running, so this one lets go")
+    let sq2_from = first_line_since(s.lines, sq_from, "is running, so this one lets go") + 1
+    s.expect_since(sq2_from, "Restarting into")
+    s.expect_since(sq2_from, "Took over 1 players")
+    s.expect_since(sq2_from, "is running, so this one lets go")
+    s.pump(1000)
+    if s.server.ended() {
+        s.abort(String("supervisor exited after queued SIGUSR2"))
+    }
+    s.all_in("after queued SIGUSR2 in supervisor mode")
+    if s.players[liam].logins.len() != 1 {
+        s.abort("Liam was logged in {s.players[liam].logins.len()} times across supervisor queued SIGUSR2")
+    }
+    if s.count("Stopping server") != 0 or s.count("The server crashed") != 0 or s.count("RESTART FAILED") != 0 {
+        s.abort(String("supervisor queued SIGUSR2 stopped or counted a crash"))
+    }
+    if not reports(sup_world.copy()).is_empty() {
+        s.abort("supervisor multi-hop wrote crash reports: {reports(sup_world.copy()).join(", ")}")
+    }
+    s.enter(String("stop"))
+    let s_ended = s.server.wait()
+    if not s_ended.status.success() {
+        die("hot_restart: supervisor multi-hop ended with {s_ended.status}")
+    }
+    if not reports(sup_world.copy()).is_empty() {
+        die("hot_restart: supervisor multi-hop wrote crash reports on stop: {reports(sup_world.copy()).join(", ")}")
+    }
+    println("hops, supervisor: 5 consecutive restarts (including queued SIGUSR2) kept Liam connected with 0 crash reports and no crash-loop trip, then `stop` exited 0")
 }
 
 // A server whose new processes fail after they took over: after `go` it runs on and the player

@@ -14,8 +14,12 @@ import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
-import server.handoff.{FORMAT, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring}
+import server.handoff.{FORMAT, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
+import server.restart.{Restarter}
+import std.c.{CLibrary}
 import std.crypto.{RsaKey, random_bytes}
+import std.env.{os}
+import std.net.{Event, Net}
 import std.signal.{Signal}
 import world.cooldowns.{ItemCooldowns}
 import world.digging.{Digging}
@@ -247,6 +251,86 @@ fn holder() {
     check(String.from_utf8(exit_line(3)) ?? String(), "exit 3\n", "the exit line")
 }
 
+// Closing one descriptor of a shared holder/supervisor socketpair (with `net.socket` marking it
+// shared and `net.close(c, 0)`) must not `shutdown(SHUT_WR)` the shared socket, so the holder keeps
+// receiving from the new process; and once the holder closes its end, `Restarter.takes` queues
+// `Signal.Terminate` and clears the closed fd so it isn't reused (CAL-1425, CAL-1427).
+fn shared_holder_close() {
+    if os() == "windows" {
+        return
+    }
+    let libc_name = if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = unsafe { CLibrary.open(String(libc_name)) }!
+    let dup_fn = unsafe { lib.symbol(String("dup")).to_fn<extern "C" fn(i32) -> i32>() }
+
+    // 1. Shared holder socketpair: old process adopts server_fd, shares it with new process (dup'd
+    //    fd on the same kernel socket), marks shared via `net.socket`, and closes with linger 0.
+    let holder_net = Net.new()!
+    let (holder_conn, server_fd) = holder_net.pair()!
+    let new_fd = i64(unsafe { dup_fn(i32.wrap(server_fd)) })
+    if new_fd < 0 {
+        panic("dup(server_fd) failed")
+    }
+    let old_net = Net.new()!
+    let old_conn = old_net.adopt(server_fd)!
+    let shared_fd = old_net.socket(old_conn) ?? -1
+    check("{shared_fd == server_fd}", "true", "shared holder socket fd")
+    let new_net = Net.new()!
+    let new_conn = new_net.adopt(new_fd)!
+
+    old_net.close(old_conn, 0)
+    var events = List<Event>()
+    holder_net.poll(50, mut events)
+    for e in events {
+        if e == Event.Closed(holder_conn) {
+            panic("closing old process's shared holder descriptor shut down the holder's socket")
+        }
+    }
+
+    // Both directions still work between holder and new process.
+    holder_net.write(holder_conn, signal_line(Signal.User2))
+    holder_net.flush()
+    new_net.poll(100, mut events)
+    var from_holder = List<u8>()
+    _ = new_net.read(new_conn, mut from_holder)
+    let sigs = holder_signals(mut from_holder)
+    check("{sigs.len()} {sigs[0] == Signal.User2}", "1 true", "signal delivered to new process after old closed")
+
+    new_net.write(new_conn, exit_line(0))
+    new_net.flush()
+    holder_net.poll(100, mut events)
+    var from_new = List<u8>()
+    _ = holder_net.read(holder_conn, mut from_new)
+    check(String.from_utf8(from_new) ?? String(), "exit 0\n", "exit line delivered from new process")
+
+    old_net.free()
+    new_net.free()
+    holder_net.free()
+
+    // 2. When the holder closes its end, `Restarter.takes` queues `Signal.Terminate` and clears the
+    //    stale fd so `watch_holder` does not try to re-adopt a closed descriptor.
+    let hnet = Net.new()!
+    let (hconn, sfd) = hnet.pair()!
+    let snet = Net.new()!
+    var r = Restarter.new(String("/bin/true"), [], sfd)
+    r.watch_holder(snet)
+    hnet.close(hconn, 0)
+    var sevs = List<Event>()
+    snet.poll(100, mut sevs)
+    var took_closed = false
+    for e in sevs {
+        if r.takes(snet, e) {
+            took_closed = true
+        }
+    }
+    let after = r.take_signals()
+    check("{took_closed} {after.len()} {after[0] == Signal.Terminate}", "true 1 true", "holder close triggers Terminate")
+    // Re-calling watch_holder after close must be a no-op (stale fd cleared to -1).
+    r.watch_holder(snet)
+    snet.free()
+    hnet.free()
+}
+
 pub fn main() {
     blob()
     streams()
@@ -254,5 +338,6 @@ pub fn main() {
     chunks()
     contract()
     holder()
+    shared_holder_close()
     println("ok")
 }
