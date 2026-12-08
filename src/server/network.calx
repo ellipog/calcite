@@ -81,7 +81,7 @@ import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
-import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
+import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.management.{Job, ToManagement}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
@@ -6467,16 +6467,46 @@ impl Network {
     // they're silent, and the player who started one each time another tenth of it is done.
     // One that's done says so, and goes.
     fn pregen_tick(mut self, now: u64) {
+        self.pregen_step(now, false)
+    }
+
+    // Refills active pregen tasks between ticks when chunk/light work finishes on an idle
+    // non-recording, non-replaying server with a real generator, so high-core worker pools
+    // stay saturated instead of waiting on the 20 Hz tick boundary.
+    fn pregen_refill(mut self, now: u64) {
+        if self.pregens.is_empty() or self.halted or self.link.replaying() or self.link.recording() or self.players_online() > 0 {
+            return
+        }
+        self.pregen_step(now, true)
+    }
+
+    fn pregen_step(mut self, now: u64, between_ticks: bool) {
         if self.pregens.is_empty() {
             return
         }
+        let idle_fast = not self.link.replaying() and not self.link.recording() and self.players_online() == 0
         var i: usize = 0
         while i < self.pregens.len() {
             let d = self.pregens[i].dim
+            let gw = self.levels[d].gen_worker_count()
+            let fast = idle_fast and gw > 0
+            if between_ticks and not fast {
+                i += 1
+                continue
+            }
             var run = self.pregens.remove(i)
             let give_way = self.levels[d].players_loading()
-            run.task.step(mut self.levels[d], now, give_way)
+            if fast and not give_way {
+                let max_held = (gw * 64).max(MOST_HELD).min(4096)
+                let max_started = (gw * 64).max(MOST_STARTED_A_TICK).min(2048)
+                run.task.step_with(mut self.levels[d], now, false, max_held, max_started)
+            } else {
+                run.task.step(mut self.levels[d], now, give_way)
+            }
             self.levels[d].pump()
+            if fast and not give_way {
+                self.levels[d].tick_unload()
+            }
             if run.task.finished() {
                 let line = run.done_line()
                 self.logs.push(Entry.info(line.copy()))
@@ -7199,6 +7229,7 @@ impl Network {
                 self.entities_read()
                 self.light_done()
                 self.saves_done()
+                self.pregen_refill(now)
                 self.flush()
                 return false
             },

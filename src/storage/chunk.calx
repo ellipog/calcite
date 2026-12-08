@@ -32,6 +32,98 @@ pub fn heightmap_names() -> List<String> {
     return ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
 }
 
+/// Per-worker cache of pre-serialized NBT payload bytes for block state and biome palette entries,
+/// eliminating repeated `JavaHashMap` allocations when saving chunks.
+pub struct SaveCache {
+    state_tag: List<u8> = List<u8>()
+    state_off: List<u32> = List<u32>()
+    state_len: List<u32> = List<u32>()
+    state_arena: List<u8> = List<u8>()
+    biome_tag: List<u8> = List<u8>()
+    biome_off: List<u32> = List<u32>()
+    biome_len: List<u32> = List<u32>()
+    biome_arena: List<u8> = List<u8>()
+    payload: List<u8>? = none
+}
+
+impl SaveCache {
+    pub fn new() -> SaveCache {
+        var payload = List<u8>()
+        payload.reserve(65536)
+        return SaveCache { payload: some(payload) }
+    }
+
+    pub fn take_payload(mut self) -> List<u8> {
+        if let p = self.payload.take() {
+            var buf = p
+            buf.clear()
+            return buf
+        }
+        var buf = List<u8>()
+        buf.reserve(65536)
+        return buf
+    }
+
+    pub fn put_payload(mut self, buf: own List<u8>) {
+        self.payload = some(buf)
+    }
+
+    fn ensure_state(mut self, format: ChunkFormat, v: u32) -> u8 {
+        let vi = usize(v)
+        if vi >= self.state_tag.len() {
+            let need = vi + 1
+            let cap = if need < usize(STATE_COUNT) { usize(STATE_COUNT) } else { need }
+            self.state_tag.reserve(cap - self.state_tag.len())
+            self.state_off.reserve(cap - self.state_off.len())
+            self.state_len.reserve(cap - self.state_len.len())
+            while self.state_tag.len() < cap {
+                self.state_tag.push(0u8)
+                self.state_off.push(0u32)
+                self.state_len.push(0u32)
+            }
+        }
+        let existing = self.state_tag[vi]
+        if existing != 0u8 {
+            return existing
+        }
+        let tag = format.states.encode(v)
+        let id = tag.id()
+        let off = self.state_arena.len()
+        tag.write_payload(mut self.state_arena)
+        self.state_off[vi] = u32.wrap(off)
+        self.state_len[vi] = u32.wrap(self.state_arena.len() - off)
+        self.state_tag[vi] = id
+        return id
+    }
+
+    fn ensure_biome(mut self, format: ChunkFormat, v: u32) -> u8 {
+        let vi = usize(v)
+        if vi >= self.biome_tag.len() {
+            let cap = (vi + 1).max(256)
+            self.biome_tag.reserve(cap - self.biome_tag.len())
+            self.biome_off.reserve(cap - self.biome_off.len())
+            self.biome_len.reserve(cap - self.biome_len.len())
+            while self.biome_tag.len() < cap {
+                self.biome_tag.push(0u8)
+                self.biome_off.push(0u32)
+                self.biome_len.push(0u32)
+            }
+        }
+        let existing = self.biome_tag[vi]
+        if existing != 0u8 {
+            return existing
+        }
+        let tag = format.biomes.encode(v)
+        let id = tag.id()
+        let off = self.biome_arena.len()
+        tag.write_payload(mut self.biome_arena)
+        self.biome_off[vi] = u32.wrap(off)
+        self.biome_len[vi] = u32.wrap(self.biome_arena.len() - off)
+        self.biome_tag[vi] = id
+        return id
+    }
+}
+
 /// What reading or writing a chunk throws in vanilla: the exception, by its class's simple name,
 /// and its message.
 pub struct ChunkError {
@@ -1350,6 +1442,13 @@ impl ChunkData {
     /// whichever entries it has, and each order is one order with the absent entries left out. A
     /// section's biomes with a value past their palette fail it before a byte is written.
     pub fn write_bytes(own self, format: ChunkFormat, out: mut List<u8>) ! ChunkError {
+        var cache = SaveCache()
+        try self.write_bytes_cached(format, mut out, mut cache)
+    }
+
+    /// Like `write_bytes`, reusing a per-worker `SaveCache` of serialized block state and biome
+    /// palette entry bytes to avoid repeated `JavaHashMap` allocations.
+    pub fn write_bytes_cached(own self, format: ChunkFormat, out: mut List<u8>, cache: mut SaveCache) ! ChunkError {
         var me = self
         for i in 0..me.sections.len() {
             if me.sections[i].biomes != none {
@@ -1397,13 +1496,13 @@ impl ChunkData {
                 continue
             }
             if let blocks = me.sections[i].blocks.take() {
-                put_container(mut out, format, true, "block_states", blocks.pack())
+                put_container_cached(mut out, format, true, "block_states", blocks.pack(), mut cache)
             }
             if let bytes = me.sections[i].sky_light.take() {
                 put_byte_array_entry(mut out, "SkyLight", bytes)
             }
             if let biomes = me.sections[i].biomes.take() {
-                put_container(mut out, format, false, "biomes", biomes.pack())
+                put_container_cached(mut out, format, false, "biomes", biomes.pack(), mut cache)
             }
             if let bytes = me.sections[i].block_light.take() {
                 put_byte_array_entry(mut out, "BlockLight", bytes)
@@ -1724,19 +1823,86 @@ fn saves_something(s: SectionData) -> bool {
     return s.blocks != none or s.biomes != none or s.block_light != none or s.sky_light != none
 }
 
+fn append_bytes(out: mut List<u8>, src: List<u8>, off: usize, n: usize) {
+    let cur = out.len()
+    out.reserve(n)
+    unsafe {
+        out.set_len(cur + n)
+        let sp = src.as_ptr().add(off)
+        let dp = out.as_mut_ptr().add(cur)
+        for i in 0..n {
+            dp.add(i).write(sp.add(i).read())
+        }
+    }
+}
+
 // `container_tag`'s compound as an entry of `write_bytes`: `data`, then `palette`, the order
-// Java's `HashMap` keeps them in.
-fn put_container(out: mut List<u8>, format: ChunkFormat, blocks: bool, name: str, packed: own Packed) {
+// Java's `HashMap` keeps them in, using `SaveCache` to avoid per-entry `JavaHashMap` copies.
+fn put_container_cached(out: mut List<u8>, format: ChunkFormat, blocks: bool, name: str, packed: own Packed, cache: mut SaveCache) {
     var p = packed
     put_key(mut out, 10, name)
     if let longs = p.data.take() {
         put_long_array_entry(mut out, "data", longs)
     }
-    var palette = List<Tag>()
-    for v in p.palette {
-        palette.push(if blocks { format.states.encode(v) } else { format.biomes.encode(v) })
+    put_key(mut out, 9, "palette")
+    let n = p.palette.len()
+    if n == 0 {
+        put_list_head(mut out, 0, 0)
+        put_end(mut out)
+        return
     }
-    put_entry(mut out, "palette", Tag.List(palette))
+    var kind: u8 = 0u8
+    if blocks {
+        for i in 0..n {
+            let id = cache.ensure_state(format, p.palette[i])
+            if kind == 0u8 {
+                kind = id
+            } else if kind != id {
+                kind = 10u8
+            }
+        }
+        put_list_head(mut out, kind, n)
+        for i in 0..n {
+            let vi = usize(p.palette[i])
+            let id = cache.state_tag[vi]
+            let off = usize(cache.state_off[vi])
+            let len = usize(cache.state_len[vi])
+            if kind == 10u8 and id != 10u8 {
+                out.push(id)
+                out.push(0u8)
+                out.push(0u8)
+                append_bytes(mut out, cache.state_arena, off, len)
+                out.push(0u8)
+            } else {
+                append_bytes(mut out, cache.state_arena, off, len)
+            }
+        }
+    } else {
+        for i in 0..n {
+            let id = cache.ensure_biome(format, p.palette[i])
+            if kind == 0u8 {
+                kind = id
+            } else if kind != id {
+                kind = 10u8
+            }
+        }
+        put_list_head(mut out, kind, n)
+        for i in 0..n {
+            let vi = usize(p.palette[i])
+            let id = cache.biome_tag[vi]
+            let off = usize(cache.biome_off[vi])
+            let len = usize(cache.biome_len[vi])
+            if kind == 10u8 and id != 10u8 {
+                out.push(id)
+                out.push(0u8)
+                out.push(0u8)
+                append_bytes(mut out, cache.biome_arena, off, len)
+                out.push(0u8)
+            } else {
+                append_bytes(mut out, cache.biome_arena, off, len)
+            }
+        }
+    }
     put_end(mut out)
 }
 

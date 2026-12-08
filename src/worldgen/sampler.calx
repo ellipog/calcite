@@ -4669,17 +4669,6 @@ fn widen(b: mut Bounds, i: usize) {
     b.high[i] = high + e
 }
 
-// The least and greatest of four products, into `out` at `i`.
-fn products(out: mut Bounds, i: usize, a: f64, b: f64, c: f64, d: f64) {
-    let p = a * c
-    let q = a * d
-    let r = b * c
-    let s = b * d
-    out.low[i] = p.min(q).min(r).min(s)
-    out.high[i] = p.max(q).max(r).max(s)
-    widen(mut out, i)
-}
-
 /// The cell height every interpolated sampler's cells start at a multiple of, which a part of a
 /// volume filled on its own starts at to give each point what filling it whole would.
 pub fn cells_of(p: Program) -> i32 {
@@ -4699,315 +4688,307 @@ pub fn blended(ctx: Context) -> bool {
 /// between the least and greatest of the corners the context keeps for it, and what's worked
 /// out from them a block at a time is bounded as its operations bound it. Any other sampler a
 /// block at a time is unbounded, as is an interpolated one whose corners aren't kept (D241).
-struct BoundsMemo {
-    slots: List<i32>
-    items: List<Bounds>
-}
-
 pub fn bounds_over(p: Program, ctx: Context, s: usize, b: Boxes) -> Bounds {
-    var memo = BoundsMemo { slots: [-1; p.samplers.len()], items: List<Bounds>() }
-    let idx = bounds_over_slot(p, ctx, s, b, mut memo)
+    var memo = fast_memo(p.samplers.len())
+    let idx = bounds_over_fast_slot(p, ctx, s, b, mut memo)
+    let n = b.len()
+    if memo.items[idx].scalar {
+        return exactly(n, memo.items[idx].s_lo, memo.items[idx].s_hi)
+    }
     return Bounds { low: memo.items[idx].low.copy(), high: memo.items[idx].high.copy() }
 }
 
-fn bounds_over_slot(p: Program, ctx: Context, s: usize, b: Boxes, memo: mut BoundsMemo) -> usize {
+fn bounds_over_fast_slot(p: Program, ctx: Context, s: usize, b: Boxes, memo: mut FastMemo) -> usize {
     let existing = memo.slots[s]
     if existing >= 0 {
         return usize.wrap(existing)
     }
     let n = b.len()
-    match p.samplers[s] {
-        BlendDensity { input } => {
-            if not blended(ctx) {
-                let idx = bounds_over_slot(p, ctx, input, b, mut memo)
+    let res = match p.samplers[s] {
+        Constant(v) => {
+            let (lo, hi) = widen_pair(f64(v), f64(v))
+            fb_scalar(lo, hi)
+        },
+        Beard => {
+            let beard = ctx.beard else {
+                let idx = memo.items.len()
+                memo.items.push(fb_scalar(0.0, 0.0))
                 memo.slots[s] = i32.wrap(idx)
                 return idx
             }
-            let idx = memo.items.len()
-            memo.items.push(unbounded(n))
-            memo.slots[s] = i32.wrap(idx)
-            return idx
-        },
-        Caching { input, .. } => {
-            let idx = bounds_over_slot(p, ctx, input, b, mut memo)
-            memo.slots[s] = i32.wrap(idx)
-            return idx
-        },
-        _ => {},
-    }
-    let res = bounds_over_uncached(p, ctx, s, b, mut memo)
-    let idx = memo.items.len()
-    memo.items.push(res)
-    memo.slots[s] = i32.wrap(idx)
-    return idx
-}
-
-fn bounds_over_uncached(p: Program, ctx: Context, s: usize, b: Boxes, memo: mut BoundsMemo) -> Bounds {
-    let n = b.len()
-    match p.samplers[s] {
-        Constant(v) => {
-            var out = exactly(n, f64(v), f64(v))
-            for i in 0..n {
-                widen(mut out, i)
-            }
-            return out
-        },
-        Beard => {
-            let beard = ctx.beard else return exactly(n, 0.0, 0.0)
-            var out = exactly(n, 0.0, 0.0)
+            var lo_l: List<f64> = [0.0; n]
+            var hi_l: List<f64> = [0.0; n]
             for i in 0..n {
                 let (low, high) = beard.bounds(b.x[i], b.y[i], b.z[i], b.x[i] + b.sx - 1, b.y[i] + b.sy[i] - 1, b.z[i] + b.sz - 1)
-                out.low[i] = low
-                out.high[i] = high
+                lo_l[i] = low
+                hi_l[i] = high
             }
-            return out
+            FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
         },
-        // Unbound, the blending markers are their fallbacks' constants; bound, they're bounded
-        // by nothing known (CAL-502).
         BlendAlpha => {
             if blended(ctx) {
-                return unbounded(n)
+                fb_unbounded()
+            } else {
+                let (lo, hi) = widen_pair(1.0, 1.0)
+                fb_scalar(lo, hi)
             }
-            var out = exactly(n, 1.0, 1.0)
-            for i in 0..n {
-                widen(mut out, i)
-            }
-            return out
         },
         BlendOffset => {
             if blended(ctx) {
-                return unbounded(n)
+                fb_unbounded()
+            } else {
+                let (lo, hi) = widen_pair(0.0, 0.0)
+                fb_scalar(lo, hi)
             }
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                widen(mut out, i)
-            }
-            return out
         },
-        Interpolated { xz, ys, .. } => return corner_bounds(ctx, s, xz, ys, b),
-        Add { left, right } => {
-            let li = bounds_over_slot(p, ctx, left, b, mut memo)
-            let ri = bounds_over_slot(p, ctx, right, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[li].low[i] + memo.items[ri].low[i]
-                out.high[i] = memo.items[li].high[i] + memo.items[ri].high[i]
-                widen(mut out, i)
+        BlendDensity { input } => {
+            if not blended(ctx) {
+                let idx = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+                memo.slots[s] = i32.wrap(idx)
+                return idx
             }
-            return out
+            fb_unbounded()
+        },
+        Caching { input, .. } => {
+            let idx = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+            memo.slots[s] = i32.wrap(idx)
+            return idx
+        },
+        Interpolated { xz, ys, .. } => fb_from_bounds(corner_bounds(ctx, s, xz, ys, b)),
+        Add { left, right } => {
+            let li = bounds_over_fast_slot(p, ctx, left, b, mut memo)
+            let ri = bounds_over_fast_slot(p, ctx, right, b, mut memo)
+            fb_add(memo.items[li], memo.items[ri], n)
         },
         Sub { left, right } => {
-            let li = bounds_over_slot(p, ctx, left, b, mut memo)
-            let ri = bounds_over_slot(p, ctx, right, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[li].low[i] - memo.items[ri].high[i]
-                out.high[i] = memo.items[li].high[i] - memo.items[ri].low[i]
-                widen(mut out, i)
-            }
-            return out
+            let li = bounds_over_fast_slot(p, ctx, left, b, mut memo)
+            let ri = bounds_over_fast_slot(p, ctx, right, b, mut memo)
+            fb_sub(memo.items[li], memo.items[ri], n)
         },
         Mul { left, right } => {
-            let li = bounds_over_slot(p, ctx, left, b, mut memo)
-            let ri = bounds_over_slot(p, ctx, right, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                products(mut out, i, memo.items[li].low[i], memo.items[li].high[i], memo.items[ri].low[i], memo.items[ri].high[i])
-            }
-            return out
+            let li = bounds_over_fast_slot(p, ctx, left, b, mut memo)
+            let ri = bounds_over_fast_slot(p, ctx, right, b, mut memo)
+            fb_mul(memo.items[li], memo.items[ri], n)
         },
         Min { left, right, .. } => {
-            let li = bounds_over_slot(p, ctx, left, b, mut memo)
-            let ri = bounds_over_slot(p, ctx, right, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[li].low[i].min(memo.items[ri].low[i])
-                out.high[i] = memo.items[li].high[i].min(memo.items[ri].high[i])
-            }
-            return out
+            let li = bounds_over_fast_slot(p, ctx, left, b, mut memo)
+            let ri = bounds_over_fast_slot(p, ctx, right, b, mut memo)
+            fb_min(memo.items[li], memo.items[ri], n)
         },
         Max { left, right, .. } => {
-            let li = bounds_over_slot(p, ctx, left, b, mut memo)
-            let ri = bounds_over_slot(p, ctx, right, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[li].low[i].max(memo.items[ri].low[i])
-                out.high[i] = memo.items[li].high[i].max(memo.items[ri].high[i])
-            }
-            return out
+            let li = bounds_over_fast_slot(p, ctx, left, b, mut memo)
+            let ri = bounds_over_fast_slot(p, ctx, right, b, mut memo)
+            fb_max(memo.items[li], memo.items[ri], n)
         },
         Const { op, input, value } => {
-            let ii = bounds_over_slot(p, ctx, input, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            let v = f64(value)
-            for i in 0..n {
-                let a = memo.items[ii].low[i]
-                let c = memo.items[ii].high[i]
-                match op {
-                    ConstOp.Add => {
-                        out.low[i] = a + v
-                        out.high[i] = c + v
-                        widen(mut out, i)
-                    },
-                    ConstOp.Sub => {
-                        out.low[i] = v - c
-                        out.high[i] = v - a
-                        widen(mut out, i)
-                    },
-                    ConstOp.Mul => products(mut out, i, a, c, v, v),
-                    ConstOp.Min => {
-                        out.low[i] = a.min(v)
-                        out.high[i] = c.min(v)
-                    },
-                    ConstOp.Max => {
-                        out.low[i] = a.max(v)
-                        out.high[i] = c.max(v)
-                    },
-                    ConstOp.Div => {
-                        out.low[i] = f64.NEG_INFINITY
-                        out.high[i] = f64.INFINITY
-                    },
-                }
-            }
-            return out
+            let ii = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+            fb_const(op, memo.items[ii], f64(value), n)
         },
         Unary { op, input } => {
-            let ii = bounds_over_slot(p, ctx, input, b, mut memo)
-            var out = Bounds { low: memo.items[ii].low.copy(), high: memo.items[ii].high.copy() }
-            for i in 0..n {
-                unary_bounds(op, mut out, i)
-            }
-            return out
+            let ii = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+            fb_unary(op, memo.items[ii], n)
         },
         Clamp { input, low, high } => {
-            let ii = bounds_over_slot(p, ctx, input, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            let lo = f64(low)
-            let hi = f64(high)
-            for i in 0..n {
-                let a = memo.items[ii].low[i]
-                let c = memo.items[ii].high[i]
-                out.low[i] = if a < lo { lo } else { a.min(hi) }
-                out.high[i] = if c < lo { lo } else { c.min(hi) }
-            }
-            return out
+            let ii = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+            fb_clamp(memo.items[ii], f64(low), f64(high), n)
         },
         ChoiceConst { input, low, high, inside, outside } => {
-            let ii = bounds_over_slot(p, ctx, input, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
+            let ii = bounds_over_fast_slot(p, ctx, input, b, mut memo)
             let i_v = f64(inside)
             let o_v = f64(outside)
-            for i in 0..n {
-                let side = choice_side(memo.items[ii].low[i], memo.items[ii].high[i], f64(low), f64(high))
+            if memo.items[ii].scalar {
+                let side = choice_side(memo.items[ii].s_lo, memo.items[ii].s_hi, f64(low), f64(high))
                 if side == INSIDE_ONLY {
-                    out.low[i] = i_v
-                    out.high[i] = i_v
+                    fb_scalar(i_v, i_v)
                 } else if side == OUTSIDE_ONLY {
-                    out.low[i] = o_v
-                    out.high[i] = o_v
+                    fb_scalar(o_v, o_v)
                 } else {
-                    out.low[i] = i_v.min(o_v)
-                    out.high[i] = i_v.max(o_v)
+                    fb_scalar(i_v.min(o_v), i_v.max(o_v))
                 }
+            } else {
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                for i in 0..n {
+                    let side = choice_side(memo.items[ii].low[i], memo.items[ii].high[i], f64(low), f64(high))
+                    if side == INSIDE_ONLY {
+                        lo_l[i] = i_v
+                        hi_l[i] = i_v
+                    } else if side == OUTSIDE_ONLY {
+                        lo_l[i] = o_v
+                        hi_l[i] = o_v
+                    } else {
+                        lo_l[i] = i_v.min(o_v)
+                        hi_l[i] = i_v.max(o_v)
+                    }
+                }
+                FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
             }
-            return out
         },
         Choice { input, low, high, inside, outside } => {
-            let ii = bounds_over_slot(p, ctx, input, b, mut memo)
-            var any_in = false
-            var any_out = false
-            var sides = List<i32>()
-            sides.reserve(n)
-            for i in 0..n {
-                let side = choice_side(memo.items[ii].low[i], memo.items[ii].high[i], f64(low), f64(high))
-                sides.push(side)
-                any_in = any_in or side & INSIDE_ONLY != 0
-                any_out = any_out or side & OUTSIDE_ONLY != 0
-            }
-            let ini = if any_in { bounds_over_slot(p, ctx, inside, b, mut memo) } else { 0usize }
-            let outi = if any_out { bounds_over_slot(p, ctx, outside, b, mut memo) } else { 0usize }
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                let side = sides[i]
+            let ii = bounds_over_fast_slot(p, ctx, input, b, mut memo)
+            if memo.items[ii].scalar {
+                let side = choice_side(memo.items[ii].s_lo, memo.items[ii].s_hi, f64(low), f64(high))
                 if side == INSIDE_ONLY {
-                    out.low[i] = memo.items[ini].low[i]
-                    out.high[i] = memo.items[ini].high[i]
+                    let idx = bounds_over_fast_slot(p, ctx, inside, b, mut memo)
+                    memo.slots[s] = i32.wrap(idx)
+                    return idx
                 } else if side == OUTSIDE_ONLY {
-                    out.low[i] = memo.items[outi].low[i]
-                    out.high[i] = memo.items[outi].high[i]
-                } else {
-                    out.low[i] = memo.items[ini].low[i].min(memo.items[outi].low[i])
-                    out.high[i] = memo.items[ini].high[i].max(memo.items[outi].high[i])
+                    let idx = bounds_over_fast_slot(p, ctx, outside, b, mut memo)
+                    memo.slots[s] = i32.wrap(idx)
+                    return idx
                 }
+                let ini = bounds_over_fast_slot(p, ctx, inside, b, mut memo)
+                let outi = bounds_over_fast_slot(p, ctx, outside, b, mut memo)
+                if memo.items[ini].scalar and memo.items[outi].scalar {
+                    fb_scalar(memo.items[ini].s_lo.min(memo.items[outi].s_lo), memo.items[ini].s_hi.max(memo.items[outi].s_hi))
+                } else {
+                    var lo_l: List<f64> = [0.0; n]
+                    var hi_l: List<f64> = [0.0; n]
+                    for i in 0..n {
+                        lo_l[i] = fb_lo(memo.items[ini], i).min(fb_lo(memo.items[outi], i))
+                        hi_l[i] = fb_hi(memo.items[ini], i).max(fb_hi(memo.items[outi], i))
+                    }
+                    FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
+                }
+            } else {
+                var any_in = false
+                var any_out = false
+                var sides = List<i32>()
+                sides.reserve(n)
+                for i in 0..n {
+                    let side = choice_side(memo.items[ii].low[i], memo.items[ii].high[i], f64(low), f64(high))
+                    sides.push(side)
+                    any_in = any_in or (side & INSIDE_ONLY) != 0
+                    any_out = any_out or (side & OUTSIDE_ONLY) != 0
+                }
+                let ini = if any_in { bounds_over_fast_slot(p, ctx, inside, b, mut memo) } else { 0usize }
+                let outi = if any_out { bounds_over_fast_slot(p, ctx, outside, b, mut memo) } else { 0usize }
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                for i in 0..n {
+                    let side = sides[i]
+                    if side == INSIDE_ONLY {
+                        lo_l[i] = fb_lo(memo.items[ini], i)
+                        hi_l[i] = fb_hi(memo.items[ini], i)
+                    } else if side == OUTSIDE_ONLY {
+                        lo_l[i] = fb_lo(memo.items[outi], i)
+                        hi_l[i] = fb_hi(memo.items[outi], i)
+                    } else {
+                        lo_l[i] = fb_lo(memo.items[ini], i).min(fb_lo(memo.items[outi], i))
+                        hi_l[i] = fb_hi(memo.items[ini], i).max(fb_hi(memo.items[outi], i))
+                    }
+                }
+                FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
             }
-            return out
         },
         Lerp { alpha, first, second } => {
-            let ai = bounds_over_slot(p, ctx, alpha, b, mut memo)
-            let fi = bounds_over_slot(p, ctx, first, b, mut memo)
-            let si = bounds_over_slot(p, ctx, second, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[fi].low[i].min(memo.items[si].low[i])
-                out.high[i] = memo.items[fi].high[i].max(memo.items[si].high[i])
-                lerp_bounds(mut out, i, memo.items[ai].low[i], memo.items[ai].high[i])
+            let ai = bounds_over_fast_slot(p, ctx, alpha, b, mut memo)
+            let fi = bounds_over_fast_slot(p, ctx, first, b, mut memo)
+            let si = bounds_over_fast_slot(p, ctx, second, b, mut memo)
+            if memo.items[ai].scalar and memo.items[fi].scalar and memo.items[si].scalar {
+                let (lo, hi) = lerp_pair(memo.items[fi].s_lo.min(memo.items[si].s_lo), memo.items[fi].s_hi.max(memo.items[si].s_hi), memo.items[ai].s_lo, memo.items[ai].s_hi)
+                fb_scalar(lo, hi)
+            } else {
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                for i in 0..n {
+                    let (lo, hi) = lerp_pair(fb_lo(memo.items[fi], i).min(fb_lo(memo.items[si], i)), fb_hi(memo.items[fi], i).max(fb_hi(memo.items[si], i)), fb_lo(memo.items[ai], i), fb_hi(memo.items[ai], i))
+                    lo_l[i] = lo
+                    hi_l[i] = hi
+                }
+                FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
             }
-            return out
         },
         LerpConstFirst { alpha, first, second } => {
-            let ai = bounds_over_slot(p, ctx, alpha, b, mut memo)
-            let si = bounds_over_slot(p, ctx, second, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[si].low[i].min(f64(first))
-                out.high[i] = memo.items[si].high[i].max(f64(first))
-                lerp_bounds(mut out, i, memo.items[ai].low[i], memo.items[ai].high[i])
+            let ai = bounds_over_fast_slot(p, ctx, alpha, b, mut memo)
+            let si = bounds_over_fast_slot(p, ctx, second, b, mut memo)
+            let fv = f64(first)
+            if memo.items[ai].scalar and memo.items[si].scalar {
+                let (lo, hi) = lerp_pair(memo.items[si].s_lo.min(fv), memo.items[si].s_hi.max(fv), memo.items[ai].s_lo, memo.items[ai].s_hi)
+                fb_scalar(lo, hi)
+            } else {
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                for i in 0..n {
+                    let (lo, hi) = lerp_pair(fb_lo(memo.items[si], i).min(fv), fb_hi(memo.items[si], i).max(fv), fb_lo(memo.items[ai], i), fb_hi(memo.items[ai], i))
+                    lo_l[i] = lo
+                    hi_l[i] = hi
+                }
+                FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
             }
-            return out
         },
         LerpConstSecond { alpha, first, second } => {
-            let ai = bounds_over_slot(p, ctx, alpha, b, mut memo)
-            let fi = bounds_over_slot(p, ctx, first, b, mut memo)
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                out.low[i] = memo.items[fi].low[i].min(f64(second))
-                out.high[i] = memo.items[fi].high[i].max(f64(second))
-                lerp_bounds(mut out, i, memo.items[ai].low[i], memo.items[ai].high[i])
+            let ai = bounds_over_fast_slot(p, ctx, alpha, b, mut memo)
+            let fi = bounds_over_fast_slot(p, ctx, first, b, mut memo)
+            let sv = f64(second)
+            if memo.items[ai].scalar and memo.items[fi].scalar {
+                let (lo, hi) = lerp_pair(memo.items[fi].s_lo.min(sv), memo.items[fi].s_hi.max(sv), memo.items[ai].s_lo, memo.items[ai].s_hi)
+                fb_scalar(lo, hi)
+            } else {
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                for i in 0..n {
+                    let (lo, hi) = lerp_pair(fb_lo(memo.items[fi], i).min(sv), fb_hi(memo.items[fi], i).max(sv), fb_lo(memo.items[ai], i), fb_hi(memo.items[ai], i))
+                    lo_l[i] = lo
+                    hi_l[i] = hi
+                }
+                FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
             }
-            return out
         },
         Gradient { axis, tiling, from, low, high, span, from_value, factor } => {
-            // A clamped gradient runs one way along its axis, so its ends bound it.
             let clamped = match tiling {
                 Tiling.Clamp => true,
                 _ => false,
             }
             if not clamped {
-                return unbounded(n)
+                fb_unbounded()
+            } else {
+                var lo_l: List<f64> = [0.0; n]
+                var hi_l: List<f64> = [0.0; n]
+                var failed = false
+                for i in 0..n {
+                    let (c0, c1) = match axis {
+                        Axis.X => (b.x[i], b.x[i] + b.sx - 1),
+                        Axis.Y => (b.y[i], b.y[i] + b.sy[i] - 1),
+                        Axis.Z => (b.z[i], b.z[i] + b.sz - 1),
+                    }
+                    let g0 = match gradient(tiling, c0, from, low, high, span, from_value, factor) {
+                        ok(g) => f64(g),
+                        err(_) => {
+                            failed = true
+                            0.0
+                        },
+                    }
+                    if failed {
+                        break
+                    }
+                    let g1 = match gradient(tiling, c1, from, low, high, span, from_value, factor) {
+                        ok(g) => f64(g),
+                        err(_) => {
+                            failed = true
+                            0.0
+                        },
+                    }
+                    if failed {
+                        break
+                    }
+                    let (lo, hi) = widen_pair(g0.min(g1), g0.max(g1))
+                    lo_l[i] = lo
+                    hi_l[i] = hi
+                }
+                if failed {
+                    fb_unbounded()
+                } else {
+                    FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: lo_l, high: hi_l }
+                }
             }
-            var out = exactly(n, 0.0, 0.0)
-            for i in 0..n {
-                let (c0, c1) = match axis {
-                    Axis.X => (b.x[i], b.x[i] + b.sx - 1),
-                    Axis.Y => (b.y[i], b.y[i] + b.sy[i] - 1),
-                    Axis.Z => (b.z[i], b.z[i] + b.sz - 1),
-                }
-                let g0 = match gradient(tiling, c0, from, low, high, span, from_value, factor) {
-                    ok(g) => f64(g),
-                    err(_) => return unbounded(n),
-                }
-                let g1 = match gradient(tiling, c1, from, low, high, span, from_value, factor) {
-                    ok(g) => f64(g),
-                    err(_) => return unbounded(n),
-                }
-                out.low[i] = g0.min(g1)
-                out.high[i] = g0.max(g1)
-                widen(mut out, i)
-            }
-            return out
         },
-        _ => return unbounded(n),
+        _ => fb_unbounded(),
     }
+    let idx = memo.items.len()
+    memo.items.push(res)
+    memo.slots[s] = i32.wrap(idx)
+    return idx
 }
 
 struct FastBound {
@@ -5600,73 +5581,6 @@ fn choice_side(a: f64, b: f64, low: f64, high: f64) -> i32 {
         return OUTSIDE_ONLY
     }
     return INSIDE_ONLY | OUTSIDE_ONLY
-}
-
-// A lerp's bounds at `i`, its sides' hull there, where its alpha, from `a` to `c`, is from 0 to
-// 1, so its value is between its sides'; else unbounded.
-fn lerp_bounds(out: mut Bounds, i: usize, a: f64, c: f64) {
-    if a >= -1e-6 and c <= 1.0 + 1e-6 {
-        widen(mut out, i)
-    } else {
-        out.low[i] = f64.NEG_INFINITY
-        out.high[i] = f64.INFINITY
-    }
-}
-
-/// Bounds of a unary function at `i` of an input bounded there, for those that run one way, or
-/// one way each side of 0.
-fn unary_bounds(op: UnaryOp, out: mut Bounds, i: usize) {
-    let a = out.low[i]
-    let b = out.high[i]
-    match op {
-        Abs => {
-            if a >= 0.0 {
-                return
-            }
-            if b <= 0.0 {
-                out.low[i] = -b
-                out.high[i] = -a
-            } else {
-                out.low[i] = 0.0
-                out.high[i] = (-a).max(b)
-            }
-        },
-        Square => {
-            let m = if a >= 0.0 { a } else if b <= 0.0 { -b } else { 0.0 }
-            let k = (-a).max(b)
-            out.low[i] = m * m
-            out.high[i] = k * k
-            widen(mut out, i)
-        },
-        Cube => {
-            out.low[i] = a * a * a
-            out.high[i] = b * b * b
-            widen(mut out, i)
-        },
-        Negate => {
-            out.low[i] = -b
-            out.high[i] = -a
-        },
-        HalfNegative => {
-            out.low[i] = if a > 0.0 { a } else { a * 0.5 }
-            out.high[i] = if b > 0.0 { b } else { b * 0.5 }
-            widen(mut out, i)
-        },
-        QuarterNegative => {
-            out.low[i] = if a > 0.0 { a } else { a * 0.25 }
-            out.high[i] = if b > 0.0 { b } else { b * 0.25 }
-            widen(mut out, i)
-        },
-        Squeeze => {
-            out.low[i] = squeezed(a)
-            out.high[i] = squeezed(b)
-            widen(mut out, i)
-        },
-        _ => {
-            out.low[i] = f64.NEG_INFINITY
-            out.high[i] = f64.INFINITY
-        },
-    }
 }
 
 // `squeeze` in `double`, which runs one way.
