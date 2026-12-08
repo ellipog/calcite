@@ -1045,7 +1045,15 @@ impl Aquifer {
                     self.schedule = false
                     return fluid
                 }
-            } else if bs == 0u8 and self.pure_samplers {
+            } else if bs == 1u8 {
+                // Every cell in this band has level <= band_level[bidx], so at y >= max_level + 5
+                // every cell is AIR and pressure(a, b) <= -4.4 < 0 (barrier noise is never sampled
+                // and density + b <= 0 cannot become solid).
+                if y >= self.band_level[bidx] + 5 {
+                    self.schedule = false
+                    return AIR_STATE
+                }
+            } else if self.pure_samplers {
                 let hits = self.band_hits[bidx] + 1u8
                 self.band_hits[bidx] = hits
                 if hits == 2u8 {
@@ -1055,6 +1063,9 @@ impl Aquifer {
                             self.schedule = false
                             return fluid
                         }
+                    } else if self.band_state[bidx] == 1u8 and y >= self.band_level[bidx] + 5 {
+                        self.schedule = false
+                        return AIR_STATE
                     }
                 }
             }
@@ -1071,14 +1082,21 @@ impl Aquifer {
             }
             self.xz_at = (x, ya, z)
         }
-        // Branchless AVX2-friendly key computation + pairwise min/least_above reduction.
+        // Single-pass top-2 minimum over the 12 strictly distinct keys `(dist2 << 4) | (15 - k)`.
         var keys: [i32; 12] = [0; 12]
+        var k1 = i32.MAX
+        var k2 = i32.MAX
         for k in 0..12usize {
             let dy = self.near_y[k] - y
-            keys[k] = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
+            let v = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
+            keys[k] = v
+            if v < k1 {
+                k2 = k1
+                k1 = v
+            } else if v < k2 {
+                k2 = v
+            }
         }
-        let k1 = keys[0].min(keys[1]).min(keys[2].min(keys[3])).min(keys[4].min(keys[5])).min(keys[6].min(keys[7])).min(keys[8].min(keys[9])).min(keys[10].min(keys[11]))
-        let k2 = least_above(keys, k1)
         let d1 = k1 >> 4
         let d2 = k2 >> 4
         let c1 = self.near_index[usize.wrap(15 - (k1 & 15))]
@@ -1170,10 +1188,13 @@ impl Aquifer {
     }
 
     // Checks whether all 12 aquifer cells surrounding `(xa, ya, za)` share the exact same
-    // `FluidStatus`, caching the result chunk-wide in `band_state[bidx]`.
+    // `FluidStatus`, caching uniformity (`band_state == 2`) or the max level across all 12 cells
+    // (`band_state == 1`) in `band_level[bidx]`.
     fn check_band_uniform(mut self, p: Program, ctx: mut Context, s: Shape, xa: i32, ya: i32, za: i32, bidx: usize) -> FluidStatus? ! Thrown {
         var first = true
+        var uniform = true
         var st0 = FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE }
+        var max_lvl = WAY_BELOW_MIN_Y
         for x1 in 0..2 {
             let gx = xa + x1
             for y1 in -1..2 {
@@ -1192,15 +1213,22 @@ impl Aquifer {
                         try self.learn(p, mut ctx, s, idx)
                     }
                     let st = self.status(idx)
+                    if st.level > max_lvl {
+                        max_lvl = st.level
+                    }
                     if first {
                         st0 = st
                         first = false
-                    } else if not st0.same(st) {
-                        self.band_state[bidx] = 1u8
-                        return none
+                    } else if uniform and not st0.same(st) {
+                        uniform = false
                     }
                 }
             }
+        }
+        if not uniform {
+            self.band_state[bidx] = 1u8
+            self.band_level[bidx] = max_lvl
+            return none
         }
         self.band_state[bidx] = 2u8
         self.band_level[bidx] = st0.level
