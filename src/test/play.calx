@@ -25,7 +25,7 @@ import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
 import protocol.chat.{ArgumentSignature, ChatSession, ChatTypeBound, ClientboundPlayerChat, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatAck, ServerboundChatCommand, ServerboundChatCommandSigned, ServerboundChatSessionUpdate, SignedBody}
 import protocol.codec.{Codec}
-import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
@@ -43,6 +43,7 @@ import resources.identifier.{Identifier}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
+import server.gate.{ack_channel}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -63,7 +64,7 @@ import std.env.{os}
 import std.fs.{is_file, make_dir_all, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
 import std.process.{processors}
-import std.thread.{Task}
+import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import storage.level.{LevelData, Spawn}
 import storage.players.{PlayerFiles}
@@ -1190,6 +1191,55 @@ fn game_rule_packet(ctx: PlayCtx) {
     check(rig.clients[steve].after([String("update_attributes")]).name, "nothing")
     check("{rig.server.rule_value(String("keep_inventory"))}", "some(0)")
     println("ok game rule packet")
+}
+
+// A command that came while the tick ran (CAL-1389): read and run as the tick ends, before the
+// levels settle, as vanilla's network thread queues `tryHandleChat`'s task as it comes and the
+// server's wait for the next tick polls its own tasks before its chunk sources'; so it's run
+// when the tick returns, though nothing has polled the sockets since, and a replay reads it
+// there too.
+fn command_in_the_tick(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access.copy())
+    let steve = rig.join("Steve")
+    rig.clients[steve].drain()
+    _ = rig.logs()
+    let net = rig.net
+    rig.clients[steve].send(net, command("gamerule keep_inventory true"))
+    // Loopback's time to hand the server what the client wrote.
+    unsafe { sleep(50000000) }
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    check("{rig.server.rule_value(String("keep_inventory"))}", "some(1)")
+    rig.settle()
+    // With `rig-unpaced`, the tick's end waits for the player's answers to its marker, till their
+    // ack, which the bot sends after them; here they're in already, so one round reads them, and
+    // the round's recorded, so the replay, turned unpaced after the same tick, reads as many.
+    let joined = rig.server.report().ticks
+    rig.server.set_rig_unpaced()
+    rig.clients[steve].send(net, command("gamerule keep_inventory false"))
+    rig.clients[steve].send(net, play(ServerboundCustomPayload { channel: ack_channel(1000000), payload: [] }))
+    unsafe { sleep(50000000) }
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    check("{rig.server.rule_value(String("keep_inventory"))}", "some(0)")
+    rig.settle()
+    _ = rig.server.take_logs()
+    var replay = new_server(Link.replay(rig.server.take_log())!, Services.offline(), rig.rate_limit, rig.login_throttle, rig.force_view, rig.ctx.rsa.copy())
+    replay.set_access(access)
+    var unpaced = false
+    while replay.replay_step() {
+        _ = replay.take_logs()
+        if not unpaced and replay.report().ticks >= joined {
+            replay.set_rig_unpaced()
+            unpaced = true
+        }
+    }
+    let report = replay.report()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    println("ok command in the tick")
 }
 
 // `gamemode`, Calcite's aliases and `calcite flyspeed` (D239): an operator's permission level
@@ -2579,6 +2629,7 @@ impl Task for PlayWorker {
                 42 => data_merge_problems(ctx),
                 43 => game_rule_packet(ctx),
                 44 => view_at_tick(ctx),
+                45 => command_in_the_tick(ctx),
                 _ => {},
             }
         }
@@ -2593,7 +2644,7 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let cap_rx = Receiver<CapturePacket>()
     let cap_tx = cap_rx.sender()
-    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 45, rx: cap_rx }) }
+    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 46, rx: cap_rx }) }
 
     let jobs = Receiver<usize>()
     var to_workers = jobs.sender()
@@ -2604,7 +2655,7 @@ pub fn main() {
     }
     jobs.close()
     // Start the heaviest scenarios first (signed_chat, filtered_chat, saving, dimensions, etc.).
-    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44]
+    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45]
     for idx in order {
         to_workers.send(idx)
     }

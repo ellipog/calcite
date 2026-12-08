@@ -4730,6 +4730,13 @@ impl Network {
         self.access = access
     }
 
+    /// Turns the rig's gate and its `rig-unpaced` on, as a test does once its players have
+    /// joined, so their joins' ticks wait for no acks (CAL-1389).
+    pub fn set_rig_unpaced(mut self) {
+        self.world.settings.rig_gate = true
+        self.world.settings.rig_unpaced = true
+    }
+
     /// The game rule `name`, without its namespace, as the world keeps it, a boolean's 1 or 0,
     /// or none where it holds no such rule, as a test reads it (CAL-1304).
     pub fn rule_value(self, name: String) -> i32? {
@@ -7668,22 +7675,33 @@ impl Network {
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
         self.tick_time_subscribers = self.tick_time_ops()
+        // Light's told at once till the next tick starts, as the rig's vanilla hands light what
+        // its workers queued before its thread parks, so their race with that is always theirs
+        // (CAL-312).
+        self.set_in_tick(false)
+        self.park_light(false)
+        // What came on the connections while the tick ran is read now, before the levels settle,
+        // as vanilla's network threads hand the server's thread a command's task as it comes,
+        // `tryHandleChat`'s `server.execute`, and its `pollTask` runs the server's own tasks
+        // before its chunk sources' (CAL-1389). Before the tick's marker, so none of it answers
+        // that.
+        self.read_arrived(now)
         // With `rig-unpaced`, each player's told the tick's done, after all it sent them, which the
         // gate counts, as the rig's agent tells vanilla's as its `waitUntilNextTick` starts
-        // (CAL-1229).
+        // (CAL-1229); then what they answer to it, read till each has acked it, `answers_in`, as
+        // the bot's answers reach vanilla's server tasks while its wait settles the levels'
+        // chunk work (CAL-1389).
         if self.world.settings.rig_gate and self.world.settings.rig_unpaced {
             self.broadcast(tick_marker())
+            self.answers_in(now)
         }
         // What the tick changed of the levels' tickets settles before the next, as vanilla's
         // server, waiting for it, runs `pollTask`, whose chunk sources run
         // `runDistanceManagerUpdates` while it has time: a dead player taken out of their level
         // drops their chunks now, before a respawn in the next tick raises them (D446). It's the
         // main-thread pass in which the chunks that came to tick in the tick come in (D447).
-        // Before it, the server's own tasks, as its `pollTask` runs them first. Light's told at
-        // once till the next tick starts, as the rig's vanilla hands light what its workers
-        // queued before its thread parks, so their race with that is always theirs (CAL-312).
-        self.set_in_tick(false)
-        self.park_light(false)
+        // Before it, the server's own tasks, as its `pollTask` runs them first, those that came in
+        // the tick among them, `read_arrived`, and the players' answers to its end, `answers_in`.
         self.profilers_end()
         self.fetches_in()
         self.filters_in()
@@ -14037,6 +14055,73 @@ impl Network {
         }
         self.connections[slot] = some(con)
         self.run_queued()
+    }
+
+    // As the tick ends, what came on each connection while it ran, read and answered as it would
+    // be once the loop's poll handed it over, a command run then, as vanilla's server thread
+    // finds a command's task its network thread queued, `tryHandleChat`'s `server.execute`, when
+    // its wait for the next tick polls, before its chunk sources' tasks: the bot's command as a
+    // respawn's packets reach it runs before the respawned player's loading tickets raise their
+    // chunks, so a block it sets there isn't yet in a ticking chunk and no navigation's told of it
+    // (CAL-1389). A read is recorded, nothing as much as something, so a replay reads the same.
+    fn read_arrived(mut self, now: u64) {
+        self.link.pump()
+        var conns = List<Conn>()
+        for c in self.connections {
+            if let con = c {
+                if not con.closing and not con.gone {
+                    conns.push(con.conn)
+                }
+            }
+        }
+        for c in conns {
+            self.receive(c, now)
+        }
+    }
+
+    // With `rig-unpaced`, once each player's told the tick's done: what they answer to it, read
+    // and run as it comes till each has said it's read it, `calcite:ack/N`, which the bot says
+    // after what it sends at a tick's end, so a command it held for then runs before the levels
+    // settle. The rig's agent tells vanilla's players as `waitUntilNextTick` starts, before its
+    // `waitForTasks` settles the levels' chunk work, so the bot's answers reach the server's
+    // tasks as that polls, and its `pollTaskInternal` runs those before its chunk sources' (CAL-1389).
+    // It waits for each player's ack of what they'd been sent up to the marker, not of what a
+    // command it runs here sends them, a `time set`'s time packet among it, which goes as the
+    // tick's flush does, and which the gate's sync waits for. A wait goes on at most as long as
+    // the gate's, `GATE_GIVE_UP_NS`; whether each round's goes on is recorded, so a replay reads
+    // as many. Each round first sends what the codec threads have encoded, as the main loop does
+    // when they wake it, which a pump leaves for the next poll: the flush hands them the
+    // connections' packets, a time packet or a chunk batch's end the ack waits for among them.
+    fn answers_in(mut self, now: u64) {
+        self.flush_by_joining()
+        var owed = List<(Conn, u64)>()
+        for c in self.connections {
+            if let con = c {
+                if in_world(con) and not con.closing and not con.gone {
+                    owed.push((con.conn, con.times_sent))
+                }
+            }
+        }
+        let start = unsafe { Instant.now() }
+        loop {
+            self.sent()
+            self.read_arrived(now)
+            var behind = false
+            for (conn, sent) in owed {
+                if let con = self.connections[conn.slot()] {
+                    if con.conn.id() == conn.id() and not con.closing and not con.gone and con.times_read < sent {
+                        behind = true
+                    }
+                }
+            }
+            let more = behind and unsafe { Instant.now() }.nanos_since(start) < GATE_GIVE_UP_NS
+            if not self.link.answers_wait(more) {
+                return
+            }
+            if not self.link.replaying() {
+                unsafe { thread.sleep(50000) }
+            }
+        }
     }
 
     // Reads what arrived on the connection and answers it. False when it's to close.
