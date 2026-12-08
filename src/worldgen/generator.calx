@@ -2095,15 +2095,23 @@ pub fn parked_data(format: ChunkFormat, table: BlockStates, p: own Parked) -> Ch
 /// all six; its rest as a part-way save has it; and what it saves, `parked_data`'s at
 /// `minecraft:initialize_light`.
 pub fn decorated_parts(format: ChunkFormat, table: BlockStates, p: own Parked) -> (Chunk, ChunkRest, ChunkData) {
-    let made = p.made.copy()
-    var chunk = to_chunk(table, made.copy(), p.biomes.copy())
-    chunk.hold_heights(WORLD_SURFACE_WG, made.filled.world_surface.copy())
-    chunk.hold_heights(OCEAN_FLOOR_WG, made.filled.ocean_floor.copy())
-    var rest = rest_with(made, made.part_way_block_entities(), p.structures.copy())
-    rest.blending = p.blending.copy()
-    rest.entities = with_own_uuids(rest.entities, p.x, p.z)
-    var data = parked_data(format, table, p)
+    let Parked { x: x, z: z, made: made, biomes: biomes, structures: structures, decorated: _, blending: blending } = p
+    let min_y = made.filled.min_y
+    let height = made.filled.height
+    let ws = made.filled.world_surface.copy()
+    let of = made.filled.ocean_floor.copy()
+    let surface = packed_heights(ws, min_y, height)
+    let floor = packed_heights(of, min_y, height)
+    var rest = rest_with(made, made.part_way_block_entities(), structures)
+    rest.blending = blending
+    rest.entities = with_own_uuids(rest.entities, x, z)
+    var chunk = to_chunk(table, made, biomes)
+    chunk.hold_heights(WORLD_SURFACE_WG, ws)
+    chunk.hold_heights(OCEAN_FLOOR_WG, of)
+    var data = ChunkData.generated(format, ChunkPos { x: x, z: z }, chunk, rest.copy())
     data.status = format.init_light_status()
+    data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
+    data.heightmaps[usize.wrap(OCEAN_FLOOR_WG)] = some(floor)
     return (chunk, rest, data)
 }
 
@@ -2311,9 +2319,35 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chu
             continue
         }
         let base = s * 4096
+        // Fast uniform-section check (4 u16s per iteration) before allocating any `longs` or
+        // running `PalettedContainer.unpack`: handles all-air, solid-stone, solid-deepslate, and
+        // solid-water sections in ~60ns as 0-bit single-value containers.
+        var uniform_st = true
+        var v0: u16 = air16
+        unsafe {
+            let sp = f.states.as_ptr().add(base)
+            v0 = sp.read()
+            var i: usize = 0
+            while i < 4096usize {
+                if sp.add(i).read() != v0 or sp.add(i + 1).read() != v0 or sp.add(i + 2).read() != v0 or sp.add(i + 3).read() != v0 {
+                    uniform_st = false
+                    break
+                }
+                i += 4
+            }
+        }
+        if uniform_st {
+            if v0 == air16 {
+                sections.push(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0))
+            } else {
+                let (ne, tk, fl, tfl, li, po) = table.count_palette([u32(v0)], [4096])
+                sections.push(Section.from_counted(PalettedContainer.new(u32(v0), strategy), b, ne, tk, fl, tfl, li, po))
+            }
+            continue
+        }
         // Fast single-pass 4-bit palette builder for sections with <= 16 distinct states
-        // (covers >95% of worldgen sections), preserving vanilla's exact `[AIR_STATE, ...]` order
-        // and computing all 6 section counts from the <= 16 palette entries.
+        // (covers >95% of non-uniform worldgen sections), preserving vanilla's exact
+        // `[AIR_STATE, ...]` order and computing all 6 section counts from the <= 16 entries.
         var pal: [u16; 16] = [0u16; 16]
         pal[0] = air16
         var pcnt: [i32; 16] = [0; 16]
@@ -2321,6 +2355,8 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chu
         var longs: List<i64> = [0; 256]
         var last_v = air16
         var last_idx: usize = 0
+        var prev_v = air16
+        var prev_idx: usize = 0
         var overflow = false
         unsafe {
             let sp = f.states.as_ptr().add(base)
@@ -2332,25 +2368,37 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chu
                     let v = sp.add(wbase + k).read()
                     var idx = last_idx
                     if v != last_v {
-                        var found: usize = 16
-                        for p in 0..plen {
-                            if pal[p] == v {
-                                found = p
+                        if v == prev_v {
+                            let tv = last_v
+                            let ti = last_idx
+                            last_v = prev_v
+                            last_idx = prev_idx
+                            prev_v = tv
+                            prev_idx = ti
+                            idx = last_idx
+                        } else {
+                            var found: usize = 16
+                            for p in 0..plen {
+                                if pal[p] == v {
+                                    found = p
+                                    break
+                                }
+                            }
+                            if found < 16 {
+                                idx = found
+                            } else if plen < 16 {
+                                idx = plen
+                                pal[plen] = v
+                                plen += 1
+                            } else {
+                                overflow = true
                                 break
                             }
+                            prev_v = last_v
+                            prev_idx = last_idx
+                            last_v = v
+                            last_idx = idx
                         }
-                        if found < 16 {
-                            idx = found
-                        } else if plen < 16 {
-                            idx = plen
-                            pal[plen] = v
-                            plen += 1
-                        } else {
-                            overflow = true
-                            break
-                        }
-                        last_v = v
-                        last_idx = idx
                     }
                     word = word | (u64(idx) << u64(k << 2))
                     pcnt[idx] += 1
