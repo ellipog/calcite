@@ -64,7 +64,7 @@ import world.boat.{Boat}
 import world.minecart.{Minecart}
 import world.knot.{LeashKnot}
 import world.display.{MARKER, Prop}
-import world.thrown.{ThrownItem}
+import world.thrown.{RocketBurst, Stuck, ThrownItem, rocket_item}
 import world.arrow.{Arrow}
 import world.brain.{ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, Keep, Memo, Near, PLAYER, SENSOR_NEAREST_BED, Sensor}
 import java.text.{string_hash}
@@ -3919,6 +3919,9 @@ pub fn main() {
     bed_sensor_range(s)
     schedule_where_it_stands(s)
     responsible(s)
+    rocket_kept_player(s)
+    rocket_on_standing(s)
+    rocket_respawn_moved(s)
     projectile_shots(s)
     portal_stuck(s)
     use_events(s)
@@ -4606,6 +4609,104 @@ fn responsible(s: Setup) {
         panic("the entities a player's behind: {found}")
     }
     println("responsible: a hook and an item of a player online, not another's, nor a pig")
+}
+
+// A firework rocket stuck to a player whose `ServerPlayer` went out of use, as they respawned,
+// keeps the old one, `attachedToEntity` (CAL-1383): it bursts where the old player was, not at
+// the new one with their ID 3 blocks away, and hurts the new one by how far they are, not
+// fully as the one it's stuck to. One still stuck follows them there and hurts them fully.
+fn rocket_kept_player(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    let renewed = Follower { id: 1, x: 3.5, y: 1.0, z: 0.5, eyes: 1.62f32, height: 1.8f32, spectator: false, dead: false, bounds: some(Aabb { min_x: 3.2, min_y: 1.0, min_z: 0.2, max_x: 3.8, max_y: 2.8, max_z: 0.8 }) }
+    var bursts = List<RocketBurst>()
+    for kept in [true, false] {
+        var store = Entities.new()
+        store.add_thrown(ThrownItem.rocket_stuck(7, 155, 0.5, 1.0, 0.5, none, rocket_item(), 0, 1, 1))
+        if kept {
+            store.rockets_let_go(1, Stuck { x: 0.5, y: 1.0, z: 0.5, vx: 0.0, vy: 0.0, vz: 0.0, gliding: false, x_rot: 0.0f32, yaw: 0.0f32, left: false })
+        }
+        store.place_player(1, 3.5, 1.0, 0.5)
+        for _ in 0..30 {
+            tick_once(s, mut store, w, [renewed.copy()])
+            for shown in store.take_shown() {
+                if let Shown.Burst(b) = shown {
+                    bursts.push(b.copy())
+                }
+            }
+        }
+    }
+    if bursts.len() != 2 {
+        panic("{bursts.len()} bursts")
+    }
+    let kept = bursts[0].copy()
+    let still = bursts[1].copy()
+    if kept.at != (0.5, 1.0, 0.5) or kept.hurts.len() != 1 or kept.hurts[0].0 != 1 or not (kept.hurts[0].3 > 0.0f32 and kept.hurts[0].3 < 7.0f32) {
+        panic("a rocket kept on the old player burst at {kept.at}, hurting {kept.hurts}")
+    }
+    if still.at.0 != 3.5 or still.hurts.len() != 1 or still.hurts[0] != (1, 3.5, 0.5, 7.0f32) {
+        panic("a rocket stuck to a player burst at {still.at}, hurting {still.hurts}")
+    }
+    println("rocket kept player: one stuck to a player renewed bursts where they were, the new one hurt by distance; one still stuck follows and hurts fully")
+}
+
+
+// A firework rocket stuck to a player standing on stone (CAL-1391): `FireworkRocketEntity.tick`
+// takes their motion as its own, `setDeltaMovement`, and looks for a hit along it from where they
+// stand, `getHitResultOnMoveVector`. With their fall's -0.0784 the floor's top is on its way and
+// it bursts, `onHitBlock`; with no motion nothing is, and it burns on.
+fn rocket_on_standing(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    for (vy, bursts_now) in [(-0.0784000015258789, true), (0.0, false)] {
+        let standing = Follower { id: 1, x: 0.5, y: 1.0, z: 0.5, eyes: 1.62f32, height: 1.8f32, spectator: false, dead: false, vy: vy, bounds: some(Aabb { min_x: 0.2, min_y: 1.0, min_z: 0.2, max_x: 0.8, max_y: 2.8, max_z: 0.8 }) }
+        var store = Entities.new()
+        store.add_thrown(ThrownItem.rocket_stuck(7, 155, 0.5, 1.0, 0.5, none, rocket_item(), 0, 1, 1))
+        store.place_player(1, 0.5, 1.0, 0.5)
+        var burst = false
+        for _ in 0..3 {
+            tick_once(s, mut store, w, [standing.copy()])
+            for shown in store.take_shown() {
+                if let Shown.Burst(_) = shown {
+                    burst = true
+                }
+            }
+        }
+        if burst != bursts_now {
+            panic("a rocket on a player standing with a motion of {vy} burst in 3 ticks: {burst}")
+        }
+    }
+    println("rocket on standing: one stuck to a player falling onto the floor bursts on it; one on a player with no motion burns on")
+}
+
+// A firework rocket stuck to a player who respawned (CAL-1391): `PlayerList.respawn` teleports
+// the old `ServerPlayer`, still their connection's, to the respawn point with no motion,
+// `teleportSetPosition`, and the rocket, which keeps that one, sits there with it. It doesn't take
+// the new player's fall onto the floor, so it burns on till its lifetime is up, then bursts on the
+// new one standing there, hurting them fully by how near they are, not as the one it's stuck to.
+fn rocket_respawn_moved(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    let renewed = Follower { id: 1, x: 0.5, y: 1.0, z: 0.5, eyes: 1.62f32, height: 1.8f32, spectator: false, dead: false, vy: -0.0784000015258789, bounds: some(Aabb { min_x: 0.2, min_y: 1.0, min_z: 0.2, max_x: 0.8, max_y: 2.8, max_z: 0.8 }) }
+    var store = Entities.new()
+    store.add_thrown(ThrownItem.rocket_stuck(7, 155, 3.5, 5.0, 0.5, none, rocket_item(), 0, 1, 1))
+    store.rockets_let_go(1, Stuck { x: 3.5, y: 5.0, z: 0.5, vx: 0.0, vy: -0.5, vz: 0.0, gliding: true, x_rot: 0.0f32, yaw: 0.0f32, left: false })
+    store.rockets_moved(1, 0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.place_player(1, 0.5, 1.0, 0.5)
+    var bursts = List<(i32, RocketBurst)>()
+    for t in 0..30 {
+        tick_once(s, mut store, w, [renewed.copy()])
+        for shown in store.take_shown() {
+            if let Shown.Burst(b) = shown {
+                bursts.push((t, b.copy()))
+            }
+        }
+    }
+    if bursts.len() != 1 {
+        panic("a rocket kept on a respawned player burst {bursts.len()} times")
+    }
+    let (t, b) = bursts[0].copy()
+    if t < 5 or b.at != (0.5, 1.0, 0.5) or b.hurts.len() != 1 or b.hurts[0] != (1, 0.5, 0.5, 7.0f32) {
+        panic("a rocket kept on a respawned player burst on tick {t} at {b.at}, hurting {b.hurts}")
+    }
+    println("rocket respawn moved: one kept on a respawned player sits at the respawn point and bursts at its lifetime, the new one there hurt fully")
 }
 
 // A projectile's first tick's `PROJECTILE_SHOOT`, made by its owner, `Projectile.tick`'s
