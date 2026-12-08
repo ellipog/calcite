@@ -8884,8 +8884,21 @@ impl Network {
                 match stop {
                     TickStop.Command(cx, cy, cz) => self.tick_due(d, cx, cy, cz),
                     // A dispenser's spawn egg or mob bucket, its mob spawned before the next
-                    // dispenser draws its slot, `EntityType.spawn` in its tick (CAL-603).
-                    TickStop.Spawn => self.make_drops(d),
+                    // dispenser draws its slot, `EntityType.spawn` in its tick (CAL-603); or what
+                    // a dispenser let go that one still to tick finds, an armor stand, a boat or
+                    // primed TNT, `addFreshEntity` in its tick. Then what the dispensers still to
+                    // tick find made again, so the stand wears the next one's armor and the mob
+                    // is sheared or saddled, as vanilla's `getEntitiesOfClass` finds them
+                    // (CAL-1397).
+                    TickStop.Spawn => {
+                        self.make_drops(d)
+                        if self.levels[d].ticks_dispensers() {
+                            let (blockers, wearers, shearables) = self.dispenser_reach(d)
+                            self.levels[d].place.blockers = blockers
+                            self.levels[d].place.wearers = wearers
+                            self.levels[d].place.shearables = shearables
+                        }
+                    },
                 }
                 self.relend_world()
                 if lends {
@@ -13052,6 +13065,61 @@ impl Network {
         self.send_level_events(d)
     }
 
+    // What a dispenser's tick finds of the level `d`'s entities (CAL-378): the boxes of what
+    // blocks building, which a dispensed shulker box looks for (CAL-652); those it may put
+    // equipment on, the level's players among them; and those its shears, brush, chest, flint
+    // and steel or block may act on. Made as the level's block ticks start, and again after each
+    // stop that made what a block tick let go where a dispenser's still to tick, as vanilla's
+    // `getEntitiesOfClass` finds what was added since (CAL-1397).
+    fn dispenser_reach(self, d: usize) -> (List<Aabb>, List<Wearer>, List<Shearable>) {
+        var blockers = List<Aabb>()
+        var wearers = List<Wearer>()
+        var shearables = List<Shearable>()
+        if d >= self.entities.len() {
+            return (blockers, wearers, shearables)
+        }
+        let es = self.entities[d] else return (blockers, wearers, shearables)
+        blockers = es.list.blocking()
+        wearers = es.list.wearers()
+        shearables = es.list.shearables()
+        // A copper golem's ready where its antenna's `#shearable_from_copper_golem`
+        // (CAL-653).
+        if let items = self.items {
+            for k in 0..shearables.len() {
+                if shearables[k].species == COPPER_GOLEM {
+                    if let iid = items.builtin_id("item", shearables[k].holds.copy()) {
+                        shearables[k].ready = items.holder_set_has("item", Tag.Str(String("#minecraft:shearable_from_copper_golem")), iid)
+                    }
+                }
+            }
+        }
+        // The level's players among those a dispenser may put equipment on (CAL-378):
+        // alive and no spectators, each empty slot open, as a player may use every slot.
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.dim != d or c.player.mode == GameType.Spectator or self.player_health(slot) <= 0.0f32 {
+                continue
+            }
+            let (bounds, _, _) = self.player_box(slot) ?? (Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }, 0.0, 0.0)
+            var open = List<bool>()
+            for k in 0..slot_names().len() {
+                open.push(worn_in(c, k) == none)
+            }
+            wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
+            // Among those a dispenser's shears may cut loose where they hold leads,
+            // `tryShearEntity`'s `shearOffAllLeashConnections` of any entity in the block,
+            // a player's `leashableLeashedTo` the leads within the 32 block cube about them
+            // (CAL-1295).
+            if not es.list.leashed_to(c.player.entity_id, true, c.player.joined, leash_area(bounds)).is_empty() {
+                shearables.push(Shearable { id: c.player.entity_id, bounds: bounds, species: -1, leashes: true, ready: false, order: es.list.order_in_sections(c.player.entity_id) })
+            }
+        }
+        return (blockers, wearers, shearables)
+    }
+
     // What the block ticks of the level `d`, random and scheduled, read of it this tick besides
     // its blocks: its sky's darkening, its players who aren't spectators, the game rule
     // `fire_spread_radius_around_player`, whether its water evaporates, the difficulty (D338);
@@ -13149,49 +13217,15 @@ impl Network {
                 }
                 arrows = es.list.arrow_places()
                 touchers = es.list.touchers()
-                blockers = es.list.blocking()
                 carts = es.list.cart_boxes()
                 sitting_cats = es.list.sitting_cats()
                 if let shared = self.levels[d].shared_env() {
                     cart_outputs = es.list.cart_outputs(shared.value.facts)
                 }
-                wearers = es.list.wearers()
-                shearables = es.list.shearables()
-                // A copper golem's ready where its antenna's `#shearable_from_copper_golem`
-                // (CAL-653).
-                if let items = self.items {
-                    for k in 0..shearables.len() {
-                        if shearables[k].species == COPPER_GOLEM {
-                            if let iid = items.builtin_id("item", shearables[k].holds.copy()) {
-                                shearables[k].ready = items.holder_set_has("item", Tag.Str(String("#minecraft:shearable_from_copper_golem")), iid)
-                            }
-                        }
-                    }
-                }
-                // The level's players among those a dispenser may put equipment on (CAL-378):
-                // alive and no spectators, each empty slot open, as a player may use every slot.
-                for slot in 0..self.connections.len() {
-                    if not self.playing(slot) {
-                        continue
-                    }
-                    let c = self.connections[slot] else continue
-                    if c.player.dim != d or c.player.mode == GameType.Spectator or self.player_health(slot) <= 0.0f32 {
-                        continue
-                    }
-                    let (bounds, _, _) = self.player_box(slot) ?? (Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }, 0.0, 0.0)
-                    var open = List<bool>()
-                    for k in 0..slot_names().len() {
-                        open.push(worn_in(c, k) == none)
-                    }
-                    wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
-                    // Among those a dispenser's shears may cut loose where they hold leads,
-                    // `tryShearEntity`'s `shearOffAllLeashConnections` of any entity in the block,
-                    // a player's `leashableLeashedTo` the leads within the 32 block cube about them
-                    // (CAL-1295).
-                    if not es.list.leashed_to(c.player.entity_id, true, c.player.joined, leash_area(bounds)).is_empty() {
-                        shearables.push(Shearable { id: c.player.entity_id, bounds: bounds, species: -1, leashes: true, ready: false, order: es.list.order_in_sections(c.player.entity_id) })
-                    }
-                }
+                let (found_blocking, found_wearers, found_shearables) = self.dispenser_reach(d)
+                blockers = found_blocking
+                wearers = found_wearers
+                shearables = found_shearables
             }
         }
         let rain = self.world.dims[d].weather.rain_level()

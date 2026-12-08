@@ -1,0 +1,207 @@
+/// Checks that a dispenser's tick stops the level's block ticks where it let go what a dispenser
+/// ticking after it in the same tick finds, as a spawn egg's mob does, so the network makes it
+/// before that one ticks, as vanilla adds it to the level at once (CAL-1397). On a flat level, one
+/// redstone block powering an armor stand's dispenser and then two of sticks stops them after the
+/// stand's and not after either stick's; one powering a dispenser of sticks and then an armor
+/// stand's, with no dispenser to tick after it, doesn't stop them.
+module test.dispenser_stops
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Dropped, Level, SPAWN_RADIUS, TickStop}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries (4 and 2).
+fn block_facts() -> Facts {
+    return match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn with(f: Facts, state: u32, prop: str, value: str) -> u32 {
+    return match f.with_name(state, String(prop), String(value)) {
+        ok(s) => s,
+        err(_) => panic("no {prop}={value}"),
+    }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player at its middle, so
+// its chunks tick.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+// A dispenser at x, y, z facing `facing`, holding one of `item` in its first slot.
+fn put_dispenser(f: Facts, level: mut Level, x: i32, y: i32, z: i32, facing: str, item: str) {
+    check(level.set_block(x, y, z, with(f, named(f, "dispenser"), "facing", facing), UPDATE_ALL), "a dispenser wasn't set")
+    var one = JavaHashMap<String, Tag>()
+    one.insert("Slot", Tag.Byte(0))
+    one.insert("id", Tag.Str(String(item)))
+    one.insert("count", Tag.Int(1))
+    level.set_block_entity_key(x, y, z, "Items", Tag.List([Tag.Compound(one)]))
+}
+
+// The redstone block at x, y, z set, then the 3 ticks after it run, so its dispensers' ticks, 4
+// on, come next, `start_block_ticks` taking them with the network's stops on.
+fn power_and_wait(f: Facts, level: mut Level, x: i32, y: i32, z: i32) {
+    check(level.set_block(x, y, z, named(f, "redstone_block"), UPDATE_ALL), "the redstone block wasn't set")
+    for _ in 0..3 {
+        level.game_time += 1
+        level.run_block_ticks()
+    }
+    level.game_time += 1
+    level.runs_commands = true
+    level.start_block_ticks()
+}
+
+fn stopped_to_spawn(stop: TickStop?) -> bool {
+    return match stop {
+        some(TickStop.Spawn) => true,
+        _ => false,
+    }
+}
+
+fn vehicle(d: Dropped) -> bool {
+    return match d {
+        Dropped.Vehicle(_) => true,
+        _ => false,
+    }
+}
+
+fn spilled(d: Dropped) -> bool {
+    return match d {
+        Dropped.Spilled(_, _, _, _, _, _, _) => true,
+        _ => false,
+    }
+}
+
+// What the level reported isn't in Calcite yet, one line each.
+fn quiet(level: mut Level, what: str) {
+    var out = String("")
+    for e in level.take_lines() {
+        if e.message.contains("isn't in Calcite yet") {
+            out = "{out}{e.message}; "
+        }
+    }
+    if not out.is_empty() {
+        panic("{what} reported {out}")
+    }
+}
+
+// The redstone block's neighbours told west, east, then north, `updateNeighborsAt`'s order, so
+// the armor stand's dispenser west of it ticks first, then the stick's east of it and the one
+// north. The stand's stops the block ticks, the stand alone let go; neither stick's does, a
+// thrown item being nothing a dispenser finds.
+fn stand_stops_for_the_next() {
+    let f = block_facts()
+    var level = flat_level(f)
+    put_dispenser(f, mut level, 4, -60, 17, "north", "minecraft:armor_stand")
+    put_dispenser(f, mut level, 6, -60, 17, "north", "minecraft:stick")
+    put_dispenser(f, mut level, 5, -60, 16, "west", "minecraft:stick")
+    power_and_wait(f, mut level, 5, -60, 17)
+    check(stopped_to_spawn(level.resume_block_ticks()), "the armor stand's dispenser didn't stop the block ticks")
+    let first = level.take_dropped()
+    check(first.len() == 1 and vehicle(first[0].copy()), "the armor stand wasn't all its dispenser let go before the stop")
+    check(level.resume_block_ticks() == none, "a stick's dispenser stopped the block ticks")
+    let rest = level.take_dropped()
+    check(rest.len() == 2 and spilled(rest[0].copy()) and spilled(rest[1].copy()), "the sticks weren't thrown")
+    quiet(mut level, "the dispensers")
+}
+
+// A dispenser of sticks west of the redstone block, then an armor stand's north of it, the last
+// to tick: nothing's to find the stand, so the block ticks run to the end.
+fn last_stand_runs_on() {
+    let f = block_facts()
+    var level = flat_level(f)
+    put_dispenser(f, mut level, 24, -60, 17, "north", "minecraft:stick")
+    put_dispenser(f, mut level, 25, -60, 16, "west", "minecraft:armor_stand")
+    power_and_wait(f, mut level, 25, -60, 17)
+    check(level.resume_block_ticks() == none, "the last dispenser's armor stand stopped the block ticks")
+    let made = level.take_dropped()
+    check(made.len() == 2 and spilled(made[0].copy()) and vehicle(made[1].copy()), "the stick and then the armor stand weren't let go")
+    quiet(mut level, "the dispensers")
+}
+
+pub fn main() {
+    stand_stops_for_the_next()
+    last_stand_runs_on()
+    println("ok")
+}
