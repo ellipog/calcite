@@ -3496,7 +3496,13 @@ pub struct Network {
     // Whether what's done now is held, `held_grants`, whatever it needs, as a fishing hook
     // another player owns, reeled in by the one out of the connections, grants its owner what it
     // gives once both are among the others, so its announcement reaches both (CAL-1363).
+    // Grants held until every player is back in `self.connections`, for function rewards or when
+    // `holding_grants` is set (CAL-1240, CAL-1363).
     holding_grants: bool = false
+    // Announcements from cross-player grants made while `con` is out of `self.connections`,
+    // delivered inline to `con` via `send_pending_grant_chat` (CAL-1446).
+    catching_grant_chat: bool = false
+    pending_grant_chat: List<Component> = List<Component>()
     // The fishing hooks gone from their level, each as it went and with that level, that a
     // player's `fishing` still holds, as vanilla's `Player.fishing` keeps the removed object,
     // which that player's rod reels in, `retrieve`, each time they use it, `hook_went`
@@ -12150,7 +12156,11 @@ impl Network {
                     if in_world(con) and lit_near(con, d, p) {
                         self.beacon_constructed(mut con, p.levels)
                     }
+                    let was = self.catching_grant_chat
+                    self.catching_grant_chat = true
                     self.beacon_lit(d, p)
+                    self.catching_grant_chat = was
+                    self.send_pending_grant_chat(mut con)
                     continue
                 }
                 let first = in_world(con) and pulse_near(con, d, p, f64(self.world.dims[d].height))
@@ -12159,9 +12169,13 @@ impl Network {
                     if first {
                         _ = self.effect_player(mut con, e.copy(), none)
                     }
+                    let was = self.catching_grant_chat
+                    self.catching_grant_chat = true
                     for i in near.copy() {
                         self.give_slot_effect(i, e.copy())
                     }
+                    self.catching_grant_chat = was
+                    self.send_pending_grant_chat(mut con)
                 }
                 continue
             }
@@ -13975,6 +13989,7 @@ impl Network {
             }
             if let alive = play_rest {
                 self.connections[i] = some(con)
+                self.grants_due_slots()
                 self.tick_play_end(i, alive, now)
                 con = match self.connections[i].take() {
                     some(back) => back,
@@ -13987,6 +14002,7 @@ impl Network {
                 self.tick_second(mut con)
             }
             self.connections[i] = some(con)
+            self.grants_due_slots()
         }
         var unhandled = false
         for c in self.connections {
@@ -17951,7 +17967,7 @@ impl Network {
             return done.granted
         }
         let rewards = a.value.all[at].rewards.copy()
-        if self.holding_grants or ((rewards.loot != none or rewards.function != none) and not self.world_whole()) {
+        if self.holding_grants or (self.catching_grant_chat and rewards.function != none) or ((rewards.loot != none or rewards.function != none) and not self.world_whole()) {
             self.held_grants.push((con.player.entity_id, at))
             return true
         }
@@ -18079,10 +18095,28 @@ impl Network {
                     // Everyone's told, the player too, who's among them.
                     let message = Component.translatable("chat.type.advancement.{frame}", [self.player_name(profile), name])
                     self.broadcast_system(message.copy(), Look.Quiet)
+                    if self.catching_grant_chat {
+                        self.pending_grant_chat.push(message.copy())
+                    }
                     if con.information.chat_visibility != ChatVisibility.Hidden {
                         self.send(mut con, ClientboundSystemChat { content: message, overlay: false }, State.Play)
                     }
                 }
+            }
+        }
+    }
+
+    // Delivers any cross-player advancement chat announcements collected while `con` was out of
+    // `self.connections` inline at the vanilla point (CAL-1446).
+    fn send_pending_grant_chat(mut self, con: mut Connection) {
+        if self.pending_grant_chat.is_empty() {
+            return
+        }
+        let msgs = self.pending_grant_chat.copy()
+        self.pending_grant_chat.clear()
+        if con.information.chat_visibility != ChatVisibility.Hidden {
+            for message in msgs {
+                self.send(mut con, ClientboundSystemChat { content: message.copy(), overlay: false }, State.Play)
             }
         }
     }
@@ -21721,7 +21755,7 @@ impl Network {
                 _ = self.entity_seed(id)
                 return none
             },
-            Dropped.Golem(kind, x, y, z) => return self.build_golem(d, kind, x, y, z),
+            Dropped.Golem(kind, x, y, z) => return self.build_golem(d, kind, x, y, z, except != none),
             Dropped.Structure => {
                 self.fill_template_entities(d)
                 self.resolve_placed_books(d)
@@ -21903,8 +21937,11 @@ impl Network {
                 return none
             },
             Dropped.Darkness(x, y, z, radius) => {
-                // The player who made it, out of their slot, is darkened by `make_drops_for`.
-                self.darken_around(d, (x, y, z), radius, none, none)
+                // When called from `make_drops_for` (`except != none`), `darken_around_with`
+                // handles all players including `con` in `entered` order (CAL-1446).
+                if except == none {
+                    self.darken_around(d, (x, y, z), radius, none, none)
+                }
                 return none
             },
             Dropped.ReserveFalling => {
@@ -22186,10 +22223,9 @@ impl Network {
                         }
                     }
                 }
+                self.send_pending_grant_chat(mut con)
                 if let Dropped.Darkness(x, y, z, radius) = dropped {
-                    if con.player.dim == d {
-                        self.darkens(mut con, (x, y, z), radius, none, none)
-                    }
+                    self.darken_around_with(d, (x, y, z), radius, none, none, mut con)
                 }
                 if let Dropped.HeartBroken(u, player) = dropped {
                     // The heart they broke's creaking dead of their attack once they're back
@@ -23255,6 +23291,7 @@ impl Network {
                 self.send_post_effects(mut con)
             }
             self.connections[slot] = some(con)
+            self.grants_due_slots()
         }
         // What the listeners heard in their tick, a delayed break finished or a container's
         // menu closed, told them before the next entity ticks, as `post` has each handle it there
@@ -23963,6 +24000,9 @@ impl Network {
             if c.player.entity_id == id {
                 return c.player.inventory.selected(c.player.selected)
             }
+        }
+        if let g = es.list.gone_name(id) {
+            return g.hand.copy()
         }
         return none
     }
@@ -33696,6 +33736,34 @@ impl Network {
         }
     }
 
+    // `darken_around` while `con` is out of `self.connections`, visiting `con` at its `entered`
+    // position among `level_slots(d)` and forwarding cross-player advancement chat (CAL-1446).
+    fn darken_around_with(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?, con: mut Connection) {
+        var done_con = con.player.dim != d
+        for slot in self.level_slots(d) {
+            var before = false
+            if not done_con {
+                if let c = self.connections[slot] {
+                    before = con.player.entered < c.player.entered
+                }
+            }
+            if before {
+                done_con = true
+                self.darkens(mut con, at, radius, source, by)
+            }
+            var other = self.connections[slot].take() else continue
+            let was = self.catching_grant_chat
+            self.catching_grant_chat = true
+            self.darkens(mut other, at, radius, source, by)
+            self.catching_grant_chat = was
+            self.connections[slot] = some(other)
+            self.send_pending_grant_chat(mut con)
+        }
+        if not done_con {
+            self.darkens(mut con, at, radius, source, by)
+        }
+    }
+
     // `applyDarknessAround`'s darkness on the player of `con`, where it takes (CAL-296), from the
     // warden `by`, where there's one (CAL-755).
     fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
@@ -40520,6 +40588,7 @@ impl Network {
         }
         let id = con.player.entity_id
         self.connections[slot] = some(con)
+        self.grants_due_slots()
         if b.flying {
             return none
         }
@@ -52737,6 +52806,7 @@ impl Network {
                 knot_event = some("minecraft:block_attach")
             }
         }
+        let pre_knot: LootEntity? = if used { level_looted(all.list, kid) } else { none }
         self.put_entities(d, all)
         if not steps.is_empty() {
             self.send_leash_steps(d, steps, mut con)
@@ -52754,7 +52824,7 @@ impl Network {
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
         }
         if used {
-            if let seen = self.entity_looted(d, kid, con) {
+            if let seen = self.any_looted(d, kid, con) ?? pre_knot {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
             self.send_level_events_with(d, mut con)
@@ -54481,8 +54551,12 @@ impl Network {
                 if let picker = self.looted(con) {
                     if let taken = self.connections[slot].take() {
                         var owner = taken
+                        let was = self.catching_grant_chat
+                        self.catching_grant_chat = true
                         self.thrown_picked_up_by(mut owner, d, e_stack.copy(), picker)
+                        self.catching_grant_chat = was
                         self.connections[slot] = some(owner)
+                        self.send_pending_grant_chat(mut con)
                     }
                 }
             }
@@ -65780,7 +65854,7 @@ impl Network {
         // armor, `armor_pending` (CAL-721).
         var armor: (Tag, LootParams)? = none
         if s.enchanted {
-            if let held = held_in(con, 0) {
+            if let held = weapon_item(con) {
                 armor = some((held, damage_context(self.brief_of(con), view, this)))
             }
         }
@@ -66538,10 +66612,10 @@ impl Network {
         return 0.0f32
     }
 
-    // Whether what's in the player's main hand is enchanted (CAL-162).
+    // Whether what the player attacks with is enchanted (CAL-162, CAL-1446).
     fn held_enchanted(self, con: Connection) -> bool {
         let items = self.items else return false
-        let held = held_in(con, 0) else return false
+        let held = weapon_item(con) else return false
         return not items.enchantments(held).is_empty()
     }
 
@@ -67704,7 +67778,7 @@ impl Network {
             self.open_boat_chest(mut con, d, id)
         }
         if rode or (chest and (secondary or not room)) {
-            if let seen = self.entity_looted(d, id, con) {
+            if let seen = self.any_looted(d, id, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
             // `SUCCESS`, swung for those who see them with what their hand held,
@@ -67860,7 +67934,7 @@ impl Network {
         if wear > 0 {
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
         }
-        if let seen = self.entity_looted(d, id, con) {
+        if let seen = self.any_looted(d, id, con) {
             let awarded: Tag? = if without_item { none } else { held.copy() }
             self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", awarded, seen)
         }
@@ -67903,7 +67977,7 @@ impl Network {
             let held = held_in(con, hand)
             self.open_boat_chest(mut con, d, id)
             if con.player.mode != GameType.Spectator {
-                if let seen = self.entity_looted(d, id, con) {
+                if let seen = self.any_looted(d, id, con) {
                     self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
                 }
                 self.swing_and_reset(mut con, hand, kind, duration, false)
@@ -67918,7 +67992,7 @@ impl Network {
             // its menu the client's to open; else `PASS` (CAL-388).
             if con.player.abilities.instabuild and con.player.level >= GAMEMASTERS {
                 let held = held_in(con, hand)
-                if let seen = self.entity_looted(d, id, con) {
+                if let seen = self.any_looted(d, id, con) {
                     self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
                 }
                 self.swing_and_reset(mut con, hand, kind, duration, false)
@@ -67947,7 +68021,7 @@ impl Network {
                     }
                 }
             }
-            if let seen = self.entity_looted(d, id, con) {
+            if let seen = self.any_looted(d, id, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
             }
             self.swing_and_reset(mut con, hand, kind, duration, false)
@@ -67962,7 +68036,7 @@ impl Network {
         if not con.player.shift {
             rode = self.board_forced(d, mut con, (who.most, who.least), id, none, false)
         }
-        if let seen = self.entity_looted(d, id, con) {
+        if let seen = self.any_looted(d, id, con) {
             self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
         }
         if rode {
@@ -70194,16 +70268,9 @@ impl Network {
             let dying = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
             let would = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying.copy(), (x, y, z), base)
             if mob.experience_drops() and would > 0 {
-                if player_is(con, mob.living.hurt_by_mob, -1) {
-                    // The player who dealt the blow, out of their slot, `tryAwardItSpreadsAdvancement`.
-                    self.catalyst_cursors(d, cat, at, would, none, -1, none, Blow {})
-                    let me = self.looted(con)
-                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", dying, Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true })
-                } else {
-                    let me = self.looted(con)
-                    let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
-                    self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(dying), blow)
-                }
+                let me = self.looted(con)
+                let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
+                self.catalyst_cursors_with(d, cat, at, would, mob.living.hurt_by_mob, -1, some(dying), blow, mut con)
             }
         }
         let drops = mob.drops_loot()
@@ -91235,6 +91302,24 @@ impl Network {
         }
     }
 
+    // `catalyst_cursors` while `con` is taken out of `self.connections` (CAL-1446): matches `con`
+    // directly for self-kills or own kills, and holds other players' grants so `con` receives their
+    // advancement announcements once returned to `self.connections`.
+    fn catalyst_cursors_with(mut self, d: usize, cat: (i32, i32, i32), at: (f64, f64, f64), would: i32, who: (i64, i64)?, who_id: i32, victim: LootEntity?, blow: Blow, con: mut Connection) {
+        if player_is(con, who, who_id) {
+            self.catalyst_cursors(d, cat, at, would, none, -1, none, Blow {})
+            if let killed = victim {
+                self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", killed, blow)
+            }
+            return
+        }
+        let was = self.catching_grant_chat
+        self.catching_grant_chat = true
+        self.catalyst_cursors(d, cat, at, would, who, who_id, victim, blow)
+        self.catching_grant_chat = was
+        self.send_pending_grant_chat(mut con)
+    }
+
     // `CatalystListener.handleGameEvent` of a death the player of `con` is taken to have made, out
     // of their slot, as `BlockAttachedEntity.kill` and `ArmorStand.kill` make it by who broke it
     // (CAL-1017): where a catalyst of the level `d` took it, it takes them in as the one who died,
@@ -91255,7 +91340,7 @@ impl Network {
             return
         }
         let victim = self.looted(con)
-        self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow)
+        self.catalyst_cursors_with(d, cat, at, would, none, killer, victim, blow, mut con)
     }
 
     // `getLastDamageSource` of the player of `con` as a catalyst told of their death reads it:
@@ -91291,6 +91376,7 @@ impl Network {
         var con = self.connections[slot].take() else return
         self.catalyst_took_player(d, mut con)
         self.connections[slot] = some(con)
+        self.grants_due_slots()
     }
 
     // `CatalystListener.handleGameEvent` of a death the living mob `id` of the level `d` is taken
@@ -98627,7 +98713,7 @@ impl Network {
     // `EntitySpawnReason.TRIGGERED` makes it, with nothing more, `snapTo` at no turn, and added,
     // `addFreshEntity`. Then each player there who isn't a spectator, `NO_SPECTATORS`, whose box
     // meets the golem's grown by 5 is told they summoned it, `SUMMONED_ENTITY`. Its ID.
-    fn build_golem(mut self, d: usize, kind: i32, x: f64, y: f64, z: f64) -> i32? {
+    fn build_golem(mut self, d: usize, kind: i32, x: f64, y: f64, z: f64, hold: bool) -> i32? {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return none
         }
@@ -98653,11 +98739,16 @@ impl Network {
         let near = golem.living.body.bounding_box().inflate(5.0, 5.0, 5.0)
         let seen = golem.loot_entity()
         self.add_mob(d, golem)
+        let was = self.catching_grant_chat
+        if hold {
+            self.catching_grant_chat = true
+        }
         for slot in 0..self.connections.len() {
             var con = self.connections[slot].take() else continue
             self.told_summoned(d, near, seen.copy(), mut con)
             self.connections[slot] = some(con)
         }
+        self.catching_grant_chat = was
         self.golem_built = some((near, seen))
         if copper {
             // Once it's added and its players told, as weathered as its copper, then heard, `spawn`
@@ -98759,11 +98850,15 @@ impl Network {
     fn build_wither_with(mut self, d: usize, x: f64, y: f64, z: f64, yaw: f32, con: mut Connection) -> i32? {
         let (wither, near, seen) = self.wither_made(d, x, y, z, yaw) else return none
         let id = wither.living.body.id
+        let was = self.catching_grant_chat
+        self.catching_grant_chat = true
         for slot in 0..self.connections.len() {
             var other = self.connections[slot].take() else continue
             self.told_summoned(d, near, seen.copy(), mut other)
             self.connections[slot] = some(other)
         }
+        self.catching_grant_chat = was
+        self.send_pending_grant_chat(mut con)
         self.told_summoned(d, near, seen, mut con)
         self.add_mob(d, wither)
         return some(id)
@@ -101852,8 +101947,21 @@ impl Network {
         var held: Tag? = none
         if let slot = self.slot_of_entity(direct) {
             if let c = self.connections[slot] {
-                let main = held_in(c, 0)
-                held = if using_item(c) { if used_hand(c) == 0 { main } else { none } } else { main }
+                if c.player.mode != GameType.Spectator {
+                    let active_slot = if using_item(c) {
+                        if used_hand(c) == 1 { 45usize } else { usize.wrap(36 + c.player.selected) }
+                    } else {
+                        usize.wrap(36 + c.player.selected)
+                    }
+                    if (i32(c.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and c.player.spin_item != none {
+                        if c.player.spin_slot == active_slot {
+                            held = spin_stack(c)
+                        }
+                    } else {
+                        let main = held_in(c, 0)
+                        held = if using_item(c) { if used_hand(c) == 0 { main } else { none } } else { main }
+                    }
+                }
             }
         } else if self.lent_direct(direct) {
             // A mob whose own hit it is, lent out the while, what it holds in its main hand
@@ -102009,7 +102117,7 @@ impl Network {
             let would = self.player_experience_by(mut con, d, base, cause)
             if would > 0 {
                 let victim = self.looted(con)
-                self.catalyst_cursors(d, cat, at, would, none, killer, victim, last)
+                self.catalyst_cursors_with(d, cat, at, would, none, killer, victim, last, mut con)
             }
         }
         let me = con.player.entity_id
@@ -105687,12 +105795,10 @@ fn smash_push(living: mut Living, lf: LivingFacts, x: f64, y: f64, z: f64, fell:
     if not (power > 0.0) {
         return
     }
-    // `Vec3.normalize`, then `scale`.
+    // `Vec3.normalize`, then `scale`, then `Entity.push` so frozen creakings (`unpushed`) and
+    // shulkers (`still`) match vanilla (CAL-1446).
     let (px, pz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (dx / length * power, dz / length * power) }
-    living.body.vx = living.body.vx + px
-    living.body.vy = living.body.vy + f64(0.7f32)
-    living.body.vz = living.body.vz + pz
-    living.body.needs_sync = true
+    living.body.push(px, f64(0.7f32), pz)
 }
 
 // A tag as `writeNbt` sends it (CAL-446): in network form, or an end tag for none.
