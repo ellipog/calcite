@@ -1,0 +1,659 @@
+/// Unit tests for CAL-1457 (10 Round 32 normal-play gaps across combat, animals, bosses #1-#2,
+/// and commands-advancements #1-#2):
+/// 1. Guardian/Elder Guardian melee spikes with `self.items` and `self.entities[d]` restored
+///    (Protection enchantments, armor wear, Totem of Undying, Curse of Vanishing, XP/item drops,
+///    shoulder parrots, Infested silverfish).
+/// 2. Heart-bound Creaking `Shown.Event(66)` and `Shown.HeartHurt(home)` drained synchronously
+///    in `Network.hurt_mob` before `entity.creaking.sway`.
+/// 3. Wolf/Horse melee `BODY_BREAK` (`ClientboundEntityEvent(65)`) sent to lent attacker `con`.
+/// 4. Wolf armor breaking hit sound plays the wolf's own hurt sound instead of
+///    `item.wolf_armor.damage`.
+/// 5. Stale `hurt_by_mob_name` cleared in `player_dies` after same-tick attacker removal
+///    (exploded Creeper, broken Thorns ArmorStand).
+/// 6. UUID re-resolution in `player_dies` for `hurt_by_mob` after same-tick cross-dimension move.
+/// 7. `Living.base_tick` updates `hurt_by_mob_stamp = body.tick_count` when clearing `hurt_by_mob`.
+/// 8. Wither Rose on cross-dimension mob death (`is_wither_uuid_any_dim`).
+/// 9. Warden cross-dimension player projectile does not add anger or reset `DIG_COOLDOWN`.
+/// 10. `SulfurCube` `ITEM_USED` stat awarded after consuming `fire_charge` / wearing
+///     `flint_and_steel` (awards `minecraft:air` when emptied).
+module test.cal_1457
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.state.{State}
+import random.source.{RandomSource}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.body.{EntitySound}
+import world.chunk.{BlockStates}
+import world.damage.{Damage}
+import world.experience_orb.{Follower}
+import world.living.{BODY_SLOT, LivingFacts, Ward, Warding}
+import world.loot.{LootParams}
+import world.mob.{Mob, WOLF}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+struct DummyWard {}
+
+impl Warding for DummyWard {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        _ = theirs
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        return (false, List<String>())
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    guardian_melee_spikes(v, rsa)
+    creaking_melee_sync_hurt(v, rsa)
+    wolf_and_horse_melee_body_break(v, rsa)
+    wolf_armor_breaking_hit_sound(v)
+    same_tick_removed_attacker_no_stale_credit(v, rsa)
+    same_tick_uuid_reresolution_in_player_dies(v, rsa)
+    living_base_tick_updates_hurt_by_mob_stamp(v)
+    cross_dim_wither_rose_on_mob_death(v, rsa)
+    warden_cross_dim_projectile_no_anger(v, rsa)
+    sulfur_cube_item_used_stat_order(v, rsa)
+    println("ok")
+}
+
+fn parse_health(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in health output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad health float in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn index_of(heard: List<String>, name: str) -> i32 {
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+fn last_system_chat(rig: mut Rig) -> String {
+    let entries = rig.server.take_logs()
+    var i = entries.len()
+    while i > 0 {
+        i -= 1
+        let msg = entries[i].message.copy()
+        if msg.starts_with("System chat: ") and not msg.starts_with("System chat: [") {
+            return msg
+        }
+    }
+    return String()
+}
+
+// Fix 1: Guardian/Elder Guardian melee spikes with `self.items` and `self.entities[d]` restored.
+fn guardian_melee_spikes(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-guard"), String("Diver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Diver"))
+    rig.console(String("tp Diver 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon a NoAI Guardian (moving=false -> spikes extended) in front of Diver.
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c1457_g\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before, "guardian not seen")
+    let guard_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+
+    // 1a. Protection IV full netherite reduces spikes damage vs plain netherite AND wears armor.
+    rig.console(String("item replace entity Diver armor.head with minecraft:netherite_helmet"))
+    rig.console(String("item replace entity Diver armor.chest with minecraft:netherite_chestplate"))
+    rig.console(String("item replace entity Diver armor.legs with minecraft:netherite_leggings"))
+    rig.console(String("item replace entity Diver armor.feet with minecraft:netherite_boots"))
+    rig.tick()
+    let hp_before_plain = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+    let hp_after_plain = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    let plain_dmg = hp_before_plain - hp_after_plain
+    let chest_wear = answer(mut rig, String("data get entity Diver equipment.chest.components.\"minecraft:damage\""))
+    assert(plain_dmg > 0.3 and plain_dmg < 0.5, "unexpected plain netherite guardian spikes damage: {plain_dmg}")
+    assert(chest_wear.contains(": 1"), "expected chestplate to take 1 durability wear from guardian spikes, got: {chest_wear}")
+
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.console(String("effect give Diver minecraft:instant_health 1 10 true"))
+    rig.console(String("item replace entity Diver armor.head with minecraft:netherite_helmet[minecraft:enchantments=\{\"minecraft:protection\":4\}]"))
+    rig.console(String("item replace entity Diver armor.chest with minecraft:netherite_chestplate[minecraft:enchantments=\{\"minecraft:protection\":4\}]"))
+    rig.console(String("item replace entity Diver armor.legs with minecraft:netherite_leggings[minecraft:enchantments=\{\"minecraft:protection\":4\}]"))
+    rig.console(String("item replace entity Diver armor.feet with minecraft:netherite_boots[minecraft:enchantments=\{\"minecraft:protection\":4\}]"))
+    rig.tick()
+    let hp_before_prot = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+    let hp_after_prot = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    let prot_dmg = hp_before_prot - hp_after_prot
+    assert(prot_dmg > 0.0 and prot_dmg < plain_dmg * 0.5, "expected Protection IV to reduce guardian spikes damage: prot={prot_dmg}, plain={plain_dmg}")
+
+    // 1b. Totem of Undying saves a 1 HP player from Guardian melee spikes.
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.console(String("clear Diver"))
+    rig.console(String("item replace entity Diver weapon.offhand with minecraft:totem_of_undying"))
+    rig.console(String("damage Diver 19 minecraft:generic"))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+    let hp_totem = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    assert(hp_totem > 0.0, "expected Totem of Undying to save Diver from guardian spikes: hp={hp_totem}")
+    let offhand_after = answer(mut rig, String("data get entity Diver equipment.offhand"))
+    assert(not offhand_after.contains("totem_of_undying"), "expected totem to be consumed: {offhand_after}")
+
+    // 1c. Infested player hitting Guardian spawns silverfish cleanly.
+    rig.console(String("effect clear Diver"))
+    rig.console(String("effect give Diver minecraft:instant_health 1 10 true"))
+    rig.console(String("effect give Diver minecraft:infested 100 0 true"))
+    rig.tick()
+    var spawned_fish = false
+    for _ in 0..40 {
+        rig.console(String("effect give Diver minecraft:instant_health 1 10 true"))
+        rig.tick()
+        rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+        rig.tick()
+        let check_fish = answer(mut rig, String("execute if entity @e[type=minecraft:silverfish]"))
+        if check_fish.contains("Test passed") {
+            spawned_fish = true
+            break
+        }
+        for _ in 0..11 {
+            rig.tick()
+        }
+    }
+    assert(spawned_fish, "expected Infested player hitting Guardian to spawn silverfish")
+    rig.console(String("kill @e[type=minecraft:silverfish]"))
+    rig.console(String("effect clear Diver"))
+    rig.tick()
+
+    // 1d. Lethal Guardian melee spikes with normal item, Curse of Vanishing item, and XP levels:
+    // must NOT panic, drops apple + XP orbs, vanishes cursed sword, credits Guardian.
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.console(String("clear Diver"))
+    rig.console(String("give Diver minecraft:apple 1"))
+    rig.console(String("give Diver minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:vanishing_curse\":1\}] 1"))
+    rig.console(String("xp set Diver 5 levels"))
+    rig.console(String("damage Diver 19 minecraft:generic"))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+    let death_msg = last_system_chat(mut rig)
+    assert(death_msg.contains("Guardian"), "expected Guardian death message, got: {death_msg}")
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Diver Health")))
+    assert(hp_dead <= 0.0, "expected lethal guardian spikes to kill 1 HP Diver: hp={hp_dead}")
+    let apple_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:apple\"\}\}]"))
+    assert(apple_dropped.contains("Test passed"), "expected apple drop on guardian spikes death: {apple_dropped}")
+    let sword_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_sword\"\}\}]"))
+    assert(not sword_dropped.contains("Test passed"), "expected Curse of Vanishing sword not to drop: {sword_dropped}")
+    let xp_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:experience_orb]"))
+    assert(xp_dropped.contains("Test passed"), "expected XP orb drop on guardian spikes death: {xp_dropped}")
+
+    stopped(mut rig)
+    println("ok guardian melee spikes")
+}
+
+// Fix 2: Heart-bound Creaking drains `Shown.Event(66)` and `Shown.HeartHurt(home)` synchronously
+// inside `Network.hurt_mob` before `entity.creaking.sway`.
+fn creaking_melee_sync_hurt(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-creak"), String("Hitter"))
+    var rig = made
+    rig.console(String("gamerule spawn_phantoms false"))
+    rig.console(String("gamerule spawn_patrols false"))
+    rig.console(String("gamerule spawn_wandering_traders false"))
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamemode survival Hitter"))
+    rig.console(String("effect give Hitter minecraft:resistance 1000 4 true"))
+    rig.console(String("tp Hitter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Build an awake creaking heart between two pale oak logs at (0, -59, 4).
+    rig.console(String("setblock 0 -60 4 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -58 4 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -59 4 minecraft:creaking_heart[creaking_heart_state=awake]"))
+    rig.console(String("time set midnight"))
+    var creaking_id = -1
+    for _ in 0..120 {
+        let before = rig.clients[a].seen.len()
+        rig.tick()
+        let exists = answer(mut rig, String("execute if entity @e[type=minecraft:creaking]"))
+        if exists.contains("Test passed") {
+            if rig.clients[a].seen.len() > before {
+                creaking_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+            } else if not rig.clients[a].seen.is_empty() {
+                creaking_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+            }
+            break
+        }
+    }
+    assert(creaking_id >= 0, "creaking heart did not spawn a creaking")
+    // Move the creaking right in front of Hitter and freeze it for melee reach.
+    rig.console(String("tp @e[type=minecraft:creaking,limit=1] 0.5 -60 2.0"))
+    rig.console(String("data merge entity @e[type=minecraft:creaking,limit=1] \{NoAI:1b\}"))
+    rig.tick()
+
+    // Record packets on the EXACT melee hit tick!
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: creaking_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let ev_idx = index_of(rig.clients[a].heard, "entity_event")
+    let part_idx = index_of(rig.clients[a].heard, "level_particles")
+    let snd_idx = index_of(rig.clients[a].heard, "sound")
+    assert(ev_idx >= 0, "expected synchronous ClientboundEntityEvent(66) on melee hit of heart-bound creaking")
+    assert(part_idx >= 0, "expected synchronous trail particles from creakingHurt() on melee hit")
+    assert(snd_idx >= 0, "expected sound packet on melee hit of heart-bound creaking")
+    assert(ev_idx < part_idx, "expected EntityEvent(66) before creakingHurt() trail particles: ev={ev_idx}, part={part_idx}")
+    assert(part_idx < snd_idx, "expected trail particles before resin/sway sound: part={part_idx}, snd={snd_idx}")
+    let part_count = count_heard(rig.clients[a].heard, "level_particles")
+    assert(part_count >= 20, "expected at least 20 trail particles from creakingHurt(): got {part_count}")
+
+    stopped(mut rig)
+    println("ok creaking melee sync hurt")
+}
+
+// Fix 3: Wolf/Horse melee `BODY_BREAK` (`ClientboundEntityEvent(65)`) sent to lent attacker `con`.
+fn wolf_and_horse_melee_body_break(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-bodybrk"), String("Breaker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Breaker"))
+    rig.console(String("tp Breaker 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 3a. Tamed Wolf with wolf_armor at damage 60/64: diamond sword (7 dmg) breaks armor on melee hit.
+    rig.console(String("item replace entity Breaker weapon.mainhand with minecraft:diamond_sword"))
+    let seen_wolf = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:wolf 0.5 -60 2.0 \{NoAI:1b,Sitting:1b,Owner:[I;1,2,3,4],equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:damage\":60\}\}\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_wolf, "wolf not seen")
+    let wolf_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    for _ in 0..15 {
+        rig.tick()
+    }
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: wolf_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    let wolf_events = count_heard(rig.clients[a].heard, "entity_event")
+    assert(wolf_events >= 1, "expected lent attacker to receive BODY_BREAK entity_event(65) on wolf armor break: {wolf_events}")
+    let wolf_body = answer(mut rig, String("data get entity @e[type=minecraft:wolf,limit=1] equipment.body"))
+    assert(not wolf_body.contains("wolf_armor"), "expected wolf armor to be broken/empty: {wolf_body}")
+
+    // 3b. Horse with damageable iron_horse_armor (max_damage 10, damage 9): melee hit breaks it.
+    rig.console(String("kill @e[type=minecraft:wolf]"))
+    rig.tick()
+    let seen_horse = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:horse 0.5 -60 2.0 \{NoAI:1b,Tame:1b,equipment:\{body:\{id:\"minecraft:iron_horse_armor\",count:1,components:\{\"minecraft:max_damage\":10,\"minecraft:damage\":9,\"minecraft:equippable\":\{\"slot\":\"body\",\"damage_on_hurt\":1b\}\}\}\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_horse, "horse not seen")
+    let horse_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    for _ in 0..15 {
+        rig.tick()
+    }
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: horse_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    let horse_events = count_heard(rig.clients[a].heard, "entity_event")
+    assert(horse_events >= 1, "expected lent attacker to receive BODY_BREAK entity_event(65) on horse armor break: {horse_events}")
+
+    stopped(mut rig)
+    println("ok wolf and horse melee body break")
+}
+
+// Fix 4: Wolf armor breaking hit plays the wolf's own hurt sound instead of `item.wolf_armor.damage`.
+fn wolf_armor_breaking_hit_sound(v: Vanilla) {
+    let regs = v.registries.value.copy()
+    let bi = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[bi].copy(), regs.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let d = Damage.of(lf.damage, "mob_attack")
+
+    // Non-breaking hit (damage 0/64 + 7 = 7 < 64): plays `item.wolf_armor.damage`.
+    var w1 = Mob.made(lf, mf, WOLF, 0u32, 10, 101i64, 0.5, 0.0, 0.5)
+    w1.living.equipment[BODY_SLOT] = some(parse(String("\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:damage\":0\}\}"))!)
+    var sounds1 = List<EntitySound>()
+    var missing1 = List<String>()
+    let h1 = w1.hurt(lf, lf.damage, d, 7.0f32, 1i64, Ward {}, DummyWard {}, mut sounds1, mut missing1)
+    assert(h1.hurt, "non-breaking wolf hit should hurt")
+    var saw_armor_dmg = false
+    for s in sounds1 {
+        if s.sound == "item.wolf_armor.damage" {
+            saw_armor_dmg = true
+        }
+    }
+    assert(saw_armor_dmg, "expected item.wolf_armor.damage on non-breaking wolf armor hit")
+
+    // Breaking hit (damage 60/64 + 7 = 67 >= 64): plays wolf's own hurt sound, NOT `item.wolf_armor.damage`.
+    var w2 = Mob.made(lf, mf, WOLF, 0u32, 11, 102i64, 0.5, 0.0, 0.5)
+    w2.living.equipment[BODY_SLOT] = some(parse(String("\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:damage\":60\}\}"))!)
+    var sounds2 = List<EntitySound>()
+    var missing2 = List<String>()
+    let h2 = w2.hurt(lf, lf.damage, d, 7.0f32, 1i64, Ward {}, DummyWard {}, mut sounds2, mut missing2)
+    assert(h2.hurt, "breaking wolf hit should hurt")
+    var saw_wolf_hurt = false
+    var saw_armor_on_break = false
+    for s in sounds2 {
+        if s.sound == "item.wolf_armor.damage" {
+            saw_armor_on_break = true
+        }
+        if s.sound.contains("wolf") and s.sound.contains("hurt") {
+            saw_wolf_hurt = true
+        }
+    }
+    assert(not saw_armor_on_break, "breaking wolf armor hit must NOT play item.wolf_armor.damage")
+    assert(saw_wolf_hurt, "breaking wolf armor hit must play wolf's own hurt sound")
+    println("ok wolf armor breaking hit sound")
+}
+
+// Fix 5: Stale `hurt_by_mob_name` cleared in `player_dies` after same-tick attacker removal.
+fn same_tick_removed_attacker_no_stale_credit(v: Vanilla, rsa: RsaKey) {
+    // 5a. Exploded Creeper removed on tick T, then environmental death before tick T+1's baseTick.
+    let (made1, a1) = one_player(v, rsa, String("cal1457-stale1"), String("Escaper"))
+    var rig1 = made1
+    rig1.console(String("gamerule spawn_mobs false"))
+    rig1.console(String("difficulty normal"))
+    rig1.console(String("gamemode survival Escaper"))
+    rig1.console(String("item replace entity Escaper armor.head with minecraft:netherite_helmet"))
+    rig1.console(String("item replace entity Escaper armor.chest with minecraft:netherite_chestplate"))
+    rig1.console(String("item replace entity Escaper armor.legs with minecraft:netherite_leggings"))
+    rig1.console(String("item replace entity Escaper armor.feet with minecraft:netherite_boots"))
+    rig1.console(String("tp Escaper 0.5 -60 0.5 0 0"))
+    rig1.accept_pending(a1)
+    rig1.tick()
+
+    rig1.console(String("summon minecraft:creeper 0.5 -60 2.5 \{Fuse:1s,ignited:1b,CustomName:\"Boomer\"\}"))
+    rig1.tick()
+    let hp_after_boom = parse_health(answer(mut rig1, String("data get entity Escaper Health")))
+    assert(hp_after_boom < 20.0 and hp_after_boom > 0.0, "expected Escaper to survive Creeper blast: hp={hp_after_boom}")
+    // Immediately kill Escaper with lava BEFORE next tick's `player_base_hurts`.
+    rig1.console(String("damage Escaper 50 minecraft:lava"))
+    let msg1 = last_system_chat(mut rig1)
+    assert(msg1.contains("tried to swim in lava") and not msg1.contains("Boomer"), "removed Creeper must not appear in death message: {msg1}")
+    stopped(mut rig1)
+
+    // 5b. Breaking Thorns ArmorStand removed on 2nd hit, then environmental death before next baseTick.
+    let (made2, a2) = one_player(v, rsa, String("cal1457-stale2"), String("Puncher"))
+    var rig2 = made2
+    rig2.console(String("gamerule spawn_mobs false"))
+    rig2.console(String("gamemode survival Puncher"))
+    rig2.console(String("tp Puncher 0.5 -60 0.5 0 0"))
+    rig2.accept_pending(a2)
+    rig2.tick()
+
+    let seen_before = rig2.clients[a2].seen.len()
+    rig2.console(String("summon minecraft:armor_stand 0.5 -60 2.0 \{CustomName:\"FragileStand\",equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}"))
+    rig2.tick()
+    assert(rig2.clients[a2].seen.len() > seen_before, "armor stand not seen")
+    let stand_id = rig2.clients[a2].seen[rig2.clients[a2].seen.len() - 1]
+    // First punch: stand wobbles; 2nd punch within <= 5 ticks breaks it!
+    rig2.send(a2, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    for _ in 0..2 {
+        rig2.tick()
+    }
+    // Second punch breaks/removes the ArmorStand AND deals Thorns damage!
+    rig2.send(a2, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    rig2.tick()
+    let still_there = answer(mut rig2, String("execute if entity @e[type=minecraft:armor_stand]"))
+    assert(not still_there.contains("Test passed"), "expected 2nd punch to break ArmorStand: {still_there}")
+    // Immediately kill Puncher with lava BEFORE next tick's `player_base_hurts`.
+    rig2.console(String("damage Puncher 50 minecraft:lava"))
+    let msg2 = last_system_chat(mut rig2)
+    assert(msg2.contains("tried to swim in lava") and not msg2.contains("FragileStand"), "removed ArmorStand must not appear in death message: {msg2}")
+    stopped(mut rig2)
+    println("ok same tick removed attacker no stale credit")
+}
+
+// Fix 6: UUID re-resolution in `player_dies` for `hurt_by_mob` after same-tick dimension transfer.
+fn same_tick_uuid_reresolution_in_player_dies(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-uuid"), String("CrossVictim"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival CrossVictim"))
+    rig.console(String("scoreboard objectives add kb_wither minecraft.killed_by:minecraft.wither"))
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.console(String("setblock 0 -61 0 minecraft:dirt"))
+    rig.console(String("setblock 0 -60 0 minecraft:air"))
+    rig.console(String("tp CrossVictim 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("summon minecraft:wither 4.5 -60 0.5 \{NoAI:1b,CustomName:\"PortalWither\",Tags:[\"c1457_pw\"]\}"))
+    rig.tick()
+    // Hurt player by Wither, then in the SAME tick (no rig.tick() in between!), move Wither to
+    // The End (new entity ID, same UUID) and kill player with lava.
+    rig.console(String("damage CrossVictim 2 minecraft:mob_attack by @e[tag=c1457_pw,limit=1]"))
+    rig.console(String("execute in minecraft:the_end run tp @e[tag=c1457_pw,limit=1] 500.5 80 500.5"))
+    rig.console(String("damage CrossVictim 50 minecraft:lava"))
+    let msg = last_system_chat(mut rig)
+    assert(msg.contains("PortalWither"), "expected UUID re-resolution to credit PortalWither, got: {msg}")
+    let kb = answer(mut rig, String("scoreboard players get CrossVictim kb_wither"))
+    assert(kb.contains("1"), "expected killed_by minecraft:wither == 1 after same-tick dim transfer, got: {kb}")
+    let rose = answer(mut rig, String("execute if block 0 -60 0 minecraft:wither_rose"))
+    assert(rose.contains("Test passed"), "expected Wither Rose planted after same-tick dim transfer: {rose}")
+
+    stopped(mut rig)
+    println("ok same tick uuid reresolution in player_dies")
+}
+
+// Fix 7: `Living.base_tick` (`living_tick_end`) updates `hurt_by_mob_stamp` when clearing `hurt_by_mob`.
+fn living_base_tick_updates_hurt_by_mob_stamp(v: Vanilla) {
+    let regs = v.registries.value.copy()
+    let bi = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[bi].copy(), regs.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // Case A: Expiration (> 100 ticks).
+    var m1 = Mob.made(lf, mf, WOLF, 0u32, 1, 10i64, 0.5, 0.0, 0.5)
+    m1.living.hurt_by_mob = some((11i64, 22i64))
+    m1.living.hurt_by_mob_stamp = 10
+    m1.living.body.tick_count = 111
+    m1.living.hurt_by_found = some(true)
+    m1.living.living_tick_end(0, List<Follower>())
+    assert(m1.living.hurt_by_mob == none, "expected hurt_by_mob cleared after >100 ticks")
+    assert(m1.living.hurt_by_mob_stamp == 111, "expected hurt_by_mob_stamp updated to 111 on expiry, got {m1.living.hurt_by_mob_stamp}")
+
+    // Case B: Attacker dead (`hurt_by_found == some(false)`).
+    var m2 = Mob.made(lf, mf, WOLF, 0u32, 2, 11i64, 0.5, 0.0, 0.5)
+    m2.living.hurt_by_mob = some((33i64, 44i64))
+    m2.living.hurt_by_mob_stamp = 10
+    m2.living.body.tick_count = 50
+    m2.living.hurt_by_found = some(false)
+    m2.living.living_tick_end(0, List<Follower>())
+    assert(m2.living.hurt_by_mob == none, "expected hurt_by_mob cleared when attacker died")
+    assert(m2.living.hurt_by_mob_stamp == 50, "expected hurt_by_mob_stamp updated to 50 on attacker death, got {m2.living.hurt_by_mob_stamp}")
+    println("ok living base_tick updates hurt_by_mob_stamp")
+}
+
+// Fix 8: Wither Rose placed/dropped on cross-dimension mob death (`is_wither_uuid_any_dim`).
+fn cross_dim_wither_rose_on_mob_death(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, String("cal1457-wrose"), String("Observer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode spectator Observer"))
+    rig.console(String("forceload add 100 0"))
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 499 79 499 501 79 501 minecraft:dirt"))
+    rig.console(String("execute in minecraft:the_end run fill 499 80 499 501 81 501 minecraft:air"))
+    rig.console(String("summon minecraft:wither 100.5 -60 0.5 \{NoAI:1b,Tags:[\"c1457_ow_w\"]\}"))
+    rig.console(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b,Tags:[\"c1457_w_pig\"]\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=c1457_w_pig,limit=1] 2 minecraft:mob_attack by @e[tag=c1457_ow_w,limit=1]"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run tp @e[tag=c1457_w_pig,limit=1] 500.5 80 500.5"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run damage @e[tag=c1457_w_pig,limit=1] 50 minecraft:lava"))
+    rig.tick()
+    let rose = answer(mut rig, String("execute in minecraft:the_end if block 500 80 500 minecraft:wither_rose"))
+    assert(rose.contains("Test passed"), "expected cross-dim Wither Rose on mob death in The End: {rose}")
+
+    stopped(mut rig)
+    println("ok cross dim wither rose on mob death")
+}
+
+// Fix 9: Warden cross-dimension player projectile adds no anger and does not reset `DIG_COOLDOWN`.
+fn warden_cross_dim_projectile_no_anger(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-warden"), String("Archer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Archer"))
+    rig.console(String("tp Archer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 498 79 498 502 79 502 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 498 80 498 502 85 502 minecraft:air"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:warden 500.5 80 500.5 \{Tags:[\"c1457_w\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:300L\},\"minecraft:vibration_cooldown\":\{value:\{\},ttl:40L\}\}\}\}"))
+    rig.tick()
+    let hp_before = parse_health(answer(mut rig, String("data get entity @e[tag=c1457_w,limit=1] Health")))
+
+    // Summon an arrow in The End directly above the Warden, owned by Overworld player Archer.
+    rig.console(String("execute in minecraft:the_end run summon minecraft:arrow 500.5 83.2 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"c1457_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=c1457_arr,limit=1] Owner set from entity Archer UUID"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let hp_after = parse_health(answer(mut rig, String("data get entity @e[tag=c1457_w,limit=1] Health")))
+    assert(hp_after < hp_before, "expected cross-dim arrow to hit Warden: before={hp_before}, after={hp_after}")
+    let anger_xdim = answer(mut rig, String("data get entity @e[tag=c1457_w,limit=1] anger.suspects"))
+    assert(anger_xdim.contains("[]") or anger_xdim.contains("Found no elements"), "expected 0 anger suspects after cross-dim player arrow, got: {anger_xdim}")
+    let dig_ttl = answer(mut rig, String("data get entity @e[tag=c1457_w,limit=1] Brain.memories.\"minecraft:dig_cooldown\".ttl"))
+    assert(not dig_ttl.contains("1200") and not dig_ttl.contains("119"), "expected DIG_COOLDOWN not reset to 1200 by cross-dim arrow: {dig_ttl}")
+
+    // Contrast: move Archer into The End and hit Warden with Archer-owned arrow -> gains 100 anger.
+    rig.console(String("execute in minecraft:the_end run tp Archer 510.5 80 500.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run summon minecraft:arrow 500.5 83.2 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"c1457_arr2\"]\}"))
+    rig.console(String("data modify entity @e[tag=c1457_arr2,limit=1] Owner set from entity Archer UUID"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let anger_same = answer(mut rig, String("data get entity @e[tag=c1457_w,limit=1] anger.suspects"))
+    assert(anger_same.contains("anger:"), "expected same-dim player arrow to add anger, got: {anger_same}")
+
+    stopped(mut rig)
+    println("ok warden cross dim projectile no anger")
+}
+
+// Fix 10: `SulfurCube` `ITEM_USED` stat awarded after consuming `fire_charge` / wearing
+// `flint_and_steel` (awards `minecraft:air` when stack empties, and after `minecraft:broken`).
+fn sulfur_cube_item_used_stat_order(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1457-sulfur"), String("Lighter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Lighter"))
+    rig.console(String("scoreboard objectives add used_air minecraft.used:minecraft.air"))
+    rig.console(String("scoreboard objectives add used_fc minecraft.used:minecraft.fire_charge"))
+    rig.console(String("scoreboard objectives add used_fs minecraft.used:minecraft.flint_and_steel"))
+    rig.console(String("scoreboard objectives add broken_fs minecraft.broken:minecraft.flint_and_steel"))
+    rig.console(String("tp Lighter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 10a. Single fire_charge (count 1) -> empties -> awards minecraft:used:minecraft:air!
+    let s1 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:sulfur_cube 0.5 -60 2.0 \{NoAI:1b,Tags:[\"c1457_sc1\"],equipment:\{body:\{id:\"minecraft:tnt\",count:1\}\}\}"))
+    rig.console(String("item replace entity Lighter weapon.mainhand with minecraft:fire_charge 1"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > s1, "sulfur cube 1 not seen")
+    let sc1 = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: sc1, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let ua1 = answer(mut rig, String("scoreboard players get Lighter used_air"))
+    let ufc1 = answer(mut rig, String("scoreboard players get Lighter used_fc"))
+    assert(ua1.contains("has 1"), "expected used_air == 1 after single fire_charge, got: {ua1}")
+    assert(not ufc1.contains("has 1"), "expected used_fc == 0 after single fire_charge, got: {ufc1}")
+    rig.console(String("kill @e[tag=c1457_sc1]"))
+    rig.tick()
+
+    // 10b. Two fire_charges (count 2 -> 1 left) -> awards minecraft:used:minecraft:fire_charge!
+    let s2 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:sulfur_cube 0.5 -60 2.0 \{NoAI:1b,Tags:[\"c1457_sc2\"],equipment:\{body:\{id:\"minecraft:tnt\",count:1\}\}\}"))
+    rig.console(String("item replace entity Lighter weapon.mainhand with minecraft:fire_charge 2"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > s2, "sulfur cube 2 not seen")
+    let sc2 = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: sc2, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let ua2 = answer(mut rig, String("scoreboard players get Lighter used_air"))
+    let ufc2 = answer(mut rig, String("scoreboard players get Lighter used_fc"))
+    assert(ua2.contains("has 1"), "expected used_air still 1 after 2 fire_charges, got: {ua2}")
+    assert(ufc2.contains("has 1"), "expected used_fc == 1 after 2 fire_charges, got: {ufc2}")
+    rig.console(String("kill @e[tag=c1457_sc2]"))
+    rig.tick()
+
+    // 10c. 1-durability flint_and_steel (damage 63/64) -> breaks -> awards broken_fs == 1 and used_air == 2, used_fs == 0!
+    let s3 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:sulfur_cube 0.5 -60 2.0 \{NoAI:1b,Tags:[\"c1457_sc3\"],equipment:\{body:\{id:\"minecraft:tnt\",count:1\}\}\}"))
+    rig.console(String("item replace entity Lighter weapon.mainhand with minecraft:flint_and_steel[minecraft:damage=63] 1"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > s3, "sulfur cube 3 not seen")
+    let sc3 = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: sc3, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let ua3 = answer(mut rig, String("scoreboard players get Lighter used_air"))
+    let ufs3 = answer(mut rig, String("scoreboard players get Lighter used_fs"))
+    let bfs3 = answer(mut rig, String("scoreboard players get Lighter broken_fs"))
+    assert(bfs3.contains("has 1"), "expected broken_fs == 1 after 1-durability flint_and_steel, got: {bfs3}")
+    assert(ua3.contains("has 2"), "expected used_air == 2 after 1-durability flint_and_steel, got: {ua3}")
+    assert(not ufs3.contains("has 1"), "expected used_fs == 0 after 1-durability flint_and_steel, got: {ufs3}")
+    rig.console(String("kill @e[tag=c1457_sc3]"))
+
+    stopped(mut rig)
+    println("ok sulfur cube item used stat order")
+}

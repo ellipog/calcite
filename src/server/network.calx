@@ -24075,6 +24075,10 @@ impl Network {
         if id < 0 {
             return none
         }
+        if es.list.is_mob(id) {
+            let m = es.list.mob(id)
+            return some(self.mob_shown(d, mob_display_name(m), m))
+        }
         let g = es.list.gone_name(id) else return none
         let custom = match g.name {
             some(saved) => match Component.from_nbt(saved.copy()) {
@@ -24096,7 +24100,11 @@ impl Network {
             return none
         }
         if es.list.is_mob(id) {
-            return some(self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id)))
+            let m = es.list.mob(id)
+            if not m.living.body.removed {
+                return some(self.mob_shown(d, mob_display_name(m), m))
+            }
+            return none
         }
         if let (b, kind) = es.list.cart_body(id) {
             // A minecart's, as a TNT minecart's explosion names it (CAL-315).
@@ -25809,6 +25817,7 @@ impl Network {
             Shown.Wore(shown) => return self.shown_wore(es, d, id, shown),
             Shown.ArmorWore(shown) => return self.shown_armor_wore(es, d, id, shown),
             Shown.ArmorWorn(shown) => return self.shown_armor_worn(es, d, id, shown),
+            Shown.WolfWorn(shown) => return self.shown_wolf_worn(es, d, id, shown),
             Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
             Shown.Spilled(s) => return self.shown_spilled(es, d, s),
             Shown.Survived(s) => return self.shown_survived(es, d, s),
@@ -28167,6 +28176,23 @@ impl Network {
             var mob = lent
             let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
             self.wear_living_by(seen, d, mut mob.living, slot, change, items, false)
+            all.list.give_back_mob(mob)
+        }
+        self.items = some(items)
+        return all
+    }
+
+    // `show_one`'s `Shown.WolfWorn`, in a function of its own, so its locals aren't in a debug
+    // build's frame of `show_one`, which every shown effect goes through (CAL-1375, CAL-1457).
+    fn shown_wolf_worn(mut self, es: own LevelEntities, d: usize, id: i32, shown: (usize, i32)) -> LevelEntities {
+        let (slot, change) = shown
+        self.send_level_events(d)
+        let items = self.items.take() else return es
+        var all = es
+        if let lent = all.list.lend_mob(id) {
+            var mob = lent
+            let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+            self.wear_living_by(seen, d, mut mob.living, slot, change, items, true)
             all.list.give_back_mob(mob)
         }
         self.items = some(items)
@@ -33804,7 +33830,7 @@ impl Network {
     // three clumps of resin, drawn, each spread on its logs, `spreadResin`, its placing heard and
     // `BLOCK_PLACE` with the heart's state; then calling for 100 ticks, toward its creaking's
     // middle.
-    fn heart_hurt(mut self, d: usize, pos: (i32, i32, i32)) {
+    fn heart_hurt_in(mut self, d: usize, pos: (i32, i32, i32)) {
         let (x, y, z) = pos
         let f = self.block_facts(d) else return
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
@@ -33836,7 +33862,16 @@ impl Network {
             }
         }
         self.levels[d].put_heart(x, y, z, h)
+    }
+
+    fn heart_hurt(mut self, d: usize, pos: (i32, i32, i32)) {
+        self.heart_hurt_in(d, pos)
         self.send_level_events(d)
+    }
+
+    fn heart_hurt_with(mut self, d: usize, pos: (i32, i32, i32), con: mut Connection) {
+        self.heart_hurt_in(d, pos)
+        self.send_level_events_with(d, mut con)
     }
 
     // `CreakingHeartBlockEntity.spreadResin` from the heart at x, y, z of the level `d` (CAL-412):
@@ -40881,8 +40916,8 @@ impl Network {
     fn blast_blame(mut self, con: Connection, source: Damage) -> Blame {
         let d = con.player.dim
         let es = self.take_entities(d)
-        var cause = self.entity_name_in(es, d, source.cause)
-        var direct = self.entity_name_in(es, d, source.direct)
+        var cause = self.entry_name_in(es, d, source.cause)
+        var direct = self.entry_name_in(es, d, source.direct)
         var weapon = self.main_hand_weapon(es, source.cause)
         self.put_entities(d, es)
         if let p = con.profile {
@@ -41475,6 +41510,20 @@ impl Network {
                 BodyWear.Hurt((n, k)) => self.armor_wear(seen.copy(), d, mut mob.living, BODY_SLOT, n, k, items),
                 BodyWear.Wore(n) => self.wear_living(seen.copy(), d, mut mob.living, BODY_SLOT, n, items),
                 BodyWear.Worn(change) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, false),
+                BodyWear.WolfWorn(change) => self.wear_living_by(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, true),
+            }
+        }
+    }
+
+    // `wear_body_now` while the attacking player `con` is lent out of `self.connections`, so
+    // `BODY_BREAK` (entity event 65) reaches `con` too (CAL-1457).
+    fn wear_body_now_with(mut self, d: usize, seen: List<i32>, mob: mut Mob, items: ItemCodecs, con: mut Connection) {
+        while let wear = mob.living.take_body_wear() {
+            match wear {
+                BodyWear.Hurt((n, k)) => self.armor_wear_with(seen.copy(), d, mut mob.living, BODY_SLOT, n, k, items, mut con),
+                BodyWear.Wore(n) => self.wear_living_with(seen.copy(), d, mut mob.living, BODY_SLOT, n, items, mut con),
+                BodyWear.Worn(change) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, false, mut con),
+                BodyWear.WolfWorn(change) => self.wear_living_by_with(seen.copy(), d, mut mob.living, BODY_SLOT, change, items, true, mut con),
             }
         }
     }
@@ -41497,10 +41546,30 @@ impl Network {
         }
     }
 
+    fn armor_wear_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, kind: i32, items: ItemCodecs, con: mut Connection) {
+        let stack = living.equipment[slot].copy() else return
+        let Tag.Compound(e) = items.component(stack.copy(), String("minecraft:equippable")) ?? Tag.End else return
+        let on_hurt = if e.contains("damage_on_hurt") { (e["damage_on_hurt"].number_int() ?? 1) != 0 } else { true }
+        var resistant = false
+        if let lf = self.living_facts {
+            resistant = resists(items.component(stack, String("minecraft:damage_resistant")), lf.damage, kind)
+        }
+        if on_hurt and not resistant {
+            let change = self.durability_in(d, living.equipment[slot].copy() ?? Tag.End, amount, items, false)
+            self.wear_living_by_with(seen, d, mut living, slot, change, items, false, mut con)
+        }
+    }
+
     // `wear_mob`'s wear of what the living entity `living` of the level `d` wears in the slot
     // `slot`, lent out of its entities, its break event sent those who see it, `seen` (D442).
     fn wear_living(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs) {
         self.wear_living_as(seen, d, mut living, slot, amount, items, true)
+    }
+
+    fn wear_living_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs, con: mut Connection) {
+        let stack = living.equipment[slot].copy() else return
+        let change = self.durability_in(d, stack.copy(), amount, items, false)
+        self.wear_living_by_with(seen, d, mut living, slot, change, items, true, mut con)
     }
 
     // `wear_living`, a wolf's armor's cracks heard where `cracks` (CAL-487).
@@ -41510,11 +41579,10 @@ impl Network {
         self.wear_living_by(seen, d, mut living, slot, change, items, cracks)
     }
 
-    // `wear_living_as` of a durability change worked out already, `change`, its unbreaking drawn
-    // as the hurt that wore it went, `hurt_wear` (CAL-807).
-    fn wear_living_by(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) {
-        let id = living.body.id
-        let stack = living.equipment[slot].copy() else return
+    // Applies durability change `change` to `living.equipment[slot]`, updates wolf armor cracks,
+    // and returns the equipment-break entity event byte when the item breaks (CAL-1457).
+    fn wear_living_step(mut self, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) -> i8? {
+        let stack = living.equipment[slot].copy() else return none
         let now = match items.component(stack.copy(), String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
             none => 0,
@@ -41534,15 +41602,16 @@ impl Network {
             if cracks and wolf_armor and undamageable and cracks_before != 0 {
                 self.wolf_armor_cracked(d, living, items)
             }
-            return
+            return none
         }
         var cracks_after = 0
+        var broke_event: i8? = none
         let damaged = with_damage(stack, now + change, items)
         if broken(damaged.copy(), items) {
             living.equipment[slot] = shrunk(damaged.copy(), 1)
             let events: List<i8> = [47i8, 48i8, 52i8, 51i8, 50i8, 49i8, 65i8, 68i8]
             if slot < events.len() {
-                self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: events[slot] }))
+                broke_event = some(events[slot])
             }
             for (a, m) in stack_modifiers(damaged, slot, items) {
                 living.attributes.take_off(a, m.id)
@@ -41554,6 +41623,23 @@ impl Network {
         // `Wolf.actuallyHurt`'s last: its armor's cracks changed, broken or not (CAL-201).
         if cracks and wolf_armor and cracks_before != cracks_after {
             self.wolf_armor_cracked(d, living, items)
+        }
+        return broke_event
+    }
+
+    // `wear_living_as` of a durability change worked out already, `change`, its unbreaking drawn
+    // as the hurt that wore it went, `hurt_wear` (CAL-807).
+    fn wear_living_by(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) {
+        let id = living.body.id
+        if let ev = self.wear_living_step(d, mut living, slot, change, items, cracks) {
+            self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: ev }))
+        }
+    }
+
+    fn wear_living_by_with(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool, con: mut Connection) {
+        let id = living.body.id
+        if let ev = self.wear_living_step(d, mut living, slot, change, items, cracks) {
+            self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: ev }), mut con)
         }
     }
 
@@ -41725,16 +41811,10 @@ impl Network {
             self.levels[d].add_orb(x, y, z, value, pick)
         }
         // Then `createWitherRose` of its kill credit, `getKillCredit`: the player who hurt it
-        // lately, else what last hurt it, where that's a wither in its level (CAL-578).
+        // lately, else what last hurt it, where that's a wither in any loaded dimension (CAL-578, CAL-1457).
         if death.killed_by == none {
             if let who = death.last_hurt_by {
-                let es = self.take_entities(d)
-                let wither = match es.list.living_by_uuid(who) {
-                    some(k) => es.list.is_mob(k) and es.list.mob(k).species == WITHER_BOSS,
-                    none => false,
-                }
-                self.put_entities(d, es)
-                if wither {
+                if self.is_wither_uuid_any_dim(d, who) {
                     self.levels[d].wither_rose(x, y, z, self.world.mob_griefing, item_stack(String("minecraft:wither_rose")))
                 }
             }
@@ -41819,8 +41899,8 @@ impl Network {
     fn villager_death_line(self, es: LevelEntities, d: usize, m: Mob, death: Death) -> String {
         let victim = self.mob_shown(d, mob_display_name(m), m)
         var killing = CombatEntry { kind: death.damage, cause: death.cause, direct: death.dealt_by, damage: 0.0f32, fall_distance: 0.0f32 }
-        killing.cause_name = self.entity_name_in(es, d, death.cause)
-        killing.direct_name = self.entity_name_in(es, d, death.dealt_by)
+        killing.cause_name = self.entry_name_in(es, d, death.cause)
+        killing.direct_name = self.entry_name_in(es, d, death.dealt_by)
         if death.cause >= 0 {
             if es.list.is_mob(death.cause) {
                 killing.weapon = self.weapon_name(es.list.mob(death.cause).living.equipment[0].copy())
@@ -41977,7 +42057,7 @@ impl Network {
             }
             killing.weapon = named_weapon(held_in(con, 0), items)
         } else {
-            killing.cause_name = self.entity_name_in(es, d, source.cause)
+            killing.cause_name = self.entry_name_in(es, d, source.cause)
             if source.cause >= 0 {
                 if es.list.is_mob(source.cause) {
                     killing.weapon = named_weapon(es.list.mob(source.cause).living.equipment[0].copy(), items)
@@ -41993,7 +42073,7 @@ impl Network {
                 killing.direct_name = some(self.player_name(p))
             }
         } else {
-            killing.direct_name = self.entity_name_in(es, d, source.direct)
+            killing.direct_name = self.entry_name_in(es, d, source.direct)
         }
         var credit: Component? = none
         if m.living.hurt_by_player_memory > 0 {
@@ -54438,17 +54518,14 @@ impl Network {
         var m = mob
         let id = m.living.body.id
         let lf = self.living_facts.take() else return m
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
-            return m
-        }
         let who = player_id(con)
         let me = con.player.entity_id
         let source = Damage { kind: lf.damage.id_named(name), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var es = self.take_entities(d)
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, mut es, mut m, lf, items, source, amount, none, mut infested, mut missing)
-        self.items = some(items)
+        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, lf, source, amount, none, mut infested, mut missing)
+        es = es_back
+        m = m_back
         self.living_facts = some(lf)
         if h.dies {
             es.list.give_back_mob(m)
@@ -66208,10 +66285,12 @@ impl Network {
             self.put_entities(d, es)
             return none
         }
-        let struck = match stab {
-            some((st, hand)) => self.stab_hurt(mut con, d, mut es, mut mob, st, hand),
-            none => self.player_attack(mut con, d, mut es, mut mob),
+        let (es_back, mob_back, struck) = match stab {
+            some((st, hand)) => self.stab_hurt(mut con, d, es, mob, st, hand),
+            none => self.player_attack(mut con, d, es, mob),
         }
+        es = es_back
+        mob = mob_back
         let s = struck else {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
@@ -67893,18 +67972,17 @@ impl Network {
     // hurt by its damage, `hurtOrSimulate`, `hurt_mob`; then `swung`. The rest is
     // `extra_knockback`'s, `sweep_attack`'s and `follow_through`'s, once a kill's drops are out.
     // What it did, or none where it had no damage to do.
-    fn player_attack(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob) -> Struck? {
+    fn player_attack(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob) -> (LevelEntities, Mob, Struck?) {
+        var es = es_in
+        var mob = mob_in
         let this = self.mob_brief_in_by(d, es.list, mob, con)
-        var s = self.swing(mut con, d, mut mob.living, this) else return none
-        let lf = self.living_facts.take() else return none
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
-            return none
-        }
+        var s = self.swing(mut con, d, mut mob.living, this) else return (es, mob, none)
+        let lf = self.living_facts.take() else return (es, mob, none)
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, s.source, s.base + s.magic, none, mut infested, mut missing)
-        self.items = some(items)
+        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf, s.source, s.base + s.magic, none, mut infested, mut missing)
+        es = es_back
+        mob = mob_back
         self.living_facts = some(lf)
         s.hurt = h.hurt
         s.dies = h.dies
@@ -67914,7 +67992,7 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        return some(s)
+        return (es, mob, some(s))
     }
 
     // What `Player.attack` does once what it attacked is hurt or not, `s` (D416): where it's hurt,
@@ -69100,17 +69178,11 @@ impl Network {
             self.connections[slot] = some(con)
             return
         }
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            self.connections[slot] = some(con)
-            return
-        }
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let hurt = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, s.source, s.base + s.magic, some(part), mut infested, mut missing)
-        self.items = some(items)
+        let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, lf, s.source, s.base + s.magic, some(part), mut infested, mut missing)
+        es = es_back
+        mob = mob_back
         self.living_facts = some(lf)
         // Its breath's cloud the hurt ended, discarded as its `setPhase` follows `reallyHurt`,
         // before the rest of the attack (CAL-465).
@@ -69231,15 +69303,10 @@ impl Network {
     fn part_hurt(mut self, con: mut Connection, d: usize, dragon: i32, part: usize, name: String, amount: f32, missing: mut List<String>) {
         let lf = self.living_facts.take() else return
         let kind = lf.damage.id_named(name)
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
-            return
-        }
         var es = self.take_entities(d)
         let lent = if kind >= 0 { es.list.lend_mob(dragon) } else { none }
         var mob = lent else {
             self.put_entities(d, es)
-            self.items = some(items)
             self.living_facts = some(lf)
             return
         }
@@ -69247,8 +69314,9 @@ impl Network {
         let me = con.player.entity_id
         let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, source, amount, some(part), mut infested, mut missing)
-        self.items = some(items)
+        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf, source, amount, some(part), mut infested, mut missing)
+        es = es_back
+        mob = mob_back
         self.living_facts = some(lf)
         let slot = con.conn.slot()
         if let cloud = mob.take_quench() {
@@ -69711,7 +69779,32 @@ impl Network {
     // it as the level works it out, `Mob.ward` (D439), and the armor effectiveness of the player's
     // weapon, breach's, `weapon_armor` (D443). An ender dragon hurt through its part `part`,
     // `EnderDragonPart.hurtServer`, as `hurt_part` hurts it, else as the mob it is (CAL-167).
-    fn hurt_mob(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob, lf: LivingFacts, items: ItemCodecs, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> Hurt {
+    fn hurt_mob(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, lf: LivingFacts, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
+        var es = es_in
+        var mob = mob_in
+        if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
+            // A guardian's spikes, before it's hurt, `Guardian.hurtServer` (CAL-200): the player
+            // hurt by its thorns, 2, `thorns(this)`, caused and dealt by it where it is, with
+            // `self.items` and `self.entities[d]` restored so Protection, armor wear, Totem of
+            // Undying, Infested, Curse of Vanishing, shoulder parrots, and death drops all run
+            // cleanly (CAL-1457).
+            let gid = mob.living.body.id
+            let spiked = Damage { kind: lf.damage.id("thorns"), cause: gid, direct: gid, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
+            let this = self.mob_brief_in_by(d, es.list, mob, con)
+            let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
+            let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
+            let was_lent = self.lent_mob.take()
+            let saved_armor = self.armor_pending.take()
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            self.lent_mob = some((gid, this.copy()))
+            _ = self.hurt_player_by(mut con, lf, spiked, 2.0f32, blame)
+            self.lent_mob = was_lent
+            self.armor_pending = saved_armor
+            es = self.take_entities(d)
+            mob = es.list.lend_mob(gid) ?? panic("a guardian spiking a player went missing")
+        }
+        let items = self.items.take() else return (es, mob, Hurt())
         var sounds = List<EntitySound>()
         let now = self.world.game_time
         let me = self.brief_of(con)
@@ -69731,18 +69824,6 @@ impl Network {
             if let open = con.player.container {
                 mob.trade_pays = (open.held.len() > 0 and open.held[0] != none) or (open.held.len() > 1 and open.held[1] != none)
             }
-        }
-        if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
-            // A guardian's spikes, before it's hurt, `Guardian.hurtServer` (CAL-200): the player
-            // hurt by its thorns, 2, `thorns(this)`, caused and dealt by it where it is.
-            let gid = mob.living.body.id
-            let spiked = Damage { kind: lf.damage.id("thorns"), cause: gid, direct: gid, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
-            let this = self.mob_brief_in_by(d, es.list, mob, con)
-            let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
-            let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
-            self.lent_mob = some((gid, this.copy()))
-            _ = self.hurt_player_by(mut con, lf, spiked, 2.0f32, blame)
-            self.lent_mob = none
         }
         if mob.raid != none {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
@@ -69764,27 +69845,81 @@ impl Network {
             none => mob.hurt(lf, lf.damage, source, amount, now, ward, self.levels[d], mut sounds, mut missing),
         }
         self.give_back_mob_random(d, mut mob, lent_random)
-        // The game events of its hurt, its `ENTITY_DAMAGE` and what follows it, posted as the
-        // hurt comes, `gameEvent` in `hurtServer`, as `shoot_mob` posts a mob's (CAL-858), not on
-        // its next tick: a listener hears it at the game time the player hit it (CAL-931).
-        var posted = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
-        var rest = List<Shown>()
-        var rest_after = List<usize>()
-        for n in 0..mob.living.shown.len() {
-            if n >= shown_before {
-                if let Shown.GameEvent(g) = mob.living.shown[n] {
-                    posted.push(g.copy())
-                    continue
+        let id = mob.living.body.id
+        var creaking_shown = List<Shown>()
+        if mob.species == CREAKING and h.hurt {
+            var has_event_66 = false
+            for n in shown_before..mob.living.shown.len() {
+                if let Shown.Event(e) = mob.living.shown[n] {
+                    if e == 66i8 {
+                        has_event_66 = true
+                    }
                 }
             }
-            rest.push(mob.living.shown[n].copy())
-            rest_after.push(mob.living.shown_after[n])
+            if has_event_66 {
+                var rest = List<Shown>()
+                var rest_after = List<usize>()
+                for n in 0..mob.living.shown.len() {
+                    if n >= shown_before {
+                        creaking_shown.push(mob.living.shown[n].copy())
+                    } else {
+                        rest.push(mob.living.shown[n].copy())
+                        rest_after.push(mob.living.shown_after[n])
+                    }
+                }
+                mob.living.shown = rest
+                mob.living.shown_after = rest_after
+            }
         }
-        if not posted.is_empty() {
-            mob.living.shown = rest
-            mob.living.shown_after = rest_after
-            self.send_level_events_with(d, mut con)
-            self.post_shown(d, posted)
+        if not creaking_shown.is_empty() {
+            // Heart-bound `Creaking.hurtServer` (Creaking.java:167-175): broadcast EntityEvent(66),
+            // post ENTITY_ACTION, and run `creakingHeartBlockEntity.creakingHurt()` synchronously
+            // before `entity.creaking.sway` plays below (CAL-1457).
+            for step in creaking_shown {
+                match step {
+                    Shown.Event(e) => {
+                        if es.trackers.contains(id) {
+                            self.send_to_seen_with(es.trackers[id].seen_by.copy(), encode_play(ClientboundEntityEvent { entity_id: id, event: e }), mut con)
+                        }
+                    },
+                    Shown.GameEvent(g) => {
+                        self.send_level_events_with(d, mut con)
+                        self.post_shown(d, [g.copy()])
+                        self.send_level_events_with(d, mut con)
+                    },
+                    Shown.HeartHurt(home) => {
+                        es.list.give_back_mob(mob)
+                        self.put_entities(d, es)
+                        self.heart_hurt_with(d, home, mut con)
+                        es = self.take_entities(d)
+                        mob = es.list.lend_mob(id) ?? panic("a creaking whose heart was hurt went missing")
+                    },
+                    _ => {},
+                }
+            }
+        } else {
+            // The game events of its hurt, its `ENTITY_DAMAGE` and what follows it, posted as the
+            // hurt comes, `gameEvent` in `hurtServer`, as `shoot_mob` posts a mob's (CAL-858), not on
+            // its next tick: a listener hears it at the game time the player hit it (CAL-931).
+            var posted = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
+            var rest = List<Shown>()
+            var rest_after = List<usize>()
+            for n in 0..mob.living.shown.len() {
+                if n >= shown_before {
+                    if let Shown.GameEvent(g) = mob.living.shown[n] {
+                        posted.push(g.copy())
+                        continue
+                    }
+                }
+                rest.push(mob.living.shown[n].copy())
+                rest_after.push(mob.living.shown_after[n])
+            }
+            if not posted.is_empty() {
+                mob.living.shown = rest
+                mob.living.shown_after = rest_after
+                self.send_level_events_with(d, mut con)
+                self.post_shown(d, posted)
+            }
         }
         if mob.species == WARDEN {
             // `Warden.hurtServer`'s end, of the player, as they are now (CAL-951).
@@ -69809,7 +69944,8 @@ impl Network {
             dealt_counted(mut con, h)
         }
         if not h.hurt {
-            return h
+            self.items = some(items)
+            return (es, mob, h)
         }
         // A squid's ink, `spawnInk`, as `Squid.hurtServer` ends, after its squirt, the last of its
         // sounds: sent then, or after its death where the hurt killed it, not with the rest of
@@ -69850,14 +69986,14 @@ impl Network {
                 mob.living.shown_after = kept_after
             }
         }
-        let id = mob.living.body.id
         let attacker = con.player.entity_id
         // The sounds of its `actuallyHurt` first, an armadillo's rolling up, then its damage event
         // and the rest (CAL-160).
         var k = self.play_until(d, sounds, 0, h.early)
-        // A wolf's armor worn by what it took, before its damage event (CAL-201).
+        // A wolf's armor worn by what it took, before its damage event (CAL-201), sending
+        // `BODY_BREAK` (65) to the lent attacking player too (CAL-1457).
         let wearers = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
-        self.wear_body_now(d, wearers, mut mob, items)
+        self.wear_body_now_with(d, wearers, mut mob, items, mut con)
         self.send_level_events_with(d, mut con)
         if h.repriced {
             // A villager's offers priced again for the player trading with it, who hurt it, what
@@ -70012,7 +70148,8 @@ impl Network {
         let hard = self.world.settings.difficulty == Difficulty.Hard
         var out = h
         out.reinforce = mob.after_hurt(h, hard, source)
-        return out
+        self.items = some(items)
+        return (es, mob, out)
     }
 
     // The squid's ink `ink`, its particles of the level `d` kept to send, `sendParticles` (CAL-530).
@@ -70081,6 +70218,9 @@ impl Network {
         }
         let slot = self.slot_of_entity(source.cause) else return
         let c = self.connections[slot] else return
+        if c.player.dim != d {
+            return
+        }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let p = self.follower_of(c, lf, f)
@@ -70092,7 +70232,7 @@ impl Network {
     // `warden_hurt` of the warden `mob` of the level `d` by the player of `con`'s own hurt `source`
     // (CAL-951), them as they are now.
     fn warden_hurt_by_player(self, con: Connection, d: usize, mob: mut Mob, source: Damage, lf: LivingFacts) {
-        if source.cause != con.player.entity_id {
+        if source.cause != con.player.entity_id or con.player.dim != d {
             return
         }
         let shared = self.levels[d].shared_env() else return
@@ -70460,16 +70600,11 @@ impl Network {
             self.put_entities(d, es)
             return
         }
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            return
-        }
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let h = self.hurt_mob(mut con, d, mut es, mut m, lf, items, s.source, amount, none, mut infested, mut missing)
-        self.items = some(items)
+        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, lf, s.source, amount, none, mut infested, mut missing)
+        es = es_back
+        m = m_back
         self.living_facts = some(lf)
         if h.dies {
             es.list.give_back_mob(m)
@@ -71736,12 +71871,9 @@ impl Network {
                 }
             }
         }
-        // What the player's told above their hotbar, and their use counted (CAL-402).
+        // What the player's told above their hotbar (CAL-402).
         if let key = done.told.take() {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable(key, []), overlay: true }, State.Play)
-        }
-        if done.stat_used {
-            con.player.stats.award(String("minecraft:used"), item.copy(), 1)
         }
         // A sulfur cube's block swallowed, `SulfurCube.equipItem` (CAL-402).
         if done.swallowed {
@@ -72254,6 +72386,13 @@ impl Network {
             // Its sounds sent first, to the player too, as vanilla's are as they're played.
             self.send_level_events_with(d, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
+        }
+        // `SulfurCube.mobInteract` awards `Stats.ITEM_USED.get(heldItem.getItem())` after
+        // consuming `fire_charge` or wearing `flint_and_steel`, so an emptied stack awards
+        // `minecraft:air` (and after `minecraft:broken` on a 1-durability flint and steel) (CAL-1457).
+        if done.stat_used {
+            let after_item = stack_item(held_in(con, hand))
+            con.player.stats.award(String("minecraft:used"), if after_item.is_empty() { String("minecraft:air") } else { after_item }, 1)
         }
         // A sulfur cube's block shorn off, the player's `PLAYER_SHEARED_EQUIPMENT` of it and the
         // cube, after their shears' wear, `SulfurCube.mobInteract` (CAL-755).
@@ -85931,7 +86070,7 @@ impl Network {
             dmg.cause = cs.id
             dmg.player = cs.player
             dmg.creative = cs.creative
-            dmg.living_cause = cs.mob
+            dmg.living_cause = cs.mob or cs.living != none
             dmg.mob = cs.living
             dmg.tamed_by = cs.tamed_by
             blame.cause = cs.name.copy()
@@ -92740,7 +92879,7 @@ impl Network {
         for dim in dims {
             let es = self.take_entities(dim)
             var found = false
-            if let id = es.list.id_of_uuid(uuid) {
+            if let id = es.list.id_with_uuid(uuid) {
                 if es.list.is_mob(id) {
                     let mob = es.list.mob(id)
                     if not mob.living.body.removed {
@@ -100613,16 +100752,11 @@ impl Network {
                 self.put_entities(d, es)
                 return false
             }
-            let items = self.items.take() else {
-                self.living_facts = some(lf)
-                es.list.give_back_mob(mob)
-                self.put_entities(d, es)
-                return false
-            }
             var missing = List<String>()
             var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-            let hurt = self.hurt_mob(mut con, d, mut es, mut mob, lf, items, source, base + magic, some(at), mut infested, mut missing)
-            self.items = some(items)
+            let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, lf, source, base + magic, some(at), mut infested, mut missing)
+            es = es_back
+            mob = mob_back
             self.living_facts = some(lf)
             // Its breath's cloud the hurt ended, as `attack_part` has it.
             if let cloud = mob.take_quench() {
@@ -101772,11 +101906,13 @@ impl Network {
     // damage scaled by their attack's strength as an attack scales them, `baseDamageScaleFactor`;
     // where it hurts, the mob hurt by that, `hurt_mob`. What it did, its damage per attack its
     // `weapon` component's, which `hurtEnemy` takes hurt or not, or none where they hold nothing.
-    fn stab_hurt(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob, st: Stab, hand: i32) -> Struck? {
-        let held = held_in(con, hand) else return none
+    fn stab_hurt(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, st: Stab, hand: i32) -> (LevelEntities, Mob, Struck?) {
+        var es = es_in
+        var mob = mob_in
+        let held = held_in(con, hand) else return (es, mob, none)
         let this = self.mob_brief_in_by(d, es.list, mob, con)
         let made = self.stab_source(con, held.copy())
-        let (source, enchanted, per) = made else return none
+        let (source, enchanted, per) = made else return (es, mob, none)
         let armored = self.wears_enchanted(mob.living)
         let old_health = mob.living.health()
         // Its enchantments' damage, `ServerPlayer.getEnchantedDamage`, is their `getWeaponItem`'s,
@@ -101795,19 +101931,16 @@ impl Network {
         }
         var s = Struck { hurt: false, dies: false, full: st.hurts, knockback_attack: false, sweep: false, crit: false, target: mob.living.body.id, per: per, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored, stab: true }
         if not st.hurts {
-            return some(s)
+            return (es, mob, some(s))
         }
-        let lf2 = self.living_facts.take() else return none
-        let items2 = self.items.take() else {
-            self.living_facts = some(lf2)
-            return none
-        }
+        let lf2 = self.living_facts.take() else return (es, mob, none)
         var missing = List<String>()
         var infested = List<((f64, f64, f64), (f32, f32, f32))>()
         // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
         let body_part = if mob.species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
-        let h = self.hurt_mob(mut con, d, mut es, mut mob, lf2, items2, source, base + magic, body_part, mut infested, mut missing)
-        self.items = some(items2)
+        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf2, source, base + magic, body_part, mut infested, mut missing)
+        es = es_back
+        mob = mob_back
         self.living_facts = some(lf2)
         s.hurt = h.hurt
         s.dies = h.dies
@@ -101816,7 +101949,7 @@ impl Network {
         for miss in missing {
             self.levels[d].unimplemented(miss)
         }
-        return some(s)
+        return (es, mob, some(s))
     }
 
     // `stabAttack`'s knockback of the mob or armor stand `living` of the level `d`, `this` to
@@ -102693,6 +102826,10 @@ impl Network {
         if let f = self.block_facts(d) {
             self.post_player_events_quiet(d, f, mut con, [died])
         }
+        // Re-resolve `hurt_by_mob` live by UUID across all loaded dimensions and clear any
+        // removed/stale cached ID before catalyst credit, death message credit, kill credit,
+        // and Wither Rose checks (`EntityReference.getEntity`, CAL-1457).
+        self.resolve_hurt_by_mob(mut con, d)
         // A catalyst that heard their death takes in what experience they'd drop, so that they
         // drop none, `CatalystListener.handleGameEvent` (CAL-275); none where one took it in
         // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017). What it
@@ -102716,7 +102853,18 @@ impl Network {
         if let p = con.profile {
             victim = self.player_name(p)
         }
-        var credit: Component? = if con.player.hurt_by_mob != none { con.player.hurt_by_mob_name.copy() } else { none }
+        // Only credit a live (non-removed) `hurt_by_mob` (`LivingEntity.getKillCredit` ->
+        // `EntityReference.getEntity`): never fall back to a stale `hurt_by_mob_name` when the
+        // attacker was removed on the same tick (CAL-1457). A mob currently lent out of `es.list`
+        // (`self.lent_mob`) is live and uses its recorded name.
+        var credit: Component? = none
+        if let (killer, _) = con.player.hurt_by_mob {
+            if let (lent, _) = self.lent_mob {
+                if lent == killer {
+                    credit = con.player.hurt_by_mob_name.copy()
+                }
+            }
+        }
         // Who hurt them, and who gets the credit, named as they show now, where they're there,
         // and what caused each hurt with the custom-named stack in its main hand, as vanilla's
         // damage source names its entities as the message is made, `getDisplayName` (CAL-734);
@@ -102962,7 +103110,32 @@ impl Network {
         return none
     }
 
-    // Whether the entity `id` is a Wither Boss in any loaded dimension (CAL-1452).
+    // Re-resolves `con.player.hurt_by_mob` live by UUID across all loaded dimensions, clearing a
+    // stale cached entity ID when removed or moved (`EntityReference.getEntity`, CAL-1457).
+    fn resolve_hurt_by_mob(mut self, con: mut Connection, d: usize) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        if let (by, _) = con.player.hurt_by_mob {
+            if let (lent, _) = self.lent_mob {
+                if lent == by {
+                    return
+                }
+            }
+            if self.living_state_any_dim(con, d, by) != 0 {
+                return
+            }
+            con.player.hurt_by_mob = none
+            con.player.hurt_by_mob_name = none
+        }
+        if con.player.hurt_by_mob == none {
+            if let uuid = con.player.hurt_by_mob_uuid {
+                self.find_hurt_by_mob(mut con, d, uuid)
+            }
+        }
+    }
+
+    // Whether the entity `id` is a live Wither Boss in any loaded dimension (CAL-1452, CAL-1457).
     fn is_wither_any_dim(mut self, d: usize, id: i32) -> bool {
         var dims = List<usize>()
         if d < self.entities.len() and self.entities[d] != none {
@@ -102975,7 +103148,32 @@ impl Network {
         }
         for dim in dims {
             let es = self.take_entities(dim)
-            let wither = es.list.is_mob(id) and es.list.mob(id).species == WITHER_BOSS
+            let wither = es.list.is_mob(id) and not es.list.mob(id).living.body.removed and es.list.mob(id).species == WITHER_BOSS
+            self.put_entities(dim, es)
+            if wither {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the entity with UUID `who` is a live Wither Boss in any loaded dimension (CAL-1457).
+    fn is_wither_uuid_any_dim(mut self, d: usize, who: (i64, i64)) -> bool {
+        var dims = List<usize>()
+        if d < self.entities.len() and self.entities[d] != none {
+            dims.push(d)
+        }
+        for od in 0..self.entities.len() {
+            if od != d and self.entities[od] != none {
+                dims.push(od)
+            }
+        }
+        for dim in dims {
+            let es = self.take_entities(dim)
+            let wither = match es.list.living_by_uuid(who) {
+                some(k) => es.list.is_mob(k) and es.list.mob(k).species == WITHER_BOSS,
+                none => false,
+            }
             self.put_entities(dim, es)
             if wither {
                 return true

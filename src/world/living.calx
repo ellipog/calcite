@@ -449,6 +449,9 @@ pub enum Shown {
     /// What it wears in a slot worn by so much, a hurt's `doHurtEquipment` as its level worked it
     /// out in place, `Warding.hurt_wear`, its unbreaking drawn already (CAL-807).
     ArmorWorn((usize, i32))
+    /// What it wears in a slot worn by so much, `Wolf.actuallyHurt` as its level worked it out in
+    /// place, `Warding.wolf_wear`, its unbreaking drawn already and its cracks to be heard (CAL-1457).
+    WolfWorn((usize, i32))
     /// An armor stand's breaking, what its level does of it, `StandBreak` (D441).
     StandBroken(StandBreak)
     /// A mob's swing of a hand, by `InteractionHand`'s ID, with its `SwingAnimation`, its type's ID
@@ -1950,6 +1953,9 @@ pub struct Living {
     /// Whether its next hurt, once it gets as far as `actuallyHurt`, posts `ENTITY_ACTION` first,
     /// a camel's `standUpInstantly` as its `actuallyHurt` begins (CAL-950); its mob sets it.
     pub stands_on_hurt: bool = false
+    /// Whether its last `actually_hurt` broke its wolf armor, so `Wolf.getHurtSound` plays the
+    /// wolf's own hurt sound instead of `item.wolf_armor.damage` (CAL-1457).
+    pub wolf_armor_broke: bool = false
     pub dead: bool = false
     /// What's hurt it lately, `CombatTracker`, kept only for a kind whose death's told, a tame
     /// wolf's to its owner, `TamableAnimal.die`; its mob makes it, a wolf's (CAL-201). The names
@@ -2472,6 +2478,7 @@ impl Living {
     /// damages a helmet a quarter less where it wears one on its head. Blocking is a player's,
     /// `shield_block`, as no mob blocks (CAL-1107).
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
+        self.wolf_armor_broke = false
         var out = Hurt()
         let totem = ward.totem.copy()
         if self.invulnerable_to(types, d, fire_immune, ward.immune) or self.dead_or_dying() {
@@ -2709,9 +2716,24 @@ impl Living {
         // A wolf's armor takes all of it but what bypasses it, `Wolf.actuallyHurt`, which doesn't
         // ask whether it's invulnerable again and does not call `super.actuallyHurt`, leaving
         // `Animal.inLove` intact (CAL-201, CAL-1433): worn by it rounded up, `hurtAndBreak`, which
-        // its level does, `Shown.Wore`, its cracks heard there.
+        // its level works out now, `wolf_wear`, so `Wolf.getHurtSound` knows if it broke (CAL-1457).
         if not self.invulnerable_to(types, d, fire_immune, ward.immune) and self.wolf_armor_absorbs(types, d) {
-            self.show(Shown.Wore((BODY_SLOT, i32.saturate(f64(amount).ceil()))), heard)
+            let by = i32.saturate(f64(amount).ceil())
+            if let stack = self.equipment[BODY_SLOT].copy() {
+                match blocks.wolf_wear(stack.copy(), by, mut random) {
+                    some((change, broke, why)) => {
+                        for m in why {
+                            missing.push(m.copy())
+                        }
+                        self.wolf_armor_broke = broke
+                        self.show(Shown.WolfWorn((BODY_SLOT, change)), heard)
+                    },
+                    none => {
+                        self.wolf_armor_broke = wolf_armor_would_break(stack, by)
+                        self.show(Shown.Wore((BODY_SLOT, by)), heard)
+                    },
+                }
+            }
             return (0.0f32, 0.0f32, false)
         }
         var immune = ward.immune
@@ -2856,6 +2878,11 @@ impl Living {
             if let Shown.ArmorWorn((slot, change)) = self.shown[i] {
                 if slot == BODY_SLOT {
                     found = some(BodyWear.Worn(change))
+                }
+            }
+            if let Shown.WolfWorn((slot, change)) = self.shown[i] {
+                if slot == BODY_SLOT {
+                    found = some(BodyWear.WolfWorn(change))
                 }
             }
             if found != none {
@@ -3365,6 +3392,7 @@ impl Living {
             if let is = alive {
                 if not is or self.body.tick_count - self.hurt_by_mob_stamp > 100 {
                     self.hurt_by_mob = none
+                    self.hurt_by_mob_stamp = self.body.tick_count
                 }
             }
         }
@@ -6920,6 +6948,12 @@ pub interface Warding {
     fn hurt_wear<R: RandomSource>(self, stack: Tag, amount: i32, types: DamageTypes, kind: i32, random: mut R) -> (i32, List<String>)? {
         return none
     }
+    /// How much `Wolf.actuallyHurt`'s `hurtAndBreak` wears wolf armor `stack` by `amount` and
+    /// whether that breaks it (removing the stack from `BODY_SLOT`), its unbreaking drawing from
+    /// the level's random, `random` (CAL-1457); none where the level can't tell.
+    fn wolf_wear<R: RandomSource>(self, stack: Tag, amount: i32, random: mut R) -> (i32, bool, List<String>)? {
+        return none
+    }
     /// The modifiers `stack` worn in `slot` stops giving where a wear of `change` breaks it,
     /// `onEquippedItemBroken`'s `stopLocationBasedEffects` (CAL-854); none where it doesn't break
     /// it or the level can't tell.
@@ -6964,6 +6998,34 @@ pub enum BodyWear {
     Wore(i32)
     Hurt((i32, i32))
     Worn(i32)
+    WolfWorn(i32)
+}
+
+fn wolf_armor_would_break(stack: Tag, by: i32) -> bool {
+    if by <= 0 {
+        return false
+    }
+    let Tag.Compound(c) = stack else return false
+    let count = if c.contains("count") { c["count"].number_int() ?? 1 } else { 1 }
+    if count > 1 {
+        return false
+    }
+    var now = 0
+    var most = 64
+    if c.contains("components") {
+        if let Tag.Compound(comps) = c["components"] {
+            if comps.contains("minecraft:unbreakable") {
+                return false
+            }
+            if comps.contains("minecraft:damage") {
+                now = comps["minecraft:damage"].number_int() ?? 0
+            }
+            if comps.contains("minecraft:max_damage") {
+                most = comps["minecraft:max_damage"].number_int() ?? 64
+            }
+        }
+    }
+    return most > 0 and now + by >= most
 }
 
 /// How a sleeping living entity gets up, `LivingEntity.stopSleeping` (CAL-701): from a bed still
