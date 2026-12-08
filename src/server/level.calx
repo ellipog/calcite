@@ -883,6 +883,9 @@ pub enum Dropped {
     /// by entity ID, or of an explosion, `removeProtector(source)` (CAL-412).
     HeartBroken((i64, i64), i32)
     HeartBlown((i64, i64), Damage)
+    /// Reserves an entity ID for `FallingBlockEntity.fall` ahead of `setBlockAndUpdate`, so items
+    /// popped when the block is removed take IDs after the falling block (CAL-1421).
+    ReserveFalling
     /// A falling block, the block x, y, z falling as `state` (CAL-243), hurting what it lands on
     /// by so much a block fallen and at most, where it does, `setHurtsEntities`.
     Falling(i32, i32, i32, u32, (f32, i32)?)
@@ -1518,6 +1521,9 @@ pub struct Level {
     // list for the level (CAL-116).
     running: List<ScheduledTick> = List<ScheduledTick>()
     running_at: usize = 0
+    fluid_running: List<ScheduledTick> = List<ScheduledTick>()
+    fluid_running_at: usize = 0
+    block_events_later: List<BlockEvent> = List<BlockEvent>()
     to_run: Set<(i64, u32)> = Set<(i64, u32)>()
     toggles: List<Toggle> = List<Toggle>()
     // The `block_entity_type` registry's IDs by name, which a chunk's packet sends its block
@@ -3479,7 +3485,25 @@ impl Level {
             for ready in mut self.ready_for.values() {
                 ready.push(k)
             }
+            self.on_chunk_ready_to_broadcast(k)
             self.debug_chunk_ready(k)
+        }
+    }
+
+    // `ServerChunkCache.onChunkReadyToSend` (CAL-1421): a chunk promoted back to ticking with
+    // retained block or light changes queues itself again for the next `broadcastChangedChunks`.
+    fn on_chunk_ready_to_broadcast(mut self, k: i64) {
+        if self.light_bits.contains(k) {
+            self.light_order.insert(k)
+            self.broadcast_order.insert(k)
+        }
+        let pos = unpacked(k)
+        for section_y in self.min_section..self.min_section + self.sections {
+            if self.changed_blocks.contains(section_key(pos.x, section_y, pos.z)) {
+                self.to_broadcast.insert(k)
+                self.broadcast_order.insert(k)
+                break
+            }
         }
     }
 
@@ -3665,11 +3689,14 @@ impl Level {
         self.to_broadcast.clear()
         for k in chunks {
             let pos = unpacked(k)
-            let ticks = self.sendable(pos)
+            // Keep changes on a non-ticking chunk until `onChunkReadyToSend` (CAL-1421).
+            if not self.sendable(pos) {
+                continue
+            }
             let seen = watched.contains(k)
             for section_y in self.min_section..self.min_section + self.sections {
                 let set = self.changed_blocks.remove(section_key(pos.x, section_y, pos.z)) else continue
-                if not ticks or not seen {
+                if not seen {
                     continue
                 }
                 let lone = set.len() == 1
@@ -3723,7 +3750,11 @@ impl Level {
         var marked = List<(i64, LightBits)>()
         for k in chunks {
             let pos = unpacked(k)
-            if not self.sendable(pos) or not self.lighting or self.flat_around(pos) {
+            // Keep light marks on a non-ticking chunk until `onChunkReadyToSend` (CAL-1421).
+            if not self.sendable(pos) {
+                continue
+            }
+            if not self.lighting or self.flat_around(pos) {
                 _ = self.light_bits.remove(k)
                 continue
             }
@@ -4018,14 +4049,13 @@ impl Level {
         return out
     }
 
-    /// Runs the block ticks taken, until a command block's, which the network runs, whose place it
-    /// gives, or one that let go a spawn egg or a mob bucket's mob, which the network spawns, then
-    /// calls this again; none once they've all run (CAL-410, CAL-603).
-    pub fn resume_block_ticks(mut self) -> TickStop? {
+    /// Runs the next scheduled block tick taken by `start_block_ticks` (CAL-1421): returns
+    /// `(true, stop)` when a tick ran, or `(false, none)` once all taken ticks have run.
+    pub fn step_block_tick(mut self) -> (bool, TickStop?) {
         let some_env = self.env.copy()
         if let shared = some_env {
             // Each taken off those still to run before it runs, as `runCollectedTicks` polls it.
-            while self.running_at < self.running.len() {
+            if self.running_at < self.running.len() {
                 let t = self.running[self.running_at]
                 self.running_at += 1
                 let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
@@ -4033,7 +4063,7 @@ impl Level {
                     self.to_run.remove((p, t.kind))
                 }
                 if not self.quarantined.is_empty() and self.quarantined.contains(p) {
-                    continue
+                    return (true, none)
                 }
                 push_context_values("block_tick", [p])
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
@@ -4042,18 +4072,72 @@ impl Level {
                 }
                 pop_context()
                 if let (x, y, z) = self.command_due.take() {
-                    return some(TickStop.Command(x, y, z))
+                    return (true, some(TickStop.Command(x, y, z)))
                 }
                 if self.egg_due and self.runs_commands {
                     self.egg_due = false
-                    return some(TickStop.Spawn)
+                    return (true, some(TickStop.Spawn))
                 }
+                return (true, none)
             }
         }
         self.running.clear()
         self.running_at = 0
         self.to_run.clear()
-        return none
+        return (false, none)
+    }
+
+    /// Runs the block ticks taken, until a command block's, which the network runs, whose place it
+    /// gives, or one that let go a spawn egg or a mob bucket's mob, which the network spawns, then
+    /// calls this again; none once they've all run (CAL-410, CAL-603).
+    pub fn resume_block_ticks(mut self) -> TickStop? {
+        loop {
+            let (ran, stop) = self.step_block_tick()
+            if not ran {
+                return none
+            }
+            if stop != none {
+                return stop
+            }
+        }
+    }
+
+    /// Takes the fluid ticks due now to run one at a time via `step_fluid_tick` (CAL-1421).
+    pub fn start_fluid_ticks(mut self) {
+        self.fluid_running = self.take_fluid_ticks()
+        self.fluid_running_at = 0
+        if self.env == none {
+            self.fluid_running.clear()
+        }
+    }
+
+    /// Runs the next fluid tick taken by `start_fluid_ticks`; returns false once all have run
+    /// (CAL-1421).
+    pub fn step_fluid_tick(mut self) -> bool {
+        let some_env = self.env.copy()
+        let shared = some_env else {
+            self.fluid_running.clear()
+            self.fluid_running_at = 0
+            return false
+        }
+        if self.fluid_running_at >= self.fluid_running.len() {
+            self.fluid_running.clear()
+            self.fluid_running_at = 0
+            return false
+        }
+        let t = self.fluid_running[self.fluid_running_at]
+        self.fluid_running_at += 1
+        let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
+        if not self.quarantined.is_empty() and self.quarantined.contains(p) {
+            return true
+        }
+        push_context_values("fluid_tick", [p])
+        match tick_fluid(shared.value, mut self, t.kind, t.x, t.y, t.z) {
+            ok => {},
+            err(thrown) => self.report(thrown.message),
+        }
+        pop_context()
+        return true
     }
 
     /// Runs the fluid ticks due now, as `fluidTicks.tick` runs them with `tickFluid` (D328): each
@@ -4061,21 +4145,8 @@ impl Level {
     /// (CAL-148). A level without the block facts takes them and runs none, as before. What isn't
     /// in Calcite yet is reported.
     pub fn run_fluid_ticks(mut self) {
-        let ticks = self.take_fluid_ticks()
-        let some_env = self.env.copy()
-        let shared = some_env else return
-        for t in ticks {
-            let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
-            if not self.quarantined.is_empty() and self.quarantined.contains(p) {
-                continue
-            }
-            push_context_values("fluid_tick", [p])
-            match tick_fluid(shared.value, mut self, t.kind, t.x, t.y, t.z) {
-                ok => {},
-                err(thrown) => self.report(thrown.message),
-            }
-            pop_context()
-        }
+        self.start_fluid_ticks()
+        while self.step_fluid_tick() {}
     }
 
     /// How many block and fluid ticks the level has, scheduled and saved, as `LevelTicks.count`
@@ -6535,42 +6606,75 @@ impl Level {
         return o.id
     }
 
-    /// Runs the block events waiting, as `runBlockEvents` does once the chunks have ticked
-    /// (CAL-125): first come first, with those they add after them, each in a chunk whose blocks
-    /// tick run if the block it's for is still there, `doBlockEvent`, and heard by its players if
-    /// it did anything; each in a chunk that doesn't, kept for the next tick.
-    pub fn run_block_events(mut self) {
+    /// Whether the level has drops waiting to be spawned (CAL-1421).
+    pub fn has_drops(self) -> bool {
+        return not self.dropped.is_empty()
+    }
+
+    /// Whether the level has sounds, level events, or block events waiting to be sent (CAL-1421).
+    pub fn has_events(self) -> bool {
+        return not self.events.is_empty()
+    }
+
+    /// Prepares `step_block_event` to run waiting block events one at a time (CAL-1421).
+    pub fn start_block_events(mut self) {
+        self.block_events_later.clear()
+    }
+
+    /// Runs the next waiting block event, deferring non-ticking ones to `finish_block_events`
+    /// (CAL-1421).
+    pub fn step_block_event(mut self) -> bool {
         let some_env = self.env.copy()
-        let shared = some_env else return
-        let Env { facts: f, .. } = shared.value
-        var later = List<BlockEvent>()
-        while not self.block_events.is_empty() {
-            let e = self.block_events.remove(0)
-            if not self.dm.in_block_ticking_range(ChunkPos { x: e.x >> 4, z: e.z >> 4 }.pack()) {
-                later.push(e)
-                continue
-            }
-            let state = self.state_or_report(f, e.x, e.y, e.z) else continue
-            if f.block(state) != e.block {
-                continue
-            }
-            let ran = match self.trigger(shared.value, state, e) {
-                ok(r) => r,
-                err(thrown) => {
-                    self.report(thrown.message)
-                    false
-                },
-            }
-            if ran {
-                self.events.push(Heard.Block(e))
-            }
+        let shared = some_env else {
+            self.block_events.clear()
+            return false
         }
+        let Env { facts: f, .. } = shared.value
+        if self.block_events.is_empty() {
+            return false
+        }
+        let e = self.block_events.remove(0)
+        if not self.dm.in_block_ticking_range(ChunkPos { x: e.x >> 4, z: e.z >> 4 }.pack()) {
+            self.block_events_later.push(e)
+            return true
+        }
+        let state = self.state_or_report(f, e.x, e.y, e.z) else return true
+        if f.block(state) != e.block {
+            return true
+        }
+        let ran = match self.trigger(shared.value, state, e) {
+            ok(r) => r,
+            err(thrown) => {
+                self.report(thrown.message)
+                false
+            },
+        }
+        if ran {
+            self.events.push(Heard.Block(e))
+        }
+        return true
+    }
+
+    /// Re-queues block events deferred to the next tick by `step_block_event` (CAL-1421).
+    pub fn finish_block_events(mut self) {
         // Kept again, `addAll`, each hashed where it is now (D593).
+        let later = self.block_events_later.copy()
+        self.block_events_later.clear()
         for e in later {
             var again = e
             again.moved = false
             self.add_block_event(again)
         }
+    }
+
+    /// Runs the block events waiting, as `runBlockEvents` does once the chunks have ticked
+    /// (CAL-125): first come first, with those they add after them, each in a chunk whose blocks
+    /// tick run if the block it's for is still there, `doBlockEvent`, and heard by its players if
+    /// it did anything; each in a chunk that doesn't, kept for the next tick.
+    pub fn run_block_events(mut self) {
+        self.start_block_events()
+        while self.step_block_event() {}
+        self.finish_block_events()
     }
 
     /// Whether a hopper's among its block entities that tick (CAL-277).
@@ -7005,6 +7109,10 @@ impl Level {
     /// Whether a bell's block entity went since the rings were last taken (CAL-1384).
     pub fn bells_went(self) -> bool {
         return not self.bells_gone.is_empty()
+    }
+
+    pub fn has_rung(self) -> bool {
+        return not self.rung.is_empty()
     }
 
     pub fn take_rung(mut self) -> List<(i32, i32, i32)> {
@@ -11692,6 +11800,12 @@ impl Level {
     // the generator's told nothing wants it, unless a far read does, so it doesn't make it if it
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
+        // Discard any retained block or light broadcast changes for an unloaded holder (CAL-1421).
+        _ = self.light_bits.remove(k)
+        let upos = unpacked(k)
+        for section_y in self.min_section..self.min_section + self.sections {
+            _ = self.changed_blocks.remove(section_key(upos.x, section_y, upos.z))
+        }
         self.drop_proto(k)
         _ = self.full_ranks.remove(k)
         _ = self.wave_reach.remove(k)
@@ -15728,6 +15842,11 @@ impl BlockLevel for Level {
 
     fn vines_spread(self) -> bool {
         return self.spread_vines
+    }
+
+    fn begin_fall(mut self) {
+        self.dropped.push(Dropped.ReserveFalling)
+        self.dropped_heard.push(self.events.len())
     }
 
     fn fall_block(mut self, x: i32, y: i32, z: i32, state: u32, hurts: (f32, i32)?) {

@@ -2558,6 +2558,12 @@ enum Queued {
     /// a task, where what it waits on is ready: a chat message to broadcast, what a command says
     /// with a message they signed, or their chat session to tell everyone of (CAL-1152).
     Link(Conn, Then)
+    /// `handleSignUpdate` with no text filter: runs between ticks as a server task,
+    /// `filterTextPacket(...).thenAcceptAsync(..., server)` (CAL-1421).
+    Sign(Conn, ServerboundSignUpdate, List<FilteredText>)
+    /// `handleEditBook` with no text filter: runs between ticks as a server task,
+    /// `filterTextPacket(...).thenAcceptAsync(..., server)` (CAL-1421).
+    Book(Conn, ServerboundEditBook, List<FilteredText>)
 }
 
 // Every command, and the entity types a selector may name (CAL-165).
@@ -3023,6 +3029,10 @@ pub struct Network {
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
     entity_ids: i32
+    // Entity IDs reserved by `FallingBlockEntity.fall` ahead of `setBlockAndUpdate`, popped by
+    // the matching `Dropped.Falling` after any supported items popped off take later IDs
+    // (CAL-1421).
+    reserved_falling: List<i32> = List<i32>()
     // The entity chunks each dimension's entities' IO thread has read and handed back, in the
     // order it read them, which come in, made into their entities with their IDs, only as the
     // next tick starts, `entities_taken` (CAL-1267).
@@ -8942,40 +8952,71 @@ impl Network {
             // (CAL-899).
             self.maps_to(d, watery)
             loop {
-                let stop = self.levels[d].resume_block_ticks() else break
-                self.maps_back(d)
-                self.crafter_maps_back(d)
-                self.items = self.levels[d].items.take()
-                if lends {
-                    self.hopper_world_back(d)
+                let (ran, stop) = self.levels[d].step_block_tick()
+                if not ran {
+                    break
                 }
-                match stop {
-                    // A command block's command, or a sculk shrieker's answer, with what the
-                    // block ticks before it let go made first, as vanilla adds each at once, so
-                    // its selectors find a dispensed item or stand and what it summons takes its
-                    // ID after them; and what it dropped made after it, before the next block
-                    // tick (CAL-1399).
-                    TickStop.Command(cx, cy, cz) => {
-                        self.make_drops(d)
-                        self.tick_due(d, cx, cy, cz)
-                        self.make_drops(d)
-                    },
-                    // A dispenser's spawn egg or mob bucket, its mob spawned before the next
-                    // dispenser draws its slot, `EntityType.spawn` in its tick (CAL-603); or what
-                    // a dispenser let go that one still to tick finds, an armor stand, a boat or
-                    // primed TNT, `addFreshEntity` in its tick (CAL-1397).
-                    TickStop.Spawn => self.make_drops(d),
+                if let s = stop {
+                    self.maps_back(d)
+                    self.crafter_maps_back(d)
+                    self.items = self.levels[d].items.take()
+                    if lends {
+                        self.hopper_world_back(d)
+                    }
+                    match s {
+                        // A command block's command, or a sculk shrieker's answer, with what the
+                        // block ticks before it let go made first, as vanilla adds each at once, so
+                        // its selectors find a dispensed item or stand and what it summons takes its
+                        // ID after them; and what it dropped made after it, before the next block
+                        // tick (CAL-1399, CAL-1421).
+                        TickStop.Command(cx, cy, cz) => {
+                            self.make_drops(d)
+                            self.send_level_events(d)
+                            self.tick_due(d, cx, cy, cz)
+                            self.make_drops(d)
+                            self.send_level_events(d)
+                        },
+                        // A dispenser's spawn egg or mob bucket, its mob spawned before the next
+                        // dispenser draws its slot, `EntityType.spawn` in its tick (CAL-603); or what
+                        // a dispenser let go that one still to tick finds, an armor stand, a boat or
+                        // primed TNT, `addFreshEntity` in its tick (CAL-1397, CAL-1421).
+                        TickStop.Spawn => {
+                            self.make_drops(d)
+                            self.send_level_events(d)
+                        },
+                    }
+                    self.refind(d)
+                    self.relend_world()
+                    if lends {
+                        let es = self.take_entities(d)
+                        self.levels[d].hopper_world = some(es.list.hopper_world())
+                        self.put_entities(d, es)
+                    }
+                    self.levels[d].items = self.items.take()
+                    self.lend_crafter_maps(d, crafting)
+                    self.maps_to(d, watery)
+                } else if self.levels[d].has_drops() {
+                    self.maps_back(d)
+                    self.crafter_maps_back(d)
+                    self.items = self.levels[d].items.take()
+                    if lends {
+                        self.hopper_world_back(d)
+                    }
+                    self.make_drops(d)
+                    self.send_level_events(d)
+                    self.refind(d)
+                    self.relend_world()
+                    if lends {
+                        let es = self.take_entities(d)
+                        self.levels[d].hopper_world = some(es.list.hopper_world())
+                        self.put_entities(d, es)
+                    }
+                    self.levels[d].items = self.items.take()
+                    self.lend_crafter_maps(d, crafting)
+                    self.maps_to(d, watery)
+                } else if self.levels[d].has_events() {
+                    self.send_level_events(d)
                 }
-                self.refind(d)
-                self.relend_world()
-                if lends {
-                    let es = self.take_entities(d)
-                    self.levels[d].hopper_world = some(es.list.hopper_world())
-                    self.put_entities(d, es)
-                }
-                self.levels[d].items = self.items.take()
-                self.lend_crafter_maps(d, crafting)
-                self.maps_to(d, watery)
             }
             if lends {
                 self.hopper_world_back(d)
@@ -8983,7 +9024,11 @@ impl Network {
             self.maps_back(d)
             self.crafter_maps_back(d)
             self.items = self.levels[d].items.take()
-            self.levels[d].run_fluid_ticks()
+            self.flush_level_work(d)
+            self.levels[d].start_fluid_ticks()
+            while self.levels[d].step_fluid_tick() {
+                self.flush_level_work(d)
+            }
         }
         if runs {
             // Then its raids (CAL-170, CAL-167).
@@ -9026,24 +9071,35 @@ impl Network {
         if runs {
             self.lend_loot(d)
             self.maps_to(d, watery)
-            self.levels[d].run_block_events()
+            self.levels[d].start_block_events()
+            while self.levels[d].step_block_event() {
+                // Those near each bell rung hear it as its block entity takes the event (CAL-160):
+                // a bell there again since one went searching afresh, its state forgotten first
+                // (CAL-1384).
+                if self.levels[d].bells_went() {
+                    self.hit_bells(d, false)
+                }
+                if self.levels[d].has_rung() {
+                    let now = self.levels[d].game_time
+                    for (bx, by, bz) in self.levels[d].take_rung() {
+                        // Its search finds the players too, whom a pack may put in `#raiders`
+                        // (CAL-1374).
+                        let players = match self.block_facts(d) {
+                            some(f) => self.level_followers(d, f),
+                            none => List<Follower>(),
+                        }
+                        var heard = self.take_entities(d)
+                        heard.list.hear_bell(bx, by, bz, now, players)
+                        self.put_entities(d, heard)
+                    }
+                }
+                self.flush_level_work(d)
+            }
+            self.levels[d].finish_block_events()
             self.maps_back(d)
         }
-        // Those near each bell rung hear it as its block entity takes the event (CAL-160): a bell
-        // there again since one went searching afresh, its state forgotten first (CAL-1384).
         if self.levels[d].bells_went() {
             self.hit_bells(d, false)
-        }
-        let now = self.levels[d].game_time
-        for (bx, by, bz) in self.levels[d].take_rung() {
-            // Its search finds the players too, whom a pack may put in `#raiders` (CAL-1374).
-            let players = match self.block_facts(d) {
-                some(f) => self.level_followers(d, f),
-                none => List<Follower>(),
-            }
-            var heard = self.take_entities(d)
-            heard.list.hear_bell(bx, by, bz, now, players)
-            self.put_entities(d, heard)
         }
         self.levels[d].handling = false
         self.make_drops(d)
@@ -11946,6 +12002,17 @@ impl Network {
         self.send_heard(d, heard)
     }
 
+    // Drains any drops and level events/sounds/block events produced by a single tick or event
+    // inline, preserving their interleaving (CAL-1421).
+    fn flush_level_work(mut self, d: usize) {
+        if self.levels[d].has_drops() {
+            self.make_drops(d)
+            self.send_level_events(d)
+        } else if self.levels[d].has_events() {
+            self.send_level_events(d)
+        }
+    }
+
     // `send_level_events` of what's `heard` in the level `d`, taken from it already (CAL-167).
     fn send_heard(mut self, d: usize, heard: List<Heard>) {
         for h in heard {
@@ -12214,7 +12281,7 @@ impl Network {
                     continue
                 }
                 if let c = self.connections[i] {
-                    if c.player.dim == d and c.player.sender.has(pos) {
+                    if c.player.dim == d and self.chunk_tracked(c, pos) {
                         watched.insert(pos.pack())
                         break
                     }
@@ -12276,7 +12343,7 @@ impl Network {
                 continue
             }
             var other = self.connections[i].take() else continue
-            if other.player.dim == d and other.player.sender.has(c.chunk) {
+            if other.player.dim == d and self.chunk_tracked(other, c.chunk) {
                 self.send_bytes(mut other, packet.copy())
                 for e in entities {
                     self.send_bytes(mut other, e.copy())
@@ -12875,6 +12942,7 @@ impl Network {
         if self.levels[d].entity_ticking(pos) and self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering() {
             if self.levels[d].next_int_below(100000) == 0 {
                 self.thunder_strike(d, pos)
+                self.flush_level_work(d)
             }
         }
         if spawning.is_empty() {
@@ -13075,6 +13143,7 @@ impl Network {
                 if let p = precipitation {
                     self.levels[d].precipitate(p, x, z)
                 }
+                self.flush_level_work(d)
             }
         }
         self.world.precipitation = precipitation
@@ -13098,6 +13167,7 @@ impl Network {
                 if let t = ticks {
                     self.levels[d].random_tick(t, x, y, z)
                 }
+                self.flush_level_work(d)
                 if let (px, py, pz) = self.levels[d].portal_spawned.take() {
                     self.portal_piglin(d, px, py, pz)
                 }
@@ -20050,6 +20120,9 @@ impl Network {
                     _ = self.levels[d].set_block_limited(x, y, z, s, 2, UPDATE_LIMIT)
                 } else {
                     _ = self.levels[d].set_block_limited(x, y, z, f.ids.air_state, 3, UPDATE_LIMIT)
+                    // Drain any supported block popped off the breaking anvil synchronously before
+                    // `levelEvent(1029)` (CAL-1421).
+                    self.make_drops_for(mut con)
                     event = 1029
                 }
             }
@@ -21705,13 +21778,24 @@ impl Network {
                 self.darken_around(d, (x, y, z), radius, none, none)
                 return none
             },
+            Dropped.ReserveFalling => {
+                self.entity_ids += 1
+                self.reserved_falling.push(self.entity_ids)
+                return none
+            },
             Dropped.Falling(x, y, z, state, hurts) => {
-                // `FallingBlockEntity.fall` (CAL-243): the entity, made as its block's set, added
-                // once that's done.
+                // `FallingBlockEntity.fall` (CAL-243, CAL-1421): the entity's ID was reserved
+                // ahead of `setBlockAndUpdate`, and it's added once that's done.
+                let reserved = self.reserved_falling.pop()
                 let codecs = self.items.copy() else return none
                 let block = codecs.state_tag(state) ?? Tag.End
-                self.entity_ids += 1
-                let id = self.entity_ids
+                let id = match reserved {
+                    some(r) => r,
+                    none => {
+                        self.entity_ids += 1
+                        self.entity_ids
+                    },
+                }
                 let seed = self.entity_seed(id)
                 var p = FallingBlock.fall(id, seed, x, y, z, state, block)
                 // A brushable block breaks where it lands, never placed, `disableDrop` (CAL-435).
@@ -22874,6 +22958,11 @@ impl Network {
         if con.rejoin.remount != none {
             self.remount_after_restart(mut con)
         }
+        // `ServerGamePacketListenerImpl.tickPlayer`: `xo`/`yo`/`zo` set to current position before
+        // `doTick` (CAL-1421).
+        con.player.old_x = con.player.x
+        con.player.old_y = con.player.y
+        con.player.old_z = con.player.z
         self.do_tick(mut con)
         con.player.tick_count += 1
         con.player.known_packets = con.player.move_packets
@@ -24544,6 +24633,8 @@ impl Network {
                 Shown.Shouldered(_) => attacked = true,
                 // Players a shulker opening pushed (CAL-489).
                 Shown.PeekPush(_) => attacked = true,
+                // Players a falling block hurt or killed as it landed (CAL-1421).
+                Shown.FallingHurt(_) => attacked = true,
                 _ => {},
             }
         }
@@ -24767,16 +24858,29 @@ impl Network {
                 placed = f.try_bool(state, String("waterlogged"), true)
             }
             if self.levels[d].set_block(x, y, z, placed, 3) {
+                let data = p.block_data.copy()
+                es.list.give_back_falling(p)
+                // Drain drops and events from neighbour updates during `setBlockAndUpdate`
+                // synchronously before sending the block update, removing the falling block, and
+                // running `onLand` (CAL-1421).
+                self.put_entities(d, es)
+                self.make_drops(d)
+                self.send_level_events(d)
+                es = self.take_entities(d)
                 let now = self.block_at(d, f, x, y, z) ?? placed
                 if es.trackers.contains(id) {
                     let seen = es.trackers[id].seen_by.copy()
                     self.send_to_seen(seen.copy(), encode_play(ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
                     self.send_to_seen(seen, encode_play(ClientboundAddTransientBlock { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
                 }
-                let data = p.block_data.copy()
-                es.list.give_back_falling(p)
                 es = self.falling_gone(es, id)
                 self.on_land(d, e, block, (x, y, z), current, silent)
+                if self.levels[d].has_drops() or self.levels[d].has_events() {
+                    self.put_entities(d, es)
+                    self.make_drops(d)
+                    self.send_level_events(d)
+                    es = self.take_entities(d)
+                }
                 if let Tag.Compound(tile) = data ?? Tag.End {
                     if f.has_block_entity(placed) {
                         // Loaded with the level's entities back, as a lectern's book resolves its
@@ -24861,8 +24965,9 @@ impl Network {
                 p.block = codecs.state_tag(p.state) ?? Tag.End
             }
         }
-        let b = p.body.bounding_box()
-        let (fx, fy, fz) = (p.body.x, p.body.y, p.body.z)
+        // Use the pre-gateway landing box and position recorded during `move`/`fallOn` (CAL-1421).
+        let b = hurt.bounds
+        let (fx, fy, fz) = hurt.at
         let uuid = p.body.uuid
         let custom = custom_name_in(p.body)
         let named = p.body.custom_name_tag()
@@ -54222,6 +54327,10 @@ impl Network {
         // in the tick put where it took them, `resetPosition` (D577).
         let after_tick = (con.player.x, con.player.y, con.player.z)
         let (sx, sy, sz) = con.player.first_good ?? (gx, gy, gz)
+        // `Entity.absSnapTo` resets `xo`/`yo`/`zo` to `firstGood` too (CAL-1421).
+        con.player.old_x = sx
+        con.player.old_y = sy
+        con.player.old_z = sz
         con.player.x = sx
         con.player.y = sy
         con.player.z = sz
@@ -62605,7 +62714,7 @@ impl Network {
     // `handleSignUpdate` (CAL-443): the lines without their formatting codes,
     // `ChatFormatting.stripFormatting`, sent to the text filter where there's one, and set once
     // they're filtered (CAL-506); else passed through.
-    fn sign_update(mut self, con: mut Connection, s: ServerboundSignUpdate) {
+    fn sign_update(mut self, con: Connection, s: ServerboundSignUpdate) {
         var stripped = s.copy()
         stripped.line0 = strip_color(s.line0)
         stripped.line1 = strip_color(s.line1)
@@ -62616,11 +62725,14 @@ impl Network {
             self.filter_then(con.conn, con.filter_key, lines, false, Then.Sign(stripped))
             return
         }
+        if con.closing or con.gone {
+            return
+        }
         var passed = List<FilteredText>()
         for l in lines {
             passed.push(FilteredText.pass_through(l))
         }
-        self.update_sign_text(mut con, stripped, passed)
+        self.queued.push_last(Queued.Sign(con.conn, stripped, passed))
     }
 
     // `updateSignText` of the filtered `lines` (CAL-443): the player's last action now, and where
@@ -64609,7 +64721,7 @@ impl Network {
                 return true
             },
             PlayIn.EditBook(b) => {
-                self.edit_book_packet(mut con, b)
+                self.edit_book_packet(con, b)
                 return true
             },
             PlayIn.PickItemFromBlock(pick) => {
@@ -64621,7 +64733,7 @@ impl Network {
                 return true
             },
             PlayIn.SignUpdate(s) => {
-                self.sign_update(mut con, s)
+                self.sign_update(con, s)
                 return true
             },
             PlayIn.RenameItem(n) => {
@@ -71071,7 +71183,7 @@ impl Network {
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
     // signed, then its pages, sent to the text filter where there's one, and the book changed once
     // they're filtered (CAL-506); else passed through.
-    fn edit_book_packet(mut self, con: mut Connection, p: ServerboundEditBook) {
+    fn edit_book_packet(mut self, con: Connection, p: ServerboundEditBook) {
         if not ((p.slot >= 0 and p.slot < 9) or p.slot == 40) {
             return
         }
@@ -71086,11 +71198,14 @@ impl Network {
             self.filter_then(con.conn, con.filter_key, contents, false, Then.Book(p.copy()))
             return
         }
+        if con.closing or con.gone {
+            return
+        }
         var passed = List<FilteredText>()
         for c in contents {
             passed.push(FilteredText.pass_through(c))
         }
-        edit_book(mut con, p, passed)
+        self.queued.push_last(Queued.Book(con.conn, p.copy(), passed))
     }
 
     // The player's stream to the text filter, `createTextFilterForPlayer`, and its join,
@@ -71691,11 +71806,44 @@ impl Network {
                 },
                 Queued.Chat(conn, signature, body) => self.chat_task(conn, signature, body),
                 Queued.Link(conn, then) => self.chain_link(conn, then),
+                Queued.Sign(conn, s, lines) => self.sign_task(conn, s, lines),
+                Queued.Book(conn, p, contents) => self.book_task(conn, p, contents),
             }
         }
         if commands and not self.in_tick_now() and self.pass_allowed() {
             self.settle_between()
         }
+    }
+
+    // `handleSignUpdate` with no text filter, run as a server task between ticks (CAL-1421).
+    fn sign_task(mut self, conn: Conn, s: ServerboundSignUpdate, lines: List<FilteredText>) {
+        if not self.owns(conn) {
+            return
+        }
+        let slot = conn.slot()
+        var con = self.connections[slot].take() else return
+        if not con.closing and not con.gone and con.phase == Phase.Play {
+            self.task_begun()
+            self.sequences_to(con.player.dim)
+            self.playing_slot = some(slot)
+            self.update_sign_text(mut con, s, lines)
+            self.playing_slot = none
+            self.task_ended()
+        }
+        self.connections[slot] = some(con)
+    }
+
+    // `handleEditBook` with no text filter, run as a server task between ticks (CAL-1421).
+    fn book_task(mut self, conn: Conn, p: ServerboundEditBook, contents: List<FilteredText>) {
+        if not self.owns(conn) {
+            return
+        }
+        let slot = conn.slot()
+        var con = self.connections[slot].take() else return
+        if not con.closing and not con.gone and con.phase == Phase.Play {
+            edit_book(mut con, p, contents)
+        }
+        self.connections[slot] = some(con)
     }
 
     // Whether the server's in its tick, as it last told its levels (D447).
@@ -89852,19 +90000,39 @@ impl Network {
         return got
     }
 
-    // `tickPlayer`'s look at what the player steers, as their tick ends (CAL-179): kept as what
-    // they steered, `lastVehicle`, where it is now their next moves' start, and where their
-    // client has had it floating longer than it would fall, `getMaximumFlyingTicks`, they're
-    // kicked, as vanilla logs; else, or steering nothing, it's not floating. Whether they were
-    // kicked.
+    // The root vehicle the player of `con` rides, `getRootVehicle`, and where it is and its
+    // gravity where they steer it, `getControllingPassenger() == player` (CAL-179, CAL-1421).
+    fn root_steered_of(mut self, con: Connection) -> (i32, ((f64, f64, f64), f64)?)? {
+        let vehicle = con.player.vehicle else return none
+        let d = con.player.dim
+        let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+        let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+        let es = self.take_entities(d)
+        let root = es.list.root_vehicle(vehicle)
+        let got = es.list.steered(root, con.player.entity_id, carrot, fungus)
+        self.put_entities(d, es)
+        return some((root, got))
+    }
+
+    // `tickPlayer`'s look at what the player steers, as their tick ends (CAL-179, CAL-1421): kept
+    // as what they steered, `lastVehicle`, on `getRootVehicle()`, where it is now their next
+    // moves' start, and where their client has had it floating longer than it would fall,
+    // `getMaximumFlyingTicks`, they're kicked, as vanilla logs; else, or steering nothing, it's
+    // not floating. Whether they were kicked.
     fn vehicle_tick(mut self, con: mut Connection) -> bool {
-        let (at, gravity) = self.steered_of(con) else {
+        let (root, steered) = self.root_steered_of(con) else {
             con.player.last_vehicle = none
             con.player.vehicle_floating = false
             con.player.vehicle_floating_ticks = 0
             return false
         }
-        con.player.last_vehicle = con.player.vehicle
+        let (at, gravity) = steered else {
+            con.player.last_vehicle = none
+            con.player.vehicle_floating = false
+            con.player.vehicle_floating_ticks = 0
+            return false
+        }
+        con.player.last_vehicle = some(root)
         con.player.vehicle_first_good = at
         con.player.vehicle_last_good = at
         if con.player.vehicle_floating {
@@ -89906,9 +90074,8 @@ impl Network {
         if not client_loaded(con) {
             return true
         }
-        let vehicle = con.player.vehicle else return true
+        let (vehicle, steering) = self.root_steered_of(con) else return true
         let d = con.player.dim
-        let steering = self.steered_of(con)
         if steering != none and con.player.last_vehicle == some(vehicle) {
             let to = (clamp_f64(v.x, -3.0e7, 3.0e7), clamp_f64(v.y, -2.0e7, 2.0e7), clamp_f64(v.z, -3.0e7, 3.0e7))
             let (first, last) = (con.player.vehicle_first_good, con.player.vehicle_last_good)
@@ -106024,6 +106191,8 @@ fn on_server_thread_play(p: PlayIn) -> bool {
         PlayIn.ChatCommand(_) => false,
         PlayIn.ChatCommandSigned(_) => false,
         PlayIn.CommandSuggestion(_) => false,
+        PlayIn.EditBook(_) => false,
+        PlayIn.SignUpdate(_) => false,
         PlayIn.KeepAlive(_) => false,
         PlayIn.Pong(_) => false,
         PlayIn.PingRequest(_) => false,
