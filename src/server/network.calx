@@ -15234,10 +15234,18 @@ impl Network {
         con.player.post_effects = shaders
         // `SleepTimer`, a short, and `respawn`, as `Player` and `ServerPlayer` read them (D574).
         // Where they slept, `sleeping_pos`, is let go, as they're woken as they're read.
+        // Saved asleep, `sleeping_pos` read as `BlockPos.CODEC` reads it, they're woken by
+        // force, `ServerPlayer.readAdditionalSaveData`'s `stopSleeping`, the timer back to 0
+        // (CAL-1371).
         var slept = 0
         var respawn_at: RespawnConfig? = none
         if let loaded = con.player.data {
-            if loaded.contains("SleepTimer") {
+            var asleep = false
+            if loaded.contains("sleeping_pos") {
+                var problem: String? = none
+                asleep = loaded["sleeping_pos"].fixed_ints(3, mut problem) != none
+            }
+            if loaded.contains("SleepTimer") and not asleep {
                 slept = i32(i16.wrap(loaded["SleepTimer"].number_int() ?? 0))
             }
             if loaded.contains("respawn") {
@@ -22989,26 +22997,30 @@ impl Network {
         self.award_all(mut con, matched)
     }
 
-    // `CriteriaTriggers.THROWN_ITEM_PICKED_UP_BY_ENTITY.trigger` for the player in the level `d`
-    // who threw what a mob took up, `p` (CAL-229), as the item's `getOwner` finds them there:
-    // each criterion listening whose `item` holds of the stack, whose `entity` holds of the mob
-    // and whose player's condition holds, awarded.
+    // `CriteriaTriggers.THROWN_ITEM_PICKED_UP_BY_ENTITY.trigger` for the player who threw what a
+    // mob of the level `d` took up, `p` (CAL-229), as the item's `getOwner` finds them, in any
+    // level, `getPlayerInAnyDimension` (CAL-1371).
     fn thrown_picked_up(mut self, d: usize, p: ThrownPicked) {
-        let slot = self.slot_of_uuid(d, p.thrower) else return
+        let slot = self.playing_slot_of(p.thrower) else return
         var con = self.connections[slot].take() else return
+        self.thrown_picked_up_by(mut con, d, p.stack, p.by)
+        self.connections[slot] = some(con)
+    }
+
+    // `THROWN_ITEM_PICKED_UP_BY_ENTITY` for `con`, who threw the item of `stack` that `by` took up
+    // in the level `d`: each criterion listening whose `item` holds of the stack, whose `entity`
+    // holds of what took it and whose player's condition holds, awarded.
+    fn thrown_picked_up_by(mut self, con: mut Connection, d: usize, stack: Tag, by: LootEntity) {
         let listening = con.player.advancements.listening(String("minecraft:thrown_item_picked_up_by_entity"))
-        let shared = self.levels[d].world_loot() else {
-            self.connections[slot] = some(con)
-            return
-        }
+        let shared = self.levels[d].world_loot() else return
         var matched = List<Listener>()
         var missing = List<String>()
         for (key, conditions) in listening {
             let wanted = field_of(conditions, "item")
-            if wanted != Tag.End and not item_holds(shared.value, wanted, some(p.stack.copy()), mut missing) {
+            if wanted != Tag.End and not item_holds(shared.value, wanted, some(stack.copy()), mut missing) {
                 continue
             }
-            if not self.maybe_holds(con, field_of(conditions, "entity"), some(p.by.copy())) {
+            if not self.maybe_holds(con, field_of(conditions, "entity"), some(by.copy())) {
                 continue
             }
             if self.player_holds(con, conditions) {
@@ -23019,7 +23031,6 @@ impl Network {
             self.levels[d].unimplemented(m)
         }
         self.award_all(mut con, matched)
-        self.connections[slot] = some(con)
     }
 
     // `TamableAnimal.die`'s message (CAL-201): where death messages are shown and the owner of the
@@ -27737,7 +27748,10 @@ impl Network {
             _ = self.effect_player(mut con, ActiveEffect.new(POISON, seconds * 20, 0), from)
         }
         bee.stung()
-        self.levels[d].play_sound_from_source(String("entity.bee.sting"), bee.living.body.x, bee.living.body.y, bee.living.body.z, bee.living.body.sound_source, 1.0f32, 1.0f32)
+        // Unheard from a silent bee, `Entity.playSound` (CAL-1371).
+        if not bee.living.silent() {
+            self.levels[d].play_sound_from_source(String("entity.bee.sting"), bee.living.body.x, bee.living.body.y, bee.living.body.z, bee.living.body.sound_source, 1.0f32, 1.0f32)
+        }
         return bee
     }
 
@@ -27795,7 +27809,9 @@ impl Network {
         if let lent = all.list.lend_mob(id) {
             var b = lent
             b.stung()
-            self.levels[d].play_sound_from_source(String("entity.bee.sting"), b.living.body.x, b.living.body.y, b.living.body.z, b.living.body.sound_source, 1.0f32, 1.0f32)
+            if not b.living.silent() {
+                self.levels[d].play_sound_from_source(String("entity.bee.sting"), b.living.body.x, b.living.body.y, b.living.body.z, b.living.body.sound_source, 1.0f32, 1.0f32)
+            }
             all.list.give_back_mob(b)
         }
         return all
@@ -47462,12 +47478,13 @@ impl Network {
         }
     }
 
-    // Whether the block at x, y, z in the level `d` is a lightning rod, of `#lightning_rods`.
+    // Whether the block at x, y, z in the level `d` is of `#lightning_rods`, as a pack has it
+    // (CAL-1371).
     fn rod_at(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
-        return f.is_a(f.block(state), String("LightningRodBlock"))
+        return f.in_set(state, f.tag_or_empty(String("minecraft:lightning_rods")))
     }
 
     // `findLightningTargetAround` x, y, z in the level `d` (CAL-326): from the top of what blocks
@@ -51774,21 +51791,66 @@ impl Network {
         }
         // `ITEM_PICKED_UP` of its item, by all it held (CAL-164).
         con.player.stats.award(String("minecraft:picked_up"), stack_item(some(e_stack.copy())), org)
-        // `onItemPickup`: `THROWN_ITEM_PICKED_UP_BY_PLAYER` of what it held, its count put back
-        // as it's emptied, for its thrower, where it's in the level (CAL-164).
-        var thrower: i32? = none
+        // `onItemPickup`, of what it held, its count put back as it's emptied: first
+        // `LivingEntity`'s, `THROWN_ITEM_PICKED_UP_BY_ENTITY` for its thrower where that's a player,
+        // by them; then `THROWN_ITEM_PICKED_UP_BY_PLAYER` for them, of its thrower (CAL-164), each
+        // as `getOwner` finds it, in any level, `getEntityInAnyDimension` (CAL-1371).
+        var thrower: (usize, i32)? = none
         if let t = e_thrower {
-            thrower = self.player_entity(con, t)
-            if thrower == none {
-                thrower = es.list.id_with_uuid(t)
+            if let by = self.player_entity(con, t) {
+                thrower = some((d, by))
+            } else if let by = es.list.id_with_uuid(t) {
+                thrower = some((d, by))
             }
         }
         self.put_entities(d, es)
-        if let by = thrower {
-            if let seen = self.entity_looted(d, by, con) {
+        if let t = e_thrower {
+            if thrower == none {
+                thrower = self.entity_anywhere(t)
+            }
+            let threw_it = if let p = con.profile { p.id.most == t.0 and p.id.least == t.1 } else { false }
+            if threw_it {
+                if let picker = self.looted(con) {
+                    self.thrown_picked_up_by(mut con, d, e_stack.copy(), picker)
+                }
+            } else if let slot = self.playing_slot_of(t) {
+                if let picker = self.looted(con) {
+                    if let taken = self.connections[slot].take() {
+                        var owner = taken
+                        self.thrown_picked_up_by(mut owner, d, e_stack.copy(), picker)
+                        self.connections[slot] = some(owner)
+                    }
+                }
+            }
+        }
+        if let (td, by) = thrower {
+            if let seen = self.entity_looted(td, by, con) {
                 self.item_and_entity(mut con, "minecraft:thrown_item_picked_up_by_player", some(e_stack), seen)
             }
         }
+    }
+
+    // The entity of the UUID `who` in any level, by its level and ID, as `getEntityInAnyDimension`
+    // finds it, from the first level on: a player playing there, else one of its entities
+    // (CAL-1371).
+    fn entity_anywhere(mut self, who: (i64, i64)) -> (usize, i32)? {
+        if let slot = self.playing_slot_of(who) {
+            if let c = self.connections[slot] {
+                return some((c.player.dim, c.player.entity_id))
+            }
+        }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none {
+                continue
+            }
+            let es = self.take_entities(d)
+            let found = es.list.id_with_uuid(who)
+            self.put_entities(d, es)
+            if let id = found {
+                return some((d, id))
+            }
+        }
+        return none
     }
 
     // What the player's own tick, `doTick`, does: `baseTick`'s fluids, whether their eyes
