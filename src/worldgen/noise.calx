@@ -140,6 +140,10 @@ impl Lattice {
     /// point, only the runs with a point whose value isn't 0 are worked out, and the rest of the
     /// buffer is left as it was.
     pub fn perlin_volume(self, buffer: mut List<f32>, v: Volume, xz_scale: f64, y_scale: f64, amplitude: f32, smeared: bool, fudge: f64, mask: List<u8>) {
+        self.perlin_volume_scaled(mut buffer, v, xz_scale, y_scale, 1.0, false, amplitude, smeared, fudge, mask)
+    }
+
+    pub fn perlin_volume_scaled(self, buffer: mut List<f32>, v: Volume, xz_scale: f64, y_scale: f64, freq: f64, point_scale: bool, amplitude: f32, smeared: bool, fudge: f64, mask: List<u8>) {
         if v.size_x < 0 or v.size_y < 0 or v.size_z < 0 or buffer.len() < usize.wrap(v.size_x) * usize.wrap(v.size_y) * usize.wrap(v.size_z) {
             panic("a noise volume of {v.size_x}x{v.size_y}x{v.size_z} into {buffer.len()} values")
         }
@@ -150,12 +154,14 @@ impl Lattice {
         if v.size_x == 0 or v.size_y == 0 or v.size_z == 0 {
             return
         }
+        let xz_eff = xz_scale * freq
+        let y_eff = y_scale * freq
         let ny = usize.wrap(v.size_y)
         let nx = usize.wrap(v.size_x)
         // Fast 2D path: `ny == 1` or (`y_scale == 0.0` and not smeared) — single constant Y cell
         // across the entire volume, and X lattice/XY-permutes hoisted out of the Z loop.
-        if (ny == 1 or (y_scale == 0.0 and not smeared)) and nx <= 16 {
-            let original = f64(v.block_y(0)) * y_scale
+        if (ny == 1 or (y_eff == 0.0 and not smeared)) and nx <= 16 {
+            let original = if point_scale { (f64(v.block_y(0)) * y_scale) * freq } else { f64(v.block_y(0)) * y_eff }
             let y = wrap(original) + self.y
             let fy = floor(y)
             let exact = y - f64(fy)
@@ -169,7 +175,8 @@ impl Lattice {
             var x_xy10: [i32; 16] = [0; 16]
             var x_xy11: [i32; 16] = [0; 16]
             for ix in 0..nx {
-                let x = wrap(f64(v.block_x(i32.wrap(ix))) * xz_scale) + self.x
+                let bx_f = f64(v.block_x(i32.wrap(ix)))
+                let x = wrap(if point_scale { (bx_f * xz_scale) * freq } else { bx_f * xz_eff }) + self.x
                 let fx = floor(x)
                 let rx = f32.nearest(x - f64(fx))
                 let x0 = self.permute(fx)
@@ -191,7 +198,7 @@ impl Lattice {
             unsafe {
                 let bp_base = buffer.as_mut_ptr()
                 let mp_base = mask.as_ptr()
-                if not masked and ny == 1 and (nx == 4 or nx == 16) {
+                if not masked and ny == 1 and nx >= 4 {
                     var gx000: [f32; 4] = [0.0f32; 4]
                     var gz000: [f32; 4] = [0.0f32; 4]
                     var gy000: [f32; 4] = [0.0f32; 4]
@@ -217,13 +224,14 @@ impl Lattice {
                     var gz111: [f32; 4] = [0.0f32; 4]
                     var gy111: [f32; 4] = [0.0f32; 4]
                     for iz in 0..v.size_z {
-                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let bz_f = f64(v.block_z(iz))
+                        let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                         let fz = floor(z)
                         let rz = f32.nearest(z - f64(fz))
                         let rz1 = rz - 1.0f32
                         let az = smoothstep(rz)
                         var ix: usize = 0
-                        while ix < nx {
+                        while ix + 4 <= nx {
                             for k in 0..4usize {
                                 let i = ix + k
                                 let xy00 = x_xy00[i]
@@ -284,11 +292,43 @@ impl Lattice {
                             index += 4
                             ix += 4
                         }
+                        while ix < nx {
+                            let rx = x_rx[ix]
+                            let rx1 = rx - 1.0f32
+                            let xy00 = x_xy00[ix]
+                            let xy01 = x_xy01[ix]
+                            let xy10 = x_xy10[ix]
+                            let xy11 = x_xy11[ix]
+                            let h000 = self.grad(xy00 + fz)
+                            let h100 = self.grad(xy10 + fz)
+                            let h010 = self.grad(xy01 + fz)
+                            let h110 = self.grad(xy11 + fz)
+                            let h001 = self.grad(xy00 + fz + 1)
+                            let h101 = self.grad(xy10 + fz + 1)
+                            let h011 = self.grad(xy01 + fz + 1)
+                            let h111 = self.grad(xy11 + fz + 1)
+                            let val = lerp3(
+                                x_ax[ix], ay, az,
+                                dot_xz(h000, rx, rz) + g_y0[h000],
+                                dot_xz(h100, rx1, rz) + g_y0[h100],
+                                dot_xz(h010, rx, rz) + g_y1[h010],
+                                dot_xz(h110, rx1, rz) + g_y1[h110],
+                                dot_xz(h001, rx, rz1) + g_y0[h001],
+                                dot_xz(h101, rx1, rz1) + g_y0[h101],
+                                dot_xz(h011, rx, rz1) + g_y1[h011],
+                                dot_xz(h111, rx1, rz1) + g_y1[h111],
+                            )
+                            let q = bp_base.add(index)
+                            q.write(q.read() + amplitude * val)
+                            index += 1
+                            ix += 1
+                        }
                     }
                     return
                 }
                 for iz in 0..v.size_z {
-                    let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                    let bz_f = f64(v.block_z(iz))
+                    let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                     let fz = floor(z)
                     let rz = f32.nearest(z - f64(fz))
                     let rz1 = rz - 1.0f32
@@ -364,7 +404,8 @@ impl Lattice {
             var steps: [f32; 384] = [0.0f32; 384]
             var fractions: [f32; 384] = [0.0f32; 384]
             for iy in 0..ny {
-                let original = f64(v.block_y(i32.wrap(iy))) * y_scale
+                let by_f = f64(v.block_y(i32.wrap(iy)))
+                let original = if point_scale { (by_f * y_scale) * freq } else { by_f * y_eff }
                 let y = wrap(original) + self.y
                 let fy = floor(y)
                 let exact = y - f64(fy)
@@ -392,7 +433,8 @@ impl Lattice {
             var x_p0: [i32; 16] = [0; 16]
             var x_p1: [i32; 16] = [0; 16]
             for ix in 0..nx {
-                let x = wrap(f64(v.block_x(i32.wrap(ix))) * xz_scale) + self.x
+                let bx_f = f64(v.block_x(i32.wrap(ix)))
+                let x = wrap(if point_scale { (bx_f * xz_scale) * freq } else { bx_f * xz_eff }) + self.x
                 let fx = floor(x)
                 let rx = f32.nearest(x - f64(fx))
                 x_rx[ix] = rx
@@ -428,7 +470,8 @@ impl Lattice {
                     var d01: [f32; 16] = [0.0f32; 16]
                     var d11: [f32; 16] = [0.0f32; 16]
                     for iz in 0..v.size_z {
-                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let bz_f = f64(v.block_z(iz))
+                        let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                         let fz = floor(z)
                         let rz = f32.nearest(z - f64(fz))
                         let rz1 = rz - 1.0f32
@@ -589,7 +632,8 @@ impl Lattice {
                 }
                 if nruns == ny {
                     for iz in 0..v.size_z {
-                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let bz_f = f64(v.block_z(iz))
+                        let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                         let fz = floor(z)
                         let rz = f32.nearest(z - f64(fz))
                         let rz1 = rz - 1.0f32
@@ -663,7 +707,8 @@ impl Lattice {
                     var d01: [f32; 16] = [0.0f32; 16]
                     var d11: [f32; 16] = [0.0f32; 16]
                     for iz in 0..v.size_z {
-                        let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                        let bz_f = f64(v.block_z(iz))
+                        let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                         let fz = floor(z)
                         let rz = f32.nearest(z - f64(fz))
                         let rz1 = rz - 1.0f32
@@ -750,7 +795,8 @@ impl Lattice {
                     return
                 }
                 for iz in 0..v.size_z {
-                    let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+                    let bz_f = f64(v.block_z(iz))
+                    let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
                     let fz = floor(z)
                     let rz = f32.nearest(z - f64(fz))
                     let rz1 = rz - 1.0f32
@@ -834,7 +880,8 @@ impl Lattice {
         var steps: List<f32> = [0.0f32; ny]
         var fractions: List<f32> = [0.0f32; ny]
         for iy in 0..ny {
-            let original = f64(v.block_y(i32.wrap(iy))) * y_scale
+            let by_f = f64(v.block_y(i32.wrap(iy)))
+            let original = if point_scale { (by_f * y_scale) * freq } else { by_f * y_eff }
             let y = wrap(original) + self.y
             let fy = floor(y)
             let exact = y - f64(fy)
@@ -844,12 +891,14 @@ impl Lattice {
         }
         var index: usize = 0
         for iz in 0..v.size_z {
-            let z = wrap(f64(v.block_z(iz)) * xz_scale) + self.z
+            let bz_f = f64(v.block_z(iz))
+            let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
             let fz = floor(z)
             let rz = f32.nearest(z - f64(fz))
             let az = smoothstep(rz)
             for ix in 0..v.size_x {
-                let x = wrap(f64(v.block_x(ix)) * xz_scale) + self.x
+                let bx_f = f64(v.block_x(ix))
+                let x = wrap(if point_scale { (bx_f * xz_scale) * freq } else { bx_f * xz_eff }) + self.x
                 let fx = floor(x)
                 let rx = f32.nearest(x - f64(fx))
                 let x0 = self.permute(fx)
@@ -1577,6 +1626,12 @@ impl Stack {
             layer.lattice.perlin_volume(mut buffer, v, xz_scale * f, y_scale * f, amplitude * layer.amplitude, self.smeared, layer.fudge, mask)
         }
     }
+
+    pub fn add_to_volume_point_scale(self, buffer: mut List<f32>, v: Volume, xz_scale: f64, y_scale: f64, amplitude: f32, mask: List<u8>) {
+        for layer in self.layers {
+            layer.lattice.perlin_volume_scaled(mut buffer, v, xz_scale, y_scale, layer.frequency, true, amplitude * layer.amplitude, self.smeared, layer.fudge, mask)
+        }
+    }
 }
 
 /// `SmearedPerlinNoise.range(fudgeYScale)`.
@@ -1656,6 +1711,15 @@ impl Noise {
                 }
             },
             Noise.Stack(s) => s.add_to_volume(mut buffer, v, xz_scale, y_scale, amplitude, mask),
+        }
+    }
+
+    /// Like `add_where`, but scales coordinates as `(f64(coord) * scale) * frequency` to match
+    /// point-by-point `get(f64(x) * xz_scale, f64(y) * y_scale, f64(z) * xz_scale)` bit-for-bit.
+    pub fn add_where_point_scale(self, buffer: mut List<f32>, v: Volume, xz_scale: f64, y_scale: f64, amplitude: f32, mask: List<u8>) {
+        match self {
+            Noise.Stack(s) => s.add_to_volume_point_scale(mut buffer, v, xz_scale, y_scale, amplitude, mask),
+            _ => self.add_where(mut buffer, v, xz_scale, y_scale, amplitude, mask),
         }
     }
 
