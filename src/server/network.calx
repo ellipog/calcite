@@ -25492,8 +25492,7 @@ impl Network {
             Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
             Shown.Broke(shown) => return self.shown_broke(es, d, shown),
             Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
-            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown, none),
-            Shown.PassedHoneyFall((fell, modifier, stalagmite, state)) => return self.shown_passed_fall(es, d, id, (fell, modifier, stalagmite), some(state)),
+            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
             Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
             Shown.EquipLocated => return self.shown_equip_located(es, d, id),
             Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
@@ -27184,28 +27183,14 @@ impl Network {
         return es
     }
 
-    // `show_one`'s `Shown.PassedFall` / `Shown.PassedHoneyFall`, in a function of its own, so its
-    // locals aren't in a debug build's frame of `show_one`, which every shown effect goes through
-    // (CAL-1375, CAL-1437).
-    fn shown_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, shown: (f64, f32, bool), honey: u32?) -> LevelEntities {
+    // `show_one`'s `Shown.PassedFall`, in a function of its own, so its locals aren't in a debug
+    // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
+    fn shown_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, shown: (f64, f32, bool)) -> LevelEntities {
         let (fell, modifier, stalagmite) = shown
         // `propagateFallToPassengers` of a horse's hurting fall (CAL-282), a minecart's
         // landing (CAL-700) or another living thing's (CAL-732).
         self.send_level_events(d)
-        let (all, damaged) = self.pass_fall(es, d, id, fell, modifier, stalagmite)
-        if damaged {
-            if let state = honey {
-                if let (x, y, z, source, silent) = all.list.living_sound_info(id) {
-                    if not silent {
-                        if let lf = self.living_facts.take() {
-                            let (name, volume, pitch) = lf.fall_sound(state)
-                            self.living_facts = some(lf)
-                            self.levels[d].play_sound_from_source(name, x, y, z, source, volume * 0.5f32, pitch * 0.75f32)
-                        }
-                    }
-                }
-            }
-        }
+        let all = self.pass_fall(es, d, id, fell, modifier, stalagmite)
         self.send_level_events(d)
         return all
     }
@@ -52988,7 +52973,7 @@ impl Network {
     // and asks only where a mob's box meets theirs, so this asks nothing of the chunk cache, where
     // asking every tick would ticket their chunk where vanilla doesn't (CAL-542).
     fn player_pushable(self, c: Connection, lf: LivingFacts, f: Facts) -> Aabb? {
-        if c.player.mode == GameType.Spectator or not (c.player.entity_data.float(HEALTH) > 0.0f32) {
+        if c.player.removed or c.player.mode == GameType.Spectator or not (c.player.entity_data.float(HEALTH) > 0.0f32) {
             return none
         }
         let x = i32.saturate(c.player.x.floor())
@@ -56756,7 +56741,7 @@ impl Network {
             visual = kept.contains("HasVisualFire") and (kept["HasVisualFire"].number_int() ?? 0) != 0
         }
         con.player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, con.player.fire > 0 or visual)
-        if con.player.entity_data.float(HEALTH) > 0.0f32 {
+        if not con.player.removed and con.player.entity_data.float(HEALTH) > 0.0f32 {
             let pose = con.player.entity_data.number(POSE_ID)
             let (width, _) = scaled_pose_size(pose, con.player.scale)
             let eyes = f32.nearest(scaled_eye_height(pose, con.player.scale))
@@ -56813,8 +56798,9 @@ impl Network {
                 con.player.entity_data.set(AIR_SUPPLY, Value.Number((air + 4).min(300)))
             }
             // `baseTick`'s last while they're alive: in a block other than the one it last
-            // looked at, `lastPos`, `onChangedBlock` (D524).
-            let (hx, hy, hz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+            // looked at, `lastPos`, `onChangedBlock` (D524, CAL-1444). Read the live position so
+            // an underwater dismount above checks and records the post-dismount block.
+            let (hx, hy, hz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var moved = true
             if let (lx, ly, lz) = con.player.last_pos {
                 moved = lx != hx or ly != hy or lz != hz
@@ -90697,7 +90683,24 @@ impl Network {
         // reads (CAL-420): in water, a sixteenth of their gravity down,
         // `getFluidFallingAdjustedMovement`; else their gravity, 98% of it.
         let rider = (0.0, if con.player.in_water { -0.08 / 16.0 } else { -0.08 * f64(0.98f32) }, 0.0)
-        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, flight, fast, rider, mut sounds)
+        // Other pushable players in the same dimension, for `AbstractBoat.canVehicleCollide`
+        // during `handleMoveVehicle` collision, `noCollision`, and `isEntityCollidingWithAnythingNew`
+        // (CAL-1444).
+        var players = List<Follower>()
+        if es.list.is_boat(vehicle) {
+            for slot in 0..self.connections.len() {
+                if self.playing(slot) {
+                    if let c = self.connections[slot] {
+                        if c.player.dim == d and not c.player.removed {
+                            if let box = self.player_pushable(c, lf, f) {
+                                players.push(Follower { id: c.player.entity_id, x: c.player.x, y: c.player.y, z: c.player.z, eyes: 0.0f32, spectator: false, dead: false, collides: some(box) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, flight, fast, rider, players, mut sounds)
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -93587,63 +93590,53 @@ impl Network {
     // player, `Player.causeFallDamage`; a mob as its kind has it, `mob_passed_fall`; an armor
     // stand, `stand_passed_fall` (CAL-775); anything else passes it on to what rides it in turn,
     // `Entity.causeFallDamage`.
-    fn pass_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
+    fn pass_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
         var all = es
-        var damaged = false
-        let f = self.block_facts(d) else return (all, false)
+        let f = self.block_facts(d) else return all
         for rider in all.list.passengers_of(id) {
             if let slot = self.slot_of_entity(rider) {
                 self.put_entities(d, all)
                 if let lf = self.living_facts.take() {
                     if let held = self.connections[slot].take() {
                         var con = held
-                        if self.player_fall(mut con, f, lf, fell, modifier, if stalagmite { "stalagmite" } else { "fall" }) {
-                            damaged = true
-                        }
+                        _ = self.player_fall(mut con, f, lf, fell, modifier, if stalagmite { "stalagmite" } else { "fall" })
                         self.connections[slot] = some(con)
                     }
                     self.living_facts = some(lf)
                 }
                 all = self.take_entities(d)
             } else if all.list.is_mob(rider) {
-                let (next, hurt) = self.mob_passed_fall(all, d, rider, fell, modifier, stalagmite)
-                all = next
-                damaged = damaged or hurt
+                all = self.mob_passed_fall(all, d, rider, fell, modifier, stalagmite)
             } else if all.list.is_stand(rider) {
-                let (next, hurt) = self.stand_passed_fall(all, d, rider, fell, modifier, stalagmite)
-                all = next
-                damaged = damaged or hurt
+                all = self.stand_passed_fall(all, d, rider, fell, modifier, stalagmite)
             } else {
-                let (next, hurt) = self.pass_fall(all, d, rider, fell, modifier, stalagmite)
-                all = next
-                damaged = damaged or hurt
+                all = self.pass_fall(all, d, rider, fell, modifier, stalagmite)
             }
         }
-        return (all, damaged)
+        return all
     }
 
     // The mob `id` of the level `d`, `es`, given a share of a fall `fell` with the modifier
     // `modifier`, a stalagmite's where `stalagmite`, by what it rides, outside its tick,
     // `Mob.passed_fall` (CAL-732): what it heard and showed, its riders' shares and its death among
-    // it, sent in turn. Returns whether it or any passenger took fall damage (CAL-1437).
-    fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
+    // it, sent in turn.
+    fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
         var all = es
-        let f = self.block_facts(d) else return (all, false)
-        let lf = self.living_facts.take() else return (all, false)
+        let f = self.block_facts(d) else return all
+        let lf = self.living_facts.take() else return all
         let items = self.items.take() else {
             self.living_facts = some(lf)
-            return (all, false)
+            return all
         }
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
-        var damaged = false
         if let lent = all.list.lend_mob(id) {
             var mob = lent
             let before = mob.living.shown.len()
             // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-807).
             let lent_random = self.lend_mob_random(d, mut mob)
-            damaged = mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
+            mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
             self.give_back_mob_random(d, mut mob, lent_random)
             var kept = List<Shown>()
             var kept_after = List<usize>()
@@ -93667,9 +93660,7 @@ impl Network {
             k = self.play_until(d, sounds, k, after[n])
             if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
                 self.send_level_events(d)
-                let (next, hurt) = self.pass_fall(all, d, id, pf, pm, ps)
-                all = next
-                damaged = damaged or hurt
+                all = self.pass_fall(all, d, id, pf, pm, ps)
                 self.send_level_events(d)
             } else {
                 all = self.show(all, d, id, shown[n].copy())
@@ -93677,7 +93668,7 @@ impl Network {
         }
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
-        return (all, damaged)
+        return all
     }
 
     // The armor stand `id` of the level `d`, `es`, given a share of a fall `fell` with the
@@ -93685,18 +93676,17 @@ impl Network {
     // `LivingEntity.causeFallDamage` (CAL-775): its riders' shares first, then past its safe
     // distance its fall sound and the block's, `playBlockFallSound`, as its own landing has them,
     // sent in turn; its hurt, which `ArmorStand.hurtServer` turns away for a fall, dealt to nothing.
-    fn stand_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
+    fn stand_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
         var all = es
-        let f = self.block_facts(d) else return (all, false)
-        let lf = self.living_facts.take() else return (all, false)
+        let f = self.block_facts(d) else return all
+        let lf = self.living_facts.take() else return all
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
-        var damaged = false
         if let lent = all.list.lend_stand(id) {
             var stand = lent
             let before = stand.living.shown.len()
-            damaged = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
+            _ = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
             stand.living.fall_hurt = none
             stand.living.fell_on = none
             var kept = List<Shown>()
@@ -93720,9 +93710,7 @@ impl Network {
             k = self.play_until(d, sounds, k, after[n])
             if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
                 self.send_level_events(d)
-                let (next, hurt) = self.pass_fall(all, d, id, pf, pm, ps)
-                all = next
-                damaged = damaged or hurt
+                all = self.pass_fall(all, d, id, pf, pm, ps)
                 self.send_level_events(d)
             } else {
                 all = self.show(all, d, id, shown[n].copy())
@@ -93730,7 +93718,7 @@ impl Network {
         }
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
-        return (all, damaged)
+        return all
     }
 
     // `Player.causeFallDamage` of a fall `fell` with the modifier `modifier`, the damage named
@@ -93790,12 +93778,15 @@ impl Network {
     // `isInvulnerableTo` of the player (D418): where the damage `source` of the types `types` can't
     // hurt them, in the order the overrides ask, `LivingEntity`'s first (CAL-1111): invulnerable as
     // an entity, `Invulnerable`, to what doesn't bypass that and no player in creative caused,
-    // `isInvulnerableToBase` (CAL-1197); what they wear and hold, enchanted, making them immune to
+    // `isInvulnerableToBase` (CAL-1197, CAL-1444): removed players (e.g. `showEndCredits`) are
+    // invulnerable to all damage; what they wear and hold, enchanted, making them immune to
     // it, `isImmuneToDamage`, `player_ward` (D439), which may draw; a game rule that spares them
     // it, `Player.isInvulnerableTo`; on their way to another dimension, anything but an ender
     // pearl, `isChangingDimension` (D577); or their client not loaded yet, `hasClientLoaded`.
-    // They're not removed or immune to fire or falls.
     fn spares(mut self, con: Connection, types: DamageTypes, source: Damage) -> bool {
+        if con.player.removed {
+            return true
+        }
         if invulnerable_entity(con.player) and not types.is(source.kind, BYPASSES_INVULNERABILITY) and not source.creative {
             return true
         }
