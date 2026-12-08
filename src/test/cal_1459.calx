@@ -1,0 +1,659 @@
+/// Unit tests for CAL-1459 (Round 32 normal-play movement and vehicles-leads parity fixes):
+/// 1. `EyeOfEnder` in `Entities.portals_due` and `opened`: piston-pushed eyes trigger End Gateway
+///    exit generation / chunk preload and respect `portal_open` / `end_open` / `stuck`.
+/// 2. Sleeping `Fox` (`Mob.sleeping()`) portal and End Gateway guard in `Mob.inside_walk_along`
+///    and `Entities.portals_due`.
+/// 3. `Entities.portals_due` / `due_of_living` `vehicle == none` and `m.portals_taken()` guard so
+///    mounted or non-portaling mobs do not trigger `portal_ways_read` on tick T+1.
+/// 4. Saddled `Pig` / `Strider` without lure stick in `Entities.geyser_launch` and
+///    `Mob.steering_motion`.
+/// 5. `MinecartTNT` falling >= 3 blocks onto `HoneyBlock` emits `block.honey_block.slide` sound
+///    and entity event `54` before exploding.
+/// 6. `ServerPlayer` `doWaterSplashEffect` uses `scaled_pose_size(pose, scale).0` instead of
+///    hardcoded `0.6f32` (for `Pose.SLEEPING` and non-default `minecraft:scale`).
+/// 7. Synchronous dismount of ALL riding players (`con` and other players in `self.connections`)
+///    in `cart_gone` and `boat_gone` before `ClientboundRemoveEntities`.
+/// 8. Boat upward bubble column entity event `72` orders before `entity.boat.paddle_water`.
+/// 9. Destroyed chest / leashed vehicle drop and unleash ordering across `cart_gone`, `boat_gone`,
+///    `shoot_vehicle`, and `blast_hurt`.
+module test.cal_1459
+
+import protocol.play.{ServerboundAttack, ServerboundPaddleBoat, ServerboundUseItemOn}
+import protocol.state.{State}
+import world.pos.{BlockPos}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    eye_of_ender_piston_portal_and_gateway(v, rsa)
+    sleeping_fox_portal_and_gateway_guard(v, rsa)
+    mounted_mob_no_portal_ways_read(v, rsa)
+    saddled_pig_strider_without_lure_geyser_and_swim(v, rsa)
+    tnt_minecart_honey_fall_slide_before_explode(v, rsa)
+    player_water_splash_width_sleeping_and_scale(v, rsa)
+    melee_vehicle_break_synchronous_dismount(v, rsa)
+    boat_upward_bubble_event_72_before_paddle_sound(v, rsa)
+    vehicle_destroy_drop_and_unleash_ordering(v, rsa)
+    println("ok")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn parse_y_pos(out: String) -> f64 {
+    // `... has the following entity data: [x, y, z]`
+    let lbr = out.find("[") ?? panic("no '[' in pos output: {out}")
+    let rest = out[lbr + 1..out.len()]
+    let c1 = rest.find(",") ?? panic("no first ',' in pos output: {out}")
+    let after1 = rest[c1 + 1..rest.len()].trim()
+    let c2 = after1.find(",") ?? panic("no second ',' in pos output: {out}")
+    var y_str = after1[0..c2].trim()
+    if y_str.ends_with("d") {
+        y_str = y_str[0..y_str.len() - 1]
+    }
+    return f64.parse(y_str) ?? panic("bad y float '{y_str}' in: {out}")
+}
+
+fn parse_y_motion(out: String) -> f64 {
+    return parse_y_pos(out)
+}
+
+// Fix 1: `EyeOfEnder` in `Entities.portals_due` and `opened`.
+fn eye_of_ender_piston_portal_and_gateway(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-eye"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    // Move to the End so an uninitialized End Gateway generates an exit island via `gateway_build`.
+    rig.console(String("execute in minecraft:the_end run tp Watcher 10.5 70 14.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 8 69 8 12 69 12 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 8 70 8 12 72 12 minecraft:air"))
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 11 minecraft:end_gateway\{Age:201L\}"))
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 9 minecraft:piston[facing=south]"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:eye_of_ender 10.5 70.5 10.5"))
+    rig.tick()
+    // Power the piston to push the EyeOfEnder into the uninitialized End Gateway at (10, 70, 11).
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 8 minecraft:redstone_block"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let exit_out = answer(mut rig, String("execute in minecraft:the_end run data get block 10 70 11 exit_portal"))
+    assert(exit_out.contains("has the following block data"), "piston-pushed EyeOfEnder should trigger End Gateway exit generation: {exit_out}")
+
+    // Also test `opened` / `stuck`: in Overworld with a tiny border far away, pushing an EyeOfEnder
+    // into a Nether Portal has no valid destination (`stuck` -> `portal_open = false`), so the eye
+    // stays in Overworld rather than being removed.
+    rig.console(String("execute in minecraft:overworld run tp Watcher 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("worldborder center 5000 5000"))
+    rig.console(String("worldborder set 2"))
+    rig.console(String("setblock 0 -60 2 minecraft:nether_portal"))
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:eye_of_ender 0.5 -59.5 1.5"))
+    rig.tick()
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let still_here = answer(mut rig, String("execute if entity @e[type=minecraft:eye_of_ender]"))
+    assert(still_here.contains("Test passed"), "stuck EyeOfEnder should remain in Overworld when nether portal has no exit: {still_here}")
+
+    stopped(mut rig)
+    println("ok eye of ender piston portal and gateway")
+}
+
+// Fix 2: Sleeping `Fox` portal and End Gateway guard (`Mob.sleeping()`).
+fn sleeping_fox_portal_and_gateway_guard(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-fox"), String("Keeper"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Keeper"))
+    rig.console(String("tp Keeper 0.5 -60 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Put a stone roof overhead so `Fox.SleepGoal` stays sheltered (`hasShelter() == true`).
+    rig.console(String("fill -2 -57 0 6 -57 4 minecraft:stone"))
+    // Open End Gateway with explicit exit_portal at (20, -60, 20).
+    rig.console(String("setblock 0 -60 2 minecraft:end_gateway\{Age:201L,ExactTeleport:1b,exit_portal:[I;20,-60,20]\}"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("summon minecraft:fox 0.5 -59.5 2.5 \{Sleeping:1b,Tags:[\"sleeper\"]\}"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let gw_events = count_heard(rig.clients[c].heard, "block_event")
+    assert(gw_events == 0, "sleeping fox wrongly triggered End Gateway cooldown block_event: {gw_events}")
+    let fox_pos = answer(mut rig, String("data get entity @e[tag=sleeper,limit=1] Pos"))
+    assert(not fox_pos.contains("20."), "sleeping fox wrongly teleported through End Gateway: {fox_pos}")
+
+    // Nether portal: sleeping fox dropped into nether_portal, then woken & moved out -> must not teleport.
+    rig.console(String("setblock 4 -60 2 minecraft:nether_portal"))
+    rig.console(String("summon minecraft:fox 4.5 -59.5 2.5 \{Sleeping:1b,Tags:[\"portal_sleeper\"]\}"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=portal_sleeper,limit=1] \{Sleeping:0b\}"))
+    rig.console(String("tp @e[tag=portal_sleeper,limit=1] 6.5 -60 2.5"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let stayed = answer(mut rig, String("execute if entity @e[tag=portal_sleeper]"))
+    assert(stayed.contains("Test passed"), "sleeping fox wrongly entered nether portal and teleported when woken: {stayed}")
+
+    // Contrast: at night (`time set 14000`), an awake fox stays awake and teleports immediately
+    // (which also proves `sleeper` did not put the gateway on its 40-tick cooldown!).
+    rig.console(String("kill @e[tag=sleeper]"))
+    rig.console(String("time set 14000"))
+    rig.console(String("summon minecraft:fox 0.5 -59.5 2.5 \{Sleeping:0b,Tags:[\"awake\"]\}"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let awake_pos = answer(mut rig, String("data get entity @e[tag=awake,limit=1] Pos"))
+    assert(awake_pos.contains("20.5d"), "awake fox should teleport immediately to (20.5, -60, 20.5): {awake_pos}")
+
+    stopped(mut rig)
+    println("ok sleeping fox portal and gateway guard")
+}
+
+// Fix 3: `Entities.portals_due` / `due_of_living` `vehicle == none` & `m.portals_taken()` guard.
+fn mounted_mob_no_portal_ways_read(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-mounted"), String("Scout"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Scout"))
+    rig.console(String("execute in minecraft:the_end run tp Scout 20.5 70 24.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 18 69 18 24 69 24 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 18 70 18 24 72 24 minecraft:air"))
+    rig.console(String("execute in minecraft:the_end run setblock 20 70 20 minecraft:end_gateway\{Age:201L\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:oak_boat 22.5 70.0 20.5 \{Tags:[\"pickup\"]\}"))
+    rig.tick()
+
+    // Summon pig falling into the End Gateway on tick T so `portal_process.inside` becomes true,
+    // then immediately mount it into the boat BEFORE tick T+1's `portal_ways_read`!
+    rig.console(String("execute in minecraft:the_end run summon minecraft:pig 20.5 70.6 20.5 \{Tags:[\"rider\"]\}"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run ride @e[tag=rider,limit=1] mount @e[tag=pickup,limit=1]"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let no_exit = answer(mut rig, String("execute in minecraft:the_end run data get block 20 70 20 exit_portal"))
+    assert(not no_exit.contains("has the following block data"), "mounted pig should not trigger gateway_build via portals_due: {no_exit}")
+
+    // Dismount the pig back into the gateway and verify unmounted pig DOES generate exit_portal.
+    rig.console(String("execute in minecraft:the_end run ride @e[tag=rider,limit=1] dismount"))
+    rig.console(String("execute in minecraft:the_end run tp @e[tag=rider,limit=1] 20.5 70.6 20.5"))
+    // Wait for gateway's 40-tick cooldown from tick T to expire, then re-enter.
+    for _ in 0..45 {
+        rig.tick()
+    }
+    rig.console(String("execute in minecraft:the_end run tp @e[tag=rider,limit=1] 20.5 70.6 20.5"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let has_exit = answer(mut rig, String("execute in minecraft:the_end run data get block 20 70 20 exit_portal"))
+    assert(has_exit.contains("has the following block data"), "unmounted pig should generate exit_portal: {has_exit}")
+
+    stopped(mut rig)
+    println("ok mounted mob no portal ways read")
+}
+
+// Fix 4: Saddled `Pig` / `Strider` without lure stick in `geyser_launch` and `Mob.steering_motion`.
+fn saddled_pig_strider_without_lure_geyser_and_swim(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-lure"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    // Build a continuous potent_sulfur geyser at (8, -62, 0) with 2 blocks of water (-61..-60)
+    // so the mount's feet are in the geyser column while the rider's eyes stay above water.
+    rig.console(String("setblock 8 -63 0 minecraft:lava"))
+    rig.console(String("fill 7 -62 -1 9 -58 1 minecraft:glass"))
+    rig.console(String("fill 8 -61 0 8 -57 0 minecraft:air"))
+    rig.console(String("fill 8 -61 0 8 -60 0 minecraft:water"))
+    rig.console(String("setblock 8 -62 0 minecraft:potent_sulfur[potent_sulfur_state=continuous]"))
+    rig.console(String("tp Rider 8.5 -58 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Saddled Pig ridden by Rider WITHOUT carrot_on_a_stick -> launched upward by geyser!
+    rig.console(String("clear Rider"))
+    rig.console(String("summon minecraft:pig 8.5 -59.8 0.5 \{Tags:[\"gpig\"],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Rider mount @e[tag=gpig,limit=1]"))
+    rig.tick()
+    let y0 = parse_y_pos(answer(mut rig, String("data get entity @e[tag=gpig,limit=1] Pos")))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let y1 = parse_y_pos(answer(mut rig, String("data get entity @e[tag=gpig,limit=1] Pos")))
+    assert(y1 > y0 + 0.5, "saddled pig without carrot_on_a_stick must be launched upward by geyser: y0={y0}, y1={y1}")
+
+    // Case B: Same saddled Pig WITH carrot_on_a_stick -> client-steered, skipped by server geyser!
+    rig.console(String("item replace entity Rider weapon.mainhand with minecraft:carrot_on_a_stick"))
+    rig.console(String("tp @e[tag=gpig,limit=1] 8.5 -59.8 0.5"))
+    rig.console(String("data merge entity @e[tag=gpig,limit=1] \{Motion:[0.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    let vy_steered = parse_y_motion(answer(mut rig, String("data get entity @e[tag=gpig,limit=1] Motion")))
+    assert(vy_steered <= 0.05, "saddled pig WITH carrot_on_a_stick should not be launched by server geyser: vy={vy_steered}")
+
+    // Case C: Saddled Strider WITHOUT warped_fungus_on_a_stick -> launched upward by geyser!
+    rig.console(String("ride Rider dismount"))
+    rig.console(String("kill @e[tag=gpig]"))
+    rig.console(String("clear Rider"))
+    rig.tick()
+    rig.console(String("summon minecraft:strider 8.5 -59.8 0.5 \{Tags:[\"gstrider\"],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Rider mount @e[tag=gstrider,limit=1]"))
+    rig.tick()
+    let sy0 = parse_y_pos(answer(mut rig, String("data get entity @e[tag=gstrider,limit=1] Pos")))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let sy1 = parse_y_pos(answer(mut rig, String("data get entity @e[tag=gstrider,limit=1] Pos")))
+    assert(sy1 > sy0 + 0.5, "saddled strider without warped_fungus_on_a_stick must be launched upward by geyser: sy0={sy0}, sy1={sy1}")
+
+    // Case D: Saddled Strider WITH warped_fungus_on_a_stick -> skipped by server geyser!
+    rig.console(String("item replace entity Rider weapon.mainhand with minecraft:warped_fungus_on_a_stick"))
+    rig.console(String("tp @e[tag=gstrider,limit=1] 8.5 -59.8 0.5"))
+    rig.console(String("data merge entity @e[tag=gstrider,limit=1] \{Motion:[0.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    let svy_steered = parse_y_motion(answer(mut rig, String("data get entity @e[tag=gstrider,limit=1] Motion")))
+    assert(svy_steered <= 0.05, "saddled strider WITH warped_fungus_on_a_stick should not be launched by server geyser: vy={svy_steered}")
+
+    stopped(mut rig)
+    println("ok saddled pig/strider without lure geyser and swim")
+}
+
+// Fix 5: `MinecartTNT` falling >= 3 blocks onto `HoneyBlock` emits slide sound and event 54 before exploding.
+fn tnt_minecart_honey_fall_slide_before_explode(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-honey-tnt"), String("Listener"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("gamemode creative Listener"))
+    rig.console(String("tp Listener 0.5 -60 5.5 180 0"))
+    rig.console(String("fill -1 -61 -1 1 -61 1 minecraft:honey_block"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -54.0 0.5"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+
+    let explode_at = find_heard(rig.clients[c].heard, "explode", 0) ?? panic("expected TNT minecart explosion: {rig.clients[c].heard.join(" ")}")
+    let sound_at = find_heard(rig.clients[c].heard, "sound", 0) ?? panic("expected block.honey_block.slide sound before explosion: {rig.clients[c].heard.join(" ")}")
+    let event_at = find_heard(rig.clients[c].heard, "entity_event", 0) ?? panic("expected honey event 54 before explosion: {rig.clients[c].heard.join(" ")}")
+    assert(sound_at < event_at and event_at < explode_at, "expected sound ({sound_at}) < entity_event 54 ({event_at}) < explode ({explode_at}): {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok tnt minecart honey fall slide before explode")
+}
+
+// Fix 6: `ServerPlayer` `doWaterSplashEffect` uses actual pose/scale width (`scaled_pose_size`).
+fn player_water_splash_width_sleeping_and_scale(v: Vanilla, rsa: RsaKey) {
+    // Compare two identical worlds: in world A player has scale 1.0 (width 0.6 -> 65 draws),
+    // in world B player has scale 2.0 (width 1.2 -> 125 draws). After splashing into water once,
+    // both players take damage from a cactus/arrow or eat or get a second splash — we can check
+    // directly by inspecting whether their random streams diverged via a second splash or crit,
+    // OR even cleaner: check `sleep` -> water flood!
+    // Here we use two rigs with the same player name/seed, splash both into water (scale 1.0 vs
+    // scale 2.0), then make both eat a chorus fruit (which uses `Entity.random` for destination!)
+    // so any difference in `Entity.random` draws shows up directly in their post-chorus position!
+    let (made1, c1) = one_player(v, rsa, String("cal1459-splash-1"), String("Diver"))
+    var rig1 = made1
+    let (made2, c2) = one_player(v, rsa, String("cal1459-splash-2"), String("Diver"))
+    var rig2 = made2
+    for _ in 0..1 {
+        rig1.console(String("gamerule spawn_mobs false"))
+        rig2.console(String("gamerule spawn_mobs false"))
+        rig1.console(String("gamemode survival Diver"))
+        rig2.console(String("gamemode survival Diver"))
+        rig1.console(String("tp Diver 0.5 -60 0.5 0 0"))
+        rig2.console(String("tp Diver 0.5 -60 0.5 0 0"))
+        rig1.accept_pending(c1)
+        rig2.accept_pending(c2)
+        rig1.tick()
+        rig2.tick()
+    }
+    // Change scale on rig2 to 2.0 (`width = 1.2F`).
+    rig2.console(String("attribute Diver minecraft:scale base set 2.0"))
+    rig1.tick()
+    rig2.tick()
+    // Flood both players with water on the same tick.
+    rig1.console(String("setblock 0 -60 0 minecraft:water"))
+    rig2.console(String("setblock 0 -60 0 minecraft:water"))
+    rig1.tick()
+    rig2.tick()
+    // Dry them out, then drop an item from their inventory via `/kill` (or drop with `q` / server drop)!
+    // Dropping a stack via `Player.drop` uses `this.random.nextFloat()` for item velocity, so
+    // `data get entity @e[type=minecraft:item,limit=1] Motion` reflects `Entity.random` directly!
+    rig1.console(String("setblock 0 -60 0 minecraft:air"))
+    rig2.console(String("setblock 0 -60 0 minecraft:air"))
+    rig1.console(String("item replace entity Diver weapon.mainhand with minecraft:stick"))
+    rig2.console(String("item replace entity Diver weapon.mainhand with minecraft:stick"))
+    rig1.tick()
+    rig2.tick()
+    rig1.console(String("kill Diver"))
+    rig2.console(String("kill Diver"))
+    rig1.tick()
+    rig2.tick()
+    let mot1 = answer(mut rig1, String("data get entity @e[type=minecraft:item,limit=1] Motion"))
+    let mot2 = answer(mut rig2, String("data get entity @e[type=minecraft:item,limit=1] Motion"))
+    assert(mot1 != mot2, "expected scale 2.0 splash width (1.2F) to consume more Entity.random draws than scale 1.0 (0.6F), but drop motions matched: {mot1}")
+    stopped(mut rig1)
+    stopped(mut rig2)
+
+    // Case B: Sleeping player (`Pose.SLEEPING`, width 0.2F -> 25 draws) vs standing player (width 0.6F -> 65 draws).
+    let (made3, c3) = one_player(v, rsa, String("cal1459-sleep-1"), String("Sleeper"))
+    var rig3 = made3
+    let (made4, c4) = one_player(v, rsa, String("cal1459-sleep-2"), String("Sleeper"))
+    var rig4 = made4
+    rig3.console(String("gamerule spawn_mobs false"))
+    rig4.console(String("gamerule spawn_mobs false"))
+    rig3.console(String("time set 14000"))
+    rig4.console(String("time set 14000"))
+    rig3.console(String("gamemode survival Sleeper"))
+    rig4.console(String("gamemode survival Sleeper"))
+    rig3.console(String("setblock 0 -60 2 minecraft:red_bed[facing=south,part=foot]"))
+    rig3.console(String("setblock 0 -60 3 minecraft:red_bed[facing=south,part=head]"))
+    rig4.console(String("setblock 0 -60 2 minecraft:red_bed[facing=south,part=foot]"))
+    rig4.console(String("setblock 0 -60 3 minecraft:red_bed[facing=south,part=head]"))
+    rig3.console(String("tp Sleeper 0.5 -60 1.5 0 0"))
+    rig4.console(String("tp Sleeper 0.5 -60 1.5 0 0"))
+    rig3.accept_pending(c3)
+    rig4.accept_pending(c4)
+    rig3.tick()
+    rig4.tick()
+    // Put rig3's Sleeper into bed (`Pose.SLEEPING`), leave rig4's Sleeper standing at the head block.
+    rig3.send(c3, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 3 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig4.console(String("setblock 0 -60 3 minecraft:air"))
+    rig4.console(String("tp Sleeper 0.5 -59.4375 3.5 0 0"))
+    rig4.accept_pending(c4)
+    rig3.tick()
+    rig4.tick()
+    // Now flood (0, -60, 3) with water on both rigs! On rig3, player_fluids runs BEFORE checkBedExists
+    // while pose is still SLEEPING (width 0.2F); on rig4, pose is STANDING (width 0.6F).
+    rig3.console(String("setblock 0 -60 3 minecraft:water"))
+    rig4.console(String("setblock 0 -60 3 minecraft:water"))
+    rig3.tick()
+    rig4.tick()
+    rig3.console(String("item replace entity Sleeper weapon.mainhand with minecraft:stick"))
+    rig4.console(String("item replace entity Sleeper weapon.mainhand with minecraft:stick"))
+    rig3.tick()
+    rig4.tick()
+    rig3.console(String("kill Sleeper"))
+    rig4.console(String("kill Sleeper"))
+    rig3.tick()
+    rig4.tick()
+    let smot3 = answer(mut rig3, String("data get entity @e[type=minecraft:item,limit=1] Motion"))
+    let smot4 = answer(mut rig4, String("data get entity @e[type=minecraft:item,limit=1] Motion"))
+    assert(smot3 != smot4, "expected SLEEPING splash width (0.2F) to consume fewer Entity.random draws than STANDING (0.6F), but motions matched: {smot3}")
+    stopped(mut rig3)
+    stopped(mut rig4)
+    println("ok player water splash width sleeping and scale")
+}
+
+// Fix 7: Synchronous dismount of ALL riding players in `cart_gone` and `boat_gone` before removal.
+fn melee_vehicle_break_synchronous_dismount(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1459-dismount"), String("Attacker"))
+    var rig = made
+    let b = rig.join(String("Rider"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Attacker"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("tp Attacker 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Rider 0.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Case A: Single player punches and breaks the minecart they are riding (`cart_gone`, self).
+    let seen0 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:minecart 0.5 -60 0.5 \{Tags:[\"c1\"]\}"))
+    rig.console(String("ride Attacker mount @e[tag=c1,limit=1]"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen0, "cart c1 not seen")
+    let c1_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.console(String("damage @e[tag=c1,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: c1_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    let a_pass = find_heard(rig.clients[a].heard, "set_passengers", 0) ?? panic("self-cart break: missing set_passengers: {rig.clients[a].heard.join(" ")}")
+    let a_pos = find_heard(rig.clients[a].heard, "player_position", 0) ?? panic("self-cart break: missing player_position: {rig.clients[a].heard.join(" ")}")
+    let a_rem = find_heard(rig.clients[a].heard, "remove_entities", 0) ?? panic("self-cart break: missing remove_entities: {rig.clients[a].heard.join(" ")}")
+    assert(a_pass < a_rem and a_pos < a_rem, "self-cart break: dismount ({a_pass}, {a_pos}) must precede remove_entities ({a_rem}): {rig.clients[a].heard.join(" ")}")
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Case B: Attacker punches and breaks a minecart ridden by Rider (`cart_gone`, other player).
+    rig.console(String("tp Attacker 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Rider 0.5 -60 2.0 180 0"))
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+    let seen1 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:minecart 0.5 -60 2.0 \{Tags:[\"c2\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c2,limit=1]"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen1, "cart c2 not seen")
+    let c2_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.console(String("damage @e[tag=c2,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: c2_id }, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    let b_pass = find_heard(rig.clients[b].heard, "set_passengers", 0) ?? panic("other-cart break: missing set_passengers: {rig.clients[b].heard.join(" ")}")
+    let b_pos = find_heard(rig.clients[b].heard, "player_position", 0) ?? panic("other-cart break: missing player_position: {rig.clients[b].heard.join(" ")}")
+    let b_rem = find_heard(rig.clients[b].heard, "remove_entities", 0) ?? panic("other-cart break: missing remove_entities: {rig.clients[b].heard.join(" ")}")
+    assert(b_pass < b_rem and b_pos < b_rem, "other-cart break: Rider dismount ({b_pass}, {b_pos}) must precede remove_entities ({b_rem}): {rig.clients[b].heard.join(" ")}")
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Case C: Attacker punches and breaks an oak_boat ridden by Rider (`boat_gone`, other player).
+    let seen2 = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 2.0 \{Tags:[\"b1\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=b1,limit=1]"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen2, "boat b1 not seen")
+    let b1_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.console(String("damage @e[tag=b1,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: b1_id }, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    let bb_pass = find_heard(rig.clients[b].heard, "set_passengers", 0) ?? panic("other-boat break: missing set_passengers: {rig.clients[b].heard.join(" ")}")
+    let bb_pos = find_heard(rig.clients[b].heard, "player_position", 0) ?? panic("other-boat break: missing player_position: {rig.clients[b].heard.join(" ")}")
+    let bb_rem = find_heard(rig.clients[b].heard, "remove_entities", 0) ?? panic("other-boat break: missing remove_entities: {rig.clients[b].heard.join(" ")}")
+    assert(bb_pass < bb_rem and bb_pos < bb_rem, "other-boat break: Rider dismount ({bb_pass}, {bb_pos}) must precede remove_entities ({bb_rem}): {rig.clients[b].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok melee vehicle break synchronous dismount")
+}
+
+// Fix 8: Boat upward bubble column entity event 72 orders before `entity.boat.paddle_water`.
+fn boat_upward_bubble_event_72_before_paddle_sound(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-bubble"), String("Paddler"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Paddler"))
+    rig.console(String("fill 7 -62 7 9 -61 9 minecraft:water"))
+    rig.console(String("setblock 8 -63 8 minecraft:soul_sand"))
+    rig.console(String("tp Paddler 8.5 -60 8.5 0 0"))
+    rig.accept_pending(c)
+    for _ in 0..5 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:oak_boat 8.5 -60.4 8.5"))
+    rig.console(String("ride Paddler mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.tick()
+    // Wait for the first upward bubble event (72) to synchronize, then start paddling 2 ticks
+    // before the next 60-tick cycle so paddle_water fires on the exact same tick as event 72.
+    var first_ev: i32? = none
+    var checked = false
+    for t in 0..160 {
+        if let base = first_ev {
+            if t >= base + 58 {
+                rig.send(c, packet(ServerboundPaddleBoat { left: true, right: true }, State.Play))
+            }
+        }
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if let ev_at = find_heard(rig.clients[c].heard, "entity_event", 0) {
+            if first_ev == none {
+                first_ev = some(t)
+            } else if let snd_at = find_heard(rig.clients[c].heard, "sound", 0) {
+                assert(ev_at < snd_at, "tick {t}: expected entity_event 72 ({ev_at}) before paddle sound ({snd_at}): {rig.clients[c].heard.join(" ")}")
+                checked = true
+                break
+            }
+        }
+    }
+    assert(checked, "did not observe entity_event 72 and paddle sound on the same tick (first_ev={first_ev != none})")
+
+    stopped(mut rig)
+    println("ok boat upward bubble event 72 before paddle sound")
+}
+
+// Fix 9: Destroyed chest / leashed vehicle drop & unleash ordering across melee, arrow, and blast.
+fn vehicle_destroy_drop_and_unleash_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1459-drops"), String("Breaker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Breaker"))
+    rig.console(String("tp Breaker 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Melee break chest minecart -> spilled chest item (`add_entity`) BEFORE `remove_entities` BEFORE cart drop (`add_entity`).
+    let s0 = rig.clients[c].seen.len()
+    rig.console(String("summon minecraft:chest_minecart 0.5 -60 2.0 \{Tags:[\"cm1\"],Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick()
+    assert(rig.clients[c].seen.len() > s0, "cm1 not seen")
+    let cm1 = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+    rig.console(String("damage @e[tag=cm1,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, packet(ServerboundAttack { entity_id: cm1 }, State.Play))
+    rig.tick()
+    rig.clients[c].listening = false
+    let a1 = find_heard(rig.clients[c].heard, "add_entity", 0) ?? panic("melee chest cart: missing spilled add_entity: {rig.clients[c].heard.join(" ")}")
+    let r1 = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("melee chest cart: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+    let a2 = find_heard(rig.clients[c].heard, "add_entity", r1 + 1) ?? panic("melee chest cart: missing cart drop add_entity after remove: {rig.clients[c].heard.join(" ")}")
+    assert(a1 < r1 and r1 < a2, "melee chest cart: expected spilled ({a1}) < remove ({r1}) < cart drop ({a2}): {rig.clients[c].heard.join(" ")}")
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Case B: Melee break unleashed chest boat -> spilled item BEFORE `remove_entities` BEFORE boat drop.
+    let s1 = rig.clients[c].seen.len()
+    rig.console(String("summon minecraft:oak_chest_boat 0.5 -60 2.0 \{Tags:[\"cb1\"],Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.tick()
+    assert(rig.clients[c].seen.len() > s1, "cb1 not seen")
+    let cb1 = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+    rig.console(String("damage @e[tag=cb1,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, packet(ServerboundAttack { entity_id: cb1 }, State.Play))
+    rig.tick()
+    rig.clients[c].listening = false
+    let b1 = find_heard(rig.clients[c].heard, "add_entity", 0) ?? panic("melee chest boat: missing spilled add_entity: {rig.clients[c].heard.join(" ")}")
+    let br1 = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("melee chest boat: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+    let b2 = find_heard(rig.clients[c].heard, "add_entity", br1 + 1) ?? panic("melee chest boat: missing boat drop add_entity after remove: {rig.clients[c].heard.join(" ")}")
+    assert(b1 < br1 and br1 < b2, "melee chest boat: expected spilled ({b1}) < remove ({br1}) < boat drop ({b2}): {rig.clients[c].heard.join(" ")}")
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Case C: Arrow breaking leashed chest boat tied to fence (`shoot_vehicle`) ->
+    // spilled item (`add_entity`), lead (`add_entity`), `set_entity_link`, knot `remove_entities`,
+    // boat `remove_entities`, boat drop (`add_entity`).
+    rig.console(String("setblock 3 -60 2 minecraft:oak_fence"))
+    rig.console(String("summon minecraft:oak_chest_boat 1.5 -60 2.0 \{Tags:[\"cb2\"],Items:[\{Slot:0b,id:\"minecraft:gold_ingot\",count:1\}],leash:[I;3,-60,2]\}"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("damage @e[tag=cb2,limit=1] 3.9 minecraft:generic"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("summon minecraft:arrow 1.5 -59.5 0.8 \{Motion:[0.0d,0.0d,1.5d],damage:4.0d\}"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    // Skip the first `add_entity` (the arrow itself!).
+    let arrow_add = find_heard(rig.clients[c].heard, "add_entity", 0) ?? panic("arrow leashed boat: missing arrow add: {rig.clients[c].heard.join(" ")}")
+    let c_spill = find_heard(rig.clients[c].heard, "add_entity", arrow_add + 1) ?? panic("arrow leashed boat: missing spilled item add: {rig.clients[c].heard.join(" ")}")
+    let c_lead = find_heard(rig.clients[c].heard, "add_entity", c_spill + 1) ?? panic("arrow leashed boat: missing lead add: {rig.clients[c].heard.join(" ")}")
+    let c_link = find_heard(rig.clients[c].heard, "set_entity_link", 0) ?? panic("arrow leashed boat: missing set_entity_link: {rig.clients[c].heard.join(" ")}")
+    let c_rem1 = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("arrow leashed boat: missing knot remove_entities: {rig.clients[c].heard.join(" ")}")
+    let c_rem2 = find_heard(rig.clients[c].heard, "remove_entities", c_rem1 + 1) ?? panic("arrow leashed boat: missing boat remove_entities: {rig.clients[c].heard.join(" ")}")
+    let c_drop = find_heard(rig.clients[c].heard, "add_entity", c_rem2 + 1) ?? panic("arrow leashed boat: missing boat drop add_entity: {rig.clients[c].heard.join(" ")}")
+    assert(c_spill < c_lead and c_lead < c_link and c_link < c_rem1 and c_rem1 < c_rem2 and c_rem2 < c_drop, "arrow leashed chest boat order mismatch: spill={c_spill}, lead={c_lead}, link={c_link}, knot_rem={c_rem1}, boat_rem={c_rem2}, drop={c_drop}; heard={rig.clients[c].heard.join(" ")}")
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    rig.tick()
+
+    // Case D: TNT explosion breaking leashed chest boat (`blast_hurt`) ->
+    // spilled item (`add_entity`), lead (`add_entity`), `set_entity_link`, knot `remove_entities`,
+    // boat `remove_entities`, boat drop (`add_entity`).
+    rig.console(String("summon minecraft:oak_chest_boat 1.5 -60 2.0 \{Tags:[\"cb3\"],Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:1\}],leash:[I;3,-60,2]\}"))
+    rig.tick()
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("summon minecraft:tnt 1.5 -60 3.0 \{fuse:1s\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let tnt_add = find_heard(rig.clients[c].heard, "add_entity", 0) ?? panic("blast leashed boat: missing tnt add: {rig.clients[c].heard.join(" ")}")
+    let d_spill = find_heard(rig.clients[c].heard, "add_entity", tnt_add + 1) ?? panic("blast leashed boat: missing spilled item add: {rig.clients[c].heard.join(" ")}")
+    let d_lead = find_heard(rig.clients[c].heard, "add_entity", d_spill + 1) ?? panic("blast leashed boat: missing lead add: {rig.clients[c].heard.join(" ")}")
+    let d_link = find_heard(rig.clients[c].heard, "set_entity_link", 0) ?? panic("blast leashed boat: missing set_entity_link: {rig.clients[c].heard.join(" ")}")
+    let d_rem1 = find_heard(rig.clients[c].heard, "remove_entities", d_link + 1) ?? panic("blast leashed boat: missing knot remove: {rig.clients[c].heard.join(" ")}")
+    let d_rem2 = find_heard(rig.clients[c].heard, "remove_entities", d_rem1 + 1) ?? panic("blast leashed boat: missing boat remove: {rig.clients[c].heard.join(" ")}")
+    let d_drop = find_heard(rig.clients[c].heard, "add_entity", d_rem2 + 1) ?? panic("blast leashed boat: missing boat drop: {rig.clients[c].heard.join(" ")}")
+    assert(d_spill < d_lead and d_lead < d_link and d_link < d_rem1 and d_rem1 < d_rem2 and d_rem2 < d_drop, "blast leashed chest boat order mismatch: spill={d_spill}, lead={d_lead}, link={d_link}, knot_rem={d_rem1}, boat_rem={d_rem2}, drop={d_drop}; heard={rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok vehicle destroy drop and unleash ordering")
+}
