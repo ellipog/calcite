@@ -1,0 +1,536 @@
+/// Unit tests for CAL-1432 (Round 28 normal-play audit fixes):
+/// 1. `ride_cart`: TNT and spawner minecarts pass instead of mounting the player; plain minecarts mount.
+/// 2. `boat_others`: boat does not collide with a player riding a mob seated inside that boat.
+/// 3. `use_knot`: attaching player-leashed entities to a knot searches the 32-block cube around the player.
+/// 4. Leash interactions on mobs, boats, and knots post game events before sound and shears wear/break.
+/// 5. `BundleItem.use` swings for nearby players (`use_swung = true`).
+/// 6. `BucketItem.use` empty-bucket pickup triggers `filled_bucket` before `container_set_content`
+///    and matches vanilla's `Inventory.add` emptying behavior on 2+ bucket stacks.
+/// 7. `BrushItem.onUseTick` / `brushingCompleted` flushes brush sound before dropped item and
+///    level event 3008 after dropped item and before brush break event.
+/// 8. `BundleItem.onUseTick` flushes `item.bundle.remove_one` before `drop_item`.
+/// 9. `player_using` skips `complete_using` at 0 remaining ticks for `useOnRelease()` (`crossbow`).
+/// 10. `AVOID_VIBRATION` triggers immediately on sneaking `projectile_shoot` (both `shown_game_event`
+///     and `post_by_player_with`) and does not wipe other players' pending entries in multiplayer.
+module test.cal_1432
+
+import nbt.snbt.{parse}
+import protocol.play.{ON_GROUND, ServerboundDebugSubscriptionRequest, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.state.{State}
+import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer_fast, check_before, load_vanilla_data, one_player, packet, stopped, use_item, use_on, with_registries}
+import world.advancements.{Advancements}
+import world.pos.{BlockPos}
+
+fn interact_packet(entity_id: i32, hand: i32, sneak: bool) -> List<u8> {
+    var rest = List<u8>()
+    rest.push(0u8)
+    rest.push(if sneak { 1u8 } else { 0u8 })
+    return packet(ServerboundInteract { entity_id: entity_id, hand: hand, rest: rest }, State.Play)
+}
+
+fn sneak_packet(on: bool) -> List<u8> {
+    return packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play)
+}
+
+fn release_use_packet() -> List<u8> {
+    return packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play)
+}
+
+fn turn_packet(yaw: f32, pitch: f32) -> List<u8> {
+    return packet(ServerboundMovePlayerRot { y_rot: yaw, x_rot: pitch, flags: ON_GROUND }, State.Play)
+}
+
+fn move_pos_packet(x: f64, y: f64, z: f64) -> List<u8> {
+    return packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: ON_GROUND }, State.Play)
+}
+
+fn game_events_debug_id() -> i32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "game_events" {
+            return i32.wrap(i)
+        }
+    }
+    panic("no game_events debug subscription")
+}
+
+fn subscribe_game_events(rig: mut Rig, c: usize) {
+    let sub = game_events_debug_id()
+    rig.send(c, packet(ServerboundDebugSubscriptionRequest { subscriptions: [sub] }, State.Play))
+}
+
+fn last_seen(rig: Rig, c: usize) -> i32 {
+    let n = rig.clients[c].seen.len()
+    assert(n > 0, "no entity seen by client")
+    return rig.clients[c].seen[n - 1]
+}
+
+fn has_packet(heard: List<String>, name: str) -> bool {
+    for h in heard {
+        if h == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn count_packet(heard: List<String>, name: str) -> usize {
+    var n = 0usize
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// 1. TNT and spawner minecarts pass on right-click; regular minecart mounts the player.
+fn test_ride_cart_non_rideable(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1432-ride-cart"), String("Rider"))
+    var rig = made
+    rig.console_fast(String("tp Rider 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:rail"))
+    rig.console_fast(String("setblock 2 -60 2 minecraft:rail"))
+    rig.console_fast(String("setblock -2 -60 2 minecraft:rail"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // TNT minecart
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60 2.5"))
+    rig.tick()
+    let tnt_id = last_seen(rig, c)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(tnt_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(not has_packet(rig.clients[c].heard, "set_passengers"), "TNT minecart mounted player: {rig.clients[c].heard.join(" ")}")
+    assert(not has_packet(rig.clients[c].heard, "swing_animation"), "TNT minecart swung arm: {rig.clients[c].heard.join(" ")}")
+
+    // Spawner minecart
+    rig.console(String("summon minecraft:spawner_minecart 2.5 -60 2.5"))
+    rig.tick()
+    let spawner_id = last_seen(rig, c)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(spawner_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(not has_packet(rig.clients[c].heard, "set_passengers"), "spawner minecart mounted player: {rig.clients[c].heard.join(" ")}")
+    assert(not has_packet(rig.clients[c].heard, "swing_animation"), "spawner minecart swung arm: {rig.clients[c].heard.join(" ")}")
+
+    // Regular minecart still mounts
+    rig.console(String("summon minecraft:minecart -1.5 -60 2.5"))
+    rig.tick()
+    let cart_id = last_seen(rig, c)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(cart_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(has_packet(rig.clients[c].heard, "set_passengers"), "regular minecart did not mount player: {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 1 ride_cart")
+}
+
+// 2. Boat moving upward does not collide with a player riding a pig seated inside the boat.
+fn test_boat_indirect_rider_collision(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1432-boat-rider"), String("Sailor"))
+    var rig = made
+    rig.console_fast(String("tp Sailor 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("summon minecraft:oak_boat 0.5 -60 0.5"))
+    rig.console_fast(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.console_fast(String("ride @e[type=minecraft:pig,limit=1] mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.console_fast(String("ride Sailor mount @e[type=minecraft:pig,limit=1]"))
+    rig.tick_n(3)
+
+    // Push the boat upward; before the fix, the boat collided with Sailor's box right above it.
+    rig.console_fast(String("data merge entity @e[type=minecraft:oak_boat,limit=1] \{Motion:[0.0d,0.5d,0.0d]\}"))
+    rig.tick()
+    let pos_str = answer_fast(mut rig, String("data get entity @e[type=minecraft:oak_boat,limit=1] Pos[1]"))
+    // Pos[1] should have risen by ~0.5 (above -59.6), not blocked near -59.95.
+    let colon = pos_str.find(": ") ?? panic("unexpected Pos[1]: {pos_str}")
+    let raw = pos_str[colon + 2..].trim_suffix("d")
+    let y = f64.parse(raw) ?? panic("could not parse y from {pos_str}")
+    assert(y > -59.6, "boat collided with indirect rider and stayed at y={y} ({pos_str})")
+
+    stopped(mut rig)
+    println("ok 2 boat_others")
+}
+
+// 3. Attaching player-leashed mobs to an existing knot searches the 32-block cube centered on
+//    the player rather than centered on the knot.
+fn test_use_knot_player_center(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1432-knot-center"), String("Rancher"))
+    var rig = made
+    rig.console_fast(String("setblock 0 -60 0 minecraft:oak_fence"))
+    rig.console_fast(String("tp Rancher 3.0 -60 0.5 90 0"))
+    // Existing knot on (0, -60, 0) holding a pig.
+    rig.console_fast(String("summon minecraft:pig 0.5 -60 2.5 \{NoAI:1b,leash:[I;0,-60,0]\}"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick_n(2)
+    let has_knot = answer_fast(mut rig, String("execute if entity @e[type=minecraft:leash_knot]"))
+    assert(has_knot.contains("Test passed"), "knot was not spawned: {has_knot}")
+
+    let knot_id = last_seen(rig, c)
+    // Summon a happy ghast within player's tether range and leash it to Rancher so its holder
+    // resolves on tick.
+    rig.console(String("summon minecraft:happy_ghast -8.0 -60 0.5 \{NoAI:1b\}"))
+    rig.tick()
+    let ghast_id = last_seen(rig, c)
+    assert(knot_id != 0 and knot_id != ghast_id, "missing knot id")
+    rig.console_fast(String("data modify entity @e[type=minecraft:happy_ghast,limit=1] leash.UUID set from entity Rancher UUID"))
+    rig.tick_n(2)
+
+    let before = answer_fast(mut rig, String("data get entity @e[type=minecraft:happy_ghast,limit=1] leash"))
+    assert(before.contains("UUID:"), "ghast was not leashed to player: {before}")
+
+    // Move the happy ghast to x=-15.2 (box [-17.2, -13.2]): inside knot's 32-block cube
+    // [-15.5, 16.5] and within ghast snap distance 15.7 <= 16.0 of the knot, but OUTSIDE Rancher's
+    // 32-block cube [-13.0, 19.0]. Sneak-interact with the knot in the same tick before tickLeash
+    // runs: with player-centered search it must NOT attach to the knot.
+    rig.console_fast(String("tp @e[type=minecraft:happy_ghast,limit=1] -15.2 -60 0.5"))
+    rig.send(c, interact_packet(knot_id, 0, true))
+    rig.tick()
+
+    let after = answer_fast(mut rig, String("data get entity @e[type=minecraft:happy_ghast,limit=1] leash"))
+    assert(not after.contains("[I; 0, -60, 0]"), "ghast outside player cube was wrongly attached to knot: {after}")
+
+    stopped(mut rig)
+    println("ok 3 use_knot")
+}
+
+// 4. Leash shear on mob, boat, and knot posts game event before sound and shears break event.
+fn test_leash_event_before_sound_and_wear(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1432-leash-order"), String("Shearer"))
+    var rig = made
+    rig.console_fast(String("op Shearer"))
+    rig.console_fast(String("gamemode survival Shearer"))
+    rig.console_fast(String("tp Shearer 0.5 -60 0.5 0 0"))
+    // Sculk sensor within 8 blocks so game_events debug subscription sees applicable events.
+    rig.console_fast(String("setblock 0 -60 -2 minecraft:sculk_sensor"))
+    rig.console_fast(String("setblock 2 -60 2 minecraft:oak_fence"))
+    rig.tick()
+    rig.accept_pending(c)
+    subscribe_game_events(mut rig, c)
+    rig.tick_n(2)
+
+    // Case A: shear a mob's leash with 1-durability shears.
+    rig.console_fast(String("item replace entity Shearer hotbar.0 with minecraft:shears[minecraft:damage=237] 1"))
+    rig.console(String("summon minecraft:pig 0.5 -60 2.5 \{NoAI:1b\}"))
+    rig.tick()
+    let pig_id = last_seen(rig, c)
+    rig.console_fast(String("data modify entity @e[type=minecraft:pig,limit=1] leash.UUID set from entity Shearer UUID"))
+    rig.tick_n(2)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(pig_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    check_before(rig.clients[c].heard, "debug/event", "sound")
+    check_before(rig.clients[c].heard, "sound", "entity_event")
+
+    // Case B: shear a boat's leash with 1-durability shears.
+    rig.console_fast(String("item replace entity Shearer hotbar.0 with minecraft:shears[minecraft:damage=237] 1"))
+    rig.console(String("summon minecraft:oak_boat -1.5 -60 2.5"))
+    rig.tick()
+    let boat_id = last_seen(rig, c)
+    rig.console_fast(String("data modify entity @e[type=minecraft:oak_boat,limit=1] leash.UUID set from entity Shearer UUID"))
+    rig.tick_n(2)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(boat_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    check_before(rig.clients[c].heard, "debug/event", "sound")
+    check_before(rig.clients[c].heard, "sound", "entity_event")
+
+    // Case C: shear a knot's leash with 1-durability shears.
+    rig.console_fast(String("item replace entity Shearer hotbar.0 with minecraft:shears[minecraft:damage=237] 1"))
+    rig.console(String("summon minecraft:sheep 2.5 -60 3.5 \{NoAI:1b,leash:[I;2,-60,2]\}"))
+    rig.tick_n(2)
+    let knot_id = last_seen(rig, c)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, interact_packet(knot_id, 0, false))
+    rig.tick()
+    rig.clients[c].listening = false
+    check_before(rig.clients[c].heard, "debug/event", "sound")
+    check_before(rig.clients[c].heard, "sound", "entity_event")
+
+    stopped(mut rig)
+    println("ok 4 leash order")
+}
+
+// 5 & 8. BundleItem.use swings for nearby players; BundleItem.onUseTick flushes remove_one before drop_item.
+fn test_bundle_use_and_tick_order(v: Vanilla, rsa: RsaKey) {
+    let (made, user) = one_player(v, rsa, String("cal1432-bundle"), String("Packer"))
+    var rig = made
+    let watcher = rig.join(String("Watcher"))
+    rig.console_fast(String("tp Packer 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Watcher 2.5 -60 0.5 90 0"))
+    rig.console_fast(String("item replace entity Packer hotbar.0 with minecraft:bundle[minecraft:bundle_contents=[\{id:\"minecraft:cobblestone\",count:2\},\{id:\"minecraft:dirt\",count:2\}]] 1"))
+    rig.tick()
+    rig.accept_pending(user)
+    rig.accept_pending(watcher)
+    rig.tick_n(2)
+
+    // 5. BundleItem.use broadcasts swing_animation to Watcher immediately; on the first use tick
+    //    (left == 200), baseTick's tick_swing has already advanced swing_ticks to 1 so drop_item's
+    //    swing is suppressed, and remove_one flushes before add_entity.
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.send(user, use_item(1, 0.0f32, 0.0f32))
+    rig.tick()
+    rig.clients[watcher].listening = false
+    let first = rig.clients[watcher].heard.copy()
+    assert(count_packet(first, "swing_animation") == 1, "expected exactly 1 swing_animation on first bundle use tick: {first.join(" ")}")
+    assert(count_packet(first, "sound") >= 2, "expected remove_one and drop_contents sounds: {first.join(" ")}")
+    check_before(first, "swing_animation", "sound")
+    check_before(first, "sound", "add_entity")
+
+    // 8. On the second bundle drop (12 ticks later, once the initial swing finished), remove_one
+    //    sound flushes BEFORE drop_item's swing_animation and add_entity.
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.tick_n(12)
+    rig.clients[watcher].listening = false
+    let second = rig.clients[watcher].heard.copy()
+    check_before(second, "sound", "swing_animation")
+    check_before(second, "swing_animation", "add_entity")
+
+    stopped(mut rig)
+    println("ok 5 & 8 bundle use & tick order")
+}
+
+fn with_filled_bucket_advancement(v: Vanilla) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let adv_tag = parse(String("\{display:\{icon:\{id:\"minecraft:lava_bucket\",count:1\},title:\"Filled Lava\",description:\"Scoop lava\",frame:\"task\",show_toast:1b,announce_to_chat:1b,hidden:0b\},criteria:\{lava:\{trigger:\"minecraft:filled_bucket\",conditions:\{item:\{items:\"minecraft:lava_bucket\"\}\}\}\},requirements:[[\"lava\"]]\}"))!
+    var bytes = List<u8>()
+    adv_tag.write_any(mut bytes)!
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    regs.reloadable[at].add(Identifier { namespace: "test", path: "filled_lava" }, none)
+    regs.reloadable[at].contents.push(bytes)
+    var out = with_registries(v, regs)
+    var logs = List<Entry>()
+    let adv = Shared(Advancements.of(out.registries.value, mut logs))
+    out.advancements = adv.copy()
+    out.world.advancements = some(adv)
+    return out
+}
+
+// 6. BucketItem.use triggers filled_bucket before container_set_content and respects Inventory.add emptying.
+fn test_bucket_pickup_order_and_stack(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(with_filled_bucket_advancement(v), rsa, String("cal1432-bucket"), String("Scooper"))
+    var rig = made
+    rig.console_fast(String("gamemode survival Scooper"))
+    rig.console_fast(String("tp Scooper 0.5 -60 0.5 0 45"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:lava"))
+    rig.console_fast(String("advancement revoke Scooper everything"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: 2 empty buckets with free inventory space -> Inventory.add empties taken -> NO filled_lava advancement.
+    rig.console_fast(String("item replace entity Scooper hotbar.0 with minecraft:bucket 2"))
+    rig.tick()
+    rig.send(c, use_item(1, 0.0f32, 35.0f32))
+    rig.tick()
+    let has_2 = answer_fast(mut rig, String("execute if entity @a[name=Scooper,advancements=\{test:filled_lava=true\}]"))
+    assert(not has_2.contains("Test passed"), "2-bucket pickup with free space should not award test:filled_lava: {has_2}")
+
+    // Case B: 1 empty bucket -> awards test:filled_lava, and its announcement (system_chat) arrives BEFORE container_set_content.
+    rig.console_fast(String("clear Scooper"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:lava"))
+    rig.console_fast(String("item replace entity Scooper hotbar.0 with minecraft:bucket 1"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_item(2, 0.0f32, 35.0f32))
+    rig.tick()
+    rig.clients[c].listening = false
+    let has_1 = answer_fast(mut rig, String("execute if entity @a[name=Scooper,advancements=\{test:filled_lava=true\}]"))
+    assert(has_1.contains("Test passed"), "1-bucket pickup did not award test:filled_lava: {has_1}")
+    check_before(rig.clients[c].heard, "system_chat", "container_set_content")
+
+    // Case C: 2 empty buckets with FULL inventory -> drops filled bucket and DOES award test:filled_lava before container_set_content.
+    rig.console_fast(String("advancement revoke Scooper everything"))
+    rig.console_fast(String("clear Scooper"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:lava"))
+    rig.console_fast(String("give Scooper minecraft:cobblestone 2304"))
+    rig.console_fast(String("item replace entity Scooper hotbar.0 with minecraft:bucket 2"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, use_item(3, 0.0f32, 35.0f32))
+    rig.tick()
+    rig.clients[c].listening = false
+    let has_full = answer_fast(mut rig, String("execute if entity @a[name=Scooper,advancements=\{test:filled_lava=true\}]"))
+    assert(has_full.contains("Test passed"), "2-bucket pickup with full inventory did not award test:filled_lava: {has_full}")
+    check_before(rig.clients[c].heard, "add_entity", "system_chat")
+    check_before(rig.clients[c].heard, "system_chat", "container_set_content")
+
+    stopped(mut rig)
+    println("ok 6 bucket pickup")
+}
+
+// 7. BrushItem completion flushes brush sound -> dropped item -> level_event 3008 -> break entity_event.
+fn test_brush_completion_order(v: Vanilla, rsa: RsaKey) {
+    let (made, user) = one_player(v, rsa, String("cal1432-brush"), String("Digger"))
+    var rig = made
+    let watcher = rig.join(String("Watcher"))
+    rig.console_fast(String("gamerule minecraft:spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode survival Digger"))
+    rig.console_fast(String("tp Digger 0.5 -60 0.5 0 35"))
+    rig.console_fast(String("tp Watcher 2.5 -60 0.5 90 0"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:suspicious_sand\{item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.console_fast(String("item replace entity Digger hotbar.0 with minecraft:brush[minecraft:damage=63] 1"))
+    rig.tick()
+    rig.accept_pending(user)
+    rig.accept_pending(watcher)
+    rig.send(user, turn_packet(0.0f32, 35.0f32))
+    rig.tick_n(2)
+
+    // Start brushing suspicious sand at (0, -60, 2).
+    rig.send(user, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    // 10 brushes occur at elapsed 5, 15, ..., 95. Run 90 ticks first (9 brushes), then listen for completion.
+    rig.tick_n(90)
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.tick_n(10)
+    rig.clients[watcher].listening = false
+    let heard = rig.clients[watcher].heard.copy()
+    check_before(heard, "sound", "add_entity")
+    check_before(heard, "add_entity", "level_event")
+    check_before(heard, "level_event", "entity_event")
+
+    stopped(mut rig)
+    println("ok 7 brush completion order")
+}
+
+// 9. player_using does not call complete_using at 0 remaining ticks for CrossbowItem (useOnRelease == true).
+fn test_crossbow_use_on_release_72000(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1432-crossbow"), String("Archer"))
+    var rig = made
+    rig.console_fast(String("gamemode survival Archer"))
+    rig.console_fast(String("item replace entity Archer hotbar.0 with minecraft:crossbow 1"))
+    rig.console_fast(String("item replace entity Archer hotbar.1 with minecraft:arrow 4"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Start charging crossbow (72,000 ticks), fast-forward to 1 remaining tick.
+    rig.send(c, use_item(1, 0.0f32, 0.0f32))
+    rig.tick()
+    assert(rig.server.set_use_remaining(String("Archer"), 1), "failed to set use_remaining")
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick_n(2)
+    rig.clients[c].listening = false
+    assert(not has_packet(rig.clients[c].heard, "entity_event"), "crossbow completed use at 72000 ticks: {rig.clients[c].heard.join(" ")}")
+    let left = rig.server.player_use_remaining(String("Archer")) ?? panic("player offline")
+    assert(left == -1, "expected crossbow use_remaining=-1 after crossing 0, got {left}")
+    rig.send(c, release_use_packet())
+    rig.tick()
+
+    // Contrast with bow (useOnRelease == false): DOES complete at 0 remaining ticks.
+    rig.console_fast(String("item replace entity Archer hotbar.0 with minecraft:bow 1"))
+    rig.tick()
+    rig.send(c, use_item(2, 0.0f32, 0.0f32))
+    rig.tick()
+    assert(rig.server.set_use_remaining(String("Archer"), 1), "failed to set bow use_remaining")
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(has_packet(rig.clients[c].heard, "entity_event"), "bow did not complete use at 72000 ticks: {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 9 crossbow useOnRelease")
+}
+
+// 10. AVOID_VIBRATION triggers on sneaking projectile_shoot without player movement and preserves
+//     other players' pending triggers in multiplayer.
+fn test_avoid_vibration_projectile_and_multiplayer(v: Vanilla, rsa: RsaKey) {
+    let (made, shooter) = one_player(v, rsa, String("cal1432-avoid-vib"), String("Sneaker"))
+    var rig = made
+    let mover = rig.join(String("Walker"))
+    rig.console_fast(String("gamemode survival Sneaker"))
+    rig.console_fast(String("gamemode survival Walker"))
+    rig.console_fast(String("advancement revoke Sneaker everything"))
+    rig.console_fast(String("advancement revoke Walker everything"))
+    rig.console_fast(String("setblock 0 -60 3 minecraft:sculk_sensor"))
+    rig.console_fast(String("tp Sneaker 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Walker 2.5 -60 0.5 0 0"))
+    rig.console_fast(String("item replace entity Sneaker hotbar.0 with minecraft:snowball 4"))
+    rig.tick()
+    rig.accept_pending(shooter)
+    rig.accept_pending(mover)
+    rig.tick()
+
+    // Case A: Sneaker crouches and throws a snowball while standing still -> shown_game_event
+    // drains avoided and awards minecraft:adventure/avoid_vibration without Sneaker moving.
+    rig.send(shooter, sneak_packet(true))
+    rig.tick()
+    rig.send(shooter, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(2)
+    let got_snowball = answer_fast(mut rig, String("execute if entity @a[name=Sneaker,advancements=\{minecraft:adventure/avoid_vibration=true\}]"))
+    assert(got_snowball.contains("Test passed"), "sneaking snowball did not award avoid_vibration: {got_snowball}")
+
+    // Case B: Sneaker revokes, stands still, crouches, and throws an Eye of Ender -> post_by_player_with
+    // drains avoided immediately.
+    rig.console_fast(String("advancement revoke Sneaker everything"))
+    rig.console_fast(String("item replace entity Sneaker hotbar.0 with minecraft:ender_eye 2"))
+    rig.tick()
+    rig.send(shooter, use_item(2, 0.0f32, 0.0f32))
+    rig.tick()
+    // Note: in flat world with no strongholds, ender_eye may not launch; test item_interact_finish
+    // (drinking/eating or bonemeal) via post_by_player_with AND verify multiplayer Walker moving
+    // doesn't clear Sneaker's pending avoided entry!
+    rig.console_fast(String("setblock 0 -60 1 minecraft:grass_block"))
+    rig.console_fast(String("item replace entity Sneaker hotbar.0 with minecraft:bone_meal 2"))
+    rig.tick()
+    rig.send(shooter, use_on(BlockPos { x: 0, y: -60, z: 1 }, 3))
+    rig.tick()
+    let got_bonemeal = answer_fast(mut rig, String("execute if entity @a[name=Sneaker,advancements=\{minecraft:adventure/avoid_vibration=true\}]"))
+    assert(got_bonemeal.contains("Test passed"), "sneaking bonemeal (post_by_player_with) did not award avoid_vibration: {got_bonemeal}")
+
+    // Case C: Multiplayer — Sneaker crouches and throws a snowball in the same tick Walker moves
+    // nearby; Sneaker still receives avoid_vibration and Walker's movement does not clear it.
+    rig.console_fast(String("advancement revoke Sneaker everything"))
+    rig.console_fast(String("item replace entity Sneaker hotbar.0 with minecraft:snowball 2"))
+    rig.tick()
+    rig.send(shooter, use_item(4, 0.0f32, 0.0f32))
+    rig.send(mover, move_pos_packet(3.0, -60.0, 0.5))
+    rig.tick_n(2)
+    let got_mp = answer_fast(mut rig, String("execute if entity @a[name=Sneaker,advancements=\{minecraft:adventure/avoid_vibration=true\}]"))
+    assert(got_mp.contains("Test passed"), "multiplayer Walker move wiped Sneaker's avoid_vibration: {got_mp}")
+
+    stopped(mut rig)
+    println("ok 10 avoid_vibration")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_ride_cart_non_rideable(v, rsa)
+    test_boat_indirect_rider_collision(v, rsa)
+    test_use_knot_player_center(v, rsa)
+    test_leash_event_before_sound_and_wear(v, rsa)
+    test_bundle_use_and_tick_order(v, rsa)
+    test_bucket_pickup_order_and_stack(v, rsa)
+    test_brush_completion_order(v, rsa)
+    test_crossbow_use_on_release_72000(v, rsa)
+    test_avoid_vibration_projectile_and_multiplayer(v, rsa)
+    println("ok")
+}
