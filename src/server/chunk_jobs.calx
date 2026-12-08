@@ -1091,6 +1091,8 @@ enum Ask {
     /// A chunk read for a status before `FULL`, with its starts made where it's to have them and
     /// hasn't (CAL-526).
     Proto(ChunkPos, bool)
+    /// Synchronous `STRUCTURE_STARTS` read for `StructureManager.fillStartsForStructure`.
+    ProtoNow(ChunkPos, Sender<Proto>)
     /// A chunk never to be written while the server runs: one that panicked as it was read, whose
     /// bytes are kept, or one whose generation panicked, which is made again at the next start
     /// (CAL-1046).
@@ -1116,6 +1118,7 @@ enum Work {
     ParkStarts(ChunkPos, u64, Tag)
     ParkBiomes(ChunkPos, u64, List<i32>, Tag)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
+    ProtoNow(ChunkPos, ChunkRead, Sender<Proto>)
 }
 
 // The IO thread: it owns the region files, and reads and writes what it's asked, in the order
@@ -1159,6 +1162,7 @@ struct IoState {
     written: Map<i64, u64> = Map<i64, u64>()
     held: List<ChunkPos> = List<ChunkPos>()
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
+    held_protos_now: List<(ChunkPos, Sender<Proto>)> = List<(ChunkPos, Sender<Proto>)>()
     // The chunks whose last save is of one the generator let go of part-way, until it's written,
     // and the generator's looks that wait for such a one's bytes, in the order they were asked
     // (CAL-114).
@@ -1372,6 +1376,13 @@ impl Task for IoThread {
                         s.read_proto(pos, starts)
                     }
                 },
+                Ask.ProtoNow(pos, to) => {
+                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
+                        s.held_protos_now.push((pos, to))
+                    } else {
+                        s.read_proto_now(pos, to)
+                    }
+                },
                 Ask.Hold(pos) => s.hold(pos),
             }
         }
@@ -1580,6 +1591,15 @@ impl IoState {
         self.work.send(Work.Proto(pos, lines, read, starts))
     }
 
+    fn read_proto_now(mut self, pos: ChunkPos, to: own Sender<Proto>) {
+        if self.pending.contains(chunk_key(pos.x, pos.z)) {
+            self.write_out()
+        }
+        var logged = List<Entry>()
+        let read = self.storage.read_chunk(pos, mut logged)
+        self.work.send(Work.ProtoNow(pos, read, to))
+    }
+
     // Looks at what's saved of the chunk at `pos` for the generator's thread (D334): one about to
     // be written is full, as the server saves only a full chunk, but one the generator let go of
     // part-way, which is looked at once it's written (CAL-114); one not saved, or whose file can't
@@ -1673,6 +1693,21 @@ impl IoState {
                 self.read_proto(pos, starts)
             }
         }
+        if not self.held_protos_now.is_empty() {
+            var waiting = List<(ChunkPos, Sender<Proto>)>()
+            var now = List<(ChunkPos, Sender<Proto>)>()
+            for (pos, to) in self.held_protos_now {
+                if chunk_key(pos.x, pos.z) == key {
+                    now.push((pos, to.share()))
+                } else {
+                    waiting.push((pos, to.share()))
+                }
+            }
+            self.held_protos_now = waiting
+            for (pos, to) in now {
+                self.read_proto_now(pos, to.share())
+            }
+        }
         if not self.held_starts.is_empty() {
             var waiting = List<(ChunkPos, Sender<Scanned>)>()
             var now = List<(ChunkPos, Sender<Scanned>)>()
@@ -1752,6 +1787,10 @@ impl IoState {
             Ask.Starts(_, to) => {
                 var reply = to
                 reply.send(Scanned {})
+            },
+            Ask.ProtoNow(_, to) => {
+                var reply = to
+                reply.send(Proto { started: true })
             },
             Ask.Bits(_, to) => {
                 var reply = to
@@ -1886,6 +1925,28 @@ impl Task for ChunkWorker {
                     }
                     done.send(Done.Proto(pos, io, read, lines, p))
                     self.waker.wake()
+                },
+                Work.ProtoNow(pos, read, to) => {
+                    let made = states.take() ?? LightStates.new()
+                    let (got, logged) = match isolate(|| proto_read(pos, read, shared.value, made)) {
+                        ok(r) => r,
+                        err(p) => (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    }
+                    var lines = logged
+                    var p = got
+                    states = some(made)
+                    p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
+                    if not p.started {
+                        if let held = generate.take() {
+                            var g = held
+                            g.send(GenIn.ProtoNow(ProtoNowAsk { pos: pos, proto: p, reply: to }))
+                            generate = some(g)
+                            continue
+                        }
+                        p.started = true
+                    }
+                    var reply = to
+                    reply.send(p)
                 },
                 Work.Peek(pos, stored) => {
                     if let held = generate.take() {
@@ -2438,6 +2499,7 @@ enum GenIn {
     // A chunk read for `STRUCTURE_STARTS` with no starts saved, whose starts the scheduler makes
     // (CAL-526).
     Proto(ProtoWork)
+    ProtoNow(ProtoNowAsk)
     // A template a structure block saved, or let go of where none (CAL-833).
     Saved(String, Shared<Template>?)
     // The packs `/reload` selected, whose templates are read from now (CAL-826).
@@ -2470,6 +2532,12 @@ struct ProtoWork {
     read: ChunkRead
     made: List<Entry>
     proto: Proto
+}
+
+struct ProtoNowAsk {
+    pos: ChunkPos
+    proto: Proto
+    reply: Sender<Proto>
 }
 
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
@@ -2898,6 +2966,7 @@ struct GenState {
     locates: List<LocateAsk> = List<LocateAsk>()
     // The chunks read for `STRUCTURE_STARTS` waiting for their starts (CAL-526).
     protos: List<ProtoWork> = List<ProtoWork>()
+    protos_now: List<ProtoNowAsk> = List<ProtoNowAsk>()
     // Whether a new world's spawn is to be found, and its search, once its origin's found.
     spawn_wanted: bool = false
     spawn: SpawnFind? = none
@@ -3290,6 +3359,14 @@ impl GenOut {
                 }
                 s.protos.push(w)
             },
+            GenIn.ProtoNow(w) => {
+                if let g = s.sched.take() {
+                    var sched = g
+                    sched.want_starts(w.pos.x, w.pos.z)
+                    s.sched = some(sched)
+                }
+                s.protos_now.push(w)
+            },
             GenIn.Written(keys, lines) => {
                 for e in lines {
                     s.lines.push(e.copy())
@@ -3484,6 +3561,14 @@ impl GenOut {
                 self.hand_back_proto(mut s, w)
                 any = true
             }
+            while not s.protos_now.is_empty() {
+                let ProtoNowAsk { proto: given, reply: back, .. } = s.protos_now.remove(0)
+                var p = given
+                p.started = true
+                var reply = back
+                reply.send(p)
+                any = true
+            }
             if s.spawn_wanted {
                 var x = 0
                 var z = 0
@@ -3550,7 +3635,7 @@ impl GenOut {
                 var w = s.protos.remove(0)
                 match sched.starts_tag(w.pos.x, w.pos.z, true) {
                     some(t) => {
-                        w.proto.starts = some(t)
+                        w.proto.starts = starts_of(t)
                         w.proto.started = true
                         self.hand_back_proto(mut s, w)
                         progressed = true
@@ -3559,6 +3644,25 @@ impl GenOut {
                 }
             }
             s.protos = waiting
+        }
+        if not s.protos_now.is_empty() {
+            var waiting = List<ProtoNowAsk>()
+            while not s.protos_now.is_empty() {
+                let w = s.protos_now.remove(0)
+                match sched.starts_tag(w.pos.x, w.pos.z, true) {
+                    some(t) => {
+                        let ProtoNowAsk { proto: given, reply: back, .. } = w
+                        var p = given
+                        p.starts = starts_of(t)
+                        p.started = true
+                        var reply = back
+                        reply.send(p)
+                        progressed = true
+                    },
+                    none => waiting.push(w),
+                }
+            }
+            s.protos_now = waiting
         }
         // The looks at what's saved the scheduler asks for go first, as what they find makes
         // jobs ready (D334).
@@ -4008,6 +4112,9 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     for w in s.protos {
         fresh.want_starts(w.pos.x, w.pos.z)
     }
+    for w in s.protos_now {
+        fresh.want_starts(w.pos.x, w.pos.z)
+    }
     return fresh
 }
 
@@ -4017,7 +4124,7 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
 // busy while freed goes back to the system: what's free now, and the next time what's been freed
 // since, as the workers let go of their copies (CLX-114, D226).
 fn settle(s: mut GenState) {
-    if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() {
+    if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() or not s.protos_now.is_empty() {
         return
     }
     if let g = s.sched.take() {
@@ -4441,6 +4548,18 @@ impl ChunkJobs {
         }
         self.to_asks.send(Ask.Proto(pos, starts))
         self.chunks_away += 1
+    }
+
+    /// Reads the chunk at `pos` synchronously for `STRUCTURE_STARTS`, waiting for disk or
+    /// generator starts as `StructureManager.fillStartsForStructure` does.
+    pub fn read_starts_now(mut self, pos: ChunkPos) -> Proto {
+        self.start()
+        if self.started == 0 or (self.chunks_away >= self.started and self.started < self.most) {
+            self.add_worker()
+        }
+        var reply = Receiver<Proto>()
+        self.to_asks.send(Ask.ProtoNow(pos, reply.sender()))
+        return reply.wait() ?? Proto { started: true }
     }
 
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.

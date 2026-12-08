@@ -2703,6 +2703,114 @@ fn promotions_in_order() {
     }
     println("ok promotions_in_order")
 }
+
+// `Level.light_at` reads actual light on `FULL`-only border chunks (level 33, outside
+// `BLOCK_TICKING` and `keep_light`) and on newly promoted `BLOCK_TICKING` chunks without waiting
+// for an async `Watch` reply (CAL-1431).
+fn full_border_light() {
+    let states = LightStates.new()
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let player = at(0, 0)
+    level.add_player(player, 1)
+    level.pump()
+    // With view=4, simulation=4: player chunks up to distance 5 are ticking; distance 6 (`at(6, 0)`)
+    // is `FULL`-only (level 33), not `BLOCK_TICKING` and not `in_entity_ticking_range`.
+    let border = at(6, 0)
+    let table = BlockStates.new([1], [1], 1)
+    var chunks = List<ChunkPos>()
+    for x in -7..8 {
+        for z in -7..8 {
+            chunks.push(at(x, z))
+        }
+    }
+    var more = true
+    while more {
+        more = false
+        for pos in chunks {
+            let loaded = if pos == border {
+                var owned = flat_chunk().chunk.copy()
+                _ = owned.set_block(table, 8, -59, 8, GLOWSTONE)
+                var sources = SkySources.new(owned.min_y())
+                sources.fill_from(owned, states)
+                Loaded.Saved(SavedChunk { chunk: Shared(owned), sources: some(sources), sky: [], block: [], lighted: false })
+            } else {
+                Loaded.Generate
+            }
+            if level.read_chunk(pos, [], loaded, []) {
+                more = true
+            }
+        }
+        level.pump()
+    }
+    check(level.full(border), "border chunk isn't FULL")
+    check(not level.sendable(border), "border chunk is ticking")
+    // Even after `keep_light` clears everything else, `FULL`-only border chunk keeps its light.
+    level.keep_light([])
+    level.pump()
+    check_int(i64(level.light_at(false, border.x * 16 + 8, -58, 8)), 14, "glowstone block light on FULL-only border chunk")
+    // Moving player 1 chunk east promotes `border` to `BLOCK_TICKING`; light is already present
+    // before any extra light pump.
+    level.move_player(player, at(1, 0), 1)
+    level.pump()
+    check_int(i64(level.light_at(false, border.x * 16 + 8, -58, 8)), 14, "glowstone block light immediately on newly ticking chunk")
+    println("ok full_border_light")
+}
+
+// `load_proto` does not insert a bare `Proto { started: true }` with `starts: none` when a chunk
+// is in `known_starts` (e.g. within 11 chunks of a generated chunk); it asks for the real proto
+// and `structure_starts_at` reads its real structure starts (CAL-1431).
+fn load_proto_keeps_real_starts() {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var structures = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, false)
+    structures.add(Identifier { namespace: "minecraft", path: String("fortress") }, none)
+    let ctx = ChunkContext { format: ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [structures] })!, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.open(none, ctx, none)
+    let start_chunk = at(8, 0)
+    let wing = at(0, 0)
+    // Load `wing` as a generated (`fresh: true`) chunk referencing a start in `start_chunk` (8
+    // chunks away, within the ±11 `known_starts` range marked by `starts_came`).
+    let start_key = start_chunk.pack()
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:fortress\": [L;{start_key}L]\}, starts: \{\}\}\}"
+    var lines = List<Entry>()
+    let loaded = loaded_from(mut level, wing, wing_snbt, mut lines)
+    let wing_saved = match loaded {
+        Loaded.Saved(s) => {
+            var copy = s
+            copy.fresh = true
+            Loaded.Saved(copy)
+        },
+        other => other,
+    }
+    level.load_now(wing)
+    check(level.read_chunk(wing, [], wing_saved, []), "wing chunk wasn't asked for")
+    // `start_chunk` is now in `known_starts` because `wing` was freshly generated within 11 chunks.
+    check(level.starts_known(start_chunk), "start_chunk wasn't marked in known_starts")
+    // Give `start_chunk` a holder at level 44 before calling `load_proto` again.
+    level.load_at(start_chunk, 44)
+    // Verify `load_proto` asks for a real proto instead of inserting a blank `Proto { started: true }`.
+    let start_snbt = "\{\"minecraft:fortress\": \{id: \"minecraft:fortress\", ChunkX: 8, ChunkZ: 0, references: 0, Children: [\{id: \"NeBCr\", BB: [I;-16,0,-16,144,128,16], O: 0, GD: 0\}]\}\}"
+    let starts_tag = parse_compound(start_snbt)!
+    level.load_proto(start_chunk, 44, true)
+    check(level.proto_read(start_chunk, [], Proto { started: true, starts: some(starts_tag) }, []), "load_proto bypassed real proto read with a blank Proto")
+    let found = level.structure_starts_at(4, 64, 4)
+    check(found.len() == 1 and found[0].structure == "minecraft:fortress" and found[0].piece, "structure_starts_at missed real start in proto chunk")
+    println("ok load_proto_keeps_real_starts")
+}
+
 pub fn main() {
     block_changes()
     watched_changes()
@@ -2754,5 +2862,7 @@ pub fn main() {
     hurt_event_reads()
     promotions_in_order()
     retained_changes_on_demote()
+    full_border_light()
+    load_proto_keeps_real_starts()
     println("ok")
 }

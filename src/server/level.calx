@@ -88,7 +88,7 @@ import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{EntityTicking}
 import world.body.{HOSTILE_SOURCE}
 import world.event_source.{EventSource}
-import world.game_events.{post}
+import world.game_events.{post, post_at_block}
 import world.sculk_spread.{bloom}
 import world.vibrations.{Carried, EntityListener, Hearing, post_chunk_reads}
 import world.warden_tracker.{MOST_WARNINGS}
@@ -1258,6 +1258,9 @@ pub struct Level {
     // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
     // `loadedChunks` (CAL-526).
     known_starts: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Structure starts synchronously fetched for referenced start chunks not yet held in
+    // `columns.rests` or `protos`, as `StructureManager.fillStartsForStructure` reads them.
+    fetched_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
     /// What the network lends the loot the level rolls by itself, the world's scores, storages
     /// and attributes as they were when it last lent them, and the entities that may be its
     /// rolls' `THIS_ENTITY` (CAL-678); none till it's first lent.
@@ -2546,13 +2549,8 @@ impl Level {
     /// there out to 11 chunks from each.
     pub fn load_proto(mut self, pos: ChunkPos, level: i32, starts: bool) {
         let k = pos.pack()
-        let had = self.dm.chunk_level(k, false) <= level
         self.load_at(pos, level)
         if not self.opened or self.reached(pos, level, starts) {
-            return
-        }
-        if had and self.known_starts.contains(k) and not self.protos.contains(k) and not self.proto_asked.contains(k) {
-            self.protos.insert(k, Proto { started: true })
             return
         }
         if self.proto_asked.contains(k) {
@@ -2607,6 +2605,7 @@ impl Level {
         if proto.started {
             self.starts_came(k, false, proto_index(proto))
         }
+        _ = self.fetched_starts.remove(k)
         self.protos.insert(k, proto)
         return true
     }
@@ -2648,7 +2647,10 @@ impl Level {
             p.started = true
             return p
         }
-        p.starts = g.starts_at(pos.x, pos.z)
+        p.starts = match g.starts_at(pos.x, pos.z) {
+            some(t) => starts_of(t),
+            none => none,
+        }
         for e in g.problems {
             lines.push(e.copy().on(gen_thread()))
         }
@@ -2756,6 +2758,7 @@ impl Level {
     // references maps claimed on it, `Scheduler.starts_tag`.
     fn drop_proto(mut self, k: i64) {
         _ = self.protos.remove(k)
+        _ = self.fetched_starts.remove(k)
     }
 
     /// Whether `ensureLoadedAndValid` reads the chunk at `pos` at `EMPTY` now, its points of
@@ -12017,9 +12020,11 @@ impl Level {
             return true
         }
         var copy: Chunk? = none
+        var was_flat_body = false
         match self.columns.slots[k] {
             Body.Saved(s) => copy = some(s.chunk.value.copy()),
             Body.Flat => {
+                was_flat_body = true
                 if let f = self.columns.flat {
                     copy = some(f.chunk.copy())
                 }
@@ -12027,7 +12032,29 @@ impl Level {
             Body.Loading => {},
         }
         let c = copy else return false
+        var flat_neighbors = List<i64>()
+        if was_flat_body and self.lighting {
+            let pos = unpacked(k)
+            for dx in -1..2 {
+                for dz in -1..2 {
+                    let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }
+                    if self.flat_around(n) {
+                        flat_neighbors.push(n.pack())
+                    }
+                }
+            }
+        }
         self.columns.live.insert(k, c)
+        for n in flat_neighbors {
+            if (self.told_full.contains(n) or self.lit.contains(n)) and not self.watching.contains(n) {
+                if not self.light_data.contains(n) {
+                    if let f = self.flat_light.copy() {
+                        self.light_data.insert(n, f)
+                    }
+                }
+                self.watch(n)
+            }
+        }
         if self.columns.stand_in == none {
             if let t = self.table.take() {
                 self.columns.stand_in = some(Shared(Chunk.new(t, self.min_section * 16, 1, 0)))
@@ -12243,9 +12270,25 @@ impl Level {
     /// `BlockEntity.setChanged` of the block entity at x, y, z, all of it (CAL-1081): its chunk
     /// unsaved, `blockEntityChanged`, and, its block not air, the comparators beside it or past a
     /// conductor beside it told, `updateNeighbourForOutputSignal`, whether or not it has an output.
+    /// `ShelfBlockEntity.setChanged` additionally emits `BLOCK_ACTIVATE` of the shelf's state and
+    /// calls `sendBlockUpdated`.
     pub fn set_changed(mut self, x: i32, y: i32, z: i32) {
         self.block_entity_changed(x, y, z)
         self.output_told(x, y, z)
+        if let saved = self.block_entity_tag(x, y, z) {
+            if kind_of(saved) == some(String("minecraft:shelf")) {
+                let some_env = self.env.copy()
+                if let shared = some_env {
+                    let Env { facts: f, .. } = shared.value
+                    let state = self.block_state(x, y, z) ?? f.ids.air_state
+                    match post_at_block(f, mut self, "block_activate", x, y, z, some(state)) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
+                self.block_updated(x, y, z)
+            }
+        }
     }
 
     // `setChanged`'s `updateNeighbourForOutputSignal` of the block at x, y, z, but where it's air
@@ -12911,6 +12954,9 @@ impl Level {
         if full {
             self.told_full.insert(k)
             self.send_light(LightAsk.Full { k: k, full: true })
+            if not self.watching.contains(k) and (self.flat_light == none or not self.flat_around(unpacked(k))) {
+                self.watch(k)
+            }
         } else {
             self.told_full.remove(k)
             self.send_light(LightAsk.Full { k: k, full: false })
@@ -12926,7 +12972,7 @@ impl Level {
 
     // Doesn't want the chunk at `k`'s light any more, if it did, and lets go of what light gave.
     fn release(mut self, k: i64) {
-        if self.kept_light.contains(k) {
+        if self.kept_light.contains(k) or self.told_full.contains(k) or self.lit.contains(k) {
             return
         }
         // A chunk in range for its entities to tick keeps what light gave, which its random
@@ -13132,7 +13178,7 @@ impl Level {
             _ = self.step_here()
         }
         if self.light_data.contains(k) {
-            if keep or self.kept_light.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
+            if keep or self.kept_light.contains(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
                 return self.light_data[k].copy()
             }
             if let l = self.light_data.remove(k) {
@@ -14047,7 +14093,7 @@ impl SpawnLevel for Level {
         return some(self.inhabited_time(pos))
     }
 
-    fn starts_at(self, x: i32, y: i32, z: i32) -> List<StartAt> {
+    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> {
         return self.structure_starts_at(x, y, z)
     }
 
@@ -14361,12 +14407,12 @@ impl Level {
     }
 
     /// `getAllStructuresAt` and `fillStartsForStructure` (CAL-309): the starts the block's chunk
-    /// refers to, those with pieces, read from the chunks that hold them; none of a chunk that
-    /// isn't held. The block's chunk is asked for on the server's thread for
-    /// `STRUCTURE_REFERENCES`, `getChunk`, which tickets it at 36 where it isn't among the 4 last
-    /// asked for, as natural spawning's `getMobsAt` and `isInNetherFortressBounds` and a cat's
-    /// spawner and variant read it (CAL-562).
-    pub fn structure_starts_at(self, x: i32, y: i32, z: i32) -> List<StartAt> {
+    /// refers to, those with pieces, read from the chunks that hold them or fetched at
+    /// `STRUCTURE_STARTS` when the start chunk isn't held yet. The block's chunk is asked for on
+    /// the server's thread for `STRUCTURE_REFERENCES`, `getChunk`, which tickets it at 36 where it
+    /// isn't among the 4 last asked for, as natural spawning's `getMobsAt` and
+    /// `isInNetherFortressBounds` and a cat's spawner and variant read it (CAL-562).
+    pub fn structure_starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> {
         var out = List<StartAt>()
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         self.read_references(x, z)
@@ -14374,9 +14420,13 @@ impl Level {
         if not self.columns.rests.index.contains(k) {
             return out
         }
+        var refs = List<(String, List<i64>)>()
         for (id, keys) in self.columns.rests.index[k].references {
+            refs.push((id.copy(), keys.copy()))
+        }
+        for (id, keys) in refs {
             for key in keys {
-                let (_, held) = self.start_in(key, id)
+                let (_, held) = self.start_in(key, id.copy())
                 if let s = held {
                     if let b = s.whole {
                         out.push(StartAt { structure: id.copy(), piece: s.piece_at(x, y, z), min_x: b[0], min_y: b[1], min_z: b[2], max_x: b[3], max_y: b[4], max_z: b[5] })
@@ -14390,9 +14440,25 @@ impl Level {
     // The start of the structure `id` the chunk packed in `key` holds, `getStartForStructure` of
     // the chunk `getChunk` gives at `STRUCTURE_STARTS` (CAL-828): from its index where it's held,
     // else from what was read or made of it for `STRUCTURE_STARTS`, `protos`, as its holder from
-    // level 35 to 44 has it (CAL-832); none where it holds none. `false` where it isn't at that
-    // status here, which vanilla would wait for.
-    fn start_in(self, key: i64, id: String) -> (bool, HeldStart?) {
+    // level 35 to 44 has it (CAL-832), else synchronously loaded at `STRUCTURE_STARTS`.
+    fn start_in(mut self, key: i64, id: String) -> (bool, HeldStart?) {
+        let (there, held) = self.start_held(key, id.copy())
+        if there {
+            return (true, held)
+        }
+        if not self.opened or self.region != none or (self.jobs == none and self.gen == none) {
+            return (false, none)
+        }
+        let starts = self.load_starts_now(key)
+        if let Tag.Compound(m) = starts ?? Tag.End {
+            if let s = m.find(id) {
+                return (true, some(held_start(id, s.copy())))
+            }
+        }
+        return (true, none)
+    }
+
+    fn start_held(self, key: i64, id: String) -> (bool, HeldStart?) {
         if self.columns.rests.has(key) {
             if not self.columns.rests.index.contains(key) {
                 return (true, none)
@@ -14410,7 +14476,49 @@ impl Level {
             }
             return (true, none)
         }
+        if self.fetched_starts.contains(key) {
+            if let Tag.Compound(m) = self.fetched_starts[key].copy() ?? Tag.End {
+                if let s = m.find(id) {
+                    return (true, some(held_start(id, s.copy())))
+                }
+            }
+            return (true, none)
+        }
         return (false, none)
+    }
+
+    fn load_starts_now(mut self, key: i64) -> Tag? {
+        if self.fetched_starts.contains(key) {
+            return self.fetched_starts[key].copy()
+        }
+        let pos = unpacked(key)
+        if let held = self.jobs.take() {
+            var jobs = held
+            let proto = jobs.read_starts_now(pos)
+            self.jobs = some(jobs)
+            self.fetched_starts.insert(key, proto.starts.copy())
+            return proto.starts
+        }
+        var lines = List<Entry>()
+        self.make_generator(mut lines)
+        for e in lines {
+            self.lines.push(e.copy())
+        }
+        if let held = self.generator.take() {
+            var g = held
+            let starts = match g.starts_at(pos.x, pos.z) {
+                some(t) => starts_of(t),
+                none => none,
+            }
+            for e in g.problems {
+                self.lines.push(e.copy().on(gen_thread()))
+            }
+            g.problems.clear()
+            self.generator = some(g)
+            self.fetched_starts.insert(key, starts.copy())
+            return starts
+        }
+        return none
     }
 
     /// The block's chunk asked for on the server's thread for `STRUCTURE_REFERENCES`, `getChunk`,
@@ -14465,7 +14573,7 @@ impl Level {
 
     /// The structures with a piece that holds the block, by ID, `getStructureWithPieceAt` as a
     /// variant's structure condition asks it of each (CAL-309); none in a chunk that isn't held.
-    pub fn pieces_at(self, x: i32, y: i32, z: i32) -> List<String> {
+    pub fn pieces_at(mut self, x: i32, y: i32, z: i32) -> List<String> {
         var out = List<String>()
         for s in self.structure_starts_at(x, y, z) {
             if s.piece and not out.contains(s.structure) {
@@ -14912,10 +15020,19 @@ impl Warding for Level {
 
 impl Rain for Level {
     fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
-        return match self.raining_at(x, y, z) {
-            ok(r) => r,
-            err(_) => false,
+        if not self.place.raining or self.light_at(true, x, y, z) < 15 or self.rain_top(x, z) > y {
+            return false
         }
+        let climate = self.climate.copy() else return false
+        let some_env = self.env.copy()
+        let shared = some_env else return false
+        let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        self.ask_biomes(qx, qz)
+        let biome = self.noise_biome(qx, qy, qz)
+        if biome < 0 {
+            return false
+        }
+        return climate.value.rains(biome, x, y, z, shared.value.ctx.sea)
     }
 
     // `precipitationAt` not `NONE` (CAL-488): as `raining_at`, but rain or snow alike, the biome's
@@ -16261,7 +16378,7 @@ impl BlockLevel for Level {
     // in a biome, zoomed in as `getBiome` zooms it, that has precipitation and is warm enough to
     // rain there, at the dimension's sea level, `Biome.getPrecipitationAt`. The column's top and
     // the biome's chunk are asked for as they're read, `rain_top`, `ask_biomes` (CAL-848).
-    fn raining_at(self, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    fn raining_at(mut self, x: i32, y: i32, z: i32) -> bool ! Thrown {
         if not self.place.raining or self.light_at(true, x, y, z) < 15 or self.rain_top(x, z) > y {
             return false
         }
@@ -16270,7 +16387,7 @@ impl BlockLevel for Level {
         let shared = some_env else fail Thrown { exception: "Unimplemented", message: "Rain at a block without the block facts" }
         let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
         self.ask_biomes(qx, qz)
-        let biome = self.noise_biome(qx, qy, qz)
+        let biome = self.quart_sourced(qx, qy, qz)
         if biome < 0 {
             fail Thrown { exception: "Unimplemented", message: "Reading a biome where its chunk isn't full" }
         }
@@ -16618,7 +16735,7 @@ impl BlockLevel for Level {
         }
         for (id, keys) in self.columns.rests.index[k].references {
             for key in keys {
-                let (there, held) = self.start_in(key, id)
+                let (there, held) = self.start_held(key, id)
                 if not there {
                     return none
                 }

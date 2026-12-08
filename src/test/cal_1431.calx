@@ -1,0 +1,414 @@
+/// Unit tests for CAL-1431 (Round 28 normal-play gaps):
+/// 1. `StructureManager.fillStartsForStructure`: `structure_starts_at` synchronously fetches
+///    `STRUCTURE_STARTS` from disk via `ChunkJobs.read_starts_now` when a referenced start chunk
+///    isn't held yet in `columns.rests` or `protos`. (Also tested with `known_starts` in
+///    `src/test/level.calx::load_proto_keeps_real_starts`.)
+/// 2. `NaturalSpawner.createState`: `Entities.counted()` excludes mobs in hidden/inaccessible
+///    chunks, and `Entities.hidden` excludes kept mobs in hidden chunks.
+/// 3. `Level.isRainingAt`: falls back to the uncached biome source (`quart_sourced`) instead of
+///    throwing `Unimplemented` when the zoomed biome quart falls in a non-full chunk.
+/// 4. `PatrolSpawner.spawnPatrolMember`: `spawn_patrol` does not short-circuit on `place.peaceful`
+///    before `mob_rules` and `maker.make`, delegating the Peaceful check to `EntityType.create`.
+/// 5. `Level.light_at`: tested in `src/test/level.calx::full_border_light`.
+/// 6. `SulfurCubeBlockDispenseItemBehavior` / TNT dispensing: `Entities.shearables()` includes
+///    dying adult `SULFUR_CUBE` (`!alive()`, `death_time > 0`, `!removed`) as a `swallower` (while
+///    keeping `lights == false` and excluding babies).
+/// 7. `ShelfBlock` placement: tested in `src/test/sources.calx::placed_shelf_block_activate`.
+module test.cal_1431
+
+import nbt.snbt.{parse_compound}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import protocol.ids.{DATA_VERSION}
+import random.xoroshiro.{XoroshiroRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs}
+import server.level.{Level}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import storage.chunk.{ChunkFormat}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.effects.{ActiveEffect}
+import world.entities.{Entities}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.living.{LivingFacts}
+import world.mob.{BABY_START_AGE, Making, Mob, PILLAGER, SULFUR_CUBE, ZOMBIE}
+import world.natural.{MobMaker, Natural, SpawnLevel, SpawnPlace, StartAt, spawn_patrol}
+import world.pos.{ChunkPos}
+import world.random_ticks.{TickPlace}
+import world.variants.{MobFacts, SpawnAt}
+import worldgen.facts.{Facts}
+import worldgen.generator.{GenSetup}
+import worldgen.providers.{GenContext, IntProvider}
+import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
+
+const TEST_DIR: str = "build/test_cal_1431"
+
+fn check(cond: bool, what: str) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return world.take_chunk() ?? panic("no flat chunk")
+}
+
+fn builtin_facts() -> (Facts, Registry) {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var b_idx: usize = 0
+    var f_idx: usize = 0
+    var e_idx: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" {
+            b_idx = i
+        }
+        if names[i] == "fluid" {
+            f_idx = i
+        }
+        if names[i] == "entity_type" {
+            e_idx = i
+        }
+        builtin.push(r)
+    }
+    let table = BlockStates.new([1], [1], 1)
+    let facts = Facts.new(builtin[b_idx].copy(), builtin[f_idx].copy(), table)!
+    return (facts, builtin[e_idx].copy())
+}
+
+fn fortress_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var structures = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, false)
+    structures.add(Identifier { namespace: "minecraft", path: String("fortress") }, none)
+    let fmt = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [structures] })!
+    return ChunkContext { format: fmt, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// Fix 1B: `structure_starts_at` synchronously loads `STRUCTURE_STARTS` from disk via
+// `ChunkJobs.read_starts_now` when a referenced start chunk isn't held yet.
+fn test_structure_starts_at_unheld_chunk() {
+    let dir = "{TEST_DIR}/starts"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let region_dir = "{dir}/region"
+    make_dir_all(region_dir.copy())!
+    let start_chunk = ChunkPos { x: 6, z: 0 }
+    let start_key = start_chunk.pack()
+    let wing_chunk = ChunkPos { x: 0, z: 0 }
+
+    // Write `start_chunk` to region storage on disk with a real `minecraft:fortress` start
+    // whose piece bounding box covers `(4, 64, 4)` inside `wing_chunk`.
+    let start_snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:structure_starts\", xPos: 6, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:fortress\": \{id: \"minecraft:fortress\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"NeBCr\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    let start_root = parse_compound(start_snbt)!
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var write_lines = List<Entry>()
+    storage.write([(start_chunk, some(encode_tag(start_root, Compression.Deflate)))], 0, mut write_lines)!
+    storage.close()!
+
+    // Load `wing_chunk` referencing `start_chunk`.
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:fortress\": [L;{start_key}L]\}, starts: \{\}\}\}"
+    let wing_root = parse_compound(wing_snbt)!
+    let ctx = fortress_context()
+    let net = Net.new()!
+    let jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.open(some(jobs), ctx.copy(), none)
+    var lines = List<Entry>()
+    let stored = Stored { sectors: encode_tag(wing_root, Compression.Deflate), length: 4096, external: External.None }
+    let loaded = level.make(wing_chunk, ChunkRead.Stored(stored), mut lines)
+    level.load_now(wing_chunk)
+    check(level.read_chunk(wing_chunk, [], loaded, []), "wing chunk wasn't asked for")
+    // `start_chunk` is NOT held in `columns.rests` or `protos` — `structure_starts_at` must load
+    // it synchronously from disk instead of skipping it.
+    let found = level.structure_starts_at(4, 64, 4)
+    check(found.len() == 1, "expected 1 structure start from unheld start chunk")
+    check(found[0].structure == "minecraft:fortress" and found[0].piece, "expected fortress piece at (4, 64, 4)")
+    level.close_chunks(true)
+    remove_dir_all(dir)!
+    println("ok structure_starts_at_unheld_chunk")
+}
+
+// Fix 2: `Entities.counted()` and `Entities.hidden()` exclude mobs in inaccessible chunks.
+fn test_counted_filters_inaccessible_chunks(f: Facts) {
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    var es = Entities.new()
+    let open_chunk = ChunkPos { x: 0, z: 0 }.pack()
+    let hidden_chunk = ChunkPos { x: 4, z: 0 }.pack()
+    es.set_accessible(open_chunk, true)
+    es.set_accessible(hidden_chunk, false)
+
+    let z_open = Mob.made(lf, mf, ZOMBIE, 1, 10, 100, 4.0, 64.0, 4.0)
+    let z_hidden = Mob.made(lf, mf, ZOMBIE, 1, 11, 101, 68.0, 64.0, 4.0)
+    es.add_mob(z_open)
+    es.add_mob(z_hidden)
+    es.place_kept(-1, 4.0, 64.0, 4.0)
+    es.place_kept(-2, 68.0, 64.0, 4.0)
+
+    let counted = es.counted()
+    check(counted.len() == 1, "expected only the accessible chunk's mob in counted()")
+    check(counted[0].2 == 4.0, "counted() returned wrong mob")
+    check(not es.hidden(-1) and es.hidden(-2), "kept mob hidden check failed")
+
+    // Demoting `open_chunk` immediately excludes its mobs from `counted()` before unload runs.
+    es.set_accessible(open_chunk, false)
+    check(es.counted().is_empty(), "demoted chunk's mob was still counted")
+    check(es.hidden(-1), "demoted chunk's kept mob wasn't hidden")
+    println("ok counted_filters_inaccessible_chunks")
+}
+
+// Fix 3: `Level.isRainingAt` falls back to `quart_sourced` when the zoomed biome quart is in a
+// non-full chunk instead of throwing `Unimplemented`.
+fn test_raining_at_uncached_biome_fallback() {
+    let loaded = load_vanilla()!
+    let _zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let blocks = loaded.registries.builtin[b].copy()
+    let fluids = loaded.registries.builtin[f].copy()
+    let biomes = loaded.registries.synced[bi].copy()
+    let table = block_states(loaded.registries)!
+    let facts = Facts.new(blocks.copy(), fluids.copy(), table.copy())!
+    let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
+    let setup = GenSetup { settings: String("minecraft:overworld"), blocks: blocks, fluids: fluids, biomes: biomes.copy(), table: table.copy(), uncarvable: uncarvable, seed: 42 }
+    let fmt = ChunkFormat.new(loaded.registries)!
+    let ctx = ChunkContext { format: fmt, table: table, min_section: -4, sections: 24, sky_light: true }
+
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.set_env(Env { facts: facts, ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 })
+    var temps = List<f32>()
+    var frozen = List<bool>()
+    var precips = List<bool>()
+    for _ in 0..biomes.entries.len() {
+        temps.push(0.8f32)
+        frozen.push(false)
+        precips.push(true)
+    }
+    level.climate = some(Shared(Temperatures.of(temps, frozen, precips)))
+    level.place = TickPlace { raining: true }
+    level.open(none, ctx, some(setup))
+    // Chunk `(20, 20)` is NOT full; `raining_at` must resolve its biome via `quart_sourced`
+    // instead of throwing `Unimplemented("Reading a biome where its chunk isn't full")`.
+    match level.raining_at(320, 80, 320) {
+        ok(r) => check(r, "expected raining_at to return true for uncached raining biome"),
+        err(thrown) => panic("raining_at threw on non-full chunk: {thrown.message}"),
+    }
+    println("ok raining_at_uncached_biome_fallback")
+}
+
+// Fix 4: `spawn_patrol` does not short-circuit on `place.peaceful` before `mob_rules` and
+// `maker.make`; `maker.make` enforces `EntityType.canSpawn(level)` on Peaceful.
+struct PatrolMockLevel {
+    grass: u32
+    air: u32
+}
+
+impl SpawnLevel for PatrolMockLevel {
+    fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
+        _ = (x, z)
+        return if y == 63 { self.grass } else { self.air }
+    }
+    fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
+        _ = (x, z)
+        return if y == 63 { self.grass } else { self.air }
+    }
+    fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
+        _ = (kind, x, z)
+        return 64
+    }
+    fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, y, z)
+        return 0
+    }
+    fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 {
+        _ = (qx, qy, qz)
+        return 0
+    }
+    fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, y, z)
+        return if sky { 15 } else { 0 }
+    }
+    fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? {
+        _ = (chunk_x, chunk_z)
+        return some(0)
+    }
+    fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> {
+        _ = (x, y, z)
+        return List<StartAt>()
+    }
+}
+
+struct PatrolMockMaker {
+    make_calls: i32 = 0
+    peaceful_reject: bool = true
+    lf: LivingFacts
+    mf: MobFacts
+}
+
+impl MobMaker for PatrolMockMaker {
+    fn make(mut self, type_id: i32, x: f64, y: f64, z: f64) -> Mob? {
+        self.make_calls += 1
+        if self.peaceful_reject {
+            return none
+        }
+        return some(Mob.made(self.lf, self.mf, PILLAGER, u32.wrap(type_id), self.make_calls, 100 + i64(self.make_calls), x, y, z))
+    }
+    fn spawning_at(self, mob: mut Mob, at: SpawnAt) {
+        _ = (mob.species, at.biome)
+    }
+    fn reads_structures(self, mob: Mob) -> bool {
+        _ = mob.species
+        return false
+    }
+    fn unobstructed(self, b: Aabb) -> bool {
+        _ = b.min_x
+        return true
+    }
+    fn no_entity_collision(self, b: Aabb) -> bool {
+        _ = b.min_x
+        return true
+    }
+    fn add(mut self, mob: own Mob) {
+        _ = mob.species
+    }
+}
+
+impl Making for PatrolMockMaker {
+    fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? {
+        _ = (species, x, y, z, biome)
+        return none
+    }
+    fn add_made(mut self, mob: own Mob) {
+        _ = mob.species
+    }
+    fn add_passenger(mut self, mob: own Mob) {
+        _ = mob.species
+    }
+    fn add_effect(mut self, mob: mut Mob, e: ActiveEffect) {
+        _ = (mob.species, e.duration())
+    }
+}
+
+fn test_patrol_member_peaceful_delegated_to_maker(facts: Facts, entity_types: Registry) {
+    let nat = Natural.new(facts.copy())!
+    let pillager = entity_types.id(Identifier { namespace: "minecraft", path: String("pillager") }) ?? panic("no pillager id")
+    let grass = facts.default_state(facts.block_named(String("minecraft:grass_block")) ?? 0)
+    let air = facts.ids.air_state
+    let lvl = PatrolMockLevel { grass: grass, air: air }
+    let place = SpawnPlace {
+        min_y: -64,
+        sea_level: 63,
+        seed: 42,
+        peaceful: true,
+        thundering: false,
+        sky_darken: 0,
+        min_x: -29999984.0,
+        max_x: 29999984.0,
+        min_z: -29999984.0,
+        max_z: 29999984.0,
+        respawn: none,
+        players: [],
+        light_test: IntProvider.Constant(0),
+        block_light_limit: 0,
+        slime_chances: [],
+    }
+    var maker = PatrolMockMaker { peaceful_reject: true, lf: LivingFacts.new(facts), mf: MobFacts.vanilla(1, [0], [0]) }
+    var rng = XoroshiroRandom.new(12345)
+    spawn_patrol(nat, place, lvl, mut maker, pillager, 0, 0, 3, mut rng)
+    // `patrol_member` must reach `maker.make` (not short-circuit on `place.peaceful` before
+    // `mob_rules`), and stop on leader failure when `maker.make` returns `none` (vanilla
+    // `EntityTypes.PILLAGER.create` returning `null` on Peaceful via `notInPeaceful()`).
+    check(maker.make_calls == 1, "expected patrol_member to reach maker.make once for leader on peaceful")
+    println("ok patrol_member_peaceful_delegated_to_maker")
+}
+
+// Fix 6: `Entities.shearables()` includes dying adult sulfur cubes (`!alive()`, `death_time > 0`,
+// `!removed`) with `swallower == true` and `lights == false`, while skipping babies.
+fn test_dying_adult_sulfur_cube_swallows(f: Facts) {
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    var es = Entities.new()
+
+    var adult_dying = Mob.made(lf, mf, SULFUR_CUBE, 1, 20, 200, 1.5, 64.0, 1.5)
+    adult_dying.living.set_health(lf, 0.0f32)
+    adult_dying.living.death_time = 5
+    check(not adult_dying.living.alive(), "adult cube should be dying")
+
+    var baby_dying = Mob.made(lf, mf, SULFUR_CUBE, 1, 21, 201, 1.5, 64.0, 1.5)
+    baby_dying.age = BABY_START_AGE
+    baby_dying.living.set_health(lf, 0.0f32)
+    baby_dying.living.death_time = 5
+    check(baby_dying.baby() and not baby_dying.living.alive(), "baby cube should be dying baby")
+
+    es.add_mob(adult_dying)
+    es.add_mob(baby_dying)
+    let ts = es.shearables()
+    var saw_adult = false
+    for t in ts {
+        if t.id == 20 {
+            saw_adult = true
+            check(t.swallower, "dying adult sulfur cube must have swallower == true")
+            check(not t.lights, "dying adult sulfur cube must have lights == false")
+        }
+        if t.id == 21 {
+            check(not t.swallower, "dying baby sulfur cube must have swallower == false")
+        }
+    }
+    check(saw_adult, "dying adult sulfur cube missing from shearables()")
+    println("ok dying_adult_sulfur_cube_swallows")
+}
+
+pub fn main() {
+    let (f, entity_types) = builtin_facts()
+    test_structure_starts_at_unheld_chunk()
+    test_counted_filters_inaccessible_chunks(f.copy())
+    test_raining_at_uncached_biome_fallback()
+    test_patrol_member_peaceful_delegated_to_maker(f.copy(), entity_types)
+    test_dying_adult_sulfur_cube_swallows(f)
+    println("ok")
+}
