@@ -26,7 +26,7 @@ import std.path
 import std.process.{Command}
 import std.random.{Random}
 import std.time.{Timestamp}
-import rig.runner.bot_slice.{bot_key}
+import rig.runner.bot_slice.{BotSources, bot_key_from, load_bot_sources}
 import rig.runner.inputs.{compiler_stamp}
 import tools.repo.{find_calx, native, root, under}
 
@@ -214,16 +214,16 @@ pub fn runner_text(text: String) -> String {
     return kept.join(String("\n"))
 }
 
-fn add_file(d: mut Digest, rel: String, repo: String) {
+fn push_file(buf: mut List<u8>, rel: String, repo: String) {
     let bytes = match read(path.join(repo, rel.copy())) {
         ok(b) => b,
         err(_) => List<u8>(),
     }
-    d.add_text("file {rel} {bytes.len()}\n")
-    d.add(bytes)
+    buf.extend("file {rel} {bytes.len()}\n".to_bytes())
+    buf.extend(bytes)
 }
 
-fn add_tree(d: mut Digest, rel: String, repo: String) {
+fn push_tree(buf: mut List<u8>, rel: String, repo: String) {
     let at = path.join(repo.copy(), rel.copy())
     let found = match walk(at.copy()) {
         ok(es) => es,
@@ -237,8 +237,38 @@ fn add_tree(d: mut Digest, rel: String, repo: String) {
     }
     files.sort()
     for f in files {
-        add_file(mut d, f, repo.copy())
+        push_file(mut buf, f, repo.copy())
     }
+}
+
+/// The repo-wide inputs to `run_key` loaded once, shared across configurations in a batch so each
+/// configuration hashes only its own prepared folder and scenario slice (CAL-1429).
+pub struct SharedKeyData {
+    pub repo: String
+    pub calx: String
+    pub bot: BotSources
+    pub tail: List<u8>
+}
+
+/// Reads the repo-wide inputs for `run_key_with` once from `repo`.
+pub fn shared_key_data(repo: String) -> SharedKeyData {
+    let calx = find_calx()
+    let bot = load_bot_sources(path.join(repo.copy(), "src/rig/session.calx"))
+    var tail: List<u8> = []
+    tail.extend("calx {compiler_stamp(calx.copy())}\n".to_bytes())
+    // The agent and vanilla.
+    push_tree(mut tail, String("oracle/vanilla-adapter/src"), repo.copy())
+    push_file(mut tail, String("oracle/vanilla-adapter/log4j2.xml"), repo.copy())
+    push_file(mut tail, String("oracle/adapter.calx"), repo.copy())
+    push_file(mut tail, String("oracle/versions.json"), repo.copy())
+    // The runner's code that prepares and records.
+    push_file(mut tail, String("rig/runner/servers.calx"), repo.copy())
+    let runner = match read_text(path.join(repo.copy(), "rig/runner/sessions.calx")) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    tail.extend("runner {runner_text(runner)}\n".to_bytes())
+    return SharedKeyData { repo: repo.copy(), calx: calx, bot: bot, tail: tail }
 }
 
 /// What the cache key reads beside the prepared folder: the vanilla command line, the bot's
@@ -250,15 +280,14 @@ pub struct RunInputs {
     pub scenarios: List<String>
 }
 
-/// The key of a vanilla run with the prepared folder `folder` and `inputs`, in the repository
-/// at `repo`.
-pub fn run_key(folder: String, inputs: RunInputs, repo: String) -> String {
-    let calx = find_calx()
+/// The key of a vanilla run with the prepared folder `folder` and `inputs`, using preloaded
+/// repo-wide `shared` inputs.
+pub fn run_key_with(folder: String, inputs: RunInputs, shared: SharedKeyData) -> String {
     var d = Digest.new(Algorithm.Sha256)
     d.add_text("cal-667 2\n")
     d.add_text("folder {folder_digest(folder)}\n")
     for a in inputs.argv {
-        d.add_text("argv {without_root(a.copy(), repo.copy())}\n")
+        d.add_text("argv {without_root(a.copy(), shared.repo.copy())}\n")
     }
     // The JDK, by its java's file.
     if not inputs.argv.is_empty() {
@@ -275,21 +304,15 @@ pub fn run_key(folder: String, inputs: RunInputs, repo: String) -> String {
     }
     // What the bot does in these scenarios: the part of it they reach, not every module it's built
     // from (CAL-673).
-    d.add_text("bot {bot_key(path.join(repo.copy(), "src/rig/session.calx"), inputs.scenarios.copy(), calx.copy(), [String("build"), String("--release")])}\n")
-    d.add_text("calx {compiler_stamp(calx)}\n")
-    // The agent and vanilla.
-    add_tree(mut d, String("oracle/vanilla-adapter/src"), repo.copy())
-    add_file(mut d, String("oracle/vanilla-adapter/log4j2.xml"), repo.copy())
-    add_file(mut d, String("oracle/adapter.calx"), repo.copy())
-    add_file(mut d, String("oracle/versions.json"), repo.copy())
-    // The runner's code that prepares and records.
-    add_file(mut d, String("rig/runner/servers.calx"), repo.copy())
-    let runner = match read_text(path.join(repo.copy(), "rig/runner/sessions.calx")) {
-        ok(t) => t ?? String(),
-        err(_) => String(),
-    }
-    d.add_text("runner {runner_text(runner)}\n")
+    d.add_text("bot {bot_key_from(shared.bot, inputs.scenarios.copy(), shared.calx.copy(), [String("build"), String("--release")])}\n")
+    d.add(shared.tail)
     return hex(d.finish())
+}
+
+/// The key of a vanilla run with the prepared folder `folder` and `inputs`, in the repository
+/// at `repo`.
+pub fn run_key(folder: String, inputs: RunInputs, repo: String) -> String {
+    return run_key_with(folder, inputs, shared_key_data(repo))
 }
 
 /// The entry of `key` in the cache at `dir`.
@@ -303,27 +326,43 @@ pub fn has(dir: String, key: String) -> bool {
 }
 
 /// Puts the cached vanilla folder of `key` at `folder`, in place of what's there, and marks the
-/// entry used now. Whether it could.
+/// entry used now. Whether it could. Marks the entry used before copying so a concurrent
+/// eviction leaves it alone while it is read, and verifies the copied byte total against `size`
+/// (retrying if a concurrent `store` replaced the entry mid-copy, CAL-1429).
 pub fn restore(dir: String, key: String, folder: String) -> bool {
     let e = entry(dir.copy(), key.copy())
-    if not has(dir, key) {
-        return false
-    }
-    if exists(folder.copy()) {
-        match remove_dir_all(folder.copy()) {
-            ok => {},
-            err(_) => return false,
-        }
-    }
-    match copy_dir_all(path.join(e.copy(), FOLDER), folder.copy()) {
-        ok => {},
-        err(_) => {
-            remove_quietly(folder)
+    for _ in 0..4 {
+        if not has(dir.copy(), key.copy()) {
             return false
-        },
+        }
+        mark_used(e.copy())
+        let expected: u64? = match read_text(path.join(e.copy(), SIZE)) {
+            ok(t) => u64.parse((t ?? String()).trim()),
+            err(_) => none,
+        }
+        if exists(folder.copy()) {
+            match remove_dir_all(folder.copy()) {
+                ok => {},
+                err(_) => return false,
+            }
+        }
+        let copied = match copy_dir_all(path.join(e.copy(), FOLDER), folder.copy()) {
+            ok => true,
+            err(_) => false,
+        }
+        if copied {
+            let whole_size = match expected {
+                some(want) => tree_size(folder.copy()) == want,
+                none => true,
+            }
+            if whole_size and is_file(path.join(e.copy(), WHOLE)) {
+                mark_used(e)
+                return true
+            }
+        }
+        remove_quietly(folder.copy())
     }
-    mark_used(e)
-    return true
+    return false
 }
 
 fn mark_used(e: String) {
@@ -357,14 +396,15 @@ pub fn tree_size(dir: String) -> u64 {
 }
 
 /// Keeps a copy of the vanilla folder `folder` as `key`'s entry, replacing one there: copied
-/// aside first and moved into place whole, so a run beside this one never finds half of it.
+/// aside first and moved into place whole, moving any existing entry aside before deleting it so
+/// a run beside this one never sees a half-deleted directory (CAL-1429).
 pub fn store(dir: String, key: String, folder: String) {
     match make_dir_all(dir.copy()) {
         ok => {},
         err(_) => return,
     }
     var r = Random.system()
-    let aside = path.join(dir.copy(), ".{key}-{r.next_u32()}")
+    let aside = path.join(dir.copy(), ".{key}-{r.next_u32():08x}{r.next_u32():08x}")
     match copy_dir_all(folder.copy(), path.join(aside.copy(), FOLDER)) {
         ok => {},
         err(_) => {
@@ -382,15 +422,24 @@ pub fn store(dir: String, key: String, folder: String) {
         ok => {},
         err(_) => {},
     }
-    let e = entry(dir, key)
-    if exists(e.copy()) {
-        remove_quietly(e.copy())
+    let e = entry(dir.copy(), key.copy())
+    match rename(aside.copy(), e.copy()) {
+        ok => return,
+        err(_) => {},
+    }
+    let old = path.join(dir, ".old-{key}-{r.next_u32():08x}{r.next_u32():08x}")
+    match rename(e.copy(), old.copy()) {
+        ok => {},
+        err(_) => {},
     }
     match rename(aside.copy(), e) {
         ok => {},
         err(_) => {
             remove_quietly(aside)
         },
+    }
+    if exists(old.copy()) {
+        remove_quietly(old)
     }
 }
 
@@ -417,7 +466,8 @@ pub fn entries(dir: String) -> List<Entry> {
         let used_at = path.join(e.copy(), USED)
         let used_ms = match metadata(if is_file(used_at.copy()) { used_at } else { e.copy() }) {
             ok(m) => m.modified.unix_ms,
-            err(_) => 0,
+            // Entry vanished or was renamed concurrently; skip it rather than marking it epoch 0.
+            err(_) => continue,
         }
         let size = match read_text(path.join(e.copy(), SIZE)) {
             ok(t) => u64.parse((t ?? String()).trim()) ?? tree_size(e.copy()),
@@ -451,20 +501,26 @@ pub fn to_evict(all: List<Entry>, cap: u64, now_ms: i64, keep_ms: i64) -> List<S
     return out
 }
 
-/// Removes what `to_evict` says, and gives how many bytes went.
+/// Removes what `to_evict` says, moving each aside first so concurrent readers never see a
+/// half-deleted directory, and gives how many bytes went (CAL-1429).
 pub fn evict(dir: String, cap: u64) -> u64 {
     let all = entries(dir.copy())
     let now = unsafe { Timestamp.now() }.unix_ms
     var freed = 0u64
     let gone = to_evict(all.copy(), cap, now, KEEP_MS)
+    var r = Random.system()
     for name in gone {
-        for e in all {
-            if e.name == name {
-                freed += e.size
-            }
-        }
-        match remove_dir_all(path.join(dir.copy(), name)) {
-            ok => {},
+        let target = path.join(dir.copy(), name.copy())
+        let aside = path.join(dir.copy(), ".evict-{r.next_u32():08x}{r.next_u32():08x}")
+        match rename(target, aside.copy()) {
+            ok => {
+                for e in all {
+                    if e.name == name {
+                        freed += e.size
+                    }
+                }
+                remove_quietly(aside)
+            },
             err(_) => {},
         }
     }

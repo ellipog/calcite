@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.RegistryFriendlyByteBuf;
@@ -193,7 +194,7 @@ public final class PacketCheck {
     }
 
     // Each state's codec, bound once.
-    private static final Map<Integer, StreamCodec<ByteBuf, Packet<?>>> CODECS = new TreeMap<>();
+    private static final Map<Integer, StreamCodec<ByteBuf, Packet<?>>> CODECS = new ConcurrentHashMap<>();
 
     static StreamCodec<ByteBuf, Packet<?>> codecOf(int state) {
         return CODECS.computeIfAbsent(state, PacketCheck::bind);

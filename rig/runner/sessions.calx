@@ -45,14 +45,14 @@ module rig.runner.sessions
 // that scenario's own, `fuzz_config`, in a folder of its own (CAL-530; rig/runner/fuzz.calx).
 
 import std.cli.{cli}
-import std.fs.{Kind, append_text, copy, exists, glob, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, walk}
+import std.fs.{Kind, absolute, append_text, copy, exists, glob, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, walk, write_text}
 import std.json
 import std.json.{Json}
 import std.nbt.{NbtFile, Tag, parse_snbt}
 import std.nbt.region.{RegionFile, region_file_name, region_of}
 import std.path
-import std.env
-import std.process.{Command, Stdio, current_exe, exit}
+import std.process.{Command, exit}
+import std.random.{Random}
 import std.text.python.{repr_str}
 import std.thread.{Task}
 import std.time.{Instant}
@@ -63,9 +63,9 @@ import rig.runner.roundtrip
 import rig.runner.savediff
 import rig.runner.session_configs.{Config, FORTRESS_WORLD, PLACED_WORLD, PLAIN_WORLD, SCENARIOS, configs, fuzz_config, is_fuzz}
 import rig.runner.sessiondiff
-import rig.runner.servers.{BOT, DATA_VERSION, MATE, PAUSE, RESEED, Server, adapter, adapter_argv, adapter_cwd, base_props, build, free_port, merged, offline_uuid, players_json, properties, put, sessions_dir, set, vanilla_argv_traced}
+import rig.runner.servers.{BOT, DATA_VERSION, MATE, PAUSE, RESEED, Server, adapter, adapter_argv, adapter_cwd, base_props, free_port, free_ports, merged, offline_uuid, players_json, properties, put, sessions_dir, set, try_build, vanilla_argv_traced}
 import rig.runner.tapediff
-import rig.runner.vanilla_cache.{RunInputs, cache_dir, cap_bytes, evict, restore, run_key, store, unsettled, varies}
+import rig.runner.vanilla_cache.{RunInputs, SharedKeyData, cache_dir, cap_bytes, evict, restore, run_key_with, shared_key_data, store, unsettled, varies}
 import tools.pyjson
 import tools.pynbt.{cut, elements, py_str_or_none, same_or_none}
 import tools.repo
@@ -540,7 +540,15 @@ pub fn bot_argv(bot: String, c: Config, port: i64, scenario: String, folder: Str
 /// Records `config`'s scenarios on one side: its server started in a fresh folder, set up and
 /// paused, the bot run once for each, and the server stopped.
 pub fn record(config: String, c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>) {
-    if let err(message) = prepared(config, c, side, argv, bot, scenarios, 0).record() {
+    var out: List<String> = []
+    let failed: String? = match prepared(config, c, side, argv, bot, scenarios, free_port()).record(mut out) {
+        ok => none,
+        err(message) => some(message),
+    }
+    for line in out {
+        println(line)
+    }
+    if let message = failed {
         die(message)
     }
 }
@@ -556,13 +564,9 @@ struct Side {
     port: i64
 }
 
-/// `config`'s `side`, its folder prepared for a server on a free port other than `taken`.
-fn prepared(config: String, c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>, taken: i64) -> Side {
+/// `config`'s `side`, its folder prepared for a server on `port`.
+fn prepared(config: String, c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>, port: i64) -> Side {
     let folder = session(config, side)
-    var port = free_port()
-    while port == taken {
-        port = free_port()
-    }
     prepare(folder.copy(), c.copy(), port, side == "vanilla")
     return Side { c: c.copy(), side: String(side), argv: argv.copy(), bot: bot.copy(), scenarios: scenarios.copy(), folder: folder, port: port }
 }
@@ -571,9 +575,9 @@ impl Side {
     /// Records its scenarios: its server started, set up and paused, the bot run once for each,
     /// and the server stopped. Fails with what went wrong, the server stopped then too, so the
     /// runner can stop the other side's before it stops.
-    fn record(own self) ! String {
+    fn record(own self, out: mut List<String>) ! String {
         var server = try Server.try_start(self.argv.copy(), self.folder.copy(), self.side.copy())
-        let failed: String? = match self.scenarios_on(mut server) {
+        let failed: String? = match self.scenarios_on(mut server, mut out) {
             ok => none,
             err(message) => some(message),
         }
@@ -581,14 +585,14 @@ impl Side {
         // A Calcite whose gate gave up waiting for its chunk work said so in its log: from then
         // its chunks came to tick by the machine's load (CAL-1346).
         if self.side == "calcite" and unsettled(self.folder.copy()) {
-            println("  calcite: its chunk work didn't settle in the gate's cap, so its ticks went by the machine's load")
+            out.push(String("  calcite: its chunk work didn't settle in the gate's cap, so its ticks went by the machine's load"))
         }
         if let message = failed {
             fail message
         }
     }
 
-    fn scenarios_on(self, server: mut Server) ! String {
+    fn scenarios_on(self, server: mut Server, out: mut List<String>) ! String {
         let began = unsafe { Instant.now() }
         var at = try server.until(String("Done ("), 0, 180)
         if self.side == "vanilla" {
@@ -602,14 +606,14 @@ impl Side {
             }
         }
         at = try server.until("Server empty for {PAUSE} seconds, pausing", at, 180)
-        println("  {self.side}: up in {unsafe { Instant.now() }.secs_since(began):.1}s on port {self.port}, paused")
+        out.push("  {self.side}: up in {unsafe { Instant.now() }.secs_since(began):.1}s on port {self.port}, paused")
         for scenario in self.scenarios {
             let got = try server.try_beside(bot_argv(self.bot.copy(), self.c.copy(), self.port, scenario.copy(), self.folder.copy()), BOT_SECONDS)
             if got.code != some(0i32) {
                 let why = if got.timed_out { " (it ran out of time)" } else { "" }
                 fail "sessions: the bot failed {scenario} against {self.side}{why}:\n{got.stdout}{got.stderr}"
             }
-            println("  {self.side}: {scenario}: {got.stdout.trim()}")
+            out.push("  {self.side}: {scenario}: {got.stdout.trim()}")
             // A bot that timed out with steps still to come is noted in the folder, so vanilla's
             // recording, cut by the wall clock, isn't kept in the cache (CAL-1225).
             if got.stdout.contains(BOT_TIMED_OUT) {
@@ -636,20 +640,28 @@ impl Side {
     }
 }
 
+/// Output and status of recording one side on a worker thread (CAL-670, CAL-1429).
+struct SideResult {
+    lines: List<String>
+    error: String?
+}
+
 /// Vanilla's side recorded on a thread of its own while the runner records Calcite's, what went
 /// wrong sent back once it's done (CAL-670).
 struct SideTask {
     side: Side
-    done: Sender<String?>
+    done: Sender<SideResult>
 }
 
 impl Task for SideTask {
     fn run(own self) {
         var done = self.done
-        match self.side.record() {
-            ok => done.send(none),
-            err(message) => done.send(some(message)),
+        var lines: List<String> = []
+        let error: String? = match self.side.record(mut lines) {
+            ok => none,
+            err(message) => some(message),
         }
+        done.send(SideResult { lines: lines, error: error })
     }
 }
 
@@ -661,8 +673,8 @@ const FROM_CACHE: str = "recorded before, from the cache"
 /// cache under, none where vanilla's runs of it vary; or none at all where the cache had a
 /// recording made from all the same inputs, now in the folder (CAL-667). `fresh` gives the side
 /// whatever the cache has.
-fn vanilla_side(config: String, c: Config, argv: List<String>, bot: String, scenarios: List<String>, fresh: bool) -> (Side, String?)? {
-    let side = prepared(config.copy(), c.copy(), "vanilla", argv.copy(), bot, scenarios.copy(), 0)
+fn vanilla_side(config: String, c: Config, argv: List<String>, bot: String, scenarios: List<String>, fresh: bool, port: i64, key_data: SharedKeyData, out: mut List<String>) -> (Side, String?)? {
+    let side = prepared(config.copy(), c.copy(), "vanilla", argv.copy(), bot, scenarios.copy(), port)
     if varies(config) {
         return some((side, none))
     }
@@ -675,34 +687,64 @@ fn vanilla_side(config: String, c: Config, argv: List<String>, bot: String, scen
         commands.push("{command} => {reply}")
     }
     let inputs = RunInputs { argv: argv.copy(), bot_args: bot_args, commands: commands, scenarios: scenarios.copy() }
-    let key = run_key(side.folder.copy(), inputs, repo.root())
+    let key = run_key_with(side.folder.copy(), inputs, key_data)
     if not fresh and restore(cache_dir(), key.copy(), side.folder.copy()) {
-        println("  vanilla: {FROM_CACHE} {key[..12]}")
+        out.push("  vanilla: {FROM_CACHE} {key[..12]}")
         return none
     }
     return some((side, some(key)))
 }
 
 /// Keeps vanilla's new recording in `folder` in the cache under `key`, where it has one, and
-/// evicts the least recently used past the cache's cap (CAL-667). A recording whose chunk work
-/// didn't settle in the agent's cap is said so and not kept: its ticks went by the load the
-/// machine had then, and every later run from the same inputs would be held to them (CAL-1028).
-fn keep_vanilla(key: String?, folder: String) {
+/// optionally evicts the least recently used past the cache's cap (CAL-667). Returns whether an
+/// entry was stored. A recording whose chunk work didn't settle in the agent's cap is said so and
+/// not kept: its ticks went by the load the machine had then, and every later run from the same
+/// inputs would be held to them (CAL-1028).
+fn keep_vanilla(key: String?, folder: String, evict_now: bool, out: mut List<String>) -> bool {
     if unsettled(folder.copy()) {
-        println("  vanilla: its chunk work didn't settle in the agent's cap, so its ticks went by the machine's load; not kept in the cache")
-        return
+        out.push(String("  vanilla: its chunk work didn't settle in the agent's cap, so its ticks went by the machine's load; not kept in the cache"))
+        return false
     }
     // A bot that timed out before its last step stopped where the wall clock had it, so its
     // recording isn't kept for later runs to be held to (CAL-1225).
     if is_file(path.join(folder.copy(), TIMED_OUT_FILE)) {
-        println("  vanilla: its bot timed out before its last step, so what it recorded went by the wall clock; not kept in the cache")
-        return
+        out.push(String("  vanilla: its bot timed out before its last step, so what it recorded went by the wall clock; not kept in the cache"))
+        return false
     }
     if let k = key {
         let dir = cache_dir()
         store(dir.copy(), k.copy(), folder)
-        _ = evict(dir, cap_bytes())
+        if evict_now {
+            _ = evict(dir, cap_bytes())
+        }
+        return true
     }
+    return false
+}
+
+/// Summary of recording a configuration's sides (CAL-1429).
+struct RecordSummary {
+    used_cache: bool
+    stored_vanilla: bool
+    vanilla_lines: List<String>
+    calcite_lines: List<String>
+    error: String?
+}
+
+/// Records only `config`'s vanilla side fresh (for a per-config retry after a cached diff),
+/// keeping Calcite's already-recorded folder intact (CAL-1429).
+fn record_vanilla_only(config: String, c: Config, vanilla_argv: List<String>, bot: String, scenarios: List<String>, v_port: i64, key_data: SharedKeyData, prev_calcite_lines: List<String>) -> RecordSummary {
+    var v_lines: List<String> = []
+    let planned = vanilla_side(config, c, vanilla_argv, bot, scenarios, true, v_port, key_data, mut v_lines)
+    let (vanilla, key) = planned else {
+        return RecordSummary { used_cache: true, stored_vanilla: false, vanilla_lines: v_lines, calcite_lines: prev_calcite_lines.copy(), error: none }
+    }
+    let folder = vanilla.folder.copy()
+    if let err(message) = vanilla.record(mut v_lines) {
+        return RecordSummary { used_cache: false, stored_vanilla: false, vanilla_lines: v_lines, calcite_lines: prev_calcite_lines.copy(), error: some(message) }
+    }
+    let stored = keep_vanilla(key, folder, false, mut v_lines)
+    return RecordSummary { used_cache: false, stored_vanilla: stored, vanilla_lines: v_lines, calcite_lines: prev_calcite_lines.copy(), error: none }
 }
 
 /// Records `config`'s vanilla side, from the cache where it can be, and then Calcite's; or both at
@@ -711,43 +753,59 @@ fn keep_vanilla(key: String?, folder: String) {
 /// depends on the other's. Configurations whose vanilla runs vary go one side at a time, as
 /// they're recorded with the most room. A side that fails stops its own server, and the runner
 /// waits for the other side to end before it stops.
-fn record_sides(config: String, c: Config, vanilla_argv: List<String>, calcite_argv: List<String>, bot: String, scenarios: List<String>, fresh: bool, at_once: bool) {
-    let planned = vanilla_side(config.copy(), c.copy(), vanilla_argv, bot.copy(), scenarios.copy(), fresh)
+fn record_sides(config: String, c: Config, vanilla_argv: List<String>, calcite_argv: List<String>, bot: String, scenarios: List<String>, fresh: bool, at_once: bool, v_port: i64, c_port: i64, key_data: SharedKeyData) -> RecordSummary {
+    var v_lines: List<String> = []
+    var c_lines: List<String> = []
+    let planned = vanilla_side(config.copy(), c.copy(), vanilla_argv, bot.copy(), scenarios.copy(), fresh, v_port, key_data, mut v_lines)
     let (vanilla, key) = planned else {
-        record(config, c, "calcite", calcite_argv, bot, scenarios)
-        return
+        let calcite = prepared(config, c, "calcite", calcite_argv, bot, scenarios, c_port)
+        let err_msg: String? = match calcite.record(mut c_lines) {
+            ok => none,
+            err(message) => some(message),
+        }
+        return RecordSummary { used_cache: true, stored_vanilla: false, vanilla_lines: v_lines, calcite_lines: c_lines, error: err_msg }
     }
     if not at_once or varies(config.copy()) {
         let folder = vanilla.folder.copy()
-        if let err(message) = vanilla.record() {
-            die(message)
+        if let err(message) = vanilla.record(mut v_lines) {
+            return RecordSummary { used_cache: false, stored_vanilla: false, vanilla_lines: v_lines, calcite_lines: c_lines, error: some(message) }
         }
-        keep_vanilla(key, folder)
-        record(config, c, "calcite", calcite_argv, bot, scenarios)
-        return
+        let stored = keep_vanilla(key, folder, false, mut v_lines)
+        let calcite = prepared(config, c, "calcite", calcite_argv, bot, scenarios, c_port)
+        let err_msg: String? = match calcite.record(mut c_lines) {
+            ok => none,
+            err(message) => some(message),
+        }
+        return RecordSummary { used_cache: false, stored_vanilla: stored, vanilla_lines: v_lines, calcite_lines: c_lines, error: err_msg }
     }
-    let calcite = prepared(config, c, "calcite", calcite_argv, bot, scenarios, vanilla.port)
+    let calcite = prepared(config, c, "calcite", calcite_argv, bot, scenarios, c_port)
     let folder = vanilla.folder.copy()
-    var done = Receiver<String?>()
+    var done = Receiver<SideResult>()
     let thread = unsafe { Thread.spawn(SideTask { side: vanilla, done: done.sender() }) }
-    let calcite_failed: String? = match calcite.record() {
+    let calcite_failed: String? = match calcite.record(mut c_lines) {
         ok => none,
         err(message) => some(message),
     }
     let vanilla_ran = done.wait()
     thread.join()
+    var stored = false
     var failed: List<String> = []
     match vanilla_ran {
-        some(none) => keep_vanilla(key, folder),
-        some(some(message)) => failed.push(message),
+        some(res) => {
+            v_lines.extend(res.lines)
+            if let message = res.error {
+                failed.push(message.copy())
+            } else {
+                stored = keep_vanilla(key, folder, false, mut v_lines)
+            }
+        }
         none => failed.push(String("sessions: vanilla's side ended without saying how")),
     }
     if let message = calcite_failed {
         failed.push(message)
     }
-    if not failed.is_empty() {
-        die(failed.join(String("\n")))
-    }
+    let err_msg: String? = if failed.is_empty() { none } else { some(failed.join(String("\n"))) }
+    return RecordSummary { used_cache: false, stored_vanilla: stored, vanilla_lines: v_lines, calcite_lines: c_lines, error: err_msg }
 }
 
 // ---- Tags compared with their kinds ----
@@ -944,12 +1002,12 @@ pub fn near_durations(x: Tag, y: Tag) -> Tag {
 /// Whether both servers saved the bot's PLAYER_KEYS and the configuration's own keys the same,
 /// or the player `name`'s, printing what differs. Effects' durations are taken as the same within
 /// EFFECT_TICKS (CAL-591).
-fn compare_saved(config: String, c: Config, name: str) -> bool {
+fn compare_saved(config: String, c: Config, name: str, out: mut List<String>) -> bool {
     var saved: List<Tag> = []
     for side in ["vanilla", "calcite"] {
         let file = path.join(world_of(config.copy(), side), "players/data/{offline_uuid(String(name))}.dat")
         if not is_file(file.copy()) {
-            println("saved player   differs  [{config}] {side} saved no data for {name}")
+            out.push("saved player   differs  [{config}] {side} saved no data for {name}")
             return false
         }
         saved.push(read_nbt(file))
@@ -983,9 +1041,9 @@ fn compare_saved(config: String, c: Config, name: str) -> bool {
         }
     }
     let state = if differ.is_empty() { "PASS" } else { "differs" }
-    println("saved player   {state}    {keys.len() - differ.len()} match, {differ.len()} differ{who(name)}")
+    out.push("saved player   {state}    {keys.len() - differ.len()} match, {differ.len()} differ{who(name)}")
     for k in differ {
-        println("  [{config}] {k}:\n      vanilla: {py_str_or_none(saved[0].get(k.copy()))}\n      calcite: {py_str_or_none(saved[1].get(k.copy()))}")
+        out.push("  [{config}] {k}:\n      vanilla: {py_str_or_none(saved[0].get(k.copy()))}\n      calcite: {py_str_or_none(saved[1].get(k.copy()))}")
     }
     return differ.is_empty()
 }
@@ -1129,12 +1187,12 @@ fn members(v: Json) -> LinkedMap<String, Json> {
 /// started, each with its criteria obtained, in their `HashMap`'s order, and whether it's done,
 /// printing what differs; then its recipe book and statistics. A server that saved none, as when
 /// the bot never left, says so.
-fn compare_progress(config: String, name: str) -> bool {
+fn compare_progress(config: String, name: str, out: mut List<String>) -> bool {
     var saved: List<Json> = []
     for side in ["vanilla", "calcite"] {
         let file = path.join(world_of(config.copy(), side), "players/advancements/{offline_uuid(String(name))}.json")
         if not is_file(file.copy()) {
-            println("saved progress differs  [{config}] {side} saved no advancements for {name}")
+            out.push("saved progress differs  [{config}] {side} saved no advancements for {name}")
             return false
         }
         saved.push(json_of(file))
@@ -1169,9 +1227,9 @@ fn compare_progress(config: String, name: str) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved progress {state}    {count} advancements{who(name)}")
+    out.push("saved progress {state}    {count} advancements{who(name)}")
     if clocked {
-        println("  [{config}] the order differs only where the wall clock's seconds order them")
+        out.push("  [{config}] the order differs only where the wall clock's seconds order them")
     }
     if not same {
         for (k, v) in vanilla {
@@ -1182,20 +1240,20 @@ fn compare_progress(config: String, name: str) -> bool {
             }
             if differs {
                 let theirs = if let x = c { kept_repr(x.copy(), true) } else { String("None") }
-                println("  [{config}] {k}:\n      vanilla: {kept_repr(v.copy(), true)}\n      calcite: {theirs}")
+                out.push("  [{config}] {k}:\n      vanilla: {kept_repr(v.copy(), true)}\n      calcite: {theirs}")
             }
         }
         for k in ck {
             if member_of(vanilla.copy(), k.copy()) == none {
-                println("  [{config}] {k}: only Calcite saved it")
+                out.push("  [{config}] {k}: only Calcite saved it")
             }
         }
         if vk != ck {
-            println("  [{config}] the order differs")
+            out.push("  [{config}] the order differs")
         }
     }
-    let book = compare_book(config.copy(), name)
-    let stats = compare_stats(config.copy(), name)
+    let book = compare_book(config.copy(), name, mut out)
+    let stats = compare_stats(config.copy(), name, mut out)
     return book and stats and same
 }
 
@@ -1241,12 +1299,12 @@ fn same_set(a: List<String>, b: List<String>) -> bool {
 /// order, as vanilla groups them in a `HashMap` keyed by identity, in another order each run. The
 /// time stats, `TIMED_STATS`, need only be saved by both; where their counts differ it's told. A
 /// server that saved none says so.
-fn compare_stats(config: String, name: str) -> bool {
+fn compare_stats(config: String, name: str, out: mut List<String>) -> bool {
     var saved: List<Json> = []
     for side in ["vanilla", "calcite"] {
         let file = path.join(world_of(config.copy(), side), "players/stats/{offline_uuid(String(name))}.json")
         if not is_file(file.copy()) {
-            println("saved stats    differs  [{config}] {side} saved no statistics for {name}")
+            out.push("saved stats    differs  [{config}] {side} saved no statistics for {name}")
             return false
         }
         saved.push(json_of(file))
@@ -1275,7 +1333,7 @@ fn compare_stats(config: String, name: str) -> bool {
         count += v.len()
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved stats    {state}    {count} stats{who(name)}")
+    out.push("saved stats    {state}    {count} stats{who(name)}")
     for kind in kinds {
         let a = members(member_of(vs.copy(), kind.copy()) ?? Json.Null)
         let b = members(member_of(cs.copy(), kind.copy()) ?? Json.Null)
@@ -1284,15 +1342,15 @@ fn compare_stats(config: String, name: str) -> bool {
             let y = member_of(b.copy(), k.copy())
             if not json_same_or_none(x.copy(), y.copy()) {
                 let late = if timed(kind.copy(), k.copy()) and x != none and y != none { " (timing)" } else { "" }
-                println("  [{config}] {kind} {k}: vanilla {json_str(x)}, calcite {json_str(y)}{late}")
+                out.push("  [{config}] {kind} {k}: vanilla {json_str(x)}, calcite {json_str(y)}{late}")
             }
         }
         if same_set(keys_of(a.copy()), keys_of(b.copy())) and keys_of(a.copy()) != keys_of(b.copy()) {
-            println("  [{config}] {kind}: the order differs")
+            out.push("  [{config}] {kind}: the order differs")
         }
     }
     if not json_same_or_none(vd.copy(), cd.copy()) {
-        println("  [{config}] DataVersion: vanilla {json_str(vd)}, calcite {json_str(cd)}")
+        out.push("  [{config}] DataVersion: vanilla {json_str(vd)}, calcite {json_str(cd)}")
     }
     return same
 }
@@ -1328,12 +1386,12 @@ fn book_kept(t: Tag?) -> Tag? {
 /// Whether both servers saved the player `name`'s recipe book the same, their data's
 /// `recipeBook` (CAL-164): its tabs' settings, and the recipes known and highlighted, each list
 /// sorted, as vanilla's come from sets hashed by identity, in another order each run.
-fn compare_book(config: String, name: str) -> bool {
+fn compare_book(config: String, name: str, out: mut List<String>) -> bool {
     var books: List<Tag?> = []
     for side in ["vanilla", "calcite"] {
         let file = path.join(world_of(config.copy(), side), "players/data/{offline_uuid(String(name))}.dat")
         if not is_file(file.copy()) {
-            println("saved book     differs  [{config}] {side} saved no data for {name}")
+            out.push("saved book     differs  [{config}] {side} saved no data for {name}")
             return false
         }
         books.push(book_kept(read_nbt(file).get(String("recipeBook"))))
@@ -1346,9 +1404,9 @@ fn compare_book(config: String, name: str) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved book     {state}    {known} recipes known")
+    out.push("saved book     {state}    {known} recipes known")
     if not same {
-        println("  [{config}] recipeBook:\n      vanilla: {py_str_or_none(books[0].copy())}\n      calcite: {py_str_or_none(books[1].copy())}")
+        out.push("  [{config}] recipeBook:\n      vanilla: {py_str_or_none(books[0].copy())}\n      calcite: {py_str_or_none(books[1].copy())}")
     }
     return same
 }
@@ -1368,7 +1426,7 @@ fn scoreboard_kept(root: Tag) -> Tag {
 /// Whether both servers saved the scoreboard the same (CAL-164), `data/minecraft/scoreboard.dat`,
 /// which a new world's is too, empty: its objectives, scores, display slots and teams, each in its
 /// map's order but the scores, printing what differs.
-fn compare_scoreboard(config: String) -> bool {
+fn compare_scoreboard(config: String, out: mut List<String>) -> bool {
     var roots: List<Tag?> = []
     for side in ["vanilla", "calcite"] {
         let file = path.join(world_of(config.copy(), side), "data/minecraft/scoreboard.dat")
@@ -1396,11 +1454,11 @@ fn compare_scoreboard(config: String) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved scores   {state}    {scores} scores")
+    out.push("saved scores   {state}    {scores} scores")
     if not same {
         if roots[0] == none or roots[1] == none {
             let only = if roots[0] == none { "Calcite" } else { "vanilla" }
-            println("  [{config}] only {only} saved a scoreboard")
+            out.push("  [{config}] only {only} saved a scoreboard")
         } else {
             let a = kept_data[0].copy() ?? Tag.End
             let b = kept_data[1].copy() ?? Tag.End
@@ -1418,11 +1476,11 @@ fn compare_scoreboard(config: String) -> bool {
             sorted.sort()
             for k in sorted {
                 if not same_kind_or_none(a.get(k.copy()), b.get(k.copy()), false) {
-                    println("  [{config}] {k}:\n      vanilla: {snbt_or_none(a.get(k.copy()))}\n      calcite: {snbt_or_none(b.get(k.copy()))}")
+                    out.push("  [{config}] {k}:\n      vanilla: {snbt_or_none(a.get(k.copy()))}\n      calcite: {snbt_or_none(b.get(k.copy()))}")
                 }
             }
             if not same_or_none(vd.copy(), cd.copy()) {
-                println("  [{config}] DataVersion: vanilla {py_str_or_none(vd)}, calcite {py_str_or_none(cd)}")
+                out.push("  [{config}] DataVersion: vanilla {py_str_or_none(vd)}, calcite {py_str_or_none(cd)}")
             }
         }
     }
@@ -1760,7 +1818,7 @@ fn storage_kept(world: String) -> LinkedMap<String, Tag> {
 /// Whether both servers saved command storage the same (CAL-165), each namespace's compounds
 /// with their keys in the order written, which is that of the maps `CompoundTag.copy` makes,
 /// printing what differs. Nothing's printed where neither saved any.
-fn compare_storage(config: String) -> bool {
+fn compare_storage(config: String, out: mut List<String>) -> bool {
     let v = storage_kept(world_of(config.copy(), "vanilla"))
     let c = storage_kept(world_of(config.copy(), "calcite"))
     if v.len() == 0 and c.len() == 0 {
@@ -1785,11 +1843,11 @@ fn compare_storage(config: String) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved storage  {state}    {v.len()} namespaces")
+    out.push("saved storage  {state}    {v.len()} namespaces")
     if not same {
         for ns in sorted {
             if not same_kind_or_none(tag_member(v.copy(), ns.copy()), tag_member(c.copy(), ns.copy()), true) {
-                println("  [{config}] {ns}:\n      vanilla: {snbt_or_none(tag_member(v.copy(), ns.copy()))}\n      calcite: {snbt_or_none(tag_member(c.copy(), ns.copy()))}")
+                out.push("  [{config}] {ns}:\n      vanilla: {snbt_or_none(tag_member(v.copy(), ns.copy()))}\n      calcite: {snbt_or_none(tag_member(c.copy(), ns.copy()))}")
             }
         }
     }
@@ -1808,7 +1866,7 @@ fn saved_root(world: String, rel: str) -> Tag? {
 /// Whether both servers saved the functions `schedule` has waiting the same (D569),
 /// `data/minecraft/scheduled_events.dat`, its root with its keys in the order written, printing
 /// what differs. Nothing's printed where neither saved any.
-fn compare_scheduled(config: String) -> bool {
+fn compare_scheduled(config: String, out: mut List<String>) -> bool {
     let rel = "data/minecraft/scheduled_events.dat"
     let v = saved_root(world_of(config.copy(), "vanilla"), rel)
     let c = saved_root(world_of(config.copy(), "calcite"), rel)
@@ -1821,9 +1879,9 @@ fn compare_scheduled(config: String) -> bool {
         events = compound(x.get(String("data"))).get(String("events")).map(|e| e.len()) ?? 0
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved schedule {state}    {events} events")
+    out.push("saved schedule {state}    {events} events")
     if not same {
-        println("  [{config}] scheduled_events:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
+        out.push("  [{config}] scheduled_events:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
     }
     return same
 }
@@ -1873,7 +1931,7 @@ fn boss_bars_kept(world: String) -> Tag? {
 
 /// Whether both servers saved the boss bars the same (D606), printing what differs. Nothing's
 /// printed where neither saved any.
-fn compare_boss_bars(config: String) -> bool {
+fn compare_boss_bars(config: String, out: mut List<String>) -> bool {
     let v = boss_bars_kept(world_of(config.copy(), "vanilla"))
     let c = boss_bars_kept(world_of(config.copy(), "calcite"))
     if v == none and c == none {
@@ -1885,9 +1943,9 @@ fn compare_boss_bars(config: String) -> bool {
         bars = compound(x.get(String("data"))).len()
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved bars     {state}    {bars} bars")
+    out.push("saved bars     {state}    {bars} bars")
     if not same {
-        println("  [{config}] custom_boss_events:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
+        out.push("  [{config}] custom_boss_events:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
     }
     return same
 }
@@ -1955,7 +2013,7 @@ fn colors_differing(a: Tag?, b: Tag?) -> usize {
 /// Whether both servers saved the same maps (CAL-167), each with its keys in the order written,
 /// printing what differs: a map's data without its colors, and how many of those differ.
 /// Nothing's printed where neither saved any.
-fn compare_maps(config: String) -> bool {
+fn compare_maps(config: String, out: mut List<String>) -> bool {
     let v = maps_kept(world_of(config.copy(), "vanilla"))
     let c = maps_kept(world_of(config.copy(), "calcite"))
     if v.len() == 0 and c.len() == 0 {
@@ -1980,13 +2038,13 @@ fn compare_maps(config: String) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved maps     {state}    {v.len()} files")
+    out.push("saved maps     {state}    {v.len()} files")
     if not same {
         for name in sorted {
             let a = tag_member(v.copy(), name.copy())
             let b = tag_member(c.copy(), name.copy())
             if not same_kind_or_none(a.copy(), b.copy(), true) {
-                println("  [{config}] {name}: {colors_differing(a.copy(), b.copy())} colors differ\n      vanilla: {snbt_or_none(without_colors(a))}\n      calcite: {snbt_or_none(without_colors(b))}")
+                out.push("  [{config}] {name}: {colors_differing(a.copy(), b.copy())} colors differ\n      vanilla: {snbt_or_none(without_colors(a))}\n      calcite: {snbt_or_none(without_colors(b))}")
             }
         }
     }
@@ -1996,7 +2054,7 @@ fn compare_maps(config: String) -> bool {
 /// Whether both servers saved the End's dragon fight the same (D623), its
 /// `ender_dragon_fight.dat`, its root with its keys in the order written, printing what differs.
 /// Nothing's printed where neither saved it.
-fn compare_fight(config: String) -> bool {
+fn compare_fight(config: String, out: mut List<String>) -> bool {
     let rel = "dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
     let v = saved_root(world_of(config.copy(), "vanilla"), rel)
     let c = saved_root(world_of(config.copy(), "calcite"), rel)
@@ -2005,9 +2063,9 @@ fn compare_fight(config: String) -> bool {
     }
     let same = same_kind_or_none(v.copy(), c.copy(), true)
     let state = if same { "PASS" } else { "differs" }
-    println("saved fight    {state}")
+    out.push("saved fight    {state}")
     if not same {
-        println("  [{config}] ender_dragon_fight:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
+        out.push("  [{config}] ender_dragon_fight:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
     }
     return same
 }
@@ -2015,7 +2073,7 @@ fn compare_fight(config: String) -> bool {
 /// Whether both servers saved the Overworld's raids the same (CAL-167), the raids in its
 /// `raids.dat` and the next raid's ID, its tick count left out as each saves it when it's due,
 /// printing what differs. Nothing's printed where neither saved any raid.
-fn compare_raids(config: String) -> bool {
+fn compare_raids(config: String, out: mut List<String>) -> bool {
     let rel = "dimensions/minecraft/overworld/data/minecraft/raids.dat"
     let v = raids_kept(saved_root(world_of(config.copy(), "vanilla"), rel))
     let c = raids_kept(saved_root(world_of(config.copy(), "calcite"), rel))
@@ -2024,9 +2082,9 @@ fn compare_raids(config: String) -> bool {
     }
     let same = same_kind_or_none(v.copy(), c.copy(), true)
     let state = if same { "PASS" } else { "differs" }
-    println("saved raids    {state}")
+    out.push("saved raids    {state}")
     if not same {
-        println("  [{config}] raids:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
+        out.push("  [{config}] raids:\n      vanilla: {snbt_or_none(v)}\n      calcite: {snbt_or_none(c)}")
     }
     return same
 }
@@ -2148,7 +2206,7 @@ fn chunk_at(m: Map<(i64, i64), Tag>, k: (i64, i64)) -> Tag? {
 /// Whether both servers wrote the packs `datapack create` made the same (D573): each folder in
 /// the world's `datapacks` that no configuration put there, by its name, with its `pack.mcmeta`,
 /// byte for byte, printing what differs. Nothing's printed where neither made any.
-fn compare_made_packs(config: String, c: Config) -> bool {
+fn compare_made_packs(config: String, c: Config, out: mut List<String>) -> bool {
     var given: List<String> = []
     for (pack, _) in c.datapacks {
         given.push(pack.copy())
@@ -2177,53 +2235,53 @@ fn compare_made_packs(config: String, c: Config) -> bool {
         }
     }
     let state = if same { "PASS" } else { "differs" }
-    println("saved packs    {state}    {v.len()} made")
+    out.push("saved packs    {state}    {v.len()} made")
     if not same {
         for n in sorted {
             if mcmeta_repr(v.copy(), n.copy()) != mcmeta_repr(k.copy(), n.copy()) {
-                println("  [{config}] {n}/pack.mcmeta:\n      vanilla: {mcmeta_repr(v.copy(), n.copy())}\n      calcite: {mcmeta_repr(k.copy(), n.copy())}")
+                out.push("  [{config}] {n}/pack.mcmeta:\n      vanilla: {mcmeta_repr(v.copy(), n.copy())}\n      calcite: {mcmeta_repr(k.copy(), n.copy())}")
             }
         }
     }
     return same
 }
 
-/// Prints what differs in what both servers saved of a fixture configuration's chunks, each
+/// Appends what differs in what both servers saved of a fixture configuration's chunks, each
 /// block's state, block entity, tick, heightmap and light (CAL-145). Reported, not gated. A
 /// `show` of 0 shows them all, as it does the packets' (D407). Whether none differ.
-fn compare_chunks(config: String, show: usize) -> bool {
+fn compare_chunks(config: String, show: usize, out: mut List<String>) -> bool {
     let limit = if show > 0 { show } else { 1000000000 }
     let lines = savediff.compare(world_of(config.copy(), "vanilla"), world_of(config.copy(), "calcite"), FIXTURE_CHUNKS, limit)
     let state = if lines.is_empty() { "PASS" } else { "differs" }
-    println("saved chunks   {state}    {lines.len()} differ")
+    out.push("saved chunks   {state}    {lines.len()} differ")
     for (i, line) in lines.enumerate() {
         if i < limit {
-            println("  [{config}] {cut(line.copy(), 400)}")
+            out.push("  [{config}] {cut(line.copy(), 400)}")
         }
     }
     return lines.is_empty()
 }
 
-/// Prints what differs in the entities both servers saved of a new world's Overworld chunks in
+/// Appends what differs in the entities both servers saved of a new world's Overworld chunks in
 /// `area`, its `entities_area`, as `compare_chunks` compares a fixture's: their UUIDs in each
 /// chunk, then each one's tags (CAL-1299). Reported, not gated. Whether none differ.
-fn compare_entities(config: String, area: (i64, i64, i64, i64), show: usize) -> bool {
+fn compare_entities(config: String, area: (i64, i64, i64, i64), show: usize, out: mut List<String>) -> bool {
     let limit = if show > 0 { show } else { 1000000000 }
     let lines = savediff.entity_differences(world_of(config.copy(), "vanilla"), world_of(config.copy(), "calcite"), area)
     let state = if lines.is_empty() { "PASS" } else { "differs" }
-    println("saved entities {state}    {lines.len()} differ")
+    out.push("saved entities {state}    {lines.len()} differ")
     for (i, line) in lines.enumerate() {
         if i < limit {
-            println("  [{config}] {cut(line.copy(), 400)}")
+            out.push("  [{config}] {cut(line.copy(), 400)}")
         }
     }
     return lines.is_empty()
 }
 
-/// Prints what differs in what both servers saved of the End's chunks a configuration names,
+/// Appends what differs in what both servers saved of the End's chunks a configuration names,
 /// `end_chunks`, each block's state, block entity, tick, heightmap and light (D625). Whether none
 /// differ.
-fn compare_end_chunks(config: String, c: Config, show: usize) -> bool {
+fn compare_end_chunks(config: String, c: Config, show: usize, out: mut List<String>) -> bool {
     let limit = if show > 0 { show } else { 1000000000 }
     let v = savediff.chunks(world_of(config.copy(), "vanilla"), String("minecraft/the_end"), String("region"))
     let k = savediff.chunks(world_of(config.copy(), "calcite"), String("minecraft/the_end"), String("region"))
@@ -2247,20 +2305,20 @@ fn compare_end_chunks(config: String, c: Config, show: usize) -> bool {
         }
     }
     let state = if lines.is_empty() { "PASS" } else { "differs" }
-    println("saved End      {state}    {lines.len()} differ")
+    out.push("saved End      {state}    {lines.len()} differ")
     for (i, line) in lines.enumerate() {
         if i < limit {
-            println("  [{config}] {cut(line.copy(), 400)}")
+            out.push("  [{config}] {cut(line.copy(), 400)}")
         }
     }
     return lines.is_empty()
 }
 
-/// Prints whether both servers listed the block entities of the Overworld's chunks a
+/// Appends whether both servers listed the block entities of the Overworld's chunks a
 /// configuration names, `order_chunks`, in the same order, `getBlockEntitiesPos`' (CAL-1305):
 /// each chunk both saved, its block entities' places in the order each saved them, with its
 /// status. A chunk only one saved is counted, not compared. Whether none differ.
-fn compare_block_entity_order(config: String, c: Config, show: usize) -> bool {
+fn compare_block_entity_order(config: String, c: Config, show: usize, out: mut List<String>) -> bool {
     let limit = if show > 0 { show } else { 1000000000 }
     let v = savediff.chunks(world_of(config.copy(), "vanilla"), String("minecraft/overworld"), String("region"))
     let k = savediff.chunks(world_of(config.copy(), "calcite"), String("minecraft/overworld"), String("region"))
@@ -2290,10 +2348,10 @@ fn compare_block_entity_order(config: String, c: Config, show: usize) -> bool {
         }
     }
     let state = if lines.is_empty() { "PASS" } else { "differs" }
-    println("saved order    {state}    {compared} chunks, {lines.len()} differ, {alone} saved by one")
+    out.push("saved order    {state}    {compared} chunks, {lines.len()} differ, {alone} saved by one")
     for (i, line) in lines.enumerate() {
         if i < limit {
-            println("  [{config}] {cut(line.copy(), 600)}")
+            out.push("  [{config}] {cut(line.copy(), 600)}")
         }
     }
     return lines.is_empty()
@@ -2309,21 +2367,159 @@ fn last_chars(s: String, n: usize) -> String {
     return runes[from..].join(String(""))
 }
 
-/// Runs SessionDump on the recorded sessions, which writes a .jsonl beside each.
-fn dump(a: Json, files: List<String>) {
+/// Runs SessionDump on the recorded sessions, which writes a .jsonl beside each, chunking huge
+/// file lists so no OS command-line limit is hit (CAL-1429).
+fn try_dump(a: Json, files: List<String>) ! String {
+    if files.is_empty() {
+        return
+    }
     let argv = adapter_argv(a.copy())
-    var args = argv[1..argv.len() - 1]
-    args.push(String("calcite.rig.vanilla.SessionDump"))
-    for f in files {
-        args.push(native(f.copy()))
+    let chunk_size = 128usize
+    var start = 0usize
+    while start < files.len() {
+        let end = if start + chunk_size < files.len() { start + chunk_size } else { files.len() }
+        var args = argv[1..argv.len() - 1]
+        args.push(String("calcite.rig.vanilla.SessionDump"))
+        for i in start..end {
+            args.push(native(files[i].copy()))
+        }
+        let got = match Command.new(argv[0].copy()).args(args).dir(adapter_cwd(a.copy())).output() {
+            ok(o) => o,
+            err(e) => fail "sessions: running SessionDump: {e}",
+        }
+        if not got.status.success() {
+            fail "sessions: SessionDump failed:\n{got.text()}{last_chars(got.error_text(), 4000)}"
+        }
+        start = end
     }
-    let got = match Command.new(argv[0].copy()).args(args).dir(adapter_cwd(a)).output() {
-        ok(o) => o,
-        err(e) => die("sessions: running SessionDump: {e}"),
+}
+
+/// Runs SessionDump on the recorded sessions, stopping on error.
+fn dump(a: Json, files: List<String>) {
+    if let err(message) = try_dump(a, files) {
+        die(message)
     }
-    if not got.status.success() {
-        die("sessions: SessionDump failed:\n{got.text()}{last_chars(got.error_text(), 4000)}")
+}
+
+/// Reads configuration names from `file`, one per line, skipping blanks and `#` comments
+/// (CAL-1429).
+pub fn read_config_file(file: String) -> List<String> {
+    let text = text_of(file)
+    var out: List<String> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() or t.starts_with("#") {
+            continue
+        }
+        out.push(t)
     }
+    return out
+}
+
+/// Removes duplicate configuration names while keeping their first-seen order (CAL-1429).
+pub fn dedupe_configs(names: List<String>) -> List<String> {
+    var seen = Set<String>()
+    var out: List<String> = []
+    for n in names {
+        if not seen.contains(n.copy()) {
+            seen.insert(n.copy())
+            out.push(n.copy())
+        }
+    }
+    return out
+}
+
+/// The first `play ...` summary line in `lines`, or empty if none (CAL-1429).
+pub fn play_line_of(lines: List<String>) -> String {
+    for line in lines {
+        if line.starts_with("play ") {
+            return line.copy()
+        }
+    }
+    return String("")
+}
+
+/// Writes `text` to `file` atomically via a temporary sibling and rename (CAL-1429).
+pub fn write_atomic(file: String, text: String) {
+    var r = Random.system()
+    let tmp = "{file}.tmp.{r.next_u32():08x}{r.next_u32():08x}"
+    match write_text(tmp.copy(), text) {
+        ok => {},
+        err(e) => die("sessions: writing {tmp}: {e}"),
+    }
+    match rename(tmp.copy(), file.copy()) {
+        ok => {},
+        err(e) => {
+            match remove_file(tmp) {
+                ok => {},
+                err(_) => {},
+            }
+            die("sessions: renaming to {file}: {e}")
+        },
+    }
+}
+
+/// Compares every saved-state and chunk check for a single configuration `c`, appending all
+/// output lines to `out`. Returns `(saved_ok, chunks_ok)` (CAL-1429).
+fn compare_config_saved(c: String, cfg: Config, show: usize, out: mut List<String>) -> (bool, bool) {
+    var saved = true
+    if cfg.player != none {
+        if not compare_saved(c.copy(), cfg.copy(), BOT, mut out) {
+            saved = false
+        }
+    }
+    if cfg.mate != none {
+        if not compare_saved(c.copy(), cfg.copy(), MATE, mut out) {
+            saved = false
+        }
+    }
+    if cfg.racy_progress {
+        out.push("  [{c}] saved progress, book and stats not compared: a race in vanilla decides them")
+    } else {
+        if not compare_progress(c.copy(), BOT, mut out) {
+            saved = false
+        }
+    }
+    if not compare_scoreboard(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_storage(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_scheduled(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_boss_bars(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_maps(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_fight(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_raids(c.copy(), mut out) {
+        saved = false
+    }
+    if not compare_made_packs(c.copy(), cfg.copy(), mut out) {
+        saved = false
+    }
+    var chunks = true
+    if cfg.fixture != none and not compare_chunks(c.copy(), show, mut out) {
+        chunks = false
+    }
+    if let area = cfg.entities_area {
+        if cfg.fixture == none and not compare_entities(c.copy(), area, show, mut out) {
+            chunks = false
+        }
+    }
+    if not cfg.end_chunks.is_empty() and not compare_end_chunks(c.copy(), cfg.copy(), show, mut out) {
+        chunks = false
+    }
+    if not cfg.order_chunks.is_empty() and not compare_block_entity_order(c.copy(), cfg, show, mut out) {
+        chunks = false
+    }
+    return (saved, chunks)
 }
 
 /// The protocol suites (P4.8, CAL-42): the rig's protocol bot runs the same scenarios against
@@ -2332,6 +2528,8 @@ fn dump(a: Json, files: List<String>) {
 struct Args {
     /// Only this configuration.
     config: List<String>
+    /// Read configuration names from this file, one per line, skipping blanks and `#` comments.
+    config_file: String?
     /// Only this scenario.
     scenario: List<String>
     /// Compare the last run's sessions.
@@ -2349,7 +2547,7 @@ struct Args {
     tape_mob: List<i64>
     /// Record vanilla even where the cache has its recording, and keep the new one (CAL-667).
     fresh_vanilla: bool
-    /// The run the runner starts itself, whose output it reads before it shows it (CAL-667).
+    /// Don't retry configurations that differ against a cached vanilla recording (CAL-667).
     first_pass: bool
     /// Record vanilla's side, then Calcite's, not both at once (CAL-670).
     one_side_at_a_time: bool
@@ -2358,39 +2556,460 @@ struct Args {
     /// Both servers start each tick as soon as their gates open, not 20 a second, and the bot
     /// goes by their ticks (CAL-1229).
     unpaced: bool
+    /// Run up to N configurations in parallel (CAL-1429).
+    jobs: i64 = 1
+    /// Use this prebuilt Calcite binary instead of building src/calcite.calx (CAL-1429).
+    server_bin: String?
+    /// Use this prebuilt protocol bot binary instead of building src/rig/session.calx (CAL-1429).
+    bot_bin: String?
+    /// Write each configuration's full output atomically to DIR/PREFIX<config>.txt as it finishes.
+    per_config_dir: String?
+    /// File name prefix for files under --per-config-dir.
+    per_config_prefix: String = ""
+    /// Append `done <config>: <play line>` to this file as each configuration finishes.
+    done_file: String?
 }
 
-/// Runs this run once as its first pass and shows what it printed, unless it differs where
-/// vanilla came from the cache: then it's run again with vanilla recorded fresh, and that's
-/// what's shown, the first pass's output kept in build/rig/sessions/first-pass.txt (CAL-667). A
-/// cached recording is vanilla's from all the same inputs, so it stands only where it matched.
-fn run_in_passes() -> never {
-    let given = env.args()
-    var first = given.copy()
-    first.push(String("--first-pass"))
-    let got = match Command.new(current_exe()).args(first).dir(repo.root()).stderr(Stdio.Inherit).output() {
-        ok(o) => o,
-        err(e) => die("sessions: running the first pass: {e}"),
+struct BuildResult {
+    path: String?
+    error: String?
+}
+
+struct BuildTask {
+    source: str
+    out_name: str
+    done: Sender<BuildResult>
+}
+
+impl Task for BuildTask {
+    fn run(own self) {
+        var done = self.done
+        match try_build(self.source, self.out_name) {
+            ok(p) => done.send(BuildResult { path: some(p), error: none }),
+            err(e) => done.send(BuildResult { path: none, error: some(e) }),
+        }
     }
-    let shown = got.text()
-    if got.status.code == some(0i32) {
-        print(shown)
-        exit(0)
+}
+
+fn resolve_bin_path(flag: str, given: String) -> String {
+    if not is_file(given.copy()) {
+        die("sessions: --{flag} not found: {given}")
     }
-    if not shown.contains(FROM_CACHE) {
-        print(shown)
-        exit(1)
+    return match absolute(given.copy()) {
+        ok(p) => p,
+        err(_) => given.copy(),
     }
-    let first_out = path.join(sessions_dir(), "first-pass.txt")
-    put(first_out.copy(), shown)
-    println("sessions: a session differs where vanilla's recording came from the cache, so it's recorded again (the first pass is in {first_out})")
-    var again = given
-    again.push(String("--fresh-vanilla"))
-    let ended = match Command.new(current_exe()).args(again).dir(repo.root()).status() {
-        ok(s) => s,
-        err(e) => die("sessions: running again: {e}"),
+}
+
+/// Resolves the Calcite and protocol bot binaries, building any missing ones in parallel once
+/// (CAL-1429).
+fn resolve_binaries(server_bin: String?, bot_bin: String?) -> (String, String) {
+    let resolved_server: String? = match server_bin {
+        some(s) => some(resolve_bin_path("server-bin", s)),
+        none => none,
     }
-    exit(if ended.code == some(0i32) { 0u8 } else { 1u8 })
+    let resolved_bot: String? = match bot_bin {
+        some(b) => some(resolve_bin_path("bot-bin", b)),
+        none => none,
+    }
+    if let s = resolved_server.copy() {
+        if let b = resolved_bot.copy() {
+            return (s, b)
+        }
+        let b = match try_build("src/rig/session.calx", "session") {
+            ok(p) => p,
+            err(e) => die(e),
+        }
+        return (s, b)
+    }
+    if let b = resolved_bot.copy() {
+        let s = match try_build("src/calcite.calx", "calcite") {
+            ok(p) => p,
+            err(e) => die(e),
+        }
+        return (s, b)
+    }
+    // Neither prebuilt binary was passed: build Calcite and the bot concurrently.
+    var done = Receiver<BuildResult>()
+    let t = unsafe { Thread.spawn(BuildTask { source: "src/rig/session.calx", out_name: "session", done: done.sender() }) }
+    let server_res = match try_build("src/calcite.calx", "calcite") {
+        ok(p) => BuildResult { path: some(p), error: none },
+        err(e) => BuildResult { path: none, error: some(e) },
+    }
+    let bot_res = done.wait()
+    t.join()
+    let server = match server_res.path {
+        some(p) => p.copy(),
+        none => die(server_res.error ?? String("sessions: building src/calcite.calx failed")),
+    }
+    let bot = match bot_res {
+        some(r) => match r.path {
+            some(p) => p.copy(),
+            none => die(r.error ?? String("sessions: building src/rig/session.calx failed")),
+        }
+        none => die("sessions: building src/rig/session.calx ended without a result"),
+    }
+    return (server, bot)
+}
+
+/// Batched collision-free TCP port allocator for parallel workers (CAL-1429).
+struct PortPool {
+    available: List<i64>
+    in_use: Set<i64>
+    batch: usize
+}
+
+impl PortPool {
+    fn new(jobs: usize) -> PortPool {
+        let batch = if jobs * 2 > 16 { jobs * 2 } else { 16 }
+        return PortPool { available: [], in_use: Set<i64>(), batch: batch }
+    }
+
+    fn take(mut self) -> i64 {
+        loop {
+            while let p = self.available.pop() {
+                if not self.in_use.contains(p) {
+                    self.in_use.insert(p)
+                    return p
+                }
+            }
+            for p in free_ports(self.batch) {
+                if not self.in_use.contains(p) {
+                    self.available.push(p)
+                }
+            }
+        }
+    }
+
+    fn release(mut self, port: i64) {
+        self.in_use.remove(port)
+    }
+}
+
+/// Read-only context shared across recording and dump workers (CAL-1429).
+struct WorkerContext {
+    key_data: SharedKeyData
+    bot_bin: String
+    differences_dir: String
+    sessions_root: String
+    show: usize
+    compare_jobs: usize
+    fresh_vanilla: bool
+    first_pass: bool
+    at_once: bool
+    keep: bool
+    per_config_mode: bool
+}
+
+/// One configuration queued for a recording worker.
+struct RecordJob {
+    config: String
+    cfg: Config
+    scenarios: List<String>
+    all_scenarios: List<String>
+    vanilla_argv: List<String>
+    calcite_argv: List<String>
+    v_port: i64
+    c_port: i64
+    retry_fresh: bool
+    prev_calcite_lines: List<String>
+}
+
+/// Result of recording one configuration.
+struct RecordDone {
+    config: String
+    cfg: Config
+    all_scenarios: List<String>
+    v_port: i64
+    c_port: i64
+    retry_fresh: bool
+    used_cache: bool
+    stored_vanilla: bool
+    vanilla_lines: List<String>
+    calcite_lines: List<String>
+    tape_lines: List<String>
+    error: String?
+}
+
+/// One configuration's dump + comparison outcome.
+struct ConfigOutcome {
+    config: String
+    passed: bool
+    chunks_ok: bool
+    timed_out_empty: bool
+    needs_fresh_retry: bool
+    first_pass_file: String
+    record_lines: List<String>
+    calcite_lines: List<String>
+    lines: List<String>
+    play_line: String
+}
+
+/// Batch of recorded configurations sent to the background dump/compare worker.
+struct DumpBatch {
+    items: List<RecordDone>
+    single_config_run: bool
+}
+
+struct BatchResult {
+    outcomes: List<ConfigOutcome>
+}
+
+enum Event {
+    Recorded(RecordDone)
+    BatchDone(BatchResult)
+}
+
+/// Worker thread that records configurations from a shared work queue (CAL-1429).
+struct RecordWorker {
+    jobs: Receiver<RecordJob>
+    events: Sender<Event>
+    ctx: Shared<WorkerContext>
+}
+
+impl Task for RecordWorker {
+    fn run(own self) {
+        var jobs = self.jobs
+        var events = self.events
+        while let job = jobs.wait() {
+            let summary = if job.retry_fresh {
+                record_vanilla_only(job.config.copy(), job.cfg.copy(), job.vanilla_argv, self.ctx.value.bot_bin.copy(),
+                    job.scenarios, job.v_port, self.ctx.value.key_data, job.prev_calcite_lines)
+            } else {
+                record_sides(job.config.copy(), job.cfg.copy(), job.vanilla_argv, job.calcite_argv,
+                    self.ctx.value.bot_bin.copy(), job.scenarios, self.ctx.value.fresh_vanilla, self.ctx.value.at_once,
+                    job.v_port, job.c_port, self.ctx.value.key_data)
+            }
+            // Run tapediff right here on the recording worker so tape comparisons happen in
+            // parallel across workers instead of serializing behind SessionDump (CAL-1429).
+            var tape_lines: List<String> = []
+            if summary.error == none and job.cfg.tape {
+                let vt = path.join(session(job.config.copy(), "vanilla"), "tape.txt")
+                let ct = path.join(session(job.config.copy(), "calcite"), "tape.txt")
+                if is_file(vt.copy()) and is_file(ct.copy()) {
+                    tape_lines.push("{job.config}: the levels' draws, vanilla's against Calcite's (D312):")
+                    _ = tapediff.compare_lines(tapediff.read(vt), tapediff.read(ct), self.ctx.value.show, some(RESEED + 1), job.cfg.reseed_in.copy(), mut tape_lines)
+                }
+            }
+            events.send(Event.Recorded(RecordDone {
+                config: job.config,
+                cfg: job.cfg,
+                all_scenarios: job.all_scenarios,
+                v_port: job.v_port,
+                c_port: job.c_port,
+                retry_fresh: job.retry_fresh,
+                used_cache: summary.used_cache,
+                stored_vanilla: summary.stored_vanilla,
+                vanilla_lines: summary.vanilla_lines,
+                calcite_lines: summary.calcite_lines,
+                tape_lines: tape_lines,
+                error: summary.error,
+            }))
+        }
+    }
+}
+
+/// Compares one recorded configuration after `SessionDump` has decoded its packets (CAL-1429).
+fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool, ctx: WorkerContext) -> ConfigOutcome {
+    var record_lines: List<String> = ["{item.config}:"]
+    record_lines.extend(item.vanilla_lines.copy())
+    record_lines.extend(item.calcite_lines.copy())
+    record_lines.extend(item.tape_lines.copy())
+    if let err_msg = dump_err {
+        var lines = record_lines.copy()
+        lines.push(err_msg.copy())
+        return ConfigOutcome {
+            config: item.config.copy(),
+            passed: false,
+            chunks_ok: false,
+            timed_out_empty: true,
+            needs_fresh_retry: false,
+            first_pass_file: String(""),
+            record_lines: record_lines,
+            calcite_lines: [],
+            lines: lines,
+            play_line: String(""),
+        }
+    }
+    var lines = record_lines.copy()
+    var one_scenarios = LinkedMap<String, List<String>>()
+    one_scenarios.insert(item.config.copy(), item.all_scenarios.copy())
+    let report = sessiondiff.run(ctx.sessions_root.copy(), [item.config.copy()], one_scenarios, ctx.differences_dir.copy(), ctx.show, false)
+    lines.extend(report.lines.copy())
+    let (saved_ok, chunks_ok) = compare_config_saved(item.config.copy(), item.cfg.copy(), ctx.show, mut lines)
+    var has_open = false
+    for f in report.findings {
+        if f.covered_by.is_empty() {
+            has_open = true
+            break
+        }
+    }
+    let differed = not report.passed or not saved_ok or not chunks_ok or has_open or not report.timed_out.is_empty()
+    let needs_retry = item.used_cache and not item.retry_fresh and not ctx.fresh_vanilla and not ctx.first_pass and differed
+    if needs_retry {
+        let first_name = if single_config_run and not ctx.per_config_mode { String("first-pass.txt") } else { "{item.config}-first-pass.txt" }
+        let first_out = path.join(ctx.sessions_root.copy(), first_name)
+        put(first_out.copy(), "{lines.join(String("\n"))}\n")
+        return ConfigOutcome {
+            config: item.config.copy(),
+            passed: false,
+            chunks_ok: false,
+            timed_out_empty: false,
+            needs_fresh_retry: true,
+            first_pass_file: first_out,
+            record_lines: [],
+            calcite_lines: item.calcite_lines.copy(),
+            lines: [],
+            play_line: String(""),
+        }
+    }
+    let passed = report.passed and saved_ok
+    let timed_out_empty = report.timed_out.is_empty()
+    if (ctx.per_config_mode or single_config_run) and passed and chunks_ok and timed_out_empty and not ctx.keep {
+        let folder = path.join(ctx.sessions_root.copy(), item.config.copy())
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(e) => eprintln("sessions: {folder} wasn't removed: {e}"),
+        }
+    }
+    return ConfigOutcome {
+        config: item.config.copy(),
+        passed: passed,
+        chunks_ok: chunks_ok,
+        timed_out_empty: timed_out_empty,
+        needs_fresh_retry: false,
+        first_pass_file: String(""),
+        record_lines: record_lines,
+        calcite_lines: [],
+        lines: lines,
+        play_line: play_line_of(report.lines),
+    }
+}
+
+struct CompareJob {
+    item: RecordDone
+    dump_err: String?
+    single_config_run: bool
+}
+
+struct CompareWorker {
+    jobs: Receiver<CompareJob>
+    out: Sender<ConfigOutcome>
+    ctx: Shared<WorkerContext>
+}
+
+impl Task for CompareWorker {
+    fn run(own self) {
+        var jobs = self.jobs
+        var out = self.out
+        while let job = jobs.wait() {
+            out.send(compare_one_item(job.item, job.dump_err, job.single_config_run, self.ctx.value))
+        }
+    }
+}
+
+/// Background thread that runs batched `SessionDump` + parallel per-config comparison and cleans
+/// up matched session folders while recording workers keep running (CAL-1429).
+struct DumpWorker {
+    batches: Receiver<DumpBatch>
+    events: Sender<Event>
+    ctx: Shared<WorkerContext>
+}
+
+impl Task for DumpWorker {
+    fn run(own self) {
+        var batches = self.batches
+        var events = self.events
+        let a = adapter()
+        while let batch = batches.wait() {
+            var all_files: List<String> = []
+            for item in batch.items {
+                if item.retry_fresh {
+                    for s in item.all_scenarios {
+                        all_files.push(path.join(session(item.config.copy(), "vanilla"), "{s}.bin"))
+                    }
+                } else {
+                    for side in ["vanilla", "calcite"] {
+                        for s in item.all_scenarios {
+                            all_files.push(path.join(session(item.config.copy(), side), "{s}.bin"))
+                        }
+                    }
+                }
+            }
+            var dump_errors = Map<String, String>()
+            if let err(_) = try_dump(a.copy(), all_files) {
+                // Batch SessionDump failed; dump each config individually so one bad recording
+                // doesn't fail the rest of the batch.
+                for item in batch.items {
+                    var mine: List<String> = []
+                    if item.retry_fresh {
+                        for s in item.all_scenarios {
+                            mine.push(path.join(session(item.config.copy(), "vanilla"), "{s}.bin"))
+                        }
+                    } else {
+                        for side in ["vanilla", "calcite"] {
+                            for s in item.all_scenarios {
+                                mine.push(path.join(session(item.config.copy(), side), "{s}.bin"))
+                            }
+                        }
+                    }
+                    if let err(msg) = try_dump(a.copy(), mine) {
+                        dump_errors.insert(item.config.copy(), msg)
+                    }
+                }
+            }
+            var outcomes: List<ConfigOutcome> = []
+            let n_cmp = if self.ctx.value.compare_jobs < batch.items.len() { self.ctx.value.compare_jobs } else { batch.items.len() }
+            if n_cmp <= 1 {
+                for item in batch.items {
+                    let derr: String? = if let m = dump_errors.find(item.config.copy()) { some(m.copy()) } else { none }
+                    outcomes.push(compare_one_item(item.copy(), derr, batch.single_config_run, self.ctx.value))
+                }
+            } else {
+                let cmp_rx = Receiver<CompareJob>()
+                var cmp_tx = cmp_rx.sender()
+                var out_rx = Receiver<ConfigOutcome>()
+                var cmp_threads: List<Thread> = []
+                for _ in 0..n_cmp {
+                    cmp_threads.push(unsafe { Thread.spawn(CompareWorker {
+                        jobs: cmp_rx.share(),
+                        out: out_rx.sender(),
+                        ctx: self.ctx.copy(),
+                    }) })
+                }
+                cmp_rx.close()
+                for item in batch.items {
+                    let derr: String? = if let m = dump_errors.find(item.config.copy()) { some(m.copy()) } else { none }
+                    cmp_tx.send(CompareJob { item: item.copy(), dump_err: derr, single_config_run: batch.single_config_run })
+                }
+                cmp_tx.close()
+                for _ in 0..batch.items.len() {
+                    if let o = out_rx.wait() {
+                        outcomes.push(o)
+                    }
+                }
+                while let t = cmp_threads.pop() {
+                    t.join()
+                }
+            }
+            events.send(Event.BatchDone(BatchResult { outcomes: outcomes }))
+        }
+    }
+}
+
+/// Emits a finished configuration's output to `--per-config-dir` and `--done-file` when enabled.
+fn emit_per_config(config: String, lines: List<String>, play_line: String, per_config_dir: String?, prefix: String, done_file: String?) {
+    if let dir = per_config_dir {
+        let out_file = path.join(dir, "{prefix}{config}.txt")
+        let body = if lines.is_empty() { String("session done\n") } else { "{lines.join(String("\n"))}\nsession done\n" }
+        write_atomic(out_file, body)
+    }
+    if let df = done_file {
+        match append_text(df.copy(), "done {config}: {play_line}\n") {
+            ok => {},
+            err(e) => die("sessions: appending {df}: {e}"),
+        }
+    }
 }
 
 fn choose(what: str, given: List<String>, choices: List<String>) {
@@ -2406,15 +3025,63 @@ fn choose(what: str, given: List<String>, choices: List<String>) {
     }
 }
 
+/// Builds the vanilla and Calcite command lines for `cfg`.
+fn side_argvs(a: Json, server: String, cfg: Config, args: Args) -> (Config, List<String>, List<String>) {
+    let taped = args.tape or cfg.tape or not args.tape_mob.is_empty()
+    var run = cfg.copy()
+    run.tape = taped
+    run.unpaced = args.unpaced
+    let speed = tick_speed(run.copy())
+    var vanilla_argv = with_gate(vanilla_argv_traced(a.copy(), taped, args.trace or args.trace_controls, args.trace_controls, cfg.reseed_in.copy(), args.tape_mob.copy()))
+    if args.unpaced {
+        vanilla_argv = with_unpaced(vanilla_argv)
+    }
+    if taped and speed > 0 {
+        vanilla_argv = with_ticks(vanilla_argv, speed)
+    }
+    if cfg.light_trace {
+        vanilla_argv = with_light_trace(vanilla_argv)
+    }
+    var calcite_argv: List<String> = [server.copy()]
+    if taped {
+        var reseed = "{RESEED}"
+        for (level, at) in cfg.reseed_in {
+            reseed = "{reseed},{level}={at}"
+        }
+        calcite_argv.extend([String("--rng-tape"), String("tape.txt"), String("--rng-reseed"), reseed])
+        if speed > 0 {
+            calcite_argv.extend([String("--rng-ticks"), "{speed}"])
+        }
+    }
+    if args.trace or args.trace_controls {
+        calcite_argv.extend([String("--entity-trace"), String("entities.txt")])
+        if args.trace_controls {
+            calcite_argv.push(String("--entity-controls"))
+        }
+    }
+    return (run, vanilla_argv, calcite_argv)
+}
+
+/// One queued entry for the main event loop.
+struct PendingConfig {
+    config: String
+    retry_fresh: bool
+    prev_calcite_lines: List<String>
+}
+
 pub fn main() {
     let args = Args.parse()
-    if not args.compare_only and not args.fresh_vanilla and not args.first_pass {
-        run_in_passes()
+    if args.jobs < 1 {
+        die("sessions: --jobs must be at least 1")
+    }
+    var given_configs = args.config.copy()
+    if let cf = args.config_file.copy() {
+        given_configs.extend(read_config_file(cf))
     }
     var all = configs()
     // A seeded random play scenario named as a configuration is one, running only itself, its
     // folder its own (CAL-530).
-    for c in args.config {
+    for c in given_configs {
         if is_fuzz(c.copy()) and not all.contains(c.copy()) {
             all.insert(c.copy(), fuzz_config(c.copy()))
         }
@@ -2425,7 +3092,7 @@ pub fn main() {
     }
     var sorted_names = names.copy()
     sorted_names.sort()
-    choose("config", args.config.copy(), sorted_names)
+    choose("config", given_configs.copy(), sorted_names)
     var every_scenario: List<String> = []
     for s in SCENARIOS {
         every_scenario.push(String(s))
@@ -2438,38 +3105,62 @@ pub fn main() {
     }
     choose("scenario", args.scenario.copy(), every_scenario)
     let show = if args.show < 0 { 0usize } else { usize.wrap(args.show) }
-    var chosen = if args.config.is_empty() { names.copy() } else { args.config.copy() }
-    var complete = args.config.is_empty() and args.scenario.is_empty()
+    let jobs = usize.wrap(args.jobs)
+    let per_config_mode = args.per_config_dir != none or args.done_file != none
+    if let dir = args.per_config_dir.copy() {
+        made_dir(dir)
+    }
+    var chosen = if given_configs.is_empty() { names.copy() } else { dedupe_configs(given_configs.copy()) }
+    var complete = given_configs.is_empty() and args.scenario.is_empty()
+
+    // Prepare every shared fixture, pregen and shared world ONCE up front (deduplicated) before
+    // spawning worker threads, so parallel workers never race building the same world (CAL-1429).
+    var done_fixtures = Set<String>()
+    var done_pregens = Set<String>()
+    var done_nether = Set<String>()
+    var done_plain = false
+    var done_fortress = false
+    var done_placed = false
     var kept_configs: List<String> = []
     for c in chosen {
         let cfg = all[c.copy()].copy()
         if let fixture = cfg.fixture {
-            if not args.compare_only {
+            if not args.compare_only and not done_fixtures.contains(fixture.copy()) {
+                done_fixtures.insert(fixture.copy())
                 fixtures.make(fixture.copy(), false)
             }
         }
-        if not cfg.pregen.is_empty() and not args.compare_only {
+        if not cfg.pregen.is_empty() and not args.compare_only and not done_pregens.contains(c.copy()) {
+            done_pregens.insert(c.copy())
             pregen.make(c.copy(), cfg.copy())
         }
         if let w = cfg.world {
             let level = path.join(under(w.copy()), "level.dat")
             // The world kept for every worktree, so each runs on the same (CAL-994).
-            if w == PLAIN_WORLD and not args.compare_only {
+            if w == PLAIN_WORLD and not args.compare_only and not done_plain {
+                done_plain = true
                 roundtrip.ensure_plain()
             }
-            if w == FORTRESS_WORLD and not args.compare_only {
+            if w == FORTRESS_WORLD and not args.compare_only and not done_fortress {
+                done_fortress = true
                 roundtrip.ensure_fortress()
             }
-            if w == PLACED_WORLD and not args.compare_only {
+            if w == PLACED_WORLD and not args.compare_only and not done_placed {
+                done_placed = true
                 roundtrip.ensure_placed()
             }
             for f in roundtrip.NETHER_FIXTURES {
-                if w == roundtrip.nether_world(f) and not args.compare_only {
+                if w == roundtrip.nether_world(f) and not args.compare_only and not done_nether.contains(String(f)) {
+                    done_nether.insert(String(f))
                     roundtrip.ensure_nether(f)
                 }
             }
             if not is_file(level) {
-                println("{c}: skipped, since there's no {w}; run calx rig/runner/roundtrip.calx")
+                let msg = "{c}: skipped, since there's no {w}; run calx rig/runner/roundtrip.calx"
+                if per_config_mode {
+                    emit_per_config(c.copy(), [msg.copy()], String(""), args.per_config_dir.copy(), args.per_config_prefix.copy(), args.done_file.copy())
+                }
+                println(msg)
                 complete = false
                 continue
             }
@@ -2478,6 +3169,7 @@ pub fn main() {
     }
     chosen = kept_configs
     var scenarios = LinkedMap<String, List<String>>()
+    var all_scenarios = LinkedMap<String, List<String>>()
     for c in chosen {
         let cfg = all[c.copy()].copy()
         var mine: List<String> = []
@@ -2487,163 +3179,400 @@ pub fn main() {
                 mine.push(s.copy())
             }
         }
-        scenarios.insert(c.copy(), mine)
-    }
-    let a = adapter()
-    if not args.compare_only {
-        let server = build("src/calcite.calx", "calcite")
-        let bot = build("src/rig/session.calx", "session")
-        for c in chosen {
-            let cfg = all[c.copy()].copy()
-            let mine = scenarios[c.copy()].copy()
-            if mine.is_empty() {
-                continue
-            }
-            println("{c}:")
-            let taped = args.tape or cfg.tape or not args.tape_mob.is_empty()
-            var run = cfg.copy()
-            run.tape = taped
-            run.unpaced = args.unpaced
-            let speed = tick_speed(run.copy())
-            var vanilla_argv = with_gate(vanilla_argv_traced(a.copy(), taped, args.trace or args.trace_controls, args.trace_controls, cfg.reseed_in.copy(), args.tape_mob.copy()))
-            if args.unpaced {
-                vanilla_argv = with_unpaced(vanilla_argv)
-            }
-            if taped and speed > 0 {
-                vanilla_argv = with_ticks(vanilla_argv, speed)
-            }
-            if cfg.light_trace {
-                vanilla_argv = with_light_trace(vanilla_argv)
-            }
-            var calcite_argv: List<String> = [server.copy()]
-            if taped {
-                var reseed = "{RESEED}"
-                for (level, at) in cfg.reseed_in {
-                    reseed = "{reseed},{level}={at}"
-                }
-                calcite_argv.extend([String("--rng-tape"), String("tape.txt"), String("--rng-reseed"), reseed])
-                if speed > 0 {
-                    calcite_argv.extend([String("--rng-ticks"), "{speed}"])
-                }
-            }
-            if args.trace or args.trace_controls {
-                calcite_argv.extend([String("--entity-trace"), String("entities.txt")])
-                if args.trace_controls {
-                    calcite_argv.push(String("--entity-controls"))
-                }
-            }
-            record_sides(c.copy(), run, vanilla_argv, calcite_argv, bot.copy(), mine, args.fresh_vanilla, not args.one_side_at_a_time)
-            if taped {
-                println("{c}: the levels' draws, vanilla's against Calcite's (D312):")
-                _ = tapediff.compare(tapediff.read(path.join(session(c.copy(), "vanilla"), "tape.txt")),
-                    tapediff.read(path.join(session(c.copy(), "calcite"), "tape.txt")), show, some(RESEED + 1), cfg.reseed_in.copy())
-            }
-        }
-    }
-    // What a second player recorded is compared as a scenario of its own (CAL-162).
-    for c in chosen {
-        var mine = scenarios[c.copy()].copy()
-        for s in scenarios[c.copy()] {
+        scenarios.insert(c.copy(), mine.copy())
+        // What a second player recorded is compared as a scenario of its own (CAL-162).
+        var with_mate = mine.copy()
+        for s in mine {
             if let m = mate_scenario(s.copy()) {
-                mine.push(m)
+                with_mate.push(m)
             }
         }
-        scenarios.insert(c.copy(), mine)
+        all_scenarios.insert(c.copy(), with_mate)
     }
-    var files: List<String> = []
-    for c in chosen {
-        for side in ["vanilla", "calcite"] {
-            for s in scenarios[c.copy()] {
-                files.push(path.join(session(c.copy(), side), "{s}.bin"))
-            }
-        }
-    }
-    if files.is_empty() {
+    let ran = chosen.filter(|c| not scenarios[c.copy()].is_empty())
+    if ran.is_empty() {
         die("sessions: no configuration has those scenarios")
     }
-    dump(a, files)
-    let report = sessiondiff.run(sessions_dir(), chosen.copy(), scenarios.copy(), under("rig/differences"), show, complete)
+    let a = adapter()
+    made_dir(sessions_dir())
+
+    // --compare-only skips building and recording; dumps and compares directly.
+    if args.compare_only {
+        var files: List<String> = []
+        for c in ran {
+            for side in ["vanilla", "calcite"] {
+                for s in all_scenarios[c.copy()] {
+                    files.push(path.join(session(c.copy(), side), "{s}.bin"))
+                }
+            }
+        }
+        dump(a, files)
+        if per_config_mode {
+            var all_ok = true
+            for c in ran {
+                var one = LinkedMap<String, List<String>>()
+                one.insert(c.copy(), all_scenarios[c.copy()].copy())
+                let report = sessiondiff.run(sessions_dir(), [c.copy()], one, under("rig/differences"), show, false)
+                var lines = report.lines.copy()
+                let (saved_ok, _) = compare_config_saved(c.copy(), all[c.copy()].copy(), show, mut lines)
+                let pl = play_line_of(report.lines)
+                emit_per_config(c.copy(), lines, pl.copy(), args.per_config_dir.copy(), args.per_config_prefix.copy(), args.done_file.copy())
+                println("done {c}: {pl}")
+                if not (report.passed and saved_ok) {
+                    all_ok = false
+                }
+            }
+            if not all_ok {
+                exit(1)
+            }
+            return
+        }
+        let report = sessiondiff.run(sessions_dir(), chosen.copy(), all_scenarios.copy(), under("rig/differences"), show, complete)
+        for line in report.lines {
+            println(line)
+        }
+        var out: List<String> = []
+        var saved = true
+        for c in ran {
+            if all[c.copy()].player != none and not compare_saved(c.copy(), all[c.copy()].copy(), BOT, mut out) {
+                saved = false
+            }
+        }
+        for c in ran {
+            if all[c.copy()].mate != none and not compare_saved(c.copy(), all[c.copy()].copy(), MATE, mut out) {
+                saved = false
+            }
+        }
+        for c in ran {
+            if all[c.copy()].racy_progress {
+                out.push("  [{c}] saved progress, book and stats not compared: a race in vanilla decides them")
+                continue
+            }
+            if not compare_progress(c.copy(), BOT, mut out) {
+                saved = false
+            }
+        }
+        for c in ran {
+            if not compare_scoreboard(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_storage(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_scheduled(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_boss_bars(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_maps(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_fight(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_raids(c.copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            if not compare_made_packs(c.copy(), all[c.copy()].copy(), mut out) { saved = false }
+        }
+        for c in ran {
+            let cfg = all[c.copy()].copy()
+            if cfg.fixture != none { _ = compare_chunks(c.copy(), show, mut out) }
+            if let area = cfg.entities_area {
+                if cfg.fixture == none { _ = compare_entities(c.copy(), area, show, mut out) }
+            }
+            if not cfg.end_chunks.is_empty() { _ = compare_end_chunks(c.copy(), cfg.copy(), show, mut out) }
+            if not cfg.order_chunks.is_empty() { _ = compare_block_entity_order(c.copy(), cfg, show, mut out) }
+        }
+        for line in out {
+            println(line)
+        }
+        if not (report.passed and saved) {
+            exit(1)
+        }
+        return
+    }
+
+    // Recording + batched SessionDump + per-config comparison pipeline (CAL-1429).
+    let (server, bot) = resolve_binaries(args.server_bin.copy(), args.bot_bin.copy())
+    let key_data = shared_key_data(repo.root())
+    let ctx = Shared(WorkerContext {
+        key_data: key_data,
+        bot_bin: bot,
+        differences_dir: under("rig/differences"),
+        sessions_root: sessions_dir(),
+        show: show,
+        compare_jobs: jobs,
+        fresh_vanilla: args.fresh_vanilla,
+        first_pass: args.first_pass,
+        at_once: not args.one_side_at_a_time,
+        keep: args.keep,
+        per_config_mode: per_config_mode,
+    })
+
+    let worker_count = if jobs < ran.len() { jobs } else { ran.len() }
+    let dump_batch_size = if ran.len() <= 24 { ran.len() } else { 16usize }
+    let single_config_run = ran.len() == 1
+
+    let work_rx = Receiver<RecordJob>()
+    var work_tx = work_rx.sender()
+    let dump_rx = Receiver<DumpBatch>()
+    var dump_tx = dump_rx.sender()
+    var events_rx = Receiver<Event>()
+
+    var workers: List<Thread> = []
+    for _ in 0..worker_count {
+        workers.push(unsafe { Thread.spawn(RecordWorker {
+            jobs: work_rx.share(),
+            events: events_rx.sender(),
+            ctx: ctx.copy(),
+        }) })
+    }
+    work_rx.close()
+
+    let dumper = unsafe { Thread.spawn(DumpWorker {
+        batches: dump_rx,
+        events: events_rx.sender(),
+        ctx: ctx.copy(),
+    }) }
+
+    var queue: List<PendingConfig> = []
+    // Reverse into a stack so pop() dispatches in the original `ran` order.
+    var idx = ran.len()
+    while idx > 0 {
+        idx -= 1
+        queue.push(PendingConfig { config: ran[idx].copy(), retry_fresh: false, prev_calcite_lines: [] })
+    }
+    var ports = PortPool.new(worker_count)
+    var in_flight_record = 0usize
+    var in_flight_dump = 0usize
+    var pending_dump: List<RecordDone> = []
+    var all_ok = true
+    var stored_any_vanilla = false
+    var recorded_ok = Set<String>()
+    var outcomes_by_config = LinkedMap<String, ConfigOutcome>()
+
+    loop {
+        while in_flight_record < worker_count and not queue.is_empty() {
+            let next = queue.pop()!
+            let c = next.config
+            let (run_cfg, vanilla_argv, calcite_argv) = side_argvs(a.copy(), server.copy(), all[c.copy()].copy(), args.copy())
+            let v_port = ports.take()
+            let c_port = if next.retry_fresh { 0i64 } else { ports.take() }
+            work_tx.send(RecordJob {
+                config: c.copy(),
+                cfg: run_cfg,
+                scenarios: scenarios[c.copy()].copy(),
+                all_scenarios: all_scenarios[c.copy()].copy(),
+                vanilla_argv: vanilla_argv,
+                calcite_argv: calcite_argv,
+                v_port: v_port,
+                c_port: c_port,
+                retry_fresh: next.retry_fresh,
+                prev_calcite_lines: next.prev_calcite_lines,
+            })
+            in_flight_record += 1
+        }
+
+        if not pending_dump.is_empty() and (pending_dump.len() >= dump_batch_size or (queue.is_empty() and in_flight_record == 0)) {
+            let batch_items = pending_dump.copy()
+            pending_dump = []
+            dump_tx.send(DumpBatch { items: batch_items, single_config_run: single_config_run })
+            in_flight_dump += 1
+        }
+
+        if queue.is_empty() and in_flight_record == 0 and pending_dump.is_empty() and in_flight_dump == 0 {
+            break
+        }
+
+        let ev = events_rx.wait() else break
+        match ev {
+            Event.Recorded(done) => {
+                in_flight_record -= 1
+                ports.release(done.v_port)
+                if done.c_port != 0 {
+                    ports.release(done.c_port)
+                }
+                if done.stored_vanilla {
+                    stored_any_vanilla = true
+                }
+                if let err_msg = done.error.copy() {
+                    all_ok = false
+                    var err_lines: List<String> = ["{done.config}:"]
+                    err_lines.extend(done.vanilla_lines.copy())
+                    err_lines.extend(done.calcite_lines.copy())
+                    err_lines.push(err_msg)
+                    if per_config_mode {
+                        emit_per_config(done.config.copy(), err_lines, String(""), args.per_config_dir.copy(), args.per_config_prefix.copy(), args.done_file.copy())
+                        println("done {done.config}: ERROR")
+                    } else if single_config_run {
+                        for line in err_lines {
+                            println(line)
+                        }
+                    } else {
+                        outcomes_by_config.insert(done.config.copy(), ConfigOutcome {
+                            config: done.config.copy(),
+                            passed: false,
+                            chunks_ok: false,
+                            timed_out_empty: true,
+                            needs_fresh_retry: false,
+                            first_pass_file: String(""),
+                            record_lines: err_lines.copy(),
+                            calcite_lines: [],
+                            lines: err_lines,
+                            play_line: String(""),
+                        })
+                    }
+                } else {
+                    pending_dump.push(done)
+                }
+            }
+            Event.BatchDone(batch) => {
+                in_flight_dump -= 1
+                for outcome in batch.outcomes {
+                    if outcome.needs_fresh_retry {
+                        if not per_config_mode {
+                            println("sessions: a session differs where vanilla's recording came from the cache, so it's recorded again (the first pass is in {outcome.first_pass_file})")
+                        }
+                        queue.push(PendingConfig {
+                            config: outcome.config.copy(),
+                            retry_fresh: true,
+                            prev_calcite_lines: outcome.calcite_lines.copy(),
+                        })
+                        continue
+                    }
+                    if not outcome.passed {
+                        all_ok = false
+                    }
+                    recorded_ok.insert(outcome.config.copy())
+                    if per_config_mode {
+                        emit_per_config(outcome.config.copy(), outcome.lines, outcome.play_line.copy(), args.per_config_dir.copy(), args.per_config_prefix.copy(), args.done_file.copy())
+                        println("done {outcome.config}: {outcome.play_line}")
+                    } else if single_config_run {
+                        for line in outcome.lines {
+                            println(line)
+                        }
+                    } else {
+                        outcomes_by_config.insert(outcome.config.copy(), outcome.copy())
+                    }
+                }
+            }
+        }
+    }
+
+    work_tx.close()
+    dump_tx.close()
+    while let t = workers.pop() {
+        t.join()
+    }
+    dumper.join()
+
+    // Evict the shared vanilla cache ONCE after all workers finish (avoids concurrent evict races
+    // and avoids walking the cache directory on every config, CAL-1429).
+    if stored_any_vanilla {
+        _ = evict(cache_dir(), cap_bytes())
+    }
+
+    if per_config_mode or single_config_run {
+        if not all_ok {
+            exit(1)
+        }
+        return
+    }
+
+    // Multi-config interactive run without --per-config-dir: emit the exact combined report format.
+    var compare_ran: List<String> = []
+    for c in ran {
+        if let o = outcomes_by_config.find(c.copy()) {
+            for line in o.record_lines {
+                println(line)
+            }
+        }
+        if recorded_ok.contains(c.copy()) {
+            compare_ran.push(c.copy())
+        }
+    }
+    if compare_ran.is_empty() {
+        exit(1)
+    }
+    let report = sessiondiff.run(sessions_dir(), compare_ran.copy(), all_scenarios.copy(), under("rig/differences"), show, complete and compare_ran.len() == ran.len())
     for line in report.lines {
         println(line)
     }
-    var results: List<bool> = []
-    for c in chosen {
-        if all[c.copy()].player != none and not scenarios[c.copy()].is_empty() {
-            results.push(compare_saved(c.copy(), all[c.copy()].copy(), BOT))
-        }
-    }
-    for c in chosen {
-        if all[c.copy()].mate != none and not scenarios[c.copy()].is_empty() {
-            results.push(compare_saved(c.copy(), all[c.copy()].copy(), MATE))
-        }
-    }
-    let ran = chosen.filter(|c| not scenarios[c.copy()].is_empty())
-    for c in ran {
-        // Where a race in vanilla decides them, they're said not to be compared, and why, on a
-        // line of their own (CAL-1214).
-        if all[c.copy()].racy_progress {
-            println("  [{c}] saved progress, book and stats not compared: a race in vanilla decides them")
-            continue
-        }
-        results.push(compare_progress(c.copy(), BOT))
-    }
-    for c in ran {
-        results.push(compare_scoreboard(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_storage(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_scheduled(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_boss_bars(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_maps(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_fight(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_raids(c.copy()))
-    }
-    for c in ran {
-        results.push(compare_made_packs(c.copy(), all[c.copy()].copy()))
-    }
-    // The saved chunks are reported, not gated, but a folder whose chunks differ is kept.
-    var chunks = true
-    for c in ran {
-        let cfg = all[c.copy()].copy()
-        if cfg.fixture != none and not compare_chunks(c.copy(), show) {
-            chunks = false
-        }
-        // A new world's saved entities where it names chunks for them (CAL-1299).
-        if let area = cfg.entities_area {
-            if cfg.fixture == none and not compare_entities(c.copy(), area, show) {
-                chunks = false
-            }
-        }
-        if not cfg.end_chunks.is_empty() and not compare_end_chunks(c.copy(), cfg.copy(), show) {
-            chunks = false
-        }
-        if not cfg.order_chunks.is_empty() and not compare_block_entity_order(c.copy(), cfg, show) {
-            chunks = false
-        }
-    }
+    var saved_out: List<String> = []
     var saved = true
-    for r in results {
-        if not r {
+    for c in compare_ran {
+        if all[c.copy()].player != none and not compare_saved(c.copy(), all[c.copy()].copy(), BOT, mut saved_out) {
             saved = false
         }
     }
-    if not (report.passed and saved) {
+    for c in compare_ran {
+        if all[c.copy()].mate != none and not compare_saved(c.copy(), all[c.copy()].copy(), MATE, mut saved_out) {
+            saved = false
+        }
+    }
+    for c in compare_ran {
+        if all[c.copy()].racy_progress {
+            saved_out.push("  [{c}] saved progress, book and stats not compared: a race in vanilla decides them")
+            continue
+        }
+        if not compare_progress(c.copy(), BOT, mut saved_out) {
+            saved = false
+        }
+    }
+    for c in compare_ran {
+        if not compare_scoreboard(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_storage(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_scheduled(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_boss_bars(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_maps(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_fight(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_raids(c.copy(), mut saved_out) { saved = false }
+    }
+    for c in compare_ran {
+        if not compare_made_packs(c.copy(), all[c.copy()].copy(), mut saved_out) { saved = false }
+    }
+    var chunks = true
+    for c in compare_ran {
+        let cfg = all[c.copy()].copy()
+        if cfg.fixture != none and not compare_chunks(c.copy(), show, mut saved_out) {
+            chunks = false
+        }
+        if let area = cfg.entities_area {
+            if cfg.fixture == none and not compare_entities(c.copy(), area, show, mut saved_out) {
+                chunks = false
+            }
+        }
+        if not cfg.end_chunks.is_empty() and not compare_end_chunks(c.copy(), cfg.copy(), show, mut saved_out) {
+            chunks = false
+        }
+        if not cfg.order_chunks.is_empty() and not compare_block_entity_order(c.copy(), cfg, show, mut saved_out) {
+            chunks = false
+        }
+    }
+    for line in saved_out {
+        println(line)
+    }
+    if not (all_ok and report.passed and saved) {
         exit(1)
     }
     // A run where everything matched leaves no folder behind, each 100 to 200 MB (CAL-600). One
     // whose bot timed out before its last step keeps it, to see why (CAL-1225).
-    if chunks and report.timed_out.is_empty() and not args.keep and not args.compare_only {
-        for c in ran {
+    if chunks and report.timed_out.is_empty() and not args.keep {
+        for c in compare_ran {
             let folder = path.join(sessions_dir(), c.copy())
             match remove_dir_all(folder.copy()) {
                 ok => {},

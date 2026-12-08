@@ -35,6 +35,10 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -76,7 +80,6 @@ public final class SessionDump {
     // Everything the built-in registries hold, by identity, with its registry's name and its own.
     private static final IdentityHashMap<Object, String> REGISTERED = new IdentityHashMap<>();
     private static final int BUDGET = 1_000_000;
-    private static int left;
 
     public static void main(String[] args) throws IOException {
         SharedConstants.tryDetectVersion();
@@ -87,35 +90,80 @@ public final class SessionDump {
                 REGISTERED.putIfAbsent(e.getValue(), "#" + registry + "/" + e.getKey().identifier());
             }
         }
-        for (String file : args) {
-            Path in = Path.of(file);
-            String name = in.getFileName().toString().replaceFirst("\\.bin$", "");
-            Path out = in.resolveSibling(name + ".jsonl");
-            try (DataInputStream data = new DataInputStream(Files.newInputStream(in));
-                 Writer w = Files.newBufferedWriter(out, StandardCharsets.UTF_8)) {
-                while (true) {
-                    int state;
+        // Pre-bind every state's codec on the main thread before decoding files in parallel.
+        for (int s = 1; s <= 4; s++) {
+            PacketCheck.codecOf(s);
+        }
+        if (args.length <= 1) {
+            for (String file : args) {
+                dumpFile(file);
+            }
+            return;
+        }
+        int threads = Math.min(args.length, Math.min(8, Math.max(1, Runtime.getRuntime().availableProcessors())));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<?>> futures = new ArrayList<>(args.length);
+            for (String file : args) {
+                futures.add(pool.submit(() -> {
                     try {
-                        state = data.readUnsignedByte();
-                    } catch (EOFException e) {
-                        break;
+                        dumpFile(file);
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
                     }
-                    byte[] bytes = new byte[data.readInt()];
-                    data.readFully(bytes);
-                    JsonObject line = new JsonObject();
-                    if (state == 255) {
-                        line.addProperty("mark", new String(bytes, StandardCharsets.UTF_8));
-                    } else {
-                        dump(state, bytes, line);
+                }));
+            }
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("SessionDump interrupted", e);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof java.io.UncheckedIOException uio) {
+                        throw uio.getCause();
                     }
-                    w.write(line.toString());
-                    w.write('\n');
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new IOException("SessionDump failed", cause);
                 }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static void dumpFile(String file) throws IOException {
+        Path in = Path.of(file);
+        String name = in.getFileName().toString().replaceFirst("\\.bin$", "");
+        Path out = in.resolveSibling(name + ".jsonl");
+        try (DataInputStream data = new DataInputStream(Files.newInputStream(in));
+             Writer w = Files.newBufferedWriter(out, StandardCharsets.UTF_8)) {
+            int[] left = new int[1];
+            while (true) {
+                int state;
+                try {
+                    state = data.readUnsignedByte();
+                } catch (EOFException e) {
+                    break;
+                }
+                byte[] bytes = new byte[data.readInt()];
+                data.readFully(bytes);
+                JsonObject line = new JsonObject();
+                if (state == 255) {
+                    line.addProperty("mark", new String(bytes, StandardCharsets.UTF_8));
+                } else {
+                    dump(state, bytes, line, left);
+                }
+                w.write(line.toString());
+                w.write('\n');
             }
         }
     }
 
-    private static void dump(int state, byte[] bytes, JsonObject line) {
+    private static void dump(int state, byte[] bytes, JsonObject line, int[] left) {
         line.addProperty("state", stateName(state));
         line.addProperty("size", bytes.length);
         line.addProperty("sha256", sha256(bytes));
@@ -133,19 +181,19 @@ public final class SessionDump {
         if (in.readableBytes() > 0) {
             line.addProperty("error", in.readableBytes() + " bytes left over");
         }
-        left = BUDGET;
-        line.add("value", tree(packet, new IdentityHashMap<>(), 0));
-        if (left < 0) {
+        left[0] = BUDGET;
+        line.add("value", tree(packet, new IdentityHashMap<>(), 0, left));
+        if (left[0] < 0) {
             line.addProperty("error", "over " + BUDGET + " values");
         }
     }
 
     // The value as plain JSON. `path` holds what's being walked, so a cycle ends.
-    private static JsonElement tree(Object v, IdentityHashMap<Object, Boolean> path, int depth) {
+    private static JsonElement tree(Object v, IdentityHashMap<Object, Boolean> path, int depth, int[] left) {
         if (v == null) {
             return JsonNull.INSTANCE;
         }
-        if (--left < 0) {
+        if (--left[0] < 0) {
             return new JsonPrimitive("<too big>");
         }
         if (depth > 64) {
@@ -195,7 +243,7 @@ public final class SessionDump {
             if (h instanceof Holder.Reference<?> r) {
                 return new JsonPrimitive("#" + r.getRegisteredName());
             }
-            return tree(h.value(), path, depth + 1);
+            return tree(h.value(), path, depth + 1, left);
         }
         if (v instanceof ItemStack stack) {
             if (stack.isEmpty()) {
@@ -208,7 +256,7 @@ public final class SessionDump {
             return o;
         }
         if (v instanceof Optional<?> o) {
-            return o.isPresent() ? tree(o.get(), path, depth + 1) : JsonNull.INSTANCE;
+            return o.isPresent() ? tree(o.get(), path, depth + 1, left) : JsonNull.INSTANCE;
         }
         if (v instanceof OptionalInt o) {
             return o.isPresent() ? new JsonPrimitive(o.getAsInt()) : JsonNull.INSTANCE;
@@ -233,7 +281,7 @@ public final class SessionDump {
             if (v.getClass().isArray()) {
                 JsonArray a = new JsonArray();
                 for (int i = 0; i < Array.getLength(v); i++) {
-                    a.add(tree(Array.get(v, i), path, depth + 1));
+                    a.add(tree(Array.get(v, i), path, depth + 1, left));
                 }
                 return a;
             }
@@ -241,8 +289,8 @@ public final class SessionDump {
                 List<JsonArray> entries = new ArrayList<>();
                 for (Map.Entry<?, ?> e : m.entrySet()) {
                     JsonArray pair = new JsonArray();
-                    pair.add(tree(e.getKey(), path, depth + 1));
-                    pair.add(tree(e.getValue(), path, depth + 1));
+                    pair.add(tree(e.getKey(), path, depth + 1, left));
+                    pair.add(tree(e.getValue(), path, depth + 1, left));
                     entries.add(pair);
                 }
                 entries.sort(Comparator.comparing(p -> p.get(0).toString()));
@@ -253,7 +301,7 @@ public final class SessionDump {
             if (v instanceof Collection<?> c) {
                 List<JsonElement> items = new ArrayList<>();
                 for (Object x : c) {
-                    items.add(tree(x, path, depth + 1));
+                    items.add(tree(x, path, depth + 1, left));
                 }
                 if (v instanceof Set<?>) {
                     items.sort(Comparator.comparing(JsonElement::toString));
@@ -269,7 +317,7 @@ public final class SessionDump {
                     try {
                         var get = c.getAccessor();
                         get.setAccessible(true);
-                        o.add(c.getName(), tree(get.invoke(r), path, depth + 1));
+                        o.add(c.getName(), tree(get.invoke(r), path, depth + 1, left));
                     } catch (ReflectiveOperationException | RuntimeException e) {
                         o.addProperty(c.getName(), "<" + e + ">");
                     }
@@ -291,7 +339,7 @@ public final class SessionDump {
                                 o.add("buffer", sections((byte[]) f.get(v)));
                                 continue;
                             }
-                            o.add(f.getName(), tree(f.get(v), path, depth + 1));
+                            o.add(f.getName(), tree(f.get(v), path, depth + 1, left));
                         } catch (ReflectiveOperationException | RuntimeException e) {
                             o.addProperty(f.getName(), "<" + e + ">");
                         }
