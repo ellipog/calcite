@@ -162,7 +162,7 @@ import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
-import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
+import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
@@ -15114,7 +15114,16 @@ impl Network {
                 x_rot = 90.0f32
             }
         }
-        let saved_data = con.prepare.data.take()
+        // Their data read again, as `Ready.spawn` reads it a second time, `loadPlayerData`, and
+        // loads what that read: what reading it logs is logged again, and a `.dat` that can't be
+        // read copied aside again (CAL-1398). Upgrading what the spawn task's read upgraded
+        // throws only where the file changed between, which nothing of the server does while
+        // they configure; that read's data is kept then.
+        let first = con.prepare.data.take()
+        let saved_data = match self.player_data(con) {
+            ok(again) => again,
+            err(_) => first,
+        }
         // Their game modes and abilities, as `loadGameTypes` reads them and
         // `calculateGameModeForNewPlayer` picks the mode: the default where `force-gamemode` is on
         // or they have none (D239).
@@ -16840,14 +16849,18 @@ impl Network {
     }
 
     // `WitherRoseBlock.entityInside` of the player (D697): withered for 2
-    // seconds but on peaceful, where they aren't invulnerable to it, as one whose client hasn't
-    // loaded is, `ServerPlayer.isInvulnerableTo`.
+    // seconds but on peaceful, where they aren't invulnerable to `wither` damage,
+    // `ServerPlayer.isInvulnerableTo`, `spares`: `Invulnerable`, what they wear warding it off,
+    // a game rule, on their way to another dimension, or their client not loaded (CAL-1398).
     fn player_wither_rose(mut self, con: mut Connection) {
-        if self.world.settings.difficulty == Difficulty.Peaceful or not client_loaded(con) {
+        if self.world.settings.difficulty == Difficulty.Peaceful {
             return
         }
         let lf = self.living_facts.take() else return
-        _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0), none)
+        let source = Damage { kind: lf.damage.id("wither") }
+        if not self.spares(con, lf.damage, source) {
+            _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0), none)
+        }
         self.living_facts = some(lf)
     }
 
@@ -49483,8 +49496,11 @@ impl Network {
             let lit = con.player.fire + 1
             set_player_fire(mut con, lit)
             if con.player.fire == 0 {
+                // `igniteForSeconds(8)`: alight, and their freezing gone, `clearFreeze`
+                // (CAL-1398).
                 let burning = player_burning(con, 160)
                 set_player_fire(mut con, burning)
+                con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
             }
             if let lf = self.living_facts.take() {
                 _ = self.hurt_player(mut con, lf, source, 5.0f32)
@@ -51245,7 +51261,7 @@ impl Network {
     fn use_interaction(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32) {
         var all = es
         let b = all.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
-        let ((x, _, z), _, _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+        let ((x, _, z), _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
         let pose = con.player.entity_data.number(POSE_ID)
         let near = entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, b, 3.0)
         if not self.world.dims[d].border.within(f64(i32.saturate(x.floor())), f64(i32.saturate(z.floor()))) or not near or con.player.mode == GameType.Spectator {
@@ -63912,7 +63928,7 @@ impl Network {
                 return self.attack_projectile(mut con, d, es, id, false)
             }
             let body = es.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
-            let ((bx, _, bz), _, _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+            let ((bx, _, bz), _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
             self.put_entities(d, es)
             if self.attackable(con, d, body, bx, bz) and self.charged(con) {
                 self.attacking = some((con.conn.slot(), id))
@@ -63990,7 +64006,7 @@ impl Network {
             // `Player.attack` on a boat or a minecart, `VehicleEntity.hurtServer`, made once their
             // connection's back among the others, `attack_boat` and `attack_cart` (CAL-315).
             let body = es.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
-            let ((bx, _, bz), _, _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+            let ((bx, _, bz), _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
             self.put_entities(d, es)
             if self.attackable(con, d, body, bx, bz) and self.charged(con) {
                 self.attacking = some((con.conn.slot(), id))
@@ -64799,7 +64815,8 @@ impl Network {
     // `swept`, each hurt in its turn (CAL-291): a mob or armor stand by `sweep_living`, the
     // attacker's connection lent; a player by their slot, hurt as a mob it reaches is, `doSweepAttack`
     // (CAL-162): by 1 and the attacker's sweeping damage ratio of the attack's damage, as their
-    // weapon's enchantments change it against them, times its strength, `hurt_player_by`, named
+    // weapon's enchantments change it against them, times its strength, `hurt_player_by`, its
+    // armor effectiveness against their armor as the target's (CAL-1398), named
     // as the attack's target's death message would; where it hurt them, knocked back `0.4F` along
     // the attacker's facing, `push_player`, and what enchantments do after it,
     // `player_post_attack`. Each connection's out of the others only while what's done to it is.
@@ -64821,9 +64838,20 @@ impl Network {
             let ratio = f32.nearest(con.player.attributes.value(attribute_id(String("sweeping_damage_ratio")) ?? 0))
             let raw = 1.0f32 + ratio * s.base
             var amount = raw
+            // Their weapon and its damage context against this player, for its armor
+            // effectiveness against their armor, `armor_pending`, as the attack's target's
+            // (CAL-1398).
+            var armor: (Tag, LootParams)? = none
             if s.enchanted {
                 if let w = weapon_of(con) {
-                    amount = self.enchanted_on_player(d, con, w, "minecraft:damage", p, raw)
+                    if let lent = self.player_view(p, true) {
+                        var view = lent
+                        let looted = self.looted_at(p) ?? player_loot(view, self.profile_at(p))
+                        let this = self.enchant_asked_at(d, p, looted)
+                        amount = self.enchanted(d, con, w.copy(), "minecraft:damage", mut view, this, raw)
+                        armor = some((w, damage_context(self.brief_of(con), view, this)))
+                        self.view_back(p, view, true)
+                    }
                 }
             }
             amount = amount * s.strength
@@ -64835,7 +64863,9 @@ impl Network {
                 self.connections[p] = some(victim)
                 return
             }
+            self.armor_pending = armor
             let hurt = self.hurt_player_by(mut victim, lf, s.source, amount, blame)
+            self.armor_pending = none
             self.living_facts = some(lf)
             if hurt {
                 self.push_player(mut victim, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
@@ -66039,7 +66069,7 @@ impl Network {
             self.put_entities(d, all)
             return
         }
-        let ((bx, _, bz), _, _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+        let ((bx, _, bz), _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
         let out_of_control = all.list.boat_out_of_control(id)
         let room = all.list.has_room(id)
         let chest = all.list.boat_has_chest(id)
@@ -66107,7 +66137,7 @@ impl Network {
             return false
         }
         let buuid = match es.list.boat_heard(id, "") { some((u, _)) => u, none => (0i64, 0i64) }
-        let ((bx, by, bz), _, _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+        let ((bx, by, bz), _, _) = es.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
         var steps = List<LeashStep>()
         var result = INTERACT_PASS
         var without_item = false
@@ -66257,7 +66287,7 @@ impl Network {
             self.put_entities(d, all)
             return
         }
-        let ((bx, _, bz), _, _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+        let ((bx, _, bz), _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32)
         let room = all.list.has_room(id)
         let chest = all.list.cart_has_chest(id)
         let furnace = all.list.cart_furnace(id)
@@ -82602,6 +82632,18 @@ impl Network {
         return self.type_name_in(es, p).get_string(self.lang)
     }
 
+    // The entity `p`'s name, `getName` (CAL-1398): its custom name without what clicking it
+    // does, `removeAction`, an item's as it is, `ItemEntity.getName`, else its type's,
+    // `type_name_in`.
+    fn name_in(self, es: LevelEntities, p: Picking) -> Component {
+        if let saved = p.name {
+            if let ok(c) = Component.from_nbt(saved.copy()) {
+                return if p.kind == "minecraft:item" { c } else { without_clicks(c) }
+            }
+        }
+        return self.type_name_in(es, p)
+    }
+
     // The name of the entity `p`'s type as it names itself, `getTypeName` (CAL-165): a mob's own
     // where it has one, as a villager's is its profession's; an item's its stack's item's
     // name, `getItemName`, through the items that name themselves, `Item.getName(stack)`,
@@ -88927,13 +88969,13 @@ impl Network {
             let to = (clamp_f64(v.x, -3.0e7, 3.0e7), clamp_f64(v.y, -2.0e7, 2.0e7), clamp_f64(v.z, -3.0e7, 3.0e7))
             let (first, last) = (con.player.vehicle_first_good, con.player.vehicle_last_good)
             let steered = self.steer(d, mut con, vehicle, to, wrap_degrees(v.y_rot), wrap_degrees(v.x_rot), v.on_ground, first, last)
+            // Its name as text, `getPlainTextName`, its custom name or its type's (CAL-1398).
             let es = self.take_entities(d)
-            let placed = es.list.placed(vehicle)
-            self.put_entities(d, es)
-            let name = match placed {
-                some((_, _, _, n)) => n,
+            let name = match es.list.picking(vehicle) {
+                some(p) => self.name_in(es, p).get_string(self.lang),
                 none => String(),
             }
+            self.put_entities(d, es)
             match steered {
                 Steered.Nothing => {},
                 Steered.TooQuick(at, yr, xr) => {
@@ -88943,16 +88985,18 @@ impl Network {
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
-                Steered.Refused(at, yr, xr, wrong) => {
-                    if wrong {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly!"))
+                // Moved wrongly, with how far across it ended from where its client put it
+                // (CAL-1398).
+                Steered.Refused(at, yr, xr, missed) => {
+                    if missed > 0.0625 {
+                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
                     }
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
-                Steered.Taken(from, now, wrong, floating) => {
-                    if wrong {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly!"))
+                Steered.Taken(from, now, missed, floating) => {
+                    if missed > 0.0625 {
+                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
                     }
                     let (ox, oy, oz) = from
                     let (nx, ny, nz) = now
@@ -88974,9 +89018,17 @@ impl Network {
             let es = self.take_entities(d)
             let placed = es.list.placed(vehicle)
             self.put_entities(d, es)
-            let ((ax, ay, az), yr, xr, name) = placed else return true
+            let ((ax, ay, az), yr, xr) = placed else return true
             let (dx, dy, dz) = (ax - v.x, ay - v.y, az - v.z)
             if con.player.tick_count - con.player.vehicle_reset_at > 20 or dx * dx + dy * dy + dz * dz > 1.0 {
+                // Its name, `getName`, a component the log prints as Java's `toString` does
+                // (CAL-1398).
+                let lent = self.take_entities(d)
+                let name = match lent.list.picking(vehicle) {
+                    some(p) => java_string(self.name_in(lent, p)),
+                    none => String(),
+                }
+                self.put_entities(d, lent)
                 self.logs.push(Entry.warn("{player_name(con)} was expected to be controlling vehicle {name} but was not. Resetting vehicle position."))
                 self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 con.player.vehicle_reset_at = con.player.tick_count
@@ -91875,9 +91927,11 @@ impl Network {
         con.player.impulse_grace = 0
         con.player.impulse_at = none
         self.own_sound(con, String(if damage > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }), 1.0f32, 1.0f32)
+        // The block's, `playBlockFallSound`, not for one who's `Silent`, though their own sound,
+        // `Player.playSound`, is heard all the same (CAL-1398).
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let below = self.levels[d].collision_state(i32.saturate(x.floor()), i32.saturate((y - f64(0.2f32)).floor()), i32.saturate(z.floor())) ?? 0
-        if not f.is_air(below) {
+        if not con.player.entity_data.flag(SILENT) and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
             self.own_sound(con, name, volume * 0.5f32, pitch * 0.75f32)
         }
@@ -101585,6 +101639,9 @@ impl Network {
             return
         }
         self.take_out(mut con, true)
+        // Then `TextFilter.leave`, as `removePlayerFromWorld` ends, their chat chain closed and
+        // nothing more of theirs taken from the filter (CAL-1398).
+        self.filter_leave(con)
     }
 
     // `leave`'s work on `con`, which keeps what it did to the player. Where `goodbye` is false,
