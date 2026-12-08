@@ -16,6 +16,6 @@ export const PAGES = {
 	download: {
 		path: '/download',
 		title: 'Download',
-		description: "Calcite's nightly builds for Windows and Linux: the newest commit whose tests passed, built each night, with how to start one and what it does first.",
+		description: "Calcite's nightly builds for Windows, Linux and macOS: the newest commit whose tests passed, built each night, with how to start one and what it does first.",
 	},
 } as const;

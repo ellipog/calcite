@@ -1,13 +1,12 @@
-# Nightly builds of the Calcite server (CAL-230, CAL-475). Once a day the newest commit on main
-# whose rig run passed is built in release for Windows and Linux on x86-64 and published as the
-# prerelease `nightly`, made again on that commit each time. The assets keep their names, so their
-# addresses always give the newest build; the site's download page links them and reads
-# `nightly.json` beside them. A day when that commit is already the nightly builds nothing, unless
-# the run is by hand with `force`. It's built with the Calx commit that rig run tested it with,
-# installed from Calx's release of that commit, or built from source where there's none, and with
-# the clang rig builds with, the runner image's; the notes name both commits. No Mojang code goes
-# in an archive: the server reads vanilla's data from the game, or downloads it from Mojang, the
-# first time it starts.
+# Nightly builds of the Calcite server (CAL-230, CAL-475, CAL-1436). Once a day the newest commit
+# on main whose rig run passed is built in release for Windows, Linux and macOS (x86-64 and ARM64)
+# and published as the prerelease `nightly`, made again on that commit each time. The assets keep
+# their names, so their addresses always give the newest build; the site's download page links them
+# and reads `nightly.json` beside them. A day when that commit is already the nightly builds
+# nothing, unless the run is by hand with `force`. It's built with the Calx commit that rig run
+# tested it with, installed from Calx's release of that commit, or built from source where there's
+# none; the notes name both commits. No Mojang code goes in an archive: the server reads vanilla's
+# data from the game, or downloads it from Mojang, the first time it starts.
 name: nightly
 
 on:
@@ -122,7 +121,12 @@ jobs:
           if [ -n "$release" ] && [ "$(gh api "repos/ellipog/calx/commits/$release" --jq .sha)" = "$calx" ]; then
             version=${release#v}
             assets=$(gh api "repos/ellipog/calx/releases/tags/$release" --jq '.assets[].name')
-            for a in "calx-$version-windows-x64.zip" "calx-$version-linux-x64.tar.gz"; do
+            for a in \
+              "calx-$version-windows-x64.zip" \
+              "calx-$version-windows-arm64.zip" \
+              "calx-$version-linux-x64.tar.gz" \
+              "calx-$version-linux-arm64.tar.gz" \
+              "calx-$version-macos-arm64.tar.gz"; do
               if ! grep -qxF "$a" <<< "$assets" || ! grep -qxF "$a.sha256" <<< "$assets"; then
                 release=""
               fi
@@ -138,7 +142,7 @@ jobs:
             if [ "$EVENT" = "workflow_run" ] && [ "$pending" != "0" ]; then
               skip "Calx's CI hasn't released ${calx:0:7} yet, so a later run builds ${sha:0:7}."
             fi
-            echo "::notice::Calx ${calx:0:7} has no release, so it's built from source."
+            echo "::notice::Calx ${calx:0:7} has no release with all 5 targets, so it's built from source."
           fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
           echo "Building ${sha:0:7}, committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG."
@@ -155,18 +159,41 @@ jobs:
   build:
     needs: pick
     if: needs.pick.outputs.build == 'true'
-    name: build (${{ matrix.platform }})
+    name: build (${{ matrix.target }})
     strategy:
       fail-fast: true
       matrix:
         include:
           - os: windows-latest
+            target: windows-x64
             platform: windows
+            arch: x64
             asset: calcite-windows-x64.zip
             calx: zip
-          - os: ubuntu-latest
+          - os: windows-11-arm
+            target: windows-arm64
+            platform: windows
+            arch: arm64
+            asset: calcite-windows-arm64.zip
+            calx: zip
+          # The oldest supported Ubuntu, so the Linux builds run on glibc 2.35 and later.
+          - os: ubuntu-22.04
+            target: linux-x64
             platform: linux
+            arch: x64
             asset: calcite-linux-x64.tar.gz
+            calx: tar.gz
+          - os: ubuntu-22.04-arm
+            target: linux-arm64
+            platform: linux
+            arch: arm64
+            asset: calcite-linux-arm64.tar.gz
+            calx: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            platform: macos
+            arch: arm64
+            asset: calcite-macos-arm64.tar.gz
             calx: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -186,7 +213,7 @@ jobs:
         with:
           path: workflow
           sparse-checkout: .github/nightly
-      # The objects and ThinLTO's machine code from the last nightly build on this system, so only
+      # The objects and ThinLTO's machine code from the last nightly build on this target, so only
       # the modules that changed since are compiled again. They're an artifact, not in the Actions
       # cache: rig's caches fill that past its 10 GB, and GitHub drops the least recently used
       # until it's under, which kept about 20 minutes of rig's entries on 2026-11-29. rig's own
@@ -198,7 +225,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: nightly-objects-${{ matrix.platform }}
+          NAME: nightly-objects-${{ matrix.target }}
         run: |
           set -euo pipefail
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main")][0].workflow_run.id // ""')
@@ -207,49 +234,82 @@ jobs:
       - uses: actions/download-artifact@v4
         if: steps.objects.outputs.run != ''
         with:
-          name: nightly-objects-${{ matrix.platform }}
+          name: nightly-objects-${{ matrix.target }}
           path: calx-cache
           run-id: ${{ steps.objects.outputs.run }}
           github-token: ${{ github.token }}
-      - uses: actions/setup-python@v5
-        if: needs.pick.outputs.calx_release == ''
-        with:
-          python-version: "3.x"
-      # The runner's image has LLVM, clang and lld among it, in /usr/lib/llvm-<version>/bin; apt
-      # only added the packages that name them `clang` and `ld.lld`. So the newest of those folders
-      # with all three goes on the path, and Ninja comes from PyPI only when building Calx from
-      # source. rig.yml finds clang the same way, so both build with the same one.
+      # Use an image's preinstalled LLVM 18+ if it has clang, clang++ and ld.lld; otherwise
+      # install clang-20 and lld-20 from apt.llvm.org (as Ubuntu 22.04 ships LLVM 14). Ninja is
+      # installed only when building Calx from source.
       - name: Install clang, lld and Ninja
         if: runner.os == 'Linux'
         timeout-minutes: 20
         env:
           CALX_RELEASE: ${{ needs.pick.outputs.calx_release }}
         run: |
-          if [ -z "$CALX_RELEASE" ]; then
-            python -m pip install ninja
-          fi
+          set -euo pipefail
+          apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+            ver=${d#/usr/lib/llvm-}
+            ver=${ver%/bin}
+            if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 18 ] && [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
               llvm="$d"
             fi
           done
           if [ -n "$llvm" ]; then
             echo "$llvm" >> "$GITHUB_PATH"
-            "$llvm/clang" --version
+            "$llvm/clang" --version | head -1
+            if [ -z "$CALX_RELEASE" ] && ! command -v ninja > /dev/null; then
+              for try in 1 2 3; do
+                if sudo timeout 300 apt-get $apt_opts update && sudo timeout 300 apt-get $apt_opts install -y --no-install-recommends ninja-build; then
+                  exit 0
+                fi
+                echo "apt-get failed or hung on try $try"
+                sleep 15
+              done
+              exit 1
+            fi
             exit 0
           fi
+          pkgs=(clang-20 lld-20)
+          if [ -z "$CALX_RELEASE" ]; then pkgs+=(ninja-build); fi
+          codename=$(lsb_release -cs)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/$codename/ llvm-toolchain-$codename-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list > /dev/null
           for try in 1 2 3; do
-            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld; then
+            if sudo timeout 300 apt-get $apt_opts update && sudo timeout 600 apt-get $apt_opts install -y --no-install-recommends "${pkgs[@]}"; then
+              echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+              /usr/lib/llvm-20/bin/clang --version | head -1
               exit 0
             fi
             echo "apt-get failed or hung on try $try"
             sleep 15
           done
           exit 1
-      # Puts the MSVC libraries the linker needs on the environment.
-      - uses: ilammy/msvc-dev-cmd@v1
+      # Puts the MSVC libraries the linker needs on the environment: whatever Visual Studio's
+      # vcvars64.bat, or vcvarsarm64.bat on Arm, sets or changes is kept for the steps after.
+      - name: MSVC environment
         if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          $vcvars = "vcvars64.bat"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $tools = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+            $vcvars = "vcvarsarm64.bat"
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $tools -property installationPath
+          if (-not $vs) { throw "there's no Visual Studio with the C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vs\VC\Auxiliary\Build\$vcvars`" > nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "$vcvars failed" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$matches[1]] -ne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
+          }
       # The archive has the compiler, runtime and std, and no toolchain, which is a download of its
       # own, so calx builds with the clang on the path, as rig's does.
       - name: Install calx ${{ needs.pick.outputs.calx_version }}
@@ -258,22 +318,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.pick.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.pick.outputs.calx_version }}-${{ matrix.platform }}-x64.${{ matrix.calx }}
+          ARCHIVE: calx-${{ needs.pick.outputs.calx_version }}-${{ matrix.target }}.${{ matrix.calx }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/calx-release"
           mkdir -p "$dir"
           cd "$dir"
           gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
-          sha256sum -c "$ARCHIVE.sha256"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            shasum -a 256 -c "$ARCHIVE.sha256"
+          else
+            sha256sum -c "$ARCHIVE.sha256"
+          fi
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z x "$ARCHIVE" > /dev/null
           else
             tar -xzf "$ARCHIVE"
           fi
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
-      # Where Calx has no release of the commit: the compiler rig.yml built and kept for it, or else
-      # one built here.
+      # Where Calx has no release of the commit: the compiler cached for it, or else one built here.
       - uses: actions/checkout@v4
         if: needs.pick.outputs.calx_release == ''
         with:
@@ -282,27 +345,64 @@ jobs:
           path: calx
       - name: Install Ninja
         if: needs.pick.outputs.calx_release == '' && runner.os == 'Windows'
-        run: python -m pip install ninja
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if ($vs -and (Test-Path "$dir\ninja.exe")) {
+            Write-Host "Using Visual Studio's Ninja, $(& "$dir\ninja.exe" --version)"
+            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            exit 0
+          }
+          $name = "ninja-win.zip"
+          $sum = "F550FEC705B6D6FF58F2DB3C374C2277A37691678D6ABA463ADCBB129108467A"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $name = "ninja-winarm64.zip"
+            $sum = "79C96A50E0DEAFEC212CFA85AA57C6B74003F52D9D1673DDCD1EAB1C958C5900"
+          }
+          $zip = "$env:RUNNER_TEMP\$name"
+          foreach ($wait in 10, 30, 60, 0) {
+            try {
+              Invoke-WebRequest "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$name" -OutFile $zip
+              break
+            } catch {
+              if ($wait -eq 0) { throw "Ninja's download failed: $_" }
+              Write-Host "Ninja's download failed: $_"
+              Start-Sleep -Seconds $wait
+            }
+          }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $sum) { throw "$name's SHA-256 is $hash" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
+          "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Install Ninja
+        if: needs.pick.outputs.calx_release == '' && runner.os == 'macOS'
+        run: command -v ninja || brew install ninja
       - uses: actions/cache/restore@v4
         if: needs.pick.outputs.calx_release == ''
         id: calx-build
         with:
-          path: calx/build/compiler/${{ matrix.platform }}
-          key: calx-build-${{ matrix.platform }}-${{ needs.pick.outputs.calx }}
+          path: calx/build/compiler/${{ matrix.target }}
+          key: calx-build-${{ matrix.target }}-${{ needs.pick.outputs.calx }}
       # The Windows image's MSVC STL 14.52 wants clang 22 and stops at its first header,
       # STL1000, while the image's LLVM is 20 (2026-11-18); calx's compiler builds and runs with
-      # the check let through. On Linux the variable is empty.
+      # the check let through. On Linux and macOS the variable is empty.
       - name: Build calx
         if: needs.pick.outputs.calx_release == '' && steps.calx-build.outputs.cache-hit != 'true'
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           CXXFLAGS: ${{ runner.os == 'Windows' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
         run: |
-          cmake -S calx/compiler -B calx/build/compiler/${{ matrix.platform }} -G Ninja -DCMAKE_CXX_COMPILER=clang++
-          ninja -C calx/build/compiler/${{ matrix.platform }}
+          set -euo pipefail
+          extra=()
+          if [ "$RUNNER_OS" = "Linux" ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
+          cmake -S calx/compiler -B "calx/build/compiler/$TARGET" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}"
+          ninja -C "calx/build/compiler/$TARGET"
       - name: Put calx on the path
         if: needs.pick.outputs.calx_release == ''
         shell: bash
-        run: echo "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.platform }}" >> "$GITHUB_PATH"
+        run: echo "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.target }}" >> "$GITHUB_PATH"
       - name: Build Calcite
         shell: bash
         working-directory: calcite
@@ -315,10 +415,17 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/calcite"
           # The runners' processors differ, and the same build took 1.4 times as long on an EPYC 7763
           # as on a 9V45 (CAL-475).
-          if [ "$RUNNER_OS" = "Linux" ]; then lscpu | grep "^Model name"; else pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            lscpu | grep "^Model name" || true
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            sysctl -n machdep.cpu.brand_string || true
+          else
+            pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" || true
+          fi
           # Frame pointers on Linux, so `perf record -g` follows a sample's whole stack: perf's DWARF
           # unwinding copies 64 KB of stack a sample, less than some of Calcite's frames (CLX-507).
-          # Profilers on Windows unwind from the tables every x64 program has (CAL-574).
+          # Profilers on Windows unwind from the tables every program has (CAL-574), and macOS
+          # ARM64 preserves frame pointers by ABI.
           if [ "$RUNNER_OS" = "Linux" ]; then export CALX_PROFILE=1; fi
           touch "$RUNNER_TEMP/build-start"
           sleep 1
@@ -339,7 +446,7 @@ jobs:
         id: objects-saved
         continue-on-error: true
         with:
-          name: nightly-objects-${{ matrix.platform }}
+          name: nightly-objects-${{ matrix.target }}
           path: |
             calx-cache/obj
             calx-cache/lto
@@ -351,7 +458,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: nightly-objects-${{ matrix.platform }}
+          NAME: nightly-objects-${{ matrix.target }}
           KEEP: ${{ steps.objects-saved.outputs.artifact-id }}
         run: |
           set -euo pipefail
@@ -362,6 +469,7 @@ jobs:
       - name: Pack it
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           ASSET: ${{ matrix.asset }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
@@ -375,15 +483,18 @@ jobs:
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             (cd "$out" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$ASSET" calcite > /dev/null)
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            # ustar avoids PAX headers so the download page's browser setup repacker handles the archive directly.
+            COPYFILE_DISABLE=1 tar --format ustar -czf "dist/$ASSET" -C "$out" calcite
           else
             # The newest glibc the server's symbols ask for, which the download page names.
-            objdump -T "$out/calcite/calcite" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1 > dist/glibc.txt
+            objdump -T "$out/calcite/calcite" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1 > "dist/glibc-$TARGET.txt"
             tar -czf "dist/$ASSET" -C "$out" calcite
           fi
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
-          name: nightly-${{ matrix.platform }}
+          name: nightly-dist-${{ matrix.target }}
           path: dist/
           retention-days: 3
 
@@ -394,7 +505,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: nightly-*
+          pattern: nightly-dist-*
           merge-multiple: true
       - name: Publish the nightly
         working-directory: dist
@@ -409,18 +520,29 @@ jobs:
         run: |
           set -euo pipefail
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          glibc=$(cat glibc.txt)
-          rm glibc.txt
-          files="calcite-windows-x64.zip calcite-linux-x64.tar.gz"
+          glibc_x64=$(cat glibc-linux-x64.txt)
+          glibc_arm64=$(cat glibc-linux-arm64.txt)
+          glibc=$(printf '%s\n%s\n' "$glibc_x64" "$glibc_arm64" | sort -V | tail -1)
+          rm glibc-linux-x64.txt glibc-linux-arm64.txt
+          files="calcite-windows-x64.zip calcite-windows-arm64.zip calcite-linux-x64.tar.gz calcite-linux-arm64.tar.gz calcite-macos-arm64.tar.gz"
           sha256sum $files > SHA256SUMS
           assets='[]'
           for f in $files; do
             assets=$(jq --arg name "$f" --argjson size "$(stat -c %s "$f")" --arg sha256 "$(sha256sum "$f" | cut -d' ' -f1)" '. + [{name: $name, size: $size, sha256: $sha256}]' <<< "$assets")
           done
           # calx_release is Calx's release the compiler came from, or null where it was built from
-          # source.
-          jq -n --arg commit "$SHA" --arg committed "$COMMITTED" --arg calx "$CALX" --arg release "$CALX_RELEASE" --arg built "$built" --arg glibc "$glibc" --argjson assets "$assets" \
-            '{commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, assets: $assets}' > nightly.json
+          # source. glibc stays at top level for compatibility, with per-arch values beside it.
+          jq -n \
+            --arg commit "$SHA" \
+            --arg committed "$COMMITTED" \
+            --arg calx "$CALX" \
+            --arg release "$CALX_RELEASE" \
+            --arg built "$built" \
+            --arg glibc "$glibc" \
+            --arg glibc_x64 "$glibc_x64" \
+            --arg glibc_arm64 "$glibc_arm64" \
+            --argjson assets "$assets" \
+            '{commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, glibc_by_arch: {x64: $glibc_x64, arm64: $glibc_arm64}, assets: $assets}' > nightly.json
           cat nightly.json
           short=${SHA:0:7}
           title="Calcite nightly ${COMMITTED%%T*} ($short)"
@@ -434,9 +556,12 @@ jobs:
           A development build of Calcite from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on main whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
 
           - **Windows** (x86-64): \`calcite-windows-x64.zip\`
-          - **Linux** (x86-64, glibc $glibc or later): \`calcite-linux-x64.tar.gz\`
+          - **Windows** (ARM64): \`calcite-windows-arm64.zip\`
+          - **Linux** (x86-64, glibc $glibc_x64 or later): \`calcite-linux-x64.tar.gz\`
+          - **Linux** (ARM64, glibc $glibc_arm64 or later): \`calcite-linux-arm64.tar.gz\`
+          - **macOS** (Apple Silicon): \`calcite-macos-arm64.tar.gz\`
 
-          Unpack it and start \`calcite\` in the folder you want the server's files in. [Getting started](https://calcitemc.com/docs/start) says what it does the first time and how to let players in. \`SHA256SUMS\` has the archives' checksums.
+          Unpack it and start \`calcite\` in the folder you want the server's files in. On macOS, builds are signed ad hoc; if you downloaded the archive in a browser, run \`xattr -dr com.apple.quarantine calcite\` before starting it. [Getting started](https://calcitemc.com/docs/start) says what it does the first time and how to let players in. \`SHA256SUMS\` has the archives' checksums.
 
           Calcite is open source under the MIT License, in \`LICENSE\` in each archive. Calcite contains no Mojang code or assets: the first time it starts, it reads vanilla's data from Minecraft's client jar, from the game or from Mojang.
           EOF

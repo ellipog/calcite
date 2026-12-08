@@ -1,12 +1,11 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { Downloads } from '@/components/site/downloads';
 import { Band, PageHead, SectionHead } from '@/components/site/parts';
 import { Setup } from '@/components/site/setup/setup';
-import { buttonClass } from '@/components/ui/button';
-import { Callout, Disclosure } from '@/components/ui/feedback';
-import { CodeBlock } from '@/components/ui/overlay';
-import { Panel } from '@/components/ui/text';
+import { Callout } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
+import { TARGET_LIST, type Nightly, type TargetId } from '@/lib/downloads';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import { PAGES } from '@/lib/pages';
@@ -15,19 +14,10 @@ import { SITE } from '@/lib/site';
 export const metadata: Metadata = meta(PAGES.download);
 
 // What the nightly workflow (.github/workflows/nightly.yml) writes beside the archives: the commit
-// built, when, with which Calx, the glibc the Linux build needs, and each archive's size and
+// built, when, with which Calx, the glibc the Linux builds need, and each archive's size and
 // checksum. Read again at most once an hour. The archives' addresses never change, so the buttons
 // give the newest build whatever this says, and without it.
 export const revalidate = 3600;
-
-interface Nightly {
-	commit: string;
-	committed: string;
-	calx: string;
-	built: string;
-	glibc: string;
-	assets: { name: string; size: number; sha256: string }[];
-}
 
 async function nightly(): Promise<Nightly | null> {
 	try {
@@ -39,29 +29,19 @@ async function nightly(): Promise<Nightly | null> {
 	}
 }
 
-const BUILDS = [
-	{
-		system: 'Windows',
-		file: 'calcite-windows-x64.zip',
-		needs: () => 'Windows 10 or 11, on x86-64.',
-		lang: 'powershell',
-		start: 'Expand-Archive calcite-windows-x64.zip -DestinationPath .\ncd calcite\n.\\calcite.exe',
-	},
-	{
-		system: 'Linux',
-		file: 'calcite-linux-x64.tar.gz',
-		needs: (n: Nightly | null) => `Linux on x86-64, with ${n?.glibc ? `glibc ${n.glibc} or later, ` : ''}libcurl and CA certificates.`,
-		lang: 'sh',
-		start: 'tar -xzf calcite-linux-x64.tar.gz\ncd calcite\n./calcite',
-	},
-] as const;
-
 const day = (iso: string) => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 
 export default async function Download() {
 	const n = await nightly();
-	const size = (file: string) => n?.assets.find((a) => a.name === file)?.size;
+	const sizes: Partial<Record<TargetId, number>> = {};
+	const available: TargetId[] | undefined = n ? [] : undefined;
+	for (const t of TARGET_LIST) {
+		const a = n?.assets.find((x) => x.name === t.file);
+		if (a) {
+			sizes[t.id] = a.size;
+			available?.push(t.id);
+		}
+	}
 	return (
 		<>
 			<JsonLd things={[trail([[PAGES.download.title, PAGES.download.path]])]} />
@@ -69,7 +49,7 @@ export default async function Download() {
 				title="Download"
 				lead={
 					<p>
-						There&apos;s no release of Calcite yet. Each night the newest commit whose tests passed is built for Windows and Linux, and those builds are here. To build it yourself instead, <Link href="/docs/start" className="link">Getting started</Link> says how.
+						There&apos;s no release of Calcite yet. Each night the newest commit whose tests passed is built for Windows, Linux and macOS, and those builds are here. To build it yourself instead, <Link href="/docs/start" className="link">Getting started</Link> says how.
 					</p>
 				}
 			>
@@ -81,31 +61,7 @@ export default async function Download() {
 			</PageHead>
 
 			<section className="wrap mt-8">
-				<div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-					{BUILDS.map((b) => {
-						const asset = n?.assets.find((a) => a.name === b.file);
-						return (
-							<Panel key={b.system} label={b.system} className="grid content-start gap-5">
-								<p className="leading-normal">{b.needs(n)}</p>
-								<a href={SITE.nightly + b.file} className={buttonClass({ className: 'justify-self-start' })}>
-									Download for {b.system}
-									{asset && <span className="font-mono text-xs font-normal">{mb(asset.size)}</span>}
-								</a>
-								<Disclosure summary="How to start it">
-									<div className="grid gap-4 pt-1 pb-1">
-										<CodeBlock code={b.start} lang={b.lang} comment={null} />
-										{asset && (
-											<p className="font-mono text-xs leading-normal break-all">
-												<span className="label mr-2">sha-256</span>
-												{asset.sha256}
-											</p>
-										)}
-									</div>
-								</Disclosure>
-							</Panel>
-						);
-					})}
-				</div>
+				<Downloads nightly={n} />
 				<p className="mt-6 max-w-[72ch] text-[15px] leading-normal">
 					{n ? (
 						<>
@@ -142,7 +98,7 @@ export default async function Download() {
 						</p>
 					}
 				/>
-				<Setup defaults={DATA.calciteProperties} sizes={{ windows: size('calcite-windows-x64.zip'), linux: size('calcite-linux-x64.tar.gz') }} />
+				<Setup defaults={DATA.calciteProperties} sizes={sizes} available={available} />
 			</Band>
 
 			<Band>

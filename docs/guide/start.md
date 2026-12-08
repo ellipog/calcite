@@ -9,10 +9,13 @@ There's no release of Calcite yet. You can download a nightly build, or build it
 
 ## Download a nightly
 
-Each night the newest commit on `main` whose tests passed is built for Windows and Linux on x86-64. [calcitemc.com/download](https://calcitemc.com/download) has the downloads, and so does the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly) on GitHub, with each build's commit and checksums. The archives' addresses don't change from night to night:
+Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64). [calcitemc.com/download](https://calcitemc.com/download) has the downloads, and so does the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly) on GitHub, with each build's commit and checksums. The archives' addresses don't change from night to night:
 
-- Windows: <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
-- Linux: <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
+- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
+- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
 
 A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, its `LICENSE`, `NOTICE` and a short readme. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
 
@@ -32,10 +35,16 @@ On Linux the build needs:
 
 Desktop installs and most server images have both already. Minimal container images such as `ubuntu` and `debian` don't: see [Docker](#docker).
 
+On macOS (Apple Silicon), the build is signed ad hoc. If you downloaded the archive in a browser, clear its quarantine attribute before starting it:
+
+```sh
+xattr -dr com.apple.quarantine calcite
+```
+
 ## What you need to build it
 
-- Windows or Linux, on x86-64.
-- [Calx](https://calxlang.com), with clang and lld from LLVM 18 or later, which Calx builds programs with. [Install Calx](https://calxlang.com/guide/install/) says how to get them.
+- Windows or Linux (x86-64 or ARM64), or macOS on Apple Silicon.
+- [Calx](https://calxlang.com), with clang and lld from LLVM 18 or later (the Calx installer brings its own; on macOS it also uses Apple's Command Line Tools). [Install Calx](https://calxlang.com/guide/install/) says how to get them.
 - Git.
 - Minecraft: Java Edition, to join with.
 
@@ -47,7 +56,7 @@ On Windows, in PowerShell:
 irm https://calxlang.com/install.ps1 | iex
 ```
 
-On Linux:
+On Linux or macOS:
 
 ```sh
 curl -fsSL https://calxlang.com/install.sh | sh
@@ -114,15 +123,17 @@ To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which 
 
 ## Docker
 
-A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the nightly with its files in `/data`:
+A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the nightly with its files in `/data`, picking `calcite-linux-x64.tar.gz` or `calcite-linux-arm64.tar.gz` from Docker's `TARGETARCH` so the same file builds on both x86-64 and ARM64:
 
 ```dockerfile
 FROM ubuntu:26.04
+ARG TARGETARCH
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 \
- && rm -rf /var/lib/apt/lists/*
-ADD https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz /tmp/calcite.tar.gz
-RUN tar -xzf /tmp/calcite.tar.gz -C /opt && rm /tmp/calcite.tar.gz
+ && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
+ && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+    | tar -xz -C /opt
 WORKDIR /data
 EXPOSE 25565
 CMD ["/opt/calcite/calcite"]

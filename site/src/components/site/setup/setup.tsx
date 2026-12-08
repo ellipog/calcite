@@ -15,6 +15,18 @@ import { Slider } from '@/components/ui/slider';
 import { Sub } from '@/components/ui/sub';
 import { Tabs } from '@/components/ui/tabs';
 import { cn } from '@/lib/cn';
+import {
+	ARCH_OPTIONS,
+	detectTarget,
+	mb,
+	OS_OPTIONS,
+	startCommand,
+	targetFor,
+	TARGETS,
+	type Arch,
+	type Os,
+	type TargetId,
+} from '@/lib/downloads';
 import { retar, rezip, zipOf } from '@/lib/setup/archive';
 import {
 	applyPreset,
@@ -43,12 +55,7 @@ import {
 import { IconPicker, ServerRow, toIcon, type Fit } from './parts';
 import { Players } from './players';
 
-type Os = 'windows' | 'linux';
-const ARCHIVE: Record<Os, { file: string; ext: string; title: string }> = {
-	windows: { file: 'calcite-windows-x64.zip', ext: 'zip', title: 'Windows' },
-	linux: { file: 'calcite-linux-x64.tar.gz', ext: 'tar.gz', title: 'Linux' },
-};
-const mb = (b: number) => `${(b / 1048576).toFixed(1)} MB`;
+const OS_LABELS = OS_OPTIONS.map((o) => o.label);
 
 interface Job {
 	label: string;
@@ -86,31 +93,39 @@ function Group({ title, children, className }: { title: string; children: React.
 	);
 }
 
-export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Record<Os, number>> }) {
+export function Setup({ defaults, sizes, available }: { defaults: string; sizes: Partial<Record<TargetId, number>>; available?: TargetId[] }) {
 	const [s, setS] = useState<SetupT>(DEFAULTS);
 	const set = useCallback((f: (s: SetupT) => SetupT) => setS(f), []);
 	const put = <K extends keyof SetupT>(k: K, v: SetupT[K]) => setS((x) => ({ ...x, [k]: v }));
 	const [icon, setIcon] = useState<{ png: Uint8Array; url: string } | null>(null);
 	const [from, setFrom] = useState<string>('vanilla');
 	const [job, setJob] = useState<Job | null>(null);
-	const [os, setOs] = useState<Os>('windows');
-	const fetched = useRef<Partial<Record<Os, Uint8Array>>>({});
+	const [target, setTarget] = useState<TargetId>('windows-x64');
+	const manualTarget = useRef(false);
+	const fetched = useRef<Partial<Record<TargetId, Uint8Array>>>({});
 	const motdAt = useRef(0);
 	const toast = useToast();
 
-	// A link's setup, from the address's fragment, and the system this is, for the first button.
+	// A link's setup, from the address's fragment, and the system this is, for the download picker.
 	useEffect(() => {
+		let live = true;
 		const m = /^#setup=(.+)$/.exec(location.hash);
 		const linked = m ? decode(m[1]) : null;
-		const linux = /Linux|X11/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
-		queueMicrotask(() => {
-			if (linux) setOs('linux');
-			if (linked) {
+		if (linked) {
+			queueMicrotask(() => {
+				if (!live) return;
 				setS(linked);
 				setFrom(presetOf(linked) ?? '');
 				document.getElementById('setup')?.scrollIntoView();
-			}
+			});
+		}
+		detectTarget().then((d) => {
+			if (!live || !d.detected || manualTarget.current) return;
+			setTarget(d.target);
 		});
+		return () => {
+			live = false;
+		};
 	}, []);
 
 	const preset = presetOf(s);
@@ -155,14 +170,14 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 		}
 	};
 
-	const build = async (which: Os) => {
-		const a = ARCHIVE[which];
-		const name = `${folder}-${which}-x64.${a.ext}`;
+	const build = async (which: TargetId) => {
+		const t = TARGETS[which];
+		const name = `${folder}-${which}.${t.ext}`;
 		try {
 			let src = fetched.current[which];
 			if (!src) {
 				setJob({ label: 'Fetching the nightly', value: 0 });
-				const r = await fetch(`/download/archive/${a.file}`);
+				const r = await fetch(`/download/archive/${t.file}`);
 				if (!r.ok || !r.body) throw new Error(`the nightly couldn’t be fetched (${r.status})`);
 				const total = Number(r.headers.get('content-length')) || sizes[which] || 0;
 				const reader = r.body.getReader();
@@ -187,7 +202,7 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 				fetched.current[which] = src;
 			}
 			setJob({ label: `Adding ${add.length} file${add.length === 1 ? '' : 's'}` });
-			const blob = which === 'windows' ? rezip(src, folder, add) : await retar(src, folder, add);
+			const blob = t.ext === 'zip' ? rezip(src, folder, add) : await retar(src, folder, add);
 			save(blob, name);
 			setJob({ label: name, value: 1, done: 'saved' });
 			toast(`Saved ${name}`);
@@ -215,23 +230,58 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 		});
 	};
 
-	const start = (which: Os) =>
-		which === 'windows'
-			? `Expand-Archive ${folder}-windows-x64.zip -DestinationPath .\ncd ${folder}\n.\\calcite.exe`
-			: `tar -xzf ${folder}-linux-x64.tar.gz\ncd ${folder}\n./calcite`;
-
-	const other: Os = os === 'windows' ? 'linux' : 'windows';
+	const current = TARGETS[target];
 	const busy = job !== null && job.value !== 1 && !job.error;
+	const unavailable = available !== undefined && !available.includes(target);
 
-	// The buttons, what they give and how it's going: beside the settings, and again under them.
-	const downloads = (
-		<div className="flex flex-wrap gap-2.5">
-			{[os, other].map((w, i) => (
-				<Button key={w} variant={i === 0 ? 'primary' : 'secondary'} busy={busy} disabled={busy} onClick={() => build(w)}>
-					Download for {ARCHIVE[w].title}
-					{sizes[w] && <span className="ml-2 font-mono text-xs font-normal">{mb(sizes[w]!)}</span>}
-				</Button>
-			))}
+	const pickOs = (label: string) => {
+		manualTarget.current = true;
+		const nextOs = (OS_OPTIONS.find((o) => o.label === label)?.id ?? 'windows') as Os;
+		const nextArch: Arch = nextOs === 'macos' ? 'arm64' : current.arch;
+		setTarget(targetFor(nextOs, nextArch));
+	};
+
+	const pickArch = (label: string) => {
+		manualTarget.current = true;
+		const nextArch = (ARCH_OPTIONS[current.os].find((a) => a.label === label)?.id ?? 'x64') as Arch;
+		setTarget(targetFor(current.os, nextArch));
+	};
+
+	// The target picker and download button: beside the settings, and again under them.
+	const downloads = (scope: 'main' | 'side') => (
+		<div className="grid justify-items-start gap-4">
+			<div className="flex flex-wrap items-end gap-x-5 gap-y-3">
+				<Segmented
+					label="System"
+					name={`setup-os-${scope}`}
+					options={OS_LABELS}
+					value={current.osLabel}
+					onChange={pickOs}
+					className="max-w-full!"
+				/>
+				{current.os === 'macos' ? (
+					<div className="grid gap-1.5">
+						<span className="label">Architecture</span>
+						<span className="justify-self-start bg-ink px-3.5 py-[9px] font-mono text-[13px] leading-none text-paper">
+							Apple Silicon
+						</span>
+					</div>
+				) : (
+					<Segmented
+						label="Architecture"
+						name={`setup-arch-${scope}`}
+						options={ARCH_OPTIONS[current.os].map((a) => a.label)}
+						value={current.archLabel}
+						onChange={pickArch}
+						className="max-w-full!"
+					/>
+				)}
+			</div>
+			<Button busy={busy} disabled={busy || unavailable} onClick={() => build(target)}>
+				Download for {current.label}
+				{sizes[target] && <span className="ml-2 font-mono text-xs font-normal">{mb(sizes[target]!)}</span>}
+			</Button>
+			{unavailable && <p className="font-mono text-xs text-soft">Published with the next nightly build.</p>}
 		</div>
 	);
 	const summary = (
@@ -397,7 +447,7 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 					</Group>
 
 					<Group title="Download">
-						{downloads}
+						{downloads('main')}
 						<p className="text-sm leading-normal">{summary}</p>
 						{progress}
 					</Group>
@@ -411,7 +461,7 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 					</div>
 
 					<div className="grid gap-4 rule p-5">
-						{downloads}
+						{downloads('side')}
 						<p className="text-sm leading-normal">{summary}</p>
 						{progress}
 						{warnings.map((w) => (
@@ -429,7 +479,7 @@ export function Setup({ defaults, sizes }: { defaults: string; sizes: Partial<Re
 						</div>
 						<Disclosure summary="How to start it">
 							<div className="grid gap-3 pb-1">
-								<CodeBlock code={start(os)} lang={os === 'windows' ? 'powershell' : 'sh'} comment={null} />
+								<CodeBlock code={startCommand(current, `${folder}-${target}.${current.ext}`, folder)} lang={current.lang} comment={null} />
 							</div>
 						</Disclosure>
 					</div>

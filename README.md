@@ -23,7 +23,7 @@ Acta board: aaen-studios/calcite ([open](https://acta.aaenz.no/aaen-studios/calc
 
 ## Download
 
-There's no release yet. Each night the newest commit whose tests passed is built for Windows and Linux on x86-64: [calcitemc.com/download](https://calcitemc.com/download), or the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly). These are development builds, so back up a world before you open it with one. On Linux the server needs glibc and libcurl with CA certificates, which minimal container images lack ([what to install](docs/guide/start.md#download-a-nightly)). [Getting started](docs/guide/start.md) says how to start one, or build it yourself.
+There's no release yet. Each night the newest commit whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64): [calcitemc.com/download](https://calcitemc.com/download), or the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly). These are development builds, so back up a world before you open it with one. On Linux the server needs glibc and libcurl with CA certificates, which minimal container images lack ([what to install](docs/guide/start.md#download-a-nightly)). [Getting started](docs/guide/start.md) says how to start one, or build it yourself.
 
 ## Docs
 

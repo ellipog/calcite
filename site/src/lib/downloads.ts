@@ -1,0 +1,199 @@
+// The nightly builds' five targets, their archive metadata, requirements, start commands and
+// browser platform detection. Shared between the download page, its archive proxy route, and the
+// interactive setup builder.
+
+export type Os = 'windows' | 'linux' | 'macos';
+export type Arch = 'x64' | 'arm64';
+export type TargetId = 'windows-x64' | 'windows-arm64' | 'linux-x64' | 'linux-arm64' | 'macos-arm64';
+
+export interface NightlyAsset {
+	name: string;
+	size: number;
+	sha256: string;
+}
+
+export interface Nightly {
+	commit: string;
+	committed: string;
+	calx: string;
+	calx_release?: string | null;
+	built: string;
+	glibc: string;
+	glibc_by_arch?: Partial<Record<Arch, string>>;
+	assets: NightlyAsset[];
+}
+
+export interface BuildTarget {
+	id: TargetId;
+	os: Os;
+	osLabel: string;
+	arch: Arch;
+	archLabel: string;
+	label: string;
+	file: string;
+	ext: 'zip' | 'tar.gz';
+	mime: 'application/zip' | 'application/gzip';
+	lang: 'powershell' | 'sh';
+}
+
+export const OS_OPTIONS: { id: Os; label: string }[] = [
+	{ id: 'windows', label: 'Windows' },
+	{ id: 'linux', label: 'Linux' },
+	{ id: 'macos', label: 'macOS' },
+];
+
+export const ARCH_OPTIONS: Record<Os, { id: Arch; label: string }[]> = {
+	windows: [
+		{ id: 'x64', label: 'x86-64' },
+		{ id: 'arm64', label: 'ARM64' },
+	],
+	linux: [
+		{ id: 'x64', label: 'x86-64' },
+		{ id: 'arm64', label: 'ARM64' },
+	],
+	macos: [{ id: 'arm64', label: 'Apple Silicon' }],
+};
+
+export const TARGET_LIST: readonly BuildTarget[] = [
+	{
+		id: 'windows-x64',
+		os: 'windows',
+		osLabel: 'Windows',
+		arch: 'x64',
+		archLabel: 'x86-64',
+		label: 'Windows (x86-64)',
+		file: 'calcite-windows-x64.zip',
+		ext: 'zip',
+		mime: 'application/zip',
+		lang: 'powershell',
+	},
+	{
+		id: 'windows-arm64',
+		os: 'windows',
+		osLabel: 'Windows',
+		arch: 'arm64',
+		archLabel: 'ARM64',
+		label: 'Windows (ARM64)',
+		file: 'calcite-windows-arm64.zip',
+		ext: 'zip',
+		mime: 'application/zip',
+		lang: 'powershell',
+	},
+	{
+		id: 'linux-x64',
+		os: 'linux',
+		osLabel: 'Linux',
+		arch: 'x64',
+		archLabel: 'x86-64',
+		label: 'Linux (x86-64)',
+		file: 'calcite-linux-x64.tar.gz',
+		ext: 'tar.gz',
+		mime: 'application/gzip',
+		lang: 'sh',
+	},
+	{
+		id: 'linux-arm64',
+		os: 'linux',
+		osLabel: 'Linux',
+		arch: 'arm64',
+		archLabel: 'ARM64',
+		label: 'Linux (ARM64)',
+		file: 'calcite-linux-arm64.tar.gz',
+		ext: 'tar.gz',
+		mime: 'application/gzip',
+		lang: 'sh',
+	},
+	{
+		id: 'macos-arm64',
+		os: 'macos',
+		osLabel: 'macOS',
+		arch: 'arm64',
+		archLabel: 'Apple Silicon',
+		label: 'macOS (Apple Silicon)',
+		file: 'calcite-macos-arm64.tar.gz',
+		ext: 'tar.gz',
+		mime: 'application/gzip',
+		lang: 'sh',
+	},
+] as const;
+
+export const TARGETS: Record<TargetId, BuildTarget> = Object.fromEntries(TARGET_LIST.map((t) => [t.id, t])) as Record<TargetId, BuildTarget>;
+
+export const ARCHIVE_MIMES: Record<string, string> = Object.fromEntries(TARGET_LIST.map((t) => [t.file, t.mime]));
+
+export function targetFor(os: Os, arch: Arch): TargetId {
+	if (os === 'macos') return 'macos-arm64';
+	return `${os}-${arch}` as TargetId;
+}
+
+export const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
+
+export function requirements(target: BuildTarget, n: Nightly | null): string {
+	if (target.id === 'windows-x64') return 'Windows 10 or 11, on x86-64.';
+	if (target.id === 'windows-arm64') return 'Windows 11, on ARM64.';
+	if (target.id === 'macos-arm64') return 'macOS 11 or later, on Apple Silicon.';
+	const glibc = n?.glibc_by_arch?.[target.arch] ?? n?.glibc;
+	return `Linux on ${target.archLabel}, with ${glibc ? `glibc ${glibc} or later, ` : ''}libcurl and CA certificates.`;
+}
+
+export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
+	if (target.os === 'windows') {
+		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\n.\\calcite.exe`;
+	}
+	if (target.os === 'macos') {
+		return `tar -xzf ${archive}\nxattr -dr com.apple.quarantine ${folder}\ncd ${folder}\n./calcite`;
+	}
+	return `tar -xzf ${archive}\ncd ${folder}\n./calcite`;
+}
+
+interface NavigatorUAData {
+	platform?: string;
+	mobile?: boolean;
+	getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string; platform?: string }>;
+}
+
+export interface Detection {
+	target: TargetId;
+	detected: boolean;
+}
+
+// Synchronous guess from userAgent/platform, refined asynchronously with User-Agent Client Hints
+// where the browser supports them (needed on Windows ARM64 and Linux ARM64 in Chromium, where the
+// frozen userAgent string still reports x64/x86_64).
+export function guessTargetSync(): Detection {
+	if (typeof navigator === 'undefined') return { target: 'windows-x64', detected: false };
+	const ua = navigator.userAgent || '';
+	const plat = ((navigator as Navigator & { userAgentData?: NavigatorUAData }).userAgentData?.platform || navigator.platform || '').toLowerCase();
+	if (/iphone|ipad|ipod|android/i.test(ua)) return { target: 'windows-x64', detected: false };
+	const arm = /arm64|aarch64|armv8|woa/i.test(ua) || /arm64|aarch64|armv8/i.test(plat);
+	if (/mac/i.test(plat) || /macintosh|mac os x/i.test(ua)) {
+		return { target: 'macos-arm64', detected: true };
+	}
+	if (/linux|x11/i.test(plat) || /linux|x11/i.test(ua)) {
+		return { target: arm ? 'linux-arm64' : 'linux-x64', detected: true };
+	}
+	if (/win/i.test(plat) || /windows/i.test(ua)) {
+		return { target: arm ? 'windows-arm64' : 'windows-x64', detected: true };
+	}
+	return { target: 'windows-x64', detected: false };
+}
+
+export async function detectTarget(): Promise<Detection> {
+	const fallback = guessTargetSync();
+	if (typeof navigator === 'undefined') return fallback;
+	const uad = (navigator as Navigator & { userAgentData?: NavigatorUAData }).userAgentData;
+	if (!uad?.getHighEntropyValues) return fallback;
+	if (uad.mobile) return { target: 'windows-x64', detected: false };
+	try {
+		const hints = await uad.getHighEntropyValues(['architecture', 'platform']);
+		const p = (hints.platform || uad.platform || '').toLowerCase();
+		const arch = (hints.architecture || '').toLowerCase();
+		const isArm = arch === 'arm' || arch === 'arm64' || arch === 'aarch64';
+		if (p === 'macos' || p.includes('mac')) return { target: 'macos-arm64', detected: true };
+		if (p === 'windows' || p.includes('win')) return { target: isArm ? 'windows-arm64' : 'windows-x64', detected: true };
+		if (p === 'linux') return { target: isArm ? 'linux-arm64' : 'linux-x64', detected: true };
+	} catch {
+		return fallback;
+	}
+	return fallback;
+}

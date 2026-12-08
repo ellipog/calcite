@@ -293,7 +293,7 @@ export default function Home() {
 					<SectionHead
 						className="mb-0"
 						title="Get started"
-						lead={<p>Download last night&apos;s build for Windows or Linux and start it in a folder of its own, as you would vanilla&apos;s server. Or set it up first, and the download comes with its settings, its whitelist and its icon in it.</p>}
+						lead={<p>Download last night&apos;s build for Windows, Linux or macOS (x86-64 and ARM64) and start it in a folder of its own, as you would vanilla&apos;s server. Or set it up first, and the download comes with its settings, its whitelist and its icon in it.</p>}
 						more={
 							<Link href="/docs/start" className="link">
 								Getting started
@@ -302,11 +302,9 @@ export default function Home() {
 					/>
 					<div className="grid min-w-0 content-start gap-6">
 						<div className="flex flex-wrap gap-2.5">
-							<a href={SITE.nightly + 'calcite-windows-x64.zip'} className={buttonClass()}>
-								Download for Windows
-							</a>
-							<a href={SITE.nightly + 'calcite-linux-x64.tar.gz'} className={buttonClass({ variant: 'secondary' })}>
-								Download for Linux
+							<ButtonLink href="/download">Download nightly</ButtonLink>
+							<a href={SITE.nightlyRelease} className={buttonClass({ variant: 'secondary' })}>
+								Release on GitHub
 							</a>
 						</div>
 						<p className="text-[17px] leading-normal">
@@ -327,25 +325,34 @@ export default function Home() {
 							<Tabs
 								label="Your system"
 								tabs={[
-							{
-								title: 'Windows',
-								content: (
-									<CodeBlock
-										lang="powershell"
-										code={['# install Calx', 'irm https://calxlang.com/install.ps1 | iex', '# build Calcite', 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite.exe', '# start it, then join localhost', 'cd server', '.\\calcite.exe'].join('\n')}
-									/>
-								),
-							},
-							{
-								title: 'Linux',
-								content: (
-									<CodeBlock
-										lang="sh"
-										code={['# install Calx', 'curl -fsSL https://calxlang.com/install.sh | sh', '# build Calcite', 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite', '# start it, then join localhost', 'cd server', './calcite'].join('\n')}
-									/>
-								),
-							},
-						]}
+									{
+										title: 'Windows',
+										content: (
+											<CodeBlock
+												lang="powershell"
+												code={['# install Calx', 'irm https://calxlang.com/install.ps1 | iex', '# build Calcite', 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite.exe', '# start it, then join localhost', 'cd server', '.\\calcite.exe'].join('\n')}
+											/>
+										),
+									},
+									{
+										title: 'Linux',
+										content: (
+											<CodeBlock
+												lang="sh"
+												code={['# install Calx', 'curl -fsSL https://calxlang.com/install.sh | sh', '# build Calcite', 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite', '# start it, then join localhost', 'cd server', './calcite'].join('\n')}
+											/>
+										),
+									},
+									{
+										title: 'macOS',
+										content: (
+											<CodeBlock
+												lang="sh"
+												code={['# install Calx', 'curl -fsSL https://calxlang.com/install.sh | sh', '# build Calcite', 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite', '# start it, then join localhost', 'cd server', './calcite'].join('\n')}
+											/>
+										),
+									},
+								]}
 							/>
 						</Disclosure>
 					</div>

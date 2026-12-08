@@ -244,6 +244,10 @@ export async function retar(src: Uint8Array, folder: string, add: Entry[]): Prom
 			longName = field(body, 0, size);
 			continue;
 		}
+		if (type === 'x' || type === 'g') {
+			// Skip PAX extended headers (e.g. macOS bsdtar metadata) so entries stay plain ustar
+			continue;
+		}
 		// POSIX ustar may split a long name into a prefix; GNU's header keeps times there instead
 		const posix = field(h, 257, 6) === 'ustar' && h[262] === 0;
 		const prefix = posix ? field(h, 345, 155) : '';
