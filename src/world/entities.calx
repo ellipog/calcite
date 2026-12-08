@@ -2599,7 +2599,8 @@ impl Entities {
 
     /// The chicken `vehicle` a baby zombie `rider` rode as it was finalized (D709), taking it
     /// before it's added: a jockey's mount, `setChickenJockey`, with `rider` last of what rides
-    /// it, `addPassenger`.
+    /// it, `addPassenger` (unless `rider < 0`, when it already dismounted for a camel husk,
+    /// CAL-1419).
     pub fn seat_made(mut self, rider: i32, vehicle: i32) {
         if not self.at.contains(vehicle) {
             return
@@ -2610,7 +2611,9 @@ impl Entities {
             Entity.Mob(m) => {
                 var t = m
                 t.jockey = true
-                t.living.body.passengers.push(rider)
+                if rider >= 0 {
+                    t.living.body.passengers.push(rider)
+                }
                 Entity.Mob(t)
             },
             other => other,
@@ -12719,20 +12722,31 @@ impl Entities {
         return out
     }
 
-    /// The UUIDs of the owners of its tame animals that aren't a mob or armor stand here, for the
-    /// server to look for among the other levels' living entities, as `getOwner` finds an owner
-    /// in any level, `getEntityInAnyDimension` (CAL-1251).
+    /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
+    /// stand here, for the server to look for among the other levels' living entities, as
+    /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
     pub fn owners_away(self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         for slot in self.all {
             let e = slot else continue
-            let Entity.Mob(o) = e else continue
-            if not o.tamable() {
-                continue
-            }
-            let u = o.living.data.uuid(OWN + 1) else continue
-            if not out.contains(u) and self.living_by_uuid(u) == none {
-                out.push(u)
+            match e {
+                Entity.Mob(o) => {
+                    if o.tamable() {
+                        if let u = o.living.data.uuid(OWN + 1) {
+                            if not out.contains(u) and self.living_by_uuid(u) == none {
+                                out.push(u)
+                            }
+                        }
+                    }
+                },
+                Entity.Arrow(a) => {
+                    if let u = a.owner {
+                        if not out.contains(u) and self.living_by_uuid(u) == none {
+                            out.push(u)
+                        }
+                    }
+                },
+                _ => {},
             }
         }
         return out
@@ -12854,6 +12868,18 @@ impl Entities {
                 _ => {},
             }
         }
+        // Found in another dimension, `getEntityInAnyDimension` (CAL-1419): `bounds` stays `none`
+        // so `checkLeftOwner` does not collide with an owner in another level.
+        for p in self.away {
+            if p.uuid == some(u) {
+                let width = match p.bounds {
+                    some(b) => f32.nearest(b.max_x - b.min_x),
+                    none => 0.6f32,
+                }
+                let returnable = if p.mob { not p.dead } else { not p.dead and not p.spectator }
+                return some(OwnerView { id: p.id, bounds: none, player: not p.mob, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), width: width, returnable: returnable })
+            }
+        }
         return none
     }
 
@@ -12892,9 +12918,9 @@ impl Entities {
     }
 
     // A fishing hook's owner of the UUID `uuid`, `getOwner`, which finds it in any level,
-    // `getEntityInAnyDimension` (CAL-680): as `owner_of` finds it in this one, else a player of
-    // `away`, in another, its box where it may be picked, as it is there; with the player it is,
-    // where it's one, whom `getPlayerOwner` asks whether they can still fish with it.
+    // `getEntityInAnyDimension` (CAL-680): as `owner_of` finds it in this one or in `away`,
+    // with the player it is, where it's one, whom `getPlayerOwner` asks whether they can still
+    // fish with it.
     fn hook_owner(self, uuid: (i64, i64)?, players: List<Follower>) -> (OwnerView?, Follower?) {
         if let o = self.owner_of(uuid, players) {
             for pl in players {
@@ -12902,18 +12928,12 @@ impl Entities {
                     return (some(o), some(pl.copy()))
                 }
             }
-            return (some(o), none)
-        }
-        let u = uuid else return (none, none)
-        for p in self.away {
-            if p.uuid == some(u) {
-                var bounds: Aabb? = none
-                if not p.spectator {
-                    bounds = p.bounds
+            for pl in self.away {
+                if not pl.mob and pl.id == o.id {
+                    return (some(o), some(pl.copy()))
                 }
-                let o = OwnerView { id: p.id, bounds: bounds, player: true, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), returnable: not p.dead and not p.spectator }
-                return (some(o), some(p.copy()))
             }
+            return (some(o), none)
         }
         return (none, none)
     }
@@ -13643,6 +13663,13 @@ impl Entities {
         if entered {
             self.equipment_tick(mut a.living)
         }
+        // `Raider.ObtainRaidLeaderBannerGoal.tick` runs `pickUpItem` inside `serverAiStep` before
+        // `travel()` and `pushEntities()` (CAL-1419).
+        if a.banner_take >= 0 {
+            let item = a.banner_take
+            a.banner_take = -1
+            self.take_banner(mut a, item, lf, items, mut sounds)
+        }
         if not a.attacked() and not a.goals_stopped() {
             self.tick_mob_rest(i, a, entered, bred_before, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
             return
@@ -14088,6 +14115,11 @@ impl Entities {
         }
         if brained {
             self.pois = a.pois.take()
+        }
+        if stopped and a.banner_take >= 0 {
+            let item = a.banner_take
+            a.banner_take = -1
+            self.take_banner(mut a, item, lf, items, mut sounds)
         }
         // A bat ignores block triggers, so its own box isn't counted on a plate (CAL-201).
         self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
@@ -14649,14 +14681,7 @@ impl Entities {
     // (CAL-229).
     fn loot<W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, items: W, sounds: mut List<EntitySound>) {
         var mob = self.lend_mob(id) else return
-        if mob.banner_take >= 0 {
-            let item = mob.banner_take
-            mob.banner_take = -1
-            self.take_banner(mut mob, item, lf, items, mut sounds)
-        }
         if not mob.loots() {
-            _ = self.keep_shown(id, mut mob)
-            self.heard = sounds.len()
             self.give_back_mob(mob)
             return
         }
