@@ -1,0 +1,836 @@
+/// Unit and live-server integration tests for CAL-1458 (Round 32 normal-play gaps across redstone
+/// and villagers):
+/// 1. Dying players (`health <= 0`, `!removed`) remain in `TickPlace.player_boxes` during their
+///    20-tick death animation so scheduled pressure plates, scheduled tripwire, and shulker box
+///    dispenser obstruction still see them, while `TickPlace.player_within` (`hasNearbyAlivePlayer`
+///    for mob spawners) still excludes dying players.
+/// 2. Removed players (`deathTime >= 20` on death screen / End credits) are excluded from
+///    `plate_players`, so an item or other entity triggering `entityInside` on a pressure plate at
+///    the removed player's last position does not count the removed player.
+/// 3. Removed players are excluded from `piston_players_in` / `piston_push_players`, so a moving
+///    piston / slime block does not move, bounce, or trigger `step_on_block` (e.g. lighting
+///    redstone ore) for a removed player.
+/// 4. `dispenser_reach` excludes `removed` players from equipment dispensing (e.g. End-credits
+///    player is not equipped by an armor dispenser) while including dying (`!removed`, `health <= 0`)
+///    players in `shearables` so a shears dispenser firing before `tickLeash` cuts their leads and
+///    damages the shears.
+/// 5. Removed players are excluded from `crafter_crafted`, so a crafter firing within 17x17x17 of
+///    a removed player does not award `minecraft:crafter_recipe_crafted`.
+/// 6. Merchant `QUICK_MOVE` level-up chaining: when a shift-click trade levels up a villager and
+///    unlocks a new offer with the same output item type that the remaining payment satisfies, the
+///    remaining iterations of the same shift-click immediately execute the newly unlocked offer.
+/// 7. Vehicle pairing packet order in `cure` (zombie villager -> villager) and `struck_into`
+///    (villager -> witch): `ClientboundSetPassengers` for the vehicle is sent inside the newly
+///    spawned mob's initial pairing bundle.
+module test.cal_1458
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundClientCommand, ServerboundContainerClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.collision.{Aabb}
+import world.menu.{QUICK_MOVE}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.random_ticks.{TickPlace}
+import world.recipes.{Recipes}
+
+const TEST_DIR: str = "build/test_cal_1458"
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct PairingBundle {
+    added: List<i32>
+    passengers: List<(i32, List<i32>)>
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    got_respawn: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    seen_packets: List<String> = List<String>()
+    added_entities: List<i32> = List<i32>()
+    last_container_id: i32 = 0
+    last_state_id: i32 = 0
+    in_bundle: bool = false
+    cur_added: List<i32> = List<i32>()
+    cur_passengers: List<(i32, List<i32>)> = List<(i32, List<i32>)>()
+    bundles: List<PairingBundle> = List<PairingBundle>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        self.seen_packets.push(name.copy())
+                        if name == "bundle_delimiter" {
+                            if self.in_bundle {
+                                self.bundles.push(PairingBundle { added: self.cur_added.copy(), passengers: self.cur_passengers.copy() })
+                                self.cur_added.clear()
+                                self.cur_passengers.clear()
+                                self.in_bundle = false
+                            } else {
+                                self.cur_added.clear()
+                                self.cur_passengers.clear()
+                                self.in_bundle = true
+                            }
+                        } else if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "respawn" {
+                            self.got_respawn = true
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "keep_alive" {
+                            if let ok(k) = r.i64() {
+                                var kw = Writer.new()
+                                kw.i64(k)
+                                self.send(net, named_packet(String("keep_alive"), kw))
+                            }
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.added_entities.push(eid)
+                                if self.in_bundle {
+                                    self.cur_added.push(eid)
+                                }
+                            }
+                        } else if name == "set_passengers" {
+                            if let ok(vid) = r.varint() {
+                                if let ok(n) = r.varint() {
+                                    var ps = List<i32>()
+                                    for _ in 0..n {
+                                        if let ok(pid) = r.varint() {
+                                            ps.push(pid)
+                                        }
+                                    }
+                                    if self.in_bundle {
+                                        self.cur_passengers.push((vid, ps))
+                                    }
+                                }
+                            }
+                        } else if name == "open_screen" {
+                            if let ok(cid) = r.varint() {
+                                self.last_container_id = cid
+                            }
+                        } else if name == "container_set_content" {
+                            if let ok(cid) = r.varint() {
+                                if let ok(sid) = r.varint() {
+                                    if cid == self.last_container_id {
+                                        self.last_state_id = sid
+                                    }
+                                }
+                            }
+                        } else if name == "container_set_slot" {
+                            if let ok(cid) = r.varint() {
+                                if let ok(sid) = r.varint() {
+                                    if cid == self.last_container_id {
+                                        self.last_state_id = sid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.seen_packets.clear()
+        self.added_entities.clear()
+        self.bundles.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 4
+        props.simulation_distance = 4
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1458"), 20, none), motd: "CAL-1458" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn move_to(mut self, idx: usize, x: f64, y: f64, z: f64) {
+        self.send(idx, make_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
+        self.send(idx, named_packet(String("client_tick_end"), Writer.new()))
+    }
+
+    fn respawn(mut self, idx: usize) {
+        self.clients[idx].got_respawn = false
+        self.clients[idx].pending_tp = false
+        self.clients[idx].seen_packets.clear()
+        self.send(idx, make_packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        for _ in 0..40 {
+            self.tick()
+            if self.clients[idx].got_respawn and self.clients[idx].pending_tp {
+                break
+            }
+        }
+        assert(self.clients[idx].got_respawn, "respawn did not arrive: seen={self.clients[idx].seen_packets}")
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        for _ in 0..3 {
+            self.tick()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn click(mut self, idx: usize, slot: i16, button: i8, input: i32) {
+        let cid = self.clients[idx].last_container_id
+        let sid = self.clients[idx].last_state_id
+        self.send(idx, make_packet(ServerboundContainerClick { container_id: cid, state_id: sid, slot: slot, button: button, input: input, rest: [0u8, 0u8] }, State.Play))
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+// Unit test for Fix 1: TickPlace.players_touching checks player_boxes (including dying players)
+// while TickPlace.player_within still requires alive players (`players`).
+fn test_tick_place_unit() {
+    var place = TickPlace {}
+    let dying_box = Aabb { min_x: 0.2, min_y: -60.0, max_x: 0.8, max_y: -58.2, min_z: 0.2, max_z: 0.8 }
+    place.player_boxes.push(dying_box)
+    // No alive players in `place.players`, one dying player box in `place.player_boxes`:
+    assert(place.players_touching(0.0625, -60.0, 0.0625, 0.9375, -59.75, 0.9375) == 1, "dying player box must be counted by players_touching")
+    assert(place.building_blocked(0.0, -60.0, 0.0, 1.0, -59.0, 1.0), "dying player box must obstruct building_blocked")
+    assert(not place.player_within(0.5, -60.0, 0.5, 16.0), "dying player must not activate player_within (hasNearbyAlivePlayer)")
+}
+
+fn bundle_has_vehicle(bundles: List<PairingBundle>, new_id: i32, vehicle_id: i32) -> bool {
+    for b in bundles {
+        if b.added.contains(new_id) {
+            for (vid, ps) in b.passengers {
+                if vid == vehicle_id and ps.contains(new_id) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn run_integration(v: Vanilla) {
+    let dir = "{TEST_DIR}/world"
+    var h = Harness.start(v, dir.copy())
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule keep_inventory true"))
+    _ = h.console(String("forceload add 0 0 48 16"))
+    let alice = h.join(String("Alice"))
+    _ = h.console(String("gamemode survival Alice"))
+    h.tick()
+
+    // =========================================================================
+    // Fix 1: Dying players (health <= 0, !removed) during 20-tick death animation
+    // =========================================================================
+    // 1a. Scheduled pressure plate recheck keeps plate powered while Alice is dying (deathTime < 20),
+    //     and releases once Alice is removed (deathTime >= 20).
+    _ = h.console(String("setblock 4 -60 4 minecraft:stone_pressure_plate"))
+    _ = h.console(String("tp Alice 4.5 -60.0 5.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    h.move_to(alice, 4.5, -60.0, 4.5)
+    h.tick()
+    let plate_on = h.console(String("execute if block 4 -60 4 minecraft:stone_pressure_plate[powered=true]"))
+    assert(plate_on.contains("passed"), "stone pressure plate must power when Alice steps on it: {plate_on}")
+    // Wait 10 ticks before killing Alice so the 20-tick stone plate recheck fires at deathTime=10
+    // (mid-way through the 20-tick death animation!).
+    for _ in 0..10 {
+        h.tick()
+    }
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    // Wait 14 ticks: the scheduled recheck fired at deathTime=10 (while dying!) and kept it powered.
+    for _ in 0..14 {
+        h.tick()
+    }
+    let plate_dying = h.console(String("execute if block 4 -60 4 minecraft:stone_pressure_plate[powered=true]"))
+    assert(plate_dying.contains("passed"), "Fix 1a: stone pressure plate must stay powered during Alice's 20-tick death animation: {plate_dying}")
+    // Wait another 25 ticks: Alice reaches deathTime >= 20 (removed) and the next 20-tick recheck
+    // (at deathTime=30) releases the plate.
+    for _ in 0..25 {
+        h.tick()
+    }
+    let plate_removed = h.console(String("execute if block 4 -60 4 minecraft:stone_pressure_plate[powered=false]"))
+    assert(plate_removed.contains("passed"), "Fix 1a: stone pressure plate must release after Alice is removed: {plate_removed}")
+
+    // =========================================================================
+    // Fix 2: Removed player on death screen excluded from plate_players
+    // =========================================================================
+    // Alice is currently removed at (4.5, -60.0, 4.5) on the released stone pressure plate!
+    // Summon a dropped item onto the stone pressure plate (which triggers entityInside -> plate_players).
+    // A stone pressure plate counts living entities only; removed Alice must NOT be counted!
+    _ = h.console(String("summon minecraft:item 4.5 -59.9 4.5 \{Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    for _ in 0..4 {
+        h.tick()
+    }
+    let plate_ghost = h.console(String("execute if block 4 -60 4 minecraft:stone_pressure_plate[powered=false]"))
+    assert(plate_ghost.contains("passed"), "Fix 2: item on stone plate at removed Alice's position must not count removed Alice: {plate_ghost}")
+    // Also check weighted pressure plate: item alone must give power=1, not 2!
+    _ = h.console(String("kill @e[type=minecraft:item]"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:light_weighted_pressure_plate"))
+    h.tick()
+    _ = h.console(String("summon minecraft:item 4.5 -59.9 4.5 \{Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    let wplate_ghost = h.console(String("execute if block 4 -60 4 minecraft:light_weighted_pressure_plate[power=1]"))
+    assert(wplate_ghost.contains("passed"), "Fix 2: light weighted plate with 1 item at removed Alice's position must have power=1, not 2: {wplate_ghost}")
+    _ = h.console(String("kill @e[type=minecraft:item]"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:air"))
+    h.respawn(alice)
+
+    // 1b. Scheduled tripwire recheck keeps tripwire powered while dying, releases after removal.
+    _ = h.console(String("setblock 7 -60 4 minecraft:stone"))
+    _ = h.console(String("setblock 11 -60 4 minecraft:stone"))
+    _ = h.console(String("setblock 8 -60 4 minecraft:tripwire_hook[facing=east]"))
+    _ = h.console(String("setblock 10 -60 4 minecraft:tripwire_hook[facing=west]"))
+    _ = h.console(String("setblock 9 -60 4 minecraft:tripwire"))
+    h.tick()
+    _ = h.console(String("tp Alice 9.5 -60.0 5.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    h.move_to(alice, 9.5, -60.0, 4.5)
+    h.tick()
+    let wire_on = h.console(String("execute if block 9 -60 4 minecraft:tripwire[powered=true]"))
+    assert(wire_on.contains("passed"), "tripwire must power when Alice enters: {wire_on}")
+    for _ in 0..5 {
+        h.tick()
+    }
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    for _ in 0..10 {
+        h.tick()
+    }
+    let wire_dying = h.console(String("execute if block 9 -60 4 minecraft:tripwire[powered=true]"))
+    assert(wire_dying.contains("passed"), "Fix 1b: tripwire must stay powered during Alice's 20-tick death animation: {wire_dying}")
+    for _ in 0..25 {
+        h.tick()
+    }
+    let wire_removed = h.console(String("execute if block 9 -60 4 minecraft:tripwire[powered=false]"))
+    assert(wire_removed.contains("passed"), "Fix 1b: tripwire must release after Alice is removed: {wire_removed}")
+    _ = h.console(String("fill 7 -60 4 11 -60 4 minecraft:air"))
+    h.respawn(alice)
+
+    // 1c. Shulker box dispenser obstruction blocks placement into dying player's hitbox,
+    //     and succeeds once player is removed (deathTime >= 20).
+    _ = h.console(String("setblock 15 -60 4 minecraft:dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:shulker_box\",count:1\}]\}"))
+    _ = h.console(String("tp Alice 15.5 -60.0 5.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    h.tick()
+    _ = h.console(String("setblock 15 -60 3 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    let shulker_dying = h.console(String("execute if block 15 -60 5 minecraft:air"))
+    assert(shulker_dying.contains("passed"), "Fix 1c: shulker box dispenser must be obstructed by dying Alice: {shulker_dying}")
+    _ = h.console(String("setblock 15 -60 3 minecraft:air"))
+    // Wait until Alice is removed (deathTime >= 20), then fire dispenser again.
+    for _ in 0..20 {
+        h.tick()
+    }
+    _ = h.console(String("setblock 15 -60 3 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    let shulker_removed = h.console(String("execute if block 15 -60 5 minecraft:shulker_box"))
+    assert(shulker_removed.contains("passed"), "Fix 1c: shulker box dispenser must place once Alice is removed: {shulker_removed}")
+    _ = h.console(String("fill 15 -60 3 15 -60 5 minecraft:air"))
+    h.respawn(alice)
+
+    // =========================================================================
+    // Fix 3: Removed player excluded from piston_players_in / piston_push_players
+    // =========================================================================
+    _ = h.console(String("setblock 19 -60 4 minecraft:piston[facing=east]"))
+    _ = h.console(String("setblock 20 -60 4 minecraft:slime_block"))
+    _ = h.console(String("tp Alice 21.5 -60.0 4.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    for _ in 0..25 {
+        h.tick()
+    }
+    _ = h.console(String("setblock 21 -61 4 minecraft:redstone_ore[lit=false]"))
+    let pos_before = h.console(String("data get entity Alice Pos"))
+    _ = h.console(String("setblock 18 -60 4 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    let pos_after = h.console(String("data get entity Alice Pos"))
+    assert(pos_before == pos_after, "Fix 3: piston must not push removed Alice: before={pos_before}, after={pos_after}")
+    let ore_unlit = h.console(String("execute if block 21 -61 4 minecraft:redstone_ore[lit=false]"))
+    assert(ore_unlit.contains("passed"), "Fix 3: piston must not trigger step_on_block (lighting redstone ore) for removed Alice: {ore_unlit}")
+    _ = h.console(String("fill 18 -60 4 22 -60 4 minecraft:air"))
+    _ = h.console(String("setblock 21 -61 4 minecraft:grass_block"))
+    h.respawn(alice)
+
+    // =========================================================================
+    // Fix 4a: Dying player holding leashed mob sheared by shears dispenser
+    // =========================================================================
+    _ = h.console(String("tp Alice 25.5 -60.0 5.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:lead 1"))
+    h.clients[alice].clear_logs()
+    _ = h.console(String("summon minecraft:cow 25.5 -60.0 7.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow1458\"]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "cow add_entity missing")
+    let cow_id = h.clients[alice].added_entities[0]
+    h.send(alice, make_packet(ServerboundInteract { entity_id: cow_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    let leashed_pre = h.console(String("data get entity @e[tag=cow1458,limit=1] leash"))
+    assert(leashed_pre.contains("UUID"), "cow must be leashed to Alice before shearing: {leashed_pre}")
+    // Place shears dispenser facing Alice and power it; dispenser fires on tick +4 (block tick phase,
+    // before entity tick's Leashable.tickLeash). Kill Alice right before tick +4!
+    _ = h.console(String("setblock 25 -60 4 minecraft:dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}"))
+    _ = h.console(String("setblock 25 -60 3 minecraft:redstone_block"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    // Kill Alice via rcon immediately before tick +4's block ticks!
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    h.tick()
+    let shears_dmg = h.console(String("data get block 25 -60 4 Items[0].components.\"minecraft:damage\""))
+    assert(shears_dmg.contains("1"), "Fix 4a: shears dispenser must shear dying Alice's lead and take 1 durability damage: {shears_dmg}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 25 -60 3 25 -60 4 minecraft:air"))
+    for _ in 0..25 {
+        h.tick()
+    }
+    h.respawn(alice)
+
+    // =========================================================================
+    // Fix 5: Removed player excluded from crafter_crafted
+    // =========================================================================
+    _ = h.console(String("advancement revoke Alice everything"))
+    _ = h.console(String("tp Alice 30.5 -60.0 6.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+    // Build crafter crafting a crafter (triggers minecraft:adventure/crafters_crafting_crafters).
+    _ = h.console(String("setblock 30 -60 4 minecraft:crafter[orientation=south_up]\{Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:1b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:2b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:3b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:4b,id:\"minecraft:crafting_table\",count:1\},\{Slot:5b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:6b,id:\"minecraft:redstone\",count:1\},\{Slot:7b,id:\"minecraft:dropper\",count:1\},\{Slot:8b,id:\"minecraft:redstone\",count:1\}]\}"))
+    _ = h.console(String("damage Alice 100 minecraft:generic"))
+    for _ in 0..25 {
+        h.tick()
+    }
+    h.clients[alice].clear_logs()
+    _ = h.console(String("setblock 30 -60 3 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    assert(not h.clients[alice].seen_packets.contains(String("update_advancements")), "Fix 5: crafter within 17x17x17 of removed Alice must not award crafter_recipe_crafted")
+    _ = h.console(String("kill @e[type=minecraft:item]"))
+    _ = h.console(String("fill 30 -60 3 30 -60 4 minecraft:air"))
+    h.respawn(alice)
+    // Verify alive Alice DOES receive the advancement when crafter crafts a crafter.
+    _ = h.console(String("tp Alice 30.5 -60.0 6.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 30 -60 4 minecraft:crafter[orientation=south_up]\{Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:1b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:2b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:3b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:4b,id:\"minecraft:crafting_table\",count:1\},\{Slot:5b,id:\"minecraft:iron_ingot\",count:1\},\{Slot:6b,id:\"minecraft:redstone\",count:1\},\{Slot:7b,id:\"minecraft:dropper\",count:1\},\{Slot:8b,id:\"minecraft:redstone\",count:1\}]\}"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    _ = h.console(String("setblock 30 -60 3 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    assert(h.clients[alice].seen_packets.contains(String("update_advancements")), "Fix 5 control: alive Alice must receive crafter_recipe_crafted")
+    _ = h.console(String("kill @e[type=minecraft:item]"))
+    _ = h.console(String("fill 30 -60 3 30 -60 4 minecraft:air"))
+
+    // =========================================================================
+    // Fix 6: Merchant QUICK_MOVE level-up chaining
+    // =========================================================================
+    // Cleric level_2 trade_set has exactly 2 trades (amount=2), so it ALWAYS unlocks
+    // `cleric/2/emerald_lapis_lazuli` (1 emerald -> 1 lapis_lazuli, xp=5).
+    // Level 1 Cleric with Xp=9 and Offer 0: 5 emerald -> 1 lapis_lazuli (xp=1).
+    // Put 6 emeralds in payment slot 0 and send ONE QUICK_MOVE on slot 2:
+    // Trade 1 spends 5 emeralds -> levels Cleric to 2 -> unlocks 1 emerald -> 1 lapis_lazuli ->
+    // Trade 2 immediately runs in the SAME shift-click -> 2 lapis_lazuli, 0 emeralds, Xp=15!
+    _ = h.console(String("tp Alice 35.5 -60.0 4.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:emerald 6"))
+    h.clients[alice].clear_logs()
+    _ = h.console(String("summon minecraft:villager 35.5 -60.0 6.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cl1458\"],Xp:9,VillagerData:\{profession:\"minecraft:cleric\",level:1,type:\"minecraft:plains\"\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:5\},sell:\{id:\"minecraft:lapis_lazuli\",count:1\},maxUses:12,xp:1\}]\}\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "cleric add_entity missing")
+    let cleric_id = h.clients[alice].added_entities[0]
+    h.send(alice, make_packet(ServerboundInteract { entity_id: cleric_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    // Move 6 emeralds from hotbar.0 (merchant slot 30) into payment slot 0.
+    h.click(alice, 30i16, 0i8, 0)
+    h.tick()
+    h.click(alice, 0i16, 0i8, 0)
+    h.tick()
+    // ONE QUICK_MOVE click on result slot 2!
+    h.click(alice, 2i16, 0i8, QUICK_MOVE)
+    h.tick()
+    let cleric_xp = h.console(String("data get entity @e[tag=cl1458,limit=1] Xp"))
+    assert(cleric_xp.contains("15"), "Fix 6: shift-click level-up must chain into newly unlocked lapis trade (Xp=15): {cleric_xp}")
+    let cleric_lvl = h.console(String("data get entity @e[tag=cl1458,limit=1] VillagerData.level"))
+    assert(cleric_lvl.contains("2"), "Fix 6: cleric must be level 2: {cleric_lvl}")
+    let close_cid = h.clients[alice].last_container_id
+    h.send(alice, make_packet(ServerboundContainerClose { container_id: close_cid }, State.Play))
+    h.tick()
+    let alice_inv = h.console(String("data get entity Alice Inventory"))
+    assert(alice_inv.contains("lapis_lazuli") and alice_inv.contains("count: 2"), "Fix 6: Alice must receive 2 lapis_lazuli from chained shift-click: {alice_inv}")
+    assert(not alice_inv.contains("emerald"), "Fix 6: all 6 emeralds must be spent by chained shift-click: {alice_inv}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+
+    // =========================================================================
+    // Fix 7: Vehicle pairing packet order in `cure` and `struck_into`
+    // =========================================================================
+    // 7a. Zombie villager riding oak_boat cured -> villager pairing bundle includes set_passengers(boat).
+    _ = h.console(String("tp Alice 40.5 -60.0 4.5 0 0"))
+    h.ack_tp(alice)
+    h.clients[alice].clear_logs()
+    _ = h.console(String("summon minecraft:oak_boat 40.5 -60.0 6.5 \{Tags:[\"boat1458a\"],Passengers:[\{id:\"minecraft:zombie_villager\",NoAI:1b,PersistenceRequired:1b,ConversionTime:2,Tags:[\"zv1458\"]\}]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 2, "boat + zombie_villager add_entity missing")
+    let boat_a_id = h.clients[alice].added_entities[0]
+    h.clients[alice].clear_logs()
+    for _ in 0..4 {
+        h.tick()
+    }
+    assert(h.clients[alice].added_entities.len() >= 1, "Fix 7a: cured villager add_entity missing")
+    let cured_id = h.clients[alice].added_entities[0]
+    assert(bundle_has_vehicle(h.clients[alice].bundles, cured_id, boat_a_id), "Fix 7a: cured villager pairing bundle must include set_passengers for its boat")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+
+    // 7b. Villager riding oak_boat struck by lightning -> witch pairing bundle includes set_passengers(boat).
+    h.clients[alice].clear_logs()
+    _ = h.console(String("summon minecraft:oak_boat 40.5 -60.0 8.5 \{Tags:[\"boat1458b\"],Passengers:[\{id:\"minecraft:villager\",NoAI:1b,PersistenceRequired:1b,Tags:[\"vl1458\"]\}]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 2, "boat + villager add_entity missing")
+    let boat_b_id = h.clients[alice].added_entities[0]
+    h.clients[alice].clear_logs()
+    // Summon lightning 3.6 blocks above the boat so its AABB (y-3 = -59.4) strikes the villager
+    // riding the boat without breaking the boat (boat top is -59.4375).
+    _ = h.console(String("summon minecraft:lightning_bolt 40.5 -56.4 8.5"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    // Find the witch's added entity ID (lightning_bolt is added first, then witch).
+    var witch_in_bundle = false
+    for eid in h.clients[alice].added_entities {
+        if bundle_has_vehicle(h.clients[alice].bundles, eid, boat_b_id) {
+            witch_in_bundle = true
+            break
+        }
+    }
+    assert(witch_in_bundle, "Fix 7b: lightning-converted witch pairing bundle must include set_passengers for its boat")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+
+    // =========================================================================
+    // Fix 4b: Removed player in End credits excluded from armor dispenser
+    // =========================================================================
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("execute in minecraft:the_end run forceload add 0 0"))
+    _ = h.console(String("execute in minecraft:the_end run tp Alice 0.5 64.0 1.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    for _ in 0..5 {
+        h.tick()
+    }
+    _ = h.console(String("execute in minecraft:the_end run fill -1 63 -1 1 63 2 minecraft:end_stone"))
+    _ = h.console(String("execute in minecraft:the_end run fill -1 64 -1 1 66 2 minecraft:air"))
+    _ = h.console(String("execute in minecraft:the_end run setblock 0 64 0 minecraft:end_portal"))
+    _ = h.console(String("execute in minecraft:the_end run setblock 0 64 1 minecraft:dispenser[facing=north]\{Items:[\{Slot:0b,id:\"minecraft:iron_helmet\",count:1\}]\}"))
+    h.tick()
+    // Move Alice into the end_portal block to trigger show_end_credits (removed=true, health=20).
+    h.move_to(alice, 0.5, 64.0, 0.5)
+    h.tick()
+    // Fire the armor dispenser facing Alice's End-credits position (0, 64, 0).
+    _ = h.console(String("execute in minecraft:the_end run setblock 0 64 2 minecraft:redstone_block"))
+    for _ in 0..6 {
+        h.tick()
+    }
+    let alice_eq = h.console(String("data get entity Alice equipment"))
+    assert(not alice_eq.contains("iron_helmet"), "Fix 4b: armor dispenser must not equip iron_helmet onto End-credits removed Alice: {alice_eq}")
+    let dropped_helm = h.console(String("execute in minecraft:the_end if entity @e[type=minecraft:item]"))
+    assert(dropped_helm.contains("passed"), "Fix 4b: armor dispenser must drop iron_helmet instead of equipping End-credits Alice: {dropped_helm}")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    test_tick_place_unit()
+    let v = load_vanilla_data()
+    run_integration(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

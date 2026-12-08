@@ -250,7 +250,7 @@ import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_
 import world.analog_output.{book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, continue_quick_move, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
@@ -13423,22 +13423,26 @@ impl Network {
                 }
             }
         }
-        // The level's players among those a dispenser may put equipment on (CAL-378):
-        // alive and no spectators, each empty slot open, as a player may use every slot.
+        // The level's players among those a dispenser may put equipment on (CAL-378) or shear
+        // leads off (CAL-1295): not spectating and not removed; equipment also requires alive
+        // (`LivingEntity.canEquipWithDispenser`), while shears cut leads held by a dying player too
+        // (`ShearsDispenseItemBehavior.tryShearEntity`, CAL-1458).
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.dim != d or c.player.mode == GameType.Spectator or self.player_health(slot) <= 0.0f32 {
+            if c.player.dim != d or c.player.mode == GameType.Spectator or c.player.removed {
                 continue
             }
             let (bounds, _, _) = self.player_box(slot) ?? (Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }, 0.0, 0.0)
-            var open = List<bool>()
-            for k in 0..slot_names().len() {
-                open.push(worn_in(c, k) == none)
+            if self.player_health(slot) > 0.0f32 {
+                var open = List<bool>()
+                for k in 0..slot_names().len() {
+                    open.push(worn_in(c, k) == none)
+                }
+                wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
             }
-            wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
             // Among those a dispenser's shears may cut loose where they hold leads,
             // `tryShearEntity`'s `shearOffAllLeashConnections` of any entity in the block,
             // a player's `leashableLeashedTo` the leads within the 32 block cube about them
@@ -13466,11 +13470,12 @@ impl Network {
         let coral_biomes = if let mf = self.mob_facts { mf.corals.copy() } else { List<i32>() }
         var everyone = List<(f64, f64, f64)>()
         var standing = List<(f64, f64, f64)>()
-        var standing_boxes = List<Aabb>()
+        var unspectating_boxes = List<Aabb>()
         var unspectating = List<(f64, f64, f64)>()
-        // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512), with their
-        // boxes as their poses have them, which a pressure plate counts (CAL-1168); and not
-        // spectating, dead or not, as fire's `anyPlayerCloseEnoughTo` counts them (CAL-1009).
+        // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512); not
+        // spectating and not removed, including dying players, with their boxes as their poses
+        // have them, which pressure plates, tripwire and shulker box obstruction check
+        // (CAL-1168, CAL-1458) and fire's `anyPlayerCloseEnoughTo` counts (CAL-1009).
         let boxes = self.level_player_boxes(d)
         let players = self.level_players(d)
         for i in 0..players.len() {
@@ -13478,10 +13483,10 @@ impl Network {
             everyone.push((p.x, p.y, p.z))
             if not p.spectator and p.alive {
                 standing.push((p.x, p.y, p.z))
-                standing_boxes.push(boxes[i])
             }
             if not p.spectator and not p.removed {
                 unspectating.push((p.x, p.y, p.z))
+                unspectating_boxes.push(boxes[i])
             }
         }
         // The players as what makes game events (CAL-275).
@@ -13705,7 +13710,7 @@ impl Network {
             bright: self.world.dims[d].bright_outside(),
             dark: self.world.dims[d].dark_outside(),
             players: standing,
-            player_boxes: standing_boxes,
+            player_boxes: unspectating_boxes,
             unspectating: unspectating,
             arrows: arrows,
             touchers: touchers,
@@ -17315,7 +17320,7 @@ impl Network {
         let boxes = self.level_player_boxes(d)
         let players = self.level_players(d)
         for i in 0..players.len() {
-            if not players[i].spectator {
+            if not players[i].spectator and not players[i].removed {
                 place.players.push((players[i].x, players[i].y, players[i].z))
                 place.player_boxes.push(boxes[i])
             }
@@ -21224,6 +21229,9 @@ impl Network {
         let slot_was = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
         let carried_was = open.menu.carried.copy()
         let dragged = open.menu.dragged()
+        if open.opening.kind == MERCHANT_MENU and input == QUICK_MOVE and slot == 2 and (i32(c.button) == 0 or i32(c.button) == 1) {
+            slots.single_trade = true
+        }
         let done = open.menu.click(mut slots, taken, who, slot, i32(c.button), input, mut fx)
         // A riptide spin's trident followed where the click takes it, the container's own slots
         // being out of the player's inventory (CAL-680).
@@ -21280,6 +21288,30 @@ impl Network {
         }
         con.player.container = some(open)
         self.menu_effects(mut con, fx)
+        // `AbstractContainerMenu.doClick`'s `QUICK_MOVE` loop on a merchant result slot runs
+        // `MerchantResultSlot.onTake` -> `Villager.notifyTrade` -> `updateTrades` inside each
+        // iteration, so newly unlocked level-up offers are visible to the next iteration
+        // (CAL-1458).
+        var chained = slots.quick_clicked.copy()
+        while chained != none and trader_of(con) != none {
+            var next_slots = self.container_slots(con)
+            let next_items = self.items.take() else break
+            var next_fx = List<Effect>()
+            chained = continue_quick_move(mut next_slots, 2, next_items, who, chained, mut next_fx)
+            self.items = some(next_items)
+            if chained == none {
+                break
+            }
+            con.player.inventory = next_slots.inv.copy()
+            if let o = con.player.container.take() {
+                var next_open = o
+                next_open.held = next_slots.container.copy()
+                next_open.hint = next_slots.hint
+                next_open.active = next_slots.active
+                con.player.container = some(next_open)
+            }
+            self.menu_effects(mut con, next_fx)
+        }
         // An anvil's that broadcast as its inputs changed (CAL-338).
         var listened = false
         if let o = con.player.container.take() {
@@ -24559,7 +24591,7 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.dim == d and c.player.mode != GameType.Spectator {
+            if c.player.dim == d and c.player.mode != GameType.Spectator and not c.player.removed {
                 let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
                 if let a = area {
                     if pb.intersects(a.min_x, a.min_y, a.min_z, a.max_x, a.max_y, a.max_z) {
@@ -24587,7 +24619,7 @@ impl Network {
                 }
                 var con = self.connections[slot].take() else continue
                 let pb = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-                if con.player.dim == d and con.player.mode != GameType.Spectator and pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                if con.player.dim == d and con.player.mode != GameType.Spectator and not con.player.removed and pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
                     if p.bounce {
                         let (sx, sy, sz) = (step_x(p.movement), step_y(p.movement), step_z(p.movement))
                         if sx != 0 {
@@ -24622,7 +24654,7 @@ impl Network {
             }
             let c = self.connections[slot] else continue
             let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if c.player.dim == d and c.player.mode != GameType.Spectator and pb.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) and honey_carries(p, stuck, c.player.on_ground, c.player.support, c.player.x, c.player.z) {
+            if c.player.dim == d and c.player.mode != GameType.Spectator and not c.player.removed and pb.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) and honey_carries(p, stuck, c.player.on_ground, c.player.support, c.player.x, c.player.z) {
                 carried_slots.push(slot)
             }
         }
@@ -42157,23 +42189,7 @@ impl Network {
         let rode = self.rider_over(d, id, mut zv)
         // `ConversionType.SINGLE.convert` moves the converted mob into the old mob's vehicle
         // before `addFreshEntity`, so pairing sends `SetPassengers` for the vehicle (CAL-1419).
-        var pre_vehicle: i32? = none
-        let check_v = self.take_entities(d)
-        if let v = check_v.list.vehicle_of(id) {
-            if check_v.list.could_carry(v) {
-                var riders = List<i32>()
-                for p in check_v.list.passengers_of(v) {
-                    if p != id {
-                        riders.push(p)
-                    }
-                }
-                riders.push(new_id)
-                zv.living.body.vehicle = some(v)
-                zv.living.body.riding_with = riders
-                pre_vehicle = some(v)
-            }
-        }
-        self.put_entities(d, check_v)
+        let pre_vehicle = self.pre_ride_vehicle(d, id, mut zv)
         if let (hx, hy, hz) = heard_at {
             self.levels[d].level_event(1026, hx, hy, hz, 0)
             self.send_level_events(d)
@@ -42195,6 +42211,66 @@ impl Network {
         let after = self.take_entities(d)
         let gone = self.gone_now(after, d, id)
         self.put_entities(d, gone)
+    }
+
+    // `ConversionType.SINGLE.convert` moves the converted mob into `old`'s vehicle before
+    // `addFreshEntity`, so pairing sends `ClientboundSetPassengers` for the vehicle (CAL-1419,
+    // CAL-1458).
+    fn pre_ride_vehicle(mut self, d: usize, old: i32, to: mut Mob) -> i32? {
+        var pre_vehicle: i32? = none
+        let check_v = self.take_entities(d)
+        if let v = check_v.list.vehicle_of(old) {
+            if check_v.list.could_carry(v) {
+                var riders = List<i32>()
+                for p in check_v.list.passengers_of(v) {
+                    if p != old {
+                        riders.push(p)
+                    }
+                }
+                riders.push(to.living.body.id)
+                to.living.body.vehicle = some(v)
+                to.living.body.riding_with = riders
+                pre_vehicle = some(v)
+            }
+        }
+        self.put_entities(d, check_v)
+        return pre_vehicle
+    }
+
+    // `ConversionType.SINGLE.convert` dismounts `old` from its vehicle (`from.stopRiding()`) and
+    // puts `to` onto that vehicle (`to.startRiding(vehicle, false, false)`) before `afterConversion`
+    // and `addFreshEntity` (CAL-1458). Returns the vehicle ID (for `start_riding` after `add_mob`)
+    // and `old`'s post-dismount position (which `afterConversion` reads as `this.blockPosition()`).
+    fn dismount_for_convert(mut self, d: usize, old: i32, to: mut Mob) -> (i32?, (f64, f64, f64)?) {
+        var pre_vehicle: i32? = none
+        var dismount_events = List<RideEvent>()
+        var check_v = self.take_entities(d)
+        var had = false
+        if let (v, events) = check_v.list.dismount_vehicle(old) {
+            had = true
+            dismount_events = events
+            if check_v.list.could_carry(v) {
+                var riders = check_v.list.passengers_of(v)
+                riders.push(to.living.body.id)
+                to.living.body.vehicle = some(v)
+                to.living.body.riding_with = riders
+                pre_vehicle = some(v)
+            }
+        }
+        self.put_entities(d, check_v)
+        if not dismount_events.is_empty() {
+            self.post_rides(d, dismount_events)
+        }
+        var post_pos: (f64, f64, f64)? = none
+        if had {
+            let after_v = self.take_entities(d)
+            if after_v.list.is_mob(old) {
+                let ob = after_v.list.mob(old).living.body
+                post_pos = some((ob.x, ob.y, ob.z))
+            }
+            self.put_entities(d, after_v)
+        }
+        return (pre_vehicle, post_pos)
     }
 
     // `ConversionType.SINGLE`'s first rider of the mob `old` of the level `d`, where that's a
@@ -42342,9 +42418,11 @@ impl Network {
         var back = self.take_entities(d)
         back.list.give_back_mob(zv)
         self.put_entities(d, back)
-        // A player riding it off it and on the villager, as `convert` has them before what it
-        // runs after (CAL-1119).
+        // A player riding it off it and on the villager, and its vehicle handed over, as `convert`
+        // has them before `afterConversion` and `addFreshEntity` (CAL-1119, CAL-1458).
         var rode: (i32, (i64, i64))? = none
+        var pre_vehicle: i32? = none
+        var (fx, fy, fz) = (x, y, z)
         if let m = made.take() {
             var v = m
             self.entity_ids = maker.ids
@@ -42352,12 +42430,20 @@ impl Network {
             self.living_facts = maker.lf.take()
             self.mob_facts = maker.facts.take()
             rode = self.rider_over(d, id, mut v)
+            let (pv, post_pos) = self.dismount_for_convert(d, id, mut v)
+            pre_vehicle = pv
+            if let (dx, dy, dz) = post_pos {
+                fx = dx
+                fy = dy
+                fz = dz
+            }
             maker.ids = self.entity_ids
             maker.seeds = self.entity_seeds
             maker.lf = self.living_facts.take()
             maker.facts = self.mob_facts.take()
             made = some(v)
         }
+        let (fbx, fby, fbz) = (i32.saturate(fx.floor()), i32.saturate(fy.floor()), i32.saturate(fz.floor()))
         if not drops.is_empty() and made != none {
             // Each where it was, `spawnAtLocation`, as the villager's made, its ID before theirs;
             // its slot emptied first, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP` from the
@@ -42366,9 +42452,9 @@ impl Network {
             self.entity_seeds = maker.seeds
             for stack in drops {
                 if let source = cured_by {
-                    self.post_by_entity(d, "minecraft:unequip", (x, y, z), source)
+                    self.post_by_entity(d, "minecraft:unequip", (fx, fy, fz), source)
                 }
-                _ = self.make_drop(d, Dropped.Item(x, y, z, stack.copy()), none)
+                _ = self.make_drop(d, Dropped.Item(fx, fy, fz, stack.copy()), none)
             }
             maker.ids = self.entity_ids
             maker.seeds = self.entity_seeds
@@ -42401,12 +42487,20 @@ impl Network {
         self.rider_told_now(rode, mut v)
         let new_id = v.living.body.id
         if not silent {
-            self.levels[d].level_event(1027, bx, by, bz, 0)
+            self.levels[d].level_event(1027, fbx, fby, fbz, 0)
             self.send_level_events(d)
         }
         self.add_mob(d, v)
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
+        if let pv = pre_vehicle {
+            if let held_new = riding.list.lend_mob(new_id) {
+                var vm = held_new
+                vm.living.body.vehicle = none
+                riding.list.give_back_mob(vm)
+            }
+            _ = riding.list.start_riding(new_id, pv, false)
+        }
         // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
         let rides = riding.list.hand_over_riders(id, new_id, rode != none)
         self.put_entities(d, riding)
@@ -42414,7 +42508,7 @@ impl Network {
         let after = self.take_entities(d)
         let gone = self.gone_now(after, d, id)
         self.put_entities(d, gone)
-        self.converted_leash_dropped(d, ticks_on, x, y, z)
+        self.converted_leash_dropped(d, ticks_on, fx, fy, fz)
     }
 
     // `CriteriaTriggers.CURED_ZOMBIE_VILLAGER.trigger` for the player of the UUID `who` in the
@@ -42665,9 +42759,17 @@ impl Network {
         let new_id = c.living.body.id
         // A player riding it off it and on what it became (CAL-1119).
         let rode = self.rider_over(d, id, mut c)
+        let pre_vehicle = self.pre_ride_vehicle(d, id, mut c)
         self.add_mob(d, c)
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
+        if pre_vehicle != none {
+            if let held_new = riding.list.lend_mob(new_id) {
+                var cm = held_new
+                cm.living.body.vehicle = none
+                riding.list.give_back_mob(cm)
+            }
+        }
         // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
         let rides = riding.list.hand_over_riders(id, new_id, rode != none)
         self.put_entities(d, riding)
@@ -43187,7 +43289,7 @@ impl Network {
             }
             let (b, _, _) = self.player_box(i) else continue
             var con = self.connections[i].take() else continue
-            if con.player.dim == d and con.player.mode != GameType.Spectator and b.intersects(cx - 8.5, cy - 8.5, cz - 8.5, cx + 8.5, cy + 8.5, cz + 8.5) {
+            if con.player.dim == d and con.player.mode != GameType.Spectator and not con.player.removed and b.intersects(cx - 8.5, cy - 8.5, cz - 8.5, cx + 8.5, cy + 8.5, cz + 8.5) {
                 self.recipe_crafted_trigger(mut con, id.copy(), grid.copy(), "minecraft:crafter_recipe_crafted")
             }
             self.connections[i] = some(con)
