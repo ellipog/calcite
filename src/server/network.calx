@@ -250,7 +250,7 @@ import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_
 import world.analog_output.{book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
@@ -6164,7 +6164,22 @@ impl Network {
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(String("Stopping"))))
         self.logs.push(Entry.info(String("Saving players")).calcite(Look.Quiet))
         self.save_players()
-        for i in 0..self.connections.len() {
+        // Tell every playing client the server closed and close their connections first, then run
+        // `PlayerList.removeAll()`'s disconnect/removal cleanup in join order before saving and
+        // closing chunks, POIs, entities and `scoreboard.dat` (CAL-1416).
+        for i in self.by_joining() {
+            if not self.playing(i) {
+                continue
+            }
+            var con = self.connections[i].take() else continue
+            if not con.gone and not con.closing {
+                let farewell = self.farewell()
+                self.tell(mut con, farewell)
+                self.close(mut con)
+            }
+            self.connections[i] = some(con)
+        }
+        for i in self.by_joining() {
             if not self.playing(i) {
                 continue
             }
@@ -6174,12 +6189,9 @@ impl Network {
                 self.lost(con)
                 continue
             }
-            let farewell = self.farewell()
-            self.tell(mut con, farewell)
-            self.close(mut con)
-            // Their ender pearls go with them before the levels are saved, as `removeAll`'s
-            // `PlayerList.remove` takes them, so no chunk saves them (D580).
-            self.unload_pearls(con)
+            self.lost(con)
+            con.listed_out = true
+            con.handled = true
             self.connections[i] = some(con)
         }
         if self.pregen_touched {
@@ -15514,24 +15526,56 @@ impl Network {
         }
         con.player.post_effects = shaders
         // `SleepTimer`, a short, and `respawn`, as `Player` and `ServerPlayer` read them (D574).
-        // Where they slept, `sleeping_pos`, is let go, as they're woken as they're read.
-        // Saved asleep, `sleeping_pos` read as `BlockPos.CODEC` reads it, they're woken by
-        // force, `ServerPlayer.readAdditionalSaveData`'s `stopSleeping`, the timer back to 0
-        // (CAL-1371).
+        // Saved asleep, `sleeping_pos` read as `BlockPos.CODEC` reads it, `ServerPlayer.readAdditionalSaveData`
+        // calls `stopSleeping()` -> `LivingEntity.stopSleeping()`, zeroing `sleep_counter`,
+        // clearing `BedBlock.OCCUPIED` and running `onStopSleeping` (breaking a straw bed whose
+        // rule has `destroy_on_leave`) where the bed's chunk is loaded (CAL-1371, CAL-1416).
+        // `PrepareSpawnTask.Ready.spawn` then calls `player.snapTo(spawnPosition, spawnAngle)`
+        // right after `player.load(input)`, so the join position and rotation remain the saved
+        // `Pos` and `Rotation`.
         var slept = 0
+        var asleep_at: (i32, i32, i32)? = none
         var respawn_at: RespawnConfig? = none
         if let loaded = con.player.data {
-            var asleep = false
             if loaded.contains("sleeping_pos") {
                 var problem: String? = none
-                asleep = loaded["sleeping_pos"].fixed_ints(3, mut problem) != none
+                if let ints = loaded["sleeping_pos"].fixed_ints(3, mut problem) {
+                    asleep_at = some((ints[0], ints[1], ints[2]))
+                }
             }
-            if loaded.contains("SleepTimer") and not asleep {
+            if loaded.contains("SleepTimer") and asleep_at == none {
                 slept = i32(i16.wrap(loaded["SleepTimer"].number_int() ?? 0))
             }
             if loaded.contains("respawn") {
                 respawn_at = RespawnConfig.read(loaded["respawn"].copy())
             }
+        }
+        if let (bx, by, bz) = asleep_at {
+            // `LivingEntity.readAdditionalSaveData` sets `SLEEPING_POS` and `POSE_ID = SLEEPING`,
+            // then `stopSleeping()` resets them to `STANDING` and empty, leaving both dirty in
+            // `SynchedEntityData` for the initial `set_entity_data` packet.
+            con.player.entity_data.set(SLEEPING_POS, Value.Pos(bx, by, bz))
+            con.player.entity_data.set(POSE_ID, Value.Number(SLEEPING))
+            let d = con.player.dim
+            if self.levels[d].full(ChunkPos { x: bx >> 4, z: bz >> 4 }) {
+                if let shared = self.levels[d].shared_env() {
+                    let Env { facts: f, .. } = shared.value
+                    if let state = self.block_at(d, f, bx, by, bz) {
+                        if f.is_a(f.block(state), "AbstractBedBlock") {
+                            self.levels[d].set_bed(bx, by, bz, false)
+                            let straw = f.is_a(f.block(state), "StrawBedBlock")
+                            if straw and self.bed_rule_at(d, bx, by, bz, straw).destroy_on_leave {
+                                self.levels[d].play_sound(bx, by, bz, String("block.straw_bed.break_leave"), 1.0f32, 1.0f32)
+                                self.send_level_events(d)
+                                _ = self.levels[d].set_block_limited(bx, by, bz, f.ids.air_state, 3, UPDATE_LIMIT)
+                                self.send_level_events(d)
+                            }
+                        }
+                    }
+                }
+            }
+            con.player.entity_data.set(POSE_ID, Value.Number(STANDING))
+            con.player.entity_data.set(SLEEPING_POS, Value.Empty)
         }
         con.player.sleep_counter = slept
         con.player.respawn = respawn_at
@@ -21241,12 +21285,10 @@ impl Network {
             }
             // A crafting table's grid, dropped as `clearContainer` drops it for a player who's
             // left (CAL-147), or a merchant's payments, as `MerchantMenu.removed` drops them
-            // (CAL-160).
-            // A horse's are what it wears, which stay on it (CAL-179).
-            // A stonecutter's input and a grindstone's, as their `removed` drop them, and a cartography
-            // table's map and what's added (CAL-338).
-            let first: usize = if open.opening.kind == MERCHANT_MENU or open.opening.kind == STONECUTTER_MENU or open.opening.kind == GRINDSTONE_MENU or open.opening.kind == ENCHANTMENT_MENU or open.opening.kind == ANVIL_MENU or open.opening.kind == SMITHING_MENU or open.opening.kind == LOOM_MENU or open.opening.kind == CARTOGRAPHY_MENU { 0 } else { 1 }
-            let last: usize = if open.opening.kind == MERCHANT_MENU or open.opening.kind == GRINDSTONE_MENU or open.opening.kind == ENCHANTMENT_MENU or open.opening.kind == ANVIL_MENU or open.opening.kind == CARTOGRAPHY_MENU { 2 } else if open.opening.kind == SMITHING_MENU or open.opening.kind == LOOM_MENU { 3 } else if open.opening.kind == HORSE_MENU { 0 } else if open.opening.kind == STONECUTTER_MENU { 1 } else { slots.container.len() }
+            // (CAL-160), a beacon's payment (CAL-1416), a stonecutter's/grindstone's/enchanting
+            // table's/anvil's/smithing table's/loom's/cartography table's inputs (CAL-338); a
+            // horse's are what it wears, which stay on it (CAL-179).
+            let (first, last) = menu_removed_range(open.opening.kind, slots.container.len())
             for n in first..last {
                 if let stack = slots.container[n].copy() {
                     fx.push(Effect.Dropped(stack, true))
@@ -102035,9 +102077,11 @@ impl Network {
         for packet in self.scored_packets(p, scored) {
             self.broadcast(packet)
         }
-        // One woken as they go is saved whole even as the server stops, as what it saved of them
-        // first had them asleep (D574).
-        if not self.halted or woken {
+        // `PlayerList.remove` saves the player again, after `LEAVE_GAME` and any waking, and
+        // before what they ride goes so the last player on a shared vehicle takes it with them
+        // (D574, CAL-1416). `restart_by_transfer` already saved the player right before calling
+        // `take_out(mut con, false)` with `halted` set, so only its updated stats go out there.
+        if not self.halted or goodbye {
             self.save_player_as(con, stats.copy())
         } else if let s = self.stats_save(con, stats.copy()) {
             if let held = self.saving.take() {
@@ -102109,7 +102153,8 @@ impl Network {
             if let c = open.menu.carried {
                 drops.push(c.copy())
             }
-            for n in 1..open.held.len() {
+            let (first, last) = menu_removed_range(open.opening.kind, open.held.len())
+            for n in first..last {
                 if let stack = open.held[n].copy() {
                     drops.push(stack)
                 }
@@ -102121,7 +102166,10 @@ impl Network {
                 self.add_item(d, e, none)
             }
         }
-        if let open = con.player.container {
+        if let open = con.player.container.take() {
+            if let trader = open.opening.trader {
+                self.stop_trading(d, trader)
+            }
             if let at = vehicle_closed_at {
                 self.post_by_player_at(con, "minecraft:container_close", at)
             }

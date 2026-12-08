@@ -54,6 +54,8 @@ import std.env.{args}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Net, Conn, Event}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.players.{PlayerFiles}
+import storage.world.{read_compressed}
 import storage.world_gen.{WorldGenSettings}
 import world.advancements.{Advancements}
 import world.pos.{BlockPos}
@@ -91,7 +93,11 @@ const WORLDS: str = "build/hostile"
 // registries, with its advancements and recipes, its chunks, entities and points of interest kept
 // in `folder`, which is made empty first.
 fn new_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String) -> Network {
-    if is_dir(folder.copy()) {
+    return open_server(v, net, rsa, folder, true)
+}
+
+fn open_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String, wipe: bool) -> Network {
+    if wipe and is_dir(folder.copy()) {
         remove_dir_all(folder.copy())!
     }
     var logs = List<Entry>()
@@ -1414,6 +1420,8 @@ pub fn main() {
     raider_bell(v, rsa)
     bell_state_goes(v, rsa)
     hopper_takes_first(v, rsa)
+    stop_save_order(v, rsa)
+    enchant_disconnect_drops_slot0(v, rsa)
     var sent = 0
     for seed in REGRESSION_SEEDS {
         let (s, _) = run_seed(v, rsa, seed, 120, false)
@@ -2281,6 +2289,163 @@ fn use_on(pos: BlockPos, sequence: i32) -> List<u8> {
     w.bool(false)
     w.varint(sequence)
     return named(String("use_item_on"), w)
+}
+
+// A `container_click` packet with no client-predicted slot diffs or carried hash.
+fn click_slot(menu: i32, state_id: i32, slot: i16, button: i8, mode: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(menu)
+    w.varint(state_id)
+    w.i16(slot)
+    w.i8(button)
+    w.varint(mode)
+    w.varint(0)
+    w.bool(false)
+    return named(String("container_click"), w)
+}
+
+// `MinecraftServer.stopServer` -> `PlayerList.removeAll()` before saving worlds (CAL-1416):
+// stopping while players are online must wake sleepers (clearing bed `occupied=true` and saving
+// player `.dat` without `sleeping_pos`), close open containers (setting barrel `open=false`),
+// drop cursor-carried and 2x2 crafting-grid items into entity chunks before entity regions close,
+// and record `leave_game` scoreboard updates before `scoreboard.dat` saves.
+fn stop_save_order(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/stop-save-order"
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join(String("Steve"))
+    let alex = rig.join(String("Alex"))
+    let crafter = rig.join(String("Crafter"))
+
+    rig.console(String("scoreboard objectives add leaves minecraft.custom:minecraft.leave_game"))
+    rig.console(String("time set 18000"))
+    // Steve sleeps in a bed at (0, -60, 2).
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[facing=north,part=head]"))
+    rig.console(String("setblock 0 -60 3 minecraft:red_bed[facing=north,part=foot]"))
+    rig.console(String("tp Steve 0.5 -60 2.5 0 0"))
+    // Alex opens a barrel at (4, -60, 2) and picks up an emerald onto the cursor.
+    rig.console(String("setblock 4 -60 2 minecraft:barrel[facing=north]"))
+    rig.console(String("tp Alex 4.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Alex hotbar.0 with minecraft:emerald 1"))
+    // Crafter puts a gold ingot into slot 1 of their 2x2 inventory crafting grid.
+    rig.console(String("tp Crafter -4.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Crafter hotbar.0 with minecraft:gold_ingot 1"))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    rig.accept_pending(crafter)
+    rig.tick()
+
+    // Steve lies down; Alex opens barrel; Crafter moves hotbar.0 (slot 36) into 2x2 grid slot 1.
+    rig.send(steve, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.send(alex, use_on(BlockPos { x: 4, y: -60, z: 2 }, 1))
+    let cs1 = rig.clients[crafter].state_id
+    rig.send(crafter, click_slot(0, cs1, 36i16, 0i8, 0))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick()
+    assert(rig.clients[alex].container != 0, "barrel did not open")
+    let cs2 = rig.clients[crafter].state_id
+    rig.send(crafter, click_slot(0, cs2, 1i16, 0i8, 0))
+    // Alex picks up hotbar.0 (slot 54 in a 27-slot barrel menu: 27 + 27 = 54) onto the cursor.
+    let alex_menu = rig.clients[alex].container
+    let alex_state = rig.clients[alex].state_id
+    rig.send(alex, click_slot(alex_menu, alex_state, 54i16, 0i8, 0))
+    rig.tick()
+
+    // Confirm bed is occupied and barrel is open before /stop.
+    let bed_before = answer(mut rig, String("execute if block 0 -60 2 minecraft:red_bed[occupied=true]"))
+    assert(bed_before.contains("Test passed"), "bed was not occupied before /stop: {bed_before}")
+    let barrel_before = answer(mut rig, String("execute if block 4 -60 2 minecraft:barrel[open=true]"))
+    assert(barrel_before.contains("Test passed"), "barrel was not open before /stop: {barrel_before}")
+
+    // Stop the server while all three players are still connected.
+    stopped(mut rig)
+
+    // 1. Saved player `.dat` for Steve must NOT have `sleeping_pos`.
+    let steve_id = Uuid.name_based("OfflinePlayer:Steve".to_bytes()).to_string()
+    var acc = Accounter.unlimited()
+    let steve_dat = read_compressed("{folder}/players/data/{steve_id}.dat", mut acc)!
+    assert(not steve_dat.contains("sleeping_pos"), "Steve's saved .dat still has sleeping_pos")
+
+    // 2. Saved `scoreboard.dat` must contain `leave_game` = 1 for all three players.
+    var acc2 = Accounter.unlimited()
+    let board_tag = read_compressed("{folder}/data/minecraft/scoreboard.dat", mut acc2)!
+    let board_snbt = Tag.Compound(board_tag).to_snbt()
+    for who in ["Steve", "Alex", "Crafter"] {
+        assert(board_snbt.contains("Name:\"{who}\""), "scoreboard.dat missing {who}: {board_snbt}")
+    }
+    assert(board_snbt.contains("Objective:\"leaves\""), "scoreboard.dat missing leaves objective: {board_snbt}")
+    assert(board_snbt.contains("Score:1"), "scoreboard.dat missing Score:1: {board_snbt}")
+
+    // 3. Reload the saved world on a fresh server and check the persisted chunks and entities.
+    let net2 = Net.new()!
+    let server2 = open_server(v, net2, rsa, folder.copy(), false)
+    let port2 = server2.listen("127.0.0.1", 0)!
+    var rig2 = Rig { net: net2, server: server2, port: port2, clients: [], now: 0, loud: false }
+    let checker = rig2.join(String("Checker"))
+    rig2.console(String("tp Checker 0.5 -55 0.5 0 0"))
+    rig2.tick()
+    rig2.accept_pending(checker)
+    rig2.tick()
+    let bed_after = answer(mut rig2, String("execute if block 0 -60 2 minecraft:red_bed[occupied=false]"))
+    assert(bed_after.contains("Test passed"), "bed stayed occupied=true on disk after /stop: {bed_after}")
+    let barrel_after = answer(mut rig2, String("execute if block 4 -60 2 minecraft:barrel[open=false]"))
+    assert(barrel_after.contains("Test passed"), "barrel stayed open=true on disk after /stop: {barrel_after}")
+    let cursor_after = answer(mut rig2, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:emerald\"\}\}]"))
+    assert(cursor_after.contains("Test passed"), "cursor emerald lost on /stop: {cursor_after}")
+    let grid_after = answer(mut rig2, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:gold_ingot\"\}\}]"))
+    assert(grid_after.contains("Test passed"), "2x2 crafting gold ingot lost on /stop: {grid_after}")
+    stopped(mut rig2)
+    println("ok stop save order")
+}
+
+// Disconnecting with an enchanting table open drops both slot 0 (item to enchant) and slot 1
+// (lapis), rather than skipping and destroying slot 0 (CAL-1416).
+fn enchant_disconnect_drops_slot0(v: Vanilla, rsa: RsaKey) {
+    let (made, leaver) = one_player(v, rsa, String("enchant-disconnect"), String("Enchanter"))
+    var rig = made
+    let watcher = rig.join(String("Watcher"))
+    rig.console(String("setblock 0 -60 2 minecraft:enchanting_table"))
+    rig.console(String("tp Enchanter 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Watcher 8.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Enchanter hotbar.0 with minecraft:diamond_sword 1"))
+    rig.console(String("item replace entity Enchanter hotbar.1 with minecraft:lapis_lazuli 3"))
+    rig.tick()
+    rig.accept_pending(leaver)
+    rig.accept_pending(watcher)
+    rig.tick()
+
+    rig.send(leaver, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    rig.tick()
+    assert(rig.clients[leaver].container != 0, "enchanting table did not open")
+    // EnchantmentMenu: slots 0..1 are table, 2..28 inv, 29..37 hotbar (29=hotbar.0, 30=hotbar.1).
+    let menu = rig.clients[leaver].container
+    let es1 = rig.clients[leaver].state_id
+    rig.send(leaver, click_slot(menu, es1, 29i16, 0i8, 1))
+    rig.tick()
+    let es2 = rig.clients[leaver].state_id
+    rig.send(leaver, click_slot(menu, es2, 30i16, 0i8, 1))
+    rig.tick()
+
+    // Disconnect Enchanter while the enchanting menu is still open.
+    let conn = rig.clients[leaver].conn
+    rig.net.close(conn)
+    rig.clients[leaver].closed = true
+    rig.settle()
+    rig.tick()
+
+    let sword_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_sword\"\}\}]"))
+    assert(sword_dropped.contains("Test passed"), "enchanting table slot 0 diamond sword was destroyed on disconnect: {sword_dropped}")
+    let lapis_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:lapis_lazuli\"\}\}]"))
+    assert(lapis_dropped.contains("Test passed"), "enchanting table slot 1 lapis was not dropped on disconnect: {lapis_dropped}")
+    stopped(mut rig)
+    println("ok enchant disconnect drops slot 0")
 }
 
 // A player in a boat whose client says it's gone the largest distance a double holds (CAL-1265,
