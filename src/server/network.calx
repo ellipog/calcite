@@ -689,8 +689,10 @@ struct Player {
     // dolphin following a boat they steer asks (CAL-315).
     last_known_at: (f64, f64, f64)? = none
     moved_across: bool = false
-    // The fishing hook they cast, by its ID, `Player.fishing`, none once it's gone from their
-    // level (CAL-214).
+    // The fishing hook they fish with, by its ID, `Player.fishing` (CAL-214): the one they cast, or
+    // one an explosion made theirs; none once it's gone while it's theirs, `FishingHook.remove`,
+    // but kept where another's went, `gone_hooks`, as vanilla's link keeps the removed hook
+    // (CAL-1363).
     fishing: i32? = none
     // The chunk the player's view is around, and how many chunks it reaches.
     center_x: i32 = 0
@@ -3407,6 +3409,15 @@ pub struct Network {
     // The advancements done while what their loot or function needs was out, by the entity ID of
     // the player who did each and its place, granted once that's back, `grants_due` (CAL-1240).
     held_grants: List<(i32, usize)> = List<(i32, usize)>()
+    // Whether what's done now is held, `held_grants`, whatever it needs, as a fishing hook
+    // another player owns, reeled in by the one out of the connections, grants its owner what it
+    // gives once both are among the others, so its announcement reaches both (CAL-1363).
+    holding_grants: bool = false
+    // The fishing hooks gone from their level, each as it went and with that level, that a
+    // player's `fishing` still holds, as vanilla's `Player.fishing` keeps the removed object,
+    // which that player's rod reels in, `retrieve`, each time they use it, `hook_went`
+    // (CAL-1363).
+    gone_hooks: List<(usize, ThrownItem)> = List<(usize, ThrownItem)>()
     // How many of `held_grants` a player's attack held as far as the death of the mob it killed,
     // which vanilla's `die` gives before the mob's drops, the rest after them (CAL-1240).
     kill_grants: usize? = none
@@ -7630,6 +7641,8 @@ impl Network {
             self.status_due = now + STATUS_EXPIRE_NS
             self.rebuild_status()
         }
+        // The fishing hooks gone in the tick unlink their owners, `FishingHook.remove` (CAL-1363).
+        self.settle_hooks_alone(true)
         // Any grant still waiting for what it needs, given as the tick ends, none lost (CAL-1240).
         self.grants_due_slots()
         // The autosave, as `tickServer` counts down to it after the tick, which a server that's
@@ -17391,7 +17404,8 @@ impl Network {
     // player now, and, where that's finished it, `grant`. A grant whose loot or function needs
     // what's out, a level's entities, the items or the living facts, as a mob's hurt or death, a
     // pickup or an entity's tick has them out, waits for them, `held_grants`, its announcement
-    // with it, as that comes after its rewards (CAL-1240).
+    // with it, as that comes after its rewards (CAL-1240); and any while `holding_grants`
+    // (CAL-1363).
     fn award(mut self, con: mut Connection, at: usize, criterion: String) -> bool {
         let a = self.world.advancements.copy() else return false
         let now = self.obtained_ms()
@@ -17400,7 +17414,7 @@ impl Network {
             return done.granted
         }
         let rewards = a.value.all[at].rewards.copy()
-        if (rewards.loot != none or rewards.function != none) and not self.world_whole() {
+        if self.holding_grants or ((rewards.loot != none or rewards.function != none) and not self.world_whole()) {
             self.held_grants.push((con.player.entity_id, at))
             return true
         }
@@ -38513,7 +38527,7 @@ impl Network {
         // explosion's, or no one's, `setOwner` (CAL-207, CAL-1358).
         if all.list.redirects(b.id) {
             let owner = if source.player != none { source.player } else if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none }
-            all = self.set_owner_of(all, b.id, owner, source.player != none)
+            all = self.set_owner_of(all, d, b.id, owner, source.player != none)
         }
         return all
     }
@@ -93616,8 +93630,10 @@ impl Network {
         return true
     }
 
-    // `FishingRodItem.use` of the rod `held` in the player's hand `hand` (CAL-214). Where they
-    // fish, their hook still in their level, `player.fishing`, it's reeled in, `retrieve`, the rod
+    // `FishingRodItem.use` of the rod `held` in the player's hand `hand` (CAL-214). The hooks gone
+    // since, their owners unlinked first, `settle_hooks` (CAL-1363). Where they fish,
+    // `player.fishing`, the hook it holds, in a level or gone from it, `fishing_hook`, is reeled
+    // in, `retrieve`, the rod
     // worn by what that gives, `hurtAndBreak`; the retrieve sound heard where they are, of the
     // neutral source at full volume, its pitch drawn from the level's random; then, the rod worn,
     // all they carry sent them, `useItem`'s `sendAllDataToRemote`. Else the cast's
@@ -93628,6 +93644,7 @@ impl Network {
     fn use_rod(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
+        self.settle_hooks(mut con)
         if let (hd, hook) = self.fishing_hook(mut con) {
             let wear = self.retrieve(mut con, hd, hook, held.copy())
             if wear > 0 {
@@ -93698,7 +93715,8 @@ impl Network {
 
     // The player's fishing hook, `player.fishing`, where it's still a hook, with the level it's
     // in, theirs first, then any, as vanilla's is the hook itself wherever it is (CAL-214,
-    // CAL-680); else forgotten.
+    // CAL-680); or one gone from its level that their link still holds, `gone_hooks`, as
+    // vanilla's link keeps the removed hook (CAL-1363); else forgotten.
     fn fishing_hook(self, con: mut Connection) -> (usize, i32)? {
         let id = con.player.fishing else return none
         let d = con.player.dim
@@ -93710,40 +93728,208 @@ impl Network {
                 }
             }
         }
+        for (k, h) in self.gone_hooks {
+            if h.body.id == id {
+                return some((k, id))
+            }
+        }
         con.player.fishing = none
         return none
     }
 
+    // `FishingHook.remove`'s `updateOwnerInfo(null)` of each fishing hook gone from its level
+    // since, `take_hooks_gone`, in the order each level's went (CAL-1363): its owner, a player in
+    // any level, `getPlayerOwner`, `con` among them though out of the connections, fishes with
+    // nothing now, whatever they fished with, `hook_went`. A level whose entities are out is left
+    // till they're back. Then those of `gone_hooks` no player's link holds forgotten.
+    fn settle_hooks(mut self, con: mut Connection) {
+        let who = player_id(con)
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none {
+                continue
+            }
+            var es = self.take_entities(d)
+            let gone = es.list.take_hooks_gone()
+            self.put_entities(d, es)
+            for h in gone {
+                if self.hook_went(d, h.copy(), some((who.most, who.least)), con.player.fishing) {
+                    con.player.fishing = none
+                }
+            }
+        }
+        self.prune_gone_hooks(con.player.fishing)
+    }
+
+    // `settle_hooks` with no player out of the connections where `whole`, as the tick ends. Else,
+    // as an explosion changes a hook's owner, maybe while a player's packet has them out, each
+    // hook's owner among the connections unlinked and every hook kept, none forgotten, as what
+    // links the one out can't be told; the tick's end forgets them (CAL-1363).
+    fn settle_hooks_alone(mut self, whole: bool) {
+        for k in 0..self.entities.len() {
+            if self.entities[k] == none {
+                continue
+            }
+            var others = self.take_entities(k)
+            let gone = others.list.take_hooks_gone()
+            self.put_entities(k, others)
+            for h in gone {
+                self.hook_gone_alone(k, h.copy(), whole)
+            }
+        }
+        if whole {
+            self.prune_gone_hooks(none)
+        }
+    }
+
+    // `hook_went` of the hook `h` gone from the level `d` with no player out of the connections
+    // where `whole`; else its owner among them unlinked and it kept (CAL-1363).
+    fn hook_gone_alone(mut self, d: usize, h: own ThrownItem, whole: bool) {
+        if whole {
+            _ = self.hook_went(d, h, none, none)
+            return
+        }
+        _ = self.unlink_owner(h.owner, none)
+        self.gone_hooks.push((d, h))
+    }
+
+    // The fishing hook `h` gone from the level `d`, `FishingHook.remove` (CAL-1363): its owner,
+    // a player in any level, `getPlayerOwner`, fishes with nothing now, whatever they fished
+    // with, `updateOwnerInfo(null)`, as vanilla's never asks whether it was this hook; and the
+    // hook's kept as it went, `gone_hooks`, where a player's `fishing` still holds it. `out` is
+    // the player out of the connections, whose link is `out_link`: whether they're its owner,
+    // whose link the caller clears.
+    fn hook_went(mut self, d: usize, h: own ThrownItem, out: (i64, i64)?, out_link: i32?) -> bool {
+        let id = h.body.id
+        let mine = self.unlink_owner(h.owner, out)
+        let link: i32? = if mine { none } else { out_link }
+        if self.hook_linked(id, link) {
+            self.gone_hooks.push((d, h))
+        }
+        return mine
+    }
+
+    // `updateOwnerInfo(null)` of a fishing hook owned by `owner` (CAL-1363): the player of that
+    // UUID among the connections, in any level, fishes with nothing; true where it's `out`, out
+    // of the connections, whose link the caller clears.
+    fn unlink_owner(mut self, owner: (i64, i64)?, out: (i64, i64)?) -> bool {
+        let u = owner else return false
+        if out == some(u) {
+            return true
+        }
+        let slot = self.slot_of_uuid_anywhere(u) else return false
+        let held = self.connections[slot].take() else return false
+        var c = held
+        c.player.fishing = none
+        self.connections[slot] = some(c)
+        return false
+    }
+
+    // Whether a player's `fishing` holds the hook `id`: one among the connections, or the one out
+    // of them, whose link is `out_link` (CAL-1363).
+    fn hook_linked(self, id: i32, out_link: i32?) -> bool {
+        if out_link == some(id) {
+            return true
+        }
+        for slot in 0..self.connections.len() {
+            let c = self.connections[slot] else continue
+            if c.player.fishing == some(id) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Those of `gone_hooks` a player's `fishing` still holds, the one out of the connections's
+    // `out_link` among them, kept; the rest forgotten (CAL-1363).
+    fn prune_gone_hooks(mut self, out_link: i32?) {
+        if self.gone_hooks.is_empty() {
+            return
+        }
+        var kept = List<(usize, ThrownItem)>()
+        for (k, h) in self.gone_hooks {
+            if self.hook_linked(h.body.id, out_link) {
+                kept.push((k, h.copy()))
+            }
+        }
+        self.gone_hooks = kept
+    }
+
     // `FishingHook.retrieve` of the player's hook `id` in the level `d` with the rod `rod`
-    // (CAL-214). Where they can't fish with it, `shouldStopFishing`, it's gone and gives nothing.
-    // Else, where it hooked something, `hookedIn`, that's pulled to them; their
+    // (CAL-214), by its owner, `getPlayerOwner`, a player in any level, they who reel it in or
+    // another (CAL-1363); one gone from the level, `gone_hooks`, reeled in as it went, as
+    // vanilla's link keeps the removed hook. With no owner, nothing, and it's left as it is.
+    // Where its owner can't fish with it, `shouldStopFishing`, it's gone and gives nothing.
+    // Else, where it hooked something, `hookedIn`, that's pulled to its owner; their
     // `FISHING_ROD_HOOKED`; its entity event 31; 3 wear for an item, else 5. Else, where a fish
     // bites, `nibble`, the fishing loot table's stacks, `gameplay/fishing`, with it the entity,
-    // where it is, the rod the tool and its luck and theirs, `getLuck`; their `FISHING_ROD_HOOKED`
-    // of those; each an item where it is moving toward them, a tenth of the way and up by a little
-    // more as it's further, then an orb of 1 to 6 by its random at them, half a block up and
-    // south, and their `FISH_CAUGHT` for a fish, `ItemTags.FISHES`; 1 wear. On the ground, 2 wear.
-    // It's gone, `discard`, its removal sent at once. The wear given back. A hook in another level
-    // than theirs is reeled in there all the same, `getPlayerOwner` finding them in any
-    // (CAL-680).
+    // where it is, the rod the tool and its luck and its owner's, `getLuck`; their
+    // `FISHING_ROD_HOOKED` of those; each an item where it is moving toward its owner, a tenth of
+    // the way and up by a little more as it's further, then an orb of 1 to 6 by its random at
+    // them, half a block up and south, and their `FISH_CAUGHT` for a fish, `ItemTags.FISHES`; 1
+    // wear. On the ground, 2 wear. It's gone, `discard`, its removal sent at once, its owner
+    // unlinked, `settle_hooks`; one gone already only unlinks its owner. The wear given back. A
+    // hook in another level than its owner's is reeled in there all the same (CAL-680).
     fn retrieve(mut self, con: mut Connection, d: usize, id: i32, rod: Tag) -> i32 {
         let pd = con.player.dim
         let here = pd == d
         var es = self.take_entities(d)
         let lent = es.list.lend_thrown(id)
         self.put_entities(d, es)
-        var p = lent else return 0
-        let rods = stack_item(held_in(con, 0)) == "minecraft:fishing_rod" or stack_item(held_in(con, 1)) == "minecraft:fishing_rod"
-        let (dx, dy, dz) = (p.body.x - con.player.x, p.body.y - con.player.y, p.body.z - con.player.z)
-        let can = not con.player.removed and con.player.mode != GameType.Spectator and con.player.entity_data.float(HEALTH) > 0.0f32
+        let live = lent != none
+        var found: ThrownItem? = lent
+        if not live {
+            var at: usize? = none
+            for k in 0..self.gone_hooks.len() {
+                let (_, h) = self.gone_hooks[k]
+                if at == none and h.body.id == id {
+                    at = some(k)
+                }
+            }
+            if let k = at {
+                let (_, taken) = self.gone_hooks.remove(k)
+                found = some(taken)
+            }
+        }
+        var p = found else return 0
+        // Its owner, they who reel it in, else a player among the connections, wherever they are,
+        // as `getEntityInAnyDimension` finds them; none, and it's put back as it was.
+        let who = player_id(con)
+        let mine = p.owner == some((who.most, who.least))
+        var slot: usize? = none
+        if not mine {
+            if let u = p.owner {
+                slot = self.slot_of_uuid_anywhere(u)
+            }
+        }
+        var owner: Fisher? = none
+        if mine {
+            owner = some(fisher_of(con))
+        } else if let s = slot {
+            if let held = self.connections[s].take() {
+                let c = held
+                owner = some(fisher_of(c))
+                self.connections[s] = some(c)
+            }
+        }
+        let o = owner else {
+            if live {
+                var back = self.take_entities(d)
+                back.list.give_back_thrown(p)
+                self.put_entities(d, back)
+            } else {
+                self.gone_hooks.push((d, p))
+            }
+            return 0
+        }
+        let (dx, dy, dz) = (p.body.x - o.x, p.body.y - o.y, p.body.z - o.z)
         var wear = 0
         var caught = List<Tag>()
-        if can and rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
+        if o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
             if let h = p.hooked {
-                // What it hooked pulled a tenth of the way to them where its level moves it,
+                // What it hooked pulled a tenth of the way to its owner where its level moves it,
                 // `pullEntity`; their `FISHING_ROD_HOOKED`, a hooked item's stack what its `item`
-                // asks of; its entity event 31, which pulls it on their clients; 3 wear for an
-                // item, else 5.
+                // asks of; its entity event 31, which pulls it on the clients of those who see
+                // it, none for one gone; 3 wear for an item, else 5.
                 var held_es = self.take_entities(d)
                 let item = held_es.list.is_item(h)
                 var stacks = List<Tag>()
@@ -93753,18 +93939,20 @@ impl Network {
                         held_es.list.give_back(e)
                     }
                 }
-                held_es.list.pull_entity(h, (con.player.x - p.body.x) * 0.1, (con.player.y - p.body.y) * 0.1, (con.player.z - p.body.z) * 0.1)
-                let seen = if held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
+                held_es.list.pull_entity(h, (o.x - p.body.x) * 0.1, (o.y - p.body.y) * 0.1, (o.z - p.body.z) * 0.1)
+                let seen = if live and held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
                 // What it hooked, whatever it is, an item, an armor stand or a boat among them,
                 // else the hook, `getHookedIn() ?? hook` (CAL-755).
                 let bobber = bobber_looted(p)
                 let hooked = self.any_looted(d, h, con) ?? bobber
-                self.rod_hooked(mut con, rod.copy(), stacks, hooked)
-                self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 31i8 }), mut con)
+                self.fisher_hooked(mut con, slot, rod.copy(), stacks, hooked)
+                if live {
+                    self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 31i8 }), mut con)
+                }
                 wear = if item { 3 } else { 5 }
             } else if p.nibble > 0 {
-                let luck = f32.nearest(f64(p.luck)) + f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
+                let luck = f32.nearest(f64(p.luck)) + o.luck
                 let me = bobber_looted(p)
                 let params = LootParams { origin: some((p.body.x, p.body.y, p.body.z)), has_tool: true, tool: some(rod.copy()), this_entity: true, this: some(me), luck: luck }
                 for stack in self.roll_entity_loot(d, String("minecraft:gameplay/fishing"), params, 0) {
@@ -93772,7 +93960,7 @@ impl Network {
                         caught.push(s.copy())
                     }
                 }
-                self.rod_hooked(mut con, rod.copy(), caught, bobber_looted(p))
+                self.fisher_hooked(mut con, slot, rod.copy(), caught, bobber_looted(p))
                 var fishes = List<String>()
                 if let r = self.world.registries {
                     fishes = item_tag_names(r.value, "fishes")
@@ -93782,12 +93970,13 @@ impl Network {
                     let item_id = self.entity_ids
                     let item_seed = self.entity_seed(item_id)
                     var e = ItemEntity.new(item_id, item_seed, p.body.x, p.body.y, p.body.z, s.copy())
-                    let (xa, ya, za) = (con.player.x - p.body.x, con.player.y - p.body.y, con.player.z - p.body.z)
+                    let (xa, ya, za) = (o.x - p.body.x, o.y - p.body.y, o.z - p.body.z)
                     e.body.vx = xa * 0.1
                     e.body.vy = ya * 0.1 + (xa * xa + ya * ya + za * za).sqrt().sqrt() * 0.08
                     e.body.vz = za * 0.1
-                    // The item in the hook's level, `this.level()`, and the orb in theirs,
-                    // `owner.level()`, each seen by them only where they're in it (CAL-680).
+                    // The item in the hook's level, `this.level()`, and the orb in its owner's,
+                    // `owner.level()`, each seen by they who reel it in only where they're in it
+                    // (CAL-680).
                     if here {
                         self.add_item(d, e, some(con.player.entity_id))
                         self.item_sees(d, item_id, mut con)
@@ -93798,12 +93987,17 @@ impl Network {
                     self.entity_ids += 1
                     let orb_id = self.entity_ids
                     let orb_seed = self.entity_seed(orb_id)
-                    self.add_orb(pd, ExperienceOrb.new(orb_id, orb_seed, con.player.x, con.player.y + 0.5, con.player.z + 0.5, value), some(con.player.entity_id))
-                    self.item_sees(pd, orb_id, mut con)
+                    let orb = ExperienceOrb.new(orb_id, orb_seed, o.x, o.y + 0.5, o.z + 0.5, value)
+                    if o.dim == pd {
+                        self.add_orb(o.dim, orb, some(con.player.entity_id))
+                        self.item_sees(o.dim, orb_id, mut con)
+                    } else {
+                        self.add_orb(o.dim, orb, none)
+                    }
                     let name = stack_item(some(s.copy()))
                     for fish in fishes {
                         if fish == name {
-                            con.player.stats.award(String("minecraft:custom"), String("minecraft:fish_caught"), 1)
+                            self.fisher_caught(mut con, slot)
                         }
                     }
                 }
@@ -93812,6 +94006,18 @@ impl Network {
             if p.body.on_ground {
                 wear = 2
             }
+        }
+        if not live {
+            // One gone already, `discard` on it again: its owner unlinked, `updateOwnerInfo(null)`,
+            // and it's kept as it is, its random drawn on, while a link holds it.
+            if mine {
+                con.player.fishing = none
+            } else if let u = p.owner {
+                _ = self.unlink_owner(some(u), none)
+            }
+            self.gone_hooks.push((d, p))
+            self.prune_gone_hooks(con.player.fishing)
+            return wear
         }
         p.body.removed = true
         var after = self.take_entities(d)
@@ -93839,8 +94045,40 @@ impl Network {
             self.send_level_events(d)
         }
         self.send_to_seen_with(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
-        con.player.fishing = none
+        // Its owner unlinked, `FishingHook.remove`, they who reel it in keeping theirs where it's
+        // another's (CAL-1363).
+        self.settle_hooks(mut con)
         return wear
+    }
+
+    // `FISHING_ROD_HOOKED` of a hook's owner, as `rod_hooked`: `con`, who reels it in, where
+    // `slot` is none, else the player in that slot, taken out for it, what they're granted
+    // held till both are among the others again, `holding_grants`, so its announcement reaches
+    // both (CAL-1363).
+    fn fisher_hooked(mut self, con: mut Connection, slot: usize?, rod: Tag, items: List<Tag>, hooked: LootEntity) {
+        let s = slot else {
+            self.rod_hooked(mut con, rod, items, hooked)
+            return
+        }
+        let held = self.connections[s].take() else return
+        var o = held
+        self.holding_grants = true
+        self.rod_hooked(mut o, rod, items, hooked)
+        self.holding_grants = false
+        self.connections[s] = some(o)
+    }
+
+    // `FISH_CAUGHT` of a hook's owner, `con` where `slot` is none, else the player in that slot
+    // (CAL-1363).
+    fn fisher_caught(mut self, con: mut Connection, slot: usize?) {
+        let s = slot else {
+            con.player.stats.award(String("minecraft:custom"), String("minecraft:fish_caught"), 1)
+            return
+        }
+        let held = self.connections[s].take() else return
+        var o = held
+        o.player.stats.award(String("minecraft:custom"), String("minecraft:fish_caught"), 1)
+        self.connections[s] = some(o)
     }
 
     // `CriteriaTriggers.FISHING_ROD_HOOKED.trigger` for the player, of the rod `rod` and what they
@@ -95188,8 +95426,10 @@ impl Network {
     // it to what caused it, `owner`, a player where `player` (CAL-1358): an arrow a player's now
     // may be picked up where it mayn't have been, `AbstractArrow.setOwner`; an ender pearl's among
     // its new owner's pearls, `ThrownEnderpearl.setOwner`; and a fishing hook is what a player
-    // owning it now fishes with, `FishingHook.setOwner`.
-    fn set_owner_of(mut self, es: own LevelEntities, id: i32, owner: (i64, i64)?, player: bool) -> LevelEntities {
+    // owning it now fishes with, `FishingHook.setOwner`, once the hooks gone before it have
+    // unlinked their owners, as vanilla's did as each went, `settle_hooks_alone` (CAL-1363). `d`
+    // is the level of `es`.
+    fn set_owner_of(mut self, es: own LevelEntities, d: usize, id: i32, owner: (i64, i64)?, player: bool) -> LevelEntities {
         var all = es
         if let lent = all.list.lend_fireball(id) {
             var ball = lent
@@ -95211,6 +95451,10 @@ impl Network {
             let bobber = thrown.bobber
             all.list.give_back_thrown(thrown)
             if bobber and player {
+                for h in all.list.take_hooks_gone() {
+                    self.hook_gone_alone(d, h.copy(), false)
+                }
+                self.settle_hooks_alone(false)
                 if let u = owner {
                     if let slot = self.slot_of_uuid_anywhere(u) {
                         if let held = self.connections[slot].take() {
@@ -102557,6 +102801,26 @@ fn player_id(con: Connection) -> Uuid {
         return p.id
     }
     return Uuid.new(0, 0)
+}
+
+// What `FishingHook.retrieve` reads of a hook's owner (CAL-1363): where they are and in which
+// level; whether they may act on it, `canInteractWithLevel`, and hold a rod in either hand,
+// `shouldStopFishing`; and their `getLuck`.
+struct Fisher {
+    x: f64
+    y: f64
+    z: f64
+    dim: usize
+    can: bool
+    rods: bool
+    luck: f32
+}
+
+fn fisher_of(con: Connection) -> Fisher {
+    let rods = stack_item(held_in(con, 0)) == "minecraft:fishing_rod" or stack_item(held_in(con, 1)) == "minecraft:fishing_rod"
+    let can = not con.player.removed and con.player.mode != GameType.Spectator and con.player.entity_data.float(HEALTH) > 0.0f32
+    let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
+    return Fisher { x: con.player.x, y: con.player.y, z: con.player.z, dim: con.player.dim, can: can, rods: rods, luck: luck }
 }
 
 // Whether the player uses what one of their hands holds, `isUsingItem`, their living flags' first
