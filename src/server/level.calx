@@ -1128,6 +1128,12 @@ pub struct Level {
     // `clock` (CAL-1325, CAL-1346).
     waves: bool = false
     full_ranks: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // Of those ranked, the chunks still held full that came back to a full level, ranked as their
+    // levels came back, in the order the distance manager's update reached them, as the rig's
+    // vanilla's `updateFutures` promotes them then, `scheduleFullChunkPromotion`, its
+    // `chunksToUpdateFutures` in that order (CAL-1346): their promotions wait for no step, so none
+    // is held for a chunk ranked before it that's still to come to be full (CAL-1362).
+    full_back: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks told full whose holders dropped below full since, though they may be back
     // (CAL-193).
     full_dropped: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -3122,7 +3128,10 @@ impl Level {
     /// the players; it's held for that at most a second, `FULL_HOLD` (CAL-188). One whose
     /// promotion to full wasn't confirmed, `confirm_at`, comes to be full `Hidden`, its
     /// generation's entities added as `postLoadProtoChunk` adds them but not accessible, and is
-    /// `Shown` once the confirmation left is in, after those that came (CAL-1193).
+    /// `Shown` once the confirmation left is in, after those that came (CAL-1193). One still held
+    /// full that came back to a full level comes in the rank it was given as it did, `full_back`, in
+    /// the order the distance manager's update reached it, as vanilla's `updateFutures` promotes it
+    /// then, its future done already, and isn't held for any still to come (CAL-1362).
     pub fn take_full_changes(mut self) -> List<(ChunkPos, FullChange)> {
         var out = List<(ChunkPos, FullChange)>()
         if self.full_maybe.is_empty() {
@@ -3196,7 +3205,7 @@ impl Level {
         for (level, pos) in came {
             let k = pos.pack()
             if let rank = self.full_ranks.get(k) {
-                if rank > first_pending {
+                if rank > first_pending and not self.full_back.contains(k) {
                     if not self.full_held.contains(k) {
                         self.full_held.insert(k, self.game_time)
                     }
@@ -3247,6 +3256,7 @@ impl Level {
                 some(rank) => rank,
                 none => self.clock_tick(),
             }
+            self.full_back.remove(k)
             // Its confirmation may be in already, after what it waited for came in a pass before
             // this ask: it's shown after, as its entities were added before.
             let hidden = self.unconfirmed.contains(k)
@@ -11035,7 +11045,15 @@ impl Level {
         if level > FULL and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.full_dropped.insert(k)
         }
+        let was_full = self.full_level.contains(k)
         self.confirm_at(k, level)
+        if level > FULL {
+            self.full_back.remove(k)
+        } else if not was_full and self.been_full.contains(k) and self.full_now(k) and not self.told_or_ranked(k) {
+            let rank = self.clock_tick()
+            self.full_ranks.insert(k, rank)
+            self.full_back.insert(k)
+        }
         // Its ticking chunk goes at once where its level's too high for it, as `updateFutures`
         // demotes it; else it's to come in at the next main-thread pass (D447).
         if level > TICKING {
@@ -11346,6 +11364,11 @@ impl Level {
 
     // The next place on the level's clock, which the order its chunks tick their entities in
     // goes by (CAL-1346).
+    // Whether the chunk at `k` is told full, accessible or hidden, or ranked to be.
+    fn told_or_ranked(self, k: i64) -> bool {
+        return self.full_told.contains(k) or self.full_hidden.contains(k) or self.full_ranks.contains(k)
+    }
+
     fn clock_tick(mut self) -> u64 {
         let at = self.clock
         self.clock += 1
@@ -11360,6 +11383,7 @@ impl Level {
         self.drop_proto(k)
         _ = self.full_ranks.remove(k)
         // Held decorated and no further, it's so no more (CAL-901).
+        self.full_back.remove(k)
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
@@ -13055,24 +13079,20 @@ impl Level {
     // source runs its main-thread executor only in `pollTask` and `managedBlock`, between ticks
     // or as a spawn search holds one: a player's loading tickets, which the player ticket
     // throttler adds and takes away there, change in the pass after the tick that moved them
-    // (D449).
+    // (D449). One main-thread task at a time, as the main-thread executor's `pollTask` runs the
+    // distance manager's updates before each, `runDistanceManagerUpdates`: so a wave's player
+    // tickets change the holders' levels one ticket at a time, and the chunks still held full
+    // that each brings back come back as its update reaches them, before the next ticket's
+    // (CAL-1362).
     fn drain(mut self) -> bool {
         var ran = false
-        loop {
-            var any = false
-            while self.dm.run_dispatcher() {
-                any = true
-            }
-            if not self.in_tick {
-                while self.dm.run_main() {
-                    any = true
-                }
-            }
-            if not any {
-                return ran
-            }
+        while self.dm.run_dispatcher() {
             ran = true
         }
+        if not self.in_tick and self.dm.run_main() {
+            ran = true
+        }
+        return ran
     }
 
     // Lets each holder waiting whose 5×5 is full have its chunk tick its entities, in the order
