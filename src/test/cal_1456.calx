@@ -1,0 +1,791 @@
+/// Unit tests for CAL-1456 (Round 32 normal-play parity fixes):
+/// 1. Runtime `Region.raw_brightness` reads live chunk light during tree growth.
+/// 2. Runtime `Region` live shulker lids and `moving_piston` shapes for `pale_moss_carpet` and
+///    `TreeFeature` `update_edges`.
+/// 3. `wasBlockPlacementAttempt` excludes `minecraft:sulfur_cube_bucket` (`Fluids.EMPTY`).
+/// 4. `PlaceOnWaterBlockItem.use` does not abort early on `hit.missed`.
+/// 5. Bundle container-click sound (`bundle_sound`) flushes immediately via `send_level_events_with`.
+/// 6. `transform_on` / `honeycomb_on` flush `send_level_events_with` and spawn popped side-attached
+///    block drops before the tool sound.
+/// 7. Ocean Ruin `"drowned"` data marker checks `r.makes("minecraft:drowned")` so Peaceful leaves
+///    the pre-existing block intact.
+/// 8. Trial Spawner `trial_item_place` checks live `moving_piston` collision via `collision_empty_at`.
+module test.cal_1456
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{LightData, LightLayer, ServerboundAcceptTeleportation, ServerboundContainerClick, ServerboundMovePlayerPosRot, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.block_level.{MovingPiston}
+import world.chunk.{BlockStates}
+import world.pistons.{moving_pieces, piston_whole}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, FULL, Facts, NORTH, SOUTH}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.shapes.{mossy_updated}
+import worldgen.survive.{Env, attaches_at, can_survive, collision_empty_at, collision_face_full_at, sturdy_face}
+import worldgen.terrain.{Filled}
+
+const TEST_DIR: str = "build/test_cal_1456"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: String) -> u32 {
+    return f.with_name(state, String(prop), value)!
+}
+
+fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    return BlockPos { x: x, y: y, z: z }.pack()
+}
+
+fn make_test_region(f: Facts, light: LightData?) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        var rc = RegionChunk.live(f, filled)
+        rc.light = light.copy()
+        chunks.push(rc)
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 0, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 0, 63, AnyRandom.Legacy(LegacyRandom.new(1)))
+}
+
+fn filled_layer(level: i32) -> LightLayer {
+    let v = level & 15
+    let byte = u8.wrap(v | (v << 4))
+    return LightLayer { data: [byte; 2048] }
+}
+
+// Fixes 1 & 2: Region.raw_brightness, shulker_lids, moving_pistons, and set_block clearing.
+fn test_region_live_state(f: Facts) {
+    let e_overworld = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let e_nether = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 31 }, sky_light: false, gen_depth: 64 }
+
+    // 1a. Worldgen fallback (light == none): 15 with sky, 0 without.
+    let r_wg = make_test_region(f, none)
+    check(r_wg.raw_brightness(true, 4, 10, 4) == 15, "worldgen Region with sky must return 15")
+    check(r_wg.raw_brightness(false, 4, 10, 4) == 0, "worldgen Region without sky must return 0")
+
+    // 1b. Live dark Overworld chunk (sky=0, block=0): red_mushroom survives, dark wheat fails.
+    // Bit 1 corresponds to section y=0..15 (index = (y >> 4) - min_section + 1 = 1).
+    let dark = LightData {
+        sky_mask: [0u8],
+        block_mask: [0u8],
+        empty_sky_mask: [0x3Fu8],
+        empty_block_mask: [0x3Fu8],
+        sky: List<LightLayer>(),
+        block: List<LightLayer>(),
+    }
+    var r_dark = make_test_region(f, some(dark))
+    let dirt = named(f, "dirt")
+    let farmland = named(f, "farmland")
+    let mushroom = named(f, "red_mushroom")
+    let wheat = named(f, "wheat")
+    _ = r_dark.set_block(f, 4, 9, 4, dirt, 2)
+    _ = r_dark.set_block(f, 6, 9, 4, farmland, 2)
+    check(r_dark.raw_brightness(true, 4, 10, 4) == 0, "dark Overworld Region raw_brightness must be 0")
+    check(can_survive(e_overworld, r_dark, mushroom, 4, 10, 4)!, "red_mushroom in dark Overworld Region must survive")
+    check(not can_survive(e_overworld, r_dark, wheat, 6, 10, 4)!, "dark Overworld wheat in Region must not survive")
+
+    // 1c. Live lit Nether chunk (sky=0, block=12 in section 0 -> mask bit 1 = 0x02): wheat survives.
+    let lit = LightData {
+        sky_mask: [0u8],
+        block_mask: [0x02u8],
+        empty_sky_mask: [0x3Fu8],
+        empty_block_mask: [0u8],
+        sky: List<LightLayer>(),
+        block: [filled_layer(12)],
+    }
+    var r_lit = make_test_region(f, some(lit))
+    _ = r_lit.set_block(f, 6, 9, 4, farmland, 2)
+    check(r_lit.raw_brightness(false, 6, 10, 4) == 12, "lit Nether Region raw_brightness must be 12")
+    check(can_survive(e_nether, r_lit, wheat, 6, 10, 4)!, "torch-lit Nether wheat in Region must survive")
+
+    // 2. Live shulker lids & moving pistons on Region.
+    var r = make_test_region(f, none)
+    let shulker_up = with_prop(f, named(f, "shulker_box"), "facing", String("up"))
+    let mp = f.default_state(f.ids.moving_piston)
+    let piston_north = with_prop(f, named(f, "piston"), "facing", String("north"))
+    let carpet_block = f.named_block(String("pale_moss_carpet"))!
+    let carpet = f.default_state(carpet_block)
+
+    _ = r.set_block(f, 4, 10, 4, shulker_up, 2)
+    r.shulker_lids.insert(pack_pos(4, 10, 4), (true, 1.0f32))
+    check(r.shulker_lid_open(4, 10, 4), "Region must report open shulker lid")
+    check(r.shulker_lid_progress(4, 10, 4) > 0.5f32, "Region must report shulker lid progress")
+    check(not attaches_at(f, r, shulker_up, 4, 10, 4, NORTH), "pale_moss_carpet must not attach to side of open UP shulker box")
+    let carpet_by_shulker = mossy_updated(f, r, carpet_block, carpet, 4, 10, 5, true)!
+    check((f.get_name(carpet_by_shulker, String("north")) ?? String()) == "none", "carpet north side against open UP shulker box must be none")
+
+    // Retracting NORTH piston at (4, 10, 8): SOUTH back face is sturdy/full -> carpet at (4, 10, 9) attaches north.
+    let m = MovingPiston { moved: piston_north, facing: NORTH, extending: false, source: true, progress: 0.0f32 }
+    let pieces = moving_pieces(f, m, -1)!
+    _ = r.set_block(f, 4, 10, 8, mp, 2)
+    r.moving_pistons.insert(pack_pos(4, 10, 8), (some(pieces), piston_whole(f, m)))
+    check(sturdy_face(f, r, mp, 4, 10, 8, SOUTH, FULL), "retracting piston SOUTH back face on Region must be sturdy")
+    check(collision_face_full_at(f, r, mp, 4, 10, 8, SOUTH), "retracting piston SOUTH back face on Region must be full")
+    let carpet_by_piston = mossy_updated(f, r, carpet_block, carpet, 4, 10, 9, true)!
+    check((f.get_name(carpet_by_piston, String("north")) ?? String()) == "low", "carpet north side against retracting piston back face must be low")
+
+    // Replacing a shulker box / moving piston block clears the snapshot entry.
+    _ = r.set_block(f, 4, 10, 4, f.ids.air_state, 2)
+    check(not r.shulker_lid_open(4, 10, 4), "set_block must clear stale shulker_lid snapshot")
+    _ = r.set_block(f, 4, 10, 8, f.ids.air_state, 2)
+    check(r.moving_pieces_at(4, 10, 8) == none, "set_block must clear stale moving_piston snapshot")
+
+    // 8. collision_empty_at on Region with moving_piston.
+    let stone = named(f, "stone")
+    let m_stone = MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.0f32 }
+    _ = r.set_block(f, 8, 10, 8, mp, 2)
+    check(collision_empty_at(f, r, mp, 8, 10, 8), "moving_piston without block entity must be collision_empty")
+    r.moving_pistons.insert(pack_pos(8, 10, 8), (some(moving_pieces(f, m_stone, -1)!), false))
+    check(not collision_empty_at(f, r, mp, 8, 10, 8), "moving_piston carrying stone must not be collision_empty")
+    let m_air = MovingPiston { moved: f.ids.air_state, facing: EAST, extending: true, source: false, progress: 0.0f32 }
+    r.moving_pistons.insert(pack_pos(8, 10, 8), (some(moving_pieces(f, m_air, -1)!), false))
+    check(collision_empty_at(f, r, mp, 8, 10, 8), "moving_piston carrying air must be collision_empty")
+
+    println("ok region_live_state")
+}
+
+struct Vanilla {
+    resources: Resources
+    registries: Registries
+    lang: Language
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { resources: resources, registries: registries, lang: lang }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: String("minecraft"), id: String("core"), version: String("26.3") }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation {
+        language: String("en_us"), view_distance: 3i8, chat_visibility: ChatVisibility.Full,
+        chat_colors: true, model_customisation: 127u8, main_hand: HumanoidArm.Right,
+        text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All,
+    }
+}
+
+fn make_packet<T: Packet + Wire>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    events: List<String> = List<String>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.events.push("add_entity:{eid}")
+                            }
+                        } else if name == "entity_event" {
+                            if let ok(_) = r.i32() {
+                                if let ok(ev) = r.i8() {
+                                    self.events.push("entity_event:{ev}")
+                                }
+                            }
+                        } else if name == "animate" {
+                            self.events.push(String("animate"))
+                        } else if name == "set_equipment" {
+                            self.events.push(String("set_equipment"))
+                        } else if name == "level_event" {
+                            if let ok(ev) = r.i32() {
+                                self.events.push("level_event:{ev}")
+                            }
+                        } else if name == "system_chat" {
+                            self.events.push(String("system_chat"))
+                        } else if name == "sound" {
+                            self.events.push(String("sound"))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.events.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1456"), 20, none), motd: "CAL-1456" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+fn find_event(events: List<String>, prefix: String) -> i32 {
+    for i in 0..events.len() {
+        if events[i].starts_with(prefix.copy()) {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+fn use_on(pos: BlockPos, direction: i32, seq: i32) -> List<u8> {
+    return make_packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: direction, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+fn click_slot(slot: i16, button: i8) -> List<u8> {
+    return make_packet(ServerboundContainerClick { container_id: 0, state_id: 0, slot: slot, button: button, input: 0, rest: [0u8, 0u8] }, State.Play)
+}
+
+fn run_loopback(v: Vanilla) {
+    let dir = "{TEST_DIR}/loopback"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    let bob = h.join(String("Bob"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule random_tick_speed 0"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("gamemode survival Bob"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    h.tick()
+    var seq = 1
+
+    // Fix 1 (live): Dark Overworld enclosed room -> growing an oak_sapling preserves adjacent
+    // red_mushroom (light < 13) and removes dark wheat (light < 8).
+    _ = h.console(String("fill -4 -60 6 12 -46 22 minecraft:stone hollow"))
+    _ = h.console(String("fill -3 -59 7 11 -47 21 minecraft:air"))
+    _ = h.console(String("setblock 4 -60 14 minecraft:dirt"))
+    _ = h.console(String("setblock 5 -60 14 minecraft:dirt"))
+    _ = h.console(String("setblock 3 -60 14 minecraft:farmland"))
+    _ = h.console(String("setblock 4 -59 14 minecraft:oak_sapling[stage=1]"))
+    _ = h.console(String("setblock 5 -59 14 minecraft:red_mushroom"))
+    _ = h.console(String("setblock 3 -59 14 minecraft:wheat[age=0]"))
+    // Give light engine plenty of ticks to darken the enclosed room.
+    for _ in 0..10 {
+        h.tick()
+    }
+    _ = h.console(String("tp Alice 4.5 -59 12.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:bone_meal 64"))
+    h.tick()
+    for _ in 0..12 {
+        let grown = h.console(String("execute if block 4 -59 14 minecraft:oak_log"))
+        if grown.contains("Test passed") {
+            break
+        }
+        h.send(alice, use_on(BlockPos { x: 4, y: -59, z: 14 }, 1, seq))
+        seq += 1
+        h.tick()
+    }
+    let tree_ok = h.console(String("execute if block 4 -59 14 minecraft:oak_log"))
+    check(tree_ok.contains("Test passed"), "dark room oak sapling did not grow: {tree_ok}")
+    let mush_ok = h.console(String("execute if block 5 -59 14 minecraft:red_mushroom"))
+    check(mush_ok.contains("Test passed"), "dark Overworld mushroom next to grown tree must survive: {mush_ok}")
+    let dark_wheat = h.console(String("execute if block 3 -59 14 minecraft:air"))
+    check(dark_wheat.contains("Test passed"), "dark Overworld wheat next to grown tree must break via update_edges: {dark_wheat}")
+    _ = h.console(String("fill -4 -60 6 12 -46 22 minecraft:air"))
+    println("ok live_dark_tree_light")
+
+    // Fix 2 (live): Open UP-facing shulker box next to bonemealed pale_moss_block -> pale_moss_carpet
+    // placed next to the open shulker box must NOT attach to its open lid side.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 4.5 -60 1.5 0 0"))
+    h.ack_tp(bob)
+    _ = h.console(String("fill 0 -61 0 8 -61 8 minecraft:grass_block"))
+    _ = h.console(String("fill 1 -60 1 7 -58 7 minecraft:air"))
+    _ = h.console(String("setblock 4 -61 4 minecraft:pale_moss_block"))
+    _ = h.console(String("setblock 4 -60 3 minecraft:shulker_box[facing=up]"))
+    h.tick()
+    // Bob opens the shulker box and keeps it open.
+    h.send(bob, use_on(BlockPos { x: 4, y: -60, z: 3 }, 2, seq))
+    seq += 1
+    for _ in 0..3 {
+        h.tick()
+    }
+    _ = h.console(String("tp Alice 4.5 -60 6.5 180 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:bone_meal 64"))
+    h.tick()
+    // Bonemeal pale_moss_block repeatedly (clearing non-carpet vegetation at (4, -60, 4) so
+    // bonemeal can keep firing) until pale_moss_carpet appears at (4, -60, 4).
+    var got_carpet = false
+    for _ in 0..25 {
+        _ = h.console(String("setblock 4 -60 4 minecraft:air"))
+        h.tick()
+        h.send(alice, use_on(BlockPos { x: 4, y: -61, z: 4 }, 1, seq))
+        seq += 1
+        h.tick()
+        let has_carpet = h.console(String("execute if block 4 -60 4 minecraft:pale_moss_carpet"))
+        if has_carpet.contains("Test passed") {
+            got_carpet = true
+            break
+        }
+    }
+    check(got_carpet, "pale_moss_patch_bonemeal never placed pale_moss_carpet at (4, -60, 4)")
+    let sh_carpet = h.console(String("execute if block 4 -60 4 minecraft:pale_moss_carpet[north=none]"))
+    check(sh_carpet.contains("Test passed"), "pale_moss_carpet next to open UP shulker box must have north=none: {sh_carpet}")
+    _ = h.console(String("fill 1 -60 1 7 -58 7 minecraft:air"))
+    println("ok live_pale_moss_open_shulker")
+
+    // Fix 3 (live): wasBlockPlacementAttempt excludes minecraft:sulfur_cube_bucket.
+    _ = h.console(String("tp Alice 0.5 319 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 0 318 0 minecraft:stone"))
+    _ = h.console(String("setblock 0 319 2 minecraft:stone"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:sulfur_cube_bucket 1"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: 319, z: 2 }, 1, seq))
+    seq += 1
+    h.tick()
+    let sc_chat = find_event(h.clients[alice].events.copy(), String("system_chat"))
+    check(sc_chat < 0, "sulfur_cube_bucket at y=319 UP must not send build.tooHigh overlay: {h.clients[alice].events}")
+
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:water_bucket 1"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: 319, z: 2 }, 1, seq))
+    seq += 1
+    h.tick()
+    let wb_chat = find_event(h.clients[alice].events.copy(), String("system_chat"))
+    check(wb_chat >= 0, "water_bucket at y=319 UP must send build.tooHigh overlay: {h.clients[alice].events}")
+    _ = h.console(String("setblock 0 318 0 minecraft:air"))
+    _ = h.console(String("setblock 0 319 2 minecraft:air"))
+    println("ok sulfur_cube_bucket_build_limit")
+
+    // Fix 4 (live): PlaceOnWaterBlockItem.use places lily_pad / frogspawn even when ray returns
+    // MISS inside the top 1/9 of a water source block.
+    _ = h.console(String("fill -1 -60 -1 2 -58 6 minecraft:air"))
+    _ = h.console(String("setblock 0 -60 4 minecraft:water"))
+    // Feet at y=-60.67 => eyes at -59.05, in (-59.1111, -59.0), horizontal south ray of length 4.5
+    // ends at (0.5, -59.05, 4.0) inside water source block (0, -60, 4) above its 8/9 fluid shape.
+    _ = h.console(String("tp Alice 0.5 -60.67 -0.5 0 0"))
+    h.ack_tp(alice)
+    h.send(alice, make_packet(ServerboundMovePlayerPosRot { x: 0.5, y: -60.67, z: -0.5, y_rot: 0.0f32, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:lily_pad 2"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundUseItem { hand: 0, sequence: seq, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    seq += 1
+    h.tick()
+    let lp_ok = h.console(String("execute if block 0 -59 4 minecraft:lily_pad"))
+    check(lp_ok.contains("Test passed"), "lily_pad must place on MISS ending in top 1/9 of water source: {lp_ok}")
+
+    _ = h.console(String("setblock 0 -59 4 minecraft:air"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:frogspawn 2"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundUseItem { hand: 0, sequence: seq, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    seq += 1
+    h.tick()
+    let fs_ok = h.console(String("execute if block 0 -59 4 minecraft:frogspawn"))
+    check(fs_ok.contains("Test passed"), "frogspawn must place on MISS ending in top 1/9 of water source: {fs_ok}")
+    _ = h.console(String("fill -1 -60 -1 2 -58 6 minecraft:air"))
+    println("ok place_on_water_miss")
+
+    // Fix 5 (live): Bundle container-click sound flushes immediately during packet handling (before
+    // the next server tick and before any subsequent same-tick packet).
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.ack_tp(bob)
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:bundle 1"))
+    _ = h.console(String("item replace entity Alice hotbar.1 with minecraft:diamond 1"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    // Pick up diamond from hotbar.1 (slot 37), then in the next tick insert into bundle (slot 36):
+    // Bob must receive `sound` (flushed immediately during click) BEFORE `set_equipment` (sent in
+    // tick_players).
+    h.send(alice, click_slot(37i16, 0i8))
+    h.tick()
+    h.clients[bob].clear_logs()
+    h.send(alice, click_slot(36i16, 0i8))
+    h.tick()
+    let bi_evs = h.clients[bob].events.copy()
+    let bi_snd = find_event(bi_evs.copy(), String("sound"))
+    let bi_eq = find_event(bi_evs.copy(), String("set_equipment"))
+    check(bi_snd >= 0 and bi_eq > bi_snd, "bundle insert sound must flush before set_equipment: {bi_evs}")
+
+    // Right-click slot 36 to remove_one: Bob must receive `sound` BEFORE `set_equipment`.
+    h.clients[bob].clear_logs()
+    h.send(alice, click_slot(36i16, 1i8))
+    h.tick()
+    let br_evs = h.clients[bob].events.copy()
+    let br_snd = find_event(br_evs.copy(), String("sound"))
+    let br_eq = find_event(br_evs.copy(), String("set_equipment"))
+    check(br_snd >= 0 and br_eq > br_snd, "bundle remove_one sound must flush before set_equipment: {br_evs}")
+    println("ok bundle_sound_flush")
+
+    // Fix 6 (live): transform_on (hoe -> farmland, shovel -> dirt_path) with side wall_torch sends
+    // level_event:2001 to Alice AND level_event:2001 -> add_entity -> sound to Bob.
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 0 -60 2 minecraft:dirt"))
+    _ = h.console(String("setblock 0 -60 1 minecraft:wall_torch[facing=north]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:iron_hoe 1"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1, seq))
+    seq += 1
+    h.tick()
+    let a_hoe = h.clients[alice].events.copy()
+    let b_hoe = h.clients[bob].events.copy()
+    check(find_event(a_hoe.copy(), String("level_event:2001")) >= 0, "acting player Alice must receive level_event:2001 on hoe till popping torch: {a_hoe}")
+    let bh_ev = find_event(b_hoe.copy(), String("level_event:2001"))
+    let bh_drop = find_event(b_hoe.copy(), String("add_entity:"))
+    let bh_snd = find_event(b_hoe.copy(), String("sound"))
+    check(bh_ev >= 0 and bh_drop > bh_ev and bh_snd > bh_drop, "hoe till popping torch must send 2001 -> drop -> sound to Bob: {b_hoe}")
+
+    // Shovel flattening grass_block -> dirt_path popping wall_torch.
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 0 -60 2 minecraft:grass_block"))
+    _ = h.console(String("setblock 0 -60 1 minecraft:wall_torch[facing=north]"))
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:iron_shovel 1"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.clients[bob].clear_logs()
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1, seq))
+    seq += 1
+    h.tick()
+    let a_shov = h.clients[alice].events.copy()
+    let b_shov = h.clients[bob].events.copy()
+    check(find_event(a_shov.copy(), String("level_event:2001")) >= 0, "acting player Alice must receive level_event:2001 on shovel flatten popping torch: {a_shov}")
+    let bs_ev = find_event(b_shov.copy(), String("level_event:2001"))
+    let bs_drop = find_event(b_shov.copy(), String("add_entity:"))
+    let bs_snd = find_event(b_shov.copy(), String("sound"))
+    check(bs_ev >= 0 and bs_drop > bs_ev and bs_snd > bs_drop, "shovel flatten popping torch must send 2001 -> drop -> sound to Bob: {b_shov}")
+    _ = h.console(String("fill 0 -60 1 0 -60 2 minecraft:air"))
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    println("ok transform_on_drop_and_event_order")
+
+    // Fix 7 (live): Ocean Ruin "drowned" marker on Peaceful leaves pre-existing block intact
+    // (does not spawn drowned and does not replace marker position with water/air).
+    _ = h.console(String("difficulty peaceful"))
+    _ = h.console(String("fill 10 -60 10 42 -40 42 minecraft:air"))
+    _ = h.console(String("fill 10 -61 10 42 -61 42 minecraft:sandstone"))
+    h.tick()
+    let pr = h.console(String("place structure minecraft:ocean_ruin_warm 20 -60 20"))
+    check(pr.contains("Generated structure"), "ocean_ruin_warm placement failed: {pr}")
+    h.tick()
+    let drowned_peaceful = h.console(String("execute if entity @e[type=minecraft:drowned]"))
+    check(not drowned_peaceful.contains("Test passed"), "peaceful ocean ruin must not spawn drowned: {drowned_peaceful}")
+    // Because y=-60 <= sea_level (63), replacing the "drowned" marker would place minecraft:water
+    // on top of the dry sandstone floor; on Peaceful zero water blocks may be written there.
+    let water_peaceful = h.console(String("fill 10 -60 10 42 -40 42 minecraft:sponge replace minecraft:water"))
+    check(water_peaceful.contains("No blocks were filled"), "peaceful ocean ruin must not overwrite drowned marker with water: {water_peaceful}")
+    println("ok ocean_ruin_peaceful")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries)
+    test_region_live_state(f)
+    run_loopback(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

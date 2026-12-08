@@ -168,7 +168,7 @@ import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
-import worldgen.region.{Placing, RegionChunk}
+import worldgen.region.{Placing, RegionChunk, light_value as region_light_value}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, direction_property}
@@ -10190,6 +10190,13 @@ impl Level {
                         made.filled.ocean_floor = self.columns.live[k].heights(OCEAN_FLOOR_WG)
                     }
                 }
+                if self.light_data.contains(k) {
+                    made.light = some(self.light_data[k].copy())
+                } else if self.flat_around(ChunkPos { x: cx + dx, z: cz + dz }) {
+                    if let fl = self.flat_light {
+                        made.light = some(fl.copy())
+                    }
+                }
                 wg_built.push((k, full, made.filled.world_surface.copy(), made.filled.ocean_floor.copy()))
                 chunks.push(made)
                 if dx >= -1 and dx <= 1 and dz >= -1 and dz <= 1 {
@@ -10209,8 +10216,37 @@ impl Level {
             }
             live = some(l)
         }
+        var shulker_lids = OpenHashMap<i64, (bool, f32)>()
+        var moving_pistons = OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)>()
+        if copies {
+            for (packed, o) in self.container_openers {
+                let open = o.status != SHULKER_CLOSED
+                let progress = o.progress_old + 1.0f32 * (o.progress - o.progress_old)
+                if not open and progress <= 0.0f32 {
+                    continue
+                }
+                let pos = BlockPos.unpack(packed)
+                let pcx = pos.x >> 4
+                let pcz = pos.z >> 4
+                if pcx >= cx - reach and pcx <= cx + reach and pcz >= cz - reach and pcz <= cz + reach {
+                    shulker_lids.insert(packed, (open, progress))
+                }
+            }
+            for (packed, m) in self.motions {
+                let pos = BlockPos.unpack(packed)
+                let pcx = pos.x >> 4
+                let pcz = pos.z >> 4
+                if pcx >= cx - reach and pcx <= cx + reach and pcz >= cz - reach and pcz <= cz + reach {
+                    let pieces = match moving_pieces(f, m, -1) {
+                        ok(ps) => some(ps),
+                        err(_) => none,
+                    }
+                    moving_pistons.insert(packed, (pieces, piston_whole(f, m)))
+                }
+            }
+        }
         let random = self.lend_random()
-        var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live }
+        var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live, shulker_lids: shulker_lids, moving_pistons: moving_pistons }
         var back = self.run_place_job(job.copy(), mut lines)
         // A block a planted huge fungus breaks drops what its loot gives, `popResource` drawing
         // three doubles a stack from the level's random between the fungus's own draws, which the
@@ -17940,30 +17976,7 @@ impl Holds for Level {
 /// the world, `min_section - 1`, to the one above, as `SkyLightSectionStorage` and
 /// `BlockLightSectionStorage` read their sections' layers.
 pub fn light_value(data: LightData, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
-    let count = sections + 2
-    var i = (y >> 4) - min_section + 1
-    if not sky {
-        if i < 0 or i >= count or not mask_bit(data.block_mask, i) {
-            return 0
-        }
-        return nibble(data.block[layer_at(data.block_mask, i)].data, x & 15, y & 15, z & 15)
-    }
-    var walked = false
-    if i < 0 {
-        i = 0
-        walked = true
-    }
-    while i < count {
-        if mask_bit(data.sky_mask, i) {
-            return nibble(data.sky[layer_at(data.sky_mask, i)].data, x & 15, if walked { 0 } else { y & 15 }, z & 15)
-        }
-        if mask_bit(data.empty_sky_mask, i) {
-            return 0
-        }
-        i += 1
-        walked = true
-    }
-    return 15
+    return region_light_value(data, sky, min_section, sections, x, y, z)
 }
 
 // The bottom `y` of the section at `index` of `chunk`, and whether it has a block or fluid that
@@ -17973,33 +17986,6 @@ fn ticking_of(chunk: Chunk, index: usize) -> (i32, bool)? {
         return none
     }
     return some((chunk.min_y() + 16 * i32.wrap(index), chunk.section_ticks(index)))
-}
-
-// Bit `i` of a `BitSet`'s bytes.
-fn mask_bit(mask: List<u8>, i: i32) -> bool {
-    let byte = usize.wrap(i >> 3)
-    return byte < mask.len() and (i32(mask[byte]) >> (i & 7)) & 1 != 0
-}
-
-// Where the layer of section `i` is among those sent: how many sections before it have one.
-fn layer_at(mask: List<u8>, i: i32) -> usize {
-    var n: usize = 0
-    for j in 0..i {
-        if mask_bit(mask, j) {
-            n += 1
-        }
-    }
-    return n
-}
-
-// `DataLayer.get`: the nibble of the block in its section's 2048 bytes, `y`, then `z`, then `x`,
-// the low nibble first.
-fn nibble(data: List<u8>, x: i32, y: i32, z: i32) -> i32 {
-    if data.len() < 2048 {
-        return 0
-    }
-    let index = (y << 8) | (z << 4) | x
-    return (i32(data[usize.wrap(index >> 1)]) >> ((index & 1) << 2)) & 15
 }
 
 // The level's random, `Level.random`, which what the level ticks and what a block set does draw

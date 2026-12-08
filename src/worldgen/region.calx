@@ -13,6 +13,7 @@
 module worldgen.region
 
 import nbt.tag.{Tag}
+import protocol.play.{LightData}
 import random.any.{AnyRandom}
 import random.taped.{TapedRandom}
 import random.source.{RandomSource}
@@ -167,6 +168,8 @@ pub struct RegionChunk {
     /// block with a block entity is set or a chunk saved part-way is read, or taken out,
     /// `setBlockEntity` as one's made real, or `removeBlockEntity` (CAL-1305).
     pub pending_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
+    /// Live light data for a chunk of the running level (CAL-1456); none during worldgen.
+    pub light: LightData? = none
 }
 
 impl RegionChunk {
@@ -941,6 +944,12 @@ pub struct Region {
     /// for them from the placing's random where vanilla does (CAL-754); and how many it's broken.
     pub drop_plan: List<i32> = List<i32>()
     destroyed: usize = 0
+    /// Live shulker box lid state `(open, progress)` snapshotted from `Level.container_openers`
+    /// for runtime feature/tree placement (CAL-1456).
+    pub shulker_lids: OpenHashMap<i64, (bool, f32)> = OpenHashMap<i64, (bool, f32)>()
+    /// Live moving piston collision pieces and `piston_whole` snapshotted from `Level.motions`
+    /// for runtime feature/tree placement (CAL-1456).
+    pub moving_pistons: OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)> = OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)>()
     /// The blocks set through a `BulkSectionAccess` in the full chunks read through an imposter,
     /// each place and state, in order, which vanilla sets in the live chunk's own sections, for
     /// the level to set in its own (CAL-1185).
@@ -1274,6 +1283,14 @@ impl Region {
     fn put_block(mut self, facts: Facts, c: usize, x: i32, y: i32, z: i32, state: u32, flags: i32) {
         let old = self.set_in_chunk(facts, c, x, y, z, state)
         if let o = old {
+            if facts.block(o) != facts.block(state) {
+                if not self.shulker_lids.is_empty() {
+                    _ = self.shulker_lids.remove(BlockPos { x: x, y: y, z: z }.pack())
+                }
+                if not self.moving_pistons.is_empty() {
+                    _ = self.moving_pistons.remove(BlockPos { x: x, y: y, z: z }.pack())
+                }
+            }
             let before = facts.poi(o)
             let after = facts.poi(state)
             if before != after {
@@ -2115,10 +2132,48 @@ impl BlockAccess for Region {
         return some(self.chunks[c].block_entities[i].tag.copy())
     }
 
-    /// `getRawBrightness` while chunks generate: no block has light yet, and where there's a
-    /// sky, every column's is full until it's lit.
+    /// `getRawBrightness`: reads live chunk light when snapshotted from the running level
+    /// (CAL-1456); while chunks generate, no block has light yet, and where there's a sky, every
+    /// column's is full until it's lit.
     fn raw_brightness(self, sky_light: bool, x: i32, y: i32, z: i32) -> i32 {
+        if let c = self.chunk_at(x, z) {
+            if let data = self.chunks[c].light {
+                let min_section = self.min_y >> 4
+                let sections = self.height >> 4
+                let block = light_value(data, false, min_section, sections, x, y, z)
+                if not sky_light {
+                    return block
+                }
+                return light_value(data, true, min_section, sections, x, y, z).max(block)
+            }
+        }
         return if sky_light { 15 } else { 0 }
+    }
+
+    fn shulker_lid_open(self, x: i32, y: i32, z: i32) -> bool {
+        let entry = self.shulker_lids.get(BlockPos { x: x, y: y, z: z }.pack()) else return false
+        return entry.0
+    }
+
+    fn shulker_lid_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let entry = self.shulker_lids.get(BlockPos { x: x, y: y, z: z }.pack()) else return 0.0f32
+        return entry.1
+    }
+
+    fn moving_pieces_at(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        let k = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.moving_pistons.contains(k) {
+            return none
+        }
+        return self.moving_pistons[k].0.copy()
+    }
+
+    fn moving_whole(self, x: i32, y: i32, z: i32) -> bool {
+        let k = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.moving_pistons.contains(k) {
+            return false
+        }
+        return self.moving_pistons[k].1
     }
 
     // Worldgen plays no songs (CAL-143).
@@ -2173,4 +2228,60 @@ impl RandomSource for Region {
     fn next_gaussian(mut self) -> f64 {
         return self.random.next_gaussian()
     }
+}
+
+/// The light value at `x`, `y`, `z`, the sky's if `sky`, from a chunk's `LightData` covering
+/// `sections` sections from `min_section`, plus the two border sections below and above.
+pub fn light_value(data: LightData, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
+    let count = sections + 2
+    var i = (y >> 4) - min_section + 1
+    if not sky {
+        if i < 0 or i >= count or not mask_bit(data.block_mask, i) {
+            return 0
+        }
+        return nibble(data.block[layer_at(data.block_mask, i)].data, x & 15, y & 15, z & 15)
+    }
+    var walked = false
+    if i < 0 {
+        i = 0
+        walked = true
+    }
+    while i < count {
+        if mask_bit(data.sky_mask, i) {
+            return nibble(data.sky[layer_at(data.sky_mask, i)].data, x & 15, if walked { 0 } else { y & 15 }, z & 15)
+        }
+        if mask_bit(data.empty_sky_mask, i) {
+            return 0
+        }
+        i += 1
+        walked = true
+    }
+    return 15
+}
+
+// Bit `i` of a `BitSet`'s bytes.
+fn mask_bit(mask: List<u8>, i: i32) -> bool {
+    let byte = usize.wrap(i >> 3)
+    return byte < mask.len() and (i32(mask[byte]) >> (i & 7)) & 1 != 0
+}
+
+// Where the layer of section `i` is among those sent: how many sections before it have one.
+fn layer_at(mask: List<u8>, i: i32) -> usize {
+    var n: usize = 0
+    for j in 0..i {
+        if mask_bit(mask, j) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// `DataLayer.get`: the nibble of the block in its section's 2048 bytes, `y`, then `z`, then `x`,
+// the low nibble first.
+fn nibble(data: List<u8>, x: i32, y: i32, z: i32) -> i32 {
+    if data.len() < 2048 {
+        return 0
+    }
+    let at = (y << 8) | (z << 4) | x
+    return (i32(data[usize.wrap(at >> 1)]) >> ((at & 1) << 2)) & 15
 }

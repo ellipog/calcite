@@ -197,7 +197,7 @@ import worldgen.facts.{BlockSet, DOWN, Facts, NORTH, SOUTH, UP, WATER_FLUID, dir
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
-import worldgen.survive.{Env, can_survive, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
+import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
 import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
 import world.level_writer.{UPDATE_LIMIT}
@@ -19210,7 +19210,7 @@ impl Network {
                 Effect.Smithed => self.smithed(mut con),
                 Effect.Woven => self.cut_sound(mut con, "ui.loom.take_result"),
                 Effect.Charted => self.cut_sound(mut con, "ui.cartography_table.take_result"),
-                Effect.Bundled(sound, drawn) => self.bundle_sound(con, sound, drawn),
+                Effect.Bundled(sound, drawn) => self.bundle_sound(mut con, sound, drawn),
                 // `ItemStackTemplate.validate`'s warning, on the server thread (CAL-1201).
                 Effect.Warned(line) => self.logs.push(Entry.warn(line.copy())),
             }
@@ -19268,7 +19268,7 @@ impl Network {
     // A bundle's sound from a click (CAL-446), `Player.playSound`: heard by all near but the
     // player, from where they stand among the players' sounds, at 0.8 with a pitch drawn from the
     // level's random, 0.8 to 1.2, else at 1 and 1.
-    fn bundle_sound(mut self, con: Connection, sound: String, drawn: bool) {
+    fn bundle_sound(mut self, con: mut Connection, sound: String, drawn: bool) {
         let d = con.player.dim
         var volume = 1.0f32
         var pitch = 1.0f32
@@ -19279,6 +19279,7 @@ impl Network {
             volume = 0.8f32
         }
         self.levels[d].play_sound_except(sound.copy(), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, volume, pitch, con.player.entity_id)
+        self.send_level_events_with(d, mut con)
     }
 
     // `BREWED_POTION` as a brewing stand's bottle `stack` is taken, `PotionSlot.onTake` (CAL-337):
@@ -32958,8 +32959,9 @@ impl Network {
         let hit = clip_visual(f, m, self.levels[d], Mover.empty(), (ex, ey, ez), (ex, ey + f64(up), ez))
         self.movement = some(m)
         let (dx, dy, dz) = (f64(hit.bx) + 0.5, f64(hit.by) + 0.5 - 1.0, f64(hit.bz) + 0.5)
-        let state = self.block_at(d, f, hit.bx, mth_floor(dy), hit.bz) ?? f.ids.air_state
-        if not f.collision_empty(state) {
+        let by = mth_floor(dy)
+        let state = self.block_at(d, f, hit.bx, by, hit.bz) ?? f.ids.air_state
+        if not collision_empty_at(f, self.levels[d], state, hit.bx, by, hit.bz) {
             return none
         }
         return some((dx, dy, dz))
@@ -58362,7 +58364,7 @@ impl Network {
             return false
         }
         let item = stack_item(some(held))
-        let buckets: List<str> = ["minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:cod_bucket", "minecraft:salmon_bucket", "minecraft:pufferfish_bucket", "minecraft:tropical_fish_bucket", "minecraft:axolotl_bucket", "minecraft:tadpole_bucket", "minecraft:sulfur_cube_bucket"]
+        let buckets: List<str> = ["minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:cod_bucket", "minecraft:salmon_bucket", "minecraft:pufferfish_bucket", "minecraft:tropical_fish_bucket", "minecraft:axolotl_bucket", "minecraft:tadpole_bucket"]
         for b in buckets {
             if item == String(b) {
                 return true
@@ -61277,6 +61279,7 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         _ = self.levels[d].set_block_limited(x, y, z, waxed, 11, UPDATE_LIMIT)
         self.maps_release(d, lent_maps)
+        self.make_drops_for(mut con)
         self.post_change(d, f, x, y, z, source, waxed)
         self.levels[d].level_event_from(me, 3003, x, y, z, 0)
         self.levels[d].play_sound_from(me, x, y, z, String("item.honeycomb.wax_on"), 1.0f32, 1.0f32)
@@ -61288,7 +61291,7 @@ impl Network {
                 self.levels[d].play_sound_from(me, x, y, z, String("item.honeycomb.wax_on"), 1.0f32, 1.0f32)
             }
         }
-        self.send_level_events(d)
+        self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), String("minecraft:honeycomb"), 1)
         return true
     }
@@ -61971,6 +61974,7 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         _ = self.levels[d].set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
         self.maps_release(d, lent_maps)
+        self.make_drops_for(mut con)
         self.levels[d].play_sound_from(me, x, y, z, t.sound.copy(), 1.0f32, 1.0f32)
         if t.event != 0 {
             self.levels[d].level_event_from(me, t.event, x, y, z, 0)
@@ -61985,7 +61989,7 @@ impl Network {
                 }
             }
         }
-        self.send_level_events(d)
+        self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         return true
     }
@@ -96079,8 +96083,8 @@ impl Network {
     // above it its place, `withPosition`, its face and where it was hit kept; then
     // `BlockItem.useOn` there, as a click on it places, `can_place` and `place_block_item`, which
     // isn't counted as `ITEM_USED` as `ItemStack.useOn` counts it; and where one was used, all
-    // they carry sent them, `sendAllDataToRemote`. A look that hits nothing places nothing, as
-    // the block above where it ends couldn't hold either.
+    // they carry sent them, `sendAllDataToRemote`. A `MISS` still shifts `hitResult.getBlockPos().above()`
+    // and runs `useOn` as vanilla does (CAL-1456).
     fn place_on_water(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -96100,9 +96104,6 @@ impl Network {
         let m = self.movement.take() else return
         let hit = clip_outline_sources(f, m, self.levels[d], from, to)
         self.movement = some(m)
-        if hit.missed {
-            return
-        }
         let item_id = self.item_number(stack_item(some(held.copy())))
         var placement = self.placement_for(con, hit.bx, hit.by + 1, hit.bz, hit.face, hit.x, hit.y, hit.z, false, some(held.copy()), item_id)
         let can_place = match self.can_place(shared.value, p, d, mut placement) {
