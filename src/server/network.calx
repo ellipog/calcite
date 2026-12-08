@@ -40510,7 +40510,7 @@ impl Network {
                     tags = lf.damage.tags_of(death.damage)
                 }
                 let blow = Blow { known: true, kind: death.damage, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
-                self.player_killed(d, who, victim, name, blow)
+                self.player_killed(who, victim, name, blow)
             }
         }
         // A named mob's death logged, `LivingEntity.die`, after its credit's `awardKillScore`
@@ -40563,7 +40563,7 @@ impl Network {
             var luck: f32? = none
             if let who = death.killed_by {
                 if death.player_killed {
-                    luck = self.luck_in(d, who)
+                    luck = self.player_luck(who)
                 }
             }
             // Its damage type's tags, which `damage_source_properties` reads, as a ghast's music
@@ -40743,7 +40743,8 @@ impl Network {
         if let u = death.killed_by ?? death.last_hurt_by {
             if let who = es.list.id_with_uuid(u) {
                 credit = self.entity_name_in(es, d, who)
-            } else if let s = self.slot_of_uuid(d, u) {
+            } else if let s = self.slot_of_uuid_anywhere(u) {
+                // A player in any level, `getPlayerInAnyDimension` (CAL-1396).
                 if let other = self.connections[s] {
                     if let p = other.profile {
                         credit = some(self.player_name(p))
@@ -41572,11 +41573,12 @@ impl Network {
         }
     }
 
-    // `CriteriaTriggers.PLAYER_KILLED_ENTITY.trigger` for the player of the UUID `who` in the
-    // level `d`, who killed `victim` (CAL-164): each criterion listening whose `entity` holds of
-    // the victim, tested in `EntityPredicate.createContext` of it where the player is, and whose
-    // player's condition holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
-    fn player_killed(mut self, d: usize, who: (i64, i64), victim: LootEntity, victim_name: String?, blow: Blow) {
+    // `awardKillScore` of the player of the UUID `who`, who killed `victim` (CAL-164), in any level,
+    // as `getKillCredit` finds them, `getPlayerInAnyDimension` (CAL-1396): with
+    // `CriteriaTriggers.PLAYER_KILLED_ENTITY.trigger`, each criterion listening whose `entity`
+    // holds of the victim, tested in `EntityPredicate.createContext` of it where the player is, and
+    // whose player's condition holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
+    fn player_killed(mut self, who: (i64, i64), victim: LootEntity, victim_name: String?, blow: Blow) {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -41585,7 +41587,7 @@ impl Network {
             var con = self.connections[slot].take() else continue
             var found = false
             if let p = con.profile {
-                found = con.player.dim == d and p.id.most == most and p.id.least == least
+                found = p.id.most == most and p.id.least == least
             }
             if found {
                 self.killed_by_player(mut con, victim.copy(), victim_name.copy(), blow.copy())
@@ -41897,8 +41899,6 @@ impl Network {
         }
     }
 
-    // The luck of the player of the UUID `who` in the level `d`, `getLuck`, where they're there
-    // (D424).
     // The player of the UUID `who` as loot reads them, `looted`, where they're playing (CAL-494).
     fn player_looted_by_uuid(mut self, who: (i64, i64)) -> LootEntity? {
         let (most, least) = who
@@ -41921,16 +41921,15 @@ impl Network {
         return none
     }
 
-    fn luck_in(self, d: usize, who: (i64, i64)) -> f32? {
+    // The luck of the player of the UUID `who`, `getLuck`, where they're playing (D424), in any
+    // level, as `getLastHurtByPlayer` finds them, `getPlayerInAnyDimension` (CAL-1396).
+    fn player_luck(self, who: (i64, i64)) -> f32? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
             }
             if let c = self.connections[slot] {
-                if c.player.dim != d {
-                    continue
-                }
                 if let p = c.profile {
                     if p.id.most == most and p.id.least == least {
                         return some(f32.nearest(c.player.attributes.value(attribute_id(String("luck")) ?? 0)))
@@ -79282,20 +79281,22 @@ impl Network {
         return some(out)
     }
 
-    // `base`, the player of the UUID `who` in the level `d` as loot read them, with what the table
-    // `table` asks of them beyond that, `player_asked` and `player_related` (CAL-519).
+    // `base`, the player of the UUID `who` as loot read them, with what the table `table` of the
+    // level `d` asks of them beyond that, `player_asked` and `player_related` (CAL-519), what they
+    // ride and what rides them in their own level: they're found in any level, as
+    // `getLastHurtByPlayer` finds them, `getPlayerInAnyDimension` (CAL-1396).
     fn player_with_asked(mut self, d: usize, who: (i64, i64), base: own LootEntity?, table: String) -> LootEntity? {
         let one = base else return none
-        let slot = self.slot_of_uuid(d, who) else return some(one)
-        let (id, rides) = match self.connections[slot] {
-            some(c) => (c.player.entity_id, c.player.vehicle),
+        let slot = self.slot_of_uuid_anywhere(who) else return some(one)
+        let (id, rides, there) = match self.connections[slot] {
+            some(c) => (c.player.entity_id, c.player.vehicle, c.player.dim),
             none => return some(one),
         }
         let shared = self.levels[d].world_loot() else return some(one)
         let asks = asks_of(shared.value, Tag.Str(table.copy()))
         var out = self.player_asked(slot, one, asks.copy())
         if asks.related {
-            out = self.player_related(d, id, rides, out, asks)
+            out = self.player_related(there, id, rides, out, asks)
         }
         return some(out)
     }
@@ -89342,12 +89343,13 @@ impl Network {
 
     // `getExperienceReward` of the dying mob `id` of the level `d` from its base reward `base`
     // (CAL-547): what the enchantments its killer `killer` wears and holds make of it,
-    // `processMobExperience`, the killer a player of the level, by UUID, or a mob of it. None of
-    // its gear enchanted, or no killer, leaves it as it is.
+    // `processMobExperience`, the killer a player, by UUID, in any level, as the damage source's
+    // entity is wherever they've gone, an arrow's owner as `getOwner` finds them (CAL-1396), or a
+    // mob of the level. None of its gear enchanted, or no killer, leaves it as it is.
     fn killer_experience(mut self, d: usize, id: i32, killer: (i64, i64)?, base: i32) -> i32 {
         let who = killer else return base
         var worn = List<Tag?>()
-        if let slot = self.slot_of_uuid(d, who) {
+        if let slot = self.slot_of_uuid_anywhere(who) {
             if let con = self.connections[slot] {
                 worn = worn_by(con)
             }
@@ -99766,8 +99768,9 @@ impl Network {
             self.put_entities(d, es)
         }
         // The credit's the player who hurt them lately before any mob, `getKillCredit`, a tame
-        // wolf's owner, say, or they themselves; none where that player isn't in their level
-        // (CAL-1111).
+        // wolf's owner, say, or they themselves (CAL-1111), in any level, as
+        // `EntityReference.getEntity` finds a player, `getPlayerInAnyDimension`; none where they
+        // aren't playing (CAL-1396).
         if let who = con.player.hurt_by_player {
             credit = match self.player_entity(con, who) {
                 some(by) => if by == me { some(victim.copy()) } else { self.player_name_of(by) },
@@ -99905,7 +99908,7 @@ impl Network {
                         luck = some(f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0)))
                         last = me.copy()
                     } else {
-                        luck = self.luck_in(d, who)
+                        luck = self.player_luck(who)
                         let found = self.player_looted_by_uuid(who)
                         last = self.player_with_asked(d, who, found, table.copy())
                     }
@@ -99926,8 +99929,9 @@ impl Network {
         }
     }
 
-    // The entity ID of the player of the UUID `who` in the level of `con`'s player, theirs where
-    // it's them, `none` where that player isn't there (CAL-164).
+    // The entity ID of the player of the UUID `who`, theirs where it's them (CAL-164), in any
+    // level, as `EntityReference.getEntity` finds a player, `getPlayerInAnyDimension`; `none`
+    // where that player isn't playing (CAL-1396).
     fn player_entity(self, con: Connection, who: (i64, i64)) -> i32? {
         let (most, least) = who
         if let p = con.profile {
@@ -99941,7 +99945,7 @@ impl Network {
             }
             if let other = self.connections[slot] {
                 if let p = other.profile {
-                    if p.id.most == most and p.id.least == least and other.player.dim == con.player.dim {
+                    if p.id.most == most and p.id.least == least {
                         return some(other.player.entity_id)
                     }
                 }
