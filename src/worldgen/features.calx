@@ -2097,6 +2097,25 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
     let reach = r.chunk_reach
     let stride = 2 * reach + 1
     let z_step = size_xz * size_y
+    // Use a Z-contiguous `tested` bitset whenever every surviving sphere stays strictly inside
+    // the [0..size_xz) x [0..size_y) x [0..size_xz) box (no index aliasing possible).
+    var z_contig = size_xz > 0 and size_y > 0
+    if z_contig {
+        for i in 0..size {
+            let at = usize.wrap(i * 4)
+            let radius = data[at + 3]
+            if radius < 0.0 {
+                continue
+            }
+            let x_max = floor(data[at] + radius).max(floor(data[at] - radius).max(x_start))
+            let y_max = floor(data[at + 1] + radius).max(floor(data[at + 1] - radius).max(y_start))
+            let z_max = floor(data[at + 2] + radius).max(floor(data[at + 2] - radius).max(z_start))
+            if x_max - x_start >= size_xz or y_max - y_start >= size_y or z_max - z_start >= size_xz {
+                z_contig = false
+                break
+            }
+        }
+    }
     for i in 0..size {
         let at = usize.wrap(i * 4)
         let radius = data[at + 3]
@@ -2122,12 +2141,16 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
             let zd = (f64(z) + 0.5 - zz) / radius
             z_squares.push(zd * zd)
         }
-        let last_bit = usize.wrap(x_max - x_start + (y_max - y_start) * size_xz + (z_max - z_start) * z_step)
+        let last_bit = if z_contig {
+            usize.wrap((z_max - z_start) + ((y_max - y_start) + (x_max - x_start) * size_y) * size_xz)
+        } else {
+            usize.wrap(x_max - x_start + (y_max - y_start) * size_xz + (z_max - z_start) * z_step)
+        }
         let need_words = (last_bit >> 6) + 1
         while tested.len() < need_words {
             tested.push(0u64)
         }
-        let no_wrap = (x_max - x_start) < size_xz and (y_max - y_start) < size_y
+        let no_wrap = z_contig or ((x_max - x_start) < size_xz and (y_max - y_start) < size_y)
         unsafe {
             let tested_ptr = tested.as_mut_ptr()
             let z_sq_ptr = z_squares.as_ptr()
@@ -2151,18 +2174,28 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                     if r.below_zero_only and (y < -64 or y >= 0) {
                         continue
                     }
+                    let z_rem = radius * (1.0 - xy).sqrt()
+                    let z_lo = (floor(zz - z_rem - 0.5) - 1).max(z_min)
+                    let z_hi = (floor(zz + z_rem - 0.5) + 1).min(z_max)
+                    if z_lo > z_hi {
+                        continue
+                    }
                     let y_off = usize.wrap((y - min_y) << 8)
                     let sec = usize.wrap((y - min_y) >> 4)
                     let y_inner = y > min_y and y < max_y
-                    let row = x - x_start + (y - y_start) * size_xz
+                    let row = if z_contig { ((x - x_start) * size_y + (y - y_start)) * size_xz } else { x - x_start + (y - y_start) * size_xz }
                     var cur_cz = i32.MIN
                     var cur_c: i32 = -1
                     var cur_len: usize = 0
                     var cur_fast_w = false
                     var cur_empty_skip = false
                     var cur_ptr = r.chunks[0].filled.states.as_mut_ptr()
-                    var z = z_min
-                    while z <= z_max {
+                    var cur_widx: usize = 0
+                    var cur_word: u64 = 0u64
+                    var has_word = false
+                    var cur_dirty = false
+                    var z = z_lo
+                    while z <= z_hi {
                         let cz = z >> 4
                         if cz != cur_cz {
                             cur_cz = cz
@@ -2184,16 +2217,38 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                             z = (cz + 1) << 4
                             continue
                         }
-                        let bit = usize.wrap(row + (z - z_start) * z_step)
-                        let word_idx = bit >> 6
-                        let bit_mask = 1u64 << u64(bit & 63)
-                        let fresh = xy + z_sq_ptr.add(usize.wrap(z - z_min)).read() < 1.0 and (tested_ptr.add(word_idx).read() & bit_mask) == 0u64
-                        if not fresh {
+                        if not (xy + z_sq_ptr.add(usize.wrap(z - z_min)).read() < 1.0) {
                             z += 1
                             continue
                         }
-                        let wp = tested_ptr.add(word_idx)
-                        wp.write(wp.read() | bit_mask)
+                        let bit = if z_contig { usize.wrap(row + (z - z_start)) } else { usize.wrap(row + (z - z_start) * z_step) }
+                        let word_idx = bit >> 6
+                        let bit_mask = 1u64 << u64(bit & 63)
+                        if z_contig {
+                            if not has_word or word_idx != cur_widx {
+                                if cur_dirty {
+                                    tested_ptr.add(cur_widx).write(cur_word)
+                                    cur_dirty = false
+                                }
+                                cur_widx = word_idx
+                                cur_word = tested_ptr.add(word_idx).read()
+                                has_word = true
+                            }
+                            if (cur_word & bit_mask) != 0u64 {
+                                z += 1
+                                continue
+                            }
+                            cur_word = cur_word | bit_mask
+                            cur_dirty = true
+                        } else {
+                            let wp = tested_ptr.add(word_idx)
+                            let wv = wp.read()
+                            if (wv & bit_mask) != 0u64 {
+                                z += 1
+                                continue
+                            }
+                            wp.write(wv | bit_mask)
+                        }
                         let cu = usize.wrap(cur_c)
                         let z_local = usize.wrap(z & 15)
                         let idx = y_off | (z_local << 4) | x_local
@@ -2278,6 +2333,9 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                             }
                         }
                         z += 1
+                    }
+                    if cur_dirty {
+                        tested_ptr.add(cur_widx).write(cur_word)
                     }
                 }
             }

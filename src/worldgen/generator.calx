@@ -2346,6 +2346,97 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chu
                 err(_) => {},
             }
         }
+        // Fast single-pass 5..8-bit palette builder for sections with 17..=256 distinct states,
+        // using a stack open-addressed hash table (0 = empty, key stored as v + 1) and packing
+        // directly without `PalettedContainer.from_values` or `PalettedContainer.counts`.
+        var pal256: [u16; 256] = [0u16; 256]
+        var pcnt256: [i32; 256] = [0; 256]
+        var ht_key: [u32; 512] = [0u32; 512]
+        var ht_val: [u8; 512] = [0u8; 512]
+        var idx4096: [u8; 4096] = [0u8; 4096]
+        pal256[0] = air16
+        let h0 = usize.wrap(((u64(air16) * 2654435761u64) >> 23) & 511u64)
+        ht_key[h0] = u32(air16) + 1u32
+        ht_val[h0] = 0u8
+        var plen256: usize = 1
+        var last_v2 = air16
+        var last_idx2: u8 = 0u8
+        var overflow256 = false
+        unsafe {
+            let sp = f.states.as_ptr().add(base)
+            for i in 0..4096usize {
+                let v = sp.add(i).read()
+                var idx = last_idx2
+                if v != last_v2 {
+                    let key = u32(v) + 1u32
+                    var slot = usize.wrap(((u64(v) * 2654435761u64) >> 23) & 511u64)
+                    loop {
+                        let k = ht_key[slot]
+                        if k == key {
+                            idx = ht_val[slot]
+                            break
+                        }
+                        if k == 0u32 {
+                            if plen256 >= 256 {
+                                overflow256 = true
+                                break
+                            }
+                            idx = u8.wrap(plen256)
+                            pal256[plen256] = v
+                            ht_key[slot] = key
+                            ht_val[slot] = idx
+                            plen256 += 1
+                            break
+                        }
+                        slot = (slot + 1) & 511usize
+                    }
+                    if overflow256 {
+                        break
+                    }
+                    last_v2 = v
+                    last_idx2 = idx
+                }
+                idx4096[i] = idx
+                pcnt256[usize(idx)] += 1
+            }
+        }
+        if not overflow256 {
+            let bits: usize = if plen256 <= 32 { 5 } else if plen256 <= 64 { 6 } else if plen256 <= 128 { 7 } else { 8 }
+            let per_long = 64usize / bits
+            let nlongs = (4096usize + per_long - 1) / per_long
+            var longs2: List<i64> = [0; nlongs]
+            unsafe {
+                let lp = longs2.as_mut_ptr()
+                var src: usize = 0
+                for w in 0..nlongs {
+                    var word: u64 = 0
+                    var shift: u64 = 0
+                    let take = if src + per_long <= 4096 { per_long } else { 4096 - src }
+                    for _ in 0..take {
+                        word = word | (u64(idx4096[src]) << shift)
+                        shift += u64(bits)
+                        src += 1
+                    }
+                    lp.add(w).write(i64.wrap(word))
+                }
+            }
+            var entries = List<u32>()
+            var counts = List<i32>()
+            entries.reserve(plen256)
+            counts.reserve(plen256)
+            for p in 0..plen256 {
+                entries.push(u32(pal256[p]))
+                counts.push(pcnt256[p])
+            }
+            let (ne, tk, fl, tfl, li, po) = table.count_palette(entries, counts)
+            match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs2) }) {
+                ok(states) => {
+                    sections.push(Section.from_counted(states, b, ne, tk, fl, tfl, li, po))
+                    continue
+                },
+                err(_) => {},
+            }
+        }
         if row.is_empty() {
             row = [AIR_STATE; 4096]
         }
