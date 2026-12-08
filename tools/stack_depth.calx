@@ -1,0 +1,482 @@
+module tools.stack_depth
+
+// Checks that no unit test's calls come near the 8 MiB stack every Calx thread has (D135) in a
+// Windows debug build, where frames are biggest, from Linux (CAL-1379). CI's Windows debug job
+// found such overflows only once a change had made a path too deep (CAL-1366, CAL-1375).
+//
+//     calx tools/stack_depth.calx [--limit-mib N] [--jobs N] [--only-file PATH] [TEST ...]
+//
+// 1. The debug test suite is built and run as src/test/run.calx builds and runs it, but with
+//    tools/stack_cc.calx as the compiler, so each function calls tools/stack_hook.c's hooks as it
+//    starts and ends. Each test process writes its deepest stack, and the functions on it, to
+//    build/stack-depth/linux/reports.
+// 2. The suite's C, from `calx emit-c`, is compiled for Windows (x86_64-w64-windows-gnu, as the
+//    Windows toolchain builds it) at -O0 -DCX_DEBUG with -fstack-usage, which gives each
+//    function's Windows frame. Each module's frames are kept by its C's hash.
+// 3. A process's Windows estimate is its deepest Linux stack with each frame on it swapped for
+//    the function's Windows frame. Any over the limit, 6 MiB unless told, fails the check, with
+//    the frames of 16 KiB or more on its path, so the biggest can be split as CAL-1366 did.
+//
+// Linux only. It builds with the clang calx carries, or clang on PATH, and reads names with
+// llvm-symbolizer, on PATH or beside clang; STACK_REAL_CLANG and STACK_SYMBOLIZER name others.
+
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.bytes.{hex}
+import std.fs.{exists, glob, make_dir_all, metadata, read, read_text, real_path, remove_dir_all, remove_file, set_modified, write_text}
+import std.hash.{sha1}
+import std.io.{flush}
+import std.path
+import std.process.{Child, Command, Stdio, exit, processors, which}
+import std.time.{Timestamp}
+import tools.repo.{die, find_calx, root, under}
+
+const STACK: i64 = 8388608
+const MIB: i64 = 1048576
+
+/// Checks every unit test's deepest stack against a Windows debug build's frames.
+@cli(name: "stack_depth")
+struct Args {
+    /// Fail where a test's Windows estimate is over this many MiB.
+    limit_mib: i64 = 6
+    /// Tests to run at once, and modules to compile at once (default: the cores, at most 4).
+    jobs: usize?
+    /// Read test names (one per line) from a file.
+    only_file: String?
+    /// Check only the tests named, such as play or mob.
+    @positional
+    only: List<String>
+}
+
+/// One process's deepest stack, from its report.
+struct Stack {
+    tests: String
+    exe: String
+    used: i64
+    offsets: List<String>
+    at: List<i64>
+}
+
+/// A process's stack as Windows would have it.
+struct Estimate {
+    tests: String
+    linux: i64
+    windows: i64
+    lines: List<String>
+}
+
+/// The program `name`: the variable `var_name` if set, else `first` where it's there, else
+/// `name` on PATH, else `name` beside clang, `beside`.
+fn tool(var_name: String, name: String, first: String?, beside: String?) -> String {
+    if let given = variable(var_name.copy()) {
+        if not given.is_empty() {
+            return given
+        }
+    }
+    if let preferred = first {
+        if exists(preferred.copy()) {
+            return preferred.copy()
+        }
+    }
+    if let found = which(name.copy()) {
+        return found
+    }
+    if let near = beside {
+        let there = path.join(path.parent_dir(near) ?? String("."), name.copy())
+        if exists(there.copy()) {
+            return there
+        }
+    }
+    die("stack_depth: can't find {name}; put it on PATH or set {var_name}")
+}
+
+/// The clang an installed calx carries, which it builds with where CALX_CC isn't set:
+/// toolchain/bin/clang beside its bin folder.
+fn calx_clang(calx: String) -> String? {
+    let real = match real_path(calx) {
+        ok(p) => p,
+        err(_) => return none,
+    }
+    let bin = path.parent_dir(real) ?? String(".")
+    let home = path.parent_dir(bin) ?? String(".")
+    return some(path.join(home, "toolchain/bin/clang"))
+}
+
+/// Runs `c` to the end, stopping the check if it doesn't start or fails.
+fn must(c: Command, what: String) {
+    match c.output() {
+        ok(o) => {
+            if not o.status.success() {
+                die("stack_depth: {what} failed:\n{o.text()}{o.error_text()}")
+            }
+        },
+        err(e) => die("stack_depth: {what}: {e}"),
+    }
+}
+
+/// The folder calx's runtime is in: from the calx program up, the first with runtime/calx_rt.h.
+fn runtime_dir(calx: String) -> String {
+    let real = match real_path(calx.copy()) {
+        ok(p) => p,
+        err(e) => die("stack_depth: finding {calx}: {e}"),
+    }
+    var dir = path.parent_dir(real) ?? String(".")
+    loop {
+        let rt = path.join(dir.copy(), "runtime")
+        if exists(path.join(rt.copy(), "calx_rt.h")) {
+            return rt
+        }
+        let up = path.parent_dir(dir.copy()) ?? dir.copy()
+        if up == dir {
+            die("stack_depth: no runtime/calx_rt.h above {calx}")
+        }
+        dir = up
+    }
+}
+
+/// The hex SHA-1 of a file's bytes, then `extra`'s.
+fn file_hash(file: String, extra: String) -> String {
+    var bytes = match read(file.copy()) {
+        ok(b) => b,
+        err(e) => die("stack_depth: reading {file}: {e}"),
+    }
+    bytes.extend(extra.to_bytes())
+    return hex(sha1(bytes))
+}
+
+/// What a frame depends on but a module's C: the clang that compiles it, by its path, size and
+/// time, and the runtime's header, which every module includes.
+fn compiler_id(clang: String, runtime: String) -> String {
+    let real = match real_path(clang.copy()) {
+        ok(p) => p,
+        err(e) => die("stack_depth: finding {clang}: {e}"),
+    }
+    let m = match metadata(real.copy()) {
+        ok(m) => m,
+        err(e) => die("stack_depth: reading {real}: {e}"),
+    }
+    let header = file_hash(path.join(runtime, "calx_rt.h"), String(""))
+    return "{real}|{m.size}|{m.modified.unix_ms}|{header}"
+}
+
+/// Each function's frame in the .su files named, the biggest where one's in several.
+fn frames(files: List<String>) -> Map<String, i64> {
+    var out = Map<String, i64>()
+    for file in files {
+        let text = match read_text(file.copy()) {
+            ok(t) => t ?? String(""),
+            err(_) => String(""),
+        }
+        for line in text.lines() {
+            let cols = line.split("\t")
+            if cols.len() < 2 {
+                continue
+            }
+            let place = cols[0].split(":")
+            let name = place[place.len() - 1].copy()
+            let size = i64.parse(cols[1]) else continue
+            let was = out.get(name.copy()) ?? 0
+            if size > was {
+                out.insert(name, size)
+            }
+        }
+    }
+    return out
+}
+
+/// Compiles each of the suite's modules for Windows with -fstack-usage, those not done already,
+/// `jobs` at once, and gives the .su files of them all.
+fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String) -> List<String> {
+    let c_dir = path.join(work.copy(), "c")
+    let su_dir = path.join(work.copy(), "windows-su")
+    if exists(c_dir.copy()) {
+        if let err(e) = remove_dir_all(c_dir.copy()) {
+            die("stack_depth: removing {c_dir}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(su_dir.copy()) {
+        die("stack_depth: making {su_dir}: {e}")
+    }
+    must(Command.new(calx.copy()).args(["emit-c", "src/test/_suite.calx", "-o", c_dir.copy()]).dir(root()), String("calx emit-c src/test/_suite.calx"))
+    let sources = match glob(path.join(c_dir.copy(), "*.c")) {
+        ok(f) => f,
+        err(e) => die("stack_depth: listing {c_dir}: {e}"),
+    }
+    var su_files = List<String>()
+    var running = List<(Child, String, String)>()
+    var compiled = 0
+    for source in sources {
+        let key = file_hash(source.copy(), id.copy())
+        let su = path.join(su_dir.copy(), "{key}.su")
+        su_files.push(su.copy())
+        if exists(su.copy()) {
+            continue
+        }
+        if running.len() >= jobs {
+            let (child, done_key, done_su) = running.remove(0)
+            finish_compile(child, done_key, done_su, su_dir.copy())
+        }
+        let obj = path.join(su_dir.copy(), "{key}.o")
+        // The flags calx compiles a debug module with on Windows, but for the line tables and
+        // sections, which don't change a frame.
+        var flags: List<String> = [String("--target=x86_64-w64-windows-gnu"), String("-std=gnu17"), String("-fwrapv"), String("-ffp-contract=off"), String("-fno-math-errno"), String("-w"), String("-fsigned-char"), String("-O0"), String("-DCX_DEBUG")]
+        flags.push(String("-I"))
+        flags.push(runtime.copy())
+        for rest in ["-isystem", "/usr/include", "-fstack-usage", "-c"] {
+            flags.push(String(rest))
+        }
+        flags.push(source.copy())
+        flags.push(String("-o"))
+        flags.push(obj)
+        let child = match Command.new(clang.copy()).args(flags).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn() {
+            ok(c) => c,
+            err(e) => die("stack_depth: starting clang: {e}"),
+        }
+        running.push((child, key, source.copy()))
+        compiled += 1
+    }
+    while not running.is_empty() {
+        let (child, done_key, done_su) = running.remove(0)
+        finish_compile(child, done_key, done_su, su_dir.copy())
+    }
+    // Frames no module has now, so a cache CI keeps doesn't grow without end.
+    var keep = Set<String>()
+    for su in su_files {
+        keep.insert(su.copy())
+    }
+    let kept = match glob(path.join(su_dir.copy(), "*")) {
+        ok(f) => f,
+        err(e) => die("stack_depth: listing {su_dir}: {e}"),
+    }
+    for file in kept {
+        if not keep.contains(file.copy()) {
+            if let err(e) = remove_file(file.copy()) {
+                die("stack_depth: removing {file}: {e}")
+            }
+        }
+    }
+    println("windows frames: {sources.len()} modules, {compiled} compiled")
+    flush()
+    return su_files
+}
+
+/// Waits for one Windows compile and keeps its .su file by the module's hash.
+fn finish_compile(child: own Child, key: String, source: String, su_dir: String) {
+    let out = child.wait()
+    if not out.status.success() {
+        die("stack_depth: compiling {source} for Windows failed:\n{out.error_text()}")
+    }
+    // A module with no functions, such as an `embed`'s bytes, gets no .su file from clang.
+    let made = path.join(su_dir.copy(), "{key}.su")
+    if not exists(made.copy()) {
+        if let err(e) = write_text(made.copy(), String("")) {
+            die("stack_depth: writing {made}: {e}")
+        }
+    }
+    let obj = path.join(su_dir, "{key}.o")
+    if let err(e) = remove_file(obj.copy()) {
+        die("stack_depth: removing {obj}: {e}")
+    }
+}
+
+/// The stack in one report from tools/stack_hook.c.
+fn read_report(file: String) -> Stack? {
+    let text = match read_text(file.copy()) {
+        ok(t) => t ?? String(""),
+        err(_) => String(""),
+    }
+    let lines = text.lines()
+    if lines.len() < 3 {
+        return none
+    }
+    let tests = if lines[0].starts_with("args ") { lines[0][5..].copy() } else { String("") }
+    let exe = if lines[1].starts_with("exe ") { lines[1][4..].copy() } else { String("") }
+    let head = lines[2].split(" ")
+    if head.len() < 2 {
+        return none
+    }
+    let used = i64.parse(head[1]) ?? 0
+    var offsets = List<String>()
+    var at = List<i64>()
+    for k in 3..lines.len() {
+        let parts = lines[k].split(" ")
+        if parts.len() < 2 {
+            continue
+        }
+        offsets.push(parts[0].copy())
+        at.push(i64.parse(parts[1]) ?? 0)
+    }
+    return some(Stack { tests: tests, exe: exe, used: used, offsets: offsets, at: at })
+}
+
+/// The functions' linkage names at `offsets` in `exe`.
+fn symbolize(symbolizer: String, exe: String, offsets: List<String>) -> List<String> {
+    if offsets.is_empty() {
+        return []
+    }
+    let out = match Command.new(symbolizer).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(offsets).read() {
+        ok(t) => t,
+        err(e) => die("stack_depth: llvm-symbolizer on {exe}: {e}"),
+    }
+    // Two lines each, the name and where it is, then a blank one.
+    var names = List<String>()
+    let lines = out.lines()
+    var k: usize = 0
+    while k < lines.len() {
+        if lines[k].is_empty() {
+            k += 1
+        } else {
+            names.push(lines[k].copy())
+            k += 2
+        }
+    }
+    return names
+}
+
+/// A process's stack with each frame on it as Windows has it: the Linux stack, plus for each
+/// function the suite's C has, its Windows frame less its Linux one, which is the stack it took
+/// past the function before it.
+fn estimate(s: Stack, names: List<String>, windows: Map<String, i64>) -> Estimate {
+    var extra: i64 = 0
+    var lines = List<String>()
+    var total: i64 = 0
+    // The test whose function is on the path, `test_STEM__...`, of those the process ran.
+    let ran = s.tests.split(" ")
+    var tests = String("")
+    for k in 0..names.len().min(s.at.len()) {
+        let name = names[k].copy()
+        let linux = if k == 0 { s.at[0] } else { s.at[k] - s.at[k - 1] }
+        let win = windows.get(name.copy()) ?? linux
+        extra += win - linux
+        total += win
+        if tests.is_empty() and name.starts_with("test_") {
+            for stem in ran {
+                if name.starts_with("test_{stem}__") and stem.len() > tests.len() {
+                    tests = stem.copy()
+                }
+            }
+        }
+        if win >= 16384 or linux >= 16384 {
+            lines.push("  {win:>10} {linux:>10} {total:>10}  {name}")
+        }
+    }
+    if tests.is_empty() {
+        tests = s.tests.copy()
+    } else if ran.len() > 1 {
+        tests = "{tests} (of {ran.len()} run together)"
+    }
+    return Estimate { tests: tests, linux: s.used, windows: s.used + extra, lines: lines }
+}
+
+fn mib(bytes: i64) -> String {
+    let m = f64.nearest(bytes) / f64.nearest(MIB)
+    return "{m:.2} MiB"
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if os() != "linux" {
+        die("stack_depth: runs on Linux")
+    }
+    let jobs = (args.jobs ?? usize(unsafe { processors() }).min(4)).max(1)
+    let limit = args.limit_mib * MIB
+    let calx = find_calx()
+    let clang = tool(String("STACK_REAL_CLANG"), String("clang"), calx_clang(calx.copy()), none)
+    let symbolizer = tool(String("STACK_SYMBOLIZER"), String("llvm-symbolizer"), none, some(clang.copy()))
+    let runtime = runtime_dir(calx.copy())
+    let id = compiler_id(clang.copy(), runtime.copy())
+    let work = under(String("build/stack-depth/linux"))
+    let reports = path.join(work.copy(), "reports")
+    if exists(reports.copy()) {
+        if let err(e) = remove_dir_all(reports.copy()) {
+            die("stack_depth: removing {reports}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(reports.copy()) {
+        die("stack_depth: making {reports}: {e}")
+    }
+
+    // The hook, named by its source's and the compiler's hash, since calx relinks only when the
+    // link's text changes.
+    let hook_src = under(String("tools/stack_hook.c"))
+    let hook = path.join(work.copy(), "stack_hook-{file_hash(hook_src.copy(), id.copy())[..12]}.o")
+    if not exists(hook.copy()) {
+        must(Command.new(clang.copy()).args(["-c", "-O1", "-fPIC", hook_src.copy(), "-o", hook.copy()]), String("compiling tools/stack_hook.c"))
+    }
+    // The compiler wrapper. Calx keys each object by its compiler's path, size and modified time,
+    // so it's named by the hash of its source and the clang it runs, and given a set time: a
+    // cached object is used again on another run, or another machine, until either changes.
+    let cc_src = under(String("tools/stack_cc.calx"))
+    let cc = path.join(work.copy(), "stack-cc-{file_hash(cc_src, id.copy())[..12]}")
+    if not exists(cc.copy()) {
+        must(Command.new(calx.copy()).args(["build", "--release", "tools/stack_cc.calx", "-o", cc.copy()]).dir(root()), String("building tools/stack_cc.calx"))
+    }
+    if let err(e) = set_modified(cc.copy(), Timestamp { unix_ms: 1767225600000 }) {
+        die("stack_depth: setting {cc}'s time: {e}")
+    }
+    // src/test/run.calx, built as it is, so only the tests carry the hooks.
+    let runner = path.join(work.copy(), "run")
+    must(Command.new(calx.copy()).args(["build", "src/test/run.calx", "-o", runner.copy()]).dir(root()), String("building src/test/run.calx"))
+
+    var run_args: List<String> = [String("--suite"), String("--mode"), String("debug"), String("--no-docs"), String("--no-builds"), String("--no-packets"), String("--jobs"), "{jobs}"]
+    if let file = args.only_file {
+        run_args.push(String("--only-file"))
+        run_args.push(file.copy())
+    }
+    for name in args.only {
+        run_args.push(name.copy())
+    }
+    println("stack_depth: running the debug suite with the hooks")
+    flush()
+    let ran = match Command.new(runner).args(run_args).dir(root()).env(String("CALX_CC"), cc).env(String("STACK_REAL_CLANG"), clang.copy()).env(String("STACK_HOOK_OBJ"), hook).env(String("STACK_REPORT_DIR"), reports.copy()).status() {
+        ok(s) => s,
+        err(e) => die("stack_depth: starting src/test/run.calx: {e}"),
+    }
+    let tests_passed = ran.success()
+
+    let windows = frames(windows_frames(clang, calx, work, jobs, runtime, id))
+    let files = match glob(path.join(reports.copy(), "*.txt")) {
+        ok(f) => f,
+        err(e) => die("stack_depth: listing {reports}: {e}"),
+    }
+    var all = List<Estimate>()
+    for file in files {
+        let s = read_report(file.copy()) else continue
+        let names = symbolize(symbolizer.copy(), s.exe.copy(), s.offsets.copy())
+        all.push(estimate(s, names, windows))
+    }
+    all.sort_by(|a, b| b.windows.cmp(a.windows))
+    if all.is_empty() {
+        die("stack_depth: no test wrote a report")
+    }
+
+    var over = 0
+    var table = List<String>()
+    for e in all {
+        let room = STACK - e.windows
+        println("{e.tests}: linux {mib(e.linux)}, windows {mib(e.windows)}, room {mib(room)}")
+        table.push("{e.tests}\t{e.linux}\t{e.windows}")
+        if e.windows > limit {
+            over += 1
+            println("  {"windows":>10} {"linux":>10} {"total":>10}  frames of 16 KiB or more, outermost first")
+            for line in e.lines {
+                println(line)
+            }
+        }
+    }
+    if let err(e) = write_text(path.join(work.copy(), "depths.tsv"), "{table.join("\n")}\n") {
+        die("stack_depth: writing depths.tsv: {e}")
+    }
+    let top = all[0].copy()
+    println("deepest: {top.tests}, windows {mib(top.windows)} of the limit's {mib(limit)}")
+    if not tests_passed {
+        println("stack_depth: some tests failed with the hooks; their stacks may be cut short")
+    }
+    if over > 0 {
+        println("stack_depth: {over} over {mib(limit)} on Windows: split the biggest frames on their paths (CAL-1366)")
+        exit(1)
+    }
+    if not tests_passed {
+        exit(1)
+    }
+}

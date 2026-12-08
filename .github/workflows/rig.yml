@@ -8,6 +8,8 @@
 #   and `Release` (release unit tests + packet checks + lockstep + signals + full rig scoring).
 #   Sharing one `calx-cache/obj` per (OS, mode) eliminates all duplicate compilation of Calcite's
 #   shared modules across tests, lockstep, and scoring.
+# - `Stack depth` (Linux) runs the debug unit tests instrumented and fails where a test's deepest
+#   stack, with Windows' debug frames, is over 6 MiB of the 8 MiB stack (`tools/stack_depth.calx`).
 # - Release CI jobs use `tools/ci_cc.calx` (`-O3` -> `-O1`) with `CALX_LTO=0` to cut cold and
 #   incremental compile times ~2x while preserving Calx's wrapping/strict-FP release semantics.
 #   `nightly.yml` builds release artifacts at full `-O3` + ThinLTO.
@@ -65,6 +67,8 @@ jobs:
       run_lockstep: ${{ steps.plan.outputs.run_lockstep }}
       run_signals: ${{ steps.plan.outputs.run_signals }}
       run_build_checks: ${{ steps.plan.outputs.run_build_checks }}
+      run_stack: ${{ steps.plan.outputs.run_stack }}
+      stack_scope: ${{ steps.plan.outputs.stack_scope }}
       need_java: ${{ steps.plan.outputs.need_java }}
       need_jar: ${{ steps.plan.outputs.need_jar }}
     steps:
@@ -422,6 +426,137 @@ jobs:
         with:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+
+  stack:
+    name: Stack depth
+    needs: [plan, calx-compiler]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
+      needs.plan.outputs.run_ci == 'true' &&
+      needs.plan.outputs.run_stack == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: calcite
+
+      - uses: actions/cache/restore@v4
+        id: obj-cache
+        with:
+          path: |
+            calx-cache/obj
+            calcite/build/stack-depth/linux/windows-su
+          key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-
+            calx-objects-linux-stack-
+
+      - name: Put LLVM on PATH
+        run: |
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/llvm-symbolizer" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+            "$llvm/clang" --version
+            exit 0
+          fi
+          for try in 1 2 3; do
+            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld llvm; then
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+
+      - name: Install prebuilt calx
+        if: needs.plan.outputs.calx_release != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          sha256sum -c "$ARCHIVE.sha256"
+          tar -xzf "$ARCHIVE"
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.calx_release == ''
+        with:
+          repository: ellipog/calx
+          ref: ${{ needs.plan.outputs.calx_sha }}
+          path: calx
+
+      - uses: actions/cache/restore@v4
+        if: needs.plan.outputs.calx_release == ''
+        with:
+          path: calx/build/compiler/linux
+          key: calx-build-linux-${{ needs.plan.outputs.calx_sha }}
+
+      - name: Put built calx on PATH
+        if: needs.plan.outputs.calx_release == ''
+        run: echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        id: jar-cache
+        with:
+          path: calcite/oracle/jars
+          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
+
+      - name: Fetch the server jar
+        if: steps.jar-cache.outputs.cache-hit != 'true'
+        working-directory: calcite
+        run: calx oracle/fetch.calx
+
+      - name: Mark build start
+        run: |
+          touch "$RUNNER_TEMP/build-start"
+          sleep 1
+
+      # Each unit test's deepest stack in a Windows debug build, estimated on Linux, against
+      # 6 MiB of the 8 MiB every Calx thread has (CAL-1379).
+      - name: Check the tests' Windows debug stack depth
+        working-directory: calcite
+        env:
+          STACK_SCOPE: ${{ needs.plan.outputs.stack_scope }}
+          TESTS: ${{ needs.plan.outputs.tests }}
+        run: |
+          set -euo pipefail
+          args=(tools/stack_depth.calx --jobs 4)
+          if [ "$STACK_SCOPE" = "subset" ]; then
+            printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
+            args+=(--only-file "$RUNNER_TEMP/tests.txt")
+          fi
+          calx "${args[@]}"
+
+      - name: Prune unused objects before caching
+        if: always()
+        run: |
+          obj="$GITHUB_WORKSPACE/calx-cache/obj"
+          if [ -d "$obj" ]; then
+            find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
+            du -sh "$obj" || true
+          fi
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || steps.obj-cache.outputs.cache-matched-key == '')
+        with:
+          path: |
+            calx-cache/obj
+            calcite/build/stack-depth/linux/windows-su
+          key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
 
   release:
     name: Release (${{ matrix.os }})
