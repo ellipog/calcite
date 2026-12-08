@@ -956,8 +956,10 @@ struct Player {
     // The damage that last hurt them, by its type's ID, and the game time then, `lastDamageSource`
     // and `lastDamageStamp`, of which a tame wolf reads the last 100 ticks; and the living entity
     // they last hurt, by its ID, and their tick then, `lastHurtMob` and `lastHurtMobTimestamp`,
-    // which a tame wolf takes up, `OwnerHurtTargetGoal` (CAL-201).
+    // which a tame wolf takes up, `OwnerHurtTargetGoal` (CAL-201). What caused that damage and
+    // what dealt it, by their IDs, -1 for none, `getEntity` and `getDirectEntity` (CAL-1386).
     last_damage: (i32, i64)? = none
+    last_damage_by: (i32, i32) = (-1, -1)
     hurt_mob: i32? = none
     hurt_mob_stamp: i32 = 0
     // The player who hurt them last, by their UUID, and the ticks that's remembered for,
@@ -19481,7 +19483,9 @@ impl Network {
     // `block.enchantment_table.use` played at it, heard at once. Whether it took, which it did
     // even where nothing was put on.
     fn enchant_button(mut self, con: mut Connection, button: i32) -> bool {
+        // Any other button logged, `logAndPauseIfInIde` (CAL-1386).
         if button < 0 or button >= 3 {
+            self.logs.push(Entry.error("{player_name(con)} pressed invalid button id: {button}"))
             return false
         }
         let d = con.player.dim
@@ -27543,7 +27547,21 @@ impl Network {
         let (dx, dy, dz) = (tx - b.x, ty - b.y, tz - b.z)
         let length = (dx * dx + dy * dy + dz * dz).sqrt()
         let speed = f64(0.3f32)
-        for s in self.roll_entity_loot(d, table, params, 0) {
+        let rolled = self.roll_entity_loot(d, table, params, 0)
+        // A piglin's off hand swung, `swing(OFF_HAND)`, once its barter's rolled and only where
+        // it gave something, before any's thrown (CAL-1386).
+        if b.swing {
+            var any = false
+            for s in rolled {
+                if s != none {
+                    any = true
+                }
+            }
+            if any {
+                self.barter_swing(d, id)
+            }
+        }
+        for s in rolled {
             let stack = s else continue
             self.entity_ids += 1
             let made = self.entity_ids
@@ -27563,6 +27581,22 @@ impl Network {
             self.add_item(d, e, none)
         }
         return self.take_entities(d)
+    }
+
+    // A bartering piglin's `swing(OFF_HAND)` (CAL-1386): where its swing may start, `start_swing`,
+    // a whack of 6 ticks, shown to those who see it, as `swing_off_hand` shows one.
+    fn barter_swing(mut self, d: usize, id: i32) {
+        var es = self.take_entities(d)
+        var started = false
+        if let lent = es.list.lend_mob(id) {
+            var m = lent
+            started = m.start_swing(6)
+            es.list.give_back_mob(m)
+        }
+        if started {
+            es = self.shown_swung(es, d, id, (1, 1, 6))
+        }
+        self.put_entities(d, es)
     }
 
     // `show_one`'s `Shown.Bed`, in a function of its own, so its locals aren't in a debug
@@ -60336,19 +60370,19 @@ impl Network {
             some(p) => p.name.copy(),
             none => String(),
         }
-        var maps = List<i32>()
+        var maps = List<(String, i32)>()
         for s in con.player.inventory.items {
             if is_filled_map(s.copy()) {
                 if let id = map_of(s.copy()) {
-                    maps.push(id)
+                    maps.push((stack_item(s.copy()), id))
                 }
             }
         }
         for k in 1..con.player.inventory.equipment.len() {
             let s = con.player.inventory.equipment[k].copy()
             if is_filled_map(s.copy()) {
-                if let id = map_of(s) {
-                    maps.push(id)
+                if let id = map_of(s.copy()) {
+                    maps.push((stack_item(s.copy()), id))
                 }
             }
         }
@@ -88948,33 +88982,42 @@ impl Network {
     fn catalyst_took_player(mut self, d: usize, con: mut Connection) {
         let (cat, at) = self.levels[d].take_catalyst_death_of(con.player.entity_id) else return
         let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
-        let recent = match con.player.last_damage {
-            some((_, stamp)) => self.world.game_time - stamp <= 40,
-            none => false,
-        }
-        let would = if recent { self.player_experience(mut con, d, base) } else { base }
+        let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
+        let (cause, blow) = self.catalyst_damage(d, con, killer)
+        let would = self.player_experience_by(mut con, d, base, cause)
         con.player.xp_consumed = true
         if would <= 0 {
             return
         }
-        let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
+        let victim = self.looted(con)
+        self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow)
+    }
+
+    // `getLastDamageSource` of the player of `con` as a catalyst told of their death reads it:
+    // the damage that last hurt them where that was within 40 ticks, its cause by ID, -1 for none,
+    // which `getExperienceReward` takes the enchantments of, and the blow
+    // `tryAwardItSpreadsAdvancement` awards by, it, else the attack of the player who last hurt
+    // them, `killer` (CAL-1017). In `die` it's the hurt before the one that killed them, which
+    // hasn't been put down yet (CAL-1386).
+    fn catalyst_damage(mut self, d: usize, con: Connection, killer: i32) -> (i32, Blow) {
+        if let (kind, stamp) = con.player.last_damage {
+            if self.world.game_time - stamp <= 40 {
+                let (by, dealt) = con.player.last_damage_by
+                let cause = if by >= 0 { self.entity_looted(d, by, con) } else { none }
+                let direct = if dealt >= 0 { self.entity_looted(d, dealt, con) } else { none }
+                let tags = match self.living_facts { some(lf) => lf.damage.tags_of(kind), none => 0u32 }
+                return (by, Blow { known: true, kind: kind, tags: tags, cause: cause, direct: direct, is_direct: by == dealt })
+            }
+        }
         var blow = Blow {}
-        let n = con.player.combat.entries.len()
-        if recent and n > 0 {
-            let e = con.player.combat.entries[n - 1].copy()
-            let cause = if e.cause >= 0 { self.entity_looted(d, e.cause, con) } else { none }
-            let direct = if e.direct >= 0 { self.entity_looted(d, e.direct, con) } else { none }
-            let tags = match self.living_facts { some(lf) => lf.damage.tags_of(e.kind), none => 0u32 }
-            blow = Blow { known: true, kind: e.kind, tags: tags, cause: cause, direct: direct, is_direct: e.cause == e.direct }
-        } else if killer >= 0 {
+        if killer >= 0 {
             let player_attack = match self.living_facts { some(lf) => some((Damage.of(lf.damage, "player_attack").kind, lf.damage.tags_of(Damage.of(lf.damage, "player_attack").kind))), none => none }
             if let (kind, tags) = player_attack {
                 let by = self.entity_looted(d, killer, con)
                 blow = Blow { known: true, kind: kind, tags: tags, cause: by.copy(), direct: by, is_direct: true }
             }
         }
-        let victim = self.looted(con)
-        self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow)
+        return (-1, blow)
     }
 
     // The same of the player `id` of the level `d` where they're in their slot (CAL-1017).
@@ -89160,6 +89203,11 @@ impl Network {
             return base
         }
         let killer = con.player.combat.entries[n - 1].cause
+        return self.player_experience_by(mut con, d, base, killer)
+    }
+
+    // The same by the enchantments of `killer`, by its ID, -1 for none, which makes it `base`.
+    fn player_experience_by(mut self, con: mut Connection, d: usize, base: i32, killer: i32) -> i32 {
         if killer < 0 {
             return base
         }
@@ -91792,6 +91840,10 @@ impl Network {
                 }
             }
         }
+        // `Player.hurtServer`'s own `isInvulnerableTo`, the second of a hurt's (CAL-1386).
+        if self.spares(con, lf.damage, source) {
+            return false
+        }
         if con.player.abilities.invulnerable and not lf.damage.is(kind, BYPASSES_INVULNERABILITY) {
             return false
         }
@@ -91815,6 +91867,11 @@ impl Network {
             }
         }
         if damage == 0.0f32 {
+            return false
+        }
+        // `LivingEntity.hurtServer`'s own `isInvulnerableTo`, the third of a hurt's, drawing as
+        // the others do where what they wear may make them immune (CAL-1386).
+        if self.spares(con, lf.damage, source) {
             return false
         }
         // `LivingEntity.hurtServer`: none of fire while they have fire resistance (D514).
@@ -91866,11 +91923,7 @@ impl Network {
             con.player.hurt_by_mob_stamp = con.player.own_ticks
             con.player.hurt_by_mob_uuid = source.mob ?? source.player
         }
-        // `lastDamageSource` and its game time where it wasn't all blocked (CAL-201, CAL-214).
         let success = not blocked or damage > 0.0f32
-        if success {
-            con.player.last_damage = some((kind, self.world.game_time))
-        }
         // `resolvePlayerResponsibleForDamage`: a player who caused it remembered 100 ticks
         // (CAL-164). A tame wolf that caused it, its owner's, `tamed_by` (CAL-201).
         if let who = source.player ?? source.tamed_by {
@@ -91919,6 +91972,12 @@ impl Network {
             if thorny {
                 self.levels[d].play_sound_from_source(String("enchant.thorns.hit"), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
             }
+        }
+        // `lastDamageSource` and its game time where it wasn't all blocked (CAL-201, CAL-214),
+        // after `die`, so a catalyst told of their death reads the hurt before (CAL-1386).
+        if success {
+            con.player.last_damage = some((kind, self.world.game_time))
+            con.player.last_damage_by = (source.cause, source.direct)
         }
         // Their effects' `onMobHurt`: infested's silverfish (D514, CAL-274), only where the hit
         // wasn't all blocked, `success` (CAL-1353).
@@ -92598,7 +92657,8 @@ impl Network {
     // `getPlayerPOVHitResult` meets it, as the frame takes the eye, `useOn`; else they start using
     // it, which goes on till they let go, as it takes no ticks to use, and the nearest stronghold
     // is looked for, `findNearestMapStructure`, which a world without structures has none of, so
-    // nothing more's done. A world with them, whose search and thrown eye wait for it, says so.
+    // nothing more's done; in a world with them, its search's lines logged, and where it found
+    // one, the eye thrown toward it, `throw_eye`.
     fn use_ender_eye(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -99433,16 +99493,19 @@ impl Network {
         }
         // A catalyst that heard their death takes in what experience they'd drop, so that they
         // drop none, `CatalystListener.handleGameEvent` (CAL-275); none where one took it in
-        // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017).
+        // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017). What it
+        // takes in and the advancement it awards go by their last damage, `getLastDamageSource`,
+        // the hurt before the one killing them, not the blow `die` is given (CAL-1386).
         var caught = con.player.xp_consumed
         if let (cat, at) = self.levels[d].take_catalyst_death(con.player.entity_id) {
             caught = true
             let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
-            let would = self.player_experience(mut con, d, base)
+            let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
+            let (cause, last) = self.catalyst_damage(d, con, killer)
+            let would = self.player_experience_by(mut con, d, base, cause)
             if would > 0 {
-                let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
                 let victim = self.looted(con)
-                self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow.copy())
+                self.catalyst_cursors(d, cat, at, would, none, killer, victim, last)
             }
         }
         let me = con.player.entity_id
@@ -103271,7 +103334,8 @@ fn tick_swing(p: mut Player) {
 // advancements, which the player list keeps for them, and their recipe book, `copyOverData`
 // (CAL-164), where an explosion last hit them and what it came from (D666), their warden spawn
 // tracker (CAL-275), what sits on their shoulders (CAL-708), and the debug views they asked
-// for, `requestedDebugSubscriptions` (CAL-1111); what they carried, the slot
+// for, `requestedDebugSubscriptions` (CAL-1111), and their post effects, `addPostEffect` of
+// each (CAL-1386); what they carried, the slot
 // they held, and their experience only where `keeps`, with `keep_inventory` or for a spectator,
 // `transferInventoryXpAndScore`; all of it, their permanent modifiers, health, food and portal
 // too, where `keep_all` (D586); their health, food and experience sent again on their next
@@ -103324,7 +103388,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
 }
 
 // What a respawned player keeps of the data `data` read as they joined (CAL-1135): their tags,

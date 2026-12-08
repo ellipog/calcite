@@ -22,7 +22,9 @@ import chat.chat_type.{load_chat_types}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
-import nbt.tag.{Tag}
+import nbt.snbt.{parse}
+import world.random_sequences.{RandomSequences}
+import nbt.tag.{Accounter, Tag, read_any}
 import pack.resources.{KnownPack, Resources}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import protocol.codec.{Codec}
@@ -42,7 +44,7 @@ import registry.streams.{Streams}
 import rig.nbt.{load_language}
 import server.configuration.{Configuration}
 import server.link.{Link}
-import server.log.{Entry}
+import server.log.{Entry, Level}
 import server.network.{LoginSettings, Network, StatusInfo, key_ready}
 import server.play.{World}
 import server.properties.{ServerProperties}
@@ -104,6 +106,9 @@ fn new_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String) -> Network {
     var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
     world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
     world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+    // Its random sequences, which a new world's save starts with none of, so loot drawn from one
+    // makes it (CAL-1386).
+    world.sequences = some(RandomSequences())
     let packs: List<KnownPack?> = [some(core())]
     let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
@@ -1395,6 +1400,10 @@ pub fn main() {
     nan_use_on(v, rsa)
     nan_turn_throw(v, rsa)
     leave_order(v, rsa)
+    enchant_invalid_button(v, rsa)
+    post_effects_kept(v, rsa)
+    barter_swing(v, rsa)
+    catalyst_last_damage(v, rsa)
     blast_hook_link(v, rsa)
     raider_bell(v, rsa)
     bell_state_goes(v, rsa)
@@ -1551,6 +1560,184 @@ fn leave_order(v: Vanilla, rsa: RsaKey) {
     check_before(closed, "sound", "player_info_remove")
     stopped(mut rig)
     println("ok leave order")
+}
+
+// A piglin given gold swings its off hand as it barters, `throwItemsTowardPos`, only where its
+// table gave something (CAL-1386): with vanilla's table it swings, with one a pack empties it
+// doesn't. Calcite's swung before the table was rolled.
+fn barter_swing(v: Vanilla, rsa: RsaKey) {
+    let given = barter_swings(v.copy(), rsa, String("barter-swing"))
+    assert(given == 1, "the bartering piglin swung {given} times, not once")
+    let empty = barter_swings(barter_emptied(v), rsa, String("barter-swing-empty"))
+    assert(empty == 0, "the piglin whose barter gave nothing swung {empty} times")
+    println("ok barter swing")
+}
+
+// How many swings the player sees of a piglin given a gold ingot in the 300 ticks after.
+fn barter_swings(v: Vanilla, rsa: RsaKey, folder: String) -> i32 {
+    let (made, c) = one_player(v, rsa, folder, String("Trader"))
+    var rig = made
+    // In creative, which a piglin doesn't attack, so its swings are its barter's.
+    rig.console(String("gamemode creative Trader"))
+    rig.console(String("tp Trader 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("summon minecraft:piglin 0.5 -60 4.5 \{IsImmuneToZombification:1b,PersistenceRequired:1b\}"))
+    rig.console(String("summon minecraft:item 0.5 -60 4.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    for _ in 0..300 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    var swings = 0
+    for name in rig.clients[c].heard {
+        if name == "swing_animation" {
+            swings += 1
+        }
+    }
+    stopped(mut rig)
+    return swings
+}
+
+// Vanilla's data with `gameplay/piglin_bartering` a table of no pools, as a pack might make it.
+fn barter_emptied(v: Vanilla) -> Vanilla {
+    var registries = v.registries.copy()
+    let place = registries.find_reloadable(String("loot_table")) ?? panic("no loot tables")
+    let id = registries.reloadable[place].id_named(String("minecraft:gameplay/piglin_bartering")) ?? panic("no bartering table")
+    var bytes = List<u8>()
+    match parse(String("\{pools:[]\}")) {
+        ok(t) => match t.write_any(mut bytes) {
+            ok => {},
+            err(e) => panic("the empty table didn't write: {e}"),
+        },
+        err(_) => panic("bad snbt"),
+    }
+    registries.reloadable[place].contents[usize.wrap(id)] = bytes
+    return Vanilla { registries: registries, lang: v.lang.copy(), resources: v.resources.copy() }
+}
+
+// A player who dies by a hurt of no one's a catalyst takes in by the hurt before, which
+// `getLastDamageSource` still gives in `die` (CAL-1386): a zombie's sword with a pack's
+// `mob_experience` hurts them, `kill` kills them, and the catalyst's cursor has their 70 and the
+// sword's 50. Calcite's read the killing blow, no one's, and took in 70.
+fn catalyst_last_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(sharpness_experience(v), rsa, String("catalyst-last-damage"), String("Victim"))
+    var rig = made
+    rig.console(String("tp Victim 0.5 -60 0.5 0 0"))
+    rig.console(String("setblock 0 -60 3 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:zombie 3.5 -60 0.5 \{NoAI:1b,equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\}\}\}\}\}"))
+    rig.accept_pending(c)
+    rig.tick()
+    _ = answer(mut rig, String("xp set Victim 10 levels"))
+    _ = answer(mut rig, String("damage Victim 1 minecraft:mob_attack by @e[type=minecraft:zombie,limit=1]"))
+    rig.tick()
+    _ = answer(mut rig, String("kill Victim"))
+    let cursors = answer(mut rig, String("data get block 0 -60 3 cursors"))
+    assert(cursors.contains("charge: 120"), "the catalyst didn't take in the player by the hurt before their death: {cursors}")
+    stopped(mut rig)
+    println("ok catalyst last damage")
+}
+
+// Vanilla's data with sharpness adding 50 to the experience of what it kills, as a pack might.
+fn sharpness_experience(v: Vanilla) -> Vanilla {
+    var registries = v.registries.copy()
+    let place = registries.find(String("minecraft:enchantment")) ?? panic("no enchantments")
+    var at = -1
+    for i in 0..registries.synced[place].entries.len() {
+        if registries.synced[place].entries[i].to_string() == "minecraft:sharpness" {
+            at = i32.wrap(i)
+        }
+    }
+    assert(at >= 0, "no sharpness")
+    let n = usize.wrap(at)
+    var pos: usize = 0
+    var accounter = Accounter.unlimited()
+    let read = match read_any(registries.synced[place].contents[n], mut pos, mut accounter) {
+        ok(t) => t,
+        err(_) => panic("sharpness didn't read"),
+    }
+    let Tag.Compound(m) = read else panic("sharpness isn't a compound")
+    var whole = m.copy()
+    var effects = match m["effects"] {
+        Tag.Compound(e) => e.copy(),
+        _ => panic("sharpness has no effects"),
+    }
+    let added = match parse(String(#"[{effect:{type:"minecraft:add",value:50.0f}}]"#)) {
+        ok(t) => t,
+        err(_) => panic("bad snbt"),
+    }
+    effects.insert(String("minecraft:mob_experience"), added)
+    whole.insert(String("effects"), Tag.Compound(effects))
+    var bytes = List<u8>()
+    match Tag.Compound(whole).write_any(mut bytes) {
+        ok => {},
+        err(e) => panic("sharpness didn't write: {e}"),
+    }
+    registries.synced[place].contents[n] = bytes
+    return Vanilla { registries: registries, lang: v.lang.copy(), resources: v.resources.copy() }
+}
+
+// A player's post effects kept as they respawn, `PlayerList.respawn`'s `addPostEffect` of each
+// (CAL-1386). Calcite's respawned player had none.
+fn post_effects_kept(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("post-effects-kept"), String("Shaded"))
+    var rig = made
+    rig.accept_pending(c)
+    rig.tick()
+    _ = answer(mut rig, String("posteffect add Shaded minecraft:kept_shade"))
+    _ = answer(mut rig, String("kill Shaded"))
+    rig.tick()
+    var w = Writer.new()
+    w.varint(0)
+    rig.send(c, named(String("client_command"), w))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+    let listed = answer(mut rig, String("posteffect list Shaded"))
+    assert(listed.contains("kept_shade"), "the respawned player's post effects weren't kept: {listed}")
+    stopped(mut rig)
+    println("ok post effects kept")
+}
+
+// An enchanting table's button past its three, or under them, logged as `clickMenuButton` logs
+// it, `logAndPauseIfInIde`, and nothing done (CAL-1386). Calcite's was silent.
+fn enchant_invalid_button(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("enchant-button"), String("Enchanter"))
+    var rig = made
+    rig.console(String("tp Enchanter 0.5 -60 0.5 0 0"))
+    rig.console(String("setblock 0 -60 2 minecraft:enchanting_table"))
+    rig.accept_pending(c)
+    rig.tick()
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(BlockPos { x: 0, y: -60, z: 2 }.pack())
+    w.varint(2)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.f32(0.0f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(1)
+    rig.send(c, named(String("use_item_on"), w))
+    rig.tick()
+    _ = rig.server.take_logs()
+    for button in [3, -1] {
+        var b = Writer.new()
+        b.varint(1)
+        b.varint(button)
+        rig.send(c, named(String("container_button_click"), b))
+    }
+    rig.tick()
+    var logged = List<String>()
+    for e in rig.server.take_logs() {
+        let level = match e.level { Level.Error => "ERROR", Level.Warn => "WARN", Level.Info => "INFO" }
+        logged.push("{level} {e.message}")
+    }
+    let all = logged.join("|")
+    assert(all.contains("ERROR Enchanter pressed invalid button id: 3") and all.contains("ERROR Enchanter pressed invalid button id: -1"), "the enchanting table's invalid buttons weren't logged: {all}")
+    stopped(mut rig)
+    println("ok enchant invalid button")
 }
 
 // A fishing hook an end crystal's blast makes the player's who attacked it, with a pack putting
