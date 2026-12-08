@@ -79,7 +79,7 @@ import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
-import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gated, is_marker, sync_marker, tick_marker}
+import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.management.{Job, ToManagement}
@@ -2961,6 +2961,9 @@ pub struct Network {
     work_gate: WorkGate = WorkGate()
     // With `rig-unpaced`, the syncs the next tick's waited for so far (CAL-1229).
     gate_syncs: u32 = 0
+    // With `rig-gate`, each name, in lowercase, that the rig's bot said, `calcite:expect/NAME`, it's
+    // opening a connection for, and that no connection's hello has carried yet (CAL-1345).
+    gate_expected: List<String> = List<String>()
     // The server's key pair and its public key as the client is sent it, once the first online
     // login needs them, from the queue they come on from the thread making them.
     key: RsaKey?
@@ -7333,10 +7336,13 @@ impl Network {
     /// `waitUntilNextTick` wait (CAL-539); or a connection not yet in play owes the server an
     /// answer, `owes_answer`, so each step of a join lands a fixed number of ticks after the
     /// connection opened, however fast the ticks run, as the rig's agent has vanilla's wait
-    /// (CAL-1268). The caller handles what comes meanwhile as it always does, the chunks and light
-    /// handed back among it. A client that's said nothing for `GATE_GIVE_UP_NS` is let go, a
-    /// connection that owes an answer for good. Neither the wait nor the letting go changes what a
-    /// replay does: it has the ticks where they came.
+    /// (CAL-1268); or the rig's bot has said, `calcite:expect/NAME`, it's opening a connection
+    /// for NAME and no connection's hello has carried it yet, `name_seen`, as the rig's agent has
+    /// vanilla's wait, where netty may accept the connection after the ack's read (CAL-1345).
+    /// The caller handles what comes meanwhile as it always does, the chunks and light handed back
+    /// among it. A client that's said nothing for `GATE_GIVE_UP_NS` is let go, a connection that
+    /// owes an answer for good, and a name that hasn't come is no longer waited for. Neither the
+    /// wait nor the letting go changes what a replay does: it has the ticks where they came.
     pub fn gate_shut(mut self, now: u64) -> bool {
         if not self.world.settings.rig_gate {
             return false
@@ -7365,8 +7371,15 @@ impl Network {
                 }
             }
         }
+        var expected = List<String>()
+        for name in self.gate_expected {
+            if not self.name_seen(name) {
+                expected.push(name.copy())
+            }
+        }
+        self.gate_expected = expected
         let since = self.gate_since
-        if behind.is_empty() and owing.is_empty() {
+        if behind.is_empty() and owing.is_empty() and self.gate_expected.is_empty() {
             // With `rig-unpaced`, a player sent anything since its last tick's end or sync, as
             // what's run between ticks sends, a command's answer among it, is sent a sync, and the
             // tick waits for its client to say it's read it, so what the bot answers at once of
@@ -7422,8 +7435,28 @@ impl Network {
             con.gate_forgiven = true
             self.connections[slot] = some(con)
         }
+        for name in self.gate_expected {
+            who.push_str(" {name} (expected)")
+        }
+        self.gate_expected.clear()
         self.gate_note = some("no ack or answer in {(now - from) / 1000000} ms from{who}; the tick goes on")
         self.gate_since = none
+        return false
+    }
+
+    // With `rig-gate`, whether a connection's hello has carried the name `lower`, in lowercase,
+    // which the next tick waits for once the rig's bot has said it's opening a connection for it,
+    // as the rig's agent has vanilla's wait (CAL-1345).
+    fn name_seen(self, lower: String) -> bool {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if let n = c.name {
+                    if n.to_lower_root() == lower {
+                        return true
+                    }
+                }
+            }
+        }
         return false
     }
 
@@ -7486,6 +7519,15 @@ impl Network {
     /// What the caller's to log of the gate's last wait, once (CAL-539).
     pub fn take_gate_note(mut self) -> String? {
         return self.gate_note.take()
+    }
+
+    /// With `rig-gate`, the rig's bot has said, `calcite:expect/NAME`, that it's opening a
+    /// connection for `name`, in lowercase, so the next tick waits till a connection's hello has
+    /// carried it (CAL-1345).
+    pub fn expect_join(mut self, name: own String) {
+        if not self.gate_expected.contains(name) {
+            self.gate_expected.push(name)
+        }
     }
 
     fn ticked(mut self, now: u64) {
@@ -62052,13 +62094,17 @@ impl Network {
             // Plugin channels, pongs and custom click actions are for plugins, so far. A client
             // that has loaded the world counts as loaded from the start, as vanilla's joining
             // player does. With `rig-gate`, `calcite:ack/N` says the client's read N time packets
-            // and chunk batches' ends, which the next tick waits for (CAL-539, CAL-501).
+            // and chunk batches' ends, which the next tick waits for (CAL-539, CAL-501), and
+            // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
+            // tick waits for (CAL-1345).
             PlayIn.CustomPayload(c) => {
                 if self.world.settings.rig_gate {
                     if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {
                         if n > con.times_read {
                             con.times_read = n
                         }
+                    } else if let name = gate_expect(c.channel.namespace.copy(), c.channel.path.copy()) {
+                        self.expect_join(name)
                     }
                 }
                 return true

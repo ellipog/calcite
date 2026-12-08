@@ -249,6 +249,8 @@ A second player's join lands on the same tick on both servers, however fast thei
 
 The bot sends the main player's ack for game time 100 only once Mate's connection is open and its handshake and hello are sent, so both servers have Mate before tick 101. Each step of the join then lands a fixed number of ticks later. A connection that owes an answer for 10 seconds, as the lurkers do, is let go for good.
 
+Before it opens Mate's connection, the bot says Mate's name on its own connection, a custom payload on `calcite:expect/mate`, and both gates hold the next tick till a connection's hello has carried that name (CAL-1345). Vanilla's netty accepts a connection on one event loop and adds it to `pendingConnections` on another, while the ack is read on the bot's connection's loop. On a busy machine the ack could come first, and the gate opened before Mate's connection was there to owe anything, so in `select` Mate came in a tick late on vanilla only. Calcite reads accepts and packets in one poll. A name that doesn't come in 10 seconds is no longer waited for.
+
 ### Builds, the vanilla cache and cleanup
 
 `sessions.calx` builds Calcite and the bot only when something they're built from has changed. Beside each executable in `build/rig/windows` is a key, `calcite.exe.key`, a hash of every module the program imports from its main file, by place and bytes, and of the calx that builds it ([`inputs.calx`](runner/inputs.calx), CAL-666). calx links an unchanged Calcite again in 80 seconds or more ([CLX-495](https://acta.aaenz.no/aaen-studios/clx#CLX-495)), and each session of a batch used to.

@@ -8,7 +8,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
@@ -26,6 +28,7 @@ import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -65,6 +68,14 @@ import net.minecraft.util.thread.BlockableEventLoop;
  * however fast the server's ticks run, as {@code rig-gate} has Calcite's. A connection that owes
  * for 10 seconds, as the rig's lurkers do, is let go for good.
  *
+ * <p>Before the bot opens a connection, it says the player's name on {@code calcite:expect/NAME},
+ * on its own connection, before its next ack, and the next tick waits till a connection's hello
+ * has carried that name (CAL-1345). Netty accepts a connection on the event loop that listens and
+ * puts it in {@code pendingConnections} on the one it's given, while the ack is read on the bot's
+ * own connection's loop, so on a busy machine the ack could come first, and the gate opened
+ * before the connection was there to owe anything. A name that doesn't come in 10 seconds is no
+ * longer waited for.
+ *
  * <p>With {@code unpaced} too (CAL-1229), the next tick starts as soon as the gate opens, not on
  * the server's clock: as each tick ends, {@link #ticked} sends every player a custom payload on
  * {@code calcite:tick}, which counts as a time packet does, and {@link #cut} has
@@ -82,6 +93,9 @@ import net.minecraft.util.thread.BlockableEventLoop;
  */
 public final class Gate {
     private static final String CHANNEL = "ack/";
+    // The channel's path the bot says it's opening a connection for a player on, before the
+    // player's name in lowercase (CAL-1345).
+    private static final String EXPECT = "expect/";
     private static final long GIVE_UP_NANOS = 10_000_000_000L;
     // A tick's time at 20 a second, the shortest wait for the acks told with `unpaced` (CAL-1229).
     private static final long TICK_MILLIS = 50L;
@@ -112,6 +126,9 @@ public final class Gate {
     // Each connection let go after it owed an answer for GIVE_UP_NANOS, by itself, which the
     // ticks no longer wait for, held by `told`'s lock (CAL-1268).
     private static final Set<Connection> forgiven = Collections.newSetFromMap(new IdentityHashMap<>());
+    // Each name, in lowercase, the bot's said it's opening a connection for, that no connection's
+    // hello has carried yet, held by `told`'s lock (CAL-1345).
+    private static final Set<String> expected = new LinkedHashSet<>();
     private static Method runAllTasks;
     // The private fields `owing` reads (CAL-1268): the connections ServerConnectionListener's
     // next tick adds to its list, a login's state, a configuration's task, and the packets the
@@ -122,6 +139,9 @@ public final class Gate {
     private static Field packetsToBeHandled;
     private static Field queuedListener;
     private static Field queuedPacket;
+    // A login's private requestedUsername, the name its hello carried, which `unmet` reads
+    // (CAL-1345).
+    private static Field requestedUsername;
 
     private Gate() {
     }
@@ -161,13 +181,23 @@ public final class Gate {
         }
     }
 
-    /** As a player's listener reads a custom payload: {@code calcite:ack/N} says it's read N. */
+    /**
+     * As a player's listener reads a custom payload: {@code calcite:ack/N} says it's read N, and
+     * {@code calcite:expect/NAME} that it's opening a connection for NAME (CAL-1345).
+     */
     public static void payload(Object listener, Object packet) {
         if (!on || !(listener instanceof ServerGamePacketListenerImpl) || !(packet instanceof ServerboundCustomPayloadPacket p)) {
             return;
         }
-        long read = acked(p.payload().type().id());
+        Identifier id = p.payload().type().id();
+        long read = acked(id);
         if (read < 0) {
+            String name = expecting(id.getNamespace(), id.getPath());
+            if (name != null) {
+                synchronized (told) {
+                    expected.add(name);
+                }
+            }
             return;
         }
         synchronized (told) {
@@ -193,9 +223,28 @@ public final class Gate {
         }
     }
 
+    /**
+     * The NAME, in lowercase, of a channel {@code calcite:expect/NAME}, or null for any other:
+     * NAME is 1 to 16 of a player name's letters, digits and underscores (CAL-1345).
+     */
+    static String expecting(String namespace, String path) {
+        if (!"calcite".equals(namespace) || !path.startsWith(EXPECT) || path.length() == EXPECT.length()
+                || path.length() > EXPECT.length() + 16) {
+            return null;
+        }
+        for (int i = EXPECT.length(); i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (!(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')) {
+                return null;
+            }
+        }
+        return path.substring(EXPECT.length());
+    }
+
     // Whether every player still connected has said it's read every time packet and batch's end
-    // it was sent, and no connection not yet in play owes the server an answer (CAL-1268). One
-    // that's gone is forgotten.
+    // it was sent, no connection not yet in play owes the server an answer (CAL-1268), and every
+    // name the bot's said it's opening a connection for has come (CAL-1345). One that's gone is
+    // forgotten.
     private static boolean open(MinecraftServer s) {
         synchronized (told) {
             boolean open = true;
@@ -213,14 +262,15 @@ public final class Gate {
                 return false;
             }
         }
-        return owing(s).isEmpty();
+        return owing(s).isEmpty() && unmet(s).isEmpty();
     }
 
-    // Lets every player's client off what it hasn't said it's read, and every connection off the
-    // answer it owes for good, naming them.
+    // Lets every player's client off what it hasn't said it's read, every connection off the
+    // answer it owes for good, and the ticks off each name that hasn't come, naming them.
     private static String forgive(MinecraftServer s) {
         StringBuilder who = new StringBuilder();
         List<Connection> owing = owing(s);
+        List<String> unmet = unmet(s);
         synchronized (told) {
             for (Map.Entry<Object, long[]> e : told.entrySet()) {
                 long[] counts = e.getValue();
@@ -238,8 +288,44 @@ public final class Gate {
                 who.append(' ').append(name).append(" (").append(l == null ? "handshake" : l.protocol().id()).append(')');
                 forgiven.add(c);
             }
+            for (String name : unmet) {
+                who.append(' ').append(name).append(" (expected)");
+            }
+            expected.clear();
         }
         return who.toString();
+    }
+
+    /**
+     * The names the bot's said it's opening a connection for that no connection's hello has
+     * carried yet, forgetting those one has (CAL-1345): a login's requested name, a configuration's
+     * or a player's profile's, of a connection ServerConnectionListener has or adds as its next
+     * tick starts, matched ignoring case.
+     */
+    private static List<String> unmet(MinecraftServer s) {
+        synchronized (told) {
+            if (expected.isEmpty()) {
+                return List.of();
+            }
+        }
+        List<String> names = new ArrayList<>();
+        try {
+            for (Connection c : connections(s)) {
+                PacketListener l = c.getPacketListener();
+                String name = l instanceof ServerLoginPacketListenerImpl ? (String) requestedUsername.get(l)
+                        : l instanceof ServerCommonPacketListenerImpl common ? common.getOwner().name()
+                        : null;
+                if (name != null) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("agent: can't read the server's connections", e);
+        }
+        synchronized (told) {
+            expected.removeAll(names);
+            return new ArrayList<>(expected);
+        }
     }
 
     /**
@@ -252,37 +338,8 @@ public final class Gate {
      */
     private static List<Connection> owing(MinecraftServer s) {
         List<Connection> out = new ArrayList<>();
-        ServerConnectionListener listener = s.getConnection();
         try {
-            if (pendingConnections == null) {
-                Field pending = ServerConnectionListener.class.getDeclaredField("pendingConnections");
-                pending.setAccessible(true);
-                Field state = ServerLoginPacketListenerImpl.class.getDeclaredField("state");
-                state.setAccessible(true);
-                Field task = ServerConfigurationPacketListenerImpl.class.getDeclaredField("currentTask");
-                task.setAccessible(true);
-                Field queue = PacketProcessor.class.getDeclaredField("packetsToBeHandled");
-                queue.setAccessible(true);
-                Class<?> queued = Class.forName("net.minecraft.network.PacketProcessor$ListenerAndPacket");
-                Field queuedL = queued.getDeclaredField("listener");
-                queuedL.setAccessible(true);
-                Field queuedP = queued.getDeclaredField("packet");
-                queuedP.setAccessible(true);
-                loginState = state;
-                currentTask = task;
-                packetsToBeHandled = queue;
-                queuedListener = queuedL;
-                queuedPacket = queuedP;
-                pendingConnections = pending;
-            }
-            List<Connection> all = new ArrayList<>();
-            List<Connection> listed = listener.getConnections();
-            synchronized (listed) {
-                all.addAll(listed);
-            }
-            for (Object c : (Queue<?>) pendingConnections.get(listener)) {
-                all.add((Connection) c);
-            }
+            List<Connection> all = connections(s);
             synchronized (told) {
                 forgiven.removeIf(c -> !c.isConnecting() && !c.isConnected());
                 all.removeIf(forgiven::contains);
@@ -296,6 +353,45 @@ public final class Gate {
             throw new IllegalStateException("agent: can't read the server's connections", e);
         }
         return out;
+    }
+
+    // The connections ServerConnectionListener has, and those it adds as its next tick starts,
+    // reading the private fields `owing` and `unmet` read the first time.
+    private static List<Connection> connections(MinecraftServer s) throws ReflectiveOperationException {
+        ServerConnectionListener listener = s.getConnection();
+        if (pendingConnections == null) {
+            Field pending = ServerConnectionListener.class.getDeclaredField("pendingConnections");
+            pending.setAccessible(true);
+            Field state = ServerLoginPacketListenerImpl.class.getDeclaredField("state");
+            state.setAccessible(true);
+            Field requested = ServerLoginPacketListenerImpl.class.getDeclaredField("requestedUsername");
+            requested.setAccessible(true);
+            Field task = ServerConfigurationPacketListenerImpl.class.getDeclaredField("currentTask");
+            task.setAccessible(true);
+            Field queue = PacketProcessor.class.getDeclaredField("packetsToBeHandled");
+            queue.setAccessible(true);
+            Class<?> queued = Class.forName("net.minecraft.network.PacketProcessor$ListenerAndPacket");
+            Field queuedL = queued.getDeclaredField("listener");
+            queuedL.setAccessible(true);
+            Field queuedP = queued.getDeclaredField("packet");
+            queuedP.setAccessible(true);
+            loginState = state;
+            requestedUsername = requested;
+            currentTask = task;
+            packetsToBeHandled = queue;
+            queuedListener = queuedL;
+            queuedPacket = queuedP;
+            pendingConnections = pending;
+        }
+        List<Connection> all = new ArrayList<>();
+        List<Connection> listed = listener.getConnections();
+        synchronized (listed) {
+            all.addAll(listed);
+        }
+        for (Object c : (Queue<?>) pendingConnections.get(listener)) {
+            all.add((Connection) c);
+        }
+        return all;
     }
 
     // Whether a connection whose listener is `l` owes the server an answer (CAL-1268).
