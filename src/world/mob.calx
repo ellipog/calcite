@@ -1553,8 +1553,10 @@ pub struct Mob {
     pub allay_listener: Carried = Carried {}
     jukebox_pos: (i32, i32, i32)? = none
     /// A warden's anger at those it suspects, `angerManagement`, its listener its vibrations',
-    /// `allay_listener` (CAL-207).
+    /// `allay_listener` (CAL-207), and how many times its `conversionDelay` was redrawn on load
+    /// (CAL-1440).
     pub warden_anger: Anger = Anger {}
+    anger_draws: i32 = 0
     /// A creaking's: whether the heart it's bound to protects it, `isProtector`, as its level says
     /// as it comes to tick and as it's hurt (CAL-951); the ticks left of its hurt's shudder, `invulnerabilityAnimationRemainingTicks`,
     /// and of its attack, `attackAnimationRemainingTicks`; and how many ticks running a player's
@@ -2335,6 +2337,8 @@ impl Mob {
                 }
                 mb.brain = some(brain)
                 mb.brain_seed = seed
+                var anger_rng = LegacyRandom.new(gate_seed(seed, 1001))
+                mb.warden_anger = Anger.with_random(mut anger_rng)
                 mb.living.fire_immune = true
                 mb.living.own_step_volume = 10.0f32
                 mb.living.body.dampens = true
@@ -13244,6 +13248,17 @@ impl Mob {
                 out.push(o)
             }
         }
+        // Also the selector's chosen candidate, which `vibration_step` may promote and deliver on
+        // the same tick when `floor(distance) <= 1` (`VibrationSystem.Ticker.receiveVibration`
+        // resolves `sourceEntity` and `projectileOwner` across the whole level) (CAL-1440).
+        if let v = self.allay_listener.selector.chosen {
+            if let s = v.source {
+                out.push(s)
+            }
+            if let o = v.owner {
+                out.push(o)
+            }
+        }
         return out
     }
 
@@ -16505,6 +16520,7 @@ impl Mob {
                 keep.cycle = 0
                 keep.display_index = 0
                 keep.look_time = 40
+                keep.awaiting_offers = false
             },
             Behavior.FollowTrader(speed) => self.follow_trader(mut brain, speed),
             Behavior.Sleep(_) => {
@@ -17395,7 +17411,9 @@ impl Mob {
             let now = kept_stack_item(keep, n)
             keep.player_item = now
         }
-        self.show_rest(mut keep, items, mut sounds)
+        if not keep.awaiting_offers {
+            self.show_rest(mut keep, items, mut sounds)
+        }
     }
 
     // The rest of `ShowTradesToPlayer.tick`, after what to show's been looked for: with something
@@ -17481,8 +17499,8 @@ impl Mob {
 
     /// Its offers made by its level once its tick's done (CAL-160), where `ShowTradesToPlayer`
     /// asked for them as it looked for what to show: what the player's item pays for looked for
-    /// again, and the rest of that tick done again from there, as vanilla's tick does it with
-    /// the offers made then and there, what it holds heard and posted then (CAL-1308).
+    /// and the deferred `show_rest` run from there (avoiding an intermediate `clear_held_item`
+    /// while waiting for offers, CAL-1440), what it holds heard and posted then (CAL-1308).
     pub fn offers_made<W: Wearing>(mut self, items: W, sounds: mut List<EntitySound>) {
         var brain = self.brain.take() else return
         var runs = brain.take_runs()
@@ -17493,9 +17511,7 @@ impl Mob {
                     keep.awaiting_offers = false
                     let hand = keep.player_item ?? 0
                     self.find_display(mut keep, hand, items, mut sounds)
-                    if not keep.display.is_empty() {
-                        self.show_rest(mut keep, items, mut sounds)
-                    }
+                    self.show_rest(mut keep, items, mut sounds)
                     runs[i].deed.keep = keep
                 }
             }
@@ -18276,6 +18292,7 @@ impl Mob {
                 brain.erase(MEMORY_INTERACTION_TARGET)
                 self.clear_held_item(sounds.len())
                 keep.player_item = none
+                keep.awaiting_offers = false
             },
             Behavior.TradeWithVillager(_) => brain.erase(MEMORY_INTERACTION_TARGET),
             Behavior.VillagerLove(_) => brain.erase(MEMORY_BREED_TARGET),
@@ -29564,7 +29581,9 @@ impl Mob {
                 count += 1
             }
             if self.living.equipment[0] == none {
-                self.living.equipment[0] = some(stack_of(String("minecraft:sweet_berries")))
+                let berries = stack_of(String("minecraft:sweet_berries"))
+                self.living.equipment[0] = some(berries.copy())
+                self.unequip_heard(none, some(berries), sounds.len())
                 count -= 1
             }
             self.living.show(Shown.FoxBerries((x, y, z, count)), sounds.len())
@@ -29607,6 +29626,11 @@ impl Mob {
         var rest: Tag? = none
         if let r = items.worn_component(held, String("minecraft:use_remainder")) {
             rest = self.remainder_made(items, r, sounds.len())
+        }
+        // `Fox.aiStep` calls `setItemSlot(MAINHAND, remainingFood)` only when `!remainingFood.isEmpty()`,
+        // where `itemInMouth` was shrunk to empty in-place (`oldStack` is empty) (CAL-1440).
+        if rest != none {
+            self.equip_heard(items, 0, none, rest.copy(), mut sounds)
         }
         self.living.equipment[0] = rest
     }
@@ -29961,13 +29985,14 @@ impl Mob {
     /// hold it: all but one dropped where it was, `dropItemStack`; what it held spat out, `spitOutItem`,
     /// heard; one taken into its mouth, sure to drop, its pickup shown with what's left, none; and
     /// its count since it ate 0.
-    pub fn fox_pick_up(mut self, item: i32, stack: Tag, sounds: mut List<EntitySound>) {
+    pub fn fox_pick_up<W: Wearing>(mut self, items: W, item: i32, stack: Tag, sounds: mut List<EntitySound>) {
         let count = count_of(some(stack.copy()))
         if count > 1 {
             let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
             self.living.show(Shown.Survived(Spilled { x: x, y: y, z: z, stack: recounted(stack.copy(), count - 1) }), sounds.len())
         }
-        if let held = self.living.equipment[0].copy() {
+        let old = self.living.equipment[0].copy()
+        if let held = old.copy() {
             let look = view_vector(self.living.body.x_rot, self.living.body.y_rot)
             let (lx, _, lz) = look
             let (x, y, z) = (self.living.body.x + lx, self.living.body.y + 1.0, self.living.body.z + lz)
@@ -29975,7 +30000,9 @@ impl Mob {
             self.living.play(mut sounds, String("entity.fox.spit"), 1.0f32, 1.0f32)
             self.living.show(Shown.Spat(Tossed { x: x, y: y, z: z, vx: 0.0, vy: 0.0, vz: 0.0, stack: held, thrower: thrower }), sounds.len())
         }
-        self.living.equipment[0] = some(recounted(stack, 1))
+        let took = recounted(stack, 1)
+        self.living.equipment[0] = some(took.copy())
+        self.equip_heard(items, 0, old, some(took), mut sounds)
         self.guarantee_drop(0)
         self.living.show(Shown.Picked((item, 0)), sounds.len())
         self.fox.since_eaten = 0
@@ -38191,6 +38218,10 @@ impl Mob {
         }
         self.living.show(Shown.Died(death), heard)
         self.lie_dying()
+        // `AbstractVillager.die`: `stopTrading()` immediately on death (CAL-1440).
+        if self.species == VILLAGER or self.species == WANDERING_TRADER {
+            self.stop_trading()
+        }
     }
 
     // A mannequin's body turned as `LivingEntity.tick` turns a living entity's, which no
@@ -41585,7 +41616,9 @@ impl Mob {
         } else if species == WARDEN {
             // `Warden.readAdditionalSaveData` (CAL-207): its anger, its client's anger synced, and
             // its vibrations' listener.
-            self.warden_anger = if tag.contains("anger") { Anger.from_tag(tag["anger"].copy()) } else { Anger {} }
+            self.anger_draws += 1
+            var anger_rng = LegacyRandom.new(gate_seed(self.brain_seed, 1001 + i64(self.anger_draws)))
+            self.warden_anger = if tag.contains("anger") { Anger.from_tag_with(tag["anger"].copy(), mut anger_rng) } else { Anger.with_random(mut anger_rng) }
             self.living.data.set(MONSTER_OWN, Value.Number(self.warden_anger.highest))
             if tag.contains("listener") {
                 self.allay_listener = Carried.from_tag(tag["listener"].copy())

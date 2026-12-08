@@ -1,0 +1,723 @@
+/// Unit tests for CAL-1440 (Round 29 normal-play animals, villagers, and bosses parity fixes):
+/// 1. Allay inventory items are thrown into the level on empty-hand take-back (`Shown.Tossed` drained).
+/// 2. Fox `MAINHAND` updates (`fox_pick_up`, `fox_eats`, `fox_pick_berries`) call `onEquipItem`
+///    (`EQUIP`/`UNEQUIP` game events).
+/// 3. `ShowTradesToPlayer` deferred offer generation does not call `show_rest` -> `clear_held_item`
+///    before `offers_made` equips the displayed item.
+/// 4. `AbstractVillager.die` calls `stopTrading()` immediately on death (allowing a dying
+///    `WanderingTrader` with `DespawnDelay:1` to decrement and discard on the death tick).
+/// 5. Warden `watched_uuids()` includes `allay_listener.selector.chosen` so projectile-owner
+///    resolution works for non-player shooters > 24 blocks away on same-tick vibrations (`distance < 2.0`).
+/// 6. Warden `AngerManagement.conversionDelay` is drawn via `randomBetweenInclusive(0, 2)` on
+///    construction and NBT load instead of being hardcoded to 2.
+module test.cal_1440
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundInteract}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.legacy.{LegacyRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.attributes.{Wearing}
+import world.body.{EntitySound}
+import world.chunk.{BlockStates}
+import world.living.{LivingFacts, Shown}
+import world.mob.{FOX, WARDEN, Mob}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import world.variants.{MobFacts}
+import world.vibrations.{Vibration}
+import world.warden.{Anger, Suspect}
+import worldgen.facts.{Facts}
+
+const TEST_DIR: str = "build/test_cal_1440"
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    seen_packets: List<String> = List<String>()
+    added_entities: List<i32> = List<i32>()
+    equipment_packets: List<i32> = List<i32>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        self.seen_packets.push(name.copy())
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "keep_alive" {
+                            if let ok(k) = r.i64() {
+                                var kw = Writer.new()
+                                kw.i64(k)
+                                self.send(net, named_packet(String("keep_alive"), kw))
+                            }
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.added_entities.push(eid)
+                            }
+                        } else if name == "set_equipment" {
+                            if let ok(eid) = r.varint() {
+                                self.equipment_packets.push(eid)
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.seen_packets.clear()
+        self.added_entities.clear()
+        self.equipment_packets.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 4
+        props.simulation_distance = 4
+        props.spawn_protection = 0
+        let seed = 20261208i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1440"), 20, none), motd: "CAL-1440" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+struct DummyWear {}
+
+impl Wearing for DummyWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        if let Tag.Compound(m) = stack {
+            if m.contains("id") {
+                if let Tag.Str(id) = m["id"] {
+                    if name == "minecraft:equippable" and id == "minecraft:iron_helmet" {
+                        var eq = JavaHashMap<String, Tag>()
+                        eq.insert(String("slot"), Tag.Str(String("head")))
+                        return some(Tag.Compound(eq))
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+}
+
+fn stack_item(id: str, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+// Direct unit tests for Fix 2 (fox_pick_up equip/unequip), Fix 5 (watched_uuids selector.chosen),
+// and Fix 6 (Anger conversion_delay in 0..=2).
+fn test_unit_fixes(v: Vanilla) {
+    let bi = v.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = v.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(v.registries.builtin[bi].copy(), v.registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // Fix 2: fox_pick_up posts minecraft:unequip for non-equippable and minecraft:equip for equippable.
+    var fox = Mob.made(lf, mf, FOX, 0u32, 10, 1234i64, 0.0, 0.0, 0.0)
+    fox.living.body.first_tick = false
+    var sounds = List<EntitySound>()
+    fox.fox_pick_up(DummyWear {}, 100, stack_item("minecraft:apple", 1), mut sounds)
+    var saw_unequip = false
+    for s in fox.living.shown {
+        if let Shown.GameEvent((ev, _, _, _, _)) = s {
+            if ev == "minecraft:unequip" {
+                saw_unequip = true
+            }
+        }
+    }
+    assert(saw_unequip, "fox_pick_up of non-equippable item must post minecraft:unequip")
+
+    fox.living.shown.clear()
+    fox.living.shown_after.clear()
+    let no_item: Tag? = none
+    fox.living.equipment[0] = no_item
+    fox.fox_pick_up(DummyWear {}, 101, stack_item("minecraft:iron_helmet", 1), mut sounds)
+    var saw_equip = false
+    for s in fox.living.shown {
+        if let Shown.GameEvent((ev, _, _, _, _)) = s {
+            if ev == "minecraft:equip" {
+                saw_equip = true
+            }
+        }
+    }
+    assert(saw_equip, "fox_pick_up of equippable item must post minecraft:equip")
+
+    // Fix 5: Warden watched_uuids() includes allay_listener.selector.chosen source and owner.
+    var warden = Mob.made(lf, mf, WARDEN, 0u32, 20, 5678i64, 0.0, 0.0, 0.0)
+    let src_u = (111i64, 222i64)
+    let own_u = (333i64, 444i64)
+    warden.allay_listener.selector.add(Vibration { event: String("minecraft:projectile_land"), distance: 1.0f32, x: 0.5, y: 2.0, z: 0.5, source: some(src_u), owner: some(own_u) }, 10i64)
+    let watched = warden.watched_uuids()
+    assert(watched.contains(src_u), "warden watched_uuids must include selector.chosen source UUID")
+    assert(watched.contains(own_u), "warden watched_uuids must include selector.chosen owner UUID")
+
+    // Fix 6: Anger conversion_delay is drawn uniformly in 0..=2 on construction and NBT load.
+    var seen_0 = false
+    var seen_1 = false
+    var seen_2 = false
+    for s in 0..40 {
+        var rng = LegacyRandom.new(i64(s) * 10007i64 + 13i64)
+        let a = Anger.with_random(mut rng)
+        assert(a.conversion_delay >= 0 and a.conversion_delay <= 2, "conversion_delay out of range: {a.conversion_delay}")
+        if a.conversion_delay == 0 { seen_0 = true }
+        if a.conversion_delay == 1 { seen_1 = true }
+        if a.conversion_delay == 2 { seen_2 = true }
+    }
+    assert(seen_0 and seen_1 and seen_2, "Anger.with_random must produce all values 0, 1, and 2")
+
+    var w_0 = false
+    var w_1 = false
+    var w_2 = false
+    for id in 1..40 {
+        let w = Mob.made(lf, mf, WARDEN, 0u32, id, i64(id) * 7919i64, 0.0, 0.0, 0.0)
+        let d = w.warden_anger.conversion_delay
+        assert(d >= 0 and d <= 2, "Warden initial conversion_delay out of range: {d}")
+        if d == 0 { w_0 = true }
+        if d == 1 { w_1 = true }
+        if d == 2 { w_2 = true }
+    }
+    assert(w_0 and w_1 and w_2, "Mob.made(WARDEN) must draw conversion_delay across 0, 1, and 2")
+
+    // Verify tick_kept timing for conversion_delay 0, 1, and 2.
+    let sus_u = (555i64, 666i64)
+    for start_delay in [0, 1, 2] {
+        var ang = Anger { conversion_delay: start_delay }
+        ang.by_uuid.put(sus_u, 50)
+        var found = List<Suspect>()
+        found.push(Suspect { id: 99, uuid: sus_u, player: true, anger: 0 })
+        ang.tick_kept(found.copy())
+        if start_delay <= 1 {
+            assert(ang.suspects.len() == 1 and ang.by_uuid.is_empty(), "conversion_delay {start_delay} must convert on first anger tick")
+            assert(ang.conversion_delay == 2, "conversion_delay must reset to 2 after conversion")
+        } else {
+            assert(ang.suspects.is_empty() and ang.by_uuid.contains(sus_u), "conversion_delay 2 must wait until second anger tick")
+            ang.tick_kept(found)
+            assert(ang.suspects.len() == 1 and ang.by_uuid.is_empty(), "conversion_delay 2 must convert on second anger tick")
+            assert(ang.conversion_delay == 2, "conversion_delay must reset to 2 after conversion")
+        }
+    }
+
+    // Verify load_onto redraws conversion_delay across loads.
+    var load_warden = Mob.made(lf, mf, WARDEN, 0u32, 50, 9999i64, 0.0, 0.0, 0.0)
+    var l_0 = false
+    var l_1 = false
+    var l_2 = false
+    let empty_nbt = JavaHashMap<String, Tag>()
+    var lines = List<Entry>()
+    for _ in 0..40 {
+        _ = load_warden.load_onto(lf, empty_nbt.copy(), mut lines)
+        let d = load_warden.warden_anger.conversion_delay
+        assert(d >= 0 and d <= 2, "Warden reload conversion_delay out of range: {d}")
+        if d == 0 { l_0 = true }
+        if d == 1 { l_1 = true }
+        if d == 2 { l_2 = true }
+    }
+    assert(l_0 and l_1 and l_2, "Warden load_onto must redraw conversion_delay across 0, 1, and 2")
+}
+
+fn run_integration(v: Vanilla) {
+    let dir = "{TEST_DIR}/run"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    let alice_id = h.clients[alice].entity_id
+    assert(alice_id >= 0, "Alice did not receive login entity_id")
+
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule natural_health_regeneration false"))
+    _ = h.console(String("gamerule random_tick_speed 0"))
+    _ = h.console(String("time set day"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+
+    // 1. Allay inventory items are thrown into the world when taking its held item back.
+    h.clients[alice].clear_logs()
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("summon minecraft:allay 0.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"a1440\"],equipment:\{mainhand:\{id:\"minecraft:emerald\",count:1\}\},Inventory:[\{id:\"minecraft:diamond\",count:3\}]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "allay add_entity missing")
+    let allay_id = h.clients[alice].added_entities[0]
+    h.clients[alice].clear_logs()
+    h.send(alice, make_packet(ServerboundInteract { entity_id: allay_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    let thrown_item = h.console(String("data get entity @e[type=minecraft:item,limit=1] Item"))
+    assert(thrown_item.contains("diamond") and thrown_item.contains("3"), "allay inventory diamond was destroyed instead of thrown: {thrown_item}")
+    let allay_inv = h.console(String("data get entity @e[tag=a1440,limit=1] Inventory"))
+    assert(allay_inv.contains("[]"), "allay inventory should be empty after take-back: {allay_inv}")
+    let alice_inv = h.console(String("data get entity Alice Inventory"))
+    assert(alice_inv.contains("emerald"), "Alice should receive the allay's held emerald: {alice_inv}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("clear Alice"))
+    h.tick()
+
+    // 2. Fox MAINHAND equip/unequip game events (fox_pick_up, fox_pick_berries, and fox_eats with remainder).
+    // Power 4: redstone block at (10, -60, -13), 12 wire blocks -12..-1 -> strength 4 at -1; facing=south listens on north (-1).
+    _ = h.console(String("time set midnight"))
+    _ = h.console(String("setblock 10 -60 -13 minecraft:redstone_block"))
+    _ = h.console(String("fill 10 -60 -12 10 -60 -1 minecraft:redstone_wire"))
+    _ = h.console(String("setblock 10 -60 0 minecraft:calibrated_sculk_sensor[facing=south]"))
+    _ = h.console(String("tp Alice 10.5 -60 12.5 180 0"))
+    h.ack_tp(alice)
+    for _ in 0..5 {
+        h.tick()
+    }
+    // 2a. Fox picks up apple -> UNEQUIP (freq 4).
+    _ = h.console(String("summon minecraft:fox 10.5 -60 3.5 \{PersistenceRequired:1b,CanPickUpLoot:1b,Tags:[\"f1440\"]\}"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    _ = h.console(String("summon minecraft:item 10.5 -60 3.5 \{Item:\{id:\"minecraft:apple\",count:1\}\}"))
+    for _ in 0..10 {
+        h.tick()
+    }
+    let fox_picked = h.console(String("data get entity @e[tag=f1440,limit=1] equipment.mainhand"))
+    assert(fox_picked.contains("apple"), "fox should hold picked-up apple: {fox_picked}")
+    let sensor_pickup = h.console(String("data get block 10 -60 0 last_vibration_frequency"))
+    assert(sensor_pickup.contains("4"), "calibrated sculk sensor (freq 4) should hear fox_pick_up UNEQUIP: {sensor_pickup}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 10 -60 0 minecraft:air"))
+    for _ in 0..3 {
+        h.tick()
+    }
+
+    // 2b. Fox picks sweet berries from bush into empty mouth -> UNEQUIP (freq 4).
+    _ = h.console(String("setblock 10 -60 0 minecraft:calibrated_sculk_sensor[facing=south]"))
+    _ = h.console(String("setblock 10 -61 3 minecraft:grass_block"))
+    _ = h.console(String("setblock 10 -60 3 minecraft:sweet_berry_bush[age=3]"))
+    _ = h.console(String("fill 9 -60 2 11 -60 4 minecraft:stone_bricks hollow"))
+    _ = h.console(String("setblock 10 -60 3 minecraft:sweet_berry_bush[age=3]"))
+    _ = h.console(String("summon minecraft:fox 10.5 -60 3.5 \{PersistenceRequired:1b,Tags:[\"fb1440\"]\}"))
+    var berry_heard = false
+    for _ in 0..120 {
+        h.tick()
+        let f_freq = h.console(String("data get block 10 -60 0 last_vibration_frequency"))
+        if f_freq.contains("4") {
+            berry_heard = true
+            break
+        }
+    }
+    assert(berry_heard, "calibrated sculk sensor (freq 4) should hear fox_pick_berries UNEQUIP")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 9 -60 2 11 -60 4 minecraft:air"))
+    _ = h.console(String("setblock 10 -60 0 minecraft:air"))
+    h.tick()
+
+    // 2c. Fox eats honey_bottle (with use_remainder glass_bottle) -> UNEQUIP (freq 4).
+    _ = h.console(String("time set midnight"))
+    _ = h.console(String("setblock 10 -60 0 minecraft:calibrated_sculk_sensor[facing=south]"))
+    _ = h.console(String("fill 9 -60 2 11 -59 4 minecraft:stone_bricks"))
+    _ = h.console(String("fill 10 -60 3 10 -59 3 minecraft:air"))
+    _ = h.console(String("summon minecraft:fox 10.5 -60 3.5 \{PersistenceRequired:1b,Tags:[\"fe1440\"],equipment:\{mainhand:\{id:\"minecraft:honey_bottle\",count:1\}\}\}"))
+    for _ in 0..615 {
+        h.tick()
+    }
+    let fox_mouth = h.console(String("data get entity @e[tag=fe1440,limit=1] equipment.mainhand"))
+    assert(fox_mouth.contains("glass_bottle"), "fox should hold glass_bottle after drinking honey_bottle: {fox_mouth}")
+    let eat_freq = h.console(String("data get block 10 -60 0 last_vibration_frequency"))
+    assert(eat_freq.contains("4"), "calibrated sculk sensor (freq 4) should hear fox_eats remainder UNEQUIP: {eat_freq}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 9 -60 2 11 -59 4 minecraft:air"))
+    _ = h.console(String("fill 10 -60 -13 10 -60 0 minecraft:air"))
+    _ = h.console(String("time set day"))
+    h.tick()
+
+    // 3. ShowTradesToPlayer deferred offer generation does not clear MAINHAND before offers_made equips.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 90 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("fill -4 -60 -1 -2 -60 1 minecraft:oak_fence"))
+    _ = h.console(String("setblock -3 -60 0 minecraft:air"))
+    // Calibrated sculk sensor tuned to freq 4 (UNEQUIP) at (-3, -60, 6): 12 wire blocks -15..-4 -> power 4.
+    _ = h.console(String("setblock -16 -60 6 minecraft:redstone_block"))
+    _ = h.console(String("fill -15 -60 6 -4 -60 6 minecraft:redstone_wire"))
+    _ = h.console(String("setblock -3 -60 6 minecraft:calibrated_sculk_sensor[facing=east]"))
+    for _ in 0..4 {
+        h.tick()
+    }
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:emerald 8"))
+    h.clients[alice].clear_logs()
+    // Leatherworker novice sells leather armor (equippable -> freq 5 EQUIP, NOT freq 4 UNEQUIP) for emeralds!
+    // Without Offers NBT, holding bone_meal: if show_rest ran clear_held_item before offers_made,
+    // clearing bone_meal to air emits spurious UNEQUIP (freq 4) and an extra set_equipment packet.
+    _ = h.console(String("summon minecraft:villager -2.5 -60 0.5 \{VillagerData:\{profession:\"minecraft:leatherworker\",level:1,type:\"minecraft:plains\"\},Xp:1,PersistenceRequired:1b,Tags:[\"v1440\"],equipment:\{mainhand:\{id:\"minecraft:bone_meal\",count:1\}\}\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "villager add_entity missing")
+    let villager_id = h.clients[alice].added_entities[0]
+    h.clients[alice].clear_logs()
+    for _ in 0..45 {
+        h.tick()
+    }
+    let v_hand = h.console(String("data get entity @e[tag=v1440,limit=1] equipment.mainhand"))
+    assert(v_hand.contains("leather_"), "leatherworker should display leather armor for emerald: {v_hand}")
+    let v_sensor = h.console(String("data get block -3 -60 6 last_vibration_frequency"))
+    assert(v_sensor.contains("0"), "deferred ShowTradesToPlayer must not emit spurious UNEQUIP (freq 4): {v_sensor}")
+    var v_eq_count = 0
+    for eid in h.clients[alice].equipment_packets {
+        if eid == villager_id {
+            v_eq_count += 1
+        }
+    }
+    assert(v_eq_count == 1, "expected exactly 1 set_equipment packet for bone_meal -> leather armor, got {v_eq_count}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill -16 -60 6 -3 -60 6 minecraft:air"))
+    _ = h.console(String("fill -4 -60 -1 -2 -60 1 minecraft:air"))
+    _ = h.console(String("clear Alice"))
+    h.tick()
+
+    // 4. AbstractVillager.die calls stopTrading() immediately so a dying WanderingTrader with
+    //    DespawnDelay:1 decrements and discards on the death tick.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    h.clients[alice].clear_logs()
+    // Summon with DespawnDelay:2 so after 1 tick (before interaction) DespawnDelay is 1.
+    _ = h.console(String("summon minecraft:wandering_trader 0.5 -60 2.5 \{PersistenceRequired:1b,DespawnDelay:2,Tags:[\"wt1440\"]\}"))
+    h.tick()
+    assert(h.clients[alice].added_entities.len() >= 1, "wandering_trader add_entity missing")
+    let wt_id = h.clients[alice].added_entities[0]
+    // Open trade menu with the wandering trader so self.trading is set (freezing DespawnDelay at 1).
+    h.send(alice, make_packet(ServerboundInteract { entity_id: wt_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    h.tick()
+    h.tick()
+    let wt_alive = h.console(String("execute if entity @e[tag=wt1440]"))
+    assert(wt_alive.contains("passed"), "wandering_trader should stay alive while trading despite DespawnDelay:1: {wt_alive}")
+    let wt_delay = h.console(String("data get entity @e[tag=wt1440,limit=1] DespawnDelay"))
+    assert(wt_delay.contains("1"), "wandering_trader DespawnDelay should remain 1 while trading: {wt_delay}")
+    // Kill the wandering trader while trading; stopTrading() clears self.trading on death so
+    // maybeDespawn decrements DespawnDelay 1 -> 0 and discards it on the very next tick!
+    _ = h.console(String("damage @e[tag=wt1440,limit=1] 100 minecraft:generic"))
+    h.tick()
+    let wt_after = h.console(String("execute if entity @e[tag=wt1440]"))
+    assert(not wt_after.contains("passed"), "wandering_trader with DespawnDelay:1 must discard immediately after stopTrading() on death: {wt_after}")
+    h.tick()
+
+    // 5. Warden watched_uuids() includes selector.chosen so projectile-owner resolution succeeds for
+    //    a non-player shooter > 24 blocks away on same-tick vibrations (distance < 2.0).
+    _ = h.console(String("gamemode creative Alice"))
+    _ = h.console(String("tp Alice 0.5 -60 10.5 180 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("setblock 0 -58 0 minecraft:stone"))
+    _ = h.console(String("summon minecraft:warden 0.5 -60 0.5 \{PersistenceRequired:1b,Tags:[\"w1440\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:6000L\}\}\}\}"))
+    // Skeleton 26 blocks east (> 24 follow_range, < 30 projectile anger range).
+    _ = h.console(String("summon minecraft:skeleton 26.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"sk1440\"],UUID:[I;201,202,203,204]\}"))
+    h.tick()
+    // Arrow owned by skeleton falls directly onto (0, -58, 0) within < 2.0 blocks of Warden eyes (y = -57.38).
+    _ = h.console(String("summon minecraft:arrow 0.5 -56.9 0.5 \{Motion:[0.0d,-0.5d,0.0d],Owner:[I;201,202,203,204]\}"))
+    for _ in 0..3 {
+        h.tick()
+    }
+    let w_anger = h.console(String("data get entity @e[tag=w1440,limit=1] anger"))
+    assert(w_anger.contains("201") and w_anger.contains("anger: 10"), "warden must resolve distant skeleton owner (>24 blocks) on same-tick vibration: {w_anger}")
+    let w_mem = h.console(String("data get entity @e[tag=w1440,limit=1] Brain.memories"))
+    assert(w_mem.contains("recent_projectile"), "warden must set minecraft:recent_projectile for distant skeleton owner: {w_mem}")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    test_unit_fixes(v)
+    run_integration(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}
