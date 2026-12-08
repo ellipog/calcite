@@ -93797,8 +93797,9 @@ impl Network {
     // `player.fishing`, the hook it holds, in a level or gone from it, `fishing_hook`, is reeled
     // in, `retrieve`, the rod
     // worn by what that gives, `hurtAndBreak`; the retrieve sound heard where they are, of the
-    // neutral source at full volume, its pitch drawn from the level's random; then, the rod worn,
-    // all they carry sent them, `useItem`'s `sendAllDataToRemote`. Else the cast's
+    // neutral source at full volume, its pitch drawn from the level's random; then, where the
+    // rod's count or damage changed, all they carry sent them, `useItem`'s `sendAllDataToRemote`
+    // (CAL-1369). Else the cast's
     // sound, at half volume, its pitch drawn so; their hook cast, `spawnProjectile`, with the
     // rod's lure in ticks, `getFishingTimeReduction`, and luck, `getFishingLuckBonus`; what the
     // rod's enchantments do as it's spawned, `onProjectileSpawned`, `projectile_spawned_by`
@@ -93809,6 +93810,9 @@ impl Network {
         self.settle_hooks(mut con)
         if let (hd, hook) = self.fishing_hook(mut con) {
             let wear = self.retrieve(mut con, hd, hook, held.copy())
+            // What the hand held before the rod's worn, as `useItem` counts it and reads its
+            // damage, to tell whether either changed (CAL-1369).
+            let before = held_in(con, hand)
             if wear > 0 {
                 self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
             }
@@ -93824,11 +93828,12 @@ impl Network {
                 }
             }
             self.send_level_events_with(d, mut con)
-            // The rod's damage changed, all they carry sent them, `useItem`'s
-            // `sendAllDataToRemote`.
             // `ItemStack.use`'s, its remainder where it broke (CAL-495).
             self.after_use(mut con, hand, held)
-            if wear > 0 {
+            // Where the rod's count or damage changed, all they carry sent them, `useItem`'s
+            // `sendAllDataToRemote`; not where its wear came to nothing, with infinite materials
+            // or by unbreaking (CAL-1369).
+            if held_in(con, hand) != before {
                 self.send_inventory(mut con)
             }
             self.use_swung = true
@@ -94088,22 +94093,42 @@ impl Network {
         var caught = List<Tag>()
         if o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
             if let h = p.hooked {
-                // What it hooked pulled a tenth of the way to its owner where its level moves it,
-                // `pullEntity`; their `FISHING_ROD_HOOKED`, a hooked item's stack what its `item`
-                // asks of; its entity event 31, which pulls it on the clients of those who see
-                // it, none for one gone; 3 wear for an item, else 5.
+                // What it hooked pulled a tenth of the way to its owner where it can simulate its
+                // movement here, `pullEntity`: where its level moves it, or a player, as a
+                // `ServerPlayer`'s `AUTHORITATIVE_SIDE_AND_SERVER` simulates theirs, their motion
+                // and none of it sent (CAL-1369); their `FISHING_ROD_HOOKED`, a hooked item's stack
+                // what its `item` asks of; its entity event 31, which pulls it on the clients of
+                // those who see it, none for one gone; 3 wear for an item, else 5. An item gone
+                // since the hook's tick, picked up, taken by a hopper or merged, is still one, its
+                // stack as it went, `items_gone`, as vanilla's `hookedIn` holds the removed item
+                // till the hook's next tick lets go of it (CAL-1369).
                 var held_es = self.take_entities(d)
-                let item = held_es.list.is_item(h)
+                var item = held_es.list.is_item(h)
                 var stacks = List<Tag>()
                 if item {
                     if let e = held_es.list.lend(h) {
                         stacks.push(e.stack.copy())
                         held_es.list.give_back(e)
                     }
+                } else if held_es.list.items_gone.contains(h) {
+                    item = true
+                    if let s = held_es.list.items_gone[h].copy() {
+                        stacks.push(s)
+                    }
                 }
-                held_es.list.pull_entity(h, (o.x - p.body.x) * 0.1, (o.y - p.body.y) * 0.1, (o.z - p.body.z) * 0.1)
+                let (px, py, pz) = ((o.x - p.body.x) * 0.1, (o.y - p.body.y) * 0.1, (o.z - p.body.z) * 0.1)
+                held_es.list.pull_entity(h, px, py, pz)
                 let seen = if live and held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
+                if h == con.player.entity_id {
+                    hook_pulls(mut con, px, py, pz)
+                } else if let s = self.slot_of_entity(h) {
+                    if let held = self.connections[s].take() {
+                        var c = held
+                        hook_pulls(mut c, px, py, pz)
+                        self.connections[s] = some(c)
+                    }
+                }
                 // What it hooked, whatever it is, an item, an armor stand or a boat among them,
                 // else the hook, `getHookedIn() ?? hook` (CAL-755).
                 let bobber = bobber_looted(p)
@@ -101196,6 +101221,15 @@ fn beacon_of(con: Connection, team_color: i32?) -> Beacon {
     let transmit = con.player.attributes.value(attribute_id(String("waypoint_transmit_range")) ?? 0)
     let receive = con.player.attributes.value(attribute_id(String("waypoint_receive_range")) ?? 0)
     return Beacon { id: con.player.entity_id, uuid: uuid, x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view, spectator: con.player.mode == GameType.Spectator, first_tick: not con.player.based, transmit: transmit, receive: receive, style: style, color: color }
+}
+
+// `FishingHook.pullEntity` of the player `con` by x, y, z, `setDeltaMovement`, their motion on
+// the server, which a player simulates there, `AUTHORITATIVE_SIDE_AND_SERVER`, none of it sent,
+// as it marks no hurt (CAL-1369).
+fn hook_pulls(con: mut Connection, x: f64, y: f64, z: f64) {
+    con.player.vx = con.player.vx + x
+    con.player.vy = con.player.vy + y
+    con.player.vz = con.player.vz + z
 }
 
 // `Entity.push` of the player by `xa` and `za` across and `ya` up (CAL-174, CAL-159): their motion
