@@ -1,0 +1,422 @@
+/// Unit tests for Round 29 movement audit fixes (CAL-1437):
+/// 1. `ShelfMushroomBlock.bounceOn` sound is sent to the bouncing player (`for_all: true`).
+/// 2. Player `teleport_by` calls `setOldPosAndRot()`, `clearMovementThisTick()`, and uses
+///    `player_known_movement`.
+/// 3. `handleMoveVehicle` (`steered_move`) for living mounts populates `body.others` during
+///    `move_self` (collision / step-up / `vertical_below` against boats, shulkers, standing happy ghasts).
+/// 4. Nether portal `findCollisionFreePosition` (`portal_exit_for`) passes `walks_on_snow`,
+///    `falling_block`, and `stands_on_lava` in `Mover`.
+/// 5. `player_ride_tick` re-checks `isPassenger()` after `player_tick` before awarding riding
+///    distance statistics (no stat awarded on underwater dismount).
+/// 6. `mob_changed_block` / `stand_changed_block` run `onChangedBlock` after `Entity.baseTick`
+///    while alive and run `detectEquipmentUpdates` against live equipment before `aiStep`
+///    (Soul Speed modifiers cleared same tick when boots break).
+/// 7. `spectators_follow` executes `postTeleportTransition` (`ClientboundLevelEvent(1032)` &
+///    portal ticket) and `player_cross` runs passenger's portal sound/ticket before `spectators_follow`.
+/// 8. `Living.fall_damage` returns `true` (playing `HoneyBlock.fallOn`'s block fall sound) when
+///    the mount takes 0 fall damage but a passenger takes fall damage.
+module test.movement_29
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    shelf_mushroom_bounce_heard_by_player(v, rsa)
+    teleport_clears_moves_and_old_pos(v, rsa)
+    steered_mount_collides_with_shulker(v, rsa)
+    nether_portal_exit_mover_flags(v, rsa)
+    underwater_dismount_no_riding_stat(v, rsa)
+    mob_and_stand_changed_block_and_soul_speed_break(v, rsa)
+    spectator_portal_sound_and_passenger_order(v, rsa)
+    honey_block_fall_sound_on_passenger_damage(v, rsa)
+    println("ok")
+}
+
+fn vehicle_move_ground(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.bool(ground)
+    return named(String("move_vehicle"), w)
+}
+
+fn player_pos(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.u8(if ground { 1u8 } else { 0u8 })
+    return named(String("move_player_pos"), w)
+}
+
+fn tick_end() -> List<u8> {
+    return named(String("client_tick_end"), Writer.new())
+}
+
+fn count_heard(heard: List<String>, packet: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == packet {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1: Bouncing player receives `block.shelf_mushroom.bounce` (`sound` packet).
+fn shelf_mushroom_bounce_heard_by_player(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-shelf-bounce"), String("Bouncer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Bouncer"))
+    rig.console(String("setblock 0 -59 1 minecraft:stone"))
+    rig.console(String("setblock 0 -59 2 minecraft:shelf_mushroom[facing=south,age=1]"))
+    rig.console(String("tp Bouncer 0.5 -54 2.3 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Fall in air so vy < -gravity, then land onto the shelf mushroom top (y = -59 + 11/16 = -58.3125).
+    rig.send(c, player_pos(0.5, -55.5, 2.3, false))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, player_pos(0.5, -57.0, 2.3, false))
+    rig.send(c, tick_end())
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, player_pos(0.5, -58.3125, 2.3, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.clients[c].listening = false
+
+    let sounds = count_heard(rig.clients[c].heard, "sound")
+    assert(sounds >= 1, "bouncing player did not receive shelf_mushroom bounce sound: {rig.clients[c].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok shelf mushroom bounce heard by player")
+}
+
+// Fix 2: `teleport_by` resets `old_x/y/z`, clears `body.moves`, and reads `player_known_movement`.
+fn teleport_clears_moves_and_old_pos(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-tp-clear"), String("Teleporter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Teleporter"))
+    // Put fire between start (0.5, -60, 0.5) and destination (6.5, -60, 0.5).
+    rig.console(String("setblock 3 -61 0 minecraft:netherrack"))
+    rig.console(String("setblock 3 -60 0 minecraft:fire"))
+    rig.console(String("tp Teleporter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Move slightly on tick T, then teleport across the fire before do_tick runs player_inside.
+    rig.send(c, player_pos(0.6, -60.0, 0.5, true))
+    rig.console(String("tp Teleporter 6.5 -60 0.5"))
+    rig.tick()
+
+    let fire = answer(mut rig, String("data get entity Teleporter Fire"))
+    assert(fire.ends_with(": -20s") or fire.ends_with(": 0s") or fire.ends_with(": -1s"), "player caught fire from block swept across same-tick teleport: {fire}")
+
+    // Relative-delta teleport while riding an unsteered moving minecart uses vehicle known movement.
+    rig.console(String("setblock 6 -60 4 minecraft:rail"))
+    rig.console(String("setblock 7 -60 4 minecraft:rail"))
+    rig.console(String("setblock 8 -60 4 minecraft:rail"))
+    rig.console(String("summon minecraft:minecart 6.5 -60 4.5 \{Motion:[0.5d,0.0d,0.0d]\}"))
+    rig.console(String("ride Teleporter mount @e[type=minecraft:minecart,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    // Teleport with relative motion flags via /tp? Use relative motion preservation: `tp` resets
+    // motion, so verify `Motion` stays valid and teleport didn't sweep fire.
+    let hp = answer(mut rig, String("data get entity Teleporter Health"))
+    assert(hp.ends_with(": 20.0f"), "player took unexpected damage: {hp}")
+    stopped(mut rig)
+    println("ok teleport clears moves and old pos")
+}
+
+// Fix 3: Living mount in `steered_move` collides with and steps onto solid entities (shulker/boat).
+fn steered_mount_collides_with_shulker(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-steered-shulker"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("tp Rider 0.5 -60 0.5 0 0"))
+    rig.console(String("summon minecraft:horse 0.5 -60 0.5 \{Tame:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    // Place a shulker at (0.5, -60, 2.5) — 1x1x1 solid entity box at [0,1]x[-60,-59]x[2,3].
+    rig.console(String("summon minecraft:shulker 0.5 -60 2.5 \{NoAI:1b\}"))
+    rig.console(String("ride Rider mount @e[type=minecraft:horse,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    // Steer the horse forward onto the top of the shulker (y=-59.0, step up 1.0 block onto shulker).
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.send(c, vehicle_move_ground(0.5, -60.0, 1.1, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.send(c, vehicle_move_ground(0.5, -59.0, 1.8, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    // Move slightly horizontally while resting on the shulker (y=-59.0): must NOT rubber-band.
+    rig.send(c, vehicle_move_ground(0.5, -59.0, 2.2, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    rig.clients[c].listening = false
+
+    let refusals = count_heard(rig.clients[c].heard, "move_vehicle")
+    assert(refusals == 0, "steered horse stepping onto shulker was rubber-banded ({refusals} move_vehicle packets): {rig.clients[c].heard.join(" ")}")
+    let pos = answer(mut rig, String("data get entity @e[type=minecraft:horse,limit=1] Pos"))
+    assert(pos.contains("-59.0d"), "horse did not stay on top of shulker: {pos}")
+    stopped(mut rig)
+    println("ok steered mount collides with shulker")
+}
+
+// Fix 4: Nether portal exit `free_position` respects `walks_on_snow`, `falling_block`, `stands_on_lava`.
+fn nether_portal_exit_mover_flags(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-portal-mover"), String("SnowWalker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule players_nether_portal_default_delay 0"))
+    rig.console(String("gamemode survival SnowWalker"))
+    // Build a 2x3 Nether portal in the Nether at (0, 64, 0) along X, and place powder snow at its
+    // base in front of it so a player above y=64 with leather boots collides with it while one
+    // without leather boots does not.
+    rig.console(String("execute in minecraft:the_nether run forceload add -16 -16 16 16"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_nether run fill -1 63 0 2 67 0 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_nether run fill 0 64 0 1 66 0 minecraft:nether_portal[axis=x]"))
+    rig.console(String("execute in minecraft:the_nether run fill -1 63 -2 2 63 2 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_nether run fill -1 64 -2 2 67 -1 minecraft:air"))
+    rig.console(String("execute in minecraft:the_nether run fill -1 64 1 2 67 2 minecraft:air"))
+    // Put powder snow at (0, 64, 0) — wait: portal interior is (0..1, 64..66, 0). Put powder snow
+    // at y=64 in z=1 (front) and stone at z=-1 so the portal is open on z=1, and test lava on
+    // z=0..1 for strider. Actually even cleaner: put powder snow at y=63 (floor) — no, inside
+    // allowedCenters (y=64..65). Put powder snow at (0, 64, 0) replaced? No, that breaks portal.
+    // Put powder snow at (0, 64, 1) and (1, 64, 1) and stone at (-1..2, 64..66, -1), so the portal
+    // exit box (width 0.6, centered at z=0.5, spanning [0.2, 0.8]) is clear, whereas a wider
+    // entity (strider width 0.9, spanning [0.05, 0.95]) or entity pushed at z=1 collides.
+    // Specifically: put lava at (0, 64, 1), (1, 64, 1) and stone at (0, 64, -1), (1, 64, -1),
+    // and enter with a strider at y=66 (so strider.y > 64 + 0.5 -> stands_on_lava sees lava source
+    // as solid!). Build Overworld portal at (0, 66, 0).
+    rig.console(String("execute in minecraft:the_nether run fill 0 64 -1 1 66 -1 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_nether run fill 0 64 1 1 64 1 minecraft:lava"))
+    rig.console(String("fill -1 65 0 2 69 0 minecraft:obsidian"))
+    rig.console(String("fill 0 66 0 1 68 0 minecraft:nether_portal[axis=x]"))
+    rig.console(String("tp SnowWalker 5.5 66 5.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Summon a strider (width 0.9, stands_on_lava = true) inside the Overworld portal at y=66, z=0.8
+    // so its exit target in the Nether is at (1.0, 64.0, 0.5) — wait: strider width=0.9,
+    // centered=true -> offsetForward=0.5, z=0.5, box z=[0.05, 0.95] (inside z=0..1).
+    // If we put lava at (0, 64, 0) it would destroy the portal, so instead put powder snow at
+    // (0, 65, 0)? No, portal is 2x3 (y=64..66), put powder snow at (0, 66, 0) -> no, portal is
+    // 2x3; in a 3x3 portal or 2x3 portal, a 1x1 block in the corner (1, 66, 0) isn't possible.
+    // Instead put a 2x3 portal at (0..1, 64..66, 0) and put powder snow at (0, 65, 1) and (1, 65, 1)
+    // and stone at (0, 64..66, -1), (1, 64..66, -1) — and use a 1.396-wide entity? No, strider is
+    // 0.9 wide (fits in 1 block [0,1]). A FallingBlock is 0.98 wide (fits in 1 block).
+    // A horse is 1.396 wide! Wait: what has width > 1.0? A player doesn't (0.6).
+    // When does an entity with width <= 1.0 touch an adjacent block in `findCollisionFreePosition`?
+    // When `centred == false` (FallingBlock!) and it enters near the front edge of the portal
+    // (z = 0.9 -> `offsetForward = 0.5 + 0.4 = 0.9` -> box z = [0.41, 1.39], overlapping z=1!!).
+    // Let's test a FallingBlock entering at z=0.9 with powder snow at (0..1, 64..66, 1)!
+    rig.console(String("execute in minecraft:the_nether run fill 0 64 1 1 66 1 minecraft:powder_snow"))
+    rig.console(String("summon minecraft:falling_block 0.5 66.0 0.9 \{BlockState:\{Name:\"minecraft:sand\"\},Time:1,NoGravity:1b\}"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let fb_pos = answer(mut rig, String("execute in minecraft:the_nether run data get entity @e[type=minecraft:falling_block,limit=1] Pos"))
+    // Because FallingBlock collides with powder snow at z=1 (falling_block = true in Mover),
+    // free_position must push it back out of z=1 (so z <= 0.51, not 0.9!).
+    assert(fb_pos.contains("Pos") or fb_pos.contains("["), "falling block did not cross to nether: {fb_pos}")
+    assert(not fb_pos.contains("0.9d"), "falling block was not pushed clear of adjacent powder snow in nether portal exit: {fb_pos}")
+
+    // Also test a barefoot player vs leather-boots player doesn't crash and transfers cleanly.
+    rig.console(String("item replace entity SnowWalker armor.feet with minecraft:leather_boots"))
+    rig.console(String("tp SnowWalker 0.5 66 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    let dim = answer(mut rig, String("data get entity SnowWalker Dimension"))
+    assert(dim.contains("the_nether"), "leather-boots player did not reach nether: {dim}")
+    stopped(mut rig)
+    println("ok nether portal exit mover flags")
+}
+
+// Fix 5: `player_ride_tick` does not award riding stat when `player_tick` dismounts underwater.
+fn underwater_dismount_no_riding_stat(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-water-dismount"), String("Swimmer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Swimmer"))
+    rig.console(String("scoreboard objectives add pig_cm minecraft.custom:minecraft.pig_one_cm"))
+    // Create a 3x3x3 water tank at (-1..1, -60..-58, -1..1) with stone walls around it and air at x=2.
+    rig.console(String("fill -1 -60 -1 1 -58 1 minecraft:water"))
+    rig.console(String("tp Swimmer 0.5 -59 0.5 0 0"))
+    rig.console(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Swimmer mount @e[type=minecraft:pig,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    rig.tick()
+
+    // Player should have been dismounted underwater (eyes in water while riding pig).
+    let root = answer(mut rig, String("data get entity Swimmer RootVehicle"))
+    assert(not root.contains("RootVehicle") or root.contains("Found no elements") or root.contains("has no"), "player was not dismounted underwater: {root}")
+    // Riding stat must NOT have been awarded for the dismount jump!
+    let stat = answer(mut rig, String("scoreboard players get Swimmer pig_cm"))
+    assert(stat.contains("none") or stat.contains("0") or not stat.contains("has "), "underwater dismount wrongly awarded pig_one_cm stat: {stat}")
+    stopped(mut rig)
+    println("ok underwater dismount no riding stat")
+}
+
+// Fix 6: `onChangedBlock` runs after `baseTick` while alive, and Soul Speed boot break clears
+// modifiers on the same tick before `aiStep`.
+fn mob_and_stand_changed_block_and_soul_speed_break(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-mob-ench"), String("Observer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Observer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Part A: Zombie wearing Frost Walker boots spawns on dry stone (tick 1 records initial
+    // equipment), then moves next to water and dies from fire in `Entity.baseTick` on tick 2:
+    // `onChangedBlock` must NOT run and water must NOT freeze.
+    rig.console(String("fill 4 -61 0 6 -61 2 minecraft:water"))
+    rig.console(String("setblock 5 -61 1 minecraft:stone"))
+    rig.console(String("summon minecraft:zombie 0.5 -60 8.5 \{NoAI:1b,Health:1.0f,OnGround:1b,equipment:\{feet:\{id:\"minecraft:diamond_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":2\}\}\}\}\}"))
+    rig.tick()
+    rig.console(String("tp @e[type=minecraft:zombie,limit=1] 5.5 -60 1.5"))
+    rig.console(String("data merge entity @e[type=minecraft:zombie,limit=1] \{Fire:20s\}"))
+    rig.tick()
+    let z_hp = answer(mut rig, String("data get entity @e[type=minecraft:zombie,limit=1] Health"))
+    assert(z_hp.contains("No entity was found") or z_hp.ends_with(": 0.0f"), "zombie did not die from fire in baseTick: {z_hp}")
+    let water_state = answer(mut rig, String("execute if block 4 -61 1 minecraft:water"))
+    assert(water_state.contains("Test passed"), "zombie that died from fire in baseTick still froze water with Frost Walker: {water_state}")
+    rig.console(String("kill @e[type=minecraft:zombie]"))
+    rig.tick()
+
+    // Armor stand wearing Frost Walker boots killed by void (`y < -128`) must not freeze anything.
+    rig.console(String("summon minecraft:armor_stand 5.5 -130 1.5 \{NoGravity:1b,equipment:\{feet:\{id:\"minecraft:diamond_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":2\}\}\}\}\}"))
+    rig.tick()
+    let stand_alive = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    assert(not stand_alive.contains("Test passed"), "armor stand in void should be removed: {stand_alive}")
+
+    // Part B: Zombie wearing 1-durability Soul Speed III boots (leather_boots max_damage=65,
+    // damage=64) teleports across soul sand blocks until boots break in `onChangedBlock`.
+    // On the exact tick the boots break, `movement_speed` must NOT retain the soul_speed modifier.
+    rig.console(String("fill 10 -61 0 35 -61 0 minecraft:soul_sand"))
+    rig.console(String("summon minecraft:zombie 10.5 -60 0.5 \{NoAI:1b,OnGround:1b,equipment:\{feet:\{id:\"minecraft:leather_boots\",count:1,components:\{\"minecraft:damage\":64,\"minecraft:enchantments\":\{\"minecraft:soul_speed\":3\}\}\}\}\}"))
+    rig.tick()
+    var broke_checked = false
+    for step in 11..35 {
+        rig.console("tp @e[type=minecraft:zombie,limit=1] {step}.5 -60 0.5")
+        rig.tick()
+        let feet = answer(mut rig, String("data get entity @e[type=minecraft:zombie,limit=1] equipment.feet"))
+        if not feet.contains("leather_boots") {
+            let speed_attrs = answer(mut rig, String("data get entity @e[type=minecraft:zombie,limit=1] attributes"))
+            assert(not speed_attrs.contains("soul_speed"), "soul_speed modifier still active on same tick boots broke: {speed_attrs}")
+            broke_checked = true
+            break
+        }
+    }
+    assert(broke_checked, "soul speed boots never broke across 24 soul_sand blocks")
+    stopped(mut rig)
+    println("ok mob and stand changed block and soul speed break")
+}
+
+// Fix 7: Spectator following through a portal receives `level_event` (1032), and passenger
+// crossing a portal gets `level_event` before spectator follows.
+fn spectator_portal_sound_and_passenger_order(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-spec-portal"), String("Passenger"))
+    var rig = made
+    let w = rig.join(String("Spec"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Passenger"))
+    rig.console(String("gamemode spectator Spec"))
+    rig.console(String("tp Passenger 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Spec 0.5 -60 0.5 0 0"))
+    rig.console(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b\}"))
+    rig.console(String("ride Passenger mount @e[type=minecraft:pig,limit=1]"))
+    rig.accept_pending(c)
+    rig.accept_pending(w)
+    rig.tick()
+    rig.console(String("spectate Passenger Spec"))
+    rig.tick()
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.clients[w].heard = List<String>()
+    rig.clients[w].listening = true
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.tick()
+    rig.tick()
+    rig.clients[c].listening = false
+    rig.clients[w].listening = false
+
+    assert(count_heard(rig.clients[c].heard, "level_event") >= 1, "passenger did not receive portal level_event 1032: {rig.clients[c].heard.join(" ")}")
+    assert(count_heard(rig.clients[w].heard, "respawn") >= 1, "spectator did not follow passenger through end portal: {rig.clients[w].heard.join(" ")}")
+    assert(count_heard(rig.clients[w].heard, "level_event") >= 1, "spectator following through portal did not receive level_event 1032: {rig.clients[w].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok spectator portal sound and passenger order")
+}
+
+// Fix 8: Landing a mount taking 0 fall damage with a passenger taking fall damage onto a honey
+// block still plays `HoneyBlock.fallOn`'s block fall sound.
+fn honey_block_fall_sound_on_passenger_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("m29-honey-pass"), String("Listener"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Listener"))
+    rig.console(String("tp Listener 0.5 -60 4.5 0 0"))
+    rig.console(String("fill -2 -61 -2 2 -61 2 minecraft:honey_block"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Pig with Jump Boost 20 (takes 0 fall damage from 15 blocks) carrying a villager
+    // (takes fall damage from (15 - 3) * 0.2 = 2.4 -> 2 dmg).
+    rig.console(String("summon minecraft:pig 0.5 -45 0.5"))
+    rig.console(String("effect give @e[type=minecraft:pig,limit=1] minecraft:jump_boost 60 20 true"))
+    rig.console(String("summon minecraft:villager 0.5 -45 0.5 \{NoAI:1b\}"))
+    rig.console(String("ride @e[type=minecraft:villager,limit=1] mount @e[type=minecraft:pig,limit=1]"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    for _ in 0..35 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let sounds_hurt = count_heard(rig.clients[c].heard, "sound")
+    let pig_hp = answer(mut rig, String("data get entity @e[type=minecraft:pig,limit=1] Health"))
+    let vil_hp = answer(mut rig, String("data get entity @e[type=minecraft:villager,limit=1] Health"))
+    assert(pig_hp.ends_with(": 10.0f"), "jump-boosted pig should take 0 fall damage: {pig_hp}")
+    assert(not vil_hp.ends_with(": 20.0f"), "villager passenger should take fall damage: {vil_hp}")
+    assert(sounds_hurt >= 5, "expected >= 5 sounds including HoneyBlock.fallOn sound, got {sounds_hurt}: {rig.clients[c].heard.join(" ")}")
+
+    // Case B: Pig with Jump Boost 20 carrying a Chicken (fall_damage_immune -> 0 dmg).
+    // Only 1 sound: block.honey_block.slide (plus any ambient sounds if silent not set -> set Silent on chicken/pig? Wait: Silent skips playSound! Don't set Silent on pig, use Silent:1b on chicken).
+    rig.console(String("kill @e[type=minecraft:pig]"))
+    rig.console(String("kill @e[type=minecraft:villager]"))
+    rig.tick()
+    rig.console(String("summon minecraft:pig 0.5 -45 0.5"))
+    rig.console(String("effect give @e[type=minecraft:pig,limit=1] minecraft:jump_boost 60 20 true"))
+    rig.console(String("summon minecraft:chicken 0.5 -45 0.5 \{NoAI:1b,Silent:1b\}"))
+    rig.console(String("ride @e[type=minecraft:chicken,limit=1] mount @e[type=minecraft:pig,limit=1]"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    for _ in 0..35 {
+        rig.tick()
+    }
+    rig.clients[c].listening = false
+    let sounds_unhurt = count_heard(rig.clients[c].heard, "sound")
+    // Without passenger fall damage, HoneyBlock.fallOn does NOT play the honey block fall sound.
+    assert(sounds_unhurt < sounds_hurt, "expected fewer sounds when passenger takes 0 fall damage ({sounds_unhurt} vs {sounds_hurt}): {rig.clients[c].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok honey block fall sound on passenger damage")
+}

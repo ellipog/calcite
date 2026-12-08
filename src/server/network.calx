@@ -1083,6 +1083,9 @@ struct Traveller {
     end: bool
     gateway: bool = false
     centred: bool = false
+    walks_on_snow: bool = false
+    falling_block: bool = false
+    stands_on_lava: bool = false
 }
 
 // Where a portal takes a player (D577): the dimension, the place and the turn it adds to theirs;
@@ -22720,7 +22723,7 @@ impl Network {
     fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
         let from = con.player.dim
         if self.change_dimension_core(mut con, to, x, y, z, y_rot, x_rot, relatives) {
-            self.spectators_follow(from, con.player.entity_id, to, x, y, z, y_rot, x_rot, relatives)
+            self.spectators_follow(from, con.player.entity_id, to, x, y, z, y_rot, x_rot, relatives, false, none)
         }
     }
 
@@ -22917,7 +22920,7 @@ impl Network {
         let o_x_rot = if relatives & 16 != 0 { con.player.x_rot } else { 0.0f32 }
         let to_y_rot = o_y_rot + y_rot
         let to_x_rot = (o_x_rot + x_rot).max(-90.0f32).min(90.0f32)
-        var (mx, my, mz) = (con.player.known_x, con.player.known_y, con.player.known_z)
+        var (mx, my, mz) = self.player_known_movement(con)
         if relatives & 256 != 0 {
             let (rx, ry, rz) = rotate_delta((mx, my, mz), (con.player.y_rot, con.player.x_rot), (to_y_rot, to_x_rot))
             mx = rx
@@ -22936,14 +22939,28 @@ impl Network {
         con.player.x = ox + x
         con.player.y = oy + y
         con.player.z = oz + z
+        con.player.old_x = con.player.x
+        con.player.old_y = con.player.y
+        con.player.old_z = con.player.z
         con.player.awaiting_x = con.player.x
         con.player.awaiting_y = con.player.y
         con.player.awaiting_z = con.player.z
         self.moved_from(mut con, was)
         con.player.y_rot = to_y_rot
         con.player.x_rot = to_x_rot
-        // `teleportSetPosition`'s `setYHeadRot` (CAL-174).
+        // `teleportSetPosition`'s `setYHeadRot` (CAL-174), `setOldPosAndRot`, and
+        // `clearMovementThisTick` (CAL-1437).
         con.player.y_head_rot = to_y_rot
+        if let body = con.player.body.take() {
+            var b = body
+            b.body.xo = con.player.x
+            b.body.yo = con.player.y
+            b.body.zo = con.player.z
+            b.y_rot_o = to_y_rot
+            b.x_rot_o = to_x_rot
+            b.body.moves.clear()
+            con.player.body = some(b)
+        }
         con.player.awaiting = true
         let p = ClientboundPlayerPosition { teleport_id: con.player.teleport_id, x: x, y: y, z: z, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: y_rot, x_rot: x_rot, relatives: relatives }
         self.send(mut con, p, State.Play)
@@ -23503,7 +23520,7 @@ impl Network {
     // their vehicle seats them, `positionRider`, a boat turning them to within 105 degrees of its
     // own yaw, `clampRotation` (CAL-315), their fall forgotten, `LivingEntity.rideTick`, and how
     // far it took them counted, as a float rounded, `checkRidingStatistics`.
-    fn player_ride_tick(mut self, d: usize, vehicle: i32, pid: i32) {
+    fn player_ride_tick(mut self, d: usize, _vehicle: i32, pid: i32) {
         let slot = self.slot_of_entity(pid) else return
         var shift = false
         if let c = self.connections[slot] {
@@ -23521,27 +23538,31 @@ impl Network {
         self.connections[slot] = some(still)
         self.player_tick(d, slot)
         var con = self.connections[slot].take() else return
-        let es = self.take_entities(d)
-        let seat = es.list.player_seat(vehicle, pid, con.player.y_rot)
-        let stat = es.list.riding_stat(vehicle)
-        let boat_yaw = es.list.boat_yaw(vehicle)
-        self.put_entities(d, es)
-        if let ((x, y, z), _) = seat {
-            let before = (con.player.x, con.player.y, con.player.z)
-            con.player.x = x
-            con.player.y = y
-            con.player.z = z
-            self.moved_from(mut con, before)
-            if let yaw = boat_yaw {
-                let delta = wrap_degrees(con.player.y_rot - yaw)
-                let target = clamp_f32(delta, -105.0f32, 105.0f32)
-                con.player.y_rot = con.player.y_rot + target - delta
+        var stat: str? = none
+        if let v = con.player.vehicle {
+            let vd = con.player.dim
+            let es = self.take_entities(vd)
+            let seat = es.list.player_seat(v, pid, con.player.y_rot)
+            stat = es.list.riding_stat(v)
+            let boat_yaw = es.list.boat_yaw(v)
+            self.put_entities(vd, es)
+            if let ((x, y, z), _) = seat {
+                let before = (con.player.x, con.player.y, con.player.z)
+                con.player.x = x
+                con.player.y = y
+                con.player.z = z
+                self.moved_from(mut con, before)
+                if let yaw = boat_yaw {
+                    let delta = wrap_degrees(con.player.y_rot - yaw)
+                    let target = clamp_f32(delta, -105.0f32, 105.0f32)
+                    con.player.y_rot = con.player.y_rot + target - delta
+                }
             }
         }
         self.reset_fall(mut con)
         let (px, py, pz) = was
         let (dx, dy, dz) = (con.player.x - px, con.player.y - py, con.player.z - pz)
-        if not (dx == 0.0 and dy == 0.0 and dz == 0.0) {
+        if con.player.vehicle != none and not (dx == 0.0 and dy == 0.0 and dz == 0.0) {
             if let name = stat {
                 con.player.stats.award_custom(name, round_float(f32.nearest((dx * dx + dy * dy + dz * dz).sqrt()) * 100.0f32))
             }
@@ -24581,17 +24602,24 @@ impl Network {
     // The level's facts are given back before what it showed is done, as a player its attack hurts
     // may die, which reads them (CAL-159). Whether there was one, and whether it attacked a player.
     fn tick_one(mut self, d: usize, before: u64, f: Facts, players: List<Follower>) -> (bool, bool) {
-        // A mob's or armor stand's enchantments' location-changed effects as its block changes,
-        // as it comes to tick (CAL-218, CAL-547).
+        // A mob's or armor stand's `EnchantmentHelper.tickEffects` at the start of
+        // `LivingEntity.baseTick` (before `Entity.baseTick`, CAL-218, CAL-547, CAL-1437).
         var coming = self.take_entities(d)
-        // Only one that ticks, in range for its entities to, as `onChangedBlock` is its tick's
-        // (CAL-332): one whose chunk's entities stopped ticking, as its last player left, has none.
+        let resuming = coming.list.resuming_id()
+        // Only one that ticks, in range for its entities to (CAL-332): one whose chunk's entities
+        // stopped ticking, as its last player left, or that is frozen or riding, has none here.
         let ticking = coming.list.next_up(before)
+        let active_id = ticking ?? resuming
         if let id = ticking {
-            if coming.list.is_mob(id) or coming.list.is_stand(id) {
-                let (x, _, z) = coming.list.place(id) ?? (0.0, 0.0, 0.0)
-                if self.levels[d].ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) {
-                    coming = if coming.list.is_mob(id) { self.mob_changed_block(coming, d, id) } else { self.stand_changed_block(coming, d, id) }
+            let unfrozen = not coming.list.frozen or coming.list.carries_a_player(id)
+            if unfrozen and (coming.list.is_mob(id) or coming.list.is_stand(id)) {
+                let riding = if coming.list.is_mob(id) { coming.list.mob(id).living.body.vehicle != none } else { coming.list.stand(id).living.body.vehicle != none }
+                if not riding {
+                    let (x, _, z) = coming.list.place(id) ?? (0.0, 0.0, 0.0)
+                    if self.levels[d].ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) {
+                        coming = if coming.list.is_mob(id) { self.mob_tick_enchantments(coming, d, id) } else { self.stand_tick_enchantments(coming, d, id) }
+                        self.send_level_events(d)
+                    }
                 }
             }
         }
@@ -24636,7 +24664,7 @@ impl Network {
         // A happy ghast's place synced as its own tick started its still timeout, a player above
         // it, `HappyGhast.tick` (CAL-1008), after what it played.
         var ghast_syncs = List<GhastSync>()
-        if let id = ticking {
+        if let id = active_id {
             if let s = es.list.ghast_tick_synced(id, sounds.len()) {
                 ghast_syncs.push(s)
             }
@@ -24693,7 +24721,7 @@ impl Network {
         self.living_facts = some(lf)
         // Where the mob landed with a fall in its tick, `checkFallDamage`'s `onChangedBlock`, its
         // enchantments' location-changed effects, once it's done (CAL-218).
-        if let id = ticking {
+        if let id = active_id {
             if take_landing(mut es, id) {
                 es = self.mob_location_changed(es, d, id, 0)
             }
@@ -25412,7 +25440,10 @@ impl Network {
             Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
             Shown.Broke(shown) => return self.shown_broke(es, d, shown),
             Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
-            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
+            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown, none),
+            Shown.PassedHoneyFall((fell, modifier, stalagmite, state)) => return self.shown_passed_fall(es, d, id, (fell, modifier, stalagmite), some(state)),
+            Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
+            Shown.EquipLocated => return self.shown_equip_located(es, d, id),
             Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
             // A snowflake of powder snow it moved in, where its level's random drew one (D698).
             Shown.Snow(shown) => return self.shown_snow(es, d, shown),
@@ -27101,16 +27132,55 @@ impl Network {
         return es
     }
 
-    // `show_one`'s `Shown.PassedFall`, in a function of its own, so its locals aren't in a debug
-    // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, shown: (f64, f32, bool)) -> LevelEntities {
+    // `show_one`'s `Shown.PassedFall` / `Shown.PassedHoneyFall`, in a function of its own, so its
+    // locals aren't in a debug build's frame of `show_one`, which every shown effect goes through
+    // (CAL-1375, CAL-1437).
+    fn shown_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, shown: (f64, f32, bool), honey: u32?) -> LevelEntities {
         let (fell, modifier, stalagmite) = shown
         // `propagateFallToPassengers` of a horse's hurting fall (CAL-282), a minecart's
         // landing (CAL-700) or another living thing's (CAL-732).
         self.send_level_events(d)
-        let all = self.pass_fall(es, d, id, fell, modifier, stalagmite)
+        let (all, damaged) = self.pass_fall(es, d, id, fell, modifier, stalagmite)
+        if damaged {
+            if let state = honey {
+                if let (x, y, z, source, silent) = all.list.living_sound_info(id) {
+                    if not silent {
+                        if let lf = self.living_facts.take() {
+                            let (name, volume, pitch) = lf.fall_sound(state)
+                            self.living_facts = some(lf)
+                            self.levels[d].play_sound_from_source(name, x, y, z, source, volume * 0.5f32, pitch * 0.75f32)
+                        }
+                    }
+                }
+            }
+        }
         self.send_level_events(d)
         return all
+    }
+
+    // `show_one`'s `Shown.ChangedBlock`: `LivingEntity.baseTick`'s `onChangedBlock` for a mob or
+    // armor stand once `Entity.baseTick`, suffocation, drowning and underwater dismount have run
+    // (CAL-1437).
+    fn shown_changed_block(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        if es.list.is_mob(id) {
+            return self.mob_location_changed(es, d, id, 0)
+        }
+        if es.list.is_stand(id) {
+            return self.stand_location_changed(es, d, id, 0)
+        }
+        return es
+    }
+
+    // `show_one`'s `Shown.EquipLocated`: `LivingEntity.detectEquipmentUpdates`'s enchantment
+    // location-based effects before `aiStep` (CAL-1437).
+    fn shown_equip_located(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        if es.list.is_mob(id) {
+            return self.mob_equipment_located(es, d, id)
+        }
+        if es.list.is_stand(id) {
+            return self.stand_equipment_located(es, d, id)
+        }
+        return es
     }
 
     // `show_one`'s `Shown.EggFall`, in a function of its own, so its locals aren't in a debug
@@ -40936,9 +41006,20 @@ impl Network {
     fn wear_mob(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize, amount: i32, items: ItemCodecs) -> LevelEntities {
         var all = es
         var mob = all.list.lend_mob(id) else return all
+        let before = mob.living.equipment[slot].copy()
         let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
         self.wear_living(seen, d, mut mob.living, slot, amount, items)
+        let broke = match (before.copy(), mob.living.equipment[slot].copy()) {
+            (some(_), none) => true,
+            (some(s), some(after)) => count_of(after) < count_of(s),
+            _ => false,
+        }
         all.list.give_back_mob(mob)
+        if broke {
+            if let s = before {
+                all = self.mob_location_stop(all, d, id, slot, s)
+            }
+        }
         return all
     }
 
@@ -55037,7 +55118,7 @@ impl Network {
                 self.gateway_way_read(d, (p.portal.x, p.portal.y, p.portal.z))
                 continue
             }
-            let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: false }
+            let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: false, walks_on_snow: p.walks_on_snow, falling_block: p.falling_block, stands_on_lava: p.stands_on_lava }
             let kind = if t.end { "an end" } else { "a nether" }
             var known: (usize, Set<i64>)? = none
             if not self.portal_ready_now_for(t, mut known) {
@@ -55593,7 +55674,7 @@ impl Network {
             self.movement = some(MovementStates.new(f))
         }
         let m = self.movement.take() else return none
-        let mover = Mover { y: t.y, fall: t.fall, descending: t.descending }
+        let mover = Mover { y: t.y, fall: t.fall, descending: t.descending, walks_on_snow: t.walks_on_snow, falling_block: t.falling_block, stands_on_lava: t.stands_on_lava }
         let (x, y, z) = free_position(f, m, self.levels[to], border, target, w, h, mover)
         self.movement = some(m)
         let turn = if along_x == out_x { 0.0f32 } else { 90.0f32 }
@@ -55661,7 +55742,7 @@ impl Network {
         self.level_lines()
         self.levels[exit.to].dispatch()
         if changed {
-            self.spectators_follow(from, con.player.entity_id, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504)
+            self.spectators_follow(from, con.player.entity_id, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
         }
     }
 
@@ -55997,7 +56078,7 @@ impl Network {
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow(from, con.player.entity_id, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES)
+                self.spectators_follow(from, con.player.entity_id, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
             }
             return
         }
@@ -56098,8 +56179,8 @@ impl Network {
         if let (px, pz) = pearl_at {
             self.levels[to].place_portal_ticket(ChunkPos { x: px, z: pz })
         }
-        // Then those watching it follow, `teleportSpectators` (CAL-701).
-        self.spectators_follow(d, id, to, crossing.x, crossing.y, crossing.z, crossing.y_rot, crossing.x_rot, crossing.relatives)
+        // Then those watching it follow, `teleportSpectators` (CAL-701, CAL-1437).
+        self.spectators_follow(d, id, to, crossing.x, crossing.y, crossing.z, crossing.y_rot, crossing.x_rot, crossing.relatives, true, exit.found)
         self.level_lines()
         self.levels[to].dispatch()
     }
@@ -56433,8 +56514,8 @@ impl Network {
         if let (px, pz) = pearl_at {
             self.levels[c.to].place_portal_ticket(ChunkPos { x: px, z: pz })
         }
-        // Then those watching it follow, `teleportSpectators` (CAL-701).
-        self.spectators_follow(ed, id, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
+        // Then those watching it follow, `teleportSpectators` (CAL-701, CAL-1437).
+        self.spectators_follow(ed, id, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives, c.portal, c.found)
         return some(made_id)
     }
 
@@ -56484,9 +56565,13 @@ impl Network {
                     continue
                 }
                 let at = (con.player.x, con.player.y, con.player.z, con.player.y_rot, con.player.x_rot)
-                let went = self.player_cross(mut con, passenger_crossing(c, from, at))
+                let pc = passenger_crossing(c, from, at)
+                let (went, changed) = self.player_cross(mut con, pc)
                 self.connections[slot] = some(con)
                 if went {
+                    if changed {
+                        self.spectators_follow(d, r, pc.to, pc.x, pc.y, pc.z, pc.y_rot, pc.x_rot, pc.relatives, pc.portal, pc.found)
+                    }
                     out.push((r, true))
                 }
                 continue
@@ -56503,25 +56588,27 @@ impl Network {
     }
 
     // `ServerPlayer.teleport` of the player of `con`, a passenger, by `c` into another level
-    // (CAL-492): none where they're removed; else there as `change_dimension_by` takes them, not
-    // made to get off what they ride, `asPassenger`; then, where a portal took them, its sound to
-    // them alone, level event 1032 at 0, 0, 0, `PLAY_PORTAL_SOUND`, and a portal ticket put 3 about
-    // the chunk of the portal it found, or of where they came out, `PLACE_PORTAL_TICKET`. Whether
-    // they came there.
-    fn player_cross(mut self, con: mut Connection, c: Crossing) -> bool {
+    // (CAL-492, CAL-1437): none where they're removed; else there as `change_dimension_core` takes
+    // them, not made to get off what they ride, `asPassenger`; then, where a portal took them, its
+    // sound to them alone, level event 1032 at 0, 0, 0, `PLAY_PORTAL_SOUND`, and a portal ticket
+    // put 3 about the chunk of the portal it found, or of where they came out,
+    // `PLACE_PORTAL_TICKET`. Returns whether they came there and whether they changed dimension
+    // (the caller returns `con` to `self.connections` before calling `spectators_follow` so
+    // following spectators see them in the new level).
+    fn player_cross(mut self, con: mut Connection, c: Crossing) -> (bool, bool) {
         if con.player.removed {
-            return false
+            return (false, false)
         }
-        self.change_dimension_by(mut con, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
+        let changed = self.change_dimension_core(mut con, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
         if c.portal {
             self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
             let (tx, tz) = match c.found {
                 some((fx, _, fz)) => (fx, fz),
                 none => (i32.saturate(con.player.x.floor()), i32.saturate(con.player.z.floor())),
             }
-            self.levels[c.to].load_portal(ChunkPos { x: tx >> 4, z: tz >> 4 })
+            self.levels[c.to].place_portal_ticket(ChunkPos { x: tx >> 4, z: tz >> 4 })
         }
-        return true
+        return (true, changed)
     }
 
     // What came with the entity `vehicle` into the level `d`, `riders`, by their IDs there and
@@ -79680,11 +79767,12 @@ impl Network {
         }
     }
 
-    // `Entity.teleportSpectators` (CAL-701): each player of the level `from` whose camera is the
-    // entity `id`, gone to the level `to`, taken there as it was, to x, y, z turned `y_rot`,
-    // `x_rot`, along what `relatives` makes relative, `ServerPlayer.teleport`, then their camera
-    // theirs again, `setCamera(null)`.
-    fn spectators_follow(mut self, from: usize, id: i32, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+    // `Entity.teleportSpectators` (CAL-701, CAL-1437): each player of the level `from` whose
+    // camera is the entity `id`, gone to the level `to`, taken there as it was, to x, y, z turned
+    // `y_rot`, `x_rot`, along what `relatives` makes relative, `ServerPlayer.teleport` (including
+    // `postTeleportTransition`: `PLAY_PORTAL_SOUND` and `PLACE_PORTAL_TICKET` where `portal`),
+    // then their camera theirs again, `setCamera(null)`.
+    fn spectators_follow(mut self, from: usize, id: i32, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?) {
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -79697,10 +79785,26 @@ impl Network {
                 continue
             }
             var spectator = self.connections[slot].take() else continue
-            self.change_dimension_by(mut spectator, to, x, y, z, y_rot, x_rot, relatives)
-            let theirs = spectator.player.entity_id
-            self.set_camera(mut spectator, none, theirs, false)
+            let changed = self.change_dimension_core(mut spectator, to, x, y, z, y_rot, x_rot, relatives)
+            if portal {
+                self.send(mut spectator, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
+                let (tx, tz) = match found {
+                    some((fx, _, fz)) => (fx, fz),
+                    none => (i32.saturate(spectator.player.x.floor()), i32.saturate(spectator.player.z.floor())),
+                }
+                self.levels[to].place_portal_ticket(ChunkPos { x: tx >> 4, z: tz >> 4 })
+            }
+            let spectator_id = spectator.player.entity_id
             self.connections[slot] = some(spectator)
+            if changed {
+                self.spectators_follow(from, spectator_id, to, x, y, z, y_rot, x_rot, relatives, portal, found)
+            }
+            if let taken = self.connections[slot].take() {
+                var back = taken
+                let theirs = back.player.entity_id
+                self.set_camera(mut back, none, theirs, false)
+                self.connections[slot] = some(back)
+            }
         }
     }
 
@@ -91221,7 +91325,11 @@ impl Network {
             return
         }
         for s in sounds {
-            self.levels[d].play_sound_except(s.sound.copy(), s.x, s.y, s.z, s.source, s.volume, s.pitch, con.player.entity_id)
+            if s.for_all {
+                self.levels[d].play_sound_from_source(s.sound.copy(), s.x, s.y, s.z, s.source, s.volume, s.pitch)
+            } else {
+                self.levels[d].play_sound_except(s.sound.copy(), s.x, s.y, s.z, s.source, s.volume, s.pitch, con.player.entity_id)
+            }
         }
         self.send_level_events_with(d, mut con)
     }
@@ -91746,35 +91854,33 @@ impl Network {
 
     // What the enchantments on what the mob `id` of the level `d`, of `es`, wears and holds do as
     // it comes to tick (CAL-218), in vanilla's order. First their tick effects,
-    // `EnchantmentHelper.tickEffects` at the start of `baseTick`, `mob_enchantment_ticks`.
-    // Then, alive, where the block it's in isn't the one it was last in, `lastPos`, none at first,
-    // that's kept, and their location-changed effects run, `baseTick`'s `onChangedBlock`. Then, of
-    // each slot whose stack changed since they last looked, `collectEquipmentChanges`, what was
-    // there stopped, `stopLocationBasedEffects`, then what's there now, but nothing or a broken
-    // stack, has its location-changed effects run. Each slot's location-changed effects in
-    // `EquipmentSlot`'s order, `mob_location_changed_in`. The block's and the equipment's run as
-    // it comes to tick, where its chunk's entities tick (CAL-332), not after its portal, fire,
-    // sprint particles, wall and drowning in `baseTick`, nor in `detectEquipmentUpdates`. A
-    // landing's, `checkFallDamage`'s, run once its tick is done, `tick_one`.
-    fn mob_changed_block(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+    // `EnchantmentHelper.tickEffects` at the start of `LivingEntity.baseTick` for a mob
+    // (CAL-218, CAL-1437).
+    fn mob_tick_enchantments(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        if not es.list.is_mob(id) {
+            return es
+        }
+        let worn = es.list.mob(id).living.equipment.copy()
+        if not self.any_enchanted(worn) {
+            return es
+        }
+        return self.mob_enchantment_ticks(es, d, id)
+    }
+
+    // `LivingEntity.detectEquipmentUpdates`'s enchantment location-based effects for a mob
+    // (CAL-218, CAL-1437): compares live equipment against `located_worn`, stops removed/changed
+    // effects, and runs location-changed effects on non-empty, non-broken new items before
+    // `aiStep`.
+    fn mob_equipment_located(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
         let lent = all.list.lend_mob(id) else return all
         var mob = lent
-        let at = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
-        let moved = mob.living.alive() and mob.last_block != some(at)
-        if moved {
-            mob.last_block = some(at)
-        }
         let worn = mob.living.equipment.copy()
         let seen = mob.located_worn.copy()
         mob.located_worn = worn.copy()
         all.list.give_back_mob(mob)
         if not self.any_enchanted(worn.copy()) and not self.any_enchanted(seen.copy()) {
             return all
-        }
-        all = self.mob_enchantment_ticks(all, d, id)
-        if moved {
-            all = self.mob_location_changed(all, d, id, 1)
         }
         var changed = List<usize>()
         for slot in 0..worn.len() {
@@ -91796,7 +91902,7 @@ impl Network {
                 whole = not broken(current.copy(), items)
             }
             if whole {
-                all = self.mob_location_changed_in(all, d, id, slot, current, 1)
+                all = self.mob_location_changed_in(all, d, id, slot, current, 0)
             }
         }
         return all
@@ -91849,6 +91955,11 @@ impl Network {
                     i += 1
                 }
             }
+        }
+        if let lf = self.living_facts {
+            mob.living.refresh_body(lf)
+        } else if let kept = self.kept_living_facts {
+            mob.living.refresh_body(kept.value)
         }
         all.list.give_back_mob(mob)
         return all
@@ -91991,6 +92102,11 @@ impl Network {
                     var mob = lent
                     let gone = mob.located.remove(i)
                     mob.living.located_off(gone.entry)
+                    if let lf = self.living_facts {
+                        mob.living.refresh_body(lf)
+                    } else if let kept = self.kept_living_facts {
+                        mob.living.refresh_body(kept.value)
+                    }
                     all.list.give_back_mob(mob)
                 }
             }
@@ -92017,6 +92133,11 @@ impl Network {
                         if let lent = all.list.lend_mob(id) {
                             var mob = lent
                             mob.living.put_located(aid, name, amount, operation)
+                            if let lf = self.living_facts {
+                                mob.living.refresh_body(lf)
+                            } else if let kept = self.kept_living_facts {
+                                mob.living.refresh_body(kept.value)
+                            }
                             all.list.give_back_mob(mob)
                         }
                     }
@@ -92087,36 +92208,47 @@ impl Network {
         return all
     }
 
-    // What the enchantments on what the armor stand `id` of the level `d`, of `es`, wears and
-    // holds do as it comes to tick (CAL-547), as `mob_changed_block` has a mob's, its tick
-    // being `LivingEntity`'s: their tick effects, `EnchantmentHelper.tickEffects`; where the block
-    // it's in isn't the one it was last in, their location-changed effects, `onChangedBlock`; then,
-    // of each slot whose stack changed since they last looked, `collectEquipmentChanges`, what was
-    // there stopped and what's there now run, but nothing or a broken stack.
-    fn stand_changed_block(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+    // `EnchantmentHelper.tickEffects` at the start of `LivingEntity.baseTick` for an armor stand
+    // (CAL-547, CAL-1437).
+    fn stand_tick_enchantments(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        if not es.list.is_stand(id) {
+            return es
+        }
+        let worn = es.list.stand(id).living.equipment.copy()
+        if not self.any_enchanted(worn) {
+            return es
+        }
+        return self.stand_enchantment_ticks(es, d, id)
+    }
+
+    // `runLocationChangedEffects` of what the armor stand `id` wears and holds (CAL-547,
+    // CAL-1437).
+    fn stand_location_changed(mut self, es: own LevelEntities, d: usize, id: i32, ahead: i32) -> LevelEntities {
+        var all = es
+        if not all.list.is_stand(id) {
+            return all
+        }
+        let worn = all.list.stand(id).living.equipment.copy()
+        for slot in 0..worn.len() {
+            if let stack = worn[slot].copy() {
+                all = self.stand_location_changed_in(all, d, id, slot, stack, ahead)
+            }
+        }
+        return all
+    }
+
+    // `LivingEntity.detectEquipmentUpdates`'s enchantment location-based effects for an armor
+    // stand (CAL-547, CAL-1437).
+    fn stand_equipment_located(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
         let lent = all.list.lend_stand(id) else return all
         var stand = lent
-        let at = (i32.saturate(stand.living.body.x.floor()), i32.saturate(stand.living.body.y.floor()), i32.saturate(stand.living.body.z.floor()))
-        let moved = stand.living.alive() and stand.last_block != some(at)
-        if moved {
-            stand.last_block = some(at)
-        }
         let worn = stand.living.equipment.copy()
         let seen = stand.located_worn.copy()
         stand.located_worn = worn.copy()
         all.list.give_back_stand(stand)
         if not self.any_enchanted(worn.copy()) and not self.any_enchanted(seen.copy()) {
             return all
-        }
-        all = self.stand_enchantment_ticks(all, d, id)
-        if moved and all.list.is_stand(id) {
-            let now = all.list.stand(id).living.equipment.copy()
-            for slot in 0..now.len() {
-                if let stack = now[slot].copy() {
-                    all = self.stand_location_changed_in(all, d, id, slot, stack)
-                }
-            }
         }
         var changed = List<usize>()
         for slot in 0..worn.len() {
@@ -92138,7 +92270,7 @@ impl Network {
                 whole = not broken(current.copy(), items)
             }
             if whole {
-                all = self.stand_location_changed_in(all, d, id, slot, current)
+                all = self.stand_location_changed_in(all, d, id, slot, current, 0)
             }
         }
         return all
@@ -92147,10 +92279,10 @@ impl Network {
     // What an enchantment's location and entity contexts read of the armor stand `id` of the
     // level `d` (CAL-547), as `mob_located_this` has a mob's: `located_entity`'s, with the block
     // below it its movement's affected by, worked out with the chunk cache aside and read as the
-    // predicate asks (CAL-1011), and its ticks, one past what Calcite's counted.
-    fn stand_located_this(mut self, all: LevelEntities, d: usize, f: Facts, id: i32) -> LootEntity {
+    // predicate asks (CAL-1011), and its ticks, `ahead` past what Calcite's counted.
+    fn stand_located_this(mut self, all: LevelEntities, d: usize, f: Facts, id: i32, ahead: i32) -> LootEntity {
         var me = all.list.stand(id).located_entity()
-        me.tick_count = all.list.stand(id).living.body.tick_count + 1
+        me.tick_count = all.list.stand(id).living.body.tick_count + ahead
         if self.item_facts == none {
             self.item_facts = some(self.made_item_facts(f))
         }
@@ -92180,7 +92312,7 @@ impl Network {
                 if not all.list.is_stand(id) {
                     return all
                 }
-                let me = self.stand_located_this(all, d, f, id)
+                let me = self.stand_located_this(all, d, f, id, 1)
                 let origin = (all.list.stand(id).living.body.x, all.list.stand(id).living.body.y, all.list.stand(id).living.body.z)
                 let params = LootParams { origin: some(origin), this_entity: true, this: some(me) }
                 var missing = List<String>()
@@ -92203,7 +92335,7 @@ impl Network {
     // it for the slot, tested in its location context with the level's random. One that holds is
     // active, and does what it does, `stand_located_do`; one that doesn't and was is no longer,
     // its attributes' modifiers taken off, `onDeactivated`.
-    fn stand_location_changed_in(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize, stack: Tag) -> LevelEntities {
+    fn stand_location_changed_in(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize, stack: Tag, ahead: i32) -> LevelEntities {
         var all = es
         let shared = self.levels[d].world_loot() else return all
         let env = self.levels[d].shared_env() else return all
@@ -92212,7 +92344,7 @@ impl Network {
             if not all.list.is_stand(id) {
                 break
             }
-            let me = self.stand_located_this(all, d, f, id)
+            let me = self.stand_located_this(all, d, f, id, ahead)
             let origin = (all.list.stand(id).living.body.x, all.list.stand(id).living.body.y, all.list.stand(id).living.body.z)
             let params = LootParams { origin: some(origin), this_entity: true, this: some(me) }
             let was = all.list.stand(id).located_at(slot, conditional.enchantment.copy(), conditional.index)
@@ -92237,6 +92369,11 @@ impl Network {
                     var stand = lent
                     let gone = stand.located.remove(i)
                     stand.living.located_off(gone.entry)
+                    if let lf = self.living_facts {
+                        stand.living.refresh_body(lf)
+                    } else if let kept = self.kept_living_facts {
+                        stand.living.refresh_body(kept.value)
+                    }
                     all.list.give_back_stand(stand)
                 }
             }
@@ -92271,6 +92408,11 @@ impl Network {
                 }
             }
         }
+        if let lf = self.living_facts {
+            stand.living.refresh_body(lf)
+        } else if let kept = self.kept_living_facts {
+            stand.living.refresh_body(kept.value)
+        }
         all.list.give_back_stand(stand)
         return all
     }
@@ -92294,6 +92436,11 @@ impl Network {
                         if let lent = all.list.lend_stand(id) {
                             var stand = lent
                             stand.living.put_located(aid, name, amount, operation)
+                            if let lf = self.living_facts {
+                                stand.living.refresh_body(lf)
+                            } else if let kept = self.kept_living_facts {
+                                stand.living.refresh_body(kept.value)
+                            }
                             all.list.give_back_stand(stand)
                         }
                     }
@@ -92328,10 +92475,23 @@ impl Network {
                     }
                     if damageable and slot < 6 {
                         let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                        var before: Tag? = none
+                        var broke = false
                         if let lent = all.list.lend_stand(id) {
                             var stand = lent
+                            before = stand.living.equipment[slot].copy()
                             self.wear_living(seen, d, mut stand.living, slot, amount, items)
+                            broke = match (before.copy(), stand.living.equipment[slot].copy()) {
+                                (some(_), none) => true,
+                                (some(s), some(after)) => count_of(after) < count_of(s),
+                                _ => false,
+                            }
                             all.list.give_back_stand(stand)
+                        }
+                        if broke {
+                            if let s = before {
+                                all = self.stand_location_stop(all, d, id, slot, s)
+                            }
                         }
                     }
                     self.items = some(items)
@@ -93274,53 +93434,63 @@ impl Network {
     // player, `Player.causeFallDamage`; a mob as its kind has it, `mob_passed_fall`; an armor
     // stand, `stand_passed_fall` (CAL-775); anything else passes it on to what rides it in turn,
     // `Entity.causeFallDamage`.
-    fn pass_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
+    fn pass_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
         var all = es
-        let f = self.block_facts(d) else return all
+        var damaged = false
+        let f = self.block_facts(d) else return (all, false)
         for rider in all.list.passengers_of(id) {
             if let slot = self.slot_of_entity(rider) {
                 self.put_entities(d, all)
                 if let lf = self.living_facts.take() {
                     if let held = self.connections[slot].take() {
                         var con = held
-                        _ = self.player_fall(mut con, f, lf, fell, modifier, if stalagmite { "stalagmite" } else { "fall" })
+                        if self.player_fall(mut con, f, lf, fell, modifier, if stalagmite { "stalagmite" } else { "fall" }) {
+                            damaged = true
+                        }
                         self.connections[slot] = some(con)
                     }
                     self.living_facts = some(lf)
                 }
                 all = self.take_entities(d)
             } else if all.list.is_mob(rider) {
-                all = self.mob_passed_fall(all, d, rider, fell, modifier, stalagmite)
+                let (next, hurt) = self.mob_passed_fall(all, d, rider, fell, modifier, stalagmite)
+                all = next
+                damaged = damaged or hurt
             } else if all.list.is_stand(rider) {
-                all = self.stand_passed_fall(all, d, rider, fell, modifier, stalagmite)
+                let (next, hurt) = self.stand_passed_fall(all, d, rider, fell, modifier, stalagmite)
+                all = next
+                damaged = damaged or hurt
             } else {
-                all = self.pass_fall(all, d, rider, fell, modifier, stalagmite)
+                let (next, hurt) = self.pass_fall(all, d, rider, fell, modifier, stalagmite)
+                all = next
+                damaged = damaged or hurt
             }
         }
-        return all
+        return (all, damaged)
     }
 
     // The mob `id` of the level `d`, `es`, given a share of a fall `fell` with the modifier
     // `modifier`, a stalagmite's where `stalagmite`, by what it rides, outside its tick,
     // `Mob.passed_fall` (CAL-732): what it heard and showed, its riders' shares and its death among
-    // it, sent in turn.
-    fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
+    // it, sent in turn. Returns whether it or any passenger took fall damage (CAL-1437).
+    fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
         var all = es
-        let f = self.block_facts(d) else return all
-        let lf = self.living_facts.take() else return all
+        let f = self.block_facts(d) else return (all, false)
+        let lf = self.living_facts.take() else return (all, false)
         let items = self.items.take() else {
             self.living_facts = some(lf)
-            return all
+            return (all, false)
         }
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
+        var damaged = false
         if let lent = all.list.lend_mob(id) {
             var mob = lent
             let before = mob.living.shown.len()
             // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-807).
             let lent_random = self.lend_mob_random(d, mut mob)
-            mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
+            damaged = mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
             self.give_back_mob_random(d, mut mob, lent_random)
             var kept = List<Shown>()
             var kept_after = List<usize>()
@@ -93342,11 +93512,19 @@ impl Network {
         var k = 0usize
         for n in 0..shown.len() {
             k = self.play_until(d, sounds, k, after[n])
-            all = self.show(all, d, id, shown[n].copy())
+            if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
+                self.send_level_events(d)
+                let (next, hurt) = self.pass_fall(all, d, id, pf, pm, ps)
+                all = next
+                damaged = damaged or hurt
+                self.send_level_events(d)
+            } else {
+                all = self.show(all, d, id, shown[n].copy())
+            }
         }
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
-        return all
+        return (all, damaged)
     }
 
     // The armor stand `id` of the level `d`, `es`, given a share of a fall `fell` with the
@@ -93354,17 +93532,18 @@ impl Network {
     // `LivingEntity.causeFallDamage` (CAL-775): its riders' shares first, then past its safe
     // distance its fall sound and the block's, `playBlockFallSound`, as its own landing has them,
     // sent in turn; its hurt, which `ArmorStand.hurtServer` turns away for a fall, dealt to nothing.
-    fn stand_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
+    fn stand_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> (LevelEntities, bool) {
         var all = es
-        let f = self.block_facts(d) else return all
-        let lf = self.living_facts.take() else return all
+        let f = self.block_facts(d) else return (all, false)
+        let lf = self.living_facts.take() else return (all, false)
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
+        var damaged = false
         if let lent = all.list.lend_stand(id) {
             var stand = lent
             let before = stand.living.shown.len()
-            _ = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
+            damaged = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
             stand.living.fall_hurt = none
             stand.living.fell_on = none
             var kept = List<Shown>()
@@ -93386,11 +93565,19 @@ impl Network {
         var k = 0usize
         for n in 0..shown.len() {
             k = self.play_until(d, sounds, k, after[n])
-            all = self.show(all, d, id, shown[n].copy())
+            if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
+                self.send_level_events(d)
+                let (next, hurt) = self.pass_fall(all, d, id, pf, pm, ps)
+                all = next
+                damaged = damaged or hurt
+                self.send_level_events(d)
+            } else {
+                all = self.show(all, d, id, shown[n].copy())
+            }
         }
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
-        return all
+        return (all, damaged)
     }
 
     // `Player.causeFallDamage` of a fall `fell` with the modifier `modifier`, the damage named
@@ -104750,7 +104937,7 @@ fn rotate_delta(m: (f64, f64, f64), from: (f32, f32), to: (f32, f32)) -> (f64, f
 fn traveller_of(con: Connection) -> Traveller? {
     let p = con.player.portal else return none
     let (w, h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-    return some(Traveller { from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end, centred: true })
+    return some(Traveller { from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end, centred: true, walks_on_snow: walks_on_snow(con) })
 }
 
 // `teleportSetPosition` of the body `b` of what a nether portal took, `way`, to `exit`, of
@@ -104826,7 +105013,7 @@ fn crossing_way(c: Crossing, e: (f64, f64, f64, f32, f32), m: (f64, f64, f64)) -
 // (D578): no spectator, holding no shift, `isDescending`.
 fn traveller_of_way(d: usize, way: PortalWay) -> Traveller {
     let p = way.portal
-    return Traveller { from: d, x: way.x, y: way.y, z: way.z, width: way.width, height: way.height, fall: way.fall, descending: false, spectator: false, entry: (p.x, p.y, p.z), end: p.end, centred: way.centred }
+    return Traveller { from: d, x: way.x, y: way.y, z: way.z, width: way.width, height: way.height, fall: way.fall, descending: false, spectator: false, entry: (p.x, p.y, p.z), end: p.end, centred: way.centred, walks_on_snow: way.walks_on_snow, falling_block: way.falling_block, stands_on_lava: way.stands_on_lava }
 }
 
 // Whether a beacon's pulse `p` in the level `d` reaches the player `con`, as

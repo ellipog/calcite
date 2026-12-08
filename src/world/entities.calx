@@ -70,7 +70,7 @@ import world.leash.{Held, Holding, Leash}
 import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity}
-import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, Fanged, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, stabbed_lately_in}
+import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, Fanged, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
 import world.menu.{count_of, same_components, with_count}
 import world.living.{Living, RiderTold, Warding, aim_of}
@@ -435,6 +435,9 @@ pub struct PortalDue {
     pub height: f32
     pub fall: f64
     pub portal: PortalProcess
+    pub walks_on_snow: bool = false
+    pub falling_block: bool = false
+    pub stands_on_lava: bool = false
 }
 
 /// What an explosion asks of an entity it reaches, `hurtEntities` (CAL-182): its ID, its box,
@@ -707,6 +710,16 @@ pub struct Entities {
     // The mob whose tick stopped at its start for its creeper's explosion, its place in `all` and
     // whether it bred, which the next `tick_next` goes on with once its level's made it (CAL-182).
     paused_start: (usize, bool)? = none
+    // The mob whose tick stopped at `onChangedBlock` in `baseTick` for location-changed
+    // enchantment effects, its place in `all` and whether it bred (CAL-1437).
+    paused_base: (usize, bool)? = none
+    // The mob whose tick stopped at `detectEquipmentUpdates` for enchantment location-based
+    // effects before `aiStep`, its place in `all` and whether it bred (CAL-1437).
+    paused_equip: (usize, bool)? = none
+    // The armor stand whose tick stopped at `onChangedBlock` or `detectEquipmentUpdates`
+    // (CAL-1437).
+    paused_stand_base: usize? = none
+    paused_stand_equip: usize? = none
     // The arrow whose tick stopped at the entities its way met, its place in `all`, which the next
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
@@ -6562,13 +6575,20 @@ impl Entities {
         }
         let step = it.living.body.step
         it.living.body.step = if step < 1.0f32 { 1.0f32 } else { step }
+        let (mx, my, mz) = (tx - lx, ty - ly, tz - lz)
+        // What it collides with along the move and as high above as it steps, `Entity.collide`'s
+        // `getEntityCollisions(this, aabb.expandTowards(movement).expandTowards(0, maxUpStep, 0))`
+        // (CAL-1437).
+        let sweep = expand_towards(expand_towards(old_box, mx, my, mz), 0.0, f64(it.living.body.step), 0.0).inflate(1.0e-7, 1.0e-7, 1.0e-7)
+        it.living.body.others = self.boat_boxes_in(it, sweep)
         it.living.body.owned = false
         // Its swim heard by the motion of the player steering it, `rider`, as their own tick left
         // it, `waterSwimSound` (CAL-420).
         it.living.rider_motion = some(rider)
         it.living.body.predicting = true
-        it.living.move_self(lf, f, m, t, blocks, tx - lx, ty - ly, tz - lz, fast_lava, mut sounds)
+        it.living.move_self(lf, f, m, t, blocks, mx, my, mz, fast_lava, mut sounds)
         it.living.body.predicting = false
+        it.living.body.others.clear()
         it.living.rider_motion = none
         it.living.body.owned = true
         it.living.body.step = step
@@ -9116,9 +9136,27 @@ impl Entities {
             self.resume_used(at, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
             return true
         }
+        if let stopped_base = self.paused_base.take() {
+            let (at, bred) = stopped_base
+            self.resume_base(at, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+            return true
+        }
         if let stopped_use = self.paused_use.take() {
             let (at, bred) = stopped_use
             self.resume_on(at, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+            return true
+        }
+        if let stopped_equip = self.paused_equip.take() {
+            let (at, bred) = stopped_equip
+            self.resume_equip(at, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+            return true
+        }
+        if let stopped_stand_base = self.paused_stand_base.take() {
+            self.resume_stand_base(stopped_stand_base, lf, f, m, t, blocks, codecs, fast_lava, players, mut sounds)
+            return true
+        }
+        if let stopped_stand_equip = self.paused_stand_equip.take() {
+            self.resume_stand_equip(stopped_stand_equip, lf, f, m, t, blocks, codecs, fast_lava, mut sounds)
             return true
         }
         if let stopped_at = self.paused_arrow.take() {
@@ -9257,6 +9295,52 @@ impl Entities {
         let held = self.all[at].take() else return
         match held {
             Entity.Mob(mob) => self.tick_mob_on(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            other => self.all[at] = some(other),
+        }
+    }
+
+    // A mob's tick that stopped at `onChangedBlock` in `baseTick` goes on (CAL-1437).
+    fn resume_base<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        self.heard = 0
+        self.enter(at)
+        let held = self.all[at].take() else return
+        match held {
+            Entity.Mob(mob) => self.tick_mob_used_after_base(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            other => self.all[at] = some(other),
+        }
+    }
+
+    // A mob's tick that stopped at `detectEquipmentUpdates` for enchantment location-based effects
+    // goes on, `tick_mob_thinking` (CAL-1437).
+    fn resume_equip<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        self.heard = 0
+        self.enter(at)
+        let held = self.all[at].take() else return
+        match held {
+            Entity.Mob(mob) => self.tick_mob_thinking(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            other => self.all[at] = some(other),
+        }
+    }
+
+    // An armor stand's tick that stopped at `onChangedBlock` in `baseTick` goes on (CAL-1437).
+    fn resume_stand_base<B: CollisionBlocks + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        self.heard = 0
+        self.enter(at)
+        let held = self.all[at].take() else return
+        match held {
+            Entity.Stand(stand) => self.tick_stand_after_base(at, stand, lf, f, m, t, blocks, codecs, fast_lava, players, mut sounds),
+            other => self.all[at] = some(other),
+        }
+    }
+
+    // An armor stand's tick that stopped at `detectEquipmentUpdates` for enchantment location-based
+    // effects goes on (CAL-1437).
+    fn resume_stand_equip<B: CollisionBlocks + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, fast_lava: bool, sounds: mut List<EntitySound>) {
+        self.heard = 0
+        self.enter(at)
+        let held = self.all[at].take() else return
+        match held {
+            Entity.Stand(stand) => self.tick_stand_rest(at, stand, lf, f, m, t, blocks, codecs, fast_lava, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -13539,19 +13623,57 @@ impl Entities {
         }
         a.level_random = self.level_random.take()
         var bred = bred_before
-        if a.tick_using(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds) {
+        let (was_alive, gets_off) = a.tick_using_to_air(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
+        self.level_random = a.level_random.take()
+        if crossbows {
+            self.crossbow_sounds = a.crossbow_sounds
+        }
+        if gets_off {
             // It got off what it rides under water as its air was done (CAL-1230): what it showed
             // so far kept, then it's got off and put where it gets off, and its tick goes on from
             // there.
             bred = self.keep_shown(id, mut a) or bred
             let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
             a = off
-            a.tick_using_on(lf, f, m, blocks, items, players, min_y, mut sounds)
         }
+        // `LivingEntity.baseTick`'s `onChangedBlock`, once `Entity.baseTick` (portal, fluids,
+        // fire, void), suffocation, drowning, and underwater dismount have run while alive
+        // (CAL-1437).
+        if was_alive {
+            let at = (i32.saturate(a.living.body.x.floor()), i32.saturate(a.living.body.y.floor()), i32.saturate(a.living.body.z.floor()))
+            if a.last_block != some(at) {
+                a.last_block = some(at)
+                if any_worn_enchanted(a.living.equipment.copy(), items) {
+                    bred = self.keep_shown(id, mut a) or bred
+                    self.all[i] = some(Entity.Mob(a))
+                    self.shown.push(Shown.ChangedBlock)
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                    self.heard = sounds.len()
+                    self.paused_base = some((i, bred))
+                    return
+                }
+            }
+        }
+        self.tick_mob_used_after_base(i, a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+    }
+
+    // The rest of `tick_mob_used` after `onChangedBlock`: `base_tick_rest`, `tick_used`, and spear
+    // stabs (CAL-1437).
+    fn tick_mob_used_after_base<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var a = mob
+        let id = a.living.body.id
+        let crossbows = a.species == PILLAGER or a.species == PIGLIN
+        if crossbows {
+            a.crossbow_sounds = self.crossbow_sounds
+        }
+        a.level_random = self.level_random.take()
+        a.tick_using_on(lf, f, m, blocks, items, players, min_y, mut sounds)
         self.level_random = a.level_random.take()
         if crossbows {
             self.crossbow_sounds = a.crossbow_sounds
         }
+        let bred = bred_before
         if let due = a.stab_due.take() {
             let stabs = self.stabs_of(mut a, due, f, m, blocks, players)
             if not stabs.is_empty() {
@@ -13603,9 +13725,29 @@ impl Entities {
     }
 
     // The mob `mob` at `i` after its use's tick, `tick_using`, `bred_before` whether it bred
-    // (CAL-159): the rest of its tick through its AI, `tick_thinking_on`, then, unless it attacked
-    // a player, the rest of its tick.
+    // (CAL-159): `detectEquipmentUpdates`' enchantment location-based effects where its live
+    // equipment differs from `located_worn` (CAL-1437), then the rest of its tick through its AI,
+    // `tick_mob_thinking`.
     fn tick_mob_on<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var a = mob
+        let id = a.living.body.id
+        if not same_worn(a.located_worn.copy(), a.living.equipment.copy()) {
+            if any_worn_enchanted(a.located_worn.copy(), items) or any_worn_enchanted(a.living.equipment.copy(), items) {
+                let updated = self.keep_shown(id, mut a) or bred_before
+                self.all[i] = some(Entity.Mob(a))
+                self.shown.push(Shown.EquipLocated)
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_equip = some((i, updated))
+                return
+            }
+            a.located_worn = a.living.equipment.copy()
+        }
+        self.tick_mob_thinking(i, a, bred_before, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+    }
+
+    fn tick_mob_thinking<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = mob
         let id = a.living.body.id
         // A zombie's goals look for villages' points of interest, its level's lent it for them
@@ -16229,7 +16371,7 @@ impl Entities {
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
-        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none {
+        if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() {
             return none
         }
         var place = self.cursor
@@ -16247,6 +16389,44 @@ impl Entities {
         return none
     }
 
+    /// The entity ID of the paused mob or armor stand that `tick_next` will resume next, if any
+    /// (CAL-1437).
+    pub fn resuming_id(self) -> i32? {
+        var idx: usize? = none
+        if let (at, _, _) = self.paused {
+            idx = some(at)
+        } else if let (at, _) = self.paused_start {
+            idx = some(at)
+        } else if let (at, _) = self.paused_base {
+            idx = some(at)
+        } else if let (at, _) = self.paused_use {
+            idx = some(at)
+        } else if let (at, _) = self.paused_equip {
+            idx = some(at)
+        } else if let at = self.paused_stand_base {
+            idx = some(at)
+        } else if let at = self.paused_stand_equip {
+            idx = some(at)
+        }
+        let at = idx else return none
+        let e = self.all[at] else return none
+        return some(id_of(e))
+    }
+
+    /// Position, sound source, and silent flag of the living entity `id`, for `HoneyBlock.fallOn`
+    /// playing its fall sound when a passenger takes fall damage (CAL-1437).
+    pub fn living_sound_info(self, id: i32) -> (f64, f64, f64, i32, bool)? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let e = self.all[self.at[id]] else return none
+        return match e {
+            Entity.Mob(m) => some((m.living.body.x, m.living.body.y, m.living.body.z, m.living.body.sound_source, m.living.silent())),
+            Entity.Stand(s) => some((s.living.body.x, s.living.body.y, s.living.body.z, s.living.body.sound_source, s.living.silent())),
+            _ => none,
+        }
+    }
+
     /// Its entities in a portal as their ticks begin, whose ways may read this tick; of the
     /// entity `id` alone (CAL-527).
     pub fn portals_due(self, id: i32) -> List<PortalDue> {
@@ -16258,8 +16438,8 @@ impl Entities {
             match e {
                 Entity.Item(i) => due_of(mut out, i.body, not i.body.removed),
                 Entity.Orb(o) => due_of(mut out, o.body, not o.body.removed),
-                Entity.Stand(a) => due_of(mut out, a.living.body, a.living.alive() and a.living.sleeping == none),
-                Entity.Mob(m) => due_of(mut out, m.living.body, m.living.alive() and m.living.sleeping == none),
+                Entity.Stand(a) => due_of_living(mut out, a.living.body, a.living.alive() and a.living.sleeping == none, a.living.walks_on_snow()),
+                Entity.Mob(m) => due_of_living(mut out, m.living.body, m.living.alive() and m.living.sleeping == none, m.living.walks_on_snow()),
                 Entity.Arrow(a) => due_of(mut out, a.body, not a.body.removed),
                 Entity.Thrown(p) => due_of(mut out, p.body, true),
                 Entity.Cloud(_) => {},
@@ -16504,11 +16684,13 @@ impl Entities {
         // lent it (CAL-681).
         a.level_random = self.level_random.take()
         a.mob_griefing = self.mob_griefing
-        if a.tick_through_air(lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds) {
+        let (was_alive, gets_off) = a.tick_base_start(lf, f, t, blocks, items, min_y, fast_lava, mut sounds)
+        self.level_random = a.level_random.take()
+        let id = a.living.body.id
+        if gets_off {
             // It got off what it rides under water as its air was done, `stopRiding`, its
             // `ENTITY_DISMOUNT` where that is, `removeVehicle`, and it's put where it gets off,
             // `dismountVehicle`; then its tick goes on from there (CAL-1230).
-            let id = a.living.body.id
             let vehicle = a.living.body.vehicle
             self.keep_stand_shown(id, mut a.living)
             self.all[i] = some(Entity.Stand(a))
@@ -16524,8 +16706,53 @@ impl Entities {
                 return
             }
             a = off
-            a.tick_on(lf, f, m, t, blocks, items, fast_lava, players, mut sounds)
         }
+        if was_alive {
+            let at = (i32.saturate(a.living.body.x.floor()), i32.saturate(a.living.body.y.floor()), i32.saturate(a.living.body.z.floor()))
+            if a.last_block != some(at) {
+                a.last_block = some(at)
+                if any_worn_enchanted(a.living.equipment.copy(), items) {
+                    self.keep_stand_shown(id, mut a.living)
+                    self.all[i] = some(Entity.Stand(a))
+                    self.shown.push(Shown.ChangedBlock)
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                    self.heard = sounds.len()
+                    self.paused_stand_base = some(i)
+                    return
+                }
+            }
+        }
+        self.tick_stand_after_base(i, a, lf, f, m, t, blocks, items, fast_lava, players, mut sounds)
+    }
+
+    // The rest of an armor stand's tick after `onChangedBlock`: `base_tick_after`, `arrows_tick`,
+    // and `detectEquipmentUpdates`' enchantment location-based effects before `aiStep` (CAL-1437).
+    fn tick_stand_after_base<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, stand: own ArmorStand, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var a = stand
+        let id = a.living.body.id
+        a.living.base_tick_after(lf, sounds.len(), players)
+        a.living.arrows_tick()
+        if not a.living.body.removed and not same_worn(a.located_worn.copy(), a.living.equipment.copy()) {
+            if any_worn_enchanted(a.located_worn.copy(), items) or any_worn_enchanted(a.living.equipment.copy(), items) {
+                self.keep_stand_shown(id, mut a.living)
+                self.all[i] = some(Entity.Stand(a))
+                self.shown.push(Shown.EquipLocated)
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_stand_equip = some(i)
+                return
+            }
+            a.located_worn = a.living.equipment.copy()
+        }
+        self.tick_stand_rest(i, a, lf, f, m, t, blocks, items, fast_lava, mut sounds)
+    }
+
+    fn tick_stand_rest<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, stand: own ArmorStand, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, fast_lava: bool, sounds: mut List<EntitySound>) {
+        var a = stand
+        a.level_random = self.level_random.take()
+        a.tick_ai_step(lf, f, m, t, blocks, items, fast_lava, mut sounds)
         self.level_random = a.level_random.take()
         a.living.body.others.clear()
         let griefing = self.mob_griefing
@@ -18977,12 +19204,16 @@ fn box_of(e: Entity) -> Aabb {
 // The body's nether portal, where it's in it and may go through it, `allowed`, put in `out`
 // (D578).
 fn due_of(out: mut List<PortalDue>, b: Body, allowed: bool) {
+    due_of_living(mut out, b, allowed, b.walks_on_snow)
+}
+
+fn due_of_living(out: mut List<PortalDue>, b: Body, allowed: bool, walks_on_snow: bool) {
     if not allowed {
         return
     }
     let p = b.portal_process else return
     if p.inside {
-        out.push(PortalDue { id: b.id, x: b.x, y: b.y, z: b.z, width: b.width, height: b.height, fall: b.fall, portal: p })
+        out.push(PortalDue { id: b.id, x: b.x, y: b.y, z: b.z, width: b.width, height: b.height, fall: b.fall, portal: p, walks_on_snow: walks_on_snow, falling_block: b.falling_block, stands_on_lava: b.stands_on_lava })
     }
 }
 
