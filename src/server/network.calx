@@ -814,9 +814,9 @@ struct Player {
     // What of that isn't living, which `stabbedEntities` doesn't count for `spear_mobs` (CAL-878).
     stabbed_unliving: List<i32> = List<i32>()
     // The hand whose spear's stabs are being dealt, as `stabAttack`'s weapon is what that slot
-    // holds, `getItemBySlot`, worn there and its enchantments done (CAL-214); the main hand's
-    // otherwise.
-    stab_hand: i32 = 0
+    // holds, `getItemBySlot`, worn there and its enchantments done, even during a Riptide spin
+    // (CAL-214, CAL-1439); none outside `stabAttack`.
+    stab_hand: i32? = none
     // How long since they last attacked or changed what's in their main hand,
     // `attackStrengthTicker`, and what was there as it last looked, `lastItemInMainHand` (D416).
     attack_ticker: i32 = 0
@@ -23378,6 +23378,7 @@ impl Network {
         let seat = es.list.player_seat(vehicle, pid, con.player.y_rot)
         let effects = es.list.effects_on(vehicle)
         let riders = es.list.passengers_of(vehicle)
+        let indirect = if triggers { es.list.indirect_player_riders(vehicle) } else { List<i32>() }
         // Where an ender dragon's part is, which `entity_at` doesn't find (CAL-1155).
         let part_at = if es.list.part_of(vehicle) != none { es.list.ridden_place(vehicle) } else { none }
         let said = es.list.take_said()
@@ -23397,7 +23398,18 @@ impl Network {
             if let at = part_at ?? self.entity_at(d, vehicle) {
                 self.post_by_player_at(mut con, "minecraft:entity_mount", at)
             }
-            self.trigger_simple(mut con, "minecraft:started_riding")
+            for p in indirect {
+                if p == pid {
+                    self.trigger_simple(mut con, "minecraft:started_riding")
+                } else if let slot = self.slot_of_entity(p) {
+                    var other = self.connections[slot].take() else continue
+                    let was = self.holding_grants
+                    self.holding_grants = true
+                    self.trigger_simple(mut other, "minecraft:started_riding")
+                    self.holding_grants = was
+                    self.connections[slot] = some(other)
+                }
+            }
         }
         var (x, y, z) = (con.player.x, con.player.y, con.player.z)
         if let ((sx, sy, sz), _) = seat {
@@ -23693,16 +23705,36 @@ impl Network {
     // The combat tracker `combat` of a mob of the level `d` whose entities are `es`, who hurt it
     // named as they show now, players or what's living there, and what caused each hurt with the
     // custom-named stack in its main hand (CAL-701); else as they showed as they hurt it.
-    fn named_now(self, es: LevelEntities, d: usize, combat: CombatTracker) -> CombatTracker {
+    fn named_now(self, es: LevelEntities, d: usize, combat: CombatTracker, active: (i32, Component, Component?)?) -> CombatTracker {
         var c = combat.copy()
         for i in 0..c.entries.len() {
             let cause = c.entries[i].cause
-            if let named = self.entry_name_in(es, d, cause) {
-                c.entries[i].cause_name = some(named)
-                c.entries[i].weapon = self.main_hand_weapon(es, d, cause)
+            var cause_done = false
+            if let (aid, name, weapon) = active {
+                if cause >= 0 and cause == aid {
+                    c.entries[i].cause_name = some(name.copy())
+                    c.entries[i].weapon = weapon.copy()
+                    cause_done = true
+                }
             }
-            if let named = self.entry_name_in(es, d, c.entries[i].direct) {
-                c.entries[i].direct_name = some(named)
+            if not cause_done {
+                if let named = self.entry_name_in(es, d, cause) {
+                    c.entries[i].cause_name = some(named)
+                    c.entries[i].weapon = self.main_hand_weapon(es, cause)
+                }
+            }
+            let direct = c.entries[i].direct
+            var direct_done = false
+            if let (aid, name, _) = active {
+                if direct >= 0 and direct == aid {
+                    c.entries[i].direct_name = some(name.copy())
+                    direct_done = true
+                }
+            }
+            if not direct_done {
+                if let named = self.entry_name_in(es, d, direct) {
+                    c.entries[i].direct_name = some(named)
+                }
             }
         }
         return c
@@ -23712,9 +23744,23 @@ impl Network {
     // of `con` kills it, by its combat tracker, `CombatTracker.getDeathMessage` (CAL-701): as
     // `mob_death_message` has it, but its credit, `getKillCredit`, the player of `con`, who hurt
     // it last, where it remembers them, else what last hurt it of the level.
-    fn lent_death_message(self, con: Connection, d: usize, es: LevelEntities, mob: Mob, lf: LivingFacts, missing: mut List<String>) -> Component? {
+    fn lent_death_message(self, con: Connection, d: usize, es: LevelEntities, items: ItemCodecs, mob: Mob, lf: LivingFacts, missing: mut List<String>) -> Component? {
         let combat = mob.living.combat.copy() else return none
-        let c = self.named_now(es, d, combat)
+        let active = match con.profile {
+            some(p) => some((con.player.entity_id, self.player_name(p), named_weapon(con.player.inventory.selected(con.player.selected), items))),
+            none => none,
+        }
+        var c = self.named_now(es, d, combat, active)
+        for i in 0..c.entries.len() {
+            let cause = c.entries[i].cause
+            let is_active = match active {
+                some((aid, _, _)) => cause >= 0 and cause == aid,
+                none => false,
+            }
+            if not is_active and self.entry_name_in(es, d, cause) != none {
+                c.entries[i].weapon = named_weapon(self.main_hand_stack(es, cause), items)
+            }
+        }
         var credit: Component? = none
         if mob.living.hurt_by_player_memory > 0 {
             if let p = con.profile {
@@ -23743,7 +23789,7 @@ impl Network {
         if es.list.is_mob(id) {
             victim = self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id))
         }
-        let c = self.named_now(es, d, combat)
+        let c = self.named_now(es, d, combat, none)
         var credit: Component? = none
         if let u = hurt_by {
             if by_player {
@@ -23831,7 +23877,7 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.entity_id == id and c.player.dim == d {
+            if c.player.entity_id == id {
                 let p = c.profile else return none
                 return some(self.player_name(p))
             }
@@ -23858,7 +23904,7 @@ impl Network {
             if c.entries[i].cause_name == none {
                 let cause = c.entries[i].cause
                 c.entries[i].cause_name = self.entry_name_in(es, d, cause)
-                c.entries[i].weapon = self.main_hand_weapon(es, d, cause)
+                c.entries[i].weapon = self.main_hand_weapon(es, cause)
             }
             if c.entries[i].direct_name == none {
                 c.entries[i].direct_name = self.entry_name_in(es, d, c.entries[i].direct)
@@ -23867,27 +23913,33 @@ impl Network {
         mob.living.combat = some(c)
     }
 
-    // The custom-named stack in the main hand of the entity `id` of the level `d`, among its
-    // entities `es`, a mob's or a player's, as a death message's `.item` names it,
-    // `getMainHandItem` (CAL-701); none for anything else.
-    fn main_hand_weapon(self, es: LevelEntities, d: usize, id: i32) -> Component? {
+    // The stack in the main hand of the entity `id`, among the level's entities `es`,
+    // a mob's or a player's in any dimension, `getMainHandItem` (CAL-701, CAL-1439).
+    fn main_hand_stack(self, es: LevelEntities, id: i32) -> Tag? {
         if id < 0 {
             return none
         }
         if es.list.is_mob(id) {
             let held = es.list.mob(id).living.equipment
-            return if held.is_empty() { none } else { self.weapon_name(held[0].copy()) }
+            return if held.is_empty() { none } else { held[0].copy() }
         }
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.entity_id == id and c.player.dim == d {
-                return self.weapon_name(c.player.inventory.selected(c.player.selected))
+            if c.player.entity_id == id {
+                return c.player.inventory.selected(c.player.selected)
             }
         }
         return none
+    }
+
+    // The custom-named stack in the main hand of the entity `id`, among the level's entities `es`,
+    // a mob's or a player's in any dimension, as a death message's `.item` names it,
+    // `getMainHandItem` (CAL-701, CAL-1439); none for anything else.
+    fn main_hand_weapon(self, es: LevelEntities, id: i32) -> Component? {
+        return self.weapon_name(self.main_hand_stack(es, id))
     }
 
     // The slot of the player of the UUID `who` playing in any level, `getPlayerInAnyDimension`
@@ -40253,11 +40305,12 @@ impl Network {
             // among the level's drops (CAL-315).
             let by = self.cause_source(d, all.list, source)
             let fired = source.projectile_fire ?? all.list.projectile_fire_of(source.direct)
+            let igniter = source.player ?? source.mob ?? (if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none })
             var cart = all.list.lend_cart(id) else return all
             var gone = false
             let drops = self.world.entity_drops
             if let lf = self.living_facts {
-                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, none, by, fired, 0)
+                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, igniter, by, fired, 0)
                 gone = cart.body.removed
             }
             if cart.primed_now {
@@ -40442,14 +40495,12 @@ impl Network {
         let es = self.take_entities(d)
         var cause = self.entity_name_in(es, d, source.cause)
         var direct = self.entity_name_in(es, d, source.direct)
-        var weapon: Component? = none
-        if source.cause >= 0 and es.list.is_mob(source.cause) {
-            weapon = self.weapon_name(es.list.mob(source.cause).living.equipment[0].copy())
-        }
+        var weapon = self.main_hand_weapon(es, source.cause)
         self.put_entities(d, es)
         if let p = con.profile {
             if source.cause >= 0 and source.cause == con.player.entity_id {
                 cause = some(self.player_name(p))
+                weapon = self.weapon_name(con.player.inventory.selected(con.player.selected))
             }
             if source.direct >= 0 and source.direct == con.player.entity_id {
                 direct = some(self.player_name(p))
@@ -50458,6 +50509,32 @@ impl Network {
                 hit.push(e)
             }
         }
+        // Snapshot entities before `thunder_hit` so converted/removed entities (e.g. Villager ->
+        // Witch, Pig -> Zombified Piglin, destroyed items/boats) still match `channeled_lightning`
+        // (CAL-1439).
+        var pre = OpenHashMap<i32, LootEntity>()
+        var check_cause = due.cause
+        if let bolt = all.list.lend_bolt(due.id) {
+            check_cause = bolt.cause
+            all.list.give_back_bolt(bolt)
+        }
+        if let who = check_cause {
+            if let slot = self.slot_of_entity(who) {
+                self.put_entities(d, all)
+                if let con = self.connections[slot].take() {
+                    let listening = con.player.advancements.listening(String("minecraft:channeled_lightning"))
+                    if not listening.is_empty() {
+                        for e in hit {
+                            if let v = self.any_looted(d, e, con) {
+                                pre.insert(e, v)
+                            }
+                        }
+                    }
+                    self.connections[slot] = some(con)
+                }
+                all = self.take_entities(d)
+            }
+        }
         for e in hit {
             all = self.thunder_hit(all, d, e, due.id)
         }
@@ -50479,7 +50556,7 @@ impl Network {
         }
         if let who = cause {
             self.put_entities(d, all)
-            self.channeled_for(d, who, hit)
+            self.channeled_for(d, who, hit, pre)
             all = self.take_entities(d)
         }
         return all
@@ -50489,7 +50566,7 @@ impl Network {
     // struck `hit` in the level `d` this tick (CAL-326): each criterion listening whose `victims`
     // each hold of one of them, `EntityPredicate.createContext`, and whose player's condition holds,
     // awarded.
-    fn channeled_for(mut self, d: usize, who: i32, hit: List<i32>) {
+    fn channeled_for(mut self, d: usize, who: i32, hit: List<i32>, pre: OpenHashMap<i32, LootEntity>) {
         let slot = self.slot_of_entity(who) else return
         var con = self.connections[slot].take() else return
         let listening = con.player.advancements.listening(String("minecraft:channeled_lightning"))
@@ -50499,8 +50576,10 @@ impl Network {
         }
         var seen = List<LootEntity>()
         for e in hit {
-            if let v = self.entity_looted(d, e, con) {
+            if let v = self.any_looted(d, e, con) {
                 seen.push(v)
+            } else if let saved = pre.find(e) {
+                seen.push(saved.copy())
             }
         }
         var matched = List<Listener>()
@@ -64251,7 +64330,7 @@ impl Network {
     // modifiers taken off as the main hand's, `postHurtEnemy`'s `MAINHAND`, which takes the main
     // hand's weapon's off too where they share their IDs (CAL-1013).
     fn damage_held(mut self, con: mut Connection, amount: i32) {
-        if con.player.stab_hand == 1 {
+        if con.player.stab_hand == some(1) {
             self.wear_at(mut con, 45, 0, amount)
             return
         }
@@ -65485,6 +65564,7 @@ impl Network {
         self.armor_pending = none
         self.living_facts = some(lf)
         self.connections[t] = some(target)
+        self.grants_due_slots()
         var mine = self.connections[slot].take() else return
         self.swung(mut mine, d, mut s)
         self.player_knockback(mut mine, t, d, s, old)
@@ -65704,33 +65784,71 @@ impl Network {
     // `entity.player.attack.nodamage`; then `postPiercingAttack`. What's deflected is
     // `attack_projectile`'s (CAL-1358). Their packet's handled, so true.
     fn attack_unhurt(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, projectile: bool) -> bool {
-        var all = es
+        let all = es
         let b = all.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
         let (tx, tz) = ((b.min_x + b.max_x) * 0.5, (b.min_z + b.max_z) * 0.5)
         if not self.attackable(con, d, b, tx, tz) or not self.charged(con) {
             self.put_entities(d, all)
             return true
         }
+        let placed = all.list.placed(id)
+        self.put_entities(d, all)
         let strength = strength_scale(con)
-        con.player.attack_ticker = 0
-        if projectile {
-            if let lent = all.list.lend_thrown(id) {
-                var thrown = lent
-                thrown.body.needs_sync = true
-                all.list.give_back_thrown(thrown)
-            } else if let lent = all.list.lend_arrow(id) {
-                var arrow = lent
-                arrow.body.needs_sync = true
-                all.list.give_back_arrow(arrow)
+        let held = weapon_item(con)
+        var base = if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 { con.player.spin_damage } else { f32.nearest(con.player.attributes.value(attribute_id(String("attack_damage")) ?? 0)) }
+        var magic = 0.0f32
+        var bypasses = false
+        var enchanted = false
+        if let items = self.items {
+            if let s = held.copy() {
+                enchanted = not items.enchantments(s.copy()).is_empty()
+                if let lf = self.living_facts {
+                    var item_kind = -1
+                    if let Tag.Str(typed) = items.component(s, String("minecraft:damage_type")) ?? Tag.End {
+                        item_kind = lf.damage.id_named(typed.copy())
+                    }
+                    let kind = if item_kind >= 0 { item_kind } else if stack_item(held.copy()) == "minecraft:mace" and can_smash(con) { lf.damage.id("mace_smash") } else { lf.damage.id("player_attack") }
+                    bypasses = lf.damage.is(kind, BYPASSES_INVULNERABILITY)
+                }
             }
         }
-        self.put_entities(d, all)
-        let damage = con.player.attributes.value(attribute_id(String("attack_damage")) ?? 0)
-        if damage > 0.0 {
+        if enchanted {
+            if let s = held.copy() {
+                if let this = self.any_looted(d, id, con) {
+                    let (ex, ey, ez) = match placed {
+                        some((at, _, _)) => at,
+                        none => (tx, b.min_y, tz),
+                    }
+                    var body = Body.made(id, 0i64, ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, 0.0)
+                    magic = strength * (self.enchanted_on(d, con, s, "minecraft:damage", mut body, this, base) - base)
+                }
+            }
+        }
+        base = base * (0.2f32 + strength * strength * 0.8f32)
+        con.player.attack_ticker = 0
+        if base > 0.0f32 or magic > 0.0f32 {
             let speed = attribute_id(String("movement_speed")) ?? 0
             let sprinting = con.player.attributes.has_modifier(speed, Identifier { namespace: "minecraft", path: "sprinting" })
             if sprinting and strength > 0.9f32 {
                 self.player_sound(d, con, "entity.player.attack.knockback")
+            }
+            if projectile {
+                let unstopped = bypasses or con.player.abilities.instabuild
+                var entities = self.take_entities(d)
+                if let lent = entities.list.lend_thrown(id) {
+                    var thrown = lent
+                    if not thrown.body.removed and (not thrown.body.is_invulnerable() or unstopped) {
+                        thrown.body.sync_velocity = true
+                    }
+                    entities.list.give_back_thrown(thrown)
+                } else if let lent = entities.list.lend_arrow(id) {
+                    var arrow = lent
+                    if not arrow.body.removed and (not arrow.body.is_invulnerable() or unstopped) {
+                        arrow.body.sync_velocity = true
+                    }
+                    entities.list.give_back_arrow(arrow)
+                }
+                self.put_entities(d, entities)
             }
             self.player_sound(d, con, "entity.player.attack.nodamage")
             self.send_level_events_with(d, mut con)
@@ -65845,7 +65963,7 @@ impl Network {
     // can be damaged, with both `max_damage` and `damage`, worn where it is, `spin_wear`, its break
     // told as the main hand's, `runIterationOnItem(.., MAINHAND, ..)` (CAL-680).
     fn weapon_wear(mut self, con: mut Connection, amount: i32, missing: mut List<String>) {
-        if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
+        if con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
             let stack = spin_stack(con) else return
             var damageable = false
             if let items = self.items {
@@ -65858,7 +65976,7 @@ impl Network {
             }
             return
         }
-        if con.player.stab_hand == 0 {
+        if con.player.stab_hand != some(1) {
             self.located_wear(mut con, 0, amount)
             return
         }
@@ -66101,6 +66219,7 @@ impl Network {
                 self.push_player(mut victim, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
             }
             self.connections[p] = some(victim)
+            self.grants_due_slots()
             if hurt {
                 var again = self.connections[slot].take() else return
                 self.player_post_attack(mut again, p, d)
@@ -67104,6 +67223,8 @@ impl Network {
     fn stand_follow_through(mut self, slot: usize, d: usize, id: i32, s: Struck, a: mut ArmorStand, gone: bool, dealt: f32, at: (f64, f64, f64)) {
         var con = self.connections[slot].take() else return
         self.attack_looks(mut con, d, s)
+        con.player.hurt_mob = some(id)
+        con.player.hurt_mob_stamp = con.player.own_ticks
         self.hurt_enemy(mut con, d, a.living.body.copy())
         if s.enchanted or s.armored {
             if gone {
@@ -67175,7 +67296,10 @@ impl Network {
             self.connections[slot] = some(con)
             return
         }
-        if self.knockback_of(con, d, s, mut b.body, this.copy()) > 0.0f32 {
+        let power = self.knockback_of(con, d, s, mut b.body, this.copy())
+        if power > 0.0f32 {
+            let turn = con.player.y_rot * 0.017453292f32
+            b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power))
             slowed(mut con)
         }
         let bounds = b.body.bounding_box()
@@ -67194,6 +67318,8 @@ impl Network {
             self.sweep_end(mut after, d)
         }
         self.attack_looks(mut after, d, s)
+        after.player.hurt_mob = none
+        after.player.hurt_mob_stamp = after.player.own_ticks
         if s.enchanted {
             self.unliving_post_attack(mut after, d, b.body, b.silent(), this, false, none, none)
         }
@@ -67257,7 +67383,10 @@ impl Network {
             self.connections[slot] = some(con)
             return
         }
-        if self.knockback_of(con, d, s, mut b.body, this.copy()) > 0.0f32 {
+        let power = self.knockback_of(con, d, s, mut b.body, this.copy())
+        if power > 0.0f32 {
+            let turn = con.player.y_rot * 0.017453292f32
+            b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power))
             slowed(mut con)
         }
         let bounds = b.body.bounding_box()
@@ -67276,6 +67405,8 @@ impl Network {
             self.sweep_end(mut after, d)
         }
         self.attack_looks(mut after, d, s)
+        after.player.hurt_mob = none
+        after.player.hurt_mob_stamp = after.player.own_ticks
         if s.enchanted {
             self.unliving_post_attack(mut after, d, b.body, b.silent(), this, false, none, none)
         }
@@ -68054,6 +68185,8 @@ impl Network {
             self.sweep_end(mut after, d)
         }
         self.attack_looks(mut after, d, s)
+        after.player.hurt_mob = none
+        after.player.hurt_mob_stamp = after.player.own_ticks
         if s.enchanted {
             self.crystal_post_attack(mut after, d, c)
         }
@@ -68123,6 +68256,8 @@ impl Network {
             self.sweep_end(mut after, d)
         }
         self.attack_looks(mut after, d, s)
+        after.player.hurt_mob = none
+        after.player.hurt_mob_stamp = after.player.own_ticks
         if s.enchanted {
             self.effect_owner = owner
             self.unliving_post_attack(mut after, d, b, silent, this, false, none, some(by))
@@ -68248,6 +68383,8 @@ impl Network {
             self.sweep_end(mut after, d)
         }
         self.attack_looks(mut after, d, s)
+        after.player.hurt_mob = none
+        after.player.hurt_mob_stamp = after.player.own_ticks
         let found = self.take_entities(d)
         let dragon = if found.list.is_mob(owner) { some(found.list.mob(owner).living.body.copy()) } else { none }
         self.put_entities(d, found)
@@ -68883,7 +69020,7 @@ impl Network {
                 for i in 0..c.entries.len() {
                     if c.entries[i].cause == con.player.entity_id and c.entries[i].cause_name == none {
                         c.entries[i].cause_name = some(self.player_name(p))
-                        c.entries[i].weapon = self.weapon_name(con.player.inventory.selected(con.player.selected))
+                        c.entries[i].weapon = named_weapon(con.player.inventory.selected(con.player.selected), items)
                     }
                 }
             }
@@ -69012,7 +69149,7 @@ impl Network {
             let named = custom_name_of(mob.living) != none
             var message: Component? = none
             if owner != none or named {
-                message = self.lent_death_message(con, d, es, mob, lf, mut missing)
+                message = self.lent_death_message(con, d, es, items, mob, lf, mut missing)
             }
             if let o = owner {
                 if let m = message {
@@ -69725,7 +69862,7 @@ impl Network {
             }
             if let t = taken {
                 self.wear_taken(mut con, d, t, drop, n)
-            } else if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
+            } else if con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
                 // A spin's trident, worn where it is, as vanilla's is the same stack, wherever
                 // it's gone since, `getWeaponItem`'s `autoSpinAttackItemStack`, nowhere once it's
                 // been emptied, and its break told as the main hand's, `hurtAndBreak(.., MAINHAND)`
@@ -71964,6 +72101,7 @@ impl Network {
                 self.close(mut con)
             }
             self.connections[slot] = some(con)
+            self.grants_due_slots()
             // What its entities heard as it ran, told them now, as `GameEventDispatcher.post` has
             // each listener handle it there and then, not as the next tick starts: an allay a
             // use's `JUKEBOX_STOP_PLAY` reached stopped dancing before its tracker next runs
@@ -84871,6 +85009,7 @@ impl Network {
                     let who = player_id(con)
                     on = self.board_forced(rd, mut con, (who.most, who.least), vid, none, true)
                     self.connections[slot] = some(con)
+                    self.grants_due_slots()
                 }
             },
             Picked.Entity(d, id) => {
@@ -85032,6 +85171,7 @@ impl Network {
                         self.living_facts = some(facts)
                     }
                     self.connections[slot] = some(con)
+                    self.grants_due_slots()
                 }
             },
             Picked.Entity(d, id) => {
@@ -91265,7 +91405,10 @@ impl Network {
             } else if let slot = self.slot_of_entity(who) {
                 if let taken = self.connections[slot].take() {
                     var other = taken
+                    let was = self.holding_grants
+                    self.holding_grants = true
                     self.trigger_simple(mut other, "minecraft:avoid_vibration")
+                    self.holding_grants = was
                     self.connections[slot] = some(other)
                 }
             }
@@ -91812,7 +91955,7 @@ impl Network {
                 if was == none {
                     con.player.located.push(ActiveLocated { slot: slot, entry: conditional.copy() })
                 }
-                self.located_do(mut con, f, shared.value, slot, conditional, was == none)
+                self.located_do(mut con, f, shared.value, slot, conditional, was == none, false)
             } else if let i = was {
                 let gone = con.player.located.remove(i)
                 located_off(mut con, gone.entry)
@@ -92563,7 +92706,7 @@ impl Network {
     // 3, each where its predicate holds as it comes to it, `ReplaceDisk`, its game event coming
     // with game events; and, as a tick's effects do too, the stack's wear, its particles and its
     // sound (D525). What else is said to be missing.
-    fn located_do(mut self, con: mut Connection, f: Facts, loot: Loot, slot: usize, conditional: LocatedEntry, became: bool) {
+    fn located_do(mut self, con: mut Connection, f: Facts, loot: Loot, slot: usize, conditional: LocatedEntry, became: bool, weapon: bool) {
         let d = con.player.dim
         for what in conditional.what {
             match what {
@@ -92585,7 +92728,17 @@ impl Network {
                         self.levels[d].unimplemented(m)
                     }
                 },
-                Located.ItemDamage(amount) => self.located_wear(mut con, slot, amount),
+                Located.ItemDamage(amount) => {
+                    if weapon {
+                        var missing = List<String>()
+                        self.weapon_wear(mut con, amount, mut missing)
+                        for m in missing {
+                            self.levels[d].unimplemented(m)
+                        }
+                    } else {
+                        self.located_wear(mut con, slot, amount)
+                    }
+                },
                 Located.Particles(effect) => {
                     let at = (con.player.x, con.player.y, con.player.z)
                     self.enchanted_particles(mut con, at, effect)
@@ -93236,7 +93389,7 @@ impl Network {
     // lunge's wear, exhaustion, impulse and sound.
     fn piercing_effects(mut self, con: mut Connection) {
         let d = con.player.dim
-        let stack = worn_in(con, 0) else return
+        let stack = weapon_item(con) else return
         let shared = self.levels[d].world_loot() else return
         let entries = piercing_entries(shared.value, stack)
         if entries.is_empty() {
@@ -93259,7 +93412,7 @@ impl Network {
                 self.levels[d].unimplemented(m)
             }
             if holds {
-                self.located_do(mut con, f, shared.value, 0, conditional, false)
+                self.located_do(mut con, f, shared.value, 0, conditional, false, true)
             }
         }
         self.item_facts = some(t)
@@ -93300,7 +93453,7 @@ impl Network {
                     self.levels[d].unimplemented(m)
                 }
                 if holds {
-                    self.located_do(mut con, f, shared.value, slot, conditional, false)
+                    self.located_do(mut con, f, shared.value, slot, conditional, false, false)
                 }
             }
         }
@@ -93772,8 +93925,8 @@ impl Network {
         let es = self.take_entities(d)
         if out.cause == none {
             out.cause = self.entry_name_in(es, d, source.cause)
-            if out.weapon == none and source.cause >= 0 and es.list.is_mob(source.cause) {
-                out.weapon = self.weapon_name(es.list.mob(source.cause).living.equipment[0].copy())
+            if out.weapon == none {
+                out.weapon = self.main_hand_weapon(es, source.cause)
             }
         }
         if out.direct == none and source.cause < 0 {
@@ -93783,6 +93936,9 @@ impl Network {
         if let p = con.profile {
             if out.cause == none and source.cause >= 0 and source.cause == con.player.entity_id {
                 out.cause = some(self.player_name(p))
+                if out.weapon == none {
+                    out.weapon = self.weapon_name(con.player.inventory.selected(con.player.selected))
+                }
             }
             if out.direct == none and source.direct >= 0 and source.direct == con.player.entity_id {
                 out.direct = some(self.player_name(p))
@@ -94036,7 +94192,10 @@ impl Network {
                 found = p.id.most == most and p.id.least == least
             }
             if found {
+                let was = self.holding_grants
+                self.holding_grants = true
                 self.player_hurt_entity(mut other, me.copy(), dealt, taken, blocked, hit.copy())
+                self.holding_grants = was
             }
             self.connections[slot] = some(other)
             if found {
@@ -95223,7 +95382,7 @@ impl Network {
         let b = boat.body.bounding_box()
         let blocked = not m.colliders(f, self.levels[d], b, boat.body.mover()).is_empty()
         self.movement = some(m)
-        if blocked or self.boat_obstructed(d, b, con.player.entity_id, con) {
+        if blocked or self.boat_obstructed(d, b, con.player.entity_id, con) or border_collides(self.border_of(d), boat.body.x, boat.body.z, b) {
             return
         }
         // Their connection's out, so they're paired with it as it's added, as the others are,
@@ -99033,13 +99192,13 @@ impl Network {
         let hand = used_hand(con)
         var affected = false
         // Each stab's weapon what's in the hand it's used from, an off hand's too (CAL-214).
-        con.player.stab_hand = hand
+        con.player.stab_hand = some(hand)
         for s in stabs {
             if self.player_stab(mut con, d, s, hand) {
                 affected = true
             }
         }
-        con.player.stab_hand = 0
+        con.player.stab_hand = none
         if affected {
             let me_id = con.player.entity_id
             self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me_id, event: 2i8 }))
@@ -99145,11 +99304,13 @@ impl Network {
         let (kind, duration) = self.swing_animation(con, 0, "minecraft:attack_animation")
         let stabs = self.player_stabs(mut con, held.copy(), k, 0, damage, false)
         var hit = false
+        con.player.stab_hand = some(0)
         for s in stabs {
             if self.player_stab(mut con, d, s, 0) {
                 hit = true
             }
         }
+        con.player.stab_hand = none
         con.player.attack_ticker = 0
         self.piercing_effects(mut con)
         if let Tag.Compound(c) = p {
@@ -100597,6 +100758,11 @@ impl Network {
         let height = f64(scaled_pose_size(target.player.entity_data.number(POSE_ID), target.player.scale).1)
         let at = (target.player.x, target.player.y + height * 0.5, target.player.z)
         self.connections[t] = some(target)
+        if not self.held_grants.is_empty() {
+            let l = self.lent_back(con)
+            self.grants_due_slots()
+            self.took_back(mut con, l)
+        }
         if not hurt and not s.knocks and not dismounted {
             return false
         }
@@ -101577,7 +101743,8 @@ impl Network {
         }
         if there {
             let es = self.take_entities(d)
-            con.player.combat = self.named_now(es, d, con.player.combat)
+            let active = if con.profile != none { some((me, victim.copy(), self.weapon_name(con.player.inventory.selected(con.player.selected)))) } else { none }
+            con.player.combat = self.named_now(es, d, con.player.combat, active)
             if let (killer, _) = con.player.hurt_by_mob {
                 if let named = self.entity_name_in(es, d, killer) {
                     credit = some(named)
@@ -101809,7 +101976,10 @@ impl Network {
         // The scores their kill sends every player, sent them too once it's done, as they're
         // out of the connections meanwhile (CAL-164).
         self.held_scores = some(List<List<u8>>())
+        let was = self.holding_grants
+        self.holding_grants = true
         self.killed_by_player(mut other, me, victim_name, victim_shown, blow)
+        self.holding_grants = was
         let held = self.held_scores.take() ?? List<List<u8>>()
         self.connections[slot] = some(other)
         for packet in held {
@@ -106385,10 +106555,13 @@ fn player_aim(con: Connection) -> Aim {
 // as it is now, `spin_stack` (CAL-214, CAL-680), else their main hand's; in a stab, the stab's
 // slot's, `stabAttack`'s `weaponItem`, which its wear, `hurtEnemy` and post-attack effects take.
 fn weapon_of(con: Connection) -> Tag? {
+    if let hand = con.player.stab_hand {
+        return held_in(con, hand)
+    }
     if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
         return spin_stack(con)
     }
-    return held_in(con, con.player.stab_hand)
+    return held_in(con, 0)
 }
 
 // `Player.getWeaponItem` itself: the trident they spin with, else their main hand's, even in a
