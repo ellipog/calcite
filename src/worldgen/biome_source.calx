@@ -300,6 +300,132 @@ impl BiomeSource {
         ctx.put_f32(weirdness)
     }
 
+    /// Evaluates an entire 4x4 block of chunks (`bx << 2 .. (bx+1) << 2`) in one 16x1x16 / 16xnyx16
+    /// climate volume pass when all 6 climate samplers are point-pure and the 5 horizontal channels
+    /// are XZ-only. Returns `true` and appends the 16 chunks' biome lists (`z` outer, `x` inner)
+    /// into `out_chunks`, or returns `false` if the caller should fall back to per-chunk evaluation.
+    pub fn block_4x4_in(self, p: Program, c: ClimateSampler, ctx: mut Context, bx: i32, bz: i32, min_y: i32, height: i32, last: mut i32, out_chunks: mut List<List<i32>>) -> bool ! Thrown {
+        match self.kind {
+            Kind.Multi => {},
+            _ => return false,
+        }
+        let ny = height >> 2
+        if ny <= 1 {
+            return false
+        }
+        if not is_xz_only(p, c.temperature) or not is_xz_only(p, c.humidity) or not is_xz_only(p, c.continentalness) or not is_xz_only(p, c.erosion) or not is_xz_only(p, c.weirdness) or is_xz_only(p, c.depth) {
+            return false
+        }
+        if not point_matches_volume(p, c.temperature) or not point_matches_volume(p, c.humidity) or not point_matches_volume(p, c.continentalness) or not point_matches_volume(p, c.erosion) or not point_matches_volume(p, c.depth) or not point_matches_volume(p, c.weirdness) {
+            return false
+        }
+        ctx.reset()
+        let qx0 = (bx << 2) * 4
+        let qz0 = (bz << 2) * 4
+        let qy = min_y >> 2
+        let bottom = min_y >> 4
+        let top = (min_y + height) >> 4
+        let v2d = try volume(16, 1, 16, qx0 << 2, qy << 2, qz0 << 2, 4, 4, 4)
+        let v3d = try volume(16, ny, 16, qx0 << 2, qy << 2, qz0 << 2, 4, 4, 4)
+        let size3d = v3d.size()
+        if size3d < 0 {
+            return false
+        }
+        let n3d = usize.wrap(size3d)
+        var temperature = ctx.take_f32(256usize)
+        var humidity = ctx.take_f32(256usize)
+        var continentalness = ctx.take_f32(256usize)
+        var erosion = ctx.take_f32(256usize)
+        var weirdness = ctx.take_f32(256usize)
+        var depth = ctx.take_f32(n3d)
+        try fill(p, mut ctx, c.temperature, mut temperature, v2d)
+        try fill(p, mut ctx, c.humidity, mut humidity, v2d)
+        try fill(p, mut ctx, c.continentalness, mut continentalness, v2d)
+        try fill(p, mut ctx, c.erosion, mut erosion, v2d)
+        try fill(p, mut ctx, c.weirdness, mut weirdness, v2d)
+        try fill(p, mut ctx, c.depth, mut depth, v3d)
+        var qt: [i64; 256] = [0; 256]
+        var qh: [i64; 256] = [0; 256]
+        var qc: [i64; 256] = [0; 256]
+        var qe: [i64; 256] = [0; 256]
+        var qw: [i64; 256] = [0; 256]
+        for col in 0..256usize {
+            qt[col] = quantize(temperature[col])
+            qh[col] = quantize(humidity[col])
+            qc[col] = quantize(continentalness[col])
+            qe[col] = quantize(erosion[col])
+            qw[col] = quantize(weirdness[col])
+        }
+        let root_lo4 = self.tree.value.root_depth_lo()
+        let per_chunk = if top > bottom { usize.wrap((top - bottom) * 64) } else { 0usize }
+        for cz_off in 0..4 {
+            for cx_off in 0..4 {
+                var out = List<i32>()
+                if per_chunk > 0 {
+                    out.reserve(per_chunk)
+                }
+                var col_low_leaf: [i32; 16] = [-1; 16]
+                var col_low_biome: [i32; 16] = [0; 16]
+                for section in bottom..top {
+                    let sy = section * 4
+                    for x in 0..4 {
+                        let gx = cx_off * 4 + x
+                        for y in 0..4 {
+                            let dy = sy + y - qy
+                            for z in 0..4 {
+                                let gz = cz_off * 4 + z
+                                let lcol = usize.wrap(z * 4 + x)
+                                let gcol = usize.wrap(gz * 16 + gx)
+                                let i = usize.wrap((gz * 16 + gx) * ny + dy)
+                                let qd = quantize(depth[i])
+                                let t = Target { values: [qt[gcol], qh[gcol], qc[gcol], qe[gcol], qd, qw[gcol], 0] }
+                                let cached = col_low_leaf[lcol]
+                                if cached >= 0 and qd <= root_lo4 {
+                                    if last == cached {
+                                        out.push(col_low_biome[lcol])
+                                        continue
+                                    }
+                                    if self.tree.value.last_is_optimal(last, t) {
+                                        out.push(self.biomes[usize.wrap(last)])
+                                        continue
+                                    }
+                                    last = cached
+                                    out.push(col_low_biome[lcol])
+                                    continue
+                                }
+                                let prev_last = last
+                                let found = self.tree.value.search(t, mut last)
+                                if found < 0 {
+                                    ctx.put_f32(temperature)
+                                    ctx.put_f32(humidity)
+                                    ctx.put_f32(continentalness)
+                                    ctx.put_f32(erosion)
+                                    ctx.put_f32(weirdness)
+                                    ctx.put_f32(depth)
+                                    fail Thrown { exception: "IllegalStateException", message: "No biome fits the climate target" }
+                                }
+                                let b = self.biomes[usize.wrap(found)]
+                                if cached < 0 and found != prev_last and qd <= root_lo4 and self.tree.value.is_zero_5d_low_depth(found, t) {
+                                    col_low_leaf[lcol] = found
+                                    col_low_biome[lcol] = b
+                                }
+                                out.push(b)
+                            }
+                        }
+                    }
+                }
+                out_chunks.push(out)
+            }
+        }
+        ctx.put_f32(temperature)
+        ctx.put_f32(humidity)
+        ctx.put_f32(continentalness)
+        ctx.put_f32(erosion)
+        ctx.put_f32(weirdness)
+        ctx.put_f32(depth)
+        return true
+    }
+
     /// Volume-batched horizontal biome search for a `Kind.Multi` source when all six climate
     /// samplers give the exact same bits over a volume as point-by-point. Returns `(false, none)`
     /// when the caller should fall back to point sampling.
