@@ -169,7 +169,7 @@ import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
 import rig.command_list.{split_commands}
 import rig.play_fuzz.{fuzz_name, scenario_steps}
-import rig.tick_clock.{TickClock}
+import rig.tick_clock.{JoinTimes, TickClock}
 import resources.identifier.{Identifier}
 import server.chunks.{in_view_count}
 import server.gate.{ack_channel, expect_channel}
@@ -306,6 +306,11 @@ struct Bot {
     y: f64 = 0.0
     z: f64 = 0.0
     chunks: u64 = 0
+    // How many chunks its view holds, which it's loaded once it has (CAL-1382).
+    view_chunks: u64 = 0
+    // Paced, the time packets its join ends by, for a scenario whose first steps go by the
+    // server's clock (rig.tick_clock, CAL-1382).
+    join_times: JoinTimes = JoinTimes()
     // The bot's entity, once its death's told, which it respawns from once it's out of its level,
     // as a player clicks the death screen's button once it's there (D428).
     dead: i32 = -1
@@ -665,6 +670,14 @@ impl Bot {
                 State.Play => {
                     if name == "set_time" {
                         self.times_read += 1
+                        // Paced, a join whose first steps go by the server's clock ends at a time
+                        // packet, the second after its view's chunks, so the steps due by it go
+                        // at this one on both servers, as unpaced (CAL-1382).
+                        if self.phase == Phase.Join and self.joins_by_time() and self.join_times.timed(self.chunks >= self.view_chunks) and self.loaded {
+                            self.phase = Phase.Dig
+                            self.dig_at = 0
+                            self.dig(net, now)
+                        }
                     }
                     if name == "keep_alive" {
                         self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
@@ -1422,6 +1435,21 @@ impl Bot {
         return self.scenario == "fortress-spawns" or self.scenario == "spill" or self.scenario == "dig-timed" or self.scenario == "use-books" or self.scenario == "throws" or self.scenario == "locate" or self.scenario == "structure-piece" or self.scenario == "structure-reload" or self.scenario == "place-commands" or self.scenario == "place-edge" or self.scenario == "explorer-maps" or self.scenario == "explorer-claimed" or self.scenario == "locate-saved" or self.scenario == "locate-old" or self.scenario == "hero-gifts" or self.scenario == "splash" or self.scenario == "linger" or self.scenario == "traders" or self.scenario == "beacon-menu" or self.scenario == "beacons" or self.scenario == "eaten" or self.scenario == "undying" or self.scenario == "lifted" or self.scenario == "dosed" or self.scenario == "tipped" or self.scenario == "bane" or self.scenario == "zombie" or self.scenario == "arrows" or self.scenario == "skeleton" or self.scenario == "spider" or self.scenario == "creeper" or self.scenario == "enderman" or self.scenario == "ender" or self.scenario == "armadillo" or self.scenario == "requeue" or self.scenario == "requeue-moves" or self.scenario == "brush" or self.scenario == "cure" or self.scenario == "villager" or self.scenario == "villagers" or self.scenario == "compost" or self.scenario == "asleep" or self.scenario == "breed" or self.scenario == "hearsay" or self.scenario == "gossip-throw" or self.scenario == "bell" or self.scenario == "sculk-eaten" or self.scenario == "jigsaw-generate" or self.scenario == "structure-origin" or self.scenario == "chunk-spawns" or self.scenario == "old-blend" or self.scenario == "bastion-placed" or self.scenario == "trial-placed" or self.scenario == "lurk-camp-chest" or self.scenario == "reload-gen-workers" or self.scenario == "explorer-mid-tick" or self.scenario == "explorer-cart-tick" or self.scenario == "dolphin-treasure" or self.scenario == "mansion-maps" or self.scenario == "test-suggestions" or self.scenario == "pack-preset" or self.scenario == "preset-single-biome"
     }
 
+    // Whether its join ends at a time packet rather than a second after the server's last word
+    // (rig.tick_clock, CAL-1382): paced, where its first steps go by the server's clock, but
+    // `hunted()`'s, which don't wait for the join to go quiet, and Mate's marks, which it has
+    // from its login.
+    fn joins_by_time(self) -> bool {
+        if self.clock.unpaced or self.hunted() {
+            return false
+        }
+        let steps = steps_of(self.scenario)
+        if steps.is_empty() or not steps[0].name.is_empty() {
+            return false
+        }
+        return not (self.scenario.ends_with("-mate") and steps.len() == 1 and marks_only(steps[0].copy()))
+    }
+
     // The ID of the `k`th entity of the type `kind`, by its name, the server sent, none where it
     // sent fewer (CAL-465, CAL-469).
     fn added_kind(self, kind: String, k: usize) -> i32? {
@@ -1530,7 +1558,10 @@ impl Bot {
                         self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
                     }
                 }
-                let ready = settled or (self.hunted() and self.timed.is_empty() and self.leave_at < 0)
+                // Paced, a join whose first steps go by the server's clock ends at a time packet
+                // instead, which `handle` reads (CAL-1382).
+                let by_time = self.joins_by_time()
+                let ready = (settled and not by_time) or (self.hunted() and self.timed.is_empty() and self.leave_at < 0)
                 if self.loaded and ready and steps_of(self.scenario).len() > 0 {
                     self.phase = Phase.Dig
                     self.dig_at = 0
@@ -1545,7 +1576,7 @@ impl Bot {
                     for (slot, stack) in creative_slots() {
                         self.send(net, packet(ServerboundSetCreativeModeSlot { slot: slot, stack: stack.copy() }, State.Play))
                     }
-                } else if self.loaded and settled and not self.watching() {
+                } else if self.loaded and settled and not self.watching() and not by_time {
                     self.phase = Phase.Walk
                     self.step(String("walk"), now)
                 }
@@ -44378,6 +44409,7 @@ fn main() {
     bots.push(new_bot(net, port, scenario.copy(), String("Bot")))
     bots[0].late_ns = late_ms * 1000000
     bots[0].clock.unpaced = unpaced
+    bots[0].view_chunks = view_chunks
     if has_mate(scenario) {
         bots[0].mate_at = 100
     }
@@ -44513,6 +44545,7 @@ fn main() {
             bots.push(new_bot(net, port, "{scenario}-mate", String("Mate")))
             bots[1].late_ns = late_ms * 1000000
             bots[1].clock.unpaced = unpaced
+            bots[1].view_chunks = view_chunks
             bots[1].start(net, port)
             ended.push(false)
         }
