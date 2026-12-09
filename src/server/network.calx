@@ -9700,22 +9700,15 @@ impl Network {
             if not ids.is_empty() {
                 self.ready_map_index()
             }
-            self.levels[d].map_facts = self.world.maps.facts()
-            self.levels[d].next_map = self.world.maps.last + 1
             self.levels[d].crafter_recipes = some(self.crafter_recipes.copy())
         }
     }
 
-    // The maps the level `d`'s crafters made as its block ticks ran, made,
-    // `MapItem.onCraftedPostProcess` (CAL-495), and the `RecipeCache` they looked in back.
+    // The crafters' `RecipeCache` back (CAL-495, CAL-1484); newly scaled maps live directly in
+    // `map_loan` and return with `maps_back`.
     fn crafter_maps_back(mut self, d: usize) {
         if let cache = self.levels[d].crafter_recipes.take() {
             self.crafter_recipes = cache
-        }
-        let made = self.levels[d].made_maps.copy()
-        if not made.is_empty() {
-            self.levels[d].made_maps.clear()
-            self.make_menu_maps(made)
         }
     }
 
@@ -42770,6 +42763,7 @@ impl Network {
             }
         }
         self.make_drops(d)
+        self.send_level_events(d)
         let es = self.take_entities(d)
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
@@ -52022,15 +52016,19 @@ impl Network {
             for (cart, slots) in self.levels[d].take_carts_unpacked() {
                 all.list.cart_unpacked(cart, slots)
             }
-            if self.levels[d].has_drops() {
+            if self.levels[d].has_drops() or self.levels[d].has_events() {
                 self.put_entities(d, all)
-                self.make_drops(d)
-                self.send_level_events(d)
+                self.flush_level_work(d)
                 all = self.take_entities(d)
             }
             self.levels[d].scrape_copper(x, y, z)
             for (cart, slots) in self.levels[d].take_carts_unpacked() {
                 all.list.cart_unpacked(cart, slots)
+            }
+            if self.levels[d].has_drops() or self.levels[d].has_events() {
+                self.put_entities(d, all)
+                self.flush_level_work(d)
+                all = self.take_entities(d)
             }
             if let shared = self.levels[d].shared_env() {
                 let by = if due.fell { EventSource { id: due.id, uuid: some(due.uuid) } } else { all.list.event_source(due.id) }
@@ -52266,6 +52264,7 @@ impl Network {
         }
         if let who = cause {
             self.put_entities(d, all)
+            self.flush_level_work(d)
             self.channeled_for(d, who, hit, pre)
             all = self.take_entities(d)
         }
@@ -52400,8 +52399,13 @@ impl Network {
                     m.mooshroom_struck(bolt, mut sounds)
                     all.list.give_back_mob(m)
                 }
-                for s in sounds {
-                    self.play_item_sound(d, s)
+                if not sounds.is_empty() {
+                    for s in sounds {
+                        self.play_item_sound(d, s)
+                    }
+                    self.put_entities(d, all)
+                    self.send_level_events(d)
+                    all = self.take_entities(d)
                 }
                 return all
             }
@@ -53317,7 +53321,7 @@ impl Network {
                         continue
                     }
                     let state = self.levels[d].collision_state(bx, by, bz) else continue
-                    let boxes = m.outline_boxes(f, state, bx, bz)
+                    let boxes = if m.is_lid(state) { m.boxes_at(f, self.levels[d], state, bx, by, bz, Mover.empty()) } else { m.outline_boxes(f, state, bx, bz) }
                     if boxes.is_empty() {
                         continue
                     }
@@ -67323,9 +67327,24 @@ impl Network {
             }
             return self.attack_projectile(mut con, d, es, id, true)
         }
+        if es.list.is_falling(id) {
+            // `Player.attack` on a falling block, which can't be attacked,
+            // `FallingBlockEntity.isAttackable`, so does nothing (CAL-1484).
+            self.put_entities(d, es)
+            return true
+        }
         if not es.list.is_mob(id) {
             let stand = es.list.is_stand(id)
-            let body = if es.list.is_orb(id) { es.list.orb(id).body.copy() } else if stand { es.list.stand(id).living.body.copy() } else { es.list.item(id).body.copy() }
+            let body = if es.list.is_orb(id) {
+                es.list.orb(id).body.copy()
+            } else if stand {
+                es.list.stand(id).living.body.copy()
+            } else if es.list.is_item(id) {
+                es.list.item(id).body.copy()
+            } else {
+                self.put_entities(d, es)
+                return true
+            }
             self.put_entities(d, es)
             if not self.attackable(con, d, body.bounding_box(), body.x, body.z) {
                 return true
@@ -72426,6 +72445,7 @@ impl Network {
     // event 3 to those who see it, `broadcastEntityEvent`.
     fn after_kill(mut self, con: mut Connection, d: usize, id: i32) {
         self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         let es = self.take_entities(d)
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
@@ -73367,11 +73387,14 @@ impl Network {
         if let m = done.missing.take() {
             self.levels[d].unimplemented(m)
         }
-        // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201).
+        // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201), and how
+        // many sounds preceded taming (e.g. `Parrot.mobInteract`'s `entity.parrot.eat`, CAL-1484).
         var tamed: LootEntity? = none
-        for e in mob.living.shown {
-            if let Shown.Tamed(_) = e {
+        var tamed_after: usize = 0
+        for i in 0..mob.living.shown.len() {
+            if let Shown.Tamed(_) = mob.living.shown[i] {
                 tamed = some(mob.loot_entity())
+                tamed_after = mob.living.shown_after[i]
             }
         }
         let id = mob.living.body.id
@@ -73429,8 +73452,25 @@ impl Network {
         }
         // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201), after
         // what the use dropped, as a nautilus's food's water bucket, with its level's entities
-        // back for what its advancement's rewards do (CAL-1226).
+        // back for what its advancement's rewards do (CAL-1226); any sounds played before taming
+        // (such as `Parrot.mobInteract`'s `entity.parrot.eat`) flush first (CAL-1484).
         if let t = tamed {
+            let heard_tamed = if tamed_after < done.sounds.len() { tamed_after } else { done.sounds.len() }
+            if heard_tamed > 0 {
+                var rest = List<EntitySound>()
+                for k in 0..done.sounds.len() {
+                    if k < heard_tamed {
+                        self.play_item_sound(d, done.sounds[k].copy())
+                    } else {
+                        rest.push(done.sounds[k].copy())
+                    }
+                }
+                done.sounds = rest
+                if let n = lead {
+                    lead = some(if n > heard_tamed { n - heard_tamed } else { 0 })
+                }
+                self.send_level_events_with(d, mut con)
+            }
             self.tamed_for(mut con, t)
         }
         // Each added and seen by the player too, who's out of the connections, as `addFreshEntity`
