@@ -821,6 +821,8 @@ pub struct Worker {
     // What it was made from, which `/reload` makes it again from with the tags bound again
     // (CAL-880).
     setup: GenSetup
+    // Reusable direct `u16 -> palette_index` LUT for `to_chunk` (255 = absent).
+    pack_lut: List<u8> = List<u8>()
 }
 
 impl Worker {
@@ -1144,7 +1146,7 @@ impl Worker {
                 var lines = List<Entry>()
                 var rest = rest_of(self.g.env.facts, self.placer.structures, made, refs, starts, x, z, mut lines)
                 rest.blending = blending
-                Made.Finished(x, z, to_chunk(self.g.env.facts.table, made, biomes.value, true), rest, lines)
+                Made.Finished(x, z, to_chunk_with_lut(self.g.env.facts.table, made, biomes.value, true, mut self.pack_lut), rest, lines)
             },
         }
     }
@@ -2305,6 +2307,11 @@ pub fn blended_biomes(blend: mut Blender, x: i32, z: i32, min_y: i32, height: i3
 }
 
 fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_disk: bool) -> Chunk {
+    var empty_lut = List<u8>()
+    return to_chunk_with_lut(table, made, biomes, cache_disk, mut empty_lut)
+}
+
+fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
     let f = made.filled
     let non_air = made.non_air
     // The sections above the last the chunk kept are only air.
@@ -2313,6 +2320,10 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
     let strategy = table.block_strategy()
     let biome_strategy = table.biome_strategy()
     let air16 = u16.wrap(AIR_STATE)
+    let use_lut = cache_disk
+    if use_lut and lut.len() < 65536usize {
+        lut = [255u8; 65536]
+    }
     var row = List<u32>()
     var sections = List<Section>()
     sections.reserve(count)
@@ -2380,8 +2391,66 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
         pal[0] = air16
         var pcnt: [i32; 16] = [0; 16]
         var plen: usize = 1
-        var air_rank: usize = 0
         var longs: List<i64> = [0; 256]
+        var overflow = false
+        if use_lut {
+            unsafe {
+                let sp = f.states.as_ptr().add(base)
+                let lp = longs.as_mut_ptr()
+                let lut_p = lut.as_mut_ptr()
+                lut_p.add(usize(air16)).write(0u8)
+                for w in 0..256usize {
+                    let rptr = sp.add(w << 4)
+                    let r0 = rptr.read()
+                    var rdiff: u16 = 0u16
+                    for k in 1..16usize {
+                        rdiff = rdiff | (rptr.add(k).read() ^ r0)
+                    }
+                    if rdiff == 0u16 {
+                        var idx = lut_p.add(usize(r0)).read()
+                        if idx == 255u8 {
+                            if plen < 16 {
+                                idx = u8.wrap(plen)
+                                pal[plen] = r0
+                                lut_p.add(usize(r0)).write(idx)
+                                plen += 1
+                            } else {
+                                overflow = true
+                                break
+                            }
+                        }
+                        lp.add(w).write(i64.wrap(u64(idx) * 0x1111111111111111u64))
+                        pcnt[usize(idx)] += 16
+                        continue
+                    }
+                    var word: u64 = 0
+                    for k in 0..16usize {
+                        let v = rptr.add(k).read()
+                        var idx = lut_p.add(usize(v)).read()
+                        if idx == 255u8 {
+                            if plen < 16 {
+                                idx = u8.wrap(plen)
+                                pal[plen] = v
+                                lut_p.add(usize(v)).write(idx)
+                                plen += 1
+                            } else {
+                                overflow = true
+                                break
+                            }
+                        }
+                        word = word | (u64(idx) << u64(k << 2))
+                        pcnt[usize(idx)] += 1
+                    }
+                    if overflow {
+                        break
+                    }
+                    lp.add(w).write(i64.wrap(word))
+                }
+                for p in 0..plen {
+                    lut_p.add(usize(pal[p])).write(255u8)
+                }
+            }
+        } else {
         var last_v = air16
         var last_idx: usize = 0
         var prev_v = air16
@@ -2390,7 +2459,6 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
         var mru2_idx: usize = 0
         var mru3_v = air16
         var mru3_idx: usize = 0
-        var overflow = false
         unsafe {
             let sp = f.states.as_ptr().add(base)
             let lp = longs.as_mut_ptr()
@@ -2459,9 +2527,6 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
                             last_idx = idx
                         }
                     }
-                    if idx == 0usize and air_rank == 0usize {
-                        air_rank = plen
-                    }
                     lp.add(w).write(i64.wrap(u64(idx) * 0x1111111111111111u64))
                     pcnt[idx] += 16
                     continue
@@ -2525,9 +2590,6 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
                             last_idx = idx
                         }
                     }
-                    if idx == 0usize and air_rank == 0usize {
-                        air_rank = plen
-                    }
                     word = word | (u64(idx) << u64(k << 2))
                     pcnt[idx] += 1
                 }
@@ -2536,6 +2598,7 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
                 }
                 lp.add(w).write(i64.wrap(word))
             }
+        }
         }
         if not overflow {
             if plen == 1 {
@@ -2574,40 +2637,6 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
                         }
                         cached_disk = some(Shared(Packed { palette: disk_entries, data: some(disk_longs) }))
                     }
-                } else if air_rank >= 1usize and air_rank <= plen {
-                    // Remap `pal[0]` (air) from slot 0 into its exact first-appearance slot `air_rank - 1`.
-                    var disk_entries = List<u32>()
-                    disk_entries.reserve(plen)
-                    for p in 1..air_rank {
-                        disk_entries.push(u32(pal[p]))
-                    }
-                    disk_entries.push(u32(air16))
-                    for p in air_rank..plen {
-                        disk_entries.push(u32(pal[p]))
-                    }
-                    var remap: [u64; 16] = [0u64; 16]
-                    remap[0] = u64(air_rank - 1usize)
-                    for p in 1..air_rank {
-                        remap[p] = u64(p - 1usize)
-                    }
-                    for p in air_rank..plen {
-                        remap[p] = u64(p)
-                    }
-                    var disk_longs: List<i64> = [0; 256]
-                    unsafe {
-                        let sp_l = longs.as_ptr()
-                        let dp_l = disk_longs.as_mut_ptr()
-                        for w in 0..256usize {
-                            let src = u64.wrap(sp_l.add(w).read())
-                            var dst: u64 = 0u64
-                            for j in 0..16usize {
-                                let sh = u64(j << 2)
-                                dst = dst | (remap[usize.wrap((src >> sh) & 15u64)] << sh)
-                            }
-                            dp_l.add(w).write(i64.wrap(dst))
-                        }
-                    }
-                    cached_disk = some(Shared(Packed { palette: disk_entries, data: some(disk_longs) }))
                 }
             }
             match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs) }) {

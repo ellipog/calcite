@@ -730,7 +730,97 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
         let st_ptr = skip_to.as_ptr()
         let sc_ptr = skip_clear.as_ptr()
         let dens_ptr = density.as_ptr()
+        let base_off = low - level_min
+        let dens_base = column_at + low
         while y >= 0 {
+            if not need_of and not need_ws {
+                // Tight underground loop once both heightmaps are found: zero heightmap checks.
+                while y >= 0 {
+                    let yu = usize.wrap(y)
+                    let row = rows_ptr.add(yu).read()
+                    if row == FILLED_Y {
+                        let d = f64(dens_ptr.add(usize.wrap(dens_base + y)).read())
+                        if d > 0.0 {
+                            if not def_air {
+                                states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(def_u16)
+                            }
+                            y -= 1
+                            continue
+                        }
+                        let by = low + y
+                        var state = AIR_STATE
+                        var may_mark = false
+                        if aquifer.enabled and by > aquifer.skip_above {
+                            aquifer.schedule = false
+                            state = s.global(by).at(by)
+                        } else if aquifer.enabled and wx == aquifer.safe_x and wz == aquifer.safe_z and by <= aquifer.safe_y_hi and by >= aquifer.safe_y_lo {
+                            aquifer.schedule = false
+                            if by < aquifer.safe_level and aquifer.safe_fluid != AIR_STATE {
+                                states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(aquifer.safe_fluid))
+                            }
+                            y -= 1
+                            continue
+                        } else {
+                            state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
+                            if state == SOLID {
+                                state = def_block
+                            } else {
+                                may_mark = true
+                            }
+                        }
+                        if state != AIR_STATE {
+                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state))
+                            if may_mark and aquifer.schedule and (ep.add(usize(state)).read() & FLUID) != 0 {
+                                let packed = x | ((by & 15) << 4) | (z << 8)
+                                marks.push((u64(column) << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
+                            }
+                        }
+                        y -= 1
+                        continue
+                    }
+                    if prewritten and row != SKY_FLUID_Y {
+                        if aquifer.enabled and sc_ptr.add(yu).read() != 0u8 {
+                            aquifer.schedule = false
+                        }
+                        y = st_ptr.add(yu).read()
+                        continue
+                    }
+                    let by = low + y
+                    if row == SOLID_Y {
+                        if not prewritten and not def_air {
+                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(def_u16)
+                        }
+                        y -= 1
+                        continue
+                    }
+                    if row == SKY_AIR_Y {
+                        if aquifer.enabled {
+                            aquifer.schedule = false
+                        }
+                        y -= 1
+                        continue
+                    }
+                    if row == UNIFORM_FLUID_Y {
+                        if aquifer.enabled {
+                            aquifer.schedule = false
+                        }
+                        if not prewritten {
+                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(rf_ptr.add(yu).read()))
+                        }
+                        y -= 1
+                        continue
+                    }
+                    if aquifer.enabled {
+                        aquifer.schedule = false
+                    }
+                    let state = s.global(by).at(by)
+                    if state != AIR_STATE {
+                        states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state))
+                    }
+                    y -= 1
+                }
+                break
+            }
             let yu = usize.wrap(y)
             let row = rows_ptr.add(yu).read()
             if row == FILLED_Y {
@@ -1341,16 +1431,39 @@ impl Aquifer {
         let fluid = if y < st1.level { st1.state } else { AIR_STATE }
         let diff12 = d2 - d1
         if diff12 >= 45 {
-            // Exact linear vertical dominance: `d_k(y-s) - d_i1(y-s) = (d_k(y)-d_i1(y)) + 2*s*(near_y[k]-near_y[i1])`.
-            let drop = 2 * (self.near_y[i1] - self.near_min_y)
-            let y_safe = if drop <= 0 { y_band_lo } else { (y - (diff12 - 45) / drop).max(y_band_lo) }
-            if y_safe < y {
-                self.safe_x = x
-                self.safe_z = z
-                self.safe_y_lo = y_safe
-                self.safe_y_hi = y
-                self.safe_level = st1.level
-                self.safe_fluid = st1.state
+            // Exact per-cell linear vertical dominance (`y'^2` cancels in `d_k(y-s) - d_i1(y-s)`).
+            var s_safe = y - y_band_lo
+            if s_safe > 0 {
+                let y_i1 = self.near_y[i1]
+                if y_i1 > self.near_min_y {
+                    for k in 0..12usize {
+                        let nyk = self.near_y[k]
+                        if nyk < y_i1 {
+                            let dyk = nyk - y
+                            let dk = self.near_xz2[k] + dyk * dyk
+                            let gap = dk - d1 - 45
+                            if gap <= 0 {
+                                s_safe = 0
+                                break
+                            }
+                            let step = gap / (2 * (y_i1 - nyk))
+                            if step < s_safe {
+                                s_safe = step
+                                if s_safe == 0 {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if s_safe > 0 {
+                    self.safe_x = x
+                    self.safe_z = z
+                    self.safe_y_lo = y - s_safe
+                    self.safe_y_hi = y
+                    self.safe_level = st1.level
+                    self.safe_fluid = st1.state
+                }
             }
             self.schedule = false
             return fluid
