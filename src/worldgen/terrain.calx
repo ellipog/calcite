@@ -8,7 +8,7 @@ import nbt.tag.{Tag}
 import pack.data.{Data}
 import random.any.{AnyPositional}
 import world.block_flags.{FLUID}
-import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG, heightmap_mask}
 import world.states.{StateCodec}
 import worldgen.beardifier.{Beardifier}
 import worldgen.density.{Functions}
@@ -719,6 +719,8 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
     let def_air = def_block == AIR_STATE
     let def_of = not def_air and states.counts_in(OCEAN_FLOOR_WG, def_block)
     let def_ws = not def_air and states.counts_in(WORLD_SURFACE_WG, def_block)
+    let m_of = heightmap_mask(OCEAN_FLOOR_WG)
+    let m_ws = heightmap_mask(WORLD_SURFACE_WG)
     let wx = (cx << 4) + x
     let wz = (cz << 4) + z
     let xz_off = usize.wrap((z << 4) | x)
@@ -726,6 +728,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
     var need_ws = true
     unsafe {
         let states_ptr = out.states.as_mut_ptr()
+        let ep = states.entries_ptr()
         let rows_ptr = rows.as_ptr()
         let rf_ptr = row_fluids.as_ptr()
         let st_ptr = skip_to.as_ptr()
@@ -734,7 +737,57 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
         while y >= 0 {
             let yu = usize.wrap(y)
             let row = rows_ptr.add(yu).read()
-            if prewritten and not need_of and not need_ws and row != FILLED_Y and row != SKY_FLUID_Y {
+            if row == FILLED_Y {
+                let by = low + y
+                let d = f64(dens_ptr.add(usize.wrap(column_at + by)).read())
+                if d > 0.0 {
+                    if not def_air {
+                        states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_u16)
+                        if need_of and def_of {
+                            out.ocean_floor[column] = by + 1
+                            need_of = false
+                        }
+                        if need_ws and def_ws {
+                            out.world_surface[column] = by + 1
+                            need_ws = false
+                        }
+                    }
+                    y -= 1
+                    continue
+                }
+                var state = AIR_STATE
+                var may_mark = false
+                if aquifer.enabled and by > aquifer.skip_above {
+                    aquifer.schedule = false
+                    state = s.global(by).at(by)
+                } else {
+                    state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
+                    if state == SOLID {
+                        state = def_block
+                    } else {
+                        may_mark = true
+                    }
+                }
+                if state != AIR_STATE {
+                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                    let entry = ep.add(usize(state)).read()
+                    if need_of and (entry & m_of) != 0 {
+                        out.ocean_floor[column] = by + 1
+                        need_of = false
+                    }
+                    if need_ws and (entry & m_ws) != 0 {
+                        out.world_surface[column] = by + 1
+                        need_ws = false
+                    }
+                    if may_mark and aquifer.schedule and (entry & FLUID) != 0 {
+                        let packed = x | ((by & 15) << 4) | (z << 8)
+                        marks.push((u64(column) << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
+                    }
+                }
+                y -= 1
+                continue
+            }
+            if prewritten and not need_of and not need_ws and row != SKY_FLUID_Y {
                 if aquifer.enabled and sc_ptr.add(yu).read() != 0u8 {
                     aquifer.schedule = false
                 }
@@ -772,58 +825,33 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 if not prewritten {
                     states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
                 }
-                if need_of and states.counts_in(OCEAN_FLOOR_WG, state) {
+                let entry = ep.add(usize(state)).read()
+                if need_of and (entry & m_of) != 0 {
                     out.ocean_floor[column] = by + 1
                     need_of = false
                 }
-                if need_ws and states.counts_in(WORLD_SURFACE_WG, state) {
+                if need_ws and (entry & m_ws) != 0 {
                     out.world_surface[column] = by + 1
                     need_ws = false
                 }
                 y -= 1
                 continue
             }
-            // `computeSubstance` gives a solid block wherever the density is above 0, and
-            // what it notes for the fluid's update is noted afresh with each block it's asked.
-            var state = def_block
-            var may_mark = false
-            if row == FILLED_Y {
-                let d = f64(dens_ptr.add(usize.wrap(column_at + by)).read())
-                if not (d > 0.0) {
-                    if aquifer.enabled and by > aquifer.skip_above {
-                        // Above every aquifer it gives the global fluid, as `substance` would.
-                        aquifer.schedule = false
-                        state = s.global(by).at(by)
-                    } else {
-                        state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
-                        if state == SOLID {
-                            state = def_block
-                        } else {
-                            may_mark = true
-                        }
-                    }
-                }
-            } else {
-                // At most 0 where only its sign is read: the global fluid, as `substance`
-                // gives it, whether the aquifer is on or not.
-                if aquifer.enabled {
-                    aquifer.schedule = false
-                }
-                state = s.global(by).at(by)
+            // SKY_FLUID_Y: global fluid, as `substance` gives it.
+            if aquifer.enabled {
+                aquifer.schedule = false
             }
+            let state = s.global(by).at(by)
             if state != AIR_STATE {
                 states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
-                if need_of and states.counts_in(OCEAN_FLOOR_WG, state) {
+                let entry = ep.add(usize(state)).read()
+                if need_of and (entry & m_of) != 0 {
                     out.ocean_floor[column] = by + 1
                     need_of = false
                 }
-                if need_ws and states.counts_in(WORLD_SURFACE_WG, state) {
+                if need_ws and (entry & m_ws) != 0 {
                     out.world_surface[column] = by + 1
                     need_ws = false
-                }
-                if may_mark and aquifer.schedule and states.flags(state) & FLUID != 0 {
-                    let packed = x | ((by & 15) << 4) | (z << 8)
-                    marks.push((u64(column) << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
                 }
             }
             y -= 1
@@ -1209,22 +1237,45 @@ impl Aquifer {
             self.xz_ya = ya
             self.xz_z = z
         }
-        // 16-lane AVX2-vectorizable key computation + branchless min reduction (zero branch mispredicts).
-        var keys: [i32; 16] = [i32.MAX; 16]
-        for k in 0..12usize {
-            let dy = self.near_y[k] - y
-            keys[k] = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
-        }
-        var k1 = i32.MAX
-        for k in 0..16usize {
-            k1 = k1.min(keys[k])
-        }
-        var k2 = i32.MAX
-        for k in 0..16usize {
-            let v = keys[k]
-            let c = if v > k1 { v } else { i32.MAX }
-            k2 = k2.min(c)
-        }
+        // Zero-stack-array register keys + depth-4 branchless min-trees for k1 & k2.
+        let dy0 = self.near_y[0] - y
+        let dy1 = self.near_y[1] - y
+        let dy2 = self.near_y[2] - y
+        let dy3 = self.near_y[3] - y
+        let dy4 = self.near_y[4] - y
+        let dy5 = self.near_y[5] - y
+        let dy6 = self.near_y[6] - y
+        let dy7 = self.near_y[7] - y
+        let dy8 = self.near_y[8] - y
+        let dy9 = self.near_y[9] - y
+        let dy10 = self.near_y[10] - y
+        let dy11 = self.near_y[11] - y
+        let v0 = ((self.near_xz2[0] + dy0 * dy0) << 4) | 15
+        let v1 = ((self.near_xz2[1] + dy1 * dy1) << 4) | 14
+        let v2 = ((self.near_xz2[2] + dy2 * dy2) << 4) | 13
+        let v3 = ((self.near_xz2[3] + dy3 * dy3) << 4) | 12
+        let v4 = ((self.near_xz2[4] + dy4 * dy4) << 4) | 11
+        let v5 = ((self.near_xz2[5] + dy5 * dy5) << 4) | 10
+        let v6 = ((self.near_xz2[6] + dy6 * dy6) << 4) | 9
+        let v7 = ((self.near_xz2[7] + dy7 * dy7) << 4) | 8
+        let v8 = ((self.near_xz2[8] + dy8 * dy8) << 4) | 7
+        let v9 = ((self.near_xz2[9] + dy9 * dy9) << 4) | 6
+        let v10 = ((self.near_xz2[10] + dy10 * dy10) << 4) | 5
+        let v11 = ((self.near_xz2[11] + dy11 * dy11) << 4) | 4
+        let m01 = v0.min(v1)
+        let m23 = v2.min(v3)
+        let m45 = v4.min(v5)
+        let m67 = v6.min(v7)
+        let m89 = v8.min(v9)
+        let mAB = v10.min(v11)
+        let k1 = m01.min(m23).min(m45.min(m67)).min(m89.min(mAB))
+        let s01 = (if v0 > k1 { v0 } else { i32.MAX }).min(if v1 > k1 { v1 } else { i32.MAX })
+        let s23 = (if v2 > k1 { v2 } else { i32.MAX }).min(if v3 > k1 { v3 } else { i32.MAX })
+        let s45 = (if v4 > k1 { v4 } else { i32.MAX }).min(if v5 > k1 { v5 } else { i32.MAX })
+        let s67 = (if v6 > k1 { v6 } else { i32.MAX }).min(if v7 > k1 { v7 } else { i32.MAX })
+        let s89 = (if v8 > k1 { v8 } else { i32.MAX }).min(if v9 > k1 { v9 } else { i32.MAX })
+        let sAB = (if v10 > k1 { v10 } else { i32.MAX }).min(if v11 > k1 { v11 } else { i32.MAX })
+        let k2 = s01.min(s23).min(s45.min(s67)).min(s89.min(sAB))
         let d1 = k1 >> 4
         let d2 = k2 >> 4
         let c1 = self.near_index[usize.wrap((15 - (k1 & 15)).min(11))]
@@ -1256,18 +1307,20 @@ impl Aquifer {
             self.schedule = true
             return fluid
         }
-        var k3 = i32.MAX
-        for k in 0..16usize {
-            let v = keys[k]
-            let c = if v > k2 { v } else { i32.MAX }
-            k3 = k3.min(c)
-        }
-        var k4 = i32.MAX
-        for k in 0..16usize {
-            let v = keys[k]
-            let c = if v > k3 { v } else { i32.MAX }
-            k4 = k4.min(c)
-        }
+        let t01 = (if v0 > k2 { v0 } else { i32.MAX }).min(if v1 > k2 { v1 } else { i32.MAX })
+        let t23 = (if v2 > k2 { v2 } else { i32.MAX }).min(if v3 > k2 { v3 } else { i32.MAX })
+        let t45 = (if v4 > k2 { v4 } else { i32.MAX }).min(if v5 > k2 { v5 } else { i32.MAX })
+        let t67 = (if v6 > k2 { v6 } else { i32.MAX }).min(if v7 > k2 { v7 } else { i32.MAX })
+        let t89 = (if v8 > k2 { v8 } else { i32.MAX }).min(if v9 > k2 { v9 } else { i32.MAX })
+        let tAB = (if v10 > k2 { v10 } else { i32.MAX }).min(if v11 > k2 { v11 } else { i32.MAX })
+        let k3 = t01.min(t23).min(t45.min(t67)).min(t89.min(tAB))
+        let u01 = (if v0 > k3 { v0 } else { i32.MAX }).min(if v1 > k3 { v1 } else { i32.MAX })
+        let u23 = (if v2 > k3 { v2 } else { i32.MAX }).min(if v3 > k3 { v3 } else { i32.MAX })
+        let u45 = (if v4 > k3 { v4 } else { i32.MAX }).min(if v5 > k3 { v5 } else { i32.MAX })
+        let u67 = (if v6 > k3 { v6 } else { i32.MAX }).min(if v7 > k3 { v7 } else { i32.MAX })
+        let u89 = (if v8 > k3 { v8 } else { i32.MAX }).min(if v9 > k3 { v9 } else { i32.MAX })
+        let uAB = (if v10 > k3 { v10 } else { i32.MAX }).min(if v11 > k3 { v11 } else { i32.MAX })
+        let k4 = u01.min(u23).min(u45.min(u67)).min(u89.min(uAB))
         let d3 = k3 >> 4
         let d4 = k4 >> 4
         let c3 = self.near_index[usize.wrap((15 - (k3 & 15)).min(11))]
