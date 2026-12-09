@@ -990,6 +990,8 @@ struct Player {
     hand_drop: i32? = none
     offhand_taken: Tag? = none
     offhand_drop: i32? = none
+    spin_taken: Tag? = none
+    spin_taken_drop: i32? = none
     // Where the player was as their tick began, `firstGoodX`, and where the server last took
     // them, `lastGoodX`; how many moves they've sent, `receivedMovePacketCount`, and had sent as
     // their last tick ended, `knownMovePacketCount`; and whether their client has them floating,
@@ -10354,7 +10356,7 @@ impl Network {
                 continue
             }
             let c = self.connections[i].take() else continue
-            if c.player.dim == d and c.player.mode != GameType.Spectator {
+            if c.player.dim == d and not c.player.removed and c.player.mode != GameType.Spectator {
                 let b = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
                 let (bx, by, bz) = (i32.saturate(c.player.x.floor()) - p.x, i32.saturate(c.player.y.floor()) - p.y, i32.saturate(c.player.z.floor()) - p.z)
                 let close = i64(bx) * i64(bx) + i64(by) * i64(by) + i64(bz) * i64(bz) < i64(range) * i64(range)
@@ -12376,7 +12378,8 @@ impl Network {
     // nearer `x`, `y`, `z` than `range`, as `PlayerList.broadcast` sends it, or, if `centered`,
     // their block's middle is, as `ServerLevel.sendParticles` sends particles (CAL-143).
     fn hear(mut self, con: mut Connection, d: usize, packet: List<u8>, x: f64, y: f64, z: f64, range: f64, except: i32, centered: bool) {
-        if con.player.dim != d or con.player.entity_id == except {
+        // `ServerLevel.sendParticles` (`centered`) iterates `ServerLevel.players`, excluding removed players (CAL-1467).
+        if con.player.dim != d or con.player.entity_id == except or (centered and con.player.removed) {
             return
         }
         let (px, py, pz) = if centered { (con.player.x.floor() + 0.5, con.player.y.floor() + 0.5, con.player.z.floor() + 0.5) } else { (con.player.x, con.player.y, con.player.z) }
@@ -12742,7 +12745,7 @@ impl Network {
             }
             for slot in self.level_slots(d) {
                 let c = self.connections[slot] else continue
-                if c.player.mode == GameType.Spectator or not in_world(c) {
+                if c.player.mode == GameType.Spectator or c.player.removed or not in_world(c) {
                     continue
                 }
                 let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
@@ -13222,7 +13225,7 @@ impl Network {
         self.put_entities(d, es)
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
-            if c.player.mode != GameType.Spectator {
+            if not c.player.removed and c.player.mode != GameType.Spectator {
                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
             }
         }
@@ -13606,10 +13609,21 @@ impl Network {
                 unspectating_boxes.push(boxes[i])
             }
         }
-        // The players as what makes game events (CAL-275).
+        // The players as what makes game events (CAL-275), including online non-removed players
+        // in other dimensions so in-flight vibrations and cross-dimension projectile owners
+        // resolve them (`VibrationInfo.getEntity` / `ServerLevel.getEntityInAnyDimension`, CAL-1467).
         var sources = List<EventSource>()
         for s in self.level_slots(d) {
             if let c = self.connections[s] {
+                sources.push(event_source_of(c))
+            }
+        }
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.dim != d and not c.player.removed {
                 sources.push(event_source_of(c))
             }
         }
@@ -30096,7 +30110,7 @@ impl Network {
             if let slot = self.slot_of_entity(e) {
                 let (pb, _, _) = self.player_box(slot) else continue
                 let c = self.connections[slot] else continue
-                if c.player.entity_data.float(HEALTH) > 0.0f32 and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                if not c.player.removed and c.player.entity_data.float(HEALTH) > 0.0f32 and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     near.push(e)
                 }
                 continue
@@ -30703,7 +30717,7 @@ impl Network {
         for slot in self.level_slots(d) {
             let held = self.connections[slot] else continue
             let p = held.player.copy()
-            if p.mode != GameType.Survival and p.mode != GameType.Adventure {
+            if p.removed or (p.mode != GameType.Survival and p.mode != GameType.Adventure) {
                 continue
             }
             if let s = side {
@@ -32869,7 +32883,7 @@ impl Network {
     // nor creative unless `creative`, as a trial spawner or a vault looks for them (CAL-458).
     fn trial_candidate(self, slot: usize, creative: bool) -> (f64, f64, f64, f64)? {
         let c = self.connections[slot] else return none
-        if (c.player.mode == GameType.Creative and not creative) or c.player.mode == GameType.Spectator {
+        if c.player.removed or (c.player.mode == GameType.Creative and not creative) or c.player.mode == GameType.Spectator {
             return none
         }
         return some((c.player.x, c.player.y, c.player.z, scaled_eye_height(c.player.entity_data.number(POSE_ID), c.player.scale)))
@@ -33642,6 +33656,9 @@ impl Network {
         var players = List<SpawnerPlayer>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             players.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, alive: c.player.entity_data.float(HEALTH) > 0.0f32, x: c.player.x, y: c.player.y, z: c.player.z })
         }
         let place = self.spawn_place(d, players, List<i32>())
@@ -33908,7 +33925,7 @@ impl Network {
     fn player_near_block(self, d: usize, x: i32, y: i32, z: i32, range: f64) -> bool {
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
-            if c.player.mode == GameType.Spectator {
+            if c.player.removed or c.player.mode == GameType.Spectator {
                 continue
             }
             let dx = c.player.x - f64(x)
@@ -33939,6 +33956,9 @@ impl Network {
         var eyes = List<(i32, (f64, f64, f64))>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             let pose = c.player.entity_data.number(POSE_ID)
             eyes.push((c.player.entity_id, (c.player.x, c.player.y + scaled_eye_height(pose, c.player.scale), c.player.z)))
         }
@@ -33966,6 +33986,9 @@ impl Network {
         var players = List<SpawnerPlayer>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             players.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, alive: c.player.entity_data.float(HEALTH) > 0.0f32, x: c.player.x, y: c.player.y, z: c.player.z })
         }
         let place = self.spawn_place(d, players, List<i32>())
@@ -34344,7 +34367,7 @@ impl Network {
     fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
         let (cx, cy, cz) = at
         let (dx, dy, dz) = (con.player.x - cx, con.player.y - cy, con.player.z - cz)
-        let survives = con.player.mode == GameType.Survival or con.player.mode == GameType.Adventure
+        let survives = not con.player.removed and (con.player.mode == GameType.Survival or con.player.mode == GameType.Adventure)
         let allied = match source {
             some(s) => s.allied(self.player_side(con)),
             none => false,
@@ -35562,7 +35585,7 @@ impl Network {
                     for h in raid.hero_list() {
                         let slot = self.slot_of_uuid(d, h) else continue
                         var con = self.connections[slot].take() else continue
-                        if con.player.mode != GameType.Spectator {
+                        if not con.player.removed and con.player.mode != GameType.Spectator {
                             var hero = ActiveEffect.new(HERO_OF_THE_VILLAGE, 48000, raid.omen - 1)
                             hero.now.visible = false
                             _ = self.effect_player(mut con, hero, none)
@@ -35896,7 +35919,7 @@ impl Network {
                 continue
             }
             var con = self.connections[i].take() else continue
-            if con.player.dim == d {
+            if con.player.dim == d and not con.player.removed {
                 let (px, pz) = (con.player.x, con.player.z)
                 let between = ((rx - px) * (rx - px) + (rz - pz) * (rz - pz)).sqrt()
                 let x3 = px + 13.0 / between * (rx - px)
@@ -36613,6 +36636,20 @@ impl Network {
             }
             let (back, _, _) = self.shoot_mob(all, d, target, Damage { kind: kind }, amount, none, none, false, false, none)
             return back
+        }
+        if is_stand and all.list.is_stand(o.id) {
+            if let ad = self.mob_dim_in(d, all.list, target) {
+                if ad != d {
+                    let by = all.list.stand(o.id)
+                    let at = (by.living.body.x, by.living.body.y, by.living.body.z)
+                    let source = Damage { kind: kind, cause: o.id, direct: o.id, at: some(at), living_cause: true, mob: some(by.living.body.uuid) }
+                    let this = by.loot_entity()
+                    let held = by.living.equipment[0].copy()
+                    self.put_entities(d, all)
+                    self.mob_damaged_by_other(ad, target, source, this, held, low, high)
+                    return self.take_entities(d)
+                }
+            }
         }
         if all.list.is_stand(target) {
             if let lent = all.list.lend_stand(target) {
@@ -37966,7 +38003,7 @@ impl Network {
                         var blocking = all.list.blocking()
                         for slot in self.level_slots(d) {
                             let c = self.connections[slot] else continue
-                            if c.player.mode != GameType.Spectator {
+                            if not c.player.removed and c.player.mode != GameType.Spectator {
                                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                             }
                         }
@@ -39513,21 +39550,24 @@ impl Network {
                 var against_player = false
                 if hurt and self.any_enchanted(worn_by(con)) {
                     if let m = shooter {
-                        // What the player wears does to the mob that owns the charge, as against
-                        // its arrows, `doPostAttackEffects` (CAL-259).
-                        var back = self.take_entities(d)
-                        if let lent = back.list.lend_mob(m) {
-                            let cause = attacker ?? me.copy()
-                            var params = LootParams { damage_source: true, attacker: some(cause), direct_attacker: some(me), direct: false, damage_tags: tags, damage_kind: kind }
-                            params.this_entity = true
-                            params.this = some(self.brief_of(con))
-                            params.origin = some((con.player.x, con.player.y, con.player.z))
-                            self.put_entities(d, back)
-                            let done = self.victim_post_attack_by(mut con, d, lent, params, some(s.id))
-                            back = self.take_entities(d)
-                            back.list.give_back_mob(done)
+                        // What the player wears does to the mob that owns the charge, in this or
+                        // another loaded dimension, as against its arrows, `doPostAttackEffects`
+                        // (CAL-259, CAL-1467).
+                        if let ad = self.mob_dim_from(d, m) {
+                            var back = self.take_entities(ad)
+                            if let lent = back.list.lend_mob(m) {
+                                let cause = attacker ?? me.copy()
+                                var params = LootParams { damage_source: true, attacker: some(cause), direct_attacker: some(me), direct: false, damage_tags: tags, damage_kind: kind }
+                                params.this_entity = true
+                                params.this = some(self.brief_of(con))
+                                params.origin = some((con.player.x, con.player.y, con.player.z))
+                                self.put_entities(ad, back)
+                                let done = self.victim_post_attack_in(mut con, d, ad, lent, params, some(s.id))
+                                back = self.take_entities(ad)
+                                back.list.give_back_mob(done)
+                            }
+                            self.put_entities(ad, back)
                         }
-                        self.put_entities(d, back)
                     } else if by == none {
                         // No one owns it now: what the player wears still tests its effects'
                         // requirements, `doPostAttackEffects`, against no attacker (CAL-259).
@@ -40092,14 +40132,16 @@ impl Network {
                         none => none,
                     }
                     if let m = owner_mob {
-                        var again = self.take_entities(d)
-                        if let lent = again.list.lend_mob(m) {
-                            self.put_entities(d, again)
-                            let back = self.victim_post_attack_by(mut con, d, lent, context, some(s.id))
-                            again = self.take_entities(d)
-                            again.list.give_back_mob(back)
+                        if let ad = self.mob_dim_from(d, m) {
+                            var again = self.take_entities(ad)
+                            if let lent = again.list.lend_mob(m) {
+                                self.put_entities(ad, again)
+                                let back = self.victim_post_attack_in(mut con, d, ad, lent, context, some(s.id))
+                                again = self.take_entities(ad)
+                                again.list.give_back_mob(back)
+                            }
+                            self.put_entities(ad, again)
                         }
-                        self.put_entities(d, again)
                         self.connections[slot] = some(con)
                     } else {
                         let from_player = match by {
@@ -40874,7 +40916,7 @@ impl Network {
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
             let (dx, dy, dz) = (con.player.x - e.x, con.player.y - e.y, con.player.z - e.z)
-            if dx * dx + dy * dy + dz * dz < 4096.0 {
+            if not con.player.removed and dx * dx + dy * dy + dz * dz < 4096.0 {
                 var knockback: Point? = none
                 for (id, kx, ky, kz) in pushed {
                     if id == con.player.entity_id {
@@ -41418,10 +41460,21 @@ impl Network {
         let bz = f64(i32.saturate(z.floor()))
         let players = self.level_followers(d, f)
         var player: Follower? = none
-        if g.source.player != none {
+        if let u = g.source.player {
             for p in players {
                 if p.id == g.source.cause {
                     player = some(p.copy())
+                }
+            }
+            if player == none {
+                if let slot = self.slot_of_uuid_anywhere(u) {
+                    if let c = self.connections[slot] {
+                        if not c.player.removed and c.player.entity_id == g.source.cause {
+                            if let lf = self.living_facts {
+                                player = some(self.follower_of(c, lf, f))
+                            }
+                        }
+                    }
                 }
             }
         } else if self.world.settings.difficulty != Difficulty.Peaceful {
@@ -50307,7 +50360,7 @@ impl Network {
                 self.put_entities(d, es)
                 for slot in self.level_slots(d) {
                     let c = self.connections[slot] else continue
-                    if c.player.mode != GameType.Spectator {
+                    if not c.player.removed and c.player.mode != GameType.Spectator {
                         blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                     }
                 }
@@ -50736,6 +50789,9 @@ impl Network {
         var players = List<SpawnerPlayer>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             players.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, alive: c.player.entity_data.float(HEALTH) > 0.0f32, x: c.player.x, y: c.player.y, z: c.player.z })
         }
         let place = self.spawn_place(d, players, List<i32>())
@@ -51523,7 +51579,7 @@ impl Network {
             if let slot = self.slot_of_entity(e) {
                 let (pb, _, _) = self.player_box(slot) else continue
                 let c = self.connections[slot] else continue
-                if c.player.entity_data.float(HEALTH) > 0.0f32 and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                if not c.player.removed and c.player.entity_data.float(HEALTH) > 0.0f32 and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     near.push(e)
                 }
                 continue
@@ -51543,7 +51599,7 @@ impl Network {
             var con = self.connections[slot].take() else continue
             let listening = con.player.advancements.listening(String("minecraft:lightning_strike"))
             let (dx, dy, dz) = (f32.nearest(con.player.x - due.x), f32.nearest(con.player.y - due.y), f32.nearest(con.player.z - due.z))
-            if listening.is_empty() or (dx * dx + dy * dy + dz * dz).sqrt() >= 256.0f32 {
+            if con.player.removed or listening.is_empty() or (dx * dx + dy * dy + dz * dz).sqrt() >= 256.0f32 {
                 self.connections[slot] = some(con)
                 continue
             }
@@ -54088,6 +54144,9 @@ impl Network {
         var players = List<SpawnerPlayer>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             players.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, alive: c.player.entity_data.float(HEALTH) > 0.0f32, x: c.player.x, y: c.player.y, z: c.player.z })
         }
         if let p = them {
@@ -54634,6 +54693,12 @@ impl Network {
     // `DAMAGING_ENTITY`, is done to that, `effect_on_projectile`, a bolt's cause the player, their
     // box in the way of blocks set; else to the mob, which dealt it itself.
     fn victim_post_attack_by(mut self, con: mut Connection, d: usize, mob: own Mob, params: LootParams, direct: i32?) -> Mob {
+        return self.victim_post_attack_in(mut con, d, d, mob, params, direct)
+    }
+
+    // `victim_post_attack_by` where the attacker mob `mob` lives in dimension `ad`, which may
+    // differ from the victim's dimension `d` for cross-dimension projectiles (CAL-1467).
+    fn victim_post_attack_in(mut self, con: mut Connection, d: usize, ad: usize, mob: own Mob, params: LootParams, direct: i32?) -> Mob {
         var m = mob
         let worn = worn_by(con)
         if not self.any_enchanted(worn.copy()) {
@@ -54684,14 +54749,14 @@ impl Network {
                     match p.what {
                         Attacked.Damage(name, low, high) => {
                             let amount = m.living.body.random.next_float() * (high - low) + low
-                            m = self.thorns_on(mut con, d, m, name, amount, mut missing)
+                            m = self.thorns_on(mut con, ad, m, name, amount, mut missing)
                         },
-                        other => self.effect_on_living(d, mut m.living, p.lv, other, me, mut missing),
+                        other => self.effect_on_living(ad, mut m.living, p.lv, other, me, mut missing),
                     }
                 }
                 // An `explode` or `run_function` goes off where the iteration comes to it, the
                 // mob and the player back among the others while it does (CAL-547).
-                here = self.con_mob_bursts(mut con, d, mut m)
+                here = self.con_mob_bursts(mut con, ad, mut m)
             }
         }
         for w in missing {
@@ -55001,10 +55066,11 @@ impl Network {
         if let t = h.reinforce {
             es.list.give_back_mob(m)
             self.put_entities(d, es)
+            let same_dim = con.player.dim == d and not con.player.removed
             let alive = con.player.entity_data.float(HEALTH) > 0.0f32
-            let them = SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }
-            let in_way: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
-            for r in self.reinforcements(d, id, t, some(them), in_way) {
+            let them: SpawnerPlayer? = if same_dim { some(SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }) } else { none }
+            let in_way: Aabb? = if not same_dim or con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
+            for r in self.reinforcements(d, id, t, them, in_way) {
                 self.add_mob_with(d, r.copy(), mut con)
             }
             es = self.take_entities(d)
@@ -66469,11 +66535,13 @@ impl Network {
         if not self.items_ready() {
             return true
         }
-        // What an earlier death took from their hands isn't this attack's (D450, CAL-1462).
+        // What an earlier death took from their hands isn't this attack's (D450, CAL-1462, CAL-1467).
         con.player.hand_taken = none
         con.player.hand_drop = none
         con.player.offhand_taken = none
         con.player.offhand_drop = none
+        con.player.spin_taken = none
+        con.player.spin_taken_drop = none
         let d = con.player.dim
         let id = p.entity_id
         if id == con.player.entity_id {
@@ -67946,9 +68014,9 @@ impl Network {
     // `explode` and `run_function` goes off, `con_mob_bursts`; and hurt by the weapon's
     // `damage_entity` as thorns hurts it, `thorns_on`, where it comes to one (CAL-584). Whether
     // it's still there to give back.
-    fn post_attack_mob(mut self, con: mut Connection, d: usize, mob: mut Mob) -> bool {
+    fn post_attack_mob(mut self, con: mut Connection, d: usize, mob: mut Mob, weapon: Tag?) -> bool {
         let it = self.mob_brief_by(d, mob, con)
-        var at = PostCursor { weapon: attack_weapon(con) }
+        var at = PostCursor { weapon: weapon.copy() }
         var here = true
         while here and not at.done {
             self.post_attack(mut con, d, mut mob.living, it.copy(), mut at)
@@ -68445,7 +68513,7 @@ impl Network {
             var c = self.connections[slot].take() else continue
             let (dx, dy, dz) = (c.player.x - tx, c.player.y - ty, c.player.z - tz)
             let square = dx * dx + dy * dy + dz * dz
-            var reaches = c.player.entity_id != attacker and c.player.entity_id != target and c.player.dim == d and c.player.mode != GameType.Spectator
+            var reaches = not c.player.removed and c.player.entity_id != attacker and c.player.entity_id != target and c.player.dim == d and c.player.mode != GameType.Spectator
             reaches = reaches and not (c.player.mode == GameType.Creative and c.player.abilities.flying) and square <= 12.25
             reaches = reaches and b.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z)
             if reaches {
@@ -68507,7 +68575,7 @@ impl Network {
             return
         }
         let items = self.items else return
-        if let held = weapon_of(con) {
+        if let held = attack_weapon(con) {
             if let Tag.Compound(w) = items.component(held, String("minecraft:weapon")) ?? Tag.End {
                 s.per = some(if w.contains("item_damage_per_attack") { w["item_damage_per_attack"].number_int() ?? 1 } else { 1 })
             }
@@ -70038,7 +70106,7 @@ impl Network {
     // and shown is sent the player too, held back till they're among the others (CAL-702).
     fn unliving_post_attack(mut self, con: mut Connection, d: usize, body: Body, silent: bool, this: LootEntity, kept: bool, part: (i32, usize)?, bullet: EventSource?) {
         var it = body.copy()
-        let held = weapon_of(con) else return
+        let held = attack_weapon(con) else return
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
@@ -71293,7 +71361,8 @@ impl Network {
         var here = true
         if h.hurt {
             self.put_entities(d, es)
-            here = self.post_attack_mob(mut con, d, mut m)
+            let w = weapon_of(con)
+            here = self.post_attack_mob(mut con, d, mut m, w)
             es = self.take_entities(d)
         }
         for miss in missing {
@@ -71372,7 +71441,8 @@ impl Network {
             if es.list.is_mob(s.target) {
                 var m = es.list.lend_mob(s.target) ?? panic("a mob attacked went missing")
                 self.put_entities(d, es)
-                let here = self.post_attack_mob(mut con, d, mut m)
+                let w = attack_weapon(con)
+                let here = self.post_attack_mob(mut con, d, mut m, w)
                 es = self.take_entities(d)
                 if here {
                     es.list.give_back_mob(m)
@@ -71408,8 +71478,11 @@ impl Network {
     // after it killing them, is worn where it went, `wear_taken` (D450).
     fn attack_after(mut self, con: mut Connection, d: usize, s: Struck, dealt: f32, at: (f64, f64, f64)) {
         if let n = s.per {
+            let spinning = con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none
             let (taken, drop) = if con.player.stab_hand == some(1) {
                 (con.player.offhand_taken.take(), con.player.offhand_drop.take())
+            } else if spinning {
+                (con.player.spin_taken.take(), con.player.spin_taken_drop.take())
             } else {
                 (con.player.hand_taken.take(), con.player.hand_drop.take())
             }
@@ -71424,7 +71497,7 @@ impl Network {
             }
             if let t = taken {
                 self.wear_taken(mut con, d, t, drop, n)
-            } else if con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
+            } else if spinning {
                 // A spin's trident, worn where it is, as vanilla's is the same stack, wherever
                 // it's gone since, `getWeaponItem`'s `autoSpinAttackItemStack`, nowhere once it's
                 // been emptied, and its break told as the main hand's, `hurtAndBreak(.., MAINHAND)`
@@ -94000,7 +94073,7 @@ impl Network {
                     var blocking = all.list.blocking()
                     for s in self.level_slots(d) {
                         let c = self.connections[s] else continue
-                        if c.player.mode != GameType.Spectator {
+                        if not c.player.removed and c.player.mode != GameType.Spectator {
                             blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                         }
                     }
@@ -94303,7 +94376,7 @@ impl Network {
                     var blocking = all.list.blocking()
                     for s in self.level_slots(d) {
                         let c = self.connections[s] else continue
-                        if c.player.mode != GameType.Spectator {
+                        if not c.player.removed and c.player.mode != GameType.Spectator {
                             blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                         }
                     }
@@ -94676,7 +94749,7 @@ impl Network {
                 blocking.push(living.body.bounding_box())
                 for slot in self.level_slots(d) {
                     let c = self.connections[slot] else continue
-                    if c.player.mode != GameType.Spectator {
+                    if not c.player.removed and c.player.mode != GameType.Spectator {
                         blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                     }
                 }
@@ -95284,11 +95357,11 @@ impl Network {
         self.put_entities(d, es)
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
-            if c.player.mode != GameType.Spectator {
+            if not c.player.removed and c.player.mode != GameType.Spectator {
                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
             }
         }
-        if con.player.mode != GameType.Spectator {
+        if not con.player.removed and con.player.mode != GameType.Spectator {
             blocking.push(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z))
         }
         return blocking
@@ -97385,6 +97458,12 @@ impl Network {
             // off reach them, and what it sends them goes out in its place (CAL-496).
             let slot = con.conn.slot()
             if slot < self.connections.len() and self.connections[slot] == none {
+                con.player.hand_taken = none
+                con.player.hand_drop = none
+                con.player.offhand_taken = none
+                con.player.offhand_drop = none
+                con.player.spin_taken = none
+                con.player.spin_taken_drop = none
                 self.connections[slot] = some(con.copy())
                 if let t = hit_player {
                     self.attack_player(slot, t, d)
@@ -101106,6 +101185,8 @@ impl Network {
         con.player.hand_drop = none
         con.player.offhand_taken = none
         con.player.offhand_drop = none
+        con.player.spin_taken = none
+        con.player.spin_taken_drop = none
         if s.player {
             return self.player_stab_player(mut con, d, s, hand)
         }
@@ -101662,9 +101743,90 @@ impl Network {
     // hit's context where it was an arrow (CAL-465), its predicates tested of what the target is
     // and where; what's done to what dealt it, `DAMAGING_ENTITY`, done to that,
     // `effect_on_projectile` (CAL-675).
+    // The dimension holding the mob `id`, checking `list` (in dimension `d`) first, then all other
+    // loaded dimensions (CAL-1467).
+    fn mob_dim_in(self, d: usize, list: Entities, id: i32) -> usize? {
+        if list.is_mob(id) {
+            return some(d)
+        }
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            if let other = self.entities[k] {
+                if other.list.is_mob(id) {
+                    return some(k)
+                }
+            }
+        }
+        return none
+    }
+
+    // The dimension holding the mob `id`, checking `d` first (when `self.entities[d]` is in
+    // place), then all other loaded dimensions (CAL-1467).
+    fn mob_dim_from(self, d: usize, id: i32) -> usize? {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                if es.list.is_mob(id) {
+                    return some(d)
+                }
+            }
+        }
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            if let other = self.entities[k] {
+                if other.list.is_mob(id) {
+                    return some(k)
+                }
+            }
+        }
+        return none
+    }
+
+    // Whether the mob `id` is still in dimension `ad`, given `all` holds `d`'s entities.
+    fn mob_still_in(self, ad: usize, d: usize, all: LevelEntities, id: i32) -> bool {
+        if ad == d {
+            return all.list.is_mob(id)
+        }
+        if ad < self.entities.len() {
+            if let other = self.entities[ad] {
+                return other.list.is_mob(id)
+            }
+        }
+        return false
+    }
+
+    // `mob_damaged_by` when the target mob `id` lives in another dimension `ad` from its attacker
+    // (CAL-1467): draws damage from `id`'s random and runs `shoot_mob` in `ad`.
+    fn mob_damaged_by_other(mut self, ad: usize, id: i32, source: Damage, attacker: LootEntity, weapon: Tag?, low: f32, high: f32) {
+        if source.kind < 0 {
+            return
+        }
+        var other = self.take_entities(ad)
+        if not other.list.is_mob(id) {
+            self.put_entities(ad, other)
+            return
+        }
+        var amount = low
+        if let lent = other.list.lend_mob(id) {
+            var a = lent
+            amount = a.living.body.random.next_float() * (high - low) + low
+            other.list.give_back_mob(a)
+        }
+        let saved = self.armor_weapon.take()
+        self.armor_weapon = weapon.copy()
+        let (back, _, _) = self.shoot_mob(other, ad, id, source, amount, some(attacker.copy()), none, false, false, none)
+        self.armor_weapon = saved
+        self.put_entities(ad, back)
+        self.send_level_events(ad)
+    }
+
     fn mob_worn_on_mob_with(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, shot: LootParams?, direct: i32?) -> LevelEntities {
         var all = es
-        if not all.list.is_mob(id) or not all.list.is_mob(target) {
+        let ad = self.mob_dim_in(d, all.list, id) else return all
+        if not all.list.is_mob(target) {
             return all
         }
         if not self.any_enchanted(all.list.mob(target).living.equipment.copy()) {
@@ -101676,11 +101838,18 @@ impl Network {
         var missing = List<String>()
         let slots = all.list.mob(target).living.equipment.len()
         for k in 0..slots {
-            if not all.list.is_mob(id) or not all.list.is_mob(target) {
+            if not self.mob_still_in(ad, d, all, id) or not all.list.is_mob(target) {
                 break
             }
             let each = all.list.mob(target).living.equipment[k].copy() else continue
-            let them = self.listed_brief(d, all, id)
+            let them = if ad == d {
+                self.listed_brief(d, all, id)
+            } else {
+                let other = self.take_entities(ad)
+                let brief = self.listed_brief(ad, other, id)
+                self.put_entities(ad, other)
+                brief
+            }
             let wearer = all.list.lend_mob(target) else break
             var params = mob_on_mob_context(wearer.copy(), self.mob_brief(d, wearer), them)
             if let c = shot {
@@ -101691,12 +101860,12 @@ impl Network {
             }
             all.list.give_back_mob(wearer)
             var cursor = EffectCursor {}
-            while not cursor.done and all.list.is_mob(id) and all.list.is_mob(target) {
+            while not cursor.done and self.mob_still_in(ad, d, all, id) and all.list.is_mob(target) {
                 var random = self.levels[d].lend_level_random()
                 let found = post_attack_until(shared.value, f, self.levels[d], mut random, each.copy(), k, "victim", params.copy(), mut cursor, mut missing)
                 self.levels[d].give_back_level_random(random)
                 for p in found {
-                    if not all.list.is_mob(id) or not all.list.is_mob(target) {
+                    if not self.mob_still_in(ad, d, all, id) or not all.list.is_mob(target) {
                         break
                     }
                     // `change_item_damage` wears what's enchanted, whoever it's done to (CAL-493).
@@ -101717,7 +101886,34 @@ impl Network {
                             continue
                         }
                     }
-                    // Done to the target itself, whose gear it is, or to the attacker (CAL-493).
+                    // Done to the target itself, whose gear it is, or to the attacker (CAL-493, CAL-1467).
+                    if p.affected != "victim" and ad != d {
+                        match p.what {
+                            Attacked.Damage(name, low, high) => {
+                                var kind = -1
+                                if let lf = self.living_facts {
+                                    kind = lf.damage.id_named(name)
+                                }
+                                let by = all.list.mob(target)
+                                let at = (by.living.body.x, by.living.body.y, by.living.body.z)
+                                let source = Damage { kind: kind, cause: target, direct: target, at: some(at), living_cause: true, mob: some(by.living.body.uuid), tamed_by: by.wolf_owner(), cause_species: by.species }
+                                let this = self.mob_brief(d, by)
+                                let held = by.living.equipment[0].copy()
+                                self.put_entities(d, all)
+                                self.mob_damaged_by_other(ad, id, source, this, held, low, high)
+                                all = self.take_entities(d)
+                            },
+                            other => {
+                                self.put_entities(d, all)
+                                var dst = self.take_entities(ad)
+                                dst = self.effect_on_mob(dst, ad, id, p.lv, other, none, mut missing)
+                                self.put_entities(ad, dst)
+                                self.send_level_events(ad)
+                                all = self.take_entities(d)
+                            },
+                        }
+                        continue
+                    }
                     let about = if p.affected == "victim" { target } else { id }
                     match p.what {
                         Attacked.Damage(name, low, high) => all = self.mob_damaged_by(all, d, about, target, name, low, high),
@@ -104684,11 +104880,17 @@ impl Network {
         // What's taken from the main hand is kept, and the item it's dropped as, for the attack
         // that may be wearing it (D450).
         let hand = usize.wrap(con.player.selected)
+        let spinning = (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none
+        let spin_slot = con.player.spin_slot
         for i in 0..con.player.inventory.items.len() {
             if let s = con.player.inventory.items[i].copy() {
                 if self.vanishes(s) {
                     if i == hand {
                         con.player.hand_taken = some(s.copy())
+                    }
+                    let menu_i = if i < 9 { 36usize + i } else { i }
+                    if spinning and spin_slot == menu_i {
+                        con.player.spin_taken = some(s.copy())
                     }
                     con.player.inventory.items[i] = none
                 }
@@ -104700,6 +104902,10 @@ impl Network {
                     if slot == 1 {
                         con.player.offhand_taken = some(s.copy())
                     }
+                    let menu_eq = if slot == 1 { 45usize } else if slot >= 2 and slot <= 5 { 10usize - slot } else { MENU_SLOTS }
+                    if spinning and spin_slot == menu_eq {
+                        con.player.spin_taken = some(s.copy())
+                    }
                     con.player.inventory.equipment[slot] = none
                 }
             }
@@ -104709,6 +104915,7 @@ impl Network {
         var picks = List<i32>()
         var hand_at: usize? = none
         var offhand_at: usize? = none
+        var spin_at: usize? = none
         for i in 0..con.player.inventory.items.len() {
             let pick = con.player.inventory.item_pick(i)
             if let s = con.player.inventory.items[i].take() {
@@ -104716,6 +104923,11 @@ impl Network {
                 if i == hand {
                     hand_at = some(stacks.len())
                     con.player.hand_taken = some(s.copy())
+                }
+                let menu_i = if i < 9 { 36usize + i } else { i }
+                if spinning and spin_slot == menu_i {
+                    spin_at = some(stacks.len())
+                    con.player.spin_taken = some(s.copy())
                 }
                 stacks.push(s)
             }
@@ -104727,6 +104939,11 @@ impl Network {
                 if slot == 1 {
                     offhand_at = some(stacks.len())
                     con.player.offhand_taken = some(s.copy())
+                }
+                let menu_eq = if slot == 1 { 45usize } else if slot >= 2 and slot <= 5 { 10usize - slot } else { MENU_SLOTS }
+                if spinning and spin_slot == menu_eq {
+                    spin_at = some(stacks.len())
+                    con.player.spin_taken = some(s.copy())
                 }
                 stacks.push(s)
             }
@@ -104746,6 +104963,9 @@ impl Network {
             }
             if offhand_at == some(n) {
                 con.player.offhand_drop = some(id)
+            }
+            if spin_at == some(n) {
+                con.player.spin_taken_drop = some(id)
             }
             self.add_item(d, e, some(con.player.entity_id))
             self.item_sees(d, id, mut con)
@@ -107104,7 +107324,7 @@ fn traveller_of_way(d: usize, way: PortalWay) -> Traveller {
 // box meeting the beacon's block's grown by 10 a level and 10 more each way, and up by the world's
 // `height`.
 fn pulse_near(con: Connection, d: usize, p: BeaconPulse, height: f64) -> bool {
-    if con.player.dim != d or con.player.mode == GameType.Spectator {
+    if con.player.dim != d or con.player.removed or con.player.mode == GameType.Spectator {
         return false
     }
     let range = f64(p.levels * 10 + 10)
@@ -107117,7 +107337,7 @@ fn pulse_near(con: Connection, d: usize, p: BeaconPulse, height: f64) -> bool {
 // does in the box from 4 below it to it, 10 bigger across and 5 up and down (CAL-164): in that
 // level, no spectator, their box meeting it.
 fn lit_near(con: Connection, d: usize, p: BeaconPulse) -> bool {
-    if con.player.dim != d or con.player.mode == GameType.Spectator {
+    if con.player.dim != d or con.player.removed or con.player.mode == GameType.Spectator {
         return false
     }
     let (x, y, z) = (f64(p.x), f64(p.y), f64(p.z))
@@ -108485,6 +108705,9 @@ fn attack_weapon(con: Connection) -> Tag? {
     }
     if con.player.stab_hand == some(1) {
         return con.player.offhand_taken.copy()
+    }
+    if con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
+        return con.player.spin_taken.copy()
     }
     return con.player.hand_taken.copy()
 }
