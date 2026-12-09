@@ -2524,6 +2524,7 @@ enum GenIn {
     Sample(SampleAsk)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
+    Snapshotted(u32, ChunkPos, SavedChunk)
     Written(List<i64>, List<Entry>)
     Origin(i32, i32, String?)
     Spawn
@@ -2610,6 +2611,33 @@ enum GenTask {
     Place(PlaceAsk)
     LoadStarts(StartsAsk)
     Sample(SampleAsk)
+}
+
+struct SnapTask {
+    epoch: u32
+    parked: Parked
+}
+
+struct SnapWorker {
+    context: Shared<ChunkContext>
+    tasks: Receiver<SnapTask>
+    out: Sender<GenIn>
+}
+
+impl Task for SnapWorker {
+    fn run(own self) {
+        let SnapWorker { context: context, tasks: taken, out: sender } = self
+        var tasks = taken
+        var out = sender
+        let light = LightStates.new()
+        loop {
+            let next = tasks.wait() else return
+            let SnapTask { epoch: epoch, parked: parked } = next
+            let pos = ChunkPos { x: parked.x, z: parked.z }
+            let saved = decorated_saved(context.value, light, parked)
+            out.send(GenIn.Snapshotted(epoch, pos, saved))
+        }
+    }
 }
 
 // A task as it's handed out, with what's changed of the templates so far, which a worker's copy
@@ -3052,6 +3080,10 @@ struct GenState {
     init_asks: Map<i64, bool> = Map<i64, bool>()
     init_held: Map<i64, bool> = Map<i64, bool>()
     init_saved: Map<i64, bool> = Map<i64, bool>()
+    snapshots_out: usize = 0
+    snap_out: Map<i64, bool> = Map<i64, bool>()
+    snap_again: Map<i64, Parked> = Map<i64, Parked>()
+    to_snaps: Sender<SnapTask>? = none
     context: Shared<ChunkContext>? = none
     light: Shared<LightStates>? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
@@ -3162,6 +3194,14 @@ impl Task for GenThread {
                         s.to_tasks = some(tasks.sender())
                         for _ in 0..s.workers {
                             _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: shared_ctx.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
+                        }
+                        if s.workers > 2 {
+                            let snap_rx = Receiver<SnapTask>()
+                            s.to_snaps = some(snap_rx.sender())
+                            let snap_threads = if s.workers >= 12 { 3usize } else { 2usize }
+                            for _ in 0..snap_threads {
+                                _ = unsafe { Thread.spawn(SnapWorker { context: shared_ctx.copy(), tasks: snap_rx.share(), out: to_inbox.share() }) }
+                            }
                         }
                     },
                     err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
@@ -3401,6 +3441,34 @@ impl GenOut {
                 // Full, wherever it goes, till it's written (CAL-114).
                 s.full_unwritten.insert(chunk_key(x, z), true)
                 self.finished(mut s, epoch, x, z, saved)
+            },
+            GenIn.Snapshotted(epoch, pos, saved) => {
+                s.snapshots_out -= 1
+                let key = chunk_key(pos.x, pos.z)
+                _ = s.snap_out.remove(key)
+                if epoch == s.epoch {
+                    self.deliver_snapshot(mut s, pos, key, saved)
+                    if let again = s.snap_again.remove(key) {
+                        var needs_init = false
+                        if let ws = s.asked.find(key) {
+                            for w in ws {
+                                if w.init {
+                                    needs_init = true
+                                    break
+                                }
+                            }
+                        }
+                        if needs_init or s.init_held.contains(key) {
+                            if let st = s.to_snaps.take() {
+                                var snaps = st
+                                s.snap_out.insert(key, true)
+                                s.snapshots_out += 1
+                                snaps.send(SnapTask { epoch: s.epoch, parked: again })
+                                s.to_snaps = some(snaps)
+                            }
+                        }
+                    }
+                }
             },
             GenIn.Close => s.closing = true,
             GenIn.Proto(w) => {
@@ -3650,7 +3718,7 @@ impl GenOut {
         // to it first, then what it keeps is parked, then the server's told it's drained, to save
         // those and close the region files (CAL-1066).
         let holding = s.renew_due or s.closing
-        if holding and sched.chunk_jobs_out() == 0 {
+        if holding and sched.chunk_jobs_out() == 0 and s.snapshots_out == 0 {
             if s.closing {
                 if not s.close_sent {
                     _ = self.hand_snapshots(mut s, mut sched)
@@ -4010,6 +4078,35 @@ impl GenOut {
         }
     }
 
+    fn deliver_snapshot(mut self, s: mut GenState, pos: ChunkPos, key: i64, saved: own SavedChunk) {
+        let context = s.context.copy() else return
+        if s.asked.contains(key) {
+            var waiting = List<GenWork>()
+            var handed = false
+            let works = s.asked.remove(key) ?? List<GenWork>()
+            for w in works {
+                if w.init {
+                    let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.value)
+                    self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
+                    handed = true
+                } else {
+                    waiting.push(w.copy())
+                }
+            }
+            if not waiting.is_empty() {
+                s.asked.insert(key, waiting)
+            }
+            if handed {
+                s.init_held.insert(key, true)
+                return
+            }
+        }
+        if s.init_held.contains(key) {
+            self.done.send(Done.Redecorated(pos, saved))
+            self.waker.wake()
+        }
+    }
+
     // Hands back each chunk wanted decorated as it is now (CAL-901): to each read for a level-34
     // holder that waits for it, the server holding it from then on, or, where the server holds
     // it, as `Done.Redecorated`, as a decoration beside it changed it.
@@ -4017,10 +4114,6 @@ impl GenOut {
         var any = false
         while let p = sched.take_snapshot() {
             let context = s.context.copy() else return any
-            if s.light == none {
-                s.light = some(Shared(LightStates.new()))
-            }
-            let light = s.light.copy() else return any
             let pos = ChunkPos { x: p.x, z: p.z }
             let key = chunk_key(p.x, p.z)
             var needs_init = false
@@ -4035,33 +4128,27 @@ impl GenOut {
             if not needs_init and not s.init_held.contains(key) {
                 continue
             }
-            let saved = decorated_saved(context.value, light.value, p)
             any = true
-            if s.asked.contains(key) {
-                var waiting = List<GenWork>()
-                var handed = false
-                let works = s.asked.remove(key) ?? List<GenWork>()
-                for w in works {
-                    if w.init {
-                        let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.value)
-                        self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
-                        handed = true
+            if not s.closing and not s.renew_due {
+                if let st = s.to_snaps.take() {
+                    var snaps = st
+                    if s.snap_out.contains(key) {
+                        s.snap_again.insert(key, p)
                     } else {
-                        waiting.push(w.copy())
+                        s.snap_out.insert(key, true)
+                        s.snapshots_out += 1
+                        snaps.send(SnapTask { epoch: s.epoch, parked: p })
                     }
-                }
-                if not waiting.is_empty() {
-                    s.asked.insert(key, waiting)
-                }
-                if handed {
-                    s.init_held.insert(key, true)
+                    s.to_snaps = some(snaps)
                     continue
                 }
             }
-            if s.init_held.contains(key) {
-                self.done.send(Done.Redecorated(pos, saved))
-                self.waker.wake()
+            if s.light == none {
+                s.light = some(Shared(LightStates.new()))
             }
+            let light = s.light.copy() else return any
+            let saved = decorated_saved(context.value, light.value, p)
+            self.deliver_snapshot(mut s, pos, key, saved)
         }
         return any
     }
@@ -4133,6 +4220,8 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
         s.lines.push(p.copy().on(gen_thread()))
     }
     s.epoch += 1
+    s.snap_out = Map<i64, bool>()
+    s.snap_again = Map<i64, Parked>()
     var fresh = parting.renewed()
     fresh.own_terrain = s.own_terrain.copy()
     for (k, _) in s.full_unwritten {
