@@ -1,0 +1,435 @@
+module bench.worldgen
+
+// Runs the full worldgen benchmark suite across Calcite, C2ME, Paper and Vanilla, over multiple
+// rotating passes, strictly one server process at a time, taking the median of each
+// (workload, server, threads) cell.
+//
+//     calx bench/worldgen.calx --prepare-only
+//     calx bench/worldgen.calx [--passes 3] [--threads 1,2,4,8,16,32]
+//                              [--servers calcite,c2me,paper,vanilla]
+//                              [--workloads terralith,vanilla]
+//                              [--radius 1024] [--settle 3] [--resume] [--record]
+//                              [--server-bin PATH] [--java-home DIR]
+//
+// Each completed run is appended immediately to build/bench/<platform>/worldgen-suite.jsonl so
+// --resume continues from the next unfinished run. Passing --record writes the median runs into
+// bench/results/{terralith,worldgen,others,others-worldgen}-<platform>.json and the full
+// multi-pass summary into bench/results/worldgen-suite-<platform>.json.
+
+import std.cli.{cli}
+import std.fs.{append_text, is_file, make_dir_all, read_text, remove_file, write_text}
+import std.io.{flush}
+import std.json
+import std.json.{Json}
+import std.thread.{sleep}
+import std.time.{Timestamp}
+import bench.kit.{calx_info, commit, json_num, machine, max_f64, median_f64, min_f64, parse_name_list, parse_thread_list}
+import bench.others.{build_others_record, is_java_server, one_java_run, prepare_java}
+import bench.packs.{SEED, fetch as fetch_packs}
+import bench.terralith.{MEASURED_RADIUS, MEASURED_X, MEASURED_Z, WARMUP_RADIUS, WARMUP_X, WARMUP_Z, area_json, build_calcite, one_calcite_run, packs_meta_json}
+import oracle.jdk.{find_java_home}
+import tools.pyjson.{compact, indented_ascii}
+import tools.repo.{die, find_calx, platform, root, under}
+
+const DEFAULT_FLUSH_SECONDS: i64 = 120
+
+fn run_key(pass: i64, workload: String, server: String, threads: i64) -> String {
+    return "{pass}:{workload}:{server}:{threads}"
+}
+
+fn cell_key(workload: String, server: String, threads: i64) -> String {
+    return "{workload}:{server}:{threads}"
+}
+
+fn pick_median_run(runs: List<Json>) -> Json {
+    if runs.len() == 1 {
+        return runs[0].copy()
+    }
+    var cps_vals: List<f64> = []
+    for r in runs {
+        cps_vals.push(json_num(r.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0)
+    }
+    let med = median_f64(cps_vals.copy())
+    var best_idx: usize = 0
+    var best_diff = 1000000000000.0
+    var i: usize = 0
+    while i < cps_vals.len() {
+        let diff = if cps_vals[i] >= med { cps_vals[i] - med } else { med - cps_vals[i] }
+        if diff < best_diff {
+            best_diff = diff
+            best_idx = i
+        }
+        i += 1
+    }
+    // Clone the representative run and attach pass spread metadata (median/min/max cps).
+    let chosen = runs[best_idx].copy()
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(obj) = chosen {
+        for (k, v) in obj {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    out.insert(String("chunks_per_second"), Json.Float(med))
+    out.insert(String("passes"), Json.Int(i64.wrap(runs.len())))
+    out.insert(String("cps_min"), Json.Float(min_f64(cps_vals.copy())))
+    out.insert(String("cps_max"), Json.Float(max_f64(cps_vals.copy())))
+    var all_cps: List<Json> = []
+    for c in cps_vals {
+        all_cps.push(Json.Float(c))
+    }
+    out.insert(String("pass_cps"), Json.Array(all_cps))
+    return Json.Object(out)
+}
+
+fn rotated_servers(servers: List<String>, pass_index: i64) -> List<String> {
+    let n = servers.len()
+    if n == 0 {
+        return []
+    }
+    let offset = usize.wrap(pass_index % i64.wrap(n))
+    var out: List<String> = []
+    var i: usize = 0
+    while i < n {
+        out.push(servers[(i + offset) % n].copy())
+        i += 1
+    }
+    return out
+}
+
+fn load_journal(file: String) -> LinkedMap<String, Json> {
+    var done = LinkedMap<String, Json>()
+    if not is_file(file.copy()) {
+        return done
+    }
+    let text = match read_text(file) {
+        ok(t) => t ?? String(""),
+        err(_) => return done,
+    }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let ok(v) = json.parse(trimmed) else {
+            continue
+        }
+        let pass = i64.saturate(json_num(v.get(String("pass")) ?? Json.Int(0)) ?? 0.0)
+        let workload = match v.get(String("workload")) {
+            some(Json.Str(s)) => s,
+            _ => continue,
+        }
+        let server = match v.get(String("server")) {
+            some(Json.Str(s)) => s,
+            _ => continue,
+        }
+        let threads = i64.saturate(json_num(v.get(String("threads")) ?? Json.Int(0)) ?? 0.0)
+        if let run = v.get(String("run")) {
+            done.insert(run_key(pass, workload, server, threads), run)
+        }
+    }
+    return done
+}
+
+fn append_journal(file: String, pass: i64, workload: String, server: String, threads: i64, run: Json) {
+    var entry = LinkedMap<String, Json>()
+    entry.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+    entry.insert(String("pass"), Json.Int(pass))
+    entry.insert(String("workload"), Json.Str(workload.copy()))
+    entry.insert(String("server"), Json.Str(server.copy()))
+    entry.insert(String("threads"), Json.Int(threads))
+    entry.insert(String("run"), run.copy())
+    match append_text(file.copy(), "{compact(Json.Object(entry))}\n") {
+        ok => {},
+        err(e) => die("worldgen: appending {file}: {e}"),
+    }
+}
+
+fn print_workload_table(
+    workload: String,
+    servers: List<String>,
+    threads: List<i64>,
+    cells: LinkedMap<String, List<Json>>,
+    passes: i64,
+    radius: i64,
+) {
+    let title = if workload == "terralith" { "Terralith + Terratonic" } else { "Vanilla terrain (no packs)" }
+    println("\n### {title} — median chunks/s over {passes} rotating pass(es), r={radius}, seed {SEED}")
+    var hdr = String("| Threads |")
+    var sep = String("| --- |")
+    for s in servers {
+        hdr.push_str(" {s} |")
+        sep.push_str(" --- |")
+    }
+    println(hdr)
+    println(sep)
+    for t in threads {
+        var row = "| {t} |"
+        for s in servers {
+            var cell_txt = String("-")
+            if let list = cells.find(cell_key(workload.copy(), s.copy(), t)) {
+                if not list.is_empty() {
+                    var vals: List<f64> = []
+                    for r in list {
+                        vals.push(json_num(r.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0)
+                    }
+                    let med = median_f64(vals.copy())
+                    if vals.len() > 1 {
+                        let lo = min_f64(vals.copy())
+                        let hi = max_f64(vals)
+                        cell_txt = "{med:.1} ({lo:.1}–{hi:.1})"
+                    } else {
+                        cell_txt = "{med:.1}"
+                    }
+                }
+            }
+            row.push_str(" {cell_txt} |")
+        }
+        println(row)
+    }
+    flush()
+}
+
+@cli(name: "worldgen")
+struct Args {
+    /// Number of rotating passes (median taken across passes).
+    passes: i64 = 3
+    /// Thread counts, comma-separated.
+    threads: String = "1,2,4,8,16,32"
+    /// Servers to benchmark, comma-separated (calcite,c2me,paper,vanilla).
+    servers: String = "calcite,c2me,paper,vanilla"
+    /// Workloads to run, comma-separated (terralith,vanilla).
+    workloads: String = "terralith,vanilla"
+    /// Measured radius in blocks (default 1024; warm-up is half).
+    radius: i64 = 1024
+    /// Cooldown seconds between individual server runs.
+    settle: i64 = 3
+    /// Download jars/packs, build Calcite, and run Java first-boots, then exit without benchmarking.
+    prepare_only: bool
+    /// Resume from build/bench/<platform>/worldgen-suite.jsonl instead of starting fresh.
+    resume: bool
+    /// Write median results into bench/results/*.json.
+    record: bool
+    /// Optional prebuilt Calcite release executable to benchmark instead of building from HEAD.
+    server_bin: String = ""
+    /// Explicit JDK 25 home path.
+    java_home: String = ""
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.passes <= 0 {
+        die("worldgen: --passes must be positive")
+    }
+    if args.record and args.radius != MEASURED_RADIUS {
+        die("worldgen: only the standard measured radius {MEASURED_RADIUS} is recorded")
+    }
+    let threads = parse_thread_list(args.threads, "worldgen")
+    let servers = parse_name_list(args.servers)
+    let workloads = parse_name_list(args.workloads)
+    if servers.is_empty() or workloads.is_empty() {
+        die("worldgen: --servers and --workloads must be non-empty")
+    }
+    var need_calcite = false
+    var need_java = false
+    for s in servers {
+        if s == "calcite" {
+            need_calcite = true
+        } else if is_java_server(s.copy()) {
+            need_java = true
+        } else {
+            die("worldgen: unknown server '{s}'; expected calcite, c2me, paper, vanilla")
+        }
+    }
+    var need_packs = false
+    for w in workloads {
+        if w == "terralith" {
+            need_packs = true
+        } else if w != "vanilla" {
+            die("worldgen: unknown workload '{w}'; expected terralith, vanilla")
+        }
+    }
+
+    let calx = find_calx()
+    let packs: List<String> = if need_packs { fetch_packs() } else { [] }
+    let calcite_bin = if not need_calcite {
+        String("")
+    } else if not args.server_bin.is_empty() {
+        if not is_file(args.server_bin.copy()) {
+            die("worldgen: --server-bin not found: {args.server_bin}")
+        }
+        args.server_bin.copy()
+    } else {
+        build_calcite(calx.copy())
+    }
+
+    let java_home = if need_java {
+        let explicit: String? = if args.java_home.is_empty() { none } else { some(args.java_home) }
+        find_java_home(explicit)
+    } else {
+        String("")
+    }
+    for s in servers {
+        if is_java_server(s.copy()) {
+            _ = prepare_java(s.copy(), java_home.copy())
+        }
+    }
+    if args.prepare_only {
+        println("worldgen: preparation complete (no benchmark runs executed)")
+        return
+    }
+
+    let bench_dir = under("build/bench/{platform()}")
+    match make_dir_all(bench_dir.copy()) {
+        ok => {},
+        err(e) => die("worldgen: {bench_dir}: {e}"),
+    }
+    let journal = under("build/bench/{platform()}/worldgen-suite.jsonl")
+    if not args.resume and is_file(journal.copy()) {
+        match remove_file(journal.copy()) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+    var done = if args.resume { load_journal(journal.copy()) } else { LinkedMap<String, Json>() }
+
+    let measured_r = args.radius
+    let warmup_r = if args.radius == MEASURED_RADIUS { WARMUP_RADIUS } else { args.radius / 2 }
+    let total_runs = args.passes * i64.wrap(workloads.len()) * i64.wrap(servers.len()) * i64.wrap(threads.len())
+    var completed: i64 = 0
+
+    var pass: i64 = 1
+    while pass <= args.passes {
+        let order = rotated_servers(servers.copy(), pass - 1)
+        var order_str = String("")
+        for s in order {
+            if not order_str.is_empty() {
+                order_str.push_str(" -> ")
+            }
+            order_str.push_str(s)
+        }
+        println("\n=== Pass {pass}/{args.passes} (server order: {order_str}) ===")
+        flush()
+        for w in workloads {
+            let w_packs: List<String> = if w == "terralith" { packs.copy() } else { [] }
+            for s in order {
+                for t in threads {
+                    completed += 1
+                    let key = run_key(pass, w.copy(), s.copy(), t)
+                    if done.contains(key.copy()) {
+                        println("[{completed}/{total_runs}] pass {pass} {w} {s} {t}t: skipped (resumed)")
+                        flush()
+                        continue
+                    }
+                    println("[{completed}/{total_runs}] pass {pass} {w} {s} {t}t...")
+                    flush()
+                    let run = if s == "calcite" {
+                        one_calcite_run(calcite_bin.copy(), w_packs.copy(), t, warmup_r, measured_r)
+                    } else {
+                        one_java_run(s.copy(), java_home.copy(), w_packs.copy(), t, warmup_r, measured_r, DEFAULT_FLUSH_SECONDS, false)
+                    }
+                    append_journal(journal.copy(), pass, w.copy(), s.copy(), t, run.copy())
+                    done.insert(key, run)
+                    if args.settle > 0 and completed < total_runs {
+                        unsafe { sleep(u64.wrap(args.settle) * 1000000000) }
+                    }
+                }
+            }
+        }
+        pass += 1
+    }
+
+    // Group runs by (workload, server, threads) for median calculation.
+    var cells = LinkedMap<String, List<Json>>()
+    for w in workloads {
+        for s in servers {
+            for t in threads {
+                var list: List<Json> = []
+                var p_i: i64 = 1
+                while p_i <= args.passes {
+                    if let r = done.find(run_key(p_i, w.copy(), s.copy(), t)) {
+                        list.push(r.copy())
+                    }
+                    p_i += 1
+                }
+                cells.insert(cell_key(w.copy(), s.copy(), t), list)
+            }
+        }
+    }
+
+    for w in workloads {
+        print_workload_table(w.copy(), servers.copy(), threads.copy(), cells.copy(), args.passes, measured_r)
+    }
+
+    if args.record {
+        match make_dir_all(under("bench/results")) {
+            ok => {},
+            err(e) => die("worldgen: bench/results: {e}"),
+        }
+        let now_iso = unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)
+        for w in workloads {
+            let no_packs = w != "terralith"
+            if need_calcite {
+                var c_runs: List<Json> = []
+                for t in threads {
+                    if let list = cells.find(cell_key(w.copy(), String("calcite"), t)) {
+                        if not list.is_empty() {
+                            c_runs.push(pick_median_run(list.copy()))
+                        }
+                    }
+                }
+                var rec = LinkedMap<String, Json>()
+                rec.insert(String("recorded"), Json.Str(now_iso.copy()))
+                rec.insert(String("commit"), commit(root()))
+                rec.insert(String("calx"), calx_info(calx.copy()))
+                rec.insert(String("machine"), machine())
+                rec.insert(String("passes"), Json.Int(args.passes))
+                rec.insert(String("packs"), packs_meta_json(not no_packs))
+                rec.insert(String("seed"), Json.Str(String(SEED)))
+                rec.insert(String("warmup"), area_json(WARMUP_X, WARMUP_Z, warmup_r))
+                rec.insert(String("measured"), area_json(MEASURED_X, MEASURED_Z, measured_r))
+                rec.insert(String("runs"), Json.Array(c_runs))
+                let out_rel = if no_packs {
+                    "bench/results/worldgen-{platform()}.json"
+                } else {
+                    "bench/results/terralith-{platform()}.json"
+                }
+                let out = under(out_rel)
+                match write_text(out.copy(), "{indented_ascii(Json.Object(rec))}\n") {
+                    ok => {},
+                    err(e) => die("worldgen: writing {out}: {e}"),
+                }
+                println("worldgen: wrote {out}")
+            }
+
+            if need_java {
+                var j_map = LinkedMap<String, List<Json>>()
+                for s in servers {
+                    if not is_java_server(s.copy()) {
+                        continue
+                    }
+                    var s_runs: List<Json> = []
+                    for t in threads {
+                        if let list = cells.find(cell_key(w.copy(), s.copy(), t)) {
+                            if not list.is_empty() {
+                                s_runs.push(pick_median_run(list.copy()))
+                            }
+                        }
+                    }
+                    j_map.insert(s.copy(), s_runs)
+                }
+                let j_rec = build_others_record(java_home.copy(), no_packs, DEFAULT_FLUSH_SECONDS, warmup_r, measured_r, j_map)
+                let out_rel = if no_packs {
+                    "bench/results/others-worldgen-{platform()}.json"
+                } else {
+                    "bench/results/others-{platform()}.json"
+                }
+                let out = under(out_rel)
+                match write_text(out.copy(), "{indented_ascii(j_rec)}\n") {
+                    ok => {},
+                    err(e) => die("worldgen: writing {out}: {e}"),
+                }
+                println("worldgen: wrote {out}")
+            }
+        }
+    }
+}

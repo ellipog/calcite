@@ -355,16 +355,16 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 								lang="sh"
 								code={[
 									bm.run.comments[0],
-									'py -I bench/run.py --record',
+									'calx bench/run.calx --record',
 									bm.run.comments[1],
 									'calx bench/client.calx --record',
 									bm.run.comments[2],
-									'py -I bench/terralith.py --record',
-									'py -I bench/others.py --record',
+									'calx bench/terralith.calx --record',
+									'calx bench/others.calx --record',
 									bm.run.comments[3],
-									'py -I bench/terralith.py --no-packs --record',
+									'calx bench/terralith.calx --no-packs --record',
 									bm.run.comments[4],
-									'py -I rig/runner/light_timing.py',
+									'calx rig/runner/light_timing.calx',
 								].join('\n')}
 							/>
 							<p className="max-w-[72ch] leading-relaxed">

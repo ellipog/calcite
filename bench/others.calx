@@ -1,0 +1,913 @@
+module bench.others
+
+// Runs the worldgen benchmark on vanilla, Paper and C2ME, on this machine (CAL-94), set up as
+// C2ME's own benchmark sets them up, so Calcite's numbers from bench/terralith.calx have theirs
+// beside them from the same machine. It was bench/others.py (CAL-253).
+//
+//     calx bench/others.calx [--servers vanilla,paper,c2me] [--threads 1,8,16,32] [--no-packs] [--record]
+//     calx bench/others.calx --servers c2me --threads 8 --radius 512     # a quick look, not recorded
+
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.fs.{append_text, copy, exists, glob, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, write, write_text}
+import std.hash.{sha256, sha512}
+import std.http.{Header, get}
+import std.io.{flush}
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.regex.{Regex}
+import std.time.{Instant, Timestamp}
+import bench.kit.{commit, json_num, machine, parse_name_list, parse_thread_list}
+import bench.packs.{SEED, fetch as fetch_packs, pins as pack_pins}
+import bench.terralith.{MEASURED_RADIUS, MEASURED_X, MEASURED_Z, WARMUP_RADIUS, WARMUP_X, WARMUP_Z, area_json}
+import oracle.jdk.{find_java_home, java as jdk_java}
+import tools.pyjson.{indented_ascii}
+import tools.repo.{die, exe, platform, root, under}
+
+const PORT: i64 = 25642
+const DEFAULT_FLUSH_SECONDS: i64 = 120
+const HEAP_EVERY_SECONDS: f64 = 15.0
+
+struct FilePin {
+    key: str
+    version: str
+    file: str
+    url: str
+    algo: str
+    digest: str
+}
+
+struct ServerSpec {
+    name: str
+    jar: str
+    mods: List<str>
+    folder: str
+}
+
+fn file_pins() -> List<FilePin> {
+    return [
+        FilePin {
+            key: "fabric",
+            version: "loader 0.20.1, installer 1.1.2",
+            file: "fabric-server-launch.jar",
+            url: "https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/1.1.2/server/jar",
+            algo: "sha256",
+            digest: "70446947655b4f8f286aba896aa4c19a255e8ca8a730636ef2a6017ae4415d95",
+        },
+        FilePin {
+            key: "paper",
+            version: "26.3-238",
+            file: "paper-26.3-238.jar",
+            url: "https://fill-data.papermc.io/v1/objects/989f93c29d5b61fe52804f834ea6b3a0a5775d05412e238ec78107197a6b5be6/paper-26.3-238.jar",
+            algo: "sha256",
+            digest: "989f93c29d5b61fe52804f834ea6b3a0a5775d05412e238ec78107197a6b5be6",
+        },
+        FilePin {
+            key: "fabric-api",
+            version: "0.165.0+26.3",
+            file: "fabric-api-0.165.0+26.3.jar",
+            url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/EQKgpeKu/fabric-api-0.165.0%2B26.3.jar",
+            algo: "sha512",
+            digest: "0a4b8a14e847b71567b557b43d906c2167fa263eeeef37454a821ba286996e3da1616dc2d9647736d28a250d5ecf400541cae808359b29a62324a8a6f2ad5e30",
+        },
+        FilePin {
+            key: "chunky-fabric",
+            version: "1.5.3",
+            file: "Chunky-Fabric-1.5.3.jar",
+            url: "https://cdn.modrinth.com/data/fALzjamp/versions/4Eotm6ov/Chunky-Fabric-1.5.3.jar",
+            algo: "sha512",
+            digest: "b83bfe7b218d0aa6232af977ae741dc1f82b10e50cd12bb759f65cf416b8b62beccb543e587ef0b9670abe03815660f8e091bc6823624d65cf07300571573516",
+        },
+        FilePin {
+            key: "chunky-bukkit",
+            version: "1.5.3",
+            file: "Chunky-Bukkit-1.5.3.jar",
+            url: "https://cdn.modrinth.com/data/fALzjamp/versions/MdY6JATr/Chunky-Bukkit-1.5.3.jar",
+            algo: "sha512",
+            digest: "43ffecc6e6a734b752da41575bbb316526c124c3f878942437d5133c377bfbd9b78bda975520dc074d7158c15dade58a444ccd0fd8d8a25d165b6fc450140422",
+        },
+        FilePin {
+            key: "c2me",
+            version: "0.4.2-alpha.0.115+26.3",
+            file: "c2me-fabric-mc26.3-0.4.2-alpha.0.115.jar",
+            url: "https://cdn.modrinth.com/data/VSNURh3q/versions/Vhj7rn6M/c2me-fabric-mc26.3-0.4.2-alpha.0.115.jar",
+            algo: "sha512",
+            digest: "95582ffc5ed0963ab37fe7b62dca25373e69fbdac3ccb37f6cffd89bfd0dfb7c7ff39a79085f7d4652822f3a471c99c9fd36e475f926cdc93be50e4e908d7549",
+        },
+        FilePin {
+            key: "lithium",
+            version: "0.26.3+mc26.3",
+            file: "lithium-fabric-0.26.3+mc26.3.jar",
+            url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/fWv5bnZk/lithium-fabric-0.26.3%2Bmc26.3.jar",
+            algo: "sha512",
+            digest: "2ca92fb530135d2baddf0ba4cc4f93976234876a38c4aa02b487b2552400f005afcfbeebf5373fb4396fe2020537a42d7597b8da5a52b904355ef51d5fef07ad",
+        },
+        FilePin {
+            key: "scalablelux",
+            version: "0.3.0-alpha.0.6+26.3",
+            file: "ScalableLux-fabric-mc26.3-0.3.0-alpha.0.6-all.jar",
+            url: "https://cdn.modrinth.com/data/Ps1zyz6x/versions/g4eqNSKd/ScalableLux-fabric-mc26.3-0.3.0-alpha.0.6-all.jar",
+            algo: "sha512",
+            digest: "ded5a939fb20ab81c1f33b147ca9b98050773dbb28dff16df939c7d567b626809522994ec8dbfb99e7f498dc6a4e62f25e141a87d18efb43f73fc5ad1569ccc9",
+        },
+        FilePin {
+            key: "vmp",
+            version: "0.2.0+beta.7.238+26.3",
+            file: "vmp-fabric-mc26.3-0.2.0+beta.7.238-all.jar",
+            url: "https://cdn.modrinth.com/data/wnEe9KBa/versions/2TFDVjDf/vmp-fabric-mc26.3-0.2.0%2Bbeta.7.238-all.jar",
+            algo: "sha512",
+            digest: "c8658ccf8818a258e1160a2d394c80fd52708611570dc28d6bc391671a23e193760766ef77ddc5907e1a3a757cf20f4def67ae2bc184269effa547da1f377667",
+        },
+        FilePin {
+            key: "zconfig",
+            version: "1.0.0+26.x",
+            file: "zconfig-1.0.0+26.x.jar",
+            url: "https://cdn.modrinth.com/data/4qmvXRB9/versions/tsgt79sG/zconfig-1.0.0%2B26.x.jar",
+            algo: "sha512",
+            digest: "baf87ac023fd0297f531897f0dcdcac3b0b35960683090adb3350a2281a211c5134a5373730a10628300caf5711b912705f16b33a1d1a73a3a86f346bcd7c6f5",
+        },
+        FilePin {
+            key: "zfastnoise",
+            version: "1.1.2+26.3",
+            file: "zfastnoise-1.1.2+26.3.jar",
+            url: "https://cdn.modrinth.com/data/OnlVIpq5/versions/71NgK90F/zfastnoise-1.1.2%2B26.3.jar",
+            algo: "sha512",
+            digest: "fc64a40626b2e76d7fe56ddd7c9d81761819750cb12f9c5229273fd046d04936f299ebe2a4ff7bcb11345903ea7d413079eab49f29dfb1ff41a441775f7c1c7f",
+        },
+    ]
+}
+
+fn find_pin(key: str) -> FilePin {
+    for pin in file_pins() {
+        if pin.key == key {
+            return pin
+        }
+    }
+    die("others: unknown file pin '{key}'")
+}
+
+fn server_spec(name: String) -> ServerSpec {
+    if name == "vanilla" {
+        return ServerSpec { name: "vanilla", jar: "fabric", mods: ["fabric-api", "chunky-fabric"], folder: "mods" }
+    }
+    if name == "paper" {
+        return ServerSpec { name: "paper", jar: "paper", mods: ["chunky-bukkit"], folder: "plugins" }
+    }
+    if name == "c2me" {
+        return ServerSpec {
+            name: "c2me",
+            jar: "fabric",
+            mods: ["fabric-api", "chunky-fabric", "c2me", "lithium", "scalablelux", "vmp", "zfastnoise", "zconfig"],
+            folder: "mods",
+        }
+    }
+    die("others: no server '{name}'; they're vanilla, paper, c2me")
+}
+
+pub fn is_java_server(name: String) -> bool {
+    return name == "vanilla" or name == "paper" or name == "c2me"
+}
+
+fn jvm_flags() -> List<String> {
+    return [
+        String("-Xmx16G"),
+        String("-Xms16G"),
+        String("-Xss4m"),
+        String("-Xshare:off"),
+        String("-XX:+DisableExplicitGC"),
+        String("-XX:+UseNUMA"),
+        String("-XX:+UseZGC"),
+        String("-XX:-ZUncommit"),
+        String("-XX:+UseCompactObjectHeaders"),
+        String("-XX:+AlwaysPreTouch"),
+        String("-XX:+UnlockExperimentalVMOptions"),
+        String("-XX:+UnlockDiagnosticVMOptions"),
+        String("-XX:+DebugNonSafepoints"),
+        String("-XX:-OmitStackTraceInFastThrow"),
+        String("-XX:+ExitOnOutOfMemoryError"),
+        String("-Dchunky.maxWorkingCount=256"),
+    ]
+}
+
+pub fn java_flags_json() -> Json {
+    var out: List<Json> = []
+    for f in jvm_flags() {
+        out.push(Json.Str(f.copy()))
+    }
+    return Json.Array(out)
+}
+
+pub fn java_files_json() -> Json {
+    var m = LinkedMap<String, Json>()
+    for pin in file_pins() {
+        var entry = LinkedMap<String, Json>()
+        entry.insert(String("version"), Json.Str(String(pin.version)))
+        entry.insert(String("file"), Json.Str(String(pin.file)))
+        m.insert(String(pin.key), Json.Object(entry))
+    }
+    return Json.Object(m)
+}
+
+pub fn java_server_mods_json(name: String) -> Json {
+    let spec = server_spec(name)
+    var out: List<Json> = []
+    for m in spec.mods {
+        out.push(Json.Str(String(m)))
+    }
+    return Json.Array(out)
+}
+
+pub fn java_version_text(java_home: String) -> String {
+    let out = match Command.new(jdk_java(java_home)).arg("-version").output() {
+        ok(o) => o.error_text().trim(),
+        err(_) => String(""),
+    }
+    return out
+}
+
+fn jars_dir() -> String {
+    return under("build/bench/jars")
+}
+
+fn java_root() -> String {
+    return under("build/bench/{platform()}/java")
+}
+
+fn digest_matches(data: List<u8>, algo: str, expected: str) -> bool {
+    let got = if algo == "sha256" { hex(sha256(data)) } else { hex(sha512(data)) }
+    return got == expected
+}
+
+fn fetch_jar(key: str) -> String {
+    let pin = find_pin(key)
+    match make_dir_all(jars_dir()) {
+        ok => {},
+        err(e) => die("others: {jars_dir()}: {e}"),
+    }
+    let dest = path.join(jars_dir(), pin.file)
+    var ok_cached = false
+    if is_file(dest.copy()) {
+        if let ok(data) = read(dest.copy()) {
+            ok_cached = digest_matches(data, pin.algo, pin.digest)
+        }
+    }
+    if not ok_cached {
+        println("others: fetching {pin.file}")
+        flush()
+        let agent = Header { name: "User-Agent", value: "calcite-bench (github.com/ellipog/calcite)" }
+        var r = get(String(pin.url), [agent], 300000, 268435456)
+        let resp = match r.wait() {
+            ok(x) => x,
+            err(e) => die("others: fetching {pin.file}: {e}"),
+        }
+        if resp.status != 200 {
+            die("others: fetching {pin.file}: HTTP {resp.status}")
+        }
+        if not digest_matches(resp.body.copy(), pin.algo, pin.digest) {
+            die("others: {pin.file} doesn't match its {pin.algo}")
+        }
+        match write(dest.copy(), resp.body) {
+            ok => {},
+            err(e) => die("others: {dest}: {e}"),
+        }
+    }
+    return dest
+}
+
+fn empty_worlds(folder: String) {
+    for sub in ["world", "world_nether", "world_the_end", "logs", "crash-reports"] {
+        let target = path.join(folder.copy(), sub)
+        if exists(target.copy()) {
+            match remove_dir_all(target.copy()) {
+                ok => {},
+                err(e) => die("others: removing {target}: {e}"),
+            }
+        }
+    }
+}
+
+fn chunky_config(name: String, folder: String) -> String {
+    if name == "paper" {
+        return path.join(folder, "plugins/Chunky/config.yml")
+    }
+    return path.join(folder, "config/chunky/config.json")
+}
+
+fn threads_config(name: String, folder: String) -> String {
+    if name == "paper" {
+        return path.join(folder, "config/paper-global.yml")
+    }
+    return path.join(folder, "config/c2me.toml")
+}
+
+fn append_log(file: String, line: String) {
+    match append_text(file, "{line}\n") {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn reset_log(file: String) {
+    match write_text(file, String("")) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn set_line_matching(file: String, pattern: str, replacement_value: String) {
+    let text = match read_text(file.copy()) {
+        ok(t) => t ?? String(""),
+        err(e) => die("others: reading {file}: {e}"),
+    }
+    var rx = match Regex.new(pattern) {
+        ok(r) => r,
+        err(e) => die("others: regex {pattern}: {e}"),
+    }
+    var out_lines: List<String> = []
+    var matched: i64 = 0
+    for line in text.split("\n") {
+        let clean = if line.ends_with("\r") { line[..line.len() - 1] } else { line.copy() }
+        if let m = rx.captures(clean.copy()) {
+            let prefix = m.get(1) ?? ""
+            out_lines.push("{prefix}{replacement_value}")
+            matched += 1
+        } else {
+            out_lines.push(clean)
+        }
+    }
+    if matched != 1 {
+        die("others: {matched} lines in {file} match '{pattern}'")
+    }
+    var joined = String("")
+    var i: usize = 0
+    while i < out_lines.len() {
+        if i > 0 {
+            joined.push_str("\n")
+        }
+        joined.push_str(out_lines[i])
+        i += 1
+    }
+    match write_text(file.copy(), joined) {
+        ok => {},
+        err(e) => die("others: writing {file}: {e}"),
+    }
+}
+
+fn set_threads(name: String, folder: String, threads: i64) {
+    if name == "paper" {
+        let cfg = threads_config(name, folder)
+        set_line_matching(cfg.copy(), #"^(\s*worker-threads:\s*).*$"#, "{threads}")
+        set_line_matching(cfg, #"^(\s*io-threads:\s*).*$"#, String("4"))
+    } else if name == "c2me" {
+        let cfg = threads_config(name, folder)
+        set_line_matching(cfg, #"^(\s*globalExecutorParallelism\s*=\s*).*$"#, "{threads}")
+    }
+}
+
+fn java_args(name: String, threads: i64) -> List<String> {
+    let spec = server_spec(name.copy())
+    let jar_file = find_pin(spec.jar).file
+    var args = jvm_flags()
+    if name == "vanilla" {
+        args.push("-Dmax.bg.threads={threads}")
+    }
+    args.push(String("-jar"))
+    args.push(String(jar_file))
+    args.push(String("nogui"))
+    return args
+}
+
+fn tail_lines(lines: List<String>, count: usize) -> String {
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+fn stop_java(p: mut Child, lines: mut List<String>, console_log: String) -> (f64, f64) {
+    _ = match p.write_text("stop\n") {
+        ok => 0,
+        err(_) => 1,
+    }
+    let start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line.copy())
+            append_log(console_log.copy(), line)
+            continue
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line.copy())
+                append_log(console_log.copy(), line)
+            }
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(start) > 600.0 {
+            p.kill()
+            break
+        }
+    }
+    let ended = p.wait()
+    let usage = unsafe { ended.status.usage() }
+    return (f64.nearest(usage.cpu_ns) / 1000000000.0, f64.nearest(usage.peak_memory) / 1048576.0)
+}
+
+/// Prepares `name`'s folder with its jars, properties, and first-boot configs.
+pub fn prepare_java(name: String, java_home: String) -> String {
+    let spec = server_spec(name.copy())
+    let folder = path.join(java_root(), name.copy())
+    let mod_dir = path.join(folder.copy(), spec.folder)
+    match make_dir_all(mod_dir.copy()) {
+        ok => {},
+        err(e) => die("others: {mod_dir}: {e}"),
+    }
+    let jar_src = fetch_jar(spec.jar)
+    let jar_name = find_pin(spec.jar).file
+    match copy(jar_src, path.join(folder.copy(), jar_name)) {
+        ok => {},
+        err(e) => die("others: copying server jar for {name}: {e}"),
+    }
+    if let ok(old_jars) = glob(path.join(mod_dir.copy(), "*.jar")) {
+        for old in old_jars {
+            match remove_file(old) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+    for mod_key in spec.mods {
+        let src = fetch_jar(mod_key)
+        let fname = find_pin(mod_key).file
+        match copy(src, path.join(mod_dir.copy(), fname)) {
+            ok => {},
+            err(e) => die("others: copying {mod_key} for {name}: {e}"),
+        }
+    }
+    // Elliot accepted Mojang's EULA for the rig's and the benchmarks' own scratch servers (CAL-42).
+    match write_text(path.join(folder.copy(), "eula.txt"), String("eula=true\n")) {
+        ok => {},
+        err(e) => die("others: eula.txt: {e}"),
+    }
+    let props = "online-mode=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nlevel-seed={SEED}\nview-distance=10\nsimulation-distance=10\nmotd=Calcite worldgen benchmark\n"
+    match write_text(path.join(folder.copy(), "server.properties"), props) {
+        ok => {},
+        err(e) => die("others: server.properties: {e}"),
+    }
+
+    let need_chunky = not is_file(chunky_config(name.copy(), folder.copy()))
+    let need_threads = name != "vanilla" and not is_file(threads_config(name.copy(), folder.copy()))
+    if need_chunky or need_threads {
+        println("  {name}: a first start, to make its configs")
+        flush()
+        empty_worlds(folder.copy())
+        let console_log = path.join(folder.copy(), "console.txt")
+        reset_log(console_log.copy())
+        var p = match Command.new(jdk_java(java_home)).args(java_args(name.copy(), 1)).dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+            ok(c) => c,
+            err(e) => die("others: starting {name} first boot: {e}"),
+        }
+        var lines: List<String> = []
+        let start = unsafe { Instant.now() }
+        var ready = false
+        loop {
+            if let line = p.read_line(100) {
+                lines.push(line.copy())
+                append_log(console_log.copy(), line.copy())
+                if line.contains("Done (") {
+                    ready = true
+                    break
+                }
+                continue
+            }
+            if let _ = p.try_wait() {
+                break
+            }
+            if unsafe { Instant.now() }.secs_since(start) > 1800.0 {
+                break
+            }
+        }
+        if not ready {
+            p.kill()
+            _ = p.wait()
+            die("others: {name} first start didn't say Done:\n{tail_lines(lines, 25)}")
+        }
+        _ = stop_java(mut p, mut lines, console_log)
+    }
+
+    if name == "paper" {
+        set_line_matching(chunky_config(name, folder.copy()), #"^(\s*force-load-existing-chunks:\s*).*$"#, String("true"))
+    } else {
+        set_line_matching(chunky_config(name, folder.copy()), #"^(\s*"forceLoadExistingChunks":\s*)[a-z]+"#, String("true"))
+    }
+    return folder
+}
+
+fn sample_heap_mib(java_home: String, pid: u32) -> i64? {
+    let jcmd = path.join(java_home, "bin/jcmd{exe()}")
+    let out = match Command.new(jcmd).args(["{pid}", String("GC.heap_info")]).timeout(60000).output() {
+        ok(o) => o.text(),
+        err(_) => return none,
+    }
+    var rx = match Regex.new(#"used (\d+)M"#) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    if let m = rx.captures(out) {
+        return i64.parse(m.get(1) ?? "")
+    }
+    return none
+}
+
+fn parse_chunk_count(text: String) -> i64 {
+    return i64.parse(text.replace(",", "")) ?? 0
+}
+
+fn run_chunky_area(
+    p: Child,
+    lines: mut List<String>,
+    console_log: String,
+    x: i64,
+    z: i64,
+    radius: i64,
+    flush_seconds: i64,
+    watch_heap: bool,
+    java_home: String,
+    run_rx: mut Regex,
+    fin_rx: mut Regex,
+) -> Json {
+    let began = unsafe { Instant.now() }
+    var last_flush = began
+    var last_heap = began
+    var progress: List<(f64, i64, f64)> = []
+    var heap_samples: List<Json> = []
+
+    match p.write_text("chunky center {x} {z}\nchunky radius {radius}\nchunky start\n") {
+        ok => {},
+        err(e) => {
+            p.kill()
+            die("others: writing chunky command: {e}")
+        }
+    }
+
+    var chunks: i64 = -1
+    var took = 0.0
+    loop {
+        if let line = p.read_line(100) {
+            let now = unsafe { Instant.now() }.secs_since(began)
+            lines.push(line.copy())
+            append_log(console_log.copy(), line.copy())
+            if let rm = run_rx.captures(line.copy()) {
+                let n = parse_chunk_count(rm.get(1) ?? String("0"))
+                let pct_s = (rm.get(2) ?? String("0")).replace(",", ".")
+                let pct = f64.parse(pct_s) ?? 0.0
+                progress.push((now, n, pct))
+            }
+            if let fm = fin_rx.captures(line) {
+                chunks = parse_chunk_count(fm.get(1) ?? String("0"))
+                took = now
+                break
+            }
+        }
+        let now_inst = unsafe { Instant.now() }
+        if flush_seconds > 0 and now_inst.secs_since(last_flush) >= f64.nearest(flush_seconds) {
+            last_flush = now_inst
+            _ = match p.write_text("save-all flush\n") {
+                ok => 0,
+                err(_) => 1,
+            }
+        }
+        if watch_heap and now_inst.secs_since(last_heap) >= HEAP_EVERY_SECONDS {
+            last_heap = now_inst
+            if let mb = sample_heap_mib(java_home.copy(), p.id()) {
+                heap_samples.push(Json.Int(mb))
+            }
+        }
+        if let st = p.try_wait() {
+            while let line = p.read_line(1) {
+                let now = unsafe { Instant.now() }.secs_since(began)
+                lines.push(line.copy())
+                append_log(console_log.copy(), line.copy())
+                if let fm = fin_rx.captures(line) {
+                    chunks = parse_chunk_count(fm.get(1) ?? String("0"))
+                    took = now
+                }
+            }
+            if chunks >= 0 {
+                break
+            }
+            die("others: server exited ({st}) before Chunky finished:\n{tail_lines(lines, 25)}")
+        }
+        if now_inst.secs_since(began) > 28800.0 {
+            p.kill()
+            die("others: Chunky timed out:\n{tail_lines(lines, 25)}")
+        }
+    }
+
+    var middle: List<(f64, i64)> = []
+    for (t, n, pct) in progress {
+        if pct >= 10.0 and pct <= 90.0 {
+            middle.push((t, n))
+        }
+    }
+    var steady: f64? = none
+    if middle.len() >= 2 {
+        let (t0, n0) = middle[0]
+        let (t1, n1) = middle[middle.len() - 1]
+        if t1 > t0 {
+            steady = some(f64.nearest(n1 - n0) / (t1 - t0))
+        }
+    }
+
+    var out = LinkedMap<String, Json>()
+    out.insert(String("chunks"), Json.Int(chunks))
+    out.insert(String("seconds"), Json.Float(took))
+    out.insert(String("chunks_per_second"), Json.Float(f64.nearest(chunks) / took))
+    out.insert(String("steady_chunks_per_second"), if let s = steady { Json.Float(s) } else { Json.Null })
+    if not heap_samples.is_empty() {
+        var htext = String("")
+        for hs in heap_samples {
+            if let Json.Int(v) = hs {
+                if not htext.is_empty() {
+                    htext.push_str(" ")
+                }
+                htext.push_str("{v}")
+            }
+        }
+        println("    heap used, MiB, every {HEAP_EVERY_SECONDS:.0} s: {htext}")
+        flush()
+        out.insert(String("heap_used_mib"), Json.Array(heap_samples))
+    }
+    return Json.Object(out)
+}
+
+/// Runs one fresh Java server launch (warm-up + measured) for `name` (`vanilla`, `paper`, or `c2me`).
+pub fn one_java_run(
+    name: String,
+    java_home: String,
+    packs: List<String>,
+    threads: i64,
+    warmup_radius: i64,
+    measured_radius: i64,
+    flush_seconds: i64,
+    watch_heap: bool,
+) -> Json {
+    let folder = path.join(java_root(), name.copy())
+    empty_worlds(folder.copy())
+    let dp_dir = path.join(folder.copy(), "world/datapacks")
+    match make_dir_all(dp_dir.copy()) {
+        ok => {},
+        err(e) => die("others: {dp_dir}: {e}"),
+    }
+    for pack in packs {
+        let fname = path.file_name(pack.copy()) ?? die("others: bad pack path {pack}")
+        match copy(pack.copy(), path.join(dp_dir.copy(), fname)) {
+            ok => {},
+            err(e) => die("others: copying {pack}: {e}"),
+        }
+    }
+    set_threads(name.copy(), folder.copy(), threads)
+
+    let console_log = path.join(folder.copy(), "console.txt")
+    reset_log(console_log.copy())
+    var run_rx = match Regex.new(#"Task running for \S+\. Processed: ([\d,]+) chunks \(([\d.,]+)%\)"#) {
+        ok(r) => r,
+        err(e) => die("others: regex: {e}"),
+    }
+    var fin_rx = match Regex.new(#"Task finished for \S+\. Processed: ([\d,]+) chunks"#) {
+        ok(r) => r,
+        err(e) => die("others: regex: {e}"),
+    }
+
+    var p = match Command.new(jdk_java(java_home.copy())).args(java_args(name.copy(), threads)).dir(folder).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).measured().spawn() {
+        ok(c) => c,
+        err(e) => die("others: starting {name}: {e}"),
+    }
+    var lines: List<String> = []
+    let ready_start = unsafe { Instant.now() }
+    var ready = false
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line.copy())
+            append_log(console_log.copy(), line.copy())
+            if line.contains("Done (") {
+                ready = true
+                break
+            }
+            continue
+        }
+        if let _ = p.try_wait() {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(ready_start) > 1800.0 {
+            break
+        }
+    }
+    if not ready {
+        p.kill()
+        _ = p.wait()
+        die("others: {name} didn't say Done:\n{tail_lines(lines, 25)}")
+    }
+
+    let do_flush = if name == "vanilla" { flush_seconds } else { 0 }
+    let warm = run_chunky_area(p, mut lines, console_log.copy(), WARMUP_X, WARMUP_Z, warmup_radius, do_flush, watch_heap, java_home.copy(), mut run_rx, mut fin_rx)
+    let w_chunks = i64.saturate(json_num(warm.get(String("chunks")) ?? Json.Int(0)) ?? 0.0)
+    let w_cps = json_num(warm.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+    println("  {name}, {threads} threads: warm-up {w_chunks} chunks, {w_cps:.1} a second")
+    flush()
+
+    let measured = run_chunky_area(p, mut lines, console_log.copy(), MEASURED_X, MEASURED_Z, measured_radius, do_flush, watch_heap, java_home, mut run_rx, mut fin_rx)
+    let (cpu_s, peak_mib) = stop_java(mut p, mut lines, console_log)
+
+    var errors: List<Json> = []
+    for line in lines {
+        if line.contains("ERROR]") or line.contains("Exception") {
+            if errors.len() < 50 {
+                errors.push(Json.Str(line.copy()))
+            }
+        }
+    }
+
+    let m_chunks = i64.saturate(json_num(measured.get(String("chunks")) ?? Json.Int(0)) ?? 0.0)
+    let m_secs = json_num(measured.get(String("seconds")) ?? Json.Null) ?? 0.0
+    let m_cps = json_num(measured.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+    let m_steady = json_num(measured.get(String("steady_chunks_per_second")) ?? Json.Null)
+    var steady_str = String("")
+    if let s = m_steady {
+        steady_str = ", {s:.1} steady"
+    }
+    println("  {name}, {threads} threads: {m_chunks} chunks in {m_secs:.1} s, {m_cps:.1} a second{steady_str}")
+    flush()
+
+    var out = LinkedMap<String, Json>()
+    out.insert(String("chunks"), Json.Int(m_chunks))
+    out.insert(String("seconds"), Json.Float(m_secs))
+    out.insert(String("chunks_per_second"), Json.Float(m_cps))
+    out.insert(String("steady_chunks_per_second"), if let s = m_steady { Json.Float(s) } else { Json.Null })
+    if let h = measured.get(String("heap_used_mib")) {
+        out.insert(String("heap_used_mib"), h)
+    }
+    out.insert(String("threads"), Json.Int(threads))
+    out.insert(String("warmup"), warm)
+    out.insert(String("cpu_seconds"), Json.Float(cpu_s))
+    out.insert(String("peak_memory_mib"), Json.Float(peak_mib))
+    out.insert(String("problems"), Json.Array(errors))
+    return Json.Object(out)
+}
+
+pub fn build_others_record(
+    java_home: String,
+    no_packs: bool,
+    flush_seconds: i64,
+    warmup_radius: i64,
+    measured_radius: i64,
+    servers_map: LinkedMap<String, List<Json>>,
+) -> Json {
+    var packs_arr: List<Json> = []
+    if not no_packs {
+        for p in pack_pins() {
+            var po = LinkedMap<String, Json>()
+            po.insert(String("name"), Json.Str(String(p.name)))
+            po.insert(String("version"), Json.Str(String(p.version)))
+            packs_arr.push(Json.Object(po))
+        }
+    }
+    var flushed_servers: List<Json> = []
+    if flush_seconds > 0 {
+        flushed_servers.push(Json.Str(String("vanilla")))
+    }
+    var flushed_obj = LinkedMap<String, Json>()
+    flushed_obj.insert(String("servers"), Json.Array(flushed_servers))
+    flushed_obj.insert(String("every_seconds"), Json.Int(flush_seconds))
+
+    var servers_obj = LinkedMap<String, Json>()
+    for (sname, runs) in servers_map {
+        var so = LinkedMap<String, Json>()
+        so.insert(String("mods"), java_server_mods_json(sname.copy()))
+        so.insert(String("runs"), Json.Array(runs.copy()))
+        servers_obj.insert(sname.copy(), Json.Object(so))
+    }
+
+    var rec = LinkedMap<String, Json>()
+    rec.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+    rec.insert(String("commit"), commit(root()))
+    rec.insert(String("machine"), machine())
+    rec.insert(String("java"), Json.Str(java_version_text(java_home)))
+    rec.insert(String("jvm_flags"), java_flags_json())
+    rec.insert(String("seed"), Json.Str(String(SEED)))
+    rec.insert(String("packs"), Json.Array(packs_arr))
+    rec.insert(String("warmup"), area_json(WARMUP_X, WARMUP_Z, warmup_radius))
+    rec.insert(String("measured"), area_json(MEASURED_X, MEASURED_Z, measured_radius))
+    rec.insert(String("files"), java_files_json())
+    rec.insert(String("flushed"), Json.Object(flushed_obj))
+    rec.insert(String("servers"), Json.Object(servers_obj))
+    return Json.Object(rec)
+}
+
+@cli(name: "others")
+struct Args {
+    /// Servers to run, comma-separated (vanilla,paper,c2me).
+    servers: String = "vanilla,paper,c2me"
+    /// Thread counts, comma-separated.
+    threads: String = "1,8,16,32"
+    /// Vanilla's own worldgen, without the packs.
+    no_packs: bool
+    /// Measured radius in blocks, for a quick look (not recorded), with a warm-up half as wide.
+    radius: i64 = 0
+    /// Write bench/results/others-<platform>.json (or others-worldgen-<platform>.json with --no-packs).
+    record: bool
+    /// Vanilla's `save-all flush` interval in seconds (default 120; setting a custom value isn't recorded).
+    flush_seconds: i64 = 0
+    /// Disable vanilla's periodic `save-all flush` (not recorded).
+    no_flush: bool
+    /// Sample heap usage every 15 seconds via jcmd.
+    watch_heap: bool
+    /// Explicit JDK 25 home path.
+    java_home: String = ""
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if (args.radius > 0 or args.no_flush or args.flush_seconds > 0) and args.record {
+        die("others: a run with --radius, --no-flush or --flush-seconds isn't recorded")
+    }
+    let flush_s: i64 = if args.no_flush {
+        0i64
+    } else if args.flush_seconds > 0 {
+        args.flush_seconds
+    } else {
+        DEFAULT_FLUSH_SECONDS
+    }
+    let measured_r = if args.radius > 0 { args.radius } else { MEASURED_RADIUS }
+    let warmup_r = if args.radius > 0 { args.radius / 2 } else { WARMUP_RADIUS }
+    let servers = parse_name_list(args.servers)
+    let threads = parse_thread_list(args.threads, "others")
+    let explicit_java: String? = if args.java_home.is_empty() { none } else { some(args.java_home) }
+    let java_home = find_java_home(explicit_java)
+    let packs: List<String> = if args.no_packs { [] } else { fetch_packs() }
+
+    var results = LinkedMap<String, List<Json>>()
+    for name in servers {
+        _ = prepare_java(name.copy(), java_home.copy())
+        var sruns: List<Json> = []
+        for t in threads {
+            sruns.push(one_java_run(name.copy(), java_home.copy(), packs.copy(), t, warmup_r, measured_r, flush_s, args.watch_heap))
+        }
+        results.insert(name.copy(), sruns)
+    }
+
+    let what = if args.no_packs { "Vanilla's worldgen" } else { "Terralith + Terratonic" }
+    println("\n{what}, seed {SEED}, {measured_r}-block radius about {MEASURED_X}, {MEASURED_Z}, chunks a second:")
+    var hdr = String("| Threads |")
+    var sep = String("| --- |")
+    for s in servers {
+        hdr.push_str(" {s} |")
+        sep.push_str(" --- |")
+    }
+    println(hdr)
+    println(sep)
+    var i: usize = 0
+    while i < threads.len() {
+        var row = "| {threads[i]} |"
+        for s in servers {
+            var cell = String("")
+            if let runs = results.find(s.copy()) {
+                if i < runs.len() {
+                    if let cps = json_num(runs[i].get(String("chunks_per_second")) ?? Json.Null) {
+                        cell = "{cps:.1}"
+                    }
+                }
+            }
+            row.push_str(" {cell} |")
+        }
+        println(row)
+        i += 1
+    }
+
+    if args.record {
+        let out_rel = if args.no_packs {
+            "bench/results/others-worldgen-{platform()}.json"
+        } else {
+            "bench/results/others-{platform()}.json"
+        }
+        let out = under(out_rel)
+        let record = build_others_record(java_home, args.no_packs, flush_s, warmup_r, measured_r, results)
+        match make_dir_all(under("bench/results")) {
+            ok => {},
+            err(e) => die("others: bench/results: {e}"),
+        }
+        match write_text(out.copy(), "{indented_ascii(record)}\n") {
+            ok => {},
+            err(e) => die("others: {out}: {e}"),
+        }
+        println("\nothers: wrote {out}")
+    }
+}
