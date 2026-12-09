@@ -491,7 +491,7 @@ import protocol.state.{State}
 import protocol.wire.{Reader, Writer, write_packet}
 
 fn main() {
-    let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+    let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     var w = Writer.new()
     write_packet(intention, State.Handshake, mut w)
     let bytes = w.into_bytes()
@@ -524,8 +524,8 @@ fn main() {
     var accounter = Accounter.unlimited()
     let back = read_any(bytes, mut at, mut accounter)!
     println("{bytes.len()} bytes: {back.to_snbt()}")    // out: 29 bytes: {health:20.0f,name:"Steve"}
-    let reason = Component.translatable("multiplayer.disconnect.incompatible", [Component.literal("26.3")])
-    println(reason.to_nbt().to_snbt())    // out: {translate:"multiplayer.disconnect.incompatible",with:["26.3"]}
+    let reason = Component.translatable("multiplayer.disconnect.incompatible", [Component.literal("26.4")])
+    println(reason.to_nbt().to_snbt())    // out: {translate:"multiplayer.disconnect.incompatible",with:["26.4"]}
 }
 ```
 
@@ -623,14 +623,14 @@ fn main() {
         max_players: 20,
         online: 0,
         sample: [],
-        version_name: "26.3",
-        protocol: 777,
+        version_name: "26.4",
+        protocol: 778,
         favicon: none,
         enforces_secure_chat: false,
     }
-    println(status.to_json())    // out: {"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"26.3","protocol":777}}
-    let reason = Component.translatable("multiplayer.disconnect.incompatible", [Component.literal("26.3")])
-    println(reason.to_json())    // out: {"translate":"multiplayer.disconnect.incompatible","with":["26.3"]}
+    println(status.to_json())    // out: {"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"26.4","protocol":778}}
+    let reason = Component.translatable("multiplayer.disconnect.incompatible", [Component.literal("26.4")])
+    println(reason.to_json())    // out: {"translate":"multiplayer.disconnect.incompatible","with":["26.4"]}
 }
 ```
 
