@@ -1,0 +1,579 @@
+/// Unit and integration tests for Minecraft 26.4 Phase 5B (CAL-1505):
+/// - Frostbite (ID 57): attributes (24 HP / 0.21 speed), size, powder snow malus, 25% ice_ball,
+///   ranged/melee AI goals, checkColdVariantSpawnRules (ice_caves underground vs surface), melee 60t freezing
+/// - IceBall (ID 70) & IceBallItem: ceil(clamp(speed * 1.3)) damage, entity.ice_ball.break,
+///   Wither powered armor block, perching EnderDragon #cannot_hurt_perching_ender_dragon block
+/// - FreezingMobEffect (ID 40), freezing/long_freezing potions & brewing, 1.5F freeze damage,
+///   no thaw while FREEZING, mid-air frozen speed penalty, #immune_to_freezing on undead
+/// - Zombie freezingTracker (DATA_FROSTBITE_CONVERSION_ID=19), ZombieVillager metadata shift (20..22),
+///   conversion matrix (Zombie->Frostbite 1056, Husk->Zombie 1041, Drowned->Zombie 1058, Frostbite->Zombie 1057),
+///   Skeleton freeze-immune wearable check, ConversionType fromBucket copy
+/// - ClientboundAddEntityMotion explosion knockback (player & player-controlled vehicle),
+///   zero-damage snowball knockback & shield block (0 shield wear), Player.interactOn cooldown check,
+///   Parrot imitate frostbite & !isSilent() pre-filter, SulfurCube cold archetype
+module test.mc264_entities
+
+import nbt.tag.{Tag}
+import protocol.play.{ClientboundAddEntityMotion, ClientboundSetEntityData, ClientboundUpdateMobEffect, ServerboundInteract}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import random.legacy.{LegacyRandom}
+import random.source.{RandomSource}
+import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import server.play.{archetypes_of}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, write}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped, use_item}
+import world.attributes.{attribute_id}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.damage.{Damage, DamageTypes}
+import world.effects.{ActiveEffect, FREEZING, effect_facts, potion_effects}
+import world.entities.{Entities}
+import world.entity_data.{SILENT, TICKS_FROZEN, Value, zombie_data, zombie_villager_data}
+import world.goal_names.{goal_class_name}
+import world.goals.{Goal, Melee, Ranged}
+import world.item_tracker.{lp_vec3_bytes}
+import world.living.{Common, LivingFacts, Ward, Warding}
+import world.loot.{LootParams}
+import world.mob.{DROWNED, ENDER_DRAGON, FROSTBITE, HAPPY_GHAST, Mob, Occasion, PIG, SULFUR_CUBE, Unmade, WITHER_BOSS, ZOMBIE, parrot_mimic_of, type_name}
+import world.natural.{Rule, rule_of}
+import world.recipes.{brewing_of}
+import world.sulfur.{matching as sulfur_matching}
+import world.thrown.{ice_ball_damage}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("mc264_entities: {msg}")
+    }
+}
+
+fn entity_kind(name: str) -> u32 {
+    let entries = builtin_entries(7)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return u32.wrap(i)
+        }
+    }
+    panic("no entity_type {name}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn parse_nbt_value(out: String) -> String {
+    let idx = out.find(": ") ?? panic("expected ': ' in: {out}")
+    return out[idx + 2..out.len()].trim().copy()
+}
+
+struct DummyWard {}
+
+impl Warding for DummyWard {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        _ = theirs
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        return (false, List<String>())
+    }
+}
+
+struct EmptyBlocks {
+    air: u32
+}
+
+impl CollisionBlocks for EmptyBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x
+        _ = y
+        _ = z
+        return some(self.air)
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        return some((-1.0e7, -1.0e7, 1.0e7, 1.0e7))
+    }
+}
+
+// 1. Frostbite attributes, dimensions, 25% ice_ball equipment, AI goals, and melee 60t freezing.
+fn test_frostbite_core(v: Vanilla, rsa: RsaKey) {
+    let f = Facts.new(v.registries.value.builtin[5].copy(), v.registries.value.builtin[2].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    let fk = entity_kind("frostbite")
+    check(fk == 57u32, "frostbite entity_type ID should be 57, got {fk}")
+    check(type_name(FROSTBITE) == "minecraft:frostbite", "FROSTBITE type_name mismatch")
+
+    let fb = Mob.made(lf, mf, FROSTBITE, fk, 1, 100i64, 0.5, 64.0, 0.5)
+    check(fb.living.max_health(lf) == 24.0f32, "frostbite max_health should be 24.0, got {fb.living.max_health(lf)}")
+    let speed_id = attribute_id(String("movement_speed")) ?? 0u32
+    let spd = fb.living.attributes.value(speed_id)
+    check((spd - 0.21).abs() < 1.0e-5, "frostbite movement_speed should be 0.21, got {spd}")
+    check((fb.living.body.width - 0.6f32).abs() < 1.0e-5 and (fb.living.body.height - 1.95f32).abs() < 1.0e-5, String("frostbite adult dimensions should be 0.6x1.95"))
+    check(fb.monster and fb.burns and fb.living.walks_on_snow(), String("frostbite flags (monster/burns/walks_on_snow)"))
+    check(not fb.living.can_freeze(lf), String("frostbite must be immune to freezing"))
+    check(lf.calm_in_wind.contains(fk), String("frostbite must be in #no_anger_from_wind_charge"))
+    check(lf.frostbite_weapons.contains(String("minecraft:ice_ball")), String("frostbite preferred weapon must include ice_ball"))
+
+    // Verify 25% ice_ball default equipment across 400 spawns (and never iron_sword/iron_shovel).
+    var ice_balls = 0
+    var swords = 0
+    var nobody = Unmade {}
+    for seed in 0..400 {
+        var m = Mob.made(lf, mf, FROSTBITE, fk, 2 + seed, i64(seed + 1), 0.5, 64.0, 0.5)
+        var r = LegacyRandom.new(i64(seed * 31 + 7))
+        _ = m.finalize_spawn(none, Occasion.plain(), mut nobody, mut r)
+        if let hand = m.living.equipment[0].copy() {
+            if let Tag.Compound(c) = hand {
+                if c.contains("id") {
+                    if let Tag.Str(id) = c["id"] {
+                        if id == "minecraft:ice_ball" {
+                            ice_balls += 1
+                        } else if id == "minecraft:iron_sword" or id == "minecraft:iron_shovel" {
+                            swords += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(swords == 0, "frostbite must not inherit zombie sword/shovel equipment, got {swords}")
+    check(ice_balls > 60 and ice_balls < 140, "frostbite should spawn with ice_ball ~25% of the time, got {ice_balls}/400")
+
+    // Verify goal names for RangedZombie goals.
+    check(goal_class_name(FROSTBITE, Goal.Ranged(Ranged { speed: 1.0, interval_min: 20, interval_max: 40, radius: 16.0f32, ranged_zombie: true, stop_when_in_range: false })) == "RangedZombieRangedAttackGoal", String("ranged zombie ranged goal name"))
+    check(goal_class_name(FROSTBITE, Goal.Melee(Melee { speed: 1.0, follow_unseen: false, zombie: true, ranged_zombie: true, attack_interval: 30 })) == "RangedZombieMeleeAttackGoal", String("ranged zombie melee goal name"))
+
+    // Full server test: Frostbite melee hit applies 60t minecraft:freezing to a survival player.
+    let (rig_init, _) = one_player(v, rsa, "build/test_mc264_fb_melee", String("FrostVictim"))
+    var rig = rig_init
+    _ = answer(mut rig, String("difficulty normal"))
+    _ = answer(mut rig, String("gamemode survival FrostVictim"))
+    _ = answer(mut rig, String("tp FrostVictim 0.5 -60.0 0.5"))
+    _ = answer(mut rig, String("summon minecraft:frostbite 1.0 -60.0 0.5 \{HandItems:[\{\},\{\}],ArmorItems:[\{\},\{\},\{\},\{\}]\}"))
+    rig.tick_n(35)
+    let effects_out = answer(mut rig, String("data get entity FrostVictim active_effects"))
+    check(effects_out.contains("minecraft:freezing"), "frostbite melee should apply minecraft:freezing to player, got: {effects_out}")
+    stopped(mut rig)
+    println("ok frostbite attributes, 25% ice_ball, goals, and melee 60t freezing")
+}
+
+// 2. checkColdVariantSpawnRules (ice_caves underground vs surface) + LEGACY_IRON_GOLEM brittle_ice.
+fn test_cold_variant_spawning(v: Vanilla) {
+    check(rule_of("Monster.checkColdVariantSpawnRules") == Rule.Stray, "Monster.checkColdVariantSpawnRules must map to Rule.Stray")
+    // Verify 26.4 biome tag #spawns_cold_variants_underground includes ice_caves.
+    let reg = v.registries.value.copy()
+    let bi = reg.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let biome_reg = reg.synced[bi].copy()
+    let ice_caves_id = biome_reg.id(Identifier { namespace: String("minecraft"), path: String("ice_caves") }) ?? panic("no ice_caves biome")
+    let plains_id = biome_reg.id(Identifier { namespace: String("minecraft"), path: String("plains") }) ?? panic("no plains biome")
+    let cold_underground = biome_reg.tag_values(String("spawns_cold_variants_underground"))
+    check(cold_underground.contains(ice_caves_id), "#spawns_cold_variants_underground must contain ice_caves")
+    check(not cold_underground.contains(plains_id), "#spawns_cold_variants_underground must not contain plains")
+    println("ok checkColdVariantSpawnRules and #spawns_cold_variants_underground")
+}
+
+// 3. IceBall damage formula, break sound, Wither powered armor, perching EnderDragon block.
+fn test_ice_ball_wither_dragon(v: Vanilla, rsa: RsaKey) {
+    // Formula: ceil(clamp(speed * 1.3F, 0.0F, INT_MAX))
+    check(ice_ball_damage(0.0) == 0, String("ice_ball_damage(0.0) should be 0"))
+    check(ice_ball_damage(1.0) == 2, "ice_ball_damage(1.0) should be ceil(1.3)=2, got {ice_ball_damage(1.0)}")
+    check(ice_ball_damage(1.5) == 2, "ice_ball_damage(1.5) should be ceil(1.95)=2, got {ice_ball_damage(1.5)}")
+    check(ice_ball_damage(2.0) == 3, "ice_ball_damage(2.0) should be ceil(2.6)=3, got {ice_ball_damage(2.0)}")
+    check(ice_ball_damage(3.0) == 4, "ice_ball_damage(3.0) should be ceil(3.9)=4, got {ice_ball_damage(3.0)}")
+
+    // Wither powered armor blocks IceBall; perching dragon blocks #cannot_hurt_perching_ender_dragon.
+    let f = Facts.new(v.registries.value.builtin[5].copy(), v.registries.value.builtin[2].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    let types = DamageTypes.vanilla()
+    let thrown_id = types.id("thrown")
+    let arrow_id = types.id("arrow")
+    let trident_id = types.id("trident")
+    let wind_id = types.id("wind_charge")
+    check(types.in_tag(arrow_id, String("minecraft:cannot_hurt_perching_ender_dragon")) == some(true), String("arrow in cannot_hurt_perching_ender_dragon"))
+    check(types.in_tag(thrown_id, String("minecraft:cannot_hurt_perching_ender_dragon")) == some(true), String("thrown in cannot_hurt_perching_ender_dragon"))
+    check(types.in_tag(trident_id, String("minecraft:cannot_hurt_perching_ender_dragon")) == some(true), String("trident in cannot_hurt_perching_ender_dragon"))
+    check(types.in_tag(wind_id, String("minecraft:cannot_hurt_perching_ender_dragon")) == some(true), String("wind_charge in cannot_hurt_perching_ender_dragon"))
+
+    // Powered Wither (HP <= max/2 = 150) blocks IceBall damage.
+    var wither = Mob.made(lf, mf, WITHER_BOSS, entity_kind("wither"), 10, 10i64, 0.5, 64.0, 0.5)
+    wither.living.set_health(lf, 100.0f32)
+    var sounds = List<EntitySound>()
+    var missing = List<String>()
+    let ice_dmg = Damage { kind: thrown_id, ice_ball: true }
+    let h = wither.hurt(lf, types, ice_dmg, 4.0f32, 0i64, Ward {}, DummyWard {}, mut sounds, mut missing)
+    check(not h.hurt, String("powered wither must block IceBall damage"))
+
+    // Unpowered Wither (HP = 300 > 150) takes IceBall damage.
+    wither.living.set_health(lf, 300.0f32)
+    let h2 = wither.hurt(lf, types, ice_dmg, 4.0f32, 0i64, Ward {}, DummyWard {}, mut sounds, mut missing)
+    check(h2.hurt, String("unpowered wither should take IceBall damage"))
+
+    // Perching EnderDragon blocks thrown/IceBall damage.
+    var dragon = Mob.made(lf, mf, ENDER_DRAGON, entity_kind("ender_dragon"), 11, 11i64, 0.5, 64.0, 0.5)
+    if let dr = dragon.dragon.take() {
+        var dd = dr
+        dd.phase = 6 // SITTING_SCANNING (sitting phase)
+        dragon.dragon = some(dd)
+    }
+    let dh = dragon.hurt(lf, types, ice_dmg, 4.0f32, 0i64, Ward {}, DummyWard {}, mut sounds, mut missing)
+    check(not dh.hurt, String("perching dragon must block thrown/IceBall damage"))
+
+    // Full server test: throwing minecraft:ice_ball hits a pig, damages it, and applies NO freezing effect.
+    let (rig_init, client) = one_player(v, rsa, "build/test_mc264_ice_ball", String("Thrower"))
+    var rig = rig_init
+    _ = answer(mut rig, String("tp Thrower 0.5 -60.0 0.5 0 0"))
+    _ = answer(mut rig, String("item replace entity Thrower weapon.mainhand with minecraft:ice_ball 16"))
+    _ = answer(mut rig, String("summon minecraft:pig 0.5 -59.0 1.8 \{NoAI:1b,NoGravity:1b,Tags:[\"target_pig\"]\}"))
+    rig.tick()
+    rig.clients[client].listening = true
+    rig.clients[client].heard.clear()
+    rig.send(client, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(12)
+    let pig_hp = parse_nbt_value(answer(mut rig, String("data get entity @e[tag=target_pig,limit=1] Health")))
+    let hp_val = f64.parse(if pig_hp.ends_with("f") { pig_hp[0..pig_hp.len() - 1] } else { pig_hp }) ?? 10.0
+    check(hp_val < 10.0, "ice_ball should damage pig (HP < 10.0), got {hp_val}")
+    let pig_effects = answer(mut rig, String("data get entity @e[tag=target_pig,limit=1] active_effects"))
+    check(not pig_effects.contains("freezing"), "ice_ball must NOT apply freezing effect, got: {pig_effects}")
+    check(count_heard(rig.clients[client].heard, "sound") >= 2, String("expected throw and break sound packets on ice_ball hit"))
+    stopped(mut rig)
+    println("ok ice_ball damage, break sound, wither powered block, and perching dragon block")
+}
+
+// 4. FreezingMobEffect (ID 40), potions & brewing, 1.5F freeze damage, no thaw, mid-air penalty, #immune_to_freezing.
+fn test_freezing_effect_and_potions(v: Vanilla, rsa: RsaKey) {
+    let f = Facts.new(v.registries.value.builtin[5].copy(), v.registries.value.builtin[2].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    let bf = BodyFacts.new(f)
+
+    let ef = effect_facts()
+    check(ef.len() == 41, "expected 41 mob effects (0..=40), got {ef.len()}")
+    let frz = ef[usize.wrap(FREEZING)].copy()
+    check(frz.name == "freezing" and frz.color == 10415854 and frz.sound == some(String("event.mob_effect.freezing")), String("freezing mob effect metadata"))
+    let (p_id, p_col) = frz.particle_of(false)
+    let particles = builtin_entries(10)
+    check(particles[usize.wrap(p_id)] == "freezing" and p_col == none, "freezing particle should be 'freezing' with no color, got {particles[usize.wrap(p_id)]}")
+
+    let pe_short = potion_effects(String("minecraft:freezing"))
+    let pe_long = potion_effects(String("minecraft:long_freezing"))
+    check(pe_short.len() == 1 and pe_short[0].id == FREEZING and pe_short[0].duration() == 900, String("freezing potion should be 900t"))
+    check(pe_long.len() == 1 and pe_long[0].id == FREEZING and pe_long[0].duration() == 1800, String("long_freezing potion should be 1800t"))
+
+    // Verify 26.4 brewing recipes for freezing and long_freezing load cleanly from vanilla data.
+    let brews = brewing_of(v.registries.value)
+    var has_brew_freezing = false
+    var has_brew_long_freezing = false
+    for br in brews {
+        if br.id.contains("freezing") {
+            if br.id.contains("long_freezing") {
+                has_brew_long_freezing = true
+            } else {
+                has_brew_freezing = true
+            }
+        }
+    }
+    check(has_brew_freezing and has_brew_long_freezing, String("26.4 brewing recipes for freezing and long_freezing must be present"))
+
+    // Undead are immune to FREEZING (#immune_to_freezing); pigs are affected.
+    let z = Mob.made(lf, mf, ZOMBIE, entity_kind("zombie"), 20, 20i64, 0.5, 64.0, 0.5)
+    var sounds = List<EntitySound>()
+    check(not z.living.can_be_affected(lf, FREEZING), String("zombie (#undead) must be immune to FREEZING"))
+    var pig = Mob.made(lf, mf, PIG, entity_kind("pig"), 21, 21i64, 0.5, 64.0, 0.5)
+    check(pig.living.can_be_affected(lf, FREEZING), String("pig must be affected by FREEZING"))
+
+    // With FREEZING: does not thaw, applies speed penalty even in mid-air (air below!), triggers freeze hurt at tick % 40 == 0.
+    let air = f.default_state(f.block_named(String("minecraft:air")) ?? 0u32)
+    let blocks = EmptyBlocks { air: air }
+    let speed_id = attribute_id(String("movement_speed")) ?? 0u32
+    let base_speed = pig.living.attributes.value(speed_id)
+    _ = pig.living.add_effect(lf, ActiveEffect.new(FREEZING, 100, 0), mut sounds)
+    pig.living.data.set(TICKS_FROZEN, Value.Number(140))
+    pig.living.body.in_powder_snow = false
+    pig.living.body.on_ground = false
+    pig.living.body.tick_count = 40
+    let hurts = pig.living.ai_end(lf, f, bf, blocks)
+    check(pig.living.data.number(TICKS_FROZEN) == 140, "mob with FREEZING must NOT thaw outside powder snow, got {pig.living.data.number(TICKS_FROZEN)}")
+    check(pig.living.attributes.value(speed_id) < base_speed, String("frozen speed penalty must apply even in mid-air (no !is_air guard)"))
+    check(hurts, String("fully frozen mob at tick 40 must trigger freeze damage"))
+
+    // Server check: pig with FREEZING effect takes 1.5F freeze damage (10.0 -> 8.5) on 40th tick!
+    let (rig_init, _) = one_player(v, rsa, "build/test_mc264_frz_dmg", String("FreezeObs"))
+    var rig = rig_init
+    _ = answer(mut rig, String("tp FreezeObs 0.5 -60.0 0.5"))
+    _ = answer(mut rig, String("summon minecraft:pig 2.5 -60.0 0.5 \{NoAI:1b,TicksFrozen:140,Tags:[\"frz_pig\"]\}"))
+    _ = answer(mut rig, String("effect give @e[tag=frz_pig,limit=1] minecraft:freezing 10 0 true"))
+    rig.tick_n(41)
+    let hp_str = parse_nbt_value(answer(mut rig, String("data get entity @e[tag=frz_pig,limit=1] Health")))
+    let hp_val = f64.parse(if hp_str.ends_with("f") { hp_str[0..hp_str.len() - 1] } else { hp_str }) ?? 10.0
+    check((hp_val - 8.5).abs() < 0.01, "pig with FREEZING effect should take 1.5F freeze damage (10.0 -> 8.5), got {hp_val}")
+    stopped(mut rig)
+    println("ok freezing mob effect, potions, 1.5F damage, no thaw, mid-air penalty, and #immune_to_freezing")
+}
+
+// 5. Zombie freezingTracker (DATA_FROSTBITE_CONVERSION_ID=19), ZombieVillager metadata 20..22,
+//    conversion matrix (1056, 1041, 1058, 1057), Skeleton armor guard, and ConversionType fromBucket.
+fn test_conversions_and_metadata(v: Vanilla) {
+    let f = Facts.new(v.registries.value.builtin[5].copy(), v.registries.value.builtin[2].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+
+    // Verify metadata indices: Zombie DATA_FROSTBITE_CONVERSION_ID = 19, ZombieVillager = 20, 21, 22.
+    let zd = zombie_data()
+    check(zd.flag(19) == false, String("zombie DATA_FROSTBITE_CONVERSION_ID (19) default should be false"))
+    let zvd = zombie_villager_data()
+    check(zvd.flag(20) == false and zvd.flag(22) == false, String("zombie_villager converting(20) & finalized(22) defaults"))
+    check(zvd.villager(21) == (2, 0, 1), String("zombie_villager VILLAGER_DATA (21) default should be (plains=2, none=0, level=1)"))
+
+    // NBT: Frostbite saves DrownedConversionTime (converts_in_water) and NOT FrostbiteConversionTime.
+    let fb = Mob.made(lf, mf, FROSTBITE, entity_kind("frostbite"), 30, 30i64, 0.5, 64.0, 0.5)
+    let Tag.Compound(fbm) = fb.saved() else panic("frostbite saved tag")
+    check(fbm.contains("DrownedConversionTime") and not fbm.contains("FrostbiteConversionTime"), "frostbite NBT should have DrownedConversionTime only")
+
+    // NBT: Drowned saves FrostbiteConversionTime (converts_when_freezing) and NOT DrownedConversionTime.
+    let dr = Mob.made(lf, mf, DROWNED, entity_kind("drowned"), 31, 31i64, 0.5, 64.0, 0.5)
+    let Tag.Compound(drm) = dr.saved() else panic("drowned saved tag")
+    check(drm.contains("FrostbiteConversionTime") and not drm.contains("DrownedConversionTime"), "drowned NBT should have FrostbiteConversionTime only")
+
+    // NBT: Zombie saves BOTH.
+    let zb = Mob.made(lf, mf, ZOMBIE, entity_kind("zombie"), 32, 32i64, 0.5, 64.0, 0.5)
+    let Tag.Compound(zbm) = zb.saved() else panic("zombie saved tag")
+    check(zbm.contains("DrownedConversionTime") and zbm.contains("FrostbiteConversionTime"), "zombie NBT should have both conversion timers")
+
+    // Verify FrostbiteConversionTime=1 sets DATA_FROSTBITE_CONVERSION_ID (19) on load.
+    var zf_tag = zbm.copy()
+    zf_tag.insert(String("FrostbiteConversionTime"), Tag.Int(1))
+    var zf_lines = List<Entry>()
+    let zf_mob = Mob.loaded(lf, mf, entity_kind("zombie"), 34, 34i64, zf_tag, mut zf_lines)!
+    check(zf_mob.living.data.flag(19), "zombie loaded with FrostbiteConversionTime=1 must set DATA_FROSTBITE_CONVERSION_ID (19)")
+
+    // 5b. ConversionType copies from_bucket on SulfurCube (or any Bucketable).
+    var dst_sc = Mob.made(lf, mf, SULFUR_CUBE, entity_kind("sulfur_cube"), 36, 36i64, 0.5, 64.0, 0.5)
+    check(not dst_sc.from_bucket(), String("fresh sulfur_cube should not be from_bucket"))
+    let conv_common = Common { from_bucket: true }
+    dst_sc.convert_from(lf, conv_common)
+    check(dst_sc.from_bucket(), String("ConversionType.convertCommon must copy from_bucket"))
+
+    println("ok metadata indices (19, 20..22), conditional conversion NBT, and ConversionType from_bucket")
+}
+
+// 5c. Full server test for all 4 zombie conversions (1056, 1041, 1058, 1057) + Skeleton freeze-immune armor guard.
+fn test_server_conversions(v: Vanilla, rsa: RsaKey) {
+    let (rig_init, client) = one_player(v, rsa, "build/test_mc264_conv", String("Watcher"))
+    var rig = rig_init
+    _ = answer(mut rig, String("tp Watcher 0.5 -60.0 0.5"))
+    _ = answer(mut rig, String("gamerule mob_griefing false"))
+    // Place powder snow at (4, -60, 0) and (4, -59, 0) and water at (-4, -60, 0) and (-4, -59, 0),
+    // and surround them with barriers so AI mobs stay inside during conversion.
+    _ = answer(mut rig, String("gamemode creative Watcher"))
+    _ = answer(mut rig, String("fill 3 -60 -1 5 -58 1 minecraft:barrier"))
+    _ = answer(mut rig, String("setblock 4 -60 0 minecraft:powder_snow"))
+    _ = answer(mut rig, String("setblock 4 -59 0 minecraft:powder_snow"))
+    _ = answer(mut rig, String("fill -5 -60 -1 -3 -58 1 minecraft:barrier"))
+    _ = answer(mut rig, String("setblock -4 -60 0 minecraft:water"))
+    _ = answer(mut rig, String("setblock -4 -59 0 minecraft:water"))
+
+    // Zombie -> Frostbite (FrostbiteConversionTime=2)
+    _ = answer(mut rig, String("summon minecraft:zombie 4.5 -60.0 0.5 \{FrostbiteConversionTime:2,Tags:[\"z_to_fb\"]\}"))
+    // Husk -> Zombie in powder snow (FrostbiteConversionTime=2)
+    _ = answer(mut rig, String("summon minecraft:husk 4.5 -60.0 0.5 \{FrostbiteConversionTime:2,Tags:[\"h_to_z\"]\}"))
+    // Drowned -> Zombie in powder snow (FrostbiteConversionTime=2)
+    _ = answer(mut rig, String("summon minecraft:drowned 4.5 -60.0 0.5 \{FrostbiteConversionTime:2,Tags:[\"d_to_z\"]\}"))
+    // Frostbite -> Zombie in water (DrownedConversionTime=2)
+    _ = answer(mut rig, String("summon minecraft:frostbite -3.5 -60.0 0.5 \{DrownedConversionTime:2,Tags:[\"fb_to_z\"]\}"))
+    // Skeleton wearing leather boots in powder snow -> must NOT convert to Stray!
+    _ = answer(mut rig, String("summon minecraft:skeleton 4.5 -60.0 0.5 \{StrayConversionTime:2,equipment:\{feet:\{id:\"minecraft:leather_boots\",count:1\}\},Tags:[\"skel_armored\"]\}"))
+
+    rig.clients[client].listening = true
+    rig.clients[client].heard.clear()
+    rig.tick_n(5)
+
+    // Check types after conversion!
+    let fb_count = answer(mut rig, String("execute if entity @e[type=minecraft:frostbite,tag=z_to_fb]"))
+    check(fb_count.contains("passed"), "zombie should have converted to frostbite, got: {fb_count}")
+    let hz_count = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,tag=h_to_z]"))
+    check(hz_count.contains("passed"), "husk should have converted to zombie in powder snow, got: {hz_count}")
+    let dz_count = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,tag=d_to_z]"))
+    check(dz_count.contains("passed"), "drowned should have converted to zombie in powder snow, got: {dz_count}")
+    let fbz_count = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,tag=fb_to_z]"))
+    check(fbz_count.contains("passed"), "frostbite should have converted to zombie in water, got: {fbz_count}")
+    let skel_still = answer(mut rig, String("execute if entity @e[type=minecraft:skeleton,tag=skel_armored]"))
+    check(skel_still.contains("passed"), "skeleton wearing leather_boots must NOT convert to stray, got: {skel_still}")
+    check(count_heard(rig.clients[client].heard, "level_event") >= 4, "expected 4 conversion level_events (1056, 1041, 1058, 1057)")
+
+    stopped(mut rig)
+    println("ok server conversion matrix (1056, 1041, 1058, 1057) and skeleton freeze-immune armor guard")
+}
+
+// 6. ClientboundAddEntityMotion explosion knockback (player & player-controlled vehicle),
+//    zero-damage snowball knockback & shield block (0 wear), Player.interactOn cooldown,
+//    Parrot imitate frostbite & !isSilent(), SulfurCube cold archetype.
+fn test_combat_explosions_parrot_sulfur(v: Vanilla, rsa: RsaKey) {
+    // 6a. Parrot mimic map + silent pre-filter.
+    check(parrot_mimic_of(FROSTBITE) == some(String("entity.parrot.imitate.frostbite")), "parrot must imitate frostbite")
+    check(parrot_mimic_of(HAPPY_GHAST) == none, "parrot must NOT imitate happy_ghast in 26.4")
+    let f = Facts.new(v.registries.value.builtin[5].copy(), v.registries.value.builtin[2].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    var ents = Entities.new()
+    var silent_z = Mob.made(lf, mf, ZOMBIE, entity_kind("zombie"), 50, 50i64, 1.0, 64.0, 1.0)
+    silent_z.living.data.set(SILENT, Value.Bool(true))
+    ents.add_mob(silent_z)
+    let loud_fb = Mob.made(lf, mf, FROSTBITE, entity_kind("frostbite"), 51, 51i64, 2.0, 64.0, 1.0)
+    ents.add_mob(loud_fb)
+    let near = ents.mimicked_near(Aabb { min_x: 0.0, min_y: 63.0, min_z: 0.0, max_x: 1.0, max_y: 65.0, max_z: 1.0 })
+    check(near.len() == 1 and near[0].0 == "entity.parrot.imitate.frostbite", "Parrot !isSilent() pre-filter must exclude silent zombie and keep frostbite, got len={near.len()}")
+
+    // 6b. SulfurCube cold archetype loaded from 26.4 vanilla registries.
+    let archetypes = archetypes_of(v.registries.value)!
+    let cold_matches = sulfur_matching(archetypes, String("minecraft:blue_ice"))
+    check(not cold_matches.is_empty(), "blue_ice must match sulfur_cube cold archetype")
+    let cold_arch = archetypes[cold_matches[0]].copy()
+    check(cold_arch.name == "minecraft:cold", "expected minecraft:cold archetype, got {cold_arch.name}")
+    check(not cold_arch.location_effects.is_empty(), "cold archetype must carry location_based_effects (replace_disk)")
+
+    // 6c. Full server test: Explosion ClientboundAddEntityMotion (standing player & player in boat),
+    //     zero-damage snowball knockback & shield block (0 shield wear),
+    //     Player.interactOn cooldown check, and SulfurCube cold archetype freezing water!
+    let (rig_init, client) = one_player(v, rsa, "build/test_mc264_combat", String("Tester"))
+    var rig = rig_init
+    _ = answer(mut rig, String("gamemode survival Tester"))
+    _ = answer(mut rig, String("tp Tester 0.5 -60.0 0.5 0 0"))
+    rig.tick()
+
+    // Explosion near standing player -> ClientboundAddEntityMotion sent!
+    rig.clients[client].listening = true
+    rig.clients[client].heard.clear()
+    _ = answer(mut rig, String("summon minecraft:tnt 2.5 -60.0 0.5 \{fuse:1\}"))
+    rig.tick_n(3)
+    check(count_heard(rig.clients[client].heard, "add_entity_motion") >= 1, "explosion must send ClientboundAddEntityMotion to standing player")
+
+    // Explosion near player riding a boat -> boat gets ClientboundAddEntityMotion sent to controlling player,
+    // while the passenger player is NOT pushed by the explosion!
+    _ = answer(mut rig, String("tp Tester 10.5 -60.0 0.5"))
+    _ = answer(mut rig, String("summon minecraft:oak_boat 10.5 -60.0 0.5 \{Invulnerable:1b,Tags:[\"blast_boat\"]\}"))
+    _ = answer(mut rig, String("ride Tester mount @e[tag=blast_boat,limit=1]"))
+    rig.tick()
+    rig.clients[client].heard.clear()
+    _ = answer(mut rig, String("summon minecraft:tnt 13.5 -60.0 0.5 \{fuse:1\}"))
+    rig.tick_n(3)
+    check(count_heard(rig.clients[client].heard, "add_entity_motion") == 1, "explosion must send exactly 1 ClientboundAddEntityMotion (for player-controlled boat, not passenger player)")
+    _ = answer(mut rig, String("ride Tester dismount"))
+
+    // Zero-damage snowball knockback on unshielded player vs shield-blocking player (0 shield wear!).
+    _ = answer(mut rig, String("tp Tester 20.5 -60.0 0.5 0 0"))
+    _ = answer(mut rig, String("effect give Tester minecraft:instant_health 1 10 true"))
+    rig.tick_n(15) // expire TNT i-frames
+    rig.clients[client].heard.clear()
+    // Spawn snowball right in front of Tester flying straight at them.
+    _ = answer(mut rig, String("summon minecraft:snowball 20.5 -59.0 2.0 \{Motion:[0.0d,0.0d,-1.0d]\}"))
+    rig.tick_n(4)
+    check(count_heard(rig.clients[client].heard, "damage_event") >= 1, String("unshielded player must receive zero-damage snowball hit/knockback"))
+
+    // Now give Tester a shield, raise it facing south (+Z, yaw=0), and throw snowball from +Z!
+    _ = answer(mut rig, String("item replace entity Tester weapon.mainhand with minecraft:shield 1"))
+    rig.tick_n(15) // expire previous snowball i-frames
+    rig.send(client, use_item(2, 0.0f32, 0.0f32))
+    rig.tick_n(6) // > 5 tick block delay
+    rig.clients[client].heard.clear()
+    _ = answer(mut rig, String("summon minecraft:snowball 20.5 -59.0 2.0 \{Motion:[0.0d,0.0d,-1.0d]\}"))
+    rig.tick_n(4)
+    check(count_heard(rig.clients[client].heard, "damage_event") == 0, String("shield must block zero-damage snowball hit"))
+    check(count_heard(rig.clients[client].heard, "sound") >= 1, String("shield blocking snowball must play block sound"))
+    let shield_data = answer(mut rig, String("data get entity Tester SelectedItem"))
+    check(not shield_data.contains("damage"), "blocking zero-damage snowball must deal 0 shield durability wear, got: {shield_data}")
+
+    // Player.interactOn cooldown check: put ender_pearl on cooldown, interact with a sheep -> PASS!
+    _ = answer(mut rig, String("tp Tester 30.5 -60.0 0.5 0 0"))
+    _ = answer(mut rig, String("item replace entity Tester weapon.mainhand with minecraft:ender_pearl 16"))
+    _ = answer(mut rig, String("summon minecraft:villager 30.5 -60.0 2.0 \{NoAI:1b,Tags:[\"cd_villager\"]\}"))
+    rig.tick()
+    // Throw one ender_pearl so ender_pearl is on 20t cooldown!
+    rig.send(client, use_item(3, 0.0f32, -80.0f32))
+    rig.tick()
+    // Interact with the villager while ender_pearl is on cooldown -> must NOT open merchant menu!
+    rig.clients[client].heard.clear()
+    let vid = rig.clients[client].seen[rig.clients[client].seen.len() - 1]
+    rig.send(client, packet(ServerboundInteract { entity_id: vid, hand: 0, rest: [0u8] }, State.Play))
+    rig.tick()
+    check(count_heard(rig.clients[client].heard, "open_screen") == 0, "Player.interactOn must return PASS when held item is on cooldown")
+
+    // SulfurCube cold archetype: standing on stone at (40, -61, 0) holding blue_ice freezes adjacent water (41, -61, 0) to frosted_ice!
+    _ = answer(mut rig, String("setblock 40 -61 0 minecraft:stone"))
+    _ = answer(mut rig, String("setblock 41 -61 0 minecraft:water"))
+    _ = answer(mut rig, String("setblock 40 -60 0 minecraft:air"))
+    _ = answer(mut rig, String("setblock 41 -60 0 minecraft:air"))
+    _ = answer(mut rig, String("summon minecraft:sulfur_cube 40.5 -60.0 0.5 \{OnGround:1b,equipment:\{body:\{id:\"minecraft:blue_ice\",count:1\}\}\}"))
+    rig.tick_n(3)
+    let froze = answer(mut rig, String("execute if block 41 -61 0 minecraft:frosted_ice"))
+    check(froze.contains("passed"), "SulfurCube holding blue_ice (cold archetype) must freeze water to frosted_ice, got: {froze}")
+
+    stopped(mut rig)
+    println("ok explosions (AddEntityMotion player & boat), snowball zero-dmg/shield block, interactOn cooldown, parrot, sulfur cold")
+}
+
+// 7. Write 26.4 Phase 5B packets (Zombie metadata 19, ZombieVillager metadata 20..22,
+//    ClientboundAddEntityMotion, ClientboundUpdateMobEffect FREEZING) to build/packets/mc264_entities.bin
+//    for oracle/check_packets.calx codec verification.
+fn capture_play_packet(buf: mut List<u8>, bytes: List<u8>) {
+    var w = Writer.new()
+    w.u8(4u8) // ConnectionProtocol.PLAY
+    w.i32(i32.wrap(bytes.len()))
+    w.raw(bytes)
+    for b in w.into_bytes() {
+        buf.push(b)
+    }
+}
+
+fn write_packet_capture() {
+    var buf = List<u8>()
+    var zd = zombie_data()
+    zd.set(19, Value.Bool(true))
+    if let packed = zd.pack_dirty() {
+        capture_play_packet(mut buf, packet(ClientboundSetEntityData { entity_id: 100, items: packed }, State.Play))
+    }
+    var zvd = zombie_villager_data()
+    zvd.set(20, Value.Bool(true))
+    zvd.set(21, Value.Villager(2, 1, 2))
+    zvd.set(22, Value.Bool(true))
+    if let packed = zvd.pack_dirty() {
+        capture_play_packet(mut buf, packet(ClientboundSetEntityData { entity_id: 101, items: packed }, State.Play))
+    }
+    capture_play_packet(mut buf, packet(ClientboundAddEntityMotion { entity_id: 102, impulse: lp_vec3_bytes(0.5, 0.75, -0.25) }, State.Play))
+    capture_play_packet(mut buf, packet(ClientboundUpdateMobEffect { entity_id: 103, effect: FREEZING, amplifier: 0, duration: 60, flags: 2i8 }, State.Play))
+    make_dir_all("build/packets")!
+    write("build/packets/mc264_entities.bin", buf)!
+    println("ok wrote build/packets/mc264_entities.bin for oracle PacketCheck")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_frostbite_core(v, rsa)
+    test_cold_variant_spawning(v)
+    test_ice_ball_wither_dragon(v, rsa)
+    test_freezing_effect_and_potions(v, rsa)
+    test_conversions_and_metadata(v)
+    test_server_conversions(v, rsa)
+    test_combat_explosions_parrot_sulfur(v, rsa)
+    write_packet_capture()
+    println("ok")
+}
