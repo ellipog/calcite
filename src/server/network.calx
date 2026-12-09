@@ -44,7 +44,7 @@ import protocol.play.{ClientboundStartConfiguration, ServerboundConfigurationAck
 import protocol.state.{Bound, State}
 import protocol.status.{ClientboundStatusResponse, ClientboundPongResponse, StatusIn}
 import protocol.wire.{DecodeError, Reader, Writer, Wire, Packet, write_packet}
-import random.any.{AnyRandom}
+import random.any.{AnyPositional, AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.worldgen.{WorldgenRandom}
 import pack.repository.{Found, Repository, Source as PackSource, default_place, discover, missing_flags, new_packs, pack_list, rebuild_selected, reopen, selected_found}
@@ -49181,34 +49181,23 @@ impl Network {
     // chunk's full: its mobs kept as tags for it, and the chunk loaded, so it can come to be.
     fn generation_spawns(mut self, d: usize) {
         let ready = self.levels[d].take_spawn_ready()
-        if not ready.is_empty() {
-            // The random sequences with it, as what spawns may roll its gear.
-            self.sequences_to(d)
+        if ready.is_empty() {
+            return
         }
-        for (pos, legacy) in ready {
-            let made = self.generation_spawn(d, pos, legacy)
-            self.levels[d].spawned(pos)
-            if not made.is_empty() {
-                var es = self.take_entities(d)
-                es.generated.insert(pos.pack(), made)
-                self.put_entities(d, es)
-            }
-        }
-    }
-
-    // `spawnMobsForChunkGeneration` in the chunk at `pos` of the level `d` (CAL-161), with
-    // `spawn_mobs` on and what natural spawning knows: its creatures made in `WorldGenRegion`'s
-    // place, whose sky doesn't darken and where no entity's in the way, each taking an ID and a
-    // seed as `create` does, with the chunk's own random, `WorldgenRandom` over a legacy source
-    // seeded for its decoration, and the region's, `worldgen_region_random` at its corner, of the
-    // `RandomState`'s source, legacy if `legacy`. Each is saved as `ProtoChunk.addEntity` saves
-    // it. A type Calcite doesn't make yet is reported, and ends the chunk's spawning.
-    fn generation_spawn(mut self, d: usize, pos: ChunkPos, legacy: bool) -> List<Tag> {
-        let out = List<Tag>()
+        // The random sequences with it, as what spawns may roll its gear.
+        self.sequences_to(d)
         if not self.world.spawn_rules.mobs or not self.world.natural_ready() or not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
-            return out
+            for (pos, _) in ready {
+                self.levels[d].spawned(pos)
+            }
+            return
         }
-        let n = self.world.natural.take() else return out
+        let n = self.world.natural.take() else {
+            for (pos, _) in ready {
+                self.levels[d].spawned(pos)
+            }
+            return
+        }
         var place = self.spawn_place(d, List<SpawnerPlayer>(), [CREATURE])
         place.sky_darken = 0
         var maker = self.mob_making_region(d)
@@ -49218,41 +49207,70 @@ impl Network {
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
         let seed = self.world.seed
-        let xo = pos.x * 16
-        let zo = pos.z * 16
-        var r = WorldgenRandom.new(LegacyRandom.new(0))
-        _ = r.set_decoration_seed(seed, xo, zo)
-        var source = AnyRandom.of(legacy, seed)
-        let positional = source.fork_positional()
-        var named = positional.from_hash_of(String("minecraft:worldgen_region_random"))
-        let factory = named.fork_positional()
-        var region = factory.at(xo, 0, zo)
         let top = self.world.dims[d].min_y + self.world.dims[d].height - 1
         let ceiling = self.world.dims[d].ceiling
-        var thrown: String? = none
-        var missing: i32? = none
-        self.levels[d].begin_region(pos)
-        match spawn_for_generation(n, self.world.mobs[d], place, mut self.levels[d], mut maker, pos.x, pos.z, top, ceiling, mut r, mut region) {
-            ok(m) => missing = m,
-            err(e) => thrown = some("{e.exception}: {e.message}"),
+        var factory_modern: AnyPositional? = none
+        var factory_legacy: AnyPositional? = none
+        var generated_batch = List<(i64, List<Tag>)>()
+        for (pos, legacy) in ready {
+            let xo = pos.x * 16
+            let zo = pos.z * 16
+            var r = WorldgenRandom.new(LegacyRandom.new(0))
+            _ = r.set_decoration_seed(seed, xo, zo)
+            var region = if legacy {
+                if factory_legacy == none {
+                    var source = AnyRandom.of(true, seed)
+                    let positional = source.fork_positional()
+                    var named = positional.from_hash_of(String("minecraft:worldgen_region_random"))
+                    factory_legacy = some(named.fork_positional())
+                }
+                factory_legacy!.at(xo, 0, zo)
+            } else {
+                if factory_modern == none {
+                    var source = AnyRandom.of(false, seed)
+                    let positional = source.fork_positional()
+                    var named = positional.from_hash_of(String("minecraft:worldgen_region_random"))
+                    factory_modern = some(named.fork_positional())
+                }
+                factory_modern!.at(xo, 0, zo)
+            }
+            var thrown: String? = none
+            var missing: i32? = none
+            maker.made.clear()
+            self.levels[d].begin_region(pos)
+            match spawn_for_generation(n, self.world.mobs[d], place, mut self.levels[d], mut maker, pos.x, pos.z, top, ceiling, mut r, mut region) {
+                ok(m) => missing = m,
+                err(e) => thrown = some("{e.exception}: {e.message}"),
+            }
+            self.levels[d].end_region()
+            if let e = thrown {
+                self.logs.push(Entry.error("Spawning mobs as chunk {pos.x}, {pos.z} generated threw {e}"))
+            }
+            if let type_id = missing {
+                var name = String("an entity type")
+                if let codecs = self.items {
+                    name = codecs.builtin_name("entity_type", type_id) ?? name
+                }
+                self.levels[d].unimplemented("{name} among the mobs chunks spawn as they generate")
+            }
+            let made = saved_generated_mobs(maker.made)
+            self.levels[d].spawned(pos)
+            if not made.is_empty() {
+                generated_batch.push((pos.pack(), made))
+            }
         }
-        self.levels[d].end_region()
         self.world.natural = some(n)
         self.entity_ids = maker.ids
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        if let e = thrown {
-            self.logs.push(Entry.error("Spawning mobs as chunk {pos.x}, {pos.z} generated threw {e}"))
-        }
-        if let type_id = missing {
-            var name = String("an entity type")
-            if let codecs = self.items {
-                name = codecs.builtin_name("entity_type", type_id) ?? name
+        if not generated_batch.is_empty() {
+            var es = self.take_entities(d)
+            while let (k, made) = generated_batch.pop() {
+                es.generated.insert(k, made)
             }
-            self.levels[d].unimplemented("{name} among the mobs chunks spawn as they generate")
+            self.put_entities(d, es)
         }
-        return saved_generated_mobs(maker.made)
     }
 
     // `addEntity` of what the level `d` read, `got`: an item last in the tick list and paired
@@ -107248,8 +107266,10 @@ impl Network {
                 if not saved.fresh {
                     return Loaded.Saved(saved)
                 }
-                let held = saved.rest.copy() else return Loaded.Saved(saved)
-                let entities = held.entities()
+                var entities = List<Tag>()
+                if let r = saved.rest {
+                    entities = r.entities()
+                }
                 if entities.is_empty() {
                     return Loaded.Saved(saved)
                 }
@@ -107277,7 +107297,9 @@ impl Network {
                         given.push(tag.copy())
                     }
                 }
-                saved.rest = some(held.with_entities(given))
+                if let held = saved.rest.take() {
+                    saved.rest = some(held.with_entities(given))
+                }
                 return Loaded.Saved(saved)
             },
             other => return other,
