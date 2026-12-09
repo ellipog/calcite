@@ -834,9 +834,22 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
     var yz2_s: [f64; 16] = [0.0; 16]
     let row_n = usize.wrap((hi - lo + 1).max(0))
     let use_row_batch = use_stack_pts and can_bound and row_n <= 64
+    let batch_fill = use_row_batch and ps.is_noise_provider(g.filling)
+    let batch_mid = use_row_batch and ps.is_noise_provider(g.middle)
+    let batch_out = use_row_batch and ps.is_noise_provider(g.outer)
+    let any_prov_batch = batch_fill or batch_mid or batch_out
     var row_mask: [u8; 64] = [0u8; 64]
     var row_noise: [f32; 64] = [0.0f32; 64]
     var row_inv: [f64; 1024] = [0.0; 1024]
+    var row_shell: [f64; 64] = [0.0; 64]
+    var row_noff: [f64; 64] = [0.0; 64]
+    var row_kind: [u8; 64] = [0u8; 64]
+    var fill_mask: [u8; 64] = [0u8; 64]
+    var mid_mask: [u8; 64] = [0u8; 64]
+    var out_mask: [u8; 64] = [0u8; 64]
+    var fill_st: [u32; 64] = [0u32; 64]
+    var mid_st: [u32; 64] = [0u32; 64]
+    var out_st: [u32; 64] = [0u32; 64]
     for bz in z + lo..z + hi + 1 {
         for by in y + lo..y + hi + 1 {
             if use_stack_pts {
@@ -889,6 +902,61 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                     continue
                 }
                 noise.eval_row_x_masked(x + lo, by, bz, 1.0, row_mask, row_n, mut row_noise)
+                if any_prov_batch {
+                    var n_fill: usize = 0
+                    var n_mid: usize = 0
+                    var n_out: usize = 0
+                    for xi in 0..row_n {
+                        row_kind[xi] = 0u8
+                        fill_mask[xi] = 0u8
+                        mid_mask[xi] = 0u8
+                        out_mask[xi] = 0u8
+                        if row_mask[xi] == 0u8 {
+                            continue
+                        }
+                        let noff = f64(row_noise[xi]) * g.noise_multiplier
+                        var sh = 0.0
+                        let rbase = xi * 16usize
+                        for i in 0..n_pts {
+                            sh += row_inv[rbase + i] + noff
+                        }
+                        row_shell[xi] = sh
+                        row_noff[xi] = noff
+                        if sh < outer_crust {
+                            continue
+                        }
+                        if sh >= inner_air {
+                            row_kind[xi] = 1u8
+                            if batch_fill {
+                                fill_mask[xi] = 1u8
+                                n_fill += 1
+                            }
+                        } else if sh >= innermost {
+                            row_kind[xi] = 3u8
+                        } else if sh >= inner_crust {
+                            row_kind[xi] = 4u8
+                            if batch_mid {
+                                mid_mask[xi] = 1u8
+                                n_mid += 1
+                            }
+                        } else {
+                            row_kind[xi] = 5u8
+                            if batch_out {
+                                out_mask[xi] = 1u8
+                                n_out += 1
+                            }
+                        }
+                    }
+                    if n_fill > 0 {
+                        _ = ps.row_x_noise(g.filling, x + lo, by, bz, fill_mask, row_n, mut fill_st)
+                    }
+                    if n_mid > 0 {
+                        _ = ps.row_x_noise(g.middle, x + lo, by, bz, mid_mask, row_n, mut mid_st)
+                    }
+                    if n_out > 0 {
+                        _ = ps.row_x_noise(g.outer, x + lo, by, bz, out_mask, row_n, mut out_st)
+                    }
+                }
             }
             for xi in 0..row_n {
                 let bx = x + lo + i32.wrap(xi)
@@ -898,10 +966,18 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                     if row_mask[xi] == 0u8 {
                         continue
                     }
-                    noise_offset = f64(row_noise[xi]) * g.noise_multiplier
-                    let rbase = xi * 16usize
-                    for i in 0..n_pts {
-                        shell += row_inv[rbase + i] + noise_offset
+                    if any_prov_batch {
+                        if row_kind[xi] == 0u8 {
+                            continue
+                        }
+                        noise_offset = row_noff[xi]
+                        shell = row_shell[xi]
+                    } else {
+                        noise_offset = f64(row_noise[xi]) * g.noise_multiplier
+                        let rbase = xi * 16usize
+                        for i in 0..n_pts {
+                            shell += row_inv[rbase + i] + noise_offset
+                        }
                     }
                 } else {
                     noise_offset = f64(noise.get(f64(bx), f64(by), f64(bz))) * g.noise_multiplier
@@ -916,7 +992,7 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                     continue
                 }
                 if shell >= inner_air {
-                    let s = try get_state(e, ps, r, mut rand, g.filling, bx, by, bz)
+                    let s = if batch_fill { fill_st[xi] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                     continue
                 }
@@ -948,10 +1024,10 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                         potential.push(bz)
                     }
                 } else if shell >= inner_crust {
-                    let s = try get_state(e, ps, r, mut rand, g.middle, bx, by, bz)
+                    let s = if batch_mid { mid_st[xi] } else { try get_state(e, ps, r, mut rand, g.middle, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                 } else if shell >= outer_crust {
-                    let s = try get_state(e, ps, r, mut rand, g.outer, bx, by, bz)
+                    let s = if batch_out { out_st[xi] } else { try get_state(e, ps, r, mut rand, g.outer, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                 }
             }
