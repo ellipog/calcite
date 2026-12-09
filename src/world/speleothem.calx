@@ -63,6 +63,12 @@ pub fn speleothem_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level
         _ = try destroy_block(e, mut level, x, y, z, true, none, UPDATE_LIMIT)
         return
     }
+    try spawn_falling_stalactite(f, mut level, state, x, y, z)
+}
+
+// `SpeleothemBlock.spawnFallingStalactite`: each stalactite from here down becomes a falling block,
+// the tip hurting entities by max(1 + topY - tipY, 6) per block fallen, max 40.
+fn spawn_falling_stalactite<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     var fy = y
     var at = state
     while tip_toward(f, at, true) {
@@ -106,9 +112,65 @@ pub fn speleothem_random<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e
     }
 }
 
+/// `IcicleBlock.randomTick`: non-start icicles melt when water evaporates, block light > 4, or a
+/// `#melts_icicle_above` block is 1 or 2 blocks below (falling as a stalactite unless it's a
+/// stalagmite or a stalactite tip resting on non-air, which breaks dropping itself). Otherwise
+/// falls through to `SpeleothemBlock.randomTick`, growing downward only beneath `packed_ice` up to
+/// length 4 without merging tips, and never when it would melt.
+pub fn icicle_random<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let start = try start_of_stalactite(f, level, state, x, y, z) or try start_of_stalagmite(f, level, state, x, y, z)
+    if not start and try icicle_would_melt(f, level, x, y, z) {
+        let stalagmite = tip_toward(f, state, false)
+        if not stalagmite and (not is_tip(f, state, true) or f.is_air(try level.state(f, x, y - 1, z))) {
+            try spawn_falling_stalactite(f, mut level, state, x, y, z)
+        } else {
+            _ = try destroy_block(e, mut level, x, y, z, true, none, UPDATE_LIMIT)
+        }
+        return
+    }
+    if level.next_float() < 0.011377778f32 and try start_of_stalactite(f, level, state, x, y, z) {
+        try grow_icicle(f, mut level, state, x, y, z)
+    }
+}
+
 // `isStalactiteStartPos`: a stalactite not hanging from another of its block.
 fn start_of_stalactite<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
     return tip_toward(f, state, true) and f.block(try level.state(f, x, y + 1, z)) != f.block(state)
+}
+
+// `isStalagmiteStartPos`: a stalagmite not standing on another of its block.
+fn start_of_stalagmite<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    return tip_toward(f, state, false) and f.block(try level.state(f, x, y - 1, z)) != f.block(state)
+}
+
+// `IcicleBlock.wouldMelt`: water evaporates, block light > 4, or `#melts_icicle_above` at y-1/y-2.
+fn icicle_would_melt<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    if level.water_evaporates(x, y, z) or level.block_light(x, y, z) > 4 {
+        return true
+    }
+    let melts = f.tag(String("minecraft:melts_icicle_above"))
+    return f.in_set(try level.state(f, x, y - 1, z), melts) or f.in_set(try level.state(f, x, y - 2, z), melts)
+}
+
+// `IcicleBlock` growth: hangs beneath `packed_ice`, wouldn't melt, max length 4, downward only,
+// never merges tips (`shouldMergeTips == false`).
+fn grow_icicle<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let base = f.block_named(String("minecraft:packed_ice")) else return
+    if f.block(try level.state(f, x, y + 1, z)) != base {
+        return
+    }
+    if try icicle_would_melt(f, level, x, y, z) or not tip_toward(f, state, true) {
+        return
+    }
+    let block = f.block(state)
+    let tip_y = try find_tip(f, level, state, x, y, z, 4, false) else return
+    let tip = try level.state(f, x, tip_y, z)
+    if not free_hanging(f, tip) or not try tip_grows(f, level, tip, block, x, tip_y, z) {
+        return
+    }
+    _ = level.next_int_below(1)
+    try grow_to(f, mut level, block, x, tip_y, z, true, false)
 }
 
 // `findTip` from the speleothem `state` at y: the y of its tip, or, with `merged`, its merged
@@ -380,7 +442,7 @@ fn grow<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state:
         return
     }
     if level.next_boolean() {
-        try grow_to(f, mut level, block, x, tip_y, z, true)
+        try grow_to(f, mut level, block, x, tip_y, z, true, true)
     } else {
         try grow_below(e, mut level, block, x, tip_y, z, dripstone)
     }
@@ -398,11 +460,12 @@ fn tip_grows<L: BlockAccess>(f: Facts, level: L, tip: u32, block: u32, x: i32, y
 }
 
 // `grow` from y, down where `down`: where the block there is the unmerged tip of `block` pointing
-// back, both tips merged, `createMergedTips`; where it's air or water, a tip.
-fn grow_to<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32, x: i32, y: i32, z: i32, down: bool) ! Thrown {
+// back and `merge_tips` is true, both tips merged, `createMergedTips`; where it's air or water, a
+// tip.
+fn grow_to<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32, x: i32, y: i32, z: i32, down: bool, merge_tips: bool) ! Thrown {
     let to = y + if down { -1 } else { 1 }
     let there = try level.state(f, x, to, z)
-    if unmerged_tip(f, there, block, not down) {
+    if unmerged_tip(f, there, block, not down) and merge_tips {
         let (stalactite, stalagmite) = if tip_toward(f, there, false) { (to + 1, to) } else { (to, to - 1) }
         try make(f, mut level, block, x, stalactite, z, true, "tip_merge")
         try make(f, mut level, block, x, stalagmite, z, false, "tip_merge")
@@ -434,13 +497,13 @@ fn grow_below<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, 
             return
         }
         if unmerged_tip(f, s, block, false) and try tip_grows(f, level, s, block, x, at, z) {
-            try grow_to(f, mut level, block, x, at, z, false)
+            try grow_to(f, mut level, block, x, at, z, false, true)
             return
         }
         let under = try level.state(f, x, at - 1, z)
         let stands = try sturdy_at(e, level, x, at - 1, z, UP) or (tip_toward(f, under, false) and f.block(under) == block)
         if stands and not f.is_water(under) {
-            try grow_to(f, mut level, block, x, at - 1, z, false)
+            try grow_to(f, mut level, block, x, at - 1, z, false, true)
             return
         }
         if dripstone and not drip_through(f, mut level, s, x, at, z) {

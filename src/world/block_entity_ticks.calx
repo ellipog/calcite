@@ -20,7 +20,7 @@ import world.beacon.{beacon_tick}
 import world.conduit.{conduit_tick}
 import world.potent_sulfur.{sulfur_tick}
 import world.block_level.{BlockLevel, Breaker, Released, update_output_signal}
-import world.containers.{shulker_tick}
+import world.containers.{items_at, shulker_tick}
 import world.event_source.{EventSource}
 import world.game_events.{post, received_power, tick_vibration, vibration_data_changed}
 import world.sources.{sculk_activate}
@@ -31,6 +31,7 @@ import world.sculk_spread.{update_cursors}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
+import worldgen.shapes.{is_in_playlist_mode}
 import worldgen.survive.{collision_empty_at}
 
 /// The tickers, as `getTicker` gives them on a server: none; a moving piston's, which the level
@@ -65,6 +66,7 @@ const CRAFTER_TICKER: i32 = 12
 const VIBRATION_TICKER: i32 = 13
 const CATALYST_TICKER: i32 = 14
 const JUKEBOX_TICKER: i32 = 15
+const JUKEBOX_PLAYLIST_TICKER: i32 = 23
 pub const TRIAL_SPAWNER_TICKER: i32 = 16
 pub const VAULT_TICKER: i32 = 17
 /// A creaking heart's, `CreakingHeartBlockEntity.serverTick`, which its level runs with its
@@ -155,7 +157,10 @@ pub fn ticker_of(f: Facts, sky_light: bool, kind: String, state: u32) -> i32 {
         return CATALYST_TICKER
     }
     if kind == "minecraft:jukebox" {
-        return if f.get_bool(state, "has_record") { JUKEBOX_TICKER } else { NO_TICKER }
+        if f.get_bool(state, "has_record") {
+            return JUKEBOX_TICKER
+        }
+        return if f.get_bool(state, "playlist_mode") { JUKEBOX_PLAYLIST_TICKER } else { NO_TICKER }
     }
     if kind == "minecraft:trial_spawner" {
         return TRIAL_SPAWNER_TICKER
@@ -300,20 +305,31 @@ pub fn tick_block_entity<L: BlockAccess + FeatureAccess + BlockLevel + PushUps +
         return
     }
     if ticker == JUKEBOX_TICKER {
-        // `JukeboxSongPlayer.tick`: a song playing goes on a tick, without `setChanged`, its note
-        // sent every 20 ticks from its start, of a color drawn from the level's random, after
-        // `JUKEBOX_PLAY`; once it's finished, it stops (CAL-143).
-        let (song, elapsed) = playing_song(level, tags) else return
-        if song.finished(elapsed) {
-            try stop_song(f, mut level, state, x, y, z)
+        // `JukeboxBlockEntity.tickWithRecord`: tick active song player; if stopped and looping in
+        // playlist mode, advance/replay the playlist.
+        if let (song, elapsed) = playing_song(level, tags) {
+            if song.finished(elapsed) {
+                try stop_song(f, mut level, state, x, y, z)
+                return
+            }
+            if elapsed % 20 == 0 {
+                try post(f, mut level, String("minecraft:jukebox_play"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+                let color = f32.nearest(f64(level.next_int_below(4))) / 24.0f32
+                let higher = try jukebox_should_loop(f, level, tags, x, y, z)
+                let py = f64(y) + f64(if higher { 2.2f32 } else { 1.2f32 })
+                level.send_particles("note", f64(x) + 0.5, py, f64(z) + 0.5, 0, f64(color), 0.0, 0.0, 1.0)
+            }
+            level.keep_block_entity_value(x, y, z, "ticks_since_song_started", Tag.Long(elapsed + 1))
             return
         }
-        if elapsed % 20 == 0 {
-            try post(f, mut level, String("minecraft:jukebox_play"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
-            let color = f32.nearest(f64(level.next_int_below(4))) / 24.0f32
-            level.send_particles("note", f64(x) + 0.5, f64(y) + f64(1.2f32), f64(z) + 0.5, 0, f64(color), 0.0, 0.0, 1.0)
+        if try jukebox_should_loop(f, level, tags, x, y, z) {
+            try try_advance_playlist(f, mut level, state, x, y, z, true)
         }
-        level.keep_block_entity_value(x, y, z, "ticks_since_song_started", Tag.Long(elapsed + 1))
+        return
+    }
+    if ticker == JUKEBOX_PLAYLIST_TICKER {
+        // `JukeboxBlockEntity.tickWithoutRecord`: pull the next music disc from the container above.
+        try try_advance_playlist(f, mut level, state, x, y, z, false)
         return
     }
     if ticker == TRIAL_SPAWNER_TICKER {
@@ -465,11 +481,151 @@ pub fn stop_song<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32
     try song_changed(f, mut level, f.block(state), x, y, z)
 }
 
-/// `JukeboxBlockEntity.onSongChanged` of the jukebox `block` at `x`, `y`, `z`: the blocks around
-/// told, then `setChanged`, the comparators by it told (CAL-143).
+/// `JukeboxBlockEntity.onSongChanged` of the jukebox `block` at `x`, `y`, `z`: when not playing
+/// and in playlist loop mode, advances or replays the playlist; then updates neighbours and
+/// comparators.
 pub fn song_changed<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let tags = tags_at(level, x, y, z)
+    if playing_song(level, tags) == none and try jukebox_should_loop(f, level, tags, x, y, z) {
+        let cur = try level.state(f, x, y, z)
+        try try_advance_playlist(f, mut level, cur, x, y, z, true)
+    }
     level.update_neighbours(x, y, z, block)
     try update_output_signal(f, mut level, block, x, y, z)
+}
+
+/// `JukeboxBlockEntity.shouldLoop`: current `RecordItem` is a music disc and `isInPlaylistMode`.
+pub fn jukebox_should_loop<R: BlockAccess>(f: Facts, level: R, tags: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    if not tags.contains("RecordItem") {
+        return false
+    }
+    if level.jukebox_song(tags["RecordItem"].copy()) == none {
+        return false
+    }
+    return try is_in_playlist_mode(f, level, x, y, z)
+}
+
+/// `JukeboxBlockEntity.findNextPlaylistPosition`: circular scan from `(clamped(start_pos) + 1)`
+/// through `slots` for the next slot holding a music disc (`jukebox_playable`).
+pub fn find_next_playlist_position<R: BlockAccess>(level: R, slots: List<Tag?>, start_pos: i32) -> i32? {
+    let size = i32.wrap(slots.len())
+    if size <= 0 {
+        return none
+    }
+    var start_index = start_pos
+    if start_index < -1 {
+        start_index = -1
+    }
+    if start_index > size {
+        start_index = size
+    }
+    for offset in 1..size + 1 {
+        let slot = (start_index + offset) % size
+        if let item = slots[usize.wrap(slot)] {
+            if level.jukebox_song(item.copy()) != none {
+                return some(slot)
+            }
+        }
+    }
+    return none
+}
+
+/// The `playlist_position` data slot for `MenuType.JUKEBOX` (`ContainerData` slot 0), `-1` when
+/// absent (`NO_PLAYLIST_POS`).
+pub fn jukebox_playlist_pos(saved: Tag?) -> i32 {
+    let Tag.Compound(m) = saved.copy() ?? Tag.End else return -1
+    if not m.contains("playlist_position") {
+        return -1
+    }
+    return m["playlist_position"].number_int() ?? -1
+}
+
+fn jukebox_container_slots(kind: String) -> usize {
+    if kind == "minecraft:chest" or kind == "minecraft:trapped_chest" or kind == "minecraft:barrel" or kind == "minecraft:shulker_box" {
+        return 27
+    }
+    if kind == "minecraft:dispenser" or kind == "minecraft:dropper" or kind == "minecraft:crafter" {
+        return 9
+    }
+    if kind == "minecraft:hopper" or kind == "minecraft:brewing_stand" {
+        return 5
+    }
+    if kind == "minecraft:furnace" or kind == "minecraft:blast_furnace" or kind == "minecraft:smoker" or kind == "minecraft:shelf" {
+        return 3
+    }
+    return 0
+}
+
+fn save_playlist_slots<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, above_block: u32, x: i32, y: i32, z: i32, slots: List<Tag?>) ! Thrown {
+    var list = List<Tag>()
+    for i in 0..slots.len() {
+        if let stack = slots[i].copy() {
+            if let Tag.Compound(m) = stack {
+                var item = m.copy()
+                item.insert(String("Slot"), Tag.Byte(i8.wrap(i32.wrap(i))))
+                list.push(Tag.Compound(item))
+            }
+        }
+    }
+    level.get_block_entity(x, y, z)
+    level.set_block_entity_value(x, y, z, "Items", Tag.List(list))
+    try update_output_signal(f, mut level, above_block, x, y, z)
+}
+
+// `JukeboxBlockEntity.setTheItem`: updates `RecordItem`, sets `has_record` (flags 2), emits
+// `BLOCK_CHANGE` unless inserting in playlist mode, and starts or stops playback.
+fn jukebox_set_item<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, item: Tag?) ! Thrown {
+    match item.copy() {
+        some(stack) => level.set_block_entity_value(x, y, z, "RecordItem", stack),
+        none => level.remove_block_entity_value(x, y, z, "RecordItem"),
+    }
+    let was_inserted = item != none
+    let now = try f.with_bool(state, "has_record", was_inserted)
+    _ = level.set_block_limited(x, y, z, now, 2, UPDATE_LIMIT)
+    if not was_inserted or not try is_in_playlist_mode(f, level, x, y, z) {
+        try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(now))
+    }
+    if let given = item {
+        if let song = level.jukebox_song(given.copy()) {
+            try play_song(f, mut level, f.block(now), song, x, y, z)
+            return
+        }
+    }
+    if tags_at(level, x, y, z).contains("ticks_since_song_started") {
+        try stop_song(f, mut level, now, x, y, z)
+    }
+}
+
+/// `JukeboxBlockEntity.tryToAdvancePlaylist`: finds the next music disc in the container above,
+/// swaps the current disc back into that slot and loads the new disc, or replays the current disc
+/// if none was found and `replay_otherwise` is true.
+pub fn try_advance_playlist<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, replay_otherwise: bool) ! Thrown {
+    let above = try level.state(f, x, y + 1, z)
+    let above_block = f.block(above)
+    let kind = f.block_entity_kind(above_block) else return
+    let size = jukebox_container_slots(kind)
+    if size == 0 {
+        return
+    }
+    var slots = items_at(level, x, y + 1, z, size)
+    let tags = tags_at(level, x, y, z)
+    let start_pos = int_at(tags, "playlist_position") ?? -1
+    if let new_pos = find_next_playlist_position(level, slots, start_pos) {
+        level.set_block_entity_value(x, y, z, "playlist_position", Tag.Int(new_pos))
+        let record_item = slots[usize.wrap(new_pos)].copy()
+        let old_item: Tag? = if tags.contains("RecordItem") { some(tags["RecordItem"].copy()) } else { none }
+        slots[usize.wrap(new_pos)] = old_item
+        try save_playlist_slots(f, mut level, above_block, x, y + 1, z, slots)
+        try jukebox_set_item(f, mut level, state, x, y, z, record_item)
+    } else {
+        if tags.contains("playlist_position") {
+            level.remove_block_entity_value(x, y, z, "playlist_position")
+        }
+        if replay_otherwise {
+            let current: Tag? = if tags.contains("RecordItem") { some(tags["RecordItem"].copy()) } else { none }
+            try jukebox_set_item(f, mut level, state, x, y, z, current)
+        }
+    }
 }
 
 fn tags_at<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag> {

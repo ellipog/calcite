@@ -1,0 +1,792 @@
+/// Tests for Minecraft 26.4 blocks, jukebox playlists, data-driven dispensers, block sound sets,
+/// block transformers, and 26.4 block / block-entity behavioral updates (CAL-1504).
+module test.mc264_blocks
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import rig.registries.{Loaded, load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded as ChunkLoaded}
+import server.level.{Dropped, Heard, Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.block_entity_ticks.{jukebox_playlist_pos, tick_block_entity, ticker_of}
+import world.block_level.{Breaker}
+import world.block_use.{Handed, User, use_item_on}
+import world.bone_meal.{Meal, grow_crop}
+import world.chunk.{BlockStates}
+import world.containers.{opening as open_container}
+import world.damage.{Damage, DamageTypes}
+import world.digging.{AdventureKept, break_block, player_destroy, will_destroy_body}
+import world.dispenser.{dispense_from}
+import world.entities.{Entities}
+import world.event_source.{EventSource}
+import world.experience_orb.{Follower}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.furnace.{campfire_tick, furnace_tick}
+import world.hanging.{Hanging}
+import world.knot.{LeashKnot}
+import world.level_writer.{UPDATE_ALL}
+import world.light.{LightStates}
+import world.living.{ArmorStand, LivingFacts, StandHurter}
+import world.loot.{Loot}
+import world.mob.{Mob, STRAY, ZOMBIE}
+import world.movement.{MovementStates}
+import world.placing.{PlaceFacts, Placement, state_for}
+import world.pos.{ChunkPos}
+import world.random_ticks.{RandomTicks}
+import world.sculk_spread.{add_cursors, update_cursors_with}
+import world.sources.{lectern_page, turn_lectern_page}
+import world.speleothem.{icicle_random}
+import world.variants.{MobFacts}
+import world.water_blocks.{brittle_step}
+import worldgen.facts.{DOWN, Facts, UP, WEST}
+import worldgen.providers.{GenContext}
+import worldgen.shapes.{is_in_playlist_mode, update_shape}
+import worldgen.survive.{Env, can_survive}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn check_eq<T: Equal + Display>(got: T, want: T, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn stack(snbt: str) -> Tag {
+    return parse(String(snbt))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, val: str) -> u32 {
+    return f.with_name(state, String(prop), String(val))!
+}
+
+fn state_at(level: Level, f: Facts, x: i32, y: i32, z: i32) -> u32 {
+    return level.state(f, x, y, z)!
+}
+
+fn vanilla_context(regs: Registries) -> ChunkContext {
+    let made = ChunkFormat.new(regs.copy())!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn vanilla_facts(regs: Registries) -> Facts {
+    let blocks = regs.find_builtin(String("minecraft:block")) else panic("no block registry")
+    let fluids = regs.find_builtin(String("minecraft:fluid")) else panic("no fluid registry")
+    return Facts.new(regs.builtin[blocks].copy(), regs.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn make_level(loaded: Loaded, f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, vanilla_context(loaded.registries), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], ChunkLoaded.Generate, []), "spawn chunk unread")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "spawn not full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.shared_items = some(loaded.items.copy())
+    level.items = some(loaded.items.value.copy())
+    level.loot = some(Shared(Loot.new(Shared(loaded.registries.copy()))))
+    level.songs = loaded.items.value.songs()
+    level.place_facts = some(PlaceFacts.with_sound_sets(loaded.items.value))
+    return level
+}
+
+fn run_ticks(level: mut Level, ticks: i32) {
+    for _ in 0..ticks {
+        level.handling = true
+        level.game_time += 1
+        level.run_block_ticks()
+        level.run_fluid_ticks()
+        level.run_block_events()
+        level.handling = false
+        level.tick_block_entities()
+    }
+}
+
+fn make_env(f: Facts) -> Env {
+    return Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+}
+
+fn heard_sound(heard: List<Heard>, name: str) -> bool {
+    for h in heard {
+        match h {
+            Heard.Sound(s) => {
+                if s.sound == name or s.sound == "minecraft:{name}" {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    return false
+}
+
+fn heard_event(heard: List<Heard>, kind: i32) -> bool {
+    for h in heard {
+        match h {
+            Heard.Event(e) => {
+                if e.kind == kind {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    return false
+}
+
+fn count_event(heard: List<Heard>, kind: i32) -> i32 {
+    var n = 0
+    for h in heard {
+        match h {
+            Heard.Event(e) => {
+                if e.kind == kind {
+                    n += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    return n
+}
+
+fn test_brittle_ice(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let brittle = named(f, "brittle_ice")
+    let brittle_block = f.block(brittle)
+
+    // Place two adjacent brittle_ice blocks at (4, -60, 4) and (5, -60, 4).
+    check(level.set_block(4, -60, 4, brittle, UPDATE_ALL), "set brittle_ice 1")
+    check(level.set_block(5, -60, 4, brittle, UPDATE_ALL), "set brittle_ice 2")
+    _ = level.take_heard()
+
+    // Step 1: age 0 -> 1. Emits crack sound + levelEvent 2014 + schedules 24t cooldown.
+    brittle_step(e, mut level, brittle, 4, -60, 4)!
+    let s1 = state_at(level, f, 4, -60, 4)
+    check_eq(f.get_int(s1, "age") ?? -1, 1, "brittle_ice age after first step")
+    let h1 = level.take_heard()
+    check(heard_sound(h1, "block.brittle_ice.crack"), "brittle_ice crack sound on 0->1")
+    check_eq(count_event(h1, 2014), 1, "levelEvent 2014 on age 0->1")
+    check(level.has_block_tick(brittle_block, 4, -60, 4), "24t cooldown scheduled")
+
+    // Stepping again while cooldown tick is pending must NOT crack further!
+    brittle_step(e, mut level, s1, 4, -60, 4)!
+    let s1_again = state_at(level, f, 4, -60, 4)
+    check_eq(f.get_int(s1_again, "age") ?? -1, 1, "brittle_ice cooldown prevented cracking")
+
+    // Advance 24 ticks so cooldown expires.
+    run_ticks(mut level, 24)
+    _ = level.take_heard()
+
+    // Step 2: age 1 -> 2. Crack sound YES, levelEvent 2014 NO!
+    let s1_post = state_at(level, f, 4, -60, 4)
+    brittle_step(e, mut level, s1_post, 4, -60, 4)!
+    let s2 = state_at(level, f, 4, -60, 4)
+    check_eq(f.get_int(s2, "age") ?? -1, 2, "brittle_ice age after second step")
+    let h2 = level.take_heard()
+    check(heard_sound(h2, "block.brittle_ice.crack"), "brittle_ice crack sound on 1->2")
+    check_eq(count_event(h2, 2014), 0, "NO levelEvent 2014 on age 1->2")
+
+    // Advance 24 ticks.
+    run_ticks(mut level, 24)
+    _ = level.take_heard()
+
+    // Step 3: age 2 -> 3. Crack sound YES, levelEvent 2014 NO!
+    brittle_step(e, mut level, s2, 4, -60, 4)!
+    let s3 = state_at(level, f, 4, -60, 4)
+    check_eq(f.get_int(s3, "age") ?? -1, 3, "brittle_ice age after third step")
+    let h3 = level.take_heard()
+    check(heard_sound(h3, "block.brittle_ice.crack"), "brittle_ice crack sound on 2->3")
+    check_eq(count_event(h3, 2014), 0, "NO levelEvent 2014 on age 2->3")
+
+    // Advance 24 ticks.
+    run_ticks(mut level, 24)
+    _ = level.take_heard()
+
+    // Step 4: age 3 -> destroyed to air + propagates melting to neighbor (5, -60, 4)!
+    brittle_step(e, mut level, s3, 4, -60, 4)!
+    let s4 = state_at(level, f, 4, -60, 4)
+    check(f.is_air(s4), "brittle_ice broke to air at age 3")
+    let n1 = state_at(level, f, 5, -60, 4)
+    check_eq(f.get_int(n1, "age") ?? -1, 1, "neighbor brittle_ice cracked by propagateMelting")
+    check(level.has_block_tick(brittle_block, 5, -60, 4), "neighbor brittle_ice scheduled for propagation")
+
+    // Breaking brittle_ice without Silk Touch must NOT turn into water (meltsInto() == AIR).
+    let stone = named(f, "stone")
+    check(level.set_block(8, -60, 8, stone, UPDATE_ALL), "set stone below")
+    check(level.set_block(8, -59, 8, brittle, UPDATE_ALL), "set brittle_ice above stone")
+    _ = break_block(e, mut level, brittle, 8, -59, 8, EventSource {}, none, false, true)!
+    player_destroy(e, mut level, brittle, 8, -59, 8, none, false, false, Breaker { id: 1, x: 0.0, y: 0.0, z: 0.0, sedated: false })!
+    let after_break = state_at(level, f, 8, -59, 8)
+    check(f.is_air(after_break), "brittle_ice broken without Silk Touch leaves air, not water")
+
+    // Compare with regular ice above stone -> turns into water.
+    let ice = named(f, "ice")
+    check(level.set_block(9, -60, 8, stone, UPDATE_ALL), "set stone below regular ice")
+    check(level.set_block(9, -59, 8, ice, UPDATE_ALL), "set regular ice above stone")
+    _ = break_block(e, mut level, ice, 9, -59, 8, EventSource {}, none, false, true)!
+    player_destroy(e, mut level, ice, 9, -59, 8, none, false, false, Breaker { id: 1, x: 0.0, y: 0.0, z: 0.0, sedated: false })!
+    let after_ice = state_at(level, f, 9, -59, 8)
+    check(f.is(after_ice, f.ids.water), "regular ice broken without Silk Touch still turns into water")
+
+    // #minecraft:does_not_break_brittle_ice contains frostbite & stray; spares stray, not zombie.
+    let exempt = loaded.items.value.builtin_tag_names("entity_type", "does_not_break_brittle_ice")
+    check(exempt.contains(String("minecraft:frostbite")), "#does_not_break_brittle_ice contains frostbite")
+    check(exempt.contains(String("minecraft:stray")), "#does_not_break_brittle_ice contains stray")
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(0, List<i32>(), List<i32>())
+    var elist = Entities.new()
+    let stray = Mob.made(lf, mf, STRAY, 0u32, 2, 2i64, 0.0, 0.0, 0.0)
+    let zombie = Mob.made(lf, mf, ZOMBIE, 0u32, 3, 3i64, 0.0, 0.0, 0.0)
+    elist.add_mob(stray)
+    elist.add_mob(zombie)
+    check(elist.spares_brittle_ice(2, exempt), "stray spared by #does_not_break_brittle_ice")
+    check(not elist.spares_brittle_ice(3, exempt), "zombie NOT spared by #does_not_break_brittle_ice")
+
+    println("ok brittle_ice")
+}
+
+fn test_icicle_and_ice_crystal(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let pf = PlaceFacts.with_sound_sets(loaded.items.value)
+    let packed_ice = named(f, "packed_ice")
+    let icicle_block = f.named_block(String("icicle"))!
+
+    // Icicle placement: attached=true under non-icicle solid block, attached=false under another icicle.
+    check(level.set_block(4, -55, 4, packed_ice, UPDATE_ALL), "set packed_ice ceiling")
+    var missing = List<String>()
+    let top_place = Placement { x: 4, y: -56, z: 4, clicked_x: 4, clicked_y: -55, clicked_z: 4, face: DOWN, at_x: 4.5, at_y: -55.0, at_z: 4.5, inside: false, replace_clicked: false }
+    let top_icicle = state_for(e, pf, mut level, icicle_block, top_place, mut missing)! else panic("top icicle failed to place")
+    check(f.get_bool(top_icicle, "attached"), "icicle under packed_ice has attached=true")
+    check_eq(f.get_name(top_icicle, "vertical_direction") ?? String(), String("down"), "icicle points down")
+    check(level.set_block(4, -56, 4, top_icicle, UPDATE_ALL), "set top icicle")
+
+    let second_place = Placement { x: 4, y: -57, z: 4, clicked_x: 4, clicked_y: -56, clicked_z: 4, face: DOWN, at_x: 4.5, at_y: -56.0, at_z: 4.5, inside: false, replace_clicked: false }
+    let second_icicle = state_for(e, pf, mut level, icicle_block, second_place, mut missing)! else panic("second icicle failed to place")
+    check(not f.get_bool(second_icicle, "attached"), "icicle under another icicle has attached=false")
+    check(level.set_block(4, -57, 4, second_icicle, UPDATE_ALL), "set second icicle")
+
+    // Icicle melting: !isStartPos melts in water_evaporates; isStartPos does NOT melt!
+    level.place.evaporates = true
+    let top_now = state_at(level, f, 4, -56, 4)
+    icicle_random(e, mut level, top_now, 4, -56, 4)!
+    check(f.is(state_at(level, f, 4, -56, 4), icicle_block), "attached start icicle does NOT melt")
+
+    _ = level.take_dropped()
+    let second_now = state_at(level, f, 4, -57, 4)
+    icicle_random(e, mut level, second_now, 4, -57, 4)!
+    check(f.is_air(state_at(level, f, 4, -57, 4)), "non-start icicle melted in water_evaporates")
+    let dropped_icicle = level.take_dropped()
+    var spawned_falling = false
+    for d in dropped_icicle {
+        match d {
+            Dropped.Falling(_, _, _, _, _) => spawned_falling = true,
+            _ => {},
+        }
+    }
+    check(spawned_falling, "melting stalactite icicle spawns falling block")
+    level.place.evaporates = false
+
+    // Melting via #melts_icicle_above (magma_block at y - 2 below non-start icicle).
+    check(level.set_block(4, -57, 4, second_icicle, UPDATE_ALL), "reset second icicle")
+    check(level.set_block(4, -59, 4, named(f, "magma_block"), UPDATE_ALL), "set magma_block two below icicle")
+    _ = level.take_dropped()
+    let second_magma = state_at(level, f, 4, -57, 4)
+    icicle_random(e, mut level, second_magma, 4, -57, 4)!
+    check(f.is_air(state_at(level, f, 4, -57, 4)), "non-start icicle melts above #melts_icicle_above magma_block")
+    check(level.set_block(4, -59, 4, f.ids.air_state, UPDATE_ALL), "clear magma_block")
+
+    // Icicle growth downward under packed_ice (getMaxGrowthLength=4 -> stops after 4 steps / 5 blocks total, no water needed!).
+    check(level.set_block(6, -53, 6, packed_ice, UPDATE_ALL), "set packed_ice for growth")
+    let grow_start = with_prop(f, with_prop(f, named(f, "icicle"), "vertical_direction", "down"), "attached", "true")
+    check(level.set_block(6, -54, 6, grow_start, UPDATE_ALL), "set growth start icicle")
+    for _ in 0..2000 {
+        let cur = state_at(level, f, 6, -54, 6)
+        icicle_random(e, mut level, cur, 6, -54, 6)!
+    }
+    check(f.is(state_at(level, f, 6, -55, 6), icicle_block), "icicle grew to length 2")
+    check(f.is(state_at(level, f, 6, -56, 6), icicle_block), "icicle grew to length 3")
+    check(f.is(state_at(level, f, 6, -57, 6), icicle_block), "icicle grew to length 4")
+    check(f.is(state_at(level, f, 6, -58, 6), icicle_block), "icicle grew to length 5")
+    check(f.is_air(state_at(level, f, 6, -59, 6)), "icicle stops at getMaxGrowthLength=4 (5 blocks total)")
+
+    // IceCrystalBlock: light 4, placement with facing + waterlogging, survival, NOT AmethystClusterBlock.
+    let ice_crystal_block = f.named_block(String("ice_crystal"))!
+    let ice_crystal_state = f.default_state(ice_crystal_block)
+    check_eq(LightStates.new().emission(ice_crystal_state), 4, "ice_crystal emits light 4")
+    check(not f.is_a(ice_crystal_block, "AmethystClusterBlock"), "ice_crystal is not AmethystClusterBlock")
+    check(f.is_a(ice_crystal_block, "AbstractCrystalClusterBlock"), "ice_crystal is AbstractCrystalClusterBlock")
+    check(level.set_block(10, -60, 10, named(f, "stone"), UPDATE_ALL), "set stone for crystal")
+    let crystal_place = Placement { x: 10, y: -59, z: 10, clicked_x: 10, clicked_y: -60, clicked_z: 10, face: UP, at_x: 10.5, at_y: -59.0, at_z: 10.5, inside: false, replace_clicked: false }
+    let placed_crystal = state_for(e, pf, mut level, ice_crystal_block, crystal_place, mut missing)! else panic("ice_crystal failed to place")
+    check_eq(f.get_name(placed_crystal, "facing") ?? String(), String("up"), "ice_crystal facing up")
+    check(can_survive(e, level, placed_crystal, 10, -59, 10)!, "ice_crystal survives on stone")
+    check(not can_survive(e, level, placed_crystal, 11, -58, 11)!, "ice_crystal does not survive in midair")
+
+    // Building blocks check: packed_ice_bricks friction 0.6, calcite_stairs, snow_bricks, chiseled_soulshale.
+    let pib = f.named_block(String("packed_ice_bricks"))!
+    check_eq(MovementStates.new(f).friction(pib), 0.6f32, "packed_ice_bricks friction is 0.6")
+    _ = named(f, "calcite_stairs")
+    _ = named(f, "polished_calcite_slab")
+    _ = named(f, "snow_bricks")
+    _ = named(f, "chiseled_soulshale")
+
+    println("ok icicle_and_ice_crystal")
+}
+
+fn test_jukebox_playlists(loaded: Loaded, f: Facts) {
+    var level = make_level(loaded, f)
+
+    // MenuType.JUKEBOX is index 8 in builtin menu registry.
+    let menu_idx = loaded.registries.find_builtin(String("minecraft:menu")) else panic("no menu registry")
+    let jukebox_menu_id = loaded.registries.builtin[menu_idx].id(full(String("jukebox"))) else panic("no jukebox menu")
+    check_eq(jukebox_menu_id, 8, "MenuType.JUKEBOX index is 8")
+
+    // music_disc_flurry song exists in Songs (comparator 7, length 154s).
+    let flurry = stack("\{id:\"minecraft:music_disc_flurry\",count:1\}")
+    let cat = stack("\{id:\"minecraft:music_disc_cat\",count:1\}")
+    let flurry_song = level.songs.of(flurry.copy()) else panic("no minecraft:flurry song")
+    check_eq(flurry_song.output, 7, "flurry comparator output is 7")
+    check_eq(flurry_song.ticks(), 3080, "flurry length is 154s (3080 ticks)")
+
+    // Single chest above jukebox -> playlist_mode=true, MenuType.JUKEBOX!
+    let jukebox = named(f, "jukebox")
+    let chest = named(f, "chest")
+    check(level.set_block(2, -60, 2, jukebox, UPDATE_ALL), "set jukebox")
+    check(level.set_block(2, -59, 2, chest, UPDATE_ALL), "set single chest above jukebox")
+    check(is_in_playlist_mode(f, level, 2, -60, 2)!, "single chest above jukebox => playlist_mode=true")
+
+    let opening = open_container(f, mut level, String("ChestBlock"), chest, 2, -59, 2, false)! else panic("single chest above jukebox did not open")
+    check_eq(opening.menu_type, String("minecraft:jukebox"), "single chest above jukebox opens minecraft:jukebox menu")
+    check(opening.at == some((2, -60, 2)), "jukebox menu tracks jukebox pos")
+
+    // Double chest above jukebox -> playlist_mode=false, generic_9x6!
+    // Default chest faces north: left is at x=2, right is east at x=3.
+    let left_chest = with_prop(f, chest, "type", "left")
+    let right_chest = with_prop(f, chest, "type", "right")
+    check(level.set_block(2, -59, 2, left_chest, UPDATE_ALL), "set left chest")
+    check(level.set_block(3, -59, 2, right_chest, UPDATE_ALL), "set right chest")
+    check(not is_in_playlist_mode(f, level, 2, -60, 2)!, "double chest above jukebox => playlist_mode=false")
+    let double_open = open_container(f, mut level, String("ChestBlock"), left_chest, 2, -59, 2, false)! else panic("double chest did not open")
+    check_eq(double_open.menu_type, String("minecraft:generic_9x6"), "double chest above jukebox opens generic_9x6")
+
+    // Restore single chest above jukebox and verify updateShape automatically synced playlist_mode=true!
+    check(level.set_block(3, -59, 2, f.ids.air_state, UPDATE_ALL), "clear second chest")
+    check(state_at(level, f, 2, -59, 2) == chest, "first chest reverted to single")
+    check(f.get_bool(state_at(level, f, 2, -60, 2), "playlist_mode"), "jukebox playlist_mode auto-synced to true")
+
+    // Put music_disc_flurry in slot 0 and music_disc_cat in slot 2 of the chest above.
+    check(level.set_container_slot_at(2, -59, 2, 0usize, some(flurry.copy())), "put flurry in slot 0")
+    check(level.set_container_slot_at(2, -59, 2, 2usize, some(cat.copy())), "put cat in slot 2")
+
+    // ticker_of returns non-zero playlist ticker when !has_record && playlist_mode.
+    check_eq(jukebox_playlist_pos(level.block_entity_tag(2, -60, 2)), -1, "ContainerData slot 0 is -1 when no playlist_position")
+    let jb_state0 = state_at(level, f, 2, -60, 2)
+    let pl_ticker = ticker_of(f, true, String("minecraft:jukebox"), jb_state0)
+    check(pl_ticker > 0, "ticker_of playlist mode without record is active")
+
+    // Tick once -> pulls flurry from slot 0 into jukebox, playlist_position=0, has_record=true!
+    tick_block_entity(f, mut level, pl_ticker, false, jb_state0, 2, -60, 2)!
+    let jb_state1 = state_at(level, f, 2, -60, 2)
+    check(f.get_bool(jb_state1, "has_record"), "jukebox pulled disc from playlist chest")
+    let rec_ticker = ticker_of(f, true, String("minecraft:jukebox"), jb_state1)
+    check(rec_ticker > 0 and rec_ticker != pl_ticker, "ticker_of with record is active")
+    let jb_tag1 = level.block_entity_tag(2, -60, 2) else panic("missing jukebox BE tag")
+    check_eq(jukebox_playlist_pos(some(jb_tag1.copy())), 0, "ContainerData slot 0 is 0 after pulling slot 0")
+    let Tag.Compound(jb_map1) = jb_tag1 else panic("jukebox tag not compound")
+    check_eq(jb_map1["playlist_position"].number_int() ?? -1, 0, "playlist_position is 0")
+    // Verify chest slot 0 is now empty!
+    let ch_tag1 = level.block_entity_tag(2, -59, 2) else panic("missing chest BE tag")
+    let Tag.Compound(ch_map1) = ch_tag1 else panic("chest tag not compound")
+    let Tag.List(ch_items1) = ch_map1["Items"] else panic("chest missing Items")
+    check_eq(ch_items1.len(), 1usize, "chest has 1 disc remaining after pulling slot 0")
+
+    // Advance ticks_since_song_started past flurry's length (3080 + 20) and tick -> swaps flurry back to slot 0, loads cat from slot 2!
+    level.set_block_entity_key(2, -60, 2, "ticks_since_song_started", Tag.Long(3100i64))
+    tick_block_entity(f, mut level, rec_ticker, false, jb_state1, 2, -60, 2)!
+    let jb_tag2 = level.block_entity_tag(2, -60, 2) else panic("missing jukebox BE tag 2")
+    check_eq(jukebox_playlist_pos(some(jb_tag2.copy())), 2, "ContainerData slot 0 is 2 after advancing to slot 2")
+    let Tag.Compound(jb_map2) = jb_tag2 else panic("jukebox tag 2 not compound")
+    check_eq(jb_map2["playlist_position"].number_int() ?? -1, 2, "playlist advanced to slot 2 (cat)")
+    let Tag.Compound(rec2) = jb_map2["RecordItem"] else panic("missing RecordItem 2")
+    let Tag.Str(rec2_id) = rec2["id"] else panic("missing RecordItem id 2")
+    check_eq(rec2_id, String("minecraft:music_disc_cat"), "jukebox now holds music_disc_cat")
+
+    // Single-disc replay: empty chest slot 2 (now holds flurry) and finish cat -> replays cat and clears playlist_position (-1)!
+    check(level.set_container_slot_at(2, -59, 2, 2usize, none), "empty chest slot 2 for replay test")
+    level.set_block_entity_key(2, -60, 2, "ticks_since_song_started", Tag.Long(4000i64))
+    _ = level.take_heard()
+    let jb_state2 = state_at(level, f, 2, -60, 2)
+    tick_block_entity(f, mut level, rec_ticker, false, jb_state2, 2, -60, 2)!
+    check_eq(jukebox_playlist_pos(level.block_entity_tag(2, -60, 2)), -1, "single-disc replay clears playlist_position (-1)")
+    let h_replay = level.take_heard()
+    check(heard_event(h_replay, 1010), "single-disc replay re-starts song (levelEvent 1010)")
+
+    // Pop record in playlist mode (breaking jukebox): item pops at (x+0.5, y+2.2, z+0.5) with no random XZ offset!
+    _ = level.take_dropped()
+    check(level.set_block(2, -60, 2, f.ids.air_state, UPDATE_ALL), "break jukebox in playlist mode")
+    let pops = level.take_dropped()
+    var saw_pop = false
+    for d in pops {
+        match d {
+            Dropped.Item(px, py, pz, _) => {
+                check_eq(px, 2.5, "playlist pop X exact center")
+                check_eq(py, -57.8, "playlist pop Y at y + 2.2")
+                check_eq(pz, 2.5, "playlist pop Z exact center")
+                saw_pop = true
+            },
+            _ => {},
+        }
+    }
+    check(saw_pop, "jukebox popped record in playlist mode")
+
+    println("ok jukebox_playlists")
+}
+
+fn test_data_driven_dispensers(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let dispenser = with_prop(f, named(f, "dispenser"), "facing", "east")
+    let dropper = with_prop(f, named(f, "dropper"), "facing", "east")
+
+    // 1. transform_block: honeycomb waxing copper_block!
+    check(level.set_block(0, -60, 0, dispenser, UPDATE_ALL), "set dispenser for honeycomb")
+    check(level.set_block(1, -60, 0, named(f, "copper_block"), UPDATE_ALL), "set copper_block")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:honeycomb\",count:2\}"))), "load honeycomb")
+    _ = level.take_heard()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let waxed = state_at(level, f, 1, -60, 0)
+    check(f.is(waxed, f.named_block(String("waxed_copper_block"))!), "dispenser honeycomb waxed copper_block")
+    let h_wax = level.take_heard()
+    check(heard_event(h_wax, 3003), "honeycomb transform_block emitted WAX_ON (3003)")
+    check(heard_sound(h_wax, "item.honeycomb.wax_on"), "honeycomb transform_block played wax_on sound")
+
+    // 2. shoot_projectile: snowball, ice_ball & wind_charge emit direct SoundEvent and NO removed 1002/1004/1051!
+    check(level.set_block(1, -60, 0, f.ids.air_state, UPDATE_ALL), "clear target for projectile")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:snowball\",count:1\}"))), "load snowball")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_snow = level.take_heard()
+    check(heard_sound(h_snow, "block.dispenser.launch"), "snowball dispenser plays block.dispenser.launch SoundEvent")
+    check(not heard_event(h_snow, 1002), "removed levelEvent 1002 not emitted")
+    check(not heard_event(h_snow, 1004), "removed levelEvent 1004 not emitted")
+    check(not heard_event(h_snow, 1051), "removed levelEvent 1051 not emitted")
+    let d_snow = level.take_dropped()
+    check_eq(d_snow.len(), 1usize, "snowball shot emitted")
+
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:ice_ball\",count:1\}"))), "load ice_ball")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_ice = level.take_heard()
+    check(heard_sound(h_ice, "block.dispenser.launch"), "ice_ball dispenser plays block.dispenser.launch")
+    let d_ice = level.take_dropped()
+    check_eq(d_ice.len(), 1usize, "ice_ball shot emitted")
+
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:wind_charge\",count:1\}"))), "load wind_charge")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_wc = level.take_heard()
+    check(heard_sound(h_wc, "entity.wind_charge.throw"), "wind_charge dispenser plays custom entity.wind_charge.throw")
+    let d_wc = level.take_dropped()
+    check_eq(d_wc.len(), 1usize, "wind_charge shot emitted")
+
+    // 3. charge_respawn_anchor: StoppingFailure when already at charges=4 (must NOT drop_item!).
+    let full_anchor = with_prop(f, named(f, "respawn_anchor"), "charges", "4")
+    check(level.set_block(1, -60, 0, full_anchor, UPDATE_ALL), "set full respawn_anchor")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:glowstone\",count:1\}"))), "load glowstone")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_anc = level.take_heard()
+    let d_anc = level.take_dropped()
+    check(heard_event(h_anc, 1001), "full respawn_anchor emits dispenser fail (1001)")
+    check_eq(d_anc.len(), 0usize, "full respawn_anchor StoppingFailure does NOT fall through to drop_item")
+
+    // 4. dropper insert_into_container: full chest -> silent StoppingFailure (no drop, no 1001, no 2000)!
+    check(level.set_block(0, -60, 2, dropper, UPDATE_ALL), "set dropper")
+    check(level.set_block(1, -60, 2, named(f, "chest"), UPDATE_ALL), "set full chest")
+    for slot in 0..27usize {
+        check(level.set_container_slot_at(1, -60, 2, slot, some(stack("\{id:\"minecraft:stone\",count:64\}"))), "fill chest slot")
+    }
+    check(level.set_container_slot_at(0, -60, 2, 0usize, some(stack("\{id:\"minecraft:dirt\",count:1\}"))), "load dropper dirt")
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dropper, 0, -60, 2, true)!
+    let h_drop = level.take_heard()
+    let d_drop = level.take_dropped()
+    check_eq(d_drop.len(), 0usize, "dropper into full chest does not drop item")
+    check(not heard_event(h_drop, 1001), "dropper into full chest emits no fail sound 1001")
+    check(not heard_event(h_drop, 2000), "dropper into full chest emits no smoke 2000")
+
+    // 5. fill_bottle: glass_bottle facing water plays item.bottle.fill!
+    check(level.set_block(1, -60, 0, named(f, "water"), UPDATE_ALL), "set water")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:glass_bottle\",count:1\}"))), "load glass_bottle")
+    _ = level.take_heard()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_bot = level.take_heard()
+    check(heard_sound(h_bot, "item.bottle.fill"), "fill_bottle plays item.bottle.fill")
+
+    // 6. ignite: flint_and_steel facing air above solid ground plays item.flintandsteel.use!
+    check(level.set_block(1, -60, 0, f.ids.air_state, UPDATE_ALL), "clear air for ignite")
+    check(level.set_block(1, -61, 0, named(f, "stone"), UPDATE_ALL), "set stone floor for ignite")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:flint_and_steel\",count:1\}"))), "load flint_and_steel")
+    _ = level.take_heard()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let h_ign = level.take_heard()
+    check(f.is(state_at(level, f, 1, -60, 0), f.named_block(String("fire"))!), "ignite placed fire")
+    check(heard_sound(h_ign, "item.flintandsteel.use"), "ignite plays item.flintandsteel.use")
+
+    println("ok data_driven_dispensers")
+}
+
+fn test_block_sound_sets(loaded: Loaded, f: Facts) {
+    let items = loaded.items.value.copy()
+    let pf = PlaceFacts.with_sound_sets(items)
+    var lf = LivingFacts.new(f)
+    lf.apply_sound_sets(items)
+
+    // dried_ghast has absent place_sound (empty string -> never played).
+    let dg = named(f, "dried_ghast")
+    let (dg_place, _, _) = pf.place_sound(dg)
+    check_eq(dg_place, String(), "dried_ghast place_sound is absent")
+
+    // cactus_flower has absent step_sound and fall_sound.
+    let cf = named(f, "cactus_flower")
+    let (cf_step, _, _) = lf.step_sound(cf)
+    let (cf_fall, _, _) = lf.fall_sound(cf)
+    check_eq(cf_step, String(), "cactus_flower step_sound is absent")
+    check_eq(cf_fall, String(), "cactus_flower fall_sound is absent")
+
+    // fire has inline sound_id break_sound (block.fire.extinguish) in block_sound_set/fire.json.
+    let fire_tag = items.synced_entry_tag("block_sound_set", String("minecraft:fire")) else panic("no block_sound_set/fire")
+    let Tag.Compound(fire_m) = fire_tag else panic("fire sound set not compound")
+    check(fire_m.contains("break_sound"), "fire block_sound_set has break_sound")
+
+    // #minecraft:block_sound_set/sounds_wooden drives AbstractHorse wooden step sound.
+    let planks = named(f, "oak_planks")
+    let stone = named(f, "stone")
+    check(lf.is_wooden_sound(planks), "oak_planks is in #sounds_wooden")
+    check(not lf.is_wooden_sound(stone), "stone is not in #sounds_wooden")
+
+    // New 26.4 ice/soulshale sound sets resolve cleanly.
+    let ic = named(f, "ice_crystal")
+    let (ic_place, _, _) = pf.place_sound(ic)
+    check(not ic_place.is_empty(), "ice_crystal has a place sound")
+
+    println("ok block_sound_sets")
+}
+
+fn test_other_264_diffs(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let items = loaded.items.value.copy()
+    let pf = PlaceFacts.with_sound_sets(items)
+    let rticks = RandomTicks.new(f)!
+
+    // 1. MushroomBlock: survives in bright sky light and on top of cobblestone_wall; spread refuses bright light on grass.
+    let mushroom = named(f, "red_mushroom")
+    let wall = named(f, "cobblestone_wall")
+    check(level.set_block(4, -60, 12, wall, UPDATE_ALL), "set wall under mushroom")
+    check(can_survive(e, level, mushroom, 4, -59, 12)!, "mushroom survives on wall in bright sky light")
+    check(level.set_block(0, -60, 12, mushroom, UPDATE_ALL), "set mushroom in bright light")
+    for _ in 0..80 {
+        level.random_tick(rticks, 0, -60, 12)
+    }
+    var spread_on_grass = false
+    for dx in -4..5 {
+        for dz in -4..5 {
+            if dx == 0 and dz == 0 {
+                continue
+            }
+            if f.is(state_at(level, f, dx, -60, 12 + dz), f.block(mushroom)) {
+                spread_on_grass = true
+            }
+        }
+    }
+    check(not spread_on_grass, "mushroom does not spread onto grass in bright sky light")
+
+    // 2. WallBlock: #minecraft:wall_side_shape_override (honey_block) makes wall sides tall!
+    let honey = named(f, "honey_block")
+    check(level.set_block(8, -60, 12, wall, UPDATE_ALL), "set wall 1")
+    check(level.set_block(9, -60, 12, wall, UPDATE_ALL), "set wall 2")
+    check(level.set_block(8, -59, 12, honey, UPDATE_ALL), "set honey_block above wall")
+    let connected_wall = with_prop(f, wall, "east", "low")
+    let updated_wall = update_shape(e, mut level, connected_wall, 8, -60, 12, UP, honey)!
+    check_eq(f.get_name(updated_wall, "east") ?? String(), String("tall"), "wall under honey_block becomes tall via outline shape")
+
+    // 3. SmallDripleafBlock: bonemeal refused when upper half is missing!
+    let sd_lower = with_prop(f, named(f, "small_dripleaf"), "half", "lower")
+    check(level.set_block(12, -60, 12, sd_lower, UPDATE_ALL), "set lonely lower small_dripleaf")
+    check(f.is_air(state_at(level, f, 12, -59, 12)), "air above small_dripleaf")
+    let meal = grow_crop(e, rticks, mut level, 12, -60, 12)!
+    let refused = match meal { Meal.No => true, _ => false }
+    check(refused, "small_dripleaf with missing upper half refuses bonemeal")
+
+    // 4. BaseFireBlock: will_destroy on fire does NOT emit levelEvent 1009!
+    let fire = named(f, "fire")
+    check(level.set_block(12, -60, 10, fire, UPDATE_ALL), "set fire")
+    _ = level.take_heard()
+    _ = will_destroy_body(e, mut level, fire, 12, -60, 10, EventSource {}, none, false, true)!
+    let h_fire = level.take_heard()
+    check(not heard_event(h_fire, 1009), "BaseFireBlock.playerWillDestroy no longer emits 1009")
+
+    // 5. TntBlock: ignition plays FlintAndSteelItem / FireChargeItem sound!
+    let tnt = named(f, "tnt")
+    check(level.set_block(12, -60, 8, tnt, UPDATE_ALL), "set tnt 1")
+    _ = level.take_heard()
+    var handed = List<Handed>()
+    var kept = AdventureKept {}
+    var missing = List<String>()
+    let u_flint = User { item: String("minecraft:flint_and_steel"), held: some(stack("\{id:\"minecraft:flint_and_steel\",count:1\}")), item_id: 0, hand: 0, offhand: String(), may_build: true, game_master: false, can_eat: false, face: UP, at_y: -59.0, block_item: false, can_place: false }
+    _ = use_item_on(f, pf, items, mut level, tnt, 12, -60, 8, u_flint, mut handed, mut missing, mut kept)!
+    let h_tnt1 = level.take_heard()
+    check(heard_sound(h_tnt1, "item.flintandsteel.use"), "TntBlock flint_and_steel plays flintandsteel.use")
+
+    check(level.set_block(12, -60, 6, tnt, UPDATE_ALL), "set tnt 2")
+    _ = level.take_heard()
+    let u_fc = User { item: String("minecraft:fire_charge"), held: some(stack("\{id:\"minecraft:fire_charge\",count:1\}")), item_id: 0, hand: 0, offhand: String(), may_build: true, game_master: false, can_eat: false, face: UP, at_y: -59.0, block_item: false, can_place: false }
+    _ = use_item_on(f, pf, items, mut level, tnt, 12, -60, 6, u_fc, mut handed, mut missing, mut kept)!
+    let h_tnt2 = level.take_heard()
+    check(heard_sound(h_tnt2, "item.firecharge.use"), "TntBlock fire_charge plays firecharge.use")
+
+    // 6. LeavesBlock: updateShape does NOT schedule tick when distance is unchanged!
+    let leaves = with_prop(f, named(f, "oak_leaves"), "distance", "1")
+    let log = named(f, "oak_log")
+    check(level.set_block(14, -60, 14, log, UPDATE_ALL), "set log")
+    check(level.set_block(15, -60, 14, leaves, UPDATE_ALL), "set leaves distance=1")
+    _ = level.take_block_ticks()
+    _ = update_shape(e, mut level, leaves, 15, -60, 14, WEST, log)!
+    check(not level.has_block_tick(f.block(leaves), 15, -60, 14), "leaves updateShape skips tick when distance unchanged")
+
+    // 7. IceBlock.melt: emits BLOCK_DESTROY even when water_evaporates is true!
+    let sensor = named(f, "sculk_sensor")
+    check(level.set_block(14, -60, 4, sensor, UPDATE_ALL), "set sensor near ice")
+    let ice = named(f, "ice")
+    check(level.set_block(14, -60, 6, ice, UPDATE_ALL), "set ice")
+    check(level.set_block(14, -60, 7, named(f, "glowstone"), UPDATE_ALL), "set glowstone beside ice for light > 11")
+    _ = level.light_of(ChunkPos { x: 0, z: 0 })
+    level.pump()
+    level.place.evaporates = true
+    level.random_tick(rticks, 14, -60, 6)
+    check(f.is_air(state_at(level, f, 14, -60, 6)), "ice melted to air in water_evaporates")
+    let sen_tag = level.block_entity_tag(14, -60, 4) else panic("missing sensor BE")
+    let Tag.Compound(sen_m) = sen_tag else panic("sensor BE not compound")
+    check(sen_m.contains("listener"), "sensor heard BLOCK_DESTROY from IceBlock.melt in water_evaporates")
+    level.place.evaporates = false
+
+    // 8. SculkShrieker blame for ArmorStand & BlockAttachedEntity (Hanging / LeashKnot).
+    let lf = LivingFacts.new(f)
+    let types = DamageTypes.vanilla()
+    let player_uuid = (111i64, 222i64)
+    var stand = ArmorStand.new(lf, 0u32, 10, 10i64, 0.0, 0.0, 0.0)
+    let dmg = Damage.player_attack(types, 99, 0.0, 0.0, 0.0, player_uuid, true)
+    _ = stand.hurt(lf, types, dmg, 100i64, StandHurter(), false)
+    check(stand.living.last_damage != none, "ArmorStand records last_damage on break")
+    var painting = Hanging.frame(11, 11i64, 0, (0, 0, 0), 2)
+    painting.last_damager = some(player_uuid)
+    var knot = LeashKnot.made(12, 12i64, (0, 0, 0))
+    knot.last_damager = some(player_uuid)
+    var elist = Entities.new()
+    elist.add_stand(stand)
+    elist.add_hanging(painting)
+    elist.add_knot(knot)
+    let empty_followers = List<Follower>()
+    let resp = elist.responsible_sources(empty_followers, [player_uuid])
+    check_eq(resp.len(), 3usize, "ArmorStand, Hanging, LeashKnot all report responsible player")
+    for r in resp {
+        check(r.responsible == some(player_uuid), "responsible player UUID matches")
+    }
+    // After removal, gone_sources retains them for in-flight vibrations!
+    elist.remove(10)
+    elist.remove(11)
+    elist.remove(12)
+    let resp_after = elist.responsible_sources(empty_followers, [player_uuid])
+    check_eq(resp_after.len(), 3usize, "gone_sources retains ArmorStand/Hanging/LeashKnot blame")
+
+    // 9. SculkSpreader.can_place_shriekers = false prevents placing shriekers.
+    let catalyst = named(f, "sculk_catalyst")
+    let sculk = named(f, "sculk")
+    check(level.set_block(0, -60, 6, catalyst, UPDATE_ALL), "set catalyst")
+    check(level.set_block(6, -60, 6, sculk, UPDATE_ALL), "set sculk block > 4 away")
+    add_cursors(mut level, 0, -60, 6, (6, -60, 6), 500)
+    for _ in 0..80 {
+        update_cursors_with(f, mut level, 0, -60, 6, false)!
+    }
+    let grown = state_at(level, f, 6, -59, 6)
+    check(not f.is(grown, f.named_block(String("sculk_shrieker"))!), "can_place_shriekers=false never places sculk_shrieker")
+
+    // 10. Safety clamps: Lectern (0 pages), Furnace & Campfire (cookingTotalTime == 0).
+    let lectern = with_prop(f, named(f, "lectern"), "has_book", "true")
+    check(level.set_block(2, -60, 10, lectern, UPDATE_ALL), "set lectern")
+    level.set_block_entity_key(2, -60, 10, "Page", Tag.Int(0))
+    turn_lectern_page(f, mut level, 2, -60, 10, 5)!
+    check_eq(lectern_page(level, 2, -60, 10), 0, "lectern with 0 pages clamps to 0, not -1")
+
+    let furnace = named(f, "furnace")
+    check(level.set_block(3, -60, 10, furnace, UPDATE_ALL), "set furnace")
+    level.set_block_entity_key(3, -60, 10, "cooking_time_spent", Tag.Int(10))
+    level.set_block_entity_key(3, -60, 10, "cooking_total_time", Tag.Int(0))
+    furnace_tick(f, mut level, furnace, 3, -60, 10)!
+    let ftag = level.block_entity_tag(3, -60, 10) else panic("no furnace tag")
+    let Tag.Compound(fm) = ftag else panic("furnace tag not compound")
+    check_eq(fm["cooking_time_spent"].number_int() ?? -1, 0, "furnace cooldown with total=0 clamps to 0")
+
+    let campfire = with_prop(f, named(f, "campfire"), "lit", "false")
+    check(level.set_block(4, -60, 10, campfire, UPDATE_ALL), "set unlit campfire")
+    level.set_block_entity_key(4, -60, 10, "CookingTimes", Tag.IntArray([10, 0, 0, 0]))
+    level.set_block_entity_key(4, -60, 10, "CookingTotalTimes", Tag.IntArray([0, 0, 0, 0]))
+    campfire_tick(f, mut level, campfire, 4, -60, 10, false)!
+    let ctag = level.block_entity_tag(4, -60, 10) else panic("no campfire tag")
+    let Tag.Compound(cm) = ctag else panic("campfire tag not compound")
+    let Tag.IntArray(ctimes) = cm["CookingTimes"] else panic("no CookingTimes")
+    check_eq(ctimes[0], 0, "campfire cooldown with total=0 clamps to 0")
+
+    println("ok other_264_diffs")
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let f = vanilla_facts(loaded.registries)
+    test_brittle_ice(loaded, f)
+    test_icicle_and_ice_crystal(loaded, f)
+    test_jukebox_playlists(loaded, f)
+    test_data_driven_dispensers(loaded, f)
+    test_block_sound_sets(loaded, f)
+    test_other_264_diffs(loaded, f)
+    println("ok")
+}

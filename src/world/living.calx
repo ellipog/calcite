@@ -39,7 +39,9 @@ import std.java.math.{atan2 as java_atan2, cos as java_cos, pow}
 import world.arrow.{ArrowHit, BlockStruck}
 import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id, equip, operation_names, slot_names, unworn}
 import world.event_source.{EventSource}
-import world.block_facts.{fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, state_place_sounds, step_sound_names}
+import registry.components.{ItemCodecs}
+import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, state_place_sounds, step_sound_names}
+import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
@@ -609,6 +611,8 @@ pub enum Shown {
     /// which its level draws for as it takes them, in their turn in its tick (CAL-172).
     EggFall((i32, i32, i32))
     EggStep((i32, i32, i32))
+    /// Brittle ice at a place it stepped on, `BrittleIceBlock.stepOn`.
+    BrittleIce((i32, i32, i32))
     /// A horse's hurting fall passed on to its riders, how far, by what and whether onto a
     /// stalagmite, `propagateFallToPassengers`, which its level deals them after its hurt
     /// (CAL-282).
@@ -1610,6 +1614,8 @@ pub struct LivingFacts {
     /// `getMaxStackSize`, as `Facts.max_stack_size` has them, which a mob's inventory's read
     /// reads as it loads (CAL-1093).
     pub stack_sizes: Map<String, i32> = Map<String, i32>()
+    /// Whether each block sound set index belongs to `#minecraft:block_sound_set/sounds_wooden`.
+    pub wooden_sounds: List<bool> = List<bool>()
 }
 
 /// What a hurt did, as `hurtServer` has it (D416): whether it hurt, its answer; whether it took
@@ -1679,6 +1685,10 @@ impl LivingFacts {
         var falls = List<String>()
         for s in fall_sound_names() {
             falls.push(String(s))
+        }
+        var wooden = List<bool>()
+        for key in block_sound_set_keys() {
+            wooden.push(key == "minecraft:wood" or key == "minecraft:nether_wood" or key == "minecraft:stem" or key == "minecraft:cherry_wood" or key == "minecraft:bamboo_wood")
         }
         return LivingFacts {
             paths: PathStates.new(f),
@@ -1772,6 +1782,32 @@ impl LivingFacts {
             regular_goat_horns: [String("minecraft:ponder_goat_horn"), String("minecraft:sing_goat_horn"), String("minecraft:seek_goat_horn"), String("minecraft:feel_goat_horn")],
             screaming_goat_horns: [String("minecraft:admire_goat_horn"), String("minecraft:call_goat_horn"), String("minecraft:yearn_goat_horn"), String("minecraft:dream_goat_horn")],
             stack_sizes: small_stacks(),
+            wooden_sounds: wooden,
+        }
+    }
+
+    /// Overlays `minecraft:block_sound_set` entries and `#minecraft:block_sound_set/sounds_wooden`
+    /// from the loaded world registries.
+    pub fn apply_sound_sets(mut self, items: ItemCodecs) {
+        let keys = block_sound_set_keys()
+        let wooden_tag = items.synced_tag_names("minecraft:block_sound_set", "minecraft:sounds_wooden")
+        for i in 0..keys.len() {
+            if keys[i].is_empty() {
+                continue
+            }
+            if let Tag.Compound(m) = items.synced_entry_tag("minecraft:block_sound_set", String(keys[i])) ?? Tag.End {
+                if m.contains("volume") {
+                    self.volumes[i] = m["volume"].number_float() ?? self.volumes[i]
+                }
+                if m.contains("pitch") {
+                    self.pitches[i] = m["pitch"].number_float() ?? self.pitches[i]
+                }
+                self.step_names[i] = if m.contains("step_sound") { sound_id_of(m["step_sound"].copy()) } else { String() }
+                self.fall_names[i] = if m.contains("fall_sound") { sound_id_of(m["fall_sound"].copy()) } else { String() }
+            }
+            if not wooden_tag.is_empty() {
+                self.wooden_sounds[i] = wooden_tag.contains(String(keys[i]))
+            }
         }
     }
 
@@ -1962,6 +1998,8 @@ pub struct Living {
     pub dozing: bool = false
     /// The block it last climbed, `lastClimbablePos`.
     pub last_climbable: (i32, i32, i32)? = none
+    // Sound count at the end of `ai_rest`, used when `step_on_block` records `Shown.BrittleIce`.
+    step_heard: usize = 0
     /// Being hurt, as `hurtServer` keeps it (D416): how long it shrugs off what's no worse than
     /// its last hurt, `damageCooldownTime`, and that hurt, `lastHurt`; what last hurt it and the
     /// game time then, `lastDamageSource` and `lastDamageStamp`; the player who last hurt it, by
@@ -3910,6 +3948,7 @@ impl Living {
     /// dying, `LivingEntity.aiStep`, CAL-179, CAL-1497), scales motion by 0.98 before clamping
     /// components below 0.003; all input let go where `immobile`, and whether it may think.
     pub fn ai_start_as(mut self, immobile: bool, can_simulate: bool) -> bool {
+        self.step_heard = 0
         if self.no_jump_delay > 0 {
             self.no_jump_delay -= 1
         }
@@ -3956,6 +3995,7 @@ impl Living {
         if effective {
             self.travel(lf, f, m, t, blocks, fast_lava, mut sounds)
         }
+        self.step_heard = sounds.len()
     }
 
     /// `applyEffectsFromBlocks` as it begins, `stepOn` (D431): where blocks act on it, as they
@@ -4003,7 +4043,33 @@ impl Living {
             // `tryGetPlayer`, as its caller finds them (CAL-503).
             return Stepped.Shrieker((x, y, z))
         }
+        if f.is_a(block, String("BrittleIceBlock")) {
+            let heard = self.step_heard
+            self.show(Shown.BrittleIce((x, y, z)), heard)
+            return Stepped.Nothing
+        }
         return Stepped.Nothing
+    }
+
+    /// Takes any `Shown.BrittleIce` recorded by `step_on_block`, for a player's tick.
+    pub fn take_brittle_ice(mut self) -> (i32, i32, i32)? {
+        var found: (i32, i32, i32)? = none
+        var kept = List<Shown>()
+        var kept_after = List<usize>()
+        for k in 0..self.shown.len() {
+            match self.shown[k] {
+                Shown.BrittleIce(at) => found = some(at),
+                _ => {
+                    kept.push(self.shown[k].copy())
+                    kept_after.push(self.shown_after[k])
+                },
+            }
+        }
+        if found != none {
+            self.shown = kept
+            self.shown_after = kept_after
+        }
+        return found
     }
 
     /// `aiStep`'s freezing, after what blocks do to it (D434, D698): its frozen ticks thawing 2 a
@@ -5048,7 +5114,9 @@ impl Living {
             self.show(Shown.Event(54i8), sounds.len())
             if self.fall_damage(lf, f, blocks, fell, 0.2f32, false, mut sounds) {
                 let (name, volume, pitch) = lf.fall_sound(state)
-                self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+                if not name.is_empty() {
+                    self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+                }
             }
         } else if f.is_a(block, String("SlimeBlock")) {
             _ = self.fall_damage(lf, f, blocks, fell, 0.0f32, false, mut sounds)
@@ -5057,7 +5125,7 @@ impl Living {
                 let sound = if fell < 7.0 { self.small_fall.copy() } else { self.big_fall.copy() }
                 self.play(mut sounds, sound, 1.0f32, 1.0f32)
             }
-        } else if f.is_a(block, String("PointedDripstoneBlock")) and (f.get_name(state, String("vertical_direction")) ?? String()) == String("up") and (f.get_name(state, String("thickness")) ?? String()) == String("tip") {
+        } else if (f.is_a(block, String("PointedDripstoneBlock")) or f.is_a(block, String("IcicleBlock"))) and (f.get_name(state, String("vertical_direction")) ?? String()) == String("up") and (f.get_name(state, String("thickness")) ?? String()) == String("tip") {
             _ = self.fall_damage(lf, f, blocks, fell + 2.5, 2.0f32, true, mut sounds)
         } else {
             if f.is_a(block, String("FarmlandBlock")) {
@@ -5116,7 +5184,9 @@ impl Living {
         let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
-            self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            if not name.is_empty() {
+                self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            }
         }
         self.fall_hurt = some(FallHurt { stalagmite: stalagmite, amount: f32.nearest(f64(damage)), fell: fell, heard: sounds.len(), shown: self.shown.len() })
         return true
@@ -5148,7 +5218,9 @@ impl Living {
         let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
-            self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            if not name.is_empty() {
+                self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            }
         }
         return true
     }
@@ -5185,7 +5257,9 @@ impl Living {
         let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
-            self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            if not name.is_empty() {
+                self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+            }
         }
         return true
     }
@@ -5329,7 +5403,7 @@ impl Living {
                             sounding = above
                         }
                     }
-                    let (name, volume, pitch) = lf.step_sound(sounding)
+                    let (_, volume, pitch) = lf.step_sound(sounding)
                     if self.gallops and not self.body.passengers.is_empty() {
                         // Ridden, and one that gallops, `isVehicle() && canGallop` (D710).
                         self.gallop += 1
@@ -5346,7 +5420,7 @@ impl Living {
                         }
                     } else {
                         let mine = self.own_step.copy() ?? String()
-                        let stepped = if wood_step(name) { String("entity.horse.step_wood") } else { mine }
+                        let stepped = if lf.is_wooden_sound(sounding) { String("entity.horse.step_wood") } else { mine }
                         self.play(mut sounds, stepped, volume * 0.15f32, pitch)
                     }
                 }
@@ -5364,7 +5438,9 @@ impl Living {
                 self.play(mut sounds, sound, self.own_step_volume, 1.0f32)
             } else {
                 let (name, volume, pitch) = lf.step_sound(state)
-                self.play(mut sounds, name, volume * 0.15f32, pitch)
+                if not name.is_empty() {
+                    self.play(mut sounds, name, volume * 0.15f32, pitch)
+                }
             }
             if f.in_set(state, lf.crystal) and self.body.tick_count >= self.chimed_at + 20 {
                 self.chime = self.chime * f32.nearest(pow(0.997, f64(self.body.tick_count - self.chimed_at)))
@@ -5396,7 +5472,9 @@ impl Living {
         let combined = f.in_set(above, lf.combination_step)
         let primary = if combined or f.in_set(above, lf.inside_step) { above } else { state }
         let (name, volume, pitch) = lf.step_sound(primary)
-        self.play(mut sounds, name, volume * 0.15f32, pitch)
+        if not name.is_empty() {
+            self.play(mut sounds, name, volume * 0.15f32, pitch)
+        }
         if combined {
             self.muffled_step(lf, state, mut sounds)
         }
@@ -5405,7 +5483,9 @@ impl Living {
     // `playMuffledStepSound`: the step of `state`, a third as loud as a step and 0.8 as high.
     fn muffled_step(self, lf: LivingFacts, state: u32, sounds: mut List<EntitySound>) {
         let (name, volume, pitch) = lf.step_sound(state)
-        self.play(mut sounds, name, volume * 0.05f32, pitch * 0.8f32)
+        if not name.is_empty() {
+            self.play(mut sounds, name, volume * 0.05f32, pitch * 0.8f32)
+        }
     }
 
     /// The end of `LivingEntity.tick`, after its head's turned: each old turn kept within half a
@@ -5745,8 +5825,8 @@ impl Living {
 }
 
 impl LivingFacts {
-    // The state's sound type's step sound, with its volume and pitch.
-    fn step_sound(self, state: u32) -> (String, f32, f32) {
+    /// The state's sound type's step sound, with its volume and pitch.
+    pub fn step_sound(self, state: u32) -> (String, f32, f32) {
         let at = usize(self.state_sounds[usize(state)])
         return (self.step_names[at].copy(), self.volumes[at], self.pitches[at])
     }
@@ -5755,6 +5835,12 @@ impl LivingFacts {
     pub fn fall_sound(self, state: u32) -> (String, f32, f32) {
         let at = usize(self.state_sounds[usize(state)])
         return (self.fall_names[at].copy(), self.volumes[at], self.pitches[at])
+    }
+
+    /// Whether `state`'s block sound set belongs to `#minecraft:block_sound_set/sounds_wooden`.
+    pub fn is_wooden_sound(self, state: u32) -> bool {
+        let at = usize(self.state_sounds[usize(state)])
+        return at < self.wooden_sounds.len() and self.wooden_sounds[at]
     }
 }
 
@@ -6032,6 +6118,8 @@ impl ArmorStand {
             return StandHurt()
         }
         if types.is(d.kind, BYPASSES_INVULNERABILITY) {
+            self.living.last_damage = some(d)
+            self.living.last_damage_stamp = now
             self.living.body.removed = true
             return StandHurt { killed: true }
         }
@@ -6039,16 +6127,19 @@ impl ArmorStand {
             return StandHurt()
         }
         if types.is(d.kind, IS_EXPLOSION) {
+            self.living.last_damage_stamp = now
             return StandHurt { broken: some(self.broken(d, false, true, false)) }
         }
         if types.is(d.kind, IGNITES_ARMOR_STANDS) {
             if self.living.on_fire() {
+                self.living.last_damage_stamp = now
                 return self.worn_down(lf, d, 0.15f32)
             }
             self.living.ignite_for_ticks(100)
             return StandHurt()
         }
         if types.is(d.kind, BURNS_ARMOR_STANDS) and self.living.health() > 0.5f32 {
+            self.living.last_damage_stamp = now
             return self.worn_down(lf, d, 4.0f32)
         }
         let breaks = types.is(d.kind, CAN_BREAK_ARMOR_STAND)
@@ -6057,12 +6148,14 @@ impl ArmorStand {
             return StandHurt()
         }
         if d.creative {
+            self.living.last_damage_stamp = now
             return StandHurt { hurt: true, broken: some(self.broken(d, false, false, true)) }
         }
         if now - self.last_hit > 5i64 and not kills {
             self.last_hit = now
             return StandHurt { hurt: true, hit: true }
         }
+        self.living.last_damage_stamp = now
         return StandHurt { hurt: true, broken: some(self.broken(d, true, true, true)) }
     }
 
@@ -6090,6 +6183,7 @@ impl ArmorStand {
                 worn.push(self.living.equipment[slot].take())
             }
         }
+        self.living.last_damage = some(d)
         self.living.body.removed = true
         let name: Tag? = if self.living.body.extras.contains("CustomName") { some(self.living.body.extras["CustomName"].copy()) } else { none }
         let b = self.living.body.copy()
@@ -6138,6 +6232,9 @@ impl ArmorStand {
         // Living, as a catalyst asks of its death (CAL-1017).
         var me = self.living.body.event_source(none)
         me.living = true
+        if let dmg = self.living.last_damage {
+            me.responsible = dmg.player
+        }
         if let b = h.broken {
             self.living.show(Shown.StandBroken(b.copy()), heard)
         }
@@ -6990,11 +7087,6 @@ fn read_poses(t: Tag) -> List<(f32, f32, f32)>? {
     return some(out)
 }
 
-// `AbstractHorse.isWoodSoundType`, by the step sound of the block's sound type: wood's, the
-// Nether's woods', stems', cherry wood's and bamboo wood's.
-fn wood_step(name: String) -> bool {
-    return name == "block.wood.step" or name == "block.nether_wood.step" or name == "block.stem.step" or name == "block.cherry_wood.step" or name == "block.bamboo_wood.step"
-}
 
 /// `CombatRules.getDamageAfterMagicAbsorb`: `damage` less a twenty-fifth of it for each point of
 /// `protection`, from 0 to 20 (D439).

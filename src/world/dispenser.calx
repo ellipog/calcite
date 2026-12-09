@@ -1,55 +1,55 @@
-/// Dispensers and droppers dispensing, `DispenserBlock.dispenseFrom` and `DropperBlock`'s, with
-/// `DefaultDispenseItemBehavior` (CAL-378) and each item's behavior of its own,
-/// `DispenseItemBehavior.bootStrap`'s.
+/// Dispensers and droppers dispensing, `DispenserBlock.dispenseFrom` and `DropperBlock`'s, using
+/// data-driven `minecraft:dispense_behavior` lists (26.4).
 module world.dispenser
 
+import math.mth.{wrap_degrees}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
-import world.block_level.{BlockLevel, update_output_signal}
-import world.containers.{items_at}
-import world.copper.{waxed_state}
-import world.digging.{java_int, with_damage}
-import world.loot.{item_filtered_value}
-import world.golem_building.{can_spawn_golem, can_spawn_wither, check_wither_spawn}
-import world.hopper_reach.{shearables_in, wearers_in}
-import world.attributes.{slot_names}
-import world.collision.{Aabb}
+import world.attributes.{broken, slot_names}
 import world.block_entity_ticks.{BEE_RELEASED, empty_hive}
+import world.block_facts.{place_sound_names, place_sound_pitches, place_sound_volumes, state_place_sounds}
+import world.block_level.{BlockLevel, update_output_signal}
+import world.block_updates.{fire_state}
+import world.block_use.{item_stack, water_bottle, water_potion}
+import world.boat.{is_boat_kind}
+import world.body.{NEUTRAL_SOURCE}
+import world.bucket.{Poured, empty_contents, pickup_block}
+import world.collision.{Aabb}
+import world.containers.{items_at}
+import world.digging.{java_int, with_damage}
 import world.drops.{DropLevel, interaction_drops, pop_resource}
 import world.event_source.{EventSource}
 import world.game_events.{post}
-import math.mth.{wrap_degrees}
-import world.attributes.{broken}
-import world.boat.{is_boat_kind}
-import world.minecart.{is_minecart_kind}
-import world.rails.{is_rail, rail_shape}
-import world.block_updates.{fire_state}
-import world.block_use.{item_stack, water_bottle, water_potion}
-import world.placing.{component_of, direction_segment, stack_item}
-import world.bucket.{Poured, empty_contents, pickup_block}
-import world.body.{NEUTRAL_SOURCE}
+import world.golem_building.{can_spawn_golem, can_spawn_wither, check_wither_spawn}
+import world.hopper_reach.{shearables_in, wearers_in}
 import world.level_writer.{UPDATE_LIMIT}
+import world.loot.{item_filtered_value}
 import world.menu.{count_of, same_components, with_count}
+import world.minecart.{is_minecart_kind}
+import world.placing.{component_of, direction_segment, sound_id_of, stack_item}
+import world.rails.{is_rail, rail_shape}
 import worldgen.access.{BlockAccess}
-import world.block_facts.{place_sound_names, place_sound_pitches, place_sound_volumes, state_place_sounds}
 import worldgen.facts.{DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST, direction_name, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{find_any_shape}
 import worldgen.survive.{Env, can_survive}
 
-/// `levelEvent`'s types: a dispenser's click as it dispenses, and its smoke out of its front.
+/// `levelEvent`'s types: a dispenser's click as it dispenses, failure, and its smoke out of its front.
 pub const DISPENSER_DISPENSE: i32 = 1000
 pub const DISPENSER_SMOKE: i32 = 2000
 pub const DISPENSER_FAIL: i32 = 1001
-pub const DISPENSER_LAUNCH: i32 = 1002
 
-/// `dispenseFrom` of the dispenser or dropper, `dropper`, `state` at x, y, z: its loot to come
-/// made, then a slot drawn from the level's random, `getRandomSlot`, each slot that holds
-/// something replacing the one drawn so far at 1 in as many as there have been; none fails, with
-/// its event. A dropper puts one of the slot's into the container in front, `addItem` through the
-/// side facing it, or, with none there, dispenses it as a dispenser dispenses an item with no
-/// behavior of its own. A dispenser dispenses the slot's by its item's behavior. What's left is
-/// set in the slot, `setItem`, the comparators by it told.
+// `DispenseBehavior.DispenseResult`: Success stops and plays success sound; StoppingFailure stops
+// and plays failure sound; Failure continues to the next behavior in the list.
+enum DispenseResult {
+    Success(Tag?)
+    StoppingFailure
+    Failure
+}
+
+/// `dispenseFrom` of the dispenser or dropper, `dropper`, `state` at x, y, z: unpacks container
+/// loot, picks a random non-empty slot, resolves its `minecraft:dispense_behavior` list (or
+/// `minecraft:dropper` for a dropper), and executes behaviors in order until one stops.
 pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, dropper: bool) ! Thrown {
     let Env { facts: f, .. } = e
     try level.unpack_container_loot(f, x, y, z)
@@ -66,263 +66,15 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     }
     let at = slot else {
         level.level_event(DISPENSER_FAIL, x, y, z, 0)
-        // A dispenser's `BLOCK_ACTIVATE`, of its own state, made by no one (CAL-654); a
-        // dropper's none, as `DropperBlock.dispenseFrom` posts none (CAL-495).
         if not dropper {
             try post(f, mut level, String("minecraft:block_activate"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
         }
         return
     }
-    // Its predicates its own first, as its block entity decoded them, which what it dispenses
-    // shares, split off it (CAL-764).
     let stack = level.adventure_marked(slots[at].copy()) ?? Tag.End
     let front = facing(f, state)
-    var left: Tag? = none
-    if dropper {
-        let one = with_count(stack, 1) ?? stack.copy()
-        let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one)
-        if there {
-            left = if rest == none { with_count(stack, count_of(some(stack.copy())) - 1) } else { some(stack.copy()) }
-        } else {
-            left = dispense_default(mut level, x, y, z, front, stack)
-        }
-    } else {
-        let id = item_id(stack)
-        let (shot, power, uncertainty) = shot_of(id.copy())
-        if id == "minecraft:fire_charge" or id == "minecraft:wind_charge" {
-            // `FireChargeItem`'s and `WindChargeItem`'s `ProjectileDispenseBehavior`: the way it
-            // goes, each of its facing's steps drawn about, a triangle of 0.11485, `asProjectile`;
-            // a small fireball that way, holding one of it, or a wind charge, from a whole block in
-            // front of the middle, shot along the facing at 1, 6.6666665 off; one used; event 1018
-            // or 1051, and the smoke.
-            let ax = level.triangle(f64(step_x(front)), 0.11485000000000001)
-            let ay = level.triangle(f64(step_y(front)), 0.11485000000000001)
-            let az = level.triangle(f64(step_z(front)), 0.11485000000000001)
-            let sx = f64(x) + 0.5 + f64(step_x(front))
-            let sy = f64(y) + 0.5 + f64(step_y(front))
-            let sz = f64(z) + 0.5 + f64(step_z(front))
-            level.add_aimed_shot(stack.copy(), sx, sy, sz, step_x(front), step_y(front), step_z(front), 1.0f32, 6.6666665f32, (ax, ay, az))
-            level.level_event(if id == "minecraft:fire_charge" { 1018 } else { 1051 }, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-        } else if id == "minecraft:firework_rocket" {
-            // `FireworkRocketItem`'s `ProjectileDispenseBehavior` (CAL-465): a rocket of one of it,
-            // shot at an angle, from just outside the block, `getEntityJustOutsideOfBlockPos`,
-            // shot along its facing at 0.5, 1 off; one used; event 1004, and the smoke.
-            let out = 0.5000099999997474
-            let sx = f64(x) + 0.5 + f64(step_x(front)) * out
-            let sy = f64(y) + 0.5 + f64(step_y(front)) * out
-            let sz = f64(z) + 0.5 + f64(step_z(front)) * out
-            level.add_shot(stack.copy(), sx, sy, sz, step_x(front), step_y(front), step_z(front), 0.5f32, 1.0f32)
-            level.level_event(1004, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-        } else if shot {
-            // `ProjectileDispenseBehavior`: its projectile from 0.7 in front of its middle and a
-            // tenth up, shot along its facing; one used; the launch's event, and its smoke.
-            let sx = f64(x) + 0.5 + f64(step_x(front)) * 0.7
-            let sy = f64(y) + 0.5 + (f64(step_y(front)) * 0.7 + 0.1)
-            let sz = f64(z) + 0.5 + f64(step_z(front)) * 0.7
-            level.add_shot(stack.copy(), sx, sy, sz, step_x(front), step_y(front), step_z(front), power, uncertainty)
-            level.level_event(DISPENSER_LAUNCH, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-        } else if id == "minecraft:tnt" {
-            // TNT's, an `OptionalDispenseItemBehavior`: with the game rule `tnt_explodes` on,
-            // primed in front, as `new PrimedTnt` makes it, with its sound and `ENTITY_PLACE` there
-            // (CAL-654), `dispense_tnt`, one used, and it succeeded; else it failed; a sulfur cube
-            // in front swallows it first, `SulfurCubeBlockDispenseItemBehavior` (CAL-402), which
-            // says nothing of how it did. Its event as the behavior last said, which is the
-            // server's, `isSuccess` (CAL-1087), and its smoke.
-            var said = level.dispense_success()
-            if level.tnt_rule() and swallow_into(mut level, x + step_x(front), y + step_y(front), z + step_z(front), stack.copy()) {
-                // A sulfur cube in front swallows it first (CAL-402).
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-            } else if level.tnt_rule() {
-                // Primed in front, its sound, then its `ENTITY_PLACE` there (CAL-654).
-                level.dispense_tnt(x + step_x(front), y + step_y(front), z + step_z(front))
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                said.tnt = true
-            } else {
-                left = some(stack.copy())
-                said.tnt = false
-            }
-            level.set_dispense_success(said)
-            level.level_event(if said.tnt { DISPENSER_DISPENSE } else { DISPENSER_FAIL }, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if id == "minecraft:glass_bottle" {
-            left = try fill_bottle(f, mut level, x, y, z, front, stack, mut slots, at)
-        } else if id == "minecraft:water_bucket" or id == "minecraft:lava_bucket" {
-            left = try empty_bucket(e, mut level, x, y, z, front, stack, id == "minecraft:lava_bucket", mut slots, at)
-        } else if id == "minecraft:sulfur_cube_bucket" {
-            // A sulfur cube bucket's, of no fluid (CAL-402): `MobBucketItem.emptyContents`, its
-            // empty sound from the block's middle in front among the neutral sounds, the cube let
-            // out there, and the bucket left. Its click and smoke.
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            level.play_sound_in(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("item.bucket.empty_sulfur_cube"), NEUTRAL_SOURCE, 1.0f32, 1.0f32)
-            level.add_bucketed(String("minecraft:sulfur_cube"), stack.copy(), tx, ty, tz)
-            try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
-            left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-            level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if let fish = bucket_fish(id.copy()) {
-            left = try empty_fish_bucket(e, mut level, x, y, z, front, stack, fish, mut slots, at)
-        } else if id == "minecraft:powder_snow_bucket" {
-            left = try empty_powder_snow(f, mut level, x, y, z, front, stack, mut slots, at)
-        } else if id == "minecraft:bucket" {
-            left = try fill_bucket(e, mut level, x, y, z, front, stack, mut slots, at)
-        } else if id == "minecraft:carved_pumpkin" {
-            // Its behavior, an `OptionalDispenseItemBehavior`: in front, in air where a golem's
-            // base is found, `canSpawnGolem`, a carved pumpkin, flags 3, which builds it, and one
-            // used; else equipment's, `dispenseEquipment`, which, with nothing living there to
-            // wear it, fails. Its click or its failure's, and its smoke.
-            let tx = x + step_x(front)
-            let ty = y + step_y(front)
-            let tz = z + step_z(front)
-            if f.is_air(try level.state(f, tx, ty, tz)) and try can_spawn_golem(f, level, tx, ty, tz) {
-                let pumpkin = try f.named_block(String("carved_pumpkin"))
-                _ = level.set_block_limited(tx, ty, tz, f.default_state(pumpkin), 3, UPDATE_LIMIT)
-                try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            } else if equip_in_front(mut level, tx, ty, tz, stack) {
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            } else {
-                left = some(stack.copy())
-                level.level_event(DISPENSER_FAIL, x, y, z, 0)
-            }
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if id == "minecraft:bone_meal" {
-            // Its behavior, an `OptionalDispenseItemBehavior`: the block in front grown,
-            // `growCrop`, or else seagrass and coral grown in water there, `growWaterPlant`, one
-            // used, with its particles there, level event 1505 with 15; else it fails. Its click
-            // or its failure's, and its smoke.
-            let tx = x + step_x(front)
-            let ty = y + step_y(front)
-            let tz = z + step_z(front)
-            if try level.bone_meal(e, tx, ty, tz) {
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(1505, tx, ty, tz, 15)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            } else {
-                left = some(stack.copy())
-                level.level_event(DISPENSER_FAIL, x, y, z, 0)
-            }
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if id == "minecraft:honeycomb" {
-            // Its behavior, an `OptionalDispenseItemBehavior`: copper in front waxed, flags 3,
-            // `getWaxed`, with level event 3003 and `item.honeycomb.wax_on` from the block's
-            // middle, and one used; else one thrown. Its click, and its smoke.
-            let tx = x + step_x(front)
-            let ty = y + step_y(front)
-            let tz = z + step_z(front)
-            if let waxed = waxed_state(f, try level.state(f, tx, ty, tz)) {
-                _ = level.set_block_limited(tx, ty, tz, waxed, 3, UPDATE_LIMIT)
-                level.level_event(3003, tx, ty, tz, 0)
-                level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("item.honeycomb.wax_on"), 1.0f32, 1.0f32)
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-            } else {
-                left = throw_one(mut level, x, y, z, front, stack)
-            }
-            level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if id == "minecraft:potion" {
-            left = try pour_water(f, mut level, x, y, z, front, stack, mut slots, at)
-        } else if id == "minecraft:wither_skeleton_skull" {
-            // Its behavior, an `OptionalDispenseItemBehavior`: in air in front where the wither's
-            // base is found, `canSpawnMob`, a skull set, turned the way the dispenser faces,
-            // `RotationSegment.convertToSegment`, 0 where it faces up or down (CAL-1087), with
-            // flags 3, the wither built of it, `checkSpawn` (CAL-401), and one used; else
-            // equipment's, `dispenseEquipment`. Its click or its failure's, and its smoke.
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            if f.is_air(try level.state(f, tx, ty, tz)) and try can_spawn_wither(f, level, tx, ty, tz, level.min_y()) {
-                let skull = try f.named_block(String("wither_skeleton_skull"))
-                let turned = try f.with_int(f.default_state(skull), "rotation", direction_segment(front))
-                _ = level.set_block_limited(tx, ty, tz, turned, 3, UPDATE_LIMIT)
-                try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
-                let bottom = level.min_y()
-                try check_wither_spawn(f, mut level, tx, ty, tz, bottom)
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            } else if equip_in_front(mut level, tx, ty, tz, stack) {
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            } else {
-                left = some(stack.copy())
-                level.level_event(DISPENSER_FAIL, x, y, z, 0)
-            }
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if id.ends_with("shulker_box") and f.block_named(id.copy()) != none {
-            left = try place_shulker_box(e, mut level, x, y, z, front, stack, id.copy())
-        } else if id == "minecraft:chest" {
-            left = chest_onto(mut level, x, y, z, front, stack)
-        } else if id == "minecraft:brush" {
-            left = brush(e.facts, mut level, x, y, z, front, stack)
-        } else if id == "minecraft:shears" {
-            left = try shear(f, mut level, x, y, z, front, stack)
-        } else if id == "minecraft:flint_and_steel" {
-            left = try strike(e, mut level, x, y, z, front, stack)
-        } else if id == "minecraft:glowstone" {
-            left = try charge_anchor(f, mut level, x, y, z, front, stack)
-        } else if id == "minecraft:armor_stand" {
-            // Its behavior, a `DefaultDispenseItemBehavior`: an armor stand at the bottom middle of
-            // the block in front, `EntityType.spawn`, turned as the level draws, then the
-            // facing's way, named as the stack is, and one used. Its click and smoke.
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            let snapped = wrap_degrees(level.next_float() * 360.0f32)
-            level.add_vehicle(id.copy(), with_count(stack, 1) ?? stack.copy(), f64(tx) + 0.5, f64(ty), f64(tz) + 0.5, y_rot_of(front), snapped)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-            level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else if is_boat_kind(id.copy()) {
-            left = try dispense_boat(f, mut level, x, y, z, front, stack, id.copy())
-        } else if is_minecart_kind(id.copy()) {
-            left = try dispense_cart(f, mut level, x, y, z, front, stack, id.copy())
-        } else if equippable(level, stack) {
-            // `EquipmentDispenseItemBehavior`, what has an equippable and no behavior of its own
-            // gets: put on the first living entity in front that may wear it, `dispenseEquipment`,
-            // one used, its click and smoke; else thrown, as `DefaultDispenseItemBehavior` throws it.
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            if equip_in_front(mut level, tx, ty, tz, stack) {
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-                level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            } else {
-                left = dispense_default(mut level, x, y, z, front, stack)
-            }
-        } else if level.swallowable(id.copy()) {
-            // `SulfurCubeBlockDispenseItemBehavior`, what sulfur cubes swallow and has no behavior
-            // of its own gets (CAL-402): swallowed by the first in front that takes it, one used,
-            // its click and smoke; else thrown, as `DefaultDispenseItemBehavior` throws it.
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            if swallow_into(mut level, tx, ty, tz, stack.copy()) {
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-                level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-                level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            } else {
-                left = dispense_default(mut level, x, y, z, front, stack)
-            }
-        } else if let kind = egg_kind(level, stack, id.copy()) {
-            // `SpawnEggItemBehavior`: its mob spawned in front, `EntityType.spawn`, moved down
-            // unless the dispenser faces up, one used, and its `ENTITY_PLACE` at the dispenser
-            // (CAL-654); its click and smoke. In peaceful a type kept from it isn't made, `create`
-            // null, and the egg's kept with no `ENTITY_PLACE` (CAL-495), as a player's never is,
-            // `createNothing` (CAL-528).
-            if kind == "minecraft:player" or (level.difficulty() == 0 and not_in_peaceful(kind.copy())) {
-                left = some(stack.copy())
-            } else {
-                let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-                level.add_egg(kind, stack.copy(), tx, ty, tz, front != UP)
-                try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
-                left = with_count(stack, count_of(some(stack.copy())) - 1)
-            }
-            level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        } else {
-            left = dispense_default(mut level, x, y, z, front, stack)
-        }
-    }
+    let behaviors = resolve_behaviors(level, stack, dropper)
+    let left = try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at)
     slots[at] = left
     var items = List<Tag>()
     for i in 0usize..9 {
@@ -340,38 +92,551 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     try update_output_signal(f, mut level, f.block(state), x, y, z)
 }
 
-// A bucket of water's or lava's behavior, a `DefaultDispenseItemBehavior`, of `stack` by the
-// dispenser at x, y, z facing `front`, its slots `slots`, `stack` in slot `at`: emptied in front
-// by no one, `emptyContents`, its empty sound heard from the block's middle by all, the bucket
-// left, `consumeWithRemainder`; else thrown as `DefaultDispenseItemBehavior.dispense` throws it,
-// with its click and smoke. Then its click and smoke.
-fn empty_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, lava: bool, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
-    let tx = x + step_x(front)
-    let ty = y + step_y(front)
-    let tz = z + step_z(front)
-    var left: Tag? = none
-    match try empty_contents(e, mut level, lava, -1, false, false, tx, ty, tz, none) {
-        Poured.No => {
-            left = dispense_default(mut level, x, y, z, front, stack)
-        },
-        Poured.At((sx, sy, sz)) => {
-            let sound = if lava { "item.bucket.empty_lava" } else { "item.bucket.empty" }
-            level.play_sound_at(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(sound), 1.0f32, 1.0f32)
-            let Env { facts: f, .. } = e
-            try dispensed_event(f, mut level, "minecraft:fluid_place", sx, sy, sz)
-            left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-        },
-        Poured.Hissed => {
-            left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-        },
+// Resolves the list of `DispenseBehavior` NBT compounds for `stack` (or `minecraft:dropper` when
+// `dropper` is true). Reads `minecraft:dispense_behavior` from the stack's components and the
+// loaded `minecraft:dispense_behavior` synced registry; falls back to vanilla defaults when a
+// minimal test runs without registries.
+fn resolve_behaviors<L: BlockLevel + DropLevel>(level: L, stack: Tag, dropper: bool) -> List<Tag> {
+    if let shared = level.world_loot() {
+        if dropper {
+            if let Tag.List(list) = shared.value.items.synced_entry_tag("minecraft:dispense_behavior", String("minecraft:dropper")) ?? Tag.End {
+                return list.copy()
+            }
+            return [behavior_tag("minecraft:insert_into_container"), behavior_tag("minecraft:drop_item")]
+        }
+        let comp = shared.value.items.component(stack.copy(), String("minecraft:dispense_behavior"))
+        if let c = comp {
+            if let Tag.Str(ref_id) = c {
+                if let Tag.List(list) = shared.value.items.synced_entry_tag("minecraft:dispense_behavior", ref_id.copy()) ?? Tag.End {
+                    return list.copy()
+                }
+            } else if let Tag.List(list) = c {
+                return list.copy()
+            }
+        }
+        return List<Tag>()
     }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    return fallback_behaviors(stack, dropper)
 }
 
-// The fish a fish bucket `id` holds, `MobBucketItem`'s type, a tadpole's and an axolotl's among them
-// (CAL-207); none for any other.
+fn behavior_tag(kind: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("type"), Tag.Str(String(kind)))
+    return Tag.Compound(m)
+}
+
+fn shoot_tag(ox: f64, oy: f64, oz: f64, scale: f64, uncertainty: f32, power: f32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("type"), Tag.Str(String("minecraft:shoot_projectile")))
+    m.insert(String("offset"), Tag.List([Tag.Double(ox), Tag.Double(oy), Tag.Double(oz)]))
+    m.insert(String("scale"), Tag.Double(scale))
+    m.insert(String("uncertainty"), Tag.Float(uncertainty))
+    m.insert(String("power"), Tag.Float(power))
+    return Tag.Compound(m)
+}
+
+fn transform_tag(transformer_id: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("type"), Tag.Str(String("minecraft:transform_block")))
+    m.insert(String("transformer"), Tag.Str(String(transformer_id)))
+    return Tag.Compound(m)
+}
+
+// Fallback when running unit tests without loaded registries.
+fn fallback_behaviors(stack: Tag, dropper: bool) -> List<Tag> {
+    if dropper {
+        return [behavior_tag("minecraft:insert_into_container"), behavior_tag("minecraft:drop_item")]
+    }
+    let id = item_id(stack)
+    if id == "minecraft:armor_stand" {
+        return [behavior_tag("minecraft:place_armor_stand")]
+    }
+    if is_boat_kind(id.copy()) {
+        return [behavior_tag("minecraft:place_boat"), behavior_tag("minecraft:drop_item")]
+    }
+    if is_minecart_kind(id.copy()) {
+        return [behavior_tag("minecraft:place_minecart"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:bone_meal" {
+        return [behavior_tag("minecraft:grow_plant")]
+    }
+    if id == "minecraft:brush" {
+        return [behavior_tag("minecraft:brush_armadillo")]
+    }
+    if id == "minecraft:carved_pumpkin" {
+        return [behavior_tag("minecraft:spawn_golem_from_carved_pumpkin"), behavior_tag("minecraft:equip_sulfur_cube"), behavior_tag("minecraft:equip")]
+    }
+    if id == "minecraft:chest" {
+        return [behavior_tag("minecraft:equip_chest"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:bucket" {
+        return [behavior_tag("minecraft:fill_bucket"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:water_bucket" or id == "minecraft:lava_bucket" or id == "minecraft:powder_snow_bucket" or id == "minecraft:sulfur_cube_bucket" or bucket_fish(id.copy()) != none {
+        return [behavior_tag("minecraft:empty_bucket"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:flint_and_steel" {
+        return [behavior_tag("minecraft:ignite")]
+    }
+    if id == "minecraft:glass_bottle" {
+        return [behavior_tag("minecraft:fill_bottle"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:glowstone" {
+        return [behavior_tag("minecraft:charge_respawn_anchor"), behavior_tag("minecraft:equip_sulfur_cube"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:honeycomb" {
+        return [transform_tag("minecraft:honeycomb"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:potion" {
+        return [behavior_tag("minecraft:convert_to_mud"), behavior_tag("minecraft:drop_item")]
+    }
+    if id == "minecraft:shears" {
+        return [behavior_tag("minecraft:shear")]
+    }
+    if id.ends_with("shulker_box") {
+        return [behavior_tag("minecraft:place_block")]
+    }
+    if id.ends_with("_spawn_egg") {
+        return [behavior_tag("minecraft:spawn_mob")]
+    }
+    if id == "minecraft:tnt" {
+        return [behavior_tag("minecraft:equip_sulfur_cube"), behavior_tag("minecraft:spawn_tnt")]
+    }
+    if id == "minecraft:wither_skeleton_skull" {
+        return [behavior_tag("minecraft:spawn_wither_from_wither_skeleton_skull"), behavior_tag("minecraft:equip")]
+    }
+    if id == "minecraft:fire_charge" {
+        return [shoot_tag(0.0, 0.0, 0.0, 1.0, 6.6666665f32, 1.0f32)]
+    }
+    if id == "minecraft:wind_charge" {
+        return [shoot_tag(0.0, 0.0, 0.0, 1.0, 6.6666665f32, 1.0f32)]
+    }
+    if id == "minecraft:firework_rocket" {
+        return [shoot_tag(0.0, 0.0, 0.0, 0.5000099999997474, 1.0f32, 0.5f32)]
+    }
+    let (shot, power, uncertainty) = shot_of(id.copy())
+    if shot {
+        return [shoot_tag(0.0, 0.1, 0.0, 0.7, uncertainty, power)]
+    }
+    return [behavior_tag("minecraft:equip_sulfur_cube"), behavior_tag("minecraft:drop_item")]
+}
+
+// `DispenseBehavior.dispense`: runs each behavior in order until one returns Success or
+// StoppingFailure; if none stops, plays default failure sound + default animation.
+fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, behaviors: List<Tag>, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
+    for b in behaviors {
+        let Tag.Compound(cfg) = b else continue
+        let kind = if cfg.contains("type") {
+            match cfg["type"] {
+                Tag.Str(s) => s.copy(),
+                _ => String(),
+            }
+        } else {
+            String()
+        }
+        let result = try execute_one(e, mut level, x, y, z, front, stack, kind.copy(), cfg, mut slots, at)
+        match result {
+            DispenseResult.Success(remaining) => {
+                play_animation(mut level, x, y, z, front, kind.copy())
+                play_success_sound(mut level, x, y, z, front, kind, cfg)
+                return remaining
+            },
+            DispenseResult.StoppingFailure => {
+                play_animation(mut level, x, y, z, front, kind.copy())
+                play_failure_sound(mut level, x, y, z, kind)
+                return some(stack.copy())
+            },
+            DispenseResult.Failure => {},
+        }
+    }
+    level.level_event(DISPENSER_FAIL, x, y, z, 0)
+    level.level_event(DISPENSER_SMOKE, x, y, z, front)
+    return some(stack.copy())
+}
+
+fn play_animation<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, front: i32, kind: String) {
+    if kind == "minecraft:insert_into_container" {
+        return
+    }
+    level.level_event(DISPENSER_SMOKE, x, y, z, front)
+}
+
+fn play_failure_sound<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, kind: String) {
+    if kind == "minecraft:insert_into_container" {
+        return
+    }
+    level.level_event(DISPENSER_FAIL, x, y, z, 0)
+}
+
+fn play_success_sound<L: BlockLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, kind: String, cfg: JavaHashMap<String, Tag>) {
+    if kind == "minecraft:insert_into_container" {
+        return
+    }
+    if kind == "minecraft:fill_bottle" {
+        let px = f64(x) + 0.5 + f64(step_x(front)) * 0.5
+        let py = f64(y) + 0.5 + f64(step_y(front)) * 0.5
+        let pz = f64(z) + 0.5 + f64(step_z(front)) * 0.5
+        level.play_sound_at(px, py, pz, String("item.bottle.fill"), 1.0f32, 1.0f32)
+        return
+    }
+    if kind == "minecraft:ignite" {
+        let tx = x + step_x(front)
+        let ty = y + step_y(front)
+        let tz = z + step_z(front)
+        let pitch = level.next_float() * 0.4f32 + 0.8f32
+        level.play_sound(tx, ty, tz, String("item.flintandsteel.use"), 1.0f32, pitch)
+        return
+    }
+    if kind == "minecraft:shoot_projectile" {
+        let px = f64(x) + 0.5 + f64(step_x(front)) * 0.5
+        let py = f64(y) + 0.5 + f64(step_y(front)) * 0.5
+        let pz = f64(z) + 0.5 + f64(step_z(front)) * 0.5
+        var sound = String("block.dispenser.launch")
+        var volume = 1.0f32
+        var pitch = 1.2f32
+        if cfg.contains("sound") {
+            if let Tag.Compound(s) = cfg["sound"] {
+                if s.contains("sound") {
+                    let parsed = sound_id_of(s["sound"].copy())
+                    if not parsed.is_empty() {
+                        sound = parsed
+                    }
+                }
+                if s.contains("volume") {
+                    volume = sample_float_provider(mut level, s["volume"].copy(), 1.0f32)
+                }
+                if s.contains("pitch") {
+                    pitch = sample_float_provider(mut level, s["pitch"].copy(), 1.2f32)
+                }
+            }
+        }
+        level.play_sound_at(px, py, pz, sound, volume, pitch)
+        return
+    }
+    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
+}
+
+// Samples a `FloatProvider` NBT value (`constant`, `uniform`, `trapezoid`, `clamped_normal`, or
+// bare number).
+fn sample_float_provider<R: RandomSource>(rand: mut R, tag: Tag, fallback: f32) -> f32 {
+    if let v = tag.number_float() {
+        return v
+    }
+    let Tag.Compound(m) = tag else return fallback
+    let kind = if m.contains("type") {
+        match m["type"] {
+            Tag.Str(s) => s.copy(),
+            _ => String(),
+        }
+    } else {
+        String()
+    }
+    if kind == "minecraft:constant" {
+        return if m.contains("value") { m["value"].number_float() ?? fallback } else { fallback }
+    }
+    if kind == "minecraft:uniform" {
+        let lo = if m.contains("min_inclusive") { m["min_inclusive"].number_float() ?? fallback } else { fallback }
+        let hi = if m.contains("max_exclusive") { m["max_exclusive"].number_float() ?? lo } else { lo }
+        return lo + rand.next_float() * (hi - lo)
+    }
+    if kind == "minecraft:trapezoid" {
+        let lo = if m.contains("min") { m["min"].number_float() ?? fallback } else { fallback }
+        let hi = if m.contains("max") { m["max"].number_float() ?? lo } else { lo }
+        let plateau = if m.contains("plateau") { m["plateau"].number_float() ?? 0.0f32 } else { 0.0f32 }
+        let range = hi - lo
+        let plateau_start = (range - plateau) / 2.0f32
+        let plateau_end = range - plateau_start
+        return lo + rand.next_float() * plateau_end + rand.next_float() * plateau_start
+    }
+    if kind == "minecraft:clamped_normal" {
+        let mean = if m.contains("mean") { m["mean"].number_float() ?? fallback } else { fallback }
+        let dev = if m.contains("deviation") { m["deviation"].number_float() ?? 0.0f32 } else { 0.0f32 }
+        let lo = if m.contains("min") { m["min"].number_float() ?? mean } else { mean }
+        let hi = if m.contains("max") { m["max"].number_float() ?? mean } else { mean }
+        let sample = mean + f32.nearest(rand.next_gaussian()) * dev
+        return if sample < lo { lo } else if sample > hi { hi } else { sample }
+    }
+    return fallback
+}
+
+// Dispatches one of the 24 `minecraft:dispense_behavior_type` behaviors.
+fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: String, cfg: JavaHashMap<String, Tag>, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
+    let Env { facts: f, .. } = e
+    let id = item_id(stack)
+    if kind == "minecraft:drop_item" {
+        return DispenseResult.Success(throw_one(mut level, x, y, z, front, stack))
+    }
+    if kind == "minecraft:insert_into_container" {
+        let one = with_count(stack, 1) ?? stack.copy()
+        let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one)
+        if not there {
+            return DispenseResult.Failure
+        }
+        if rest == none {
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.StoppingFailure
+    }
+    if kind == "minecraft:shoot_projectile" {
+        return exec_shoot_projectile(mut level, x, y, z, front, stack, id, cfg)
+    }
+    if kind == "minecraft:transform_block" {
+        let transformer_id = if cfg.contains("transformer") {
+            match cfg["transformer"] {
+                Tag.Str(s) => s.copy(),
+                _ => return DispenseResult.Failure,
+            }
+        } else {
+            return DispenseResult.Failure
+        }
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        let (done, left) = try level.dispense_transform(e, transformer_id, stack, tx, ty, tz, opposite(front))
+        return if done { DispenseResult.Success(left) } else { DispenseResult.Failure }
+    }
+    if kind == "minecraft:brush_armadillo" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        let ts = level.shearables()
+        let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
+        for idx in shearables_in(ts, block) {
+            if ts[idx].brushable {
+                level.add_brush(ts[idx].id, stack.copy())
+                return DispenseResult.Success(worn_by(f, mut level, stack, 16))
+            }
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:charge_respawn_anchor" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        let there = try level.state(f, tx, ty, tz)
+        if not f.is_a(f.block(there), String("RespawnAnchorBlock")) {
+            return DispenseResult.Failure
+        }
+        let charges = f.get_int(there, "charges") ?? 0
+        if charges == 4 {
+            return DispenseResult.StoppingFailure
+        }
+        let charged = try f.with_int(there, String("charges"), charges + 1)
+        _ = level.set_block_limited(tx, ty, tz, charged, 3, UPDATE_LIMIT)
+        try post(f, mut level, String("minecraft:block_change"), f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, EventSource {}, some(charged))
+        level.play_sound(tx, ty, tz, String("block.respawn_anchor.charge"), 1.0f32, 1.0f32)
+        return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+    }
+    if kind == "minecraft:convert_to_mud" {
+        return try exec_convert_to_mud(f, mut level, x, y, z, front, stack, mut slots, at)
+    }
+    if kind == "minecraft:empty_bucket" {
+        return try exec_empty_bucket(e, mut level, x, y, z, front, stack, id, mut slots, at)
+    }
+    if kind == "minecraft:equip" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if equip_in_front(mut level, tx, ty, tz, stack) {
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:equip_chest" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        let ts = level.shearables()
+        let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
+        for idx in shearables_in(ts, block) {
+            if ts[idx].chestable {
+                level.add_chest(ts[idx].id)
+                return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+            }
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:equip_sulfur_cube" {
+        if not level.swallowable(id) {
+            return DispenseResult.Failure
+        }
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if swallow_into(mut level, tx, ty, tz, stack.copy()) {
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:fill_bottle" {
+        return try exec_fill_bottle(f, mut level, x, y, z, front, stack, mut slots, at)
+    }
+    if kind == "minecraft:fill_bucket" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if let taken = try pickup_block(e, mut level, tx, ty, tz, false) {
+            try dispensed_event(f, mut level, "minecraft:fluid_pickup", tx, ty, tz)
+            return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(taken.item.copy()), mut slots, at))
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:grow_plant" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if try level.bone_meal(e, tx, ty, tz) {
+            level.level_event(1505, tx, ty, tz, 15)
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:ignite" {
+        return try exec_ignite(e, mut level, x, y, z, front, stack)
+    }
+    if kind == "minecraft:place_armor_stand" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        let snapped = wrap_degrees(level.next_float() * 360.0f32)
+        level.add_vehicle(String("minecraft:armor_stand"), with_count(stack, 1) ?? stack.copy(), f64(tx) + 0.5, f64(ty), f64(tz) + 0.5, y_rot_of(front), snapped)
+        level.play_sound_at(f64(tx) + 0.5, f64(ty), f64(tz) + 0.5, String("entity.armor_stand.place"), 0.75f32, 0.8f32)
+        return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+    }
+    if kind == "minecraft:place_boat" {
+        if not is_boat_kind(id.copy()) {
+            return DispenseResult.Failure
+        }
+        return try exec_place_boat(f, mut level, x, y, z, front, stack, id)
+    }
+    if kind == "minecraft:place_minecart" {
+        if not is_minecart_kind(id.copy()) {
+            return DispenseResult.Failure
+        }
+        return try exec_place_minecart(f, mut level, x, y, z, front, stack, id)
+    }
+    if kind == "minecraft:place_block" {
+        return try exec_place_block(e, mut level, x, y, z, front, stack, id)
+    }
+    if kind == "minecraft:shear" {
+        return try exec_shear(f, mut level, x, y, z, front, stack)
+    }
+    if kind == "minecraft:spawn_golem_from_carved_pumpkin" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if f.is_air(try level.state(f, tx, ty, tz)) and try can_spawn_golem(f, level, tx, ty, tz) {
+            let pumpkin = try f.named_block(String("carved_pumpkin"))
+            _ = level.set_block_limited(tx, ty, tz, f.default_state(pumpkin), 3, UPDATE_LIMIT)
+            try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.Failure
+    }
+    if kind == "minecraft:spawn_mob" {
+        let mob_kind = egg_kind(level, stack, id) else return DispenseResult.Failure
+        if mob_kind == "minecraft:player" or (level.difficulty() == 0 and not_in_peaceful(mob_kind.copy())) {
+            return DispenseResult.Failure
+        }
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        level.add_egg(mob_kind, stack.copy(), tx, ty, tz, front != UP)
+        try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
+        return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+    }
+    if kind == "minecraft:spawn_tnt" {
+        if not level.tnt_rule() {
+            return DispenseResult.Failure
+        }
+        level.dispense_tnt(x + step_x(front), y + step_y(front), z + step_z(front))
+        return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+    }
+    if kind == "minecraft:spawn_wither_from_wither_skeleton_skull" {
+        let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if f.is_air(try level.state(f, tx, ty, tz)) and try can_spawn_wither(f, level, tx, ty, tz, level.min_y()) {
+            let skull = try f.named_block(String("wither_skeleton_skull"))
+            let turned = try f.with_int(f.default_state(skull), "rotation", direction_segment(front))
+            _ = level.set_block_limited(tx, ty, tz, turned, 3, UPDATE_LIMIT)
+            try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
+            let bottom = level.min_y()
+            try check_wither_spawn(f, mut level, tx, ty, tz, bottom)
+            return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+        }
+        return DispenseResult.Failure
+    }
+    return DispenseResult.Failure
+}
+
+// `ShootProjectileDispenseBehavior.execute`.
+fn exec_shoot_projectile<L: BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String, cfg: JavaHashMap<String, Tag>) -> DispenseResult {
+    if not is_projectile_item(id.copy()) {
+        return DispenseResult.Failure
+    }
+    var ox = 0.0
+    var oy = 0.1
+    var oz = 0.0
+    if cfg.contains("offset") {
+        if let Tag.List(coords) = cfg["offset"] {
+            if coords.len() == 3 {
+                ox = coords[0].number_double() ?? 0.0
+                oy = coords[1].number_double() ?? 0.0
+                oz = coords[2].number_double() ?? 0.0
+            }
+        }
+    }
+    let scale = if cfg.contains("scale") { cfg["scale"].number_double() ?? 0.7 } else { 0.7 }
+    let uncertainty = if cfg.contains("uncertainty") { cfg["uncertainty"].number_float() ?? 6.0f32 } else { 6.0f32 }
+    let power = if cfg.contains("power") { cfg["power"].number_float() ?? 1.1f32 } else { 1.1f32 }
+    let sx = f64(x) + 0.5 + ox + f64(step_x(front)) * scale
+    let sy = f64(y) + 0.5 + oy + f64(step_y(front)) * scale
+    let sz = f64(z) + 0.5 + oz + f64(step_z(front)) * scale
+    if id == "minecraft:fire_charge" or id == "minecraft:wind_charge" {
+        let ax = level.triangle(f64(step_x(front)), 0.11485000000000001)
+        let ay = level.triangle(f64(step_y(front)), 0.11485000000000001)
+        let az = level.triangle(f64(step_z(front)), 0.11485000000000001)
+        level.add_aimed_shot(stack.copy(), sx, sy, sz, step_x(front), step_y(front), step_z(front), power, uncertainty, (ax, ay, az))
+    } else {
+        level.add_shot(stack.copy(), sx, sy, sz, step_x(front), step_y(front), step_z(front), power, uncertainty)
+    }
+    return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
+}
+
+fn is_projectile_item(id: String) -> bool {
+    let (shot, _, _) = shot_of(id.copy())
+    return shot or id == "minecraft:fire_charge" or id == "minecraft:wind_charge" or id == "minecraft:firework_rocket" or id == "minecraft:trident"
+}
+
+// `EmptyBucketDispenseBehavior.execute`: handles water, lava, powder snow, sulfur cube, and mob buckets.
+fn exec_empty_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
+    let Env { facts: f, .. } = e
+    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+    if id == "minecraft:water_bucket" or id == "minecraft:lava_bucket" {
+        let lava = id == "minecraft:lava_bucket"
+        return match try empty_contents(e, mut level, lava, -1, false, false, tx, ty, tz, none) {
+            Poured.No => DispenseResult.Failure,
+            Poured.At((sx, sy, sz)) => {
+                let sound = if lava { "item.bucket.empty_lava" } else { "item.bucket.empty" }
+                level.play_sound_at(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(sound), 1.0f32, 1.0f32)
+                try dispensed_event(f, mut level, "minecraft:fluid_place", sx, sy, sz)
+                DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
+            },
+            Poured.Hissed => DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)),
+        }
+    }
+    if id == "minecraft:sulfur_cube_bucket" {
+        level.play_sound_in(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("item.bucket.empty_sulfur_cube"), NEUTRAL_SOURCE, 1.0f32, 1.0f32)
+        level.add_bucketed(String("minecraft:sulfur_cube"), stack.copy(), tx, ty, tz)
+        try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
+        return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
+    }
+    if let fish = bucket_fish(id.copy()) {
+        return match try empty_contents(e, mut level, false, -1, false, false, tx, ty, tz, none) {
+            Poured.No => DispenseResult.Failure,
+            Poured.At((sx, sy, sz)) => {
+                level.play_sound_in(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(if fish == "tadpole" { "item.bucket.empty_tadpole" } else if fish == "axolotl" { "item.bucket.empty_axolotl" } else { "item.bucket.empty_fish" }), NEUTRAL_SOURCE, 1.0f32, 1.0f32)
+                level.add_bucketed("minecraft:{fish}", stack.copy(), tx, ty, tz)
+                try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
+                DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
+            },
+            Poured.Hissed => {
+                level.add_bucketed("minecraft:{fish}", stack.copy(), tx, ty, tz)
+                try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
+                DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
+            },
+        }
+    }
+    if id == "minecraft:powder_snow_bucket" {
+        let block = f.block_named(String("minecraft:powder_snow")) else return DispenseResult.Failure
+        let snow = f.default_state(block)
+        if f.is_air(try level.state(f, tx, ty, tz)) and level.set_block_limited(tx, ty, tz, snow, 3, UPDATE_LIMIT) {
+            try dispensed_event(f, mut level, "minecraft:fluid_place", tx, ty, tz)
+            level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("item.bucket.empty_powder_snow"), 1.0f32, 1.0f32)
+            return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at))
+        }
+        return DispenseResult.Failure
+    }
+    return DispenseResult.Failure
+}
+
 fn bucket_fish(id: String) -> String? {
     if id == "minecraft:cod_bucket" or id == "minecraft:salmon_bucket" or id == "minecraft:pufferfish_bucket" or id == "minecraft:tropical_fish_bucket" or id == "minecraft:tadpole_bucket" or id == "minecraft:axolotl_bucket" {
         return some(id[10..id.len() - 7].copy())
@@ -379,183 +644,59 @@ fn bucket_fish(id: String) -> String? {
     return none
 }
 
-// A fish bucket's behavior, `filledBucketBehavior`, of `stack` by the dispenser at x, y, z facing
-// `front`, its slots `slots`, `stack` in slot `at`, of the fish `fish`: its water emptied in front
-// by no one, `emptyContents`, its empty sound, `item.bucket.empty_fish` or a tadpole's own, heard
-// from the block's middle among the neutral sounds, `MobBucketItem.playEmptySound`, its fish let
-// out there, `checkExtraContent`, and the bucket left, `consumeWithRemainder`; else thrown as
-// `DefaultDispenseItemBehavior.dispense` throws it. Then its click and smoke.
-fn empty_fish_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, fish: String, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
-    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    var left: Tag? = none
-    match try empty_contents(e, mut level, false, -1, false, false, tx, ty, tz, none) {
-        Poured.No => {
-            left = dispense_default(mut level, x, y, z, front, stack)
-        },
-        Poured.At((sx, sy, sz)) => {
-            level.play_sound_in(f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, String(if fish == "tadpole" { "item.bucket.empty_tadpole" } else if fish == "axolotl" { "item.bucket.empty_axolotl" } else { "item.bucket.empty_fish" }), NEUTRAL_SOURCE, 1.0f32, 1.0f32)
-            level.add_bucketed("minecraft:{fish}", stack.copy(), tx, ty, tz)
-            let Env { facts: f, .. } = e
-            try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
-            left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-        },
-        Poured.Hissed => {
-            level.add_bucketed("minecraft:{fish}", stack.copy(), tx, ty, tz)
-            let Env { facts: f, .. } = e
-            try dispensed_event(f, mut level, "minecraft:entity_place", tx, ty, tz)
-            left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-        },
-    }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// `filledBucketBehavior` of a powder snow bucket, `stack`, by the dispenser at x, y, z facing
-// `front`: `SolidBucketItem.emptyContents`, powder snow set in front where it's air in the world,
-// flags 3, with its sound from the block's middle, and the bucket left; else it's dispensed as an
-// item with no behavior. Its click and its smoke.
-fn empty_powder_snow<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
-    let tx = x + step_x(front)
-    let ty = y + step_y(front)
-    let tz = z + step_z(front)
-    var left: Tag? = none
-    let block = f.block_named(String("minecraft:powder_snow")) else panic("no powder snow block")
-    let snow = f.default_state(block)
-    if f.is_air(try level.state(f, tx, ty, tz)) and level.set_block_limited(tx, ty, tz, snow, 3, UPDATE_LIMIT) {
-        try dispensed_event(f, mut level, "minecraft:fluid_place", tx, ty, tz)
-        level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("item.bucket.empty_powder_snow"), 1.0f32, 1.0f32)
-        left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:bucket")), mut slots, at)
-    } else {
-        left = dispense_default(mut level, x, y, z, front, stack)
-    }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// `FlintAndSteelDispenseItemBehavior`, an `OptionalDispenseItemBehavior`, of `stack` by the
-// dispenser at x, y, z facing `front`. The first sulfur cube in front that may explode lit,
-// `primeTime(false)` (CAL-402); else in front:
-// in air, where fire, `BaseFireBlock.getState`, can stay or would light a portal, `isPortal`,
-// fire, flags 3; a campfire, candle or candle cake that can be lit, lit, flags 3; TNT primed,
-// unless the game rule `tnt_explodes` is off, which fails, and gone, flags 3. Where it didn't fail
-// it's worn by 1, `hurtAndBreak` by no one, gone where that breaks it. Its click or its failure's,
-// and its smoke.
-fn strike<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? ! Thrown {
+// `IgniteDispenseBehavior.execute`.
+fn exec_ignite<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> DispenseResult ! Thrown {
     let Env { facts: f, .. } = e
-    let tx = x + step_x(front)
-    let ty = y + step_y(front)
-    let tz = z + step_z(front)
+    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     let target = try level.state(f, tx, ty, tz)
-    var success = true
-    let fire = try fire_state(f, level, tx, ty, tz)
     let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
     let ts = level.shearables()
-    var lit = false
-    for at in shearables_in(ts, block) {
-        if ts[at].lights and not lit {
-            level.add_prime(ts[at].id)
-            lit = true
+    for idx in shearables_in(ts, block) {
+        if ts[idx].lights {
+            level.add_prime(ts[idx].id)
+            return DispenseResult.Success(worn(f, mut level, stack))
         }
     }
-    if lit {
-        // A sulfur cube in front that may explode lit first, `tryIgniteExplosiveEntities`
-        // (CAL-402).
-    } else if f.is_air(target) and (try can_survive(e, level, fire, tx, ty, tz) or try is_portal(e, mut level, tx, ty, tz, front)) {
-        _ = level.set_block_limited(tx, ty, tz, fire, 3, UPDATE_LIMIT)
-        try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
-    } else if lights(f, target) {
+    let valid_bounds = level.in_height(ty) and tx >= -30000000 and tx < 30000000 and tz >= -30000000 and tz < 30000000
+    if valid_bounds and f.is_air(target) {
+        let fire = try fire_state(f, level, tx, ty, tz)
+        if try can_survive(e, level, fire, tx, ty, tz) or try is_portal(e, mut level, tx, ty, tz, front) {
+            _ = level.set_block_limited(tx, ty, tz, fire, 3, UPDATE_LIMIT)
+            try dispensed_event(f, mut level, "minecraft:block_place", tx, ty, tz)
+            return DispenseResult.Success(worn(f, mut level, stack))
+        }
+    }
+    if lights(f, target) {
         _ = level.set_block_limited(tx, ty, tz, try f.with_bool(target, String("lit"), true), 3, UPDATE_LIMIT)
         try dispensed_event(f, mut level, "minecraft:block_change", tx, ty, tz)
-    } else if f.is_a(f.block(target), String("TntBlock")) {
-        if level.prime_tnt(tx, ty, tz, none, false) {
-            _ = level.set_block_limited(tx, ty, tz, f.ids.air_state, 3, UPDATE_LIMIT)
-        } else {
-            success = false
-        }
+        return DispenseResult.Success(worn(f, mut level, stack))
     }
-    let left = if success { worn(f, mut level, stack) } else { some(stack.copy()) }
-    level.level_event(if success { DISPENSER_DISPENSE } else { DISPENSER_FAIL }, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    if f.is_a(f.block(target), String("TntBlock")) and level.prime_tnt(tx, ty, tz, none, false) {
+        _ = level.set_block_limited(tx, ty, tz, f.ids.air_state, 3, UPDATE_LIMIT)
+        return DispenseResult.Success(worn(f, mut level, stack))
+    }
+    return DispenseResult.Failure
 }
 
-// `SulfurCubeBlockDispenseItemBehavior.dispenseBlock` of `stack` into the block x, y, z
-// (CAL-402): the first grown sulfur cube there, in the level's order, not holding the same,
-// swallows one of it, `equipItem`; whether one did.
 fn swallow_into<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, stack: Tag) -> bool {
     let ts = level.shearables()
     let block = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x + 1), max_y: f64(y + 1), max_z: f64(z + 1) }
     let item = stack_item(some(stack.copy()))
-    for at in shearables_in(ts, block) {
-        if ts[at].swallower and ts[at].holds != item {
-            level.add_swallow(ts[at].id, with_count(stack, 1) ?? stack.copy())
+    for idx in shearables_in(ts, block) {
+        if ts[idx].swallower and ts[idx].holds != item {
+            level.add_swallow(ts[idx].id, with_count(stack, 1) ?? stack.copy())
             return true
         }
     }
     return false
 }
 
-// `stack` worn by 1, `hurtAndBreak` with no one using it: what's left of it, none where it broke.
 fn worn<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, stack: Tag) -> Tag? {
     return worn_by(f, mut level, stack, 1)
 }
 
-// The chest's behavior, an `OptionalDispenseItemBehavior`, of `stack` by the dispenser at x, y, z
-// facing `front` (CAL-378): of the donkeys and llamas in the block in front, in the level's order,
-// alive and without one, the first tamed given it, its slot 499 set, `getSlot(499).set`, and one
-// used; else thrown, as `DefaultDispenseItemBehavior.execute` throws it. Its click, as it's never
-// failed, and its smoke.
-fn chest_onto<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
-    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    let ts = level.shearables()
-    let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
-    for at in shearables_in(ts, block) {
-        if ts[at].chestable {
-            level.add_chest(ts[at].id)
-            let left = with_count(stack, count_of(some(stack.copy())) - 1)
-            level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-            level.level_event(DISPENSER_SMOKE, x, y, z, front)
-            return left
-        }
-    }
-    return dispense_default(mut level, x, y, z, front, stack)
-}
-
-// The brush's behavior, an `OptionalDispenseItemBehavior`, of `stack` by the dispenser at x, y, z
-// facing `front` (CAL-378): of the armadillos in the block in front, in the level's order, the
-// first a scute's brushed off, grown, `brushOffScute`, and the brush worn by 16; else it fails,
-// which the behavior, the server's one, keeps saying from then on, as nothing sets it to have
-// succeeded (CAL-1087). Its click or its failure's, as it last said, and its smoke.
-fn brush<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
-    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    let ts = level.shearables()
-    let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
-    var success = false
-    for at in shearables_in(ts, block) {
-        if ts[at].brushable {
-            level.add_brush(ts[at].id, stack.copy())
-            success = true
-            break
-        }
-    }
-    let left = if success { worn_by(f, mut level, stack, 16) } else { some(stack.copy()) }
-    var said = level.dispense_success()
-    if not success {
-        said.brush = false
-        level.set_dispense_success(said)
-    }
-    level.level_event(if said.brush { DISPENSER_DISPENSE } else { DISPENSER_FAIL }, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// `stack` worn by `amount`, `hurtAndBreak` with no one using it: what's left of it, none where it
-// broke. The change `processDurabilityChange` makes of it: none of what can't be damaged, a
-// negative amount as it is, else its enchantments' `item_damage`, their requirements tested in
-// the stack's item context, `itemContext`, and their values processed, both with the level's
-// random, `item_filtered_value`, what they ask that loot can't tell said to be missing (CAL-681).
+/// `stack` worn by `amount`, `hurtAndBreak` with no one using it: what's left of it, none where it
+/// broke.
 pub fn worn_by<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, stack: Tag, amount: i32) -> Tag? {
     let shared = level.world_loot() else return some(stack.copy())
     var change = amount
@@ -581,80 +722,59 @@ pub fn worn_by<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts,
     return if broken(damaged, shared.value.items) { with_count(damaged, count_of(some(damaged.copy())) - 1) } else { some(damaged) }
 }
 
-// `ShulkerBoxDispenseBehavior` of the shulker box `stack`, of the block `id`, by the dispenser at
-// x, y, z facing `front` (CAL-378): placed in front, `BlockItem.place` with a
-// `DirectionalPlaceContext`, where what's there can be replaced, `canPlace`, as its block has
-// `canBeReplaced` with the box held, so not snow over a layer deep or a vine of five faces
-// (CAL-1087), facing the dispenser's way, or up where the block under it isn't air, set with
-// flags 11, heard placed by all from its middle, its sound type's place sound at half again its
-// volume and 0.8 its pitch, and one used; not where something that blocks building is in the way
-// (CAL-495), its state updated by the stack's `block_state` (CAL-1295), and its block entity given
-// the stack's components (CAL-399). Its click or its failure's, and its smoke.
-fn place_shulker_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String) -> Tag? ! Thrown {
+// `PlaceBlockDispenseBehavior.execute`: places shulker boxes or other `BlockItem`s via
+// `DirectionalPlaceContext`.
+fn exec_place_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String) -> DispenseResult ! Thrown {
     let Env { facts: f, .. } = e
+    let block = f.block_named(id.copy()) else return DispenseResult.Failure
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    let block = try f.named_block(id.trim_prefix("minecraft:"))
     let clicked = if f.is_air(try level.state(f, tx, ty - 1, tz)) { front } else { UP }
-    var left: Tag? = some(stack.copy())
-    var success = false
-    if try level.placing_replaces(e, tx, ty, tz, clicked, block, stack.copy()) {
-        // `canPlace`'s `isUnobstructed`: a player or an entity that blocks building, a living one,
-        // a boat, a minecart, primed TNT, a falling block or an end crystal, in its block keeps it
-        // from being placed (CAL-399, CAL-652).
-        let blocked = level.building_blocked(f64(tx), f64(ty), f64(tz), f64(tx + 1), f64(ty + 1), f64(tz + 1))
-        let state = try f.with_name(f.default_state(block), "facing", direction_name(clicked))
-        if not blocked and level.set_block_limited(tx, ty, tz, state, 11, UPDATE_LIMIT) {
-            var placed = try level.state(f, tx, ty, tz)
-            // `updateBlockStateFromTag` (CAL-1295): each of the stack's `block_state` properties
-            // the box has set where its value's one the property takes; a state that changed set
-            // with flags 2, and what the rest reads, its sound and its `BLOCK_PLACE`.
-            if f.is(placed, block) {
-                if let Tag.Compound(props) = component_of(some(stack.copy()), "minecraft:block_state") ?? Tag.End {
-                    var next = placed
-                    for (name, value) in props {
-                        if let Tag.Str(v) = value {
-                            next = f.try_name(next, name.copy(), v.copy())
-                        }
-                    }
-                    if next != placed {
-                        _ = level.set_block_limited(tx, ty, tz, next, 2, UPDATE_LIMIT)
-                        placed = next
-                    }
+    if not try level.placing_replaces(e, tx, ty, tz, clicked, block, stack.copy()) {
+        return DispenseResult.Failure
+    }
+    let blocked = level.building_blocked(f64(tx), f64(ty), f64(tz), f64(tx + 1), f64(ty + 1), f64(tz + 1))
+    if blocked {
+        return DispenseResult.Failure
+    }
+    let state = f.try_name(f.default_state(block), String("facing"), direction_name(clicked))
+    if not level.set_block_limited(tx, ty, tz, state, 11, UPDATE_LIMIT) {
+        return DispenseResult.Failure
+    }
+    var placed = try level.state(f, tx, ty, tz)
+    if f.is(placed, block) {
+        if let Tag.Compound(props) = component_of(some(stack.copy()), "minecraft:block_state") ?? Tag.End {
+            var next = placed
+            for (name, value) in props {
+                if let Tag.Str(v) = value {
+                    next = f.try_name(next, name.copy(), v.copy())
                 }
             }
-            // Its block entity given the stack's components (CAL-399), whether or not it has a
-            // patch (CAL-1400).
-            if f.is(placed, block) {
-                match level.place_components(tx, ty, tz, stack.copy()) {
-                    ok => {},
-                    err(what) => fail Thrown { exception: "Unimplemented", message: "A dispensed shulker box's block entity from its item's components: {what}" },
-                }
+            if next != placed {
+                _ = level.set_block_limited(tx, ty, tz, next, 2, UPDATE_LIMIT)
+                placed = next
             }
-            let i = usize(state_place_sounds()[usize(placed)])
-            let sound = String(place_sound_names()[i])
-            level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, sound, (place_sound_volumes()[i] + 1.0f32) / 2.0f32, place_sound_pitches()[i] * 0.8f32)
-            // Its `BLOCK_PLACE`, of the state placed (CAL-654).
-            try post(f, mut level, String("minecraft:block_place"), f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, EventSource {}, some(placed))
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-            success = true
         }
     }
-    level.level_event(if success { DISPENSER_DISPENSE } else { DISPENSER_FAIL }, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    if f.is(placed, block) {
+        match level.place_components(tx, ty, tz, stack.copy()) {
+            ok => {},
+            err(what) => fail Thrown { exception: "Unimplemented", message: "A dispensed block's block entity from its item's components: {what}" },
+        }
+    }
+    let i = usize(state_place_sounds()[usize(placed)])
+    let sound = String(place_sound_names()[i])
+    if not sound.is_empty() {
+        level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, sound, (place_sound_volumes()[i] + 1.0f32) / 2.0f32, place_sound_pitches()[i] * 0.8f32)
+    }
+    try post(f, mut level, String("minecraft:block_place"), f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, EventSource {}, some(placed))
+    return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
 }
 
-// `ShearsDispenseItemBehavior` of the shears `stack` by the dispenser at x, y, z facing `front`
-// (CAL-378): a beehive in front with 5 honey, `tryShearBeehive`, sheared: `beehive.shear` from
-// its middle, its honeycomb dropped, `dropHoneycomb`, `harvest/beehive` rolled and each stack
-// popped, its honey reset, flags 3, and its bees let out by no one, `BEE_RELEASED`; and the
-// shears worn by 1. Else what's in front sheared or cut loose, `tryShearEntity`, the shears
-// worn by 1 where it was; else it fails. Its click or its failure's, and its smoke.
-fn shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? ! Thrown {
+// `ShearDispenseBehavior.execute`.
+fn exec_shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> DispenseResult ! Thrown {
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     let target = try level.state(f, tx, ty, tz)
     let hive = f.in_set(target, f.tag("minecraft:beehives")) and f.is_a(f.block(target), "BeehiveBlock")
-    var success = false
     if hive and (f.get_int(target, "honey_level") ?? 0) >= 5 {
         level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("block.beehive.shear"), 1.0f32, 1.0f32)
         for dropped in interaction_drops(f, mut level, String("minecraft:harvest/beehive"), target, tx, ty, tz, stack.copy()) {
@@ -666,37 +786,24 @@ fn shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
             try empty_hive(f, mut level, target, tx, ty, tz, m.copy(), none, BEE_RELEASED)
         }
         try dispensed_event(f, mut level, "minecraft:shear", tx, ty, tz)
-        success = true
-    } else {
-        // `tryShearEntity`: the first entity in the block in front, in the level's order, with
-        // leash links, which are cut, `shearOffAllLeashConnections`, or alive and ready to be
-        // sheared, `readyForShearing`, sheared, `shear`, from the blocks' source.
-        let ts = level.shearables()
-        let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
-        for at in shearables_in(ts, block) {
-            if ts[at].leashes {
-                level.add_cut(ts[at].id)
-                success = true
-                break
-            }
-            if ts[at].ready {
-                level.add_shear(ts[at].id, stack.copy())
-                try dispensed_event(f, mut level, "minecraft:shear", tx, ty, tz)
-                success = true
-                break
-            }
+        return DispenseResult.Success(worn(f, mut level, stack))
+    }
+    let ts = level.shearables()
+    let block = Aabb { min_x: f64(tx), min_y: f64(ty), min_z: f64(tz), max_x: f64(tx + 1), max_y: f64(ty + 1), max_z: f64(tz + 1) }
+    for idx in shearables_in(ts, block) {
+        if ts[idx].leashes {
+            level.add_cut(ts[idx].id)
+            return DispenseResult.Success(worn(f, mut level, stack))
+        }
+        if ts[idx].ready {
+            level.add_shear(ts[idx].id, stack.copy())
+            try dispensed_event(f, mut level, "minecraft:shear", tx, ty, tz)
+            return DispenseResult.Success(worn(f, mut level, stack))
         }
     }
-    let left = if success { worn(f, mut level, stack) } else { some(stack.copy()) }
-    level.level_event(if success { DISPENSER_DISPENSE } else { DISPENSER_FAIL }, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    return DispenseResult.Failure
 }
 
-// `BaseFireBlock.isPortal` at x, y, z for a dispenser facing `front`: in the Overworld or the
-// Nether, by a portal's frame, a block of `#nether_portal_frame`, `PortalShape.FRAME`, as a data
-// pack may add to it (CAL-1178), an empty frame's shape, along the axis across `front`, or for
-// one up or down one drawn, then the other.
 fn is_portal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     if not level.portals_light() {
@@ -705,7 +812,6 @@ fn is_portal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x
     let frame = f.tag("minecraft:nether_portal_frame")
     for d in [DOWN, UP, NORTH, SOUTH, WEST, EAST] {
         if f.in_set(try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), frame) {
-            // `getCounterClockWise().getAxis()`: across a north or south facing, x.
             let along_x = if front == NORTH or front == SOUTH { true } else if front == EAST or front == WEST { false } else { level.next_int_below(2) == 0 }
             let first = try find_any_shape(e, level, x, y, z, along_x)
             if first.is_valid() and first.portal_blocks == 0 {
@@ -718,8 +824,6 @@ fn is_portal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x
     return false
 }
 
-// `CampfireBlock.canLight`, `CandleBlock.canLight` or `CandleCakeBlock.canLight` of `state`: a
-// campfire or candle not lit nor waterlogged, or a candle cake not lit.
 fn lights(f: Facts, state: u32) -> bool {
     let lit = f.get_name(state, String("lit")) else return false
     if lit != "false" {
@@ -734,60 +838,26 @@ fn lights(f: Facts, state: u32) -> bool {
     return (f.get_name(state, String("waterlogged")) ?? String()) == "false"
 }
 
-// A potion's behavior, a `DefaultDispenseItemBehavior`, of `stack` by the dispenser at x, y, z
-// facing `front`, its slots `slots`, `stack` in slot `at`: water poured on a block in front that
-// turns to mud, `convertible_to_mud`, 5 splashes over the dispenser, `item.bottle.empty` from its
-// middle, the block mud, flags 3, and the bottle left, `consumeWithRemainder`; else, or for another
-// potion, thrown as `DefaultDispenseItemBehavior.dispense` throws it, with its click and smoke.
-// Then its click and smoke.
-fn pour_water<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
-    let tx = x + step_x(front)
-    let ty = y + step_y(front)
-    let tz = z + step_z(front)
-    var left: Tag? = none
-    if water_potion(some(stack.copy())) and f.in_set(try level.state(f, tx, ty, tz), f.tag(String("minecraft:convertible_to_mud"))) {
-        for _ in 0..5 {
-            let px = f64(x) + level.next_double()
-            let pz = f64(z) + level.next_double()
-            level.send_particles("minecraft:splash", px, f64(y + 1), pz, 1, 0.0, 0.0, 0.0, 1.0)
-        }
-        level.play_sound_at(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, String("item.bottle.empty"), 1.0f32, 1.0f32)
-        try dispensed_event(f, mut level, "minecraft:fluid_place", x, y, z)
-        let mud = try f.named_block(String("mud"))
-        _ = level.set_block_limited(tx, ty, tz, f.default_state(mud), 3, UPDATE_LIMIT)
-        left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:glass_bottle")), mut slots, at)
-    } else {
-        left = dispense_default(mut level, x, y, z, front, stack)
+// `ConvertToMudDispenseBehavior.execute`.
+fn exec_convert_to_mud<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
+    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+    if not water_potion(some(stack.copy())) or not f.in_set(try level.state(f, tx, ty, tz), f.tag(String("minecraft:convertible_to_mud"))) {
+        return DispenseResult.Failure
     }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    for _ in 0..5 {
+        let px = f64(x) + level.next_double()
+        let pz = f64(z) + level.next_double()
+        level.send_particles("minecraft:splash", px, f64(y + 1), pz, 1, 0.0, 0.0, 0.0, 1.0)
+    }
+    level.play_sound_at(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, String("item.bottle.empty"), 1.0f32, 1.0f32)
+    try dispensed_event(f, mut level, "minecraft:fluid_place", x, y, z)
+    let mud = try f.named_block(String("mud"))
+    _ = level.set_block_limited(tx, ty, tz, f.default_state(mud), 3, UPDATE_LIMIT)
+    return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:glass_bottle")), mut slots, at))
 }
 
-// The empty bucket's behavior, a `DefaultDispenseItemBehavior`, of `stack` by the dispenser at
-// x, y, z facing `front`, its slots `slots`, `stack` in slot `at`: what's in front taken up by no
-// one, `pickupBlock`, the bucket of it left, `consumeWithRemainder`; else one thrown. Then its
-// click and smoke.
-fn fill_bucket<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
-    var left: Tag? = none
-    if let taken = try pickup_block(e, mut level, x + step_x(front), y + step_y(front), z + step_z(front), false) {
-        let Env { facts: f, .. } = e
-        try dispensed_event(f, mut level, "minecraft:fluid_pickup", x + step_x(front), y + step_y(front), z + step_z(front))
-        left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(taken.item.copy()), mut slots, at)
-    } else {
-        left = throw_one(mut level, x, y, z, front, stack)
-    }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// The glass bottle's behavior, an `OptionalDispenseItemBehavior`, of `stack` by the dispenser at
-// x, y, z facing `front`, its slots `slots`, `stack` in slot `at`: in front, a hive full of honey
-// its bees let out by no one, `releaseBeesAndResetHoneyLevel`, its honey reset, flags 3, and a
-// honey bottle filled, `takeLiquid` (CAL-378); water filled into a water bottle, `takeLiquid`, `consumeWithRemainder`; else
-// one thrown, as `DefaultDispenseItemBehavior` throws it, with a failure's event. Then its smoke.
-fn fill_bottle<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
+// `FillBottleDispenseBehavior.execute`.
+fn exec_fill_bottle<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     let there = try level.state(f, tx, ty, tz)
     if f.in_set(there, f.tag("minecraft:beehives")) and f.is_a(f.block(there), String("BeehiveBlock")) and (f.get_int(there, "honey_level") ?? 0) >= 5 {
@@ -797,58 +867,15 @@ fn fill_bottle<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts,
             try empty_hive(f, mut level, there, tx, ty, tz, m.copy(), none, BEE_RELEASED)
         }
         try dispensed_event(f, mut level, "minecraft:fluid_pickup", x, y, z)
-        let left = consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:honey_bottle")), mut slots, at)
-        level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-        level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        return left
+        return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, item_stack(String("minecraft:honey_bottle")), mut slots, at))
     }
     if not f.fluid_in(there, "minecraft:water") {
-        let left = throw_one(mut level, x, y, z, front, stack)
-        level.level_event(DISPENSER_FAIL, x, y, z, 0)
-        level.level_event(DISPENSER_SMOKE, x, y, z, front)
-        return left
+        return DispenseResult.Failure
     }
     try dispensed_event(f, mut level, "minecraft:fluid_pickup", x, y, z)
-    let left = consume_with_remainder(mut level, x, y, z, front, stack, water_bottle(), mut slots, at)
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    return DispenseResult.Success(consume_with_remainder(mut level, x, y, z, front, stack, water_bottle(), mut slots, at))
 }
 
-// The glowstone's behavior, an `OptionalDispenseItemBehavior`, of `stack` by the dispenser at x,
-// y, z facing `front`: a respawn anchor in front with fewer than 4 charges charged, `charge`, its
-// state one more set with flags 3 and its sound, and one used; one that's full fails; with none,
-// one thrown, as `DefaultDispenseItemBehavior` throws it. Its event, then its smoke.
-fn charge_anchor<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? ! Thrown {
-    let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-    let there = try level.state(f, tx, ty, tz)
-    var left: Tag? = some(stack.copy())
-    var event = DISPENSER_DISPENSE
-    if f.is_a(f.block(there), String("RespawnAnchorBlock")) {
-        let charges = f.get_int(there, "charges") ?? 0
-        if charges != 4 {
-            let charged = try f.with_int(there, String("charges"), charges + 1)
-            _ = level.set_block_limited(tx, ty, tz, charged, 3, UPDATE_LIMIT)
-            // `charge`'s `BLOCK_CHANGE` of its new state, before its sound (CAL-495).
-            try post(f, mut level, String("minecraft:block_change"), f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, EventSource {}, some(charged))
-            level.play_sound(tx, ty, tz, String("block.respawn_anchor.charge"), 1.0f32, 1.0f32)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
-        } else {
-            event = DISPENSER_FAIL
-        }
-    } else {
-        left = throw_one(mut level, x, y, z, front, stack)
-    }
-    level.level_event(event, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// `consumeWithRemainder` of `stack`, giving `remainder`, by the dispenser at x, y, z facing
-// `front`, its slots `slots`, `stack` in slot `at`: one used; where that leaves none, `remainder`
-// is what's left; else it's put into the dispenser, `insertItem`, into each slot that's empty or
-// holds the same, as far as its most there goes, and what doesn't fit is thrown with its event and
-// smoke, as `addToInventoryOrDispense` throws it.
 fn consume_with_remainder<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, remainder: Tag, slots: mut List<Tag?>, at: usize) -> Tag? {
     let n = count_of(some(stack.copy())) - 1
     if n <= 0 {
@@ -889,93 +916,51 @@ fn consume_with_remainder<L: BlockAccess + BlockLevel + DropLevel + RandomSource
     return left
 }
 
-// `DefaultDispenseItemBehavior.dispense` of `stack` by the dispenser at x, y, z facing `front`:
-// one of it thrown, `spawnItem` at accuracy 6, from 0.7 in front of its middle, lower by 0.125 up
-// or down and 0.15625 across, as the level's random draws it; then its click and its smoke. What's
-// left of `stack`.
-fn dispense_default<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
-    let left = throw_one(mut level, x, y, z, front, stack)
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
-}
-
-// `BoatDispenseItemBehavior` of `stack`, of the boat `kind`, by the dispenser at x, y, z facing
-// `front` (CAL-378): with water in front, a boat 1.25 out from the middle along the facing, its
-// width's half and 0.5625, and 1.125 along it up or down, a block higher; with air in front and
-// water under that, there; turned the facing's way, `toYRot`, and one used. Else one thrown as
-// `DefaultDispenseItemBehavior.dispense` throws it, with its click and smoke. Then its click and
-// smoke.
-fn dispense_boat<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: String) -> Tag? ! Thrown {
+// `PlaceBoatDispenseBehavior.execute`.
+fn exec_place_boat<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: String) -> DispenseResult ! Thrown {
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     var lift = 0.0
-    var left: Tag? = none
-    var thrown = false
     if f.is_water(try level.state(f, tx, ty, tz)) {
         lift = 1.0
     } else if not f.is_air(try level.state(f, tx, ty, tz)) or not f.is_water(try level.state(f, tx, ty - 1, tz)) {
-        left = dispense_default(mut level, x, y, z, front, stack)
-        thrown = true
+        return DispenseResult.Failure
     }
-    if not thrown {
-        let out = 0.5625 + f64(1.375f32) / 2.0
-        let sx = f64(x) + 0.5 + f64(step_x(front)) * out
-        let sy = f64(y) + 0.5 + f64(step_y(front)) * f64(1.125f32)
-        let sz = f64(z) + 0.5 + f64(step_z(front)) * out
-        level.add_vehicle(kind.copy(), with_count(stack, 1) ?? stack.copy(), sx, sy + lift, sz, y_rot_of(front), 0.0f32)
-        left = with_count(stack, count_of(some(stack.copy())) - 1)
-    }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    let out = 0.5625 + f64(1.375f32) / 2.0
+    let sx = f64(x) + 0.5 + f64(step_x(front)) * out
+    let sy = f64(y) + 0.5 + f64(step_y(front)) * f64(1.125f32)
+    let sz = f64(z) + 0.5 + f64(step_z(front)) * out
+    level.add_vehicle(kind.copy(), with_count(stack, 1) ?? stack.copy(), sx, sy + lift, sz, y_rot_of(front), 0.0f32)
+    return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
 }
 
-// `MinecartDispenseItemBehavior` of `stack`, of the minecart `kind`, by the dispenser at x, y, z
-// facing `front` (CAL-378): with a rail in front, `#rails`, a minecart 1.125 out from the middle
-// along the facing, at the bottom of the block in front, 0.6 up on a slope and 0.1 else; with air
-// in front and a rail under it, 0.4 down on a slope where it doesn't face down, else 0.9 down;
-// `createMinecart`, and one used. Else one thrown as `DefaultDispenseItemBehavior.dispense` throws
-// it, with its click and smoke. Then its click and smoke.
-fn dispense_cart<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: String) -> Tag? ! Thrown {
+// `PlaceMinecartDispenseBehavior.execute`.
+fn exec_place_minecart<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: String) -> DispenseResult ! Thrown {
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     let rails = f.tag("minecraft:rails")
     let ahead = try level.state(f, tx, ty, tz)
     var lift = 0.0
-    var left: Tag? = none
-    var thrown = false
     if f.in_set(ahead, rails) {
         lift = if sloped(f, ahead) { 0.6 } else { 0.1 }
     } else if not f.is_air(ahead) {
-        left = dispense_default(mut level, x, y, z, front, stack)
-        thrown = true
+        return DispenseResult.Failure
     } else {
         let below = try level.state(f, tx, ty - 1, tz)
         if not f.in_set(below, rails) {
-            left = dispense_default(mut level, x, y, z, front, stack)
-            thrown = true
-        } else {
-            lift = if front != DOWN and sloped(f, below) { -0.4 } else { -0.9 }
+            return DispenseResult.Failure
         }
+        lift = if front != DOWN and sloped(f, below) { -0.4 } else { -0.9 }
     }
-    if not thrown {
-        let sx = f64(x) + 0.5 + f64(step_x(front)) * 1.125
-        let sy = f64(y + step_y(front))
-        let sz = f64(z) + 0.5 + f64(step_z(front)) * 1.125
-        level.add_vehicle(kind.copy(), with_count(stack, 1) ?? stack.copy(), sx, sy + lift, sz, 0.0f32, 0.0f32)
-        left = with_count(stack, count_of(some(stack.copy())) - 1)
-    }
-    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
-    level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return left
+    let sx = f64(x) + 0.5 + f64(step_x(front)) * 1.125
+    let sy = f64(y + step_y(front))
+    let sz = f64(z) + 0.5 + f64(step_z(front)) * 1.125
+    level.add_vehicle(kind.copy(), with_count(stack, 1) ?? stack.copy(), sx, sy + lift, sz, 0.0f32, 0.0f32)
+    return DispenseResult.Success(with_count(stack, count_of(some(stack.copy())) - 1))
 }
 
-// The way the facing `front` turns what faces it, `Direction.toYRot`: up and down as east.
 fn y_rot_of(front: i32) -> f32 {
     return if front == SOUTH { 0.0f32 } else if front == WEST { 90.0f32 } else if front == NORTH { 180.0f32 } else { 270.0f32 }
 }
 
-// Whether the rail `state` slopes, `getRailShape(state).isSlope()`; what isn't a rail is
-// north-south.
 fn sloped(f: Facts, state: u32) -> bool {
     if not is_rail(f, state) {
         return false
@@ -984,8 +969,6 @@ fn sloped(f: Facts, state: u32) -> bool {
     return shape >= 2 and shape <= 5
 }
 
-// `DefaultDispenseItemBehavior.execute` of `stack` by the dispenser at x, y, z facing `front`:
-// one of it thrown, `spawnItem` at accuracy 6. What's left of `stack`.
 fn throw_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
     let one = with_count(stack, 1) ?? stack.copy()
     let sx = f64(x) + 0.5 + f64(step_x(front)) * 0.7
@@ -1000,11 +983,11 @@ fn throw_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut 
     return with_count(stack, count_of(some(stack.copy())) - 1)
 }
 
-// Whether the item `id` is shot as a projectile Calcite has, `registerProjectileBehavior`, with
-// its `DispenseConfig`'s power and uncertainty: 1.1 and 6, a thrown potion's and a bottle o'
-// enchanting's 1.375 and 3.
+/// Whether the item `id` is a standard thrown/shot projectile (`arrow`, `snowball`, `ice_ball`,
+/// `egg`, `experience_bottle`, `splash_potion`, `lingering_potion`) with its default power and
+/// uncertainty.
 pub fn shot_of(id: String) -> (bool, f32, f32) {
-    for n in ["minecraft:arrow", "minecraft:tipped_arrow", "minecraft:spectral_arrow", "minecraft:egg", "minecraft:blue_egg", "minecraft:brown_egg", "minecraft:snowball"] {
+    for n in ["minecraft:arrow", "minecraft:tipped_arrow", "minecraft:spectral_arrow", "minecraft:egg", "minecraft:blue_egg", "minecraft:brown_egg", "minecraft:snowball", "minecraft:ice_ball"] {
         if id == n {
             return (true, 1.1f32, 6.0f32)
         }
@@ -1015,12 +998,8 @@ pub fn shot_of(id: String) -> (bool, f32, f32) {
     return (false, 0.0f32, 0.0f32)
 }
 
-// The type of the mob the spawn egg `stack`, of the item `id`, spawns, its `entity_data`'s `id`,
-// `SpawnEggItem.getType`; none where it isn't one.
 fn egg_kind<L: BlockLevel + DropLevel>(level: L, stack: Tag, id: String) -> String? {
-    if not id.ends_with("_spawn_egg") {
-        return none
-    }
+    _ = id
     let shared = level.world_loot() else return none
     let Tag.Compound(data) = shared.value.items.component(stack, String("minecraft:entity_data")) ?? Tag.End else return none
     if not data.contains("id") {
@@ -1030,10 +1009,8 @@ fn egg_kind<L: BlockLevel + DropLevel>(level: L, stack: Tag, id: String) -> Stri
     return some(kind.copy())
 }
 
-// Whether the entity type `kind`, a whole ID, isn't allowed in peaceful, `EntityTypes`'
-// `notInPeaceful` (CAL-495).
 fn not_in_peaceful(kind: String) -> bool {
-    let names: List<str> = ["blaze", "bogged", "breeze", "cave_spider", "creaking", "creeper", "drowned", "elder_guardian", "enderman", "endermite", "evoker", "ghast", "giant", "guardian", "hoglin", "husk", "illusioner", "magma_cube", "parched", "phantom", "piglin_brute", "pillager", "ravager", "silverfish", "skeleton", "slime", "spider", "stray", "vex", "vindicator", "warden", "witch", "wither", "wither_skeleton", "zoglin", "zombie", "zombie_villager", "zombified_piglin"]
+    let names: List<str> = ["blaze", "bogged", "breeze", "cave_spider", "creaking", "creeper", "drowned", "elder_guardian", "enderman", "endermite", "evoker", "frostbite", "ghast", "giant", "guardian", "hoglin", "husk", "illusioner", "magma_cube", "parched", "phantom", "piglin_brute", "pillager", "ravager", "silverfish", "skeleton", "slime", "spider", "stray", "vex", "vindicator", "warden", "witch", "wither", "wither_skeleton", "zoglin", "zombie", "zombie_villager", "zombified_piglin"]
     for n in names {
         if kind == "minecraft:{n}" {
             return true
@@ -1042,18 +1019,6 @@ fn not_in_peaceful(kind: String) -> bool {
     return false
 }
 
-
-// Whether `stack` has an equippable, `DataComponents.EQUIPPABLE`.
-fn equippable<L: BlockLevel + DropLevel>(level: L, stack: Tag) -> bool {
-    let shared = level.world_loot() else return false
-    return shared.value.items.component(stack, String("minecraft:equippable")) != none
-}
-
-// `EquipmentDispenseItemBehavior.dispenseEquipment` of `stack` into the block x, y, z in front
-// of a dispenser (CAL-378): its equippable's slot, where it's `dispensable`; the first living
-// entity whose box meets the block, in the level's order, that may wear it there,
-// `canEquipWithDispenser`, its type among the equippable's `allowed_entities` where it has them,
-// `canBeEquippedBy`; one of it put on that, `add_equip`. Whether one was.
 fn equip_in_front<L: BlockLevel + DropLevel>(level: mut L, x: i32, y: i32, z: i32, stack: Tag) -> bool {
     let shared = level.world_loot() else return false
     let Tag.Compound(e) = shared.value.items.component(stack, String("minecraft:equippable")) ?? Tag.End else return false
@@ -1071,21 +1036,20 @@ fn equip_in_front<L: BlockLevel + DropLevel>(level: mut L, x: i32, y: i32, z: i3
     let k = slot else return false
     let ws = level.wearers()
     let block = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x + 1), max_y: f64(y + 1), max_z: f64(z + 1) }
-    for at in wearers_in(ws, block) {
-        if k >= ws[at].open.len() or not ws[at].open[k] {
+    for idx in wearers_in(ws, block) {
+        if k >= ws[idx].open.len() or not ws[idx].open[k] {
             continue
         }
-        if e.contains("allowed_entities") and not shared.value.items.entity_allowed(e["allowed_entities"], ws[at].kind.copy()) {
+        if e.contains("allowed_entities") and not shared.value.items.entity_allowed(e["allowed_entities"], ws[idx].kind.copy()) {
             continue
         }
         let one = with_count(stack, 1) ?? stack.copy()
-        level.add_equip(ws[at].id, k, one)
+        level.add_equip(ws[idx].id, k, one)
         return true
     }
     return false
 }
 
-// The item of `stack`.
 fn item_id(stack: Tag) -> String {
     let Tag.Compound(m) = stack else return String("minecraft:air")
     if not m.contains("id") {
@@ -1097,7 +1061,6 @@ fn item_id(stack: Tag) -> String {
     }
 }
 
-// The way the dispenser `state` faces, its `facing`.
 fn facing(f: Facts, state: u32) -> i32 {
     let name = f.get_name(state, "facing") ?? String("north")
     if name == "down" {
@@ -1118,8 +1081,6 @@ fn facing(f: Facts, state: u32) -> i32 {
     return NORTH
 }
 
-// `level.gameEvent(null, event, pos)` of a dispenser's behavior, at the middle of the block x, y,
-// z, made by no one (CAL-654).
 fn dispensed_event<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: str, x: i32, y: i32, z: i32) ! Thrown {
     try post(f, mut level, String(event), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
 }

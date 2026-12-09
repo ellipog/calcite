@@ -5,7 +5,7 @@
 module world.water_blocks
 
 import random.source.{RandomSource}
-import world.block_level.{BlockLevel, destroy_block, remove_block}
+import world.block_level.{BlockLevel, STRAW_BED_BROKEN, destroy_block, remove_block}
 import world.game_events.{post_at_block}
 import world.level_writer.{UPDATE_LIMIT}
 import world.pos.{BlockPos}
@@ -179,29 +179,71 @@ pub fn frosted_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
     level.schedule_block(block, x, y, z, delay, 0)
 }
 
-// `FrostedIceBlock.slightlyMelt`: under age 3 it's a step older, set with flags 2, and hasn't
-// melted; at 3 it melts.
+// `CrackingIceBlock.slightlyMelt` for `FrostedIceBlock`: under age 3 it's a step older, set with
+// flags 2, emits `BLOCK_CHANGE` of the pre-increment state, and hasn't melted; at 3 it melts.
 fn slightly_melt<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let age = f.get_int(state, "age") ?? 0
     if age < 3 {
         _ = level.set_block_limited(x, y, z, try f.with_int(state, "age", age + 1), 2, UPDATE_LIMIT)
+        try post_at_block(f, mut level, "block_change", x, y, z, some(state))
         return false
     }
     try melt(f, mut level, state, x, y, z)
     return true
 }
 
-// `IceBlock.melt` of the frosted ice `state`: gone where water evaporates, `removeBlock`;
-// elsewhere water, set with flags 3, which is told its block changed, then `BLOCK_DESTROY` made by
-// nothing of the ice, `Context.of(state)` (CAL-698).
+// `IceBlock.melt` of the frosted ice `state`: emits `BLOCK_DESTROY` of the ice first, then gone
+// where water evaporates, `removeBlock`, or water elsewhere, set with flags 3, which is told its
+// block changed.
 fn melt<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    try post_at_block(f, mut level, "block_destroy", x, y, z, some(state))
     if level.water_evaporates(x, y, z) {
         _ = try remove_block(f, mut level, x, y, z)
         return
     }
     _ = level.set_block_limited(x, y, z, f.ids.water_state, 3, UPDATE_LIMIT)
     level.neighbour_changed(x, y, z, f.ids.water)
-    try post_at_block(f, mut level, "block_destroy", x, y, z, some(state))
+}
+
+/// `BrittleIceBlock.stepOn` after the entity/protection check: if no 24-tick cooldown is pending,
+/// cracks the block (`slightlyMelt`); when that breaks it at age 3, propagates cracking to the 6
+/// adjacent brittle ice blocks (`propagateMelting`), scheduling 24-tick cooldowns on cracked
+/// neighbours, and always schedules a 24-tick cooldown on `pos`.
+pub fn brittle_step<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let block = f.block(state)
+    if level.has_block_tick(block, x, y, z) {
+        return
+    }
+    if try brittle_slightly_melt(e, mut level, state, x, y, z) {
+        for d in 0..6 {
+            let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+            let beside = try level.state(f, nx, ny, nz)
+            if f.block(beside) == block and not try brittle_slightly_melt(e, mut level, beside, nx, ny, nz) {
+                level.schedule_block(block, nx, ny, nz, 24, 0)
+            }
+        }
+    }
+    level.schedule_block(block, x, y, z, 24, 0)
+}
+
+// `CrackingIceBlock.slightlyMelt` for `BrittleIceBlock`: under age 3 increments age (flags 2),
+// plays `block.brittle_ice.crack`, emits level event 2014 ONLY on pre-increment age 0, and posts
+// `BLOCK_CHANGE`; at age 3 destroys without drops (`destroyBlock(pos, false)`).
+fn brittle_slightly_melt<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let Env { facts: f, .. } = e
+    let age = f.get_int(state, "age") ?? 0
+    if age < 3 {
+        _ = level.set_block_limited(x, y, z, try f.with_int(state, "age", age + 1), 2, UPDATE_LIMIT)
+        level.play_sound(x, y, z, String("block.brittle_ice.crack"), 1.0f32, 1.0f32)
+        if age == 0 {
+            level.level_event(STRAW_BED_BROKEN, x, y, z, i32.wrap(state))
+        }
+        try post_at_block(f, mut level, "block_change", x, y, z, some(state))
+        return false
+    }
+    _ = try destroy_block(e, mut level, x, y, z, false, none, UPDATE_LIMIT)
+    return true
 }
 
 // `FrostedIceBlock.fewerNeigboursThan`: whether fewer than `most` of the six around x, y, z, in

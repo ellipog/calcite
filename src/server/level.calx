@@ -112,14 +112,16 @@ import world.block_entity_updates.{block_entity_class, block_entity_ids, block_e
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark, with_damage}
+import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
 import resources.identifier.{Identifier}
-import world.dispenser.{dispense_from}
+import world.dispenser.{dispense_from, worn_by}
+import world.transformers.{Transformers, transform_at}
 import world.uuids.{uuid_of}
-import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, pop_resource, spill_stack}
+import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by}
-import world.menu.{CHEST_MENU, count_of, empty_stack, map_post_processed}
+import world.menu.{CHEST_MENU, count_of, empty_stack, map_post_processed, with_count}
 import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
@@ -133,7 +135,7 @@ import world.lent_world.{LentWorld}
 import world.random_sequences.{RandomSequences, SequenceRandom}
 import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
-import world.copper.{first as copper_first, previous as copper_previous, waxed, weathers}
+import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
 import world.block_updates.{after_removal, blank, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
@@ -155,7 +157,7 @@ import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
-import worldgen.predicates.{PredAccess}
+import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
 import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{ItemCodecs}
@@ -170,7 +172,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
-import worldgen.shapes.{Shape, edge_faces, update_from_neighbours, update_shape}
+import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, direction_property}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Bounds, EntityInfo, Template, TemplateAsk, empty_template, template_file_parts, template_from, template_of, tree_report}
@@ -1467,6 +1469,7 @@ pub struct Level {
     /// What placing reads of blocks and items, the network's, lent the level as it ticks, for a
     /// dispensed shulker box (CAL-1087).
     pub place_facts: PlaceFacts? = none
+    transformers: Transformers? = none
     /// The game rule `spread_vines`, which vines' random ticks ask (CAL-380).
     pub spread_vines: bool = true
     /// Whether `spawn_wardens` is on, as the network sets it (CAL-275).
@@ -6098,6 +6101,26 @@ impl Level {
         }
     }
 
+    /// `BrittleIceBlock.stepOn` at `x`, `y`, `z`, after entity/protection checks.
+    pub fn step_brittle_ice(mut self, x: i32, y: i32, z: i32) {
+        let shared = self.env.copy() else return
+        let Env { facts: f, .. } = shared.value
+        let state = match self.state(f, x, y, z) {
+            ok(s) => s,
+            err(thrown) => {
+                self.report(thrown.message)
+                return
+            },
+        }
+        if not f.is_a(f.block(state), String("BrittleIceBlock")) {
+            return
+        }
+        match brittle_step(shared.value, mut self, state, x, y, z) {
+            ok => {},
+            err(thrown) => self.report(thrown.message),
+        }
+    }
+
     /// `LayeredCauldronBlock.handleEntityOnFireInside` of the cauldron at `x`, `y`, `z` something
     /// burnt in (CAL-172): where it's a water or powder snow cauldron still, a powder snow one
     /// taken as water as full, then a level less, `lowerFillLevel`, none an empty cauldron, set and
@@ -9241,12 +9264,20 @@ impl Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
-        let dx = (self.next_float() - 0.5f32) * 0.7f32
-        let dz = (self.next_float() - 0.5f32) * 0.7f32
-        let x = f64(pos.x) + 0.5 + f64(dx)
-        let y = f64(pos.y) + 1.01
-        let z = f64(pos.z) + 0.5 + f64(dz)
-        self.add_dropped(x, y, z, record)
+        let playlist = match is_in_playlist_mode(f, self, pos.x, pos.y, pos.z) {
+            ok(b) => b,
+            err(_) => false,
+        }
+        if playlist {
+            self.add_dropped(f64(pos.x) + 0.5, f64(pos.y) + 2.2, f64(pos.z) + 0.5, record)
+        } else {
+            let dx = (self.next_float() - 0.5f32) * 0.7f32
+            let dz = (self.next_float() - 0.5f32) * 0.7f32
+            let x = f64(pos.x) + 0.5 + f64(dx)
+            let y = f64(pos.y) + 1.01
+            let z = f64(pos.z) + 0.5 + f64(dz)
+            self.add_dropped(x, y, z, record)
+        }
         match song_changed(f, mut self, f.block(old), pos.x, pos.y, pos.z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
@@ -14666,6 +14697,7 @@ impl Level {
     /// as `StructureTemplateManager.onResourceManagerReload` swaps the resource manager and
     /// clears what it holds (CAL-826). One made after reads them as it's made.
     pub fn templates_reloaded(mut self, data: Shared<Data>) {
+        self.transformers = none
         self.template_reloads += 1
         // The server's one service told here, before anything after the reload asks it, as its
         // generator's thread tells it too, later; it lets go once for each (CAL-1000).
@@ -16350,6 +16382,98 @@ impl BlockLevel for Level {
         if self.dispensed_found(before) and self.finders_ahead().dispensers {
             self.egg_due = true
         }
+    }
+
+    fn dispense_transform(mut self, e: Env, transformer_id: String, stack: Tag, x: i32, y: i32, z: i32, face: i32) -> (bool, Tag?) ! Thrown {
+        let Env { facts: f, .. } = e
+        let setup = self.gen.copy() ?? self.place_gen.copy()
+        if let s = setup {
+            var lines = List<Entry>()
+            if let zip = match setup_data(s, mut lines) { ok(got) => some(got), err(_) => none } {
+                let rd = Readers { blocks: s.blocks.copy(), fluids: s.fluids.copy(), biomes: s.biomes.copy() }
+                var ts = self.transformers.take() ?? Transformers.new()
+                let which = match ts.read(zip, f, rd, transformer_id.copy()) {
+                    ok(i) => some(i),
+                    err(_) => none,
+                }
+                if let idx = which {
+                    var random = self.lend_level_random()
+                    let found = match transform_at(e, ts, self, mut random, idx, face, x, y, z) {
+                        ok(found_t) => found_t,
+                        err(_) => none,
+                    }
+                    self.give_back_level_random(random)
+                    let t_found = found
+                    let transform_opt = if let (i, made) = t_found { some((ts.list[idx][i].copy(), made)) } else { none }
+                    self.transformers = some(ts)
+                    let (t, made) = transform_opt else return (false, some(stack.copy()))
+                    var state = made
+                    if t.update_shape {
+                        state = try update_from_neighbours(e, mut self, made, x, y, z)
+                    }
+                    let old = try self.state(f, x, y, z)
+                    if let table = t.loot {
+                        for dropped in interaction_drops(f, mut self, table.copy(), old, x, y, z, stack.copy()) {
+                            pop_resource(mut self, x, y, z, dropped.copy())
+                        }
+                    }
+                    let stackable = if let shared = self.world_loot() { shared.value.items.max_stack_size(stack.copy()) > 1 } else { true }
+                    var left: Tag? = some(stack.copy())
+                    if stackable {
+                        if t.consume {
+                            left = with_count(stack, count_of(some(stack.copy())) - 1)
+                        }
+                    } else if t.damage > 0 {
+                        left = worn_by(f, mut self, stack, t.damage)
+                    }
+                    _ = self.set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
+                    if let sound = t.sound {
+                        self.play_sound(x, y, z, sound.copy(), 1.0f32, 1.0f32)
+                    }
+                    if t.event != 0 {
+                        self.level_event(t.event, x, y, z, 0)
+                    }
+                    try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+                    if t.copper_chest and f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
+                        if let parts = try chest_parts(f, self, old, x, y, z, true) {
+                            for (ox, oy, oz) in parts {
+                                if ox != x or oy != y or oz != z {
+                                    let there = try self.state(f, ox, oy, oz)
+                                    try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
+                                    if t.event != 0 {
+                                        self.level_event(t.event, ox, oy, oz, 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return (true, left)
+                }
+                self.transformers = some(ts)
+            }
+        }
+        if transformer_id == "minecraft:honeycomb" {
+            let old = try self.state(f, x, y, z)
+            if let next = waxed_state(f, old) {
+                _ = self.set_block_limited(x, y, z, next, 11, UPDATE_LIMIT)
+                self.play_sound(x, y, z, String("item.honeycomb.wax_on"), 1.0f32, 1.0f32)
+                self.level_event(3003, x, y, z, 0)
+                try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(next))
+                if f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
+                    if let parts = try chest_parts(f, self, old, x, y, z, true) {
+                        for (ox, oy, oz) in parts {
+                            if ox != x or oy != y or oz != z {
+                                let there = try self.state(f, ox, oy, oz)
+                                try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
+                                self.level_event(3003, ox, oy, oz, 0)
+                            }
+                        }
+                    }
+                }
+                return (true, with_count(stack, count_of(some(stack.copy())) - 1))
+            }
+        }
+        return (false, some(stack.copy()))
     }
 
     fn touch_block_entity(mut self, x: i32, y: i32, z: i32) {
