@@ -13,8 +13,8 @@ import worldgen.facts.{DOWN, EAST, FULL, Facts, NORTH, RIGID, SOUTH, UP, WATER_F
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{find_any_shape}
 import worldgen.region.{Region}
-import worldgen.signals.{has_neighbour_signal, repeater_locked, wire_connections, wire_cross, wire_holds, wire_side}
-import worldgen.survive.{Env, attaches_at, can_survive, direction_property, facing_of, sturdy_face}
+import worldgen.signals.{best_neighbour_signal, has_neighbour_signal, repeater_locked, wire_connections, wire_cross, wire_holds, wire_side}
+import worldgen.survive.{Env, attaches_at, can_survive, direction_property, facing_of, sturdy_face, sturdy_there}
 
 /// `BlockState.updateShape` of `state` at the block, toward `d`, where `neighbour` is.
 pub fn update_shape<R: BlockAccess + RandomSource>(e: Env, r: mut R, state: u32, x: i32, y: i32, z: i32, d: i32, neighbour: u32) -> u32 ! Thrown {
@@ -1462,12 +1462,14 @@ fn collect_line_faces(shape: Shape, x0: i32, y0: i32, z0: i32, size: i32, axis: 
     }
 }
 
-/// Simulates `Level.setBlock(..., flags)` -> `updateNeighborsAt` (`TntBlock.neighborChanged` ->
-/// `TntBlock.prime`) and `updateNeighbourShapes` (`UPDATE_SHAPE_ORDER` -> `Block.updateOrDestroy`)
-/// on a runtime `Region` (`r.in_level()`), so mid-feature `PrimedTnt` RNG draws, cleared TNT
-/// cells, and dependent shape breaks (`lily_pad`/`frogspawn`/carpets) take effect synchronously
-/// before later feature iterations inspect them (CAL-1466, CAL-1470). During worldgen
-/// (`not r.in_level()`), performs a plain `r.set_block`.
+/// Simulates `Level.setBlock(..., flags)` -> `after_removal`, `updateNeighborsAt`, and
+/// `updateNeighbourShapes` (`CollectingNeighborUpdater` DFS order) on a runtime `Region`
+/// (`r.in_level()`), so mid-feature `PrimedTnt` RNG draws, `DoorBlock`/`TrapDoorBlock`/
+/// `FenceGateBlock` `playSound` floats and top-block breaks, `RedstoneWireBlock` power propagation
+/// and shape cascades, `BaseRailBlock`/`DiodeBlock`/`RedstoneWireBlock` `neighborChanged` breaks,
+/// and `updateShape` breaks (`lily_pad`/`frogspawn`/carpets/torches) take effect synchronously in
+/// Vanilla order before later feature iterations inspect them (CAL-1466, CAL-1470, CAL-1474).
+/// During worldgen (`not r.in_level()`), performs a plain `r.set_block`.
 pub fn set_live_block<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     if not r.in_level() {
@@ -1478,10 +1480,17 @@ pub fn set_live_block<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i3
     if not set or old == state {
         return set
     }
+    try run_live_side_effects(e, mut r, mut rand, x, y, z, old, state, flags, 512)
+    return true
+}
+
+/// Runs synchronous `after_removal` + `updateNeighborsAt` + `updateNeighbourShapes` side effects
+/// after a runtime `Region` block change from `old` to `state` with `flags` (CAL-1470, CAL-1474).
+pub fn run_live_side_effects<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
     let prev = r.suppress_ticks
     r.suppress_ticks = true
     var failed: Thrown? = none
-    match live_set_side_effects(e, mut r, mut rand, x, y, z, state, flags, 511) {
+    match drive_live_updates(e, mut r, mut rand, x, y, z, old, state, flags, limit) {
         ok => {},
         err(thrown) => failed = some(thrown),
     }
@@ -1489,64 +1498,415 @@ pub fn set_live_block<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i3
     if let thrown = failed {
         fail thrown
     }
-    return true
 }
 
-fn live_set_side_effects<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32) ! Thrown {
-    if (flags & 1) != 0 {
-        try prime_neighbour_tnt(e, mut r, mut rand, x, y, z, limit)
-    }
-    if (flags & 16) == 0 {
-        try cascade_destroy_shapes(e, mut r, mut rand, x, y, z, state, limit)
-    }
+enum LiveUpdate {
+    Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32 }
+    Simple { x: i32, y: i32, z: i32, source: u32 }
+    Shape { d: i32, neighbour: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32 }
 }
 
-// Simulates `updateNeighborsAt` (`NeighborUpdater.UPDATE_ORDER`) -> `TntBlock.neighborChanged` ->
-// `TntBlock.prime` + `Level.removeBlock(npos, false)` on a runtime `Region` (CAL-1470).
-fn prime_neighbour_tnt<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, limit: i32) ! Thrown {
-    if not r.tnt_explodes {
-        return
-    }
-    let Env { facts: f, .. } = e
-    let order: List<i32> = [WEST, EAST, DOWN, UP, NORTH, SOUTH]
-    for d in order {
-        let nx = x + step_x(d)
-        let ny = y + step_y(d)
-        let nz = z + step_z(d)
-        let nb = try r.state(f, nx, ny, nz)
-        if f.is_a(f.block(nb), "TntBlock") and try has_neighbour_signal(f, r, nx, ny, nz, true) {
-            if let legacy = try r.prime_tnt_silent(f, nx, ny, nz, mut rand) {
-                try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, legacy, limit - 1)
+const LIVE_MAX_CHAINED: i32 = 1000000
+
+fn live_update_order(i: i32) -> i32 {
+    if i == 0 { return WEST }
+    if i == 1 { return EAST }
+    if i == 2 { return DOWN }
+    if i == 3 { return UP }
+    if i == 4 { return NORTH }
+    return SOUTH
+}
+
+fn live_push_multi(added: mut List<LiveUpdate>, x: i32, y: i32, z: i32, source: u32, skip: i32) {
+    let first = if live_update_order(0) == skip { 1 } else { 0 }
+    added.push(LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first })
+}
+
+fn drive_live_updates<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
+    var stack = List<LiveUpdate>()
+    var added = List<LiveUpdate>()
+    try live_after_set(e.facts, mut r, mut added, x, y, z, old, state, flags, limit)
+    var count = 0
+    while not stack.is_empty() or not added.is_empty() {
+        var i = added.len()
+        while i > 0 {
+            i -= 1
+            if count < LIVE_MAX_CHAINED {
+                stack.push(added[i])
+                count += 1
+            }
+        }
+        added.clear()
+        if stack.is_empty() {
+            break
+        }
+        let top = stack.len() - 1
+        while added.is_empty() {
+            let u = stack[top]
+            if not try run_live_next(e, mut r, mut rand, mut stack, mut added, top, u) {
+                _ = stack.pop()
+                break
             }
         }
     }
 }
 
-/// Simulates `Level.setBlock(..., 3)` -> `updateNeighbourShapes` (`UPDATE_SHAPE_ORDER`) ->
-/// `Block.updateOrDestroy` on a runtime `Region` so dependent blocks break synchronously with
-/// planned `popResource` RNG draws and leave `AIR` before later feature iterations inspect them
-/// (CAL-1466, CAL-1470).
-pub fn cascade_destroy_shapes<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, state: u32, limit: i32) ! Thrown {
-    if limit <= 0 {
+fn run_live_next<T: RandomSource>(e: Env, r: mut Region, rand: mut T, stack: mut List<LiveUpdate>, added: mut List<LiveUpdate>, top: usize, u: LiveUpdate) -> bool ! Thrown {
+    let Env { facts: f, .. } = e
+    match u {
+        LiveUpdate.Shape { d, neighbour, x, y, z, flags, limit } => {
+            let nb = try r.state(f, x, y, z)
+            if (flags & 128) != 0 and f.block(nb) == f.ids.redstone_wire {
+                return false
+            }
+            let made = try update_shape(e, mut r, nb, x, y, z, d, neighbour)
+            if made == nb {
+                return false
+            }
+            if f.is_air(made) {
+                if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
+                    try live_after_set(f, mut r, mut added, x, y, z, nb, legacy, 3, limit)
+                }
+            } else {
+                let next_flags = flags & -33
+                if r.put_silent(f, x, y, z, made, next_flags) {
+                    try live_after_set(f, mut r, mut added, x, y, z, nb, made, next_flags, limit)
+                }
+            }
+            return false
+        },
+        LiveUpdate.Simple { x, y, z, source } => {
+            let state = try r.state(f, x, y, z)
+            try live_neighbour_changed(e, mut r, mut rand, state, x, y, z, source, mut added)
+            return false
+        },
+        LiveUpdate.Multi { x, y, z, source, skip, next } => {
+            let d = live_update_order(next)
+            var after = next + 1
+            if after < 6 and live_update_order(after) == skip {
+                after += 1
+            }
+            let nx = x + step_x(d)
+            let ny = y + step_y(d)
+            let nz = z + step_z(d)
+            let state = try r.state(f, nx, ny, nz)
+            stack[top] = LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after }
+            try live_neighbour_changed(e, mut r, mut rand, state, nx, ny, nz, source, mut added)
+            return after < 6
+        },
+    }
+}
+
+fn live_after_set(f: Facts, r: mut Region, added: mut List<LiveUpdate>, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
+    let old_block = f.block(old)
+    let new_block = f.block(state)
+    if (old_block != new_block or f.is_a(new_block, "BaseRailBlock")) and (flags & 1) != 0 {
+        try live_after_removal(f, mut r, old, x, y, z, mut added, limit)
+    }
+    if (flags & 1) != 0 {
+        live_push_multi(mut added, x, y, z, old_block, -1)
+    }
+    if (flags & 16) == 0 and limit > 0 {
+        let shape_flags = flags & -34
+        try live_indirect_shapes(f, r, old, x, y, z, shape_flags, limit - 1, mut added)
+        let order: List<i32> = [WEST, EAST, NORTH, SOUTH, DOWN, UP]
+        for d in order {
+            added.push(LiveUpdate.Shape { d: opposite(d), neighbour: state, x: x + step_x(d), y: y + step_y(d), z: z + step_z(d), flags: shape_flags, limit: limit - 1 })
+        }
+        try live_indirect_shapes(f, r, state, x, y, z, shape_flags, limit - 1, mut added)
+    }
+}
+
+fn live_indirect_shapes(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32, added: mut List<LiveUpdate>) ! Thrown {
+    let wire = f.ids.redstone_wire
+    if f.block(state) != wire {
         return
     }
-    let Env { facts: f, .. } = e
-    let order: List<i32> = [WEST, EAST, NORTH, SOUTH, DOWN, UP]
-    for d in order {
-        let nx = x + step_x(d)
-        let ny = y + step_y(d)
-        let nz = z + step_z(d)
-        let nb = try r.state(f, nx, ny, nz)
-        let made = try update_shape(e, mut r, nb, nx, ny, nz, opposite(d), state)
-        if made == nb {
+    for i in 0..4 {
+        let d = horizontal(i)
+        if (f.get_name(state, direction_property(d)) ?? String("none")) == "none" {
             continue
         }
-        if f.is_air(made) {
-            if let legacy = try r.cascade_destroy(f, nx, ny, nz, mut rand) {
-                try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, legacy, limit - 1)
-            }
-        } else if r.put_silent(f, nx, ny, nz, made, 1) {
-            try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, made, limit - 1)
+        let (nx, nz) = (x + step_x(d), z + step_z(d))
+        let beside = try r.state(f, nx, y, nz)
+        if f.block(beside) == wire {
+            continue
         }
+        for dy in [-1, 1] {
+            let there = try r.state(f, nx, y + dy, nz)
+            if f.block(there) == wire {
+                let neighbour = try r.state(f, x, y + dy, z)
+                added.push(LiveUpdate.Shape { d: opposite(d), neighbour: neighbour, x: nx, y: y + dy, z: nz, flags: flags, limit: limit })
+            }
+        }
+    }
+}
+
+fn live_after_removal(f: Facts, r: mut Region, old: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>, limit: i32) ! Thrown {
+    let block = f.block(old)
+    let kind = f.removal_class(block)
+    if kind == "DiodeBlock" {
+        let facing = try facing_of(f, old)
+        let back = opposite(facing)
+        let (fx, fy, fz) = (x + step_x(back), y + step_y(back), z + step_z(back))
+        added.push(LiveUpdate.Simple { x: fx, y: fy, z: fz, source: block })
+        live_push_multi(mut added, fx, fy, fz, block, facing)
+        return
+    }
+    if kind == "RedstoneTorchBlock" {
+        for d in 0..6 {
+            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+        }
+        return
+    }
+    if kind == "BaseRailBlock" {
+        let shape = f.get_name(old, "shape") ?? String()
+        if shape == "ascending_east" or shape == "ascending_west" or shape == "ascending_north" or shape == "ascending_south" {
+            live_push_multi(mut added, x, y + 1, z, block, -1)
+        }
+        if f.class_name(block) != "RailBlock" {
+            live_push_multi(mut added, x, y, z, block, -1)
+            live_push_multi(mut added, x, y - 1, z, block, -1)
+        }
+        return
+    }
+    if kind == "RedstoneWireBlock" {
+        for d in 0..6 {
+            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+        }
+        try live_wire_power(f, mut r, old, x, y, z, mut added, limit)
+        try live_wire_neighbours_of_wires(f, r, block, x, y, z, mut added)
+        return
+    }
+    if kind == "ButtonBlock" or kind == "LeverBlock" {
+        if f.get_bool(old, "powered") {
+            let face = f.get_name(old, "face") ?? String("wall")
+            let facing = try facing_of(f, old)
+            let d = if face == "floor" { DOWN } else if face == "ceiling" { UP } else { opposite(facing) }
+            live_push_multi(mut added, x, y, z, block, -1)
+            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+        }
+        return
+    }
+    if kind == "BasePressurePlateBlock" {
+        let powered = if f.has(old, "power") { (f.get_int(old, "power") ?? 0) > 0 } else { f.get_bool(old, "powered") }
+        if powered {
+            live_push_multi(mut added, x, y, z, block, -1)
+            live_push_multi(mut added, x, y - 1, z, block, -1)
+        }
+        return
+    }
+}
+
+fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, state: u32, x: i32, y: i32, z: i32, source: u32, added: mut List<LiveUpdate>) ! Thrown {
+    let Env { facts: f, .. } = e
+    let block = f.block(state)
+    let kind = f.neighbour_class(block)
+    if kind == "TntBlock" {
+        if r.tnt_explodes and try has_neighbour_signal(f, r, x, y, z, true) {
+            if let legacy = try r.prime_tnt_silent(f, x, y, z, mut rand) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, legacy, 3, 512)
+            }
+        }
+        return
+    }
+    if kind == "DoorBlock" {
+        let other = if (f.get_name(state, "half") ?? String("lower")) == "lower" { 1 } else { -1 }
+        let powered = try has_neighbour_signal(f, r, x, y, z, true) or try has_neighbour_signal(f, r, x, y + other, z, true)
+        if source != block and powered != f.get_bool(state, "powered") {
+            if powered != f.get_bool(state, "open") {
+                if f.toggle_sound(block, powered) != none {
+                    r.toggle_float_silent(mut rand)
+                }
+            }
+            let next = try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered)
+            if r.put_silent(f, x, y, z, next, 2) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, next, 2, 512)
+            }
+        }
+        return
+    }
+    if kind == "TrapDoorBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            var next = state
+            if f.get_bool(state, "open") != powered {
+                next = try f.with_bool(next, "open", powered)
+                if f.toggle_sound(block, powered) != none {
+                    r.toggle_float_silent(mut rand)
+                }
+            }
+            next = try f.with_bool(next, "powered", powered)
+            if r.put_silent(f, x, y, z, next, 2) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, next, 2, 512)
+            }
+        }
+        return
+    }
+    if kind == "FenceGateBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            let next = try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered)
+            if r.put_silent(f, x, y, z, next, 2) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, next, 2, 512)
+            }
+            if f.get_bool(state, "open") != powered {
+                if f.toggle_sound(block, powered) != none {
+                    r.toggle_float_silent(mut rand)
+                }
+            }
+        }
+        return
+    }
+    if kind == "RedstoneWireBlock" {
+        if try can_survive(e, r, state, x, y, z) {
+            try live_wire_power(f, mut r, state, x, y, z, mut added, 512)
+        } else {
+            if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, legacy, 3, 512)
+            }
+        }
+        return
+    }
+    if kind == "DiodeBlock" {
+        let here = try r.state(f, x, y, z)
+        if f.block(here) != block {
+            return
+        }
+        if not try can_survive(e, r, state, x, y, z) {
+            if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, legacy, 3, 512)
+                for d in 0..6 {
+                    live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+                }
+            }
+        }
+        return
+    }
+    if kind == "BaseRailBlock" {
+        let here = try r.state(f, x, y, z)
+        if f.block(here) != block {
+            return
+        }
+        if try rail_should_be_removed(f, r, state, x, y, z) {
+            if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
+                try live_after_set(f, mut r, mut added, x, y, z, state, legacy, 3, 512)
+            }
+        }
+        return
+    }
+}
+
+fn rail_should_be_removed(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    if not try sturdy_there(f, r, x, y - 1, z, UP, RIGID) {
+        return true
+    }
+    let shape = f.get_name(state, "shape") ?? String()
+    if shape == "ascending_east" {
+        return not try sturdy_there(f, r, x + 1, y, z, UP, RIGID)
+    }
+    if shape == "ascending_west" {
+        return not try sturdy_there(f, r, x - 1, y, z, UP, RIGID)
+    }
+    if shape == "ascending_north" {
+        return not try sturdy_there(f, r, x, y, z - 1, UP, RIGID)
+    }
+    if shape == "ascending_south" {
+        return not try sturdy_there(f, r, x, y, z + 1, UP, RIGID)
+    }
+    return false
+}
+
+fn live_wire_power(f: Facts, r: mut Region, state: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>, limit: i32) ! Thrown {
+    let target = try live_wire_target(f, r, x, y, z)
+    if (f.get_int(state, "power") ?? 0) == target {
+        return
+    }
+    if try r.state(f, x, y, z) == state {
+        let next = try f.with_int(state, "power", target)
+        if r.put_silent(f, x, y, z, next, 2) {
+            try live_after_set(f, mut r, mut added, x, y, z, state, next, 2, limit)
+        }
+    }
+    let wire = f.ids.redstone_wire
+    for (px, py, pz) in live_hash_set_order(x, y, z) {
+        live_push_multi(mut added, px, py, pz, wire, -1)
+    }
+}
+
+fn live_wire_target(f: Facts, r: Region, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    let s = try best_neighbour_signal(f, r, x, y, z, false)
+    if s == 15 {
+        return 15
+    }
+    return s.max(try live_incoming_wire(f, r, x, y, z))
+}
+
+fn live_incoming_wire(f: Facts, r: Region, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    var most = 0
+    for i in 0..4 {
+        let d = horizontal(i)
+        let (nx, nz) = (x + step_x(d), z + step_z(d))
+        let next = try r.state(f, nx, y, nz)
+        most = most.max(live_wire_power_of(f, next))
+        if f.redstone_conductor(next) {
+            if not f.redstone_conductor(try r.state(f, x, y + 1, z)) {
+                most = most.max(live_wire_power_of(f, try r.state(f, nx, y + 1, nz)))
+            }
+        } else {
+            most = most.max(live_wire_power_of(f, try r.state(f, nx, y - 1, nz)))
+        }
+    }
+    return (most - 1).max(0)
+}
+
+fn live_wire_power_of(f: Facts, state: u32) -> i32 {
+    if f.block(state) != f.ids.redstone_wire {
+        return 0
+    }
+    return f.get_int(state, "power") ?? 0
+}
+
+fn live_hash_set_order(x: i32, y: i32, z: i32) -> List<(i32, i32, i32)> {
+    var all = List<(i32, i32, i32)>()
+    all.push((x, y, z))
+    for d in 0..6 {
+        all.push((x + step_x(d), y + step_y(d), z + step_z(d)))
+    }
+    var out = List<(i32, i32, i32)>()
+    for bucket in 0u32..16 {
+        for (px, py, pz) in all {
+            let h = u32.wrap((i64(py) + i64(pz) * 31) * 31 + i64(px))
+            if ((h ^ (h >> 16)) & 15) == bucket {
+                out.push((px, py, pz))
+            }
+        }
+    }
+    return out
+}
+
+fn live_wire_neighbours_of_wires(f: Facts, r: Region, wire: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>) ! Thrown {
+    for i in 0..4 {
+        let d = horizontal(i)
+        try live_corner_change(f, r, wire, x + step_x(d), y, z + step_z(d), mut added)
+    }
+    for i in 0..4 {
+        let d = horizontal(i)
+        let (nx, nz) = (x + step_x(d), z + step_z(d))
+        if f.redstone_conductor(try r.state(f, nx, y, nz)) {
+            try live_corner_change(f, r, wire, nx, y + 1, nz, mut added)
+        } else {
+            try live_corner_change(f, r, wire, nx, y - 1, nz, mut added)
+        }
+    }
+}
+
+fn live_corner_change(f: Facts, r: Region, wire: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>) ! Thrown {
+    if f.block(try r.state(f, x, y, z)) != wire {
+        return
+    }
+    live_push_multi(mut added, x, y, z, wire, -1)
+    for d in 0..6 {
+        live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), wire, -1)
     }
 }
