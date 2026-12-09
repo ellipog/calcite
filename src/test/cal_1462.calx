@@ -1,0 +1,537 @@
+/// Unit tests for CAL-1462 (9 Round 33 normal-play gaps across combat, animals, bosses, and
+/// villagers):
+/// 1. Looting (`minecraft:equipment_drops`) increases mob equipment drop chances on player melee
+///    kills (`hurt_mob` restores `self.items` before `mob_dies` / `drop_chances`).
+/// 2. Spear jab/charge continues across remaining targets after breaking on the first target
+///    (`stab_hurt`, `player_stab_player`, `player_stab_stand`, `player_stab_part`,
+///    `player_stab_unliving`).
+/// 3. Lethal Guardian spikes `hand_taken` fallback in `hurt_enemy` (Mace smash) and
+///    `post_attack_mob` (Fire Aspect / Wind Burst) when `keepInventory` is false.
+/// 4. Offhand spear charge lethal retaliation saves offhand drop in `drop_all` so `attack_after`
+///    awards `minecraft:used` and wears the dropped offhand spear instead of mainhand.
+/// 5. `Squid` / `GlowSquid` `hurtServer` returns `false` when `lastHurtByMob == null`, so
+///    dispenser arrows bounce off without sticking, hit sound, arrow effects, or retaining fire.
+/// 6. Cross-dimension `WitherSkull` kill heals the Wither owner by 5 HP across loaded dimensions.
+/// 7. `warden_deaf_to` rejects `#warden_can_listen` vibrations caused by cross-dimension
+///    `LivingEntity` sources (cross-dim `SHRIEK` and cross-dim vehicle `ENTITY_DAMAGE`).
+/// 8. `warden_received` resolves cross-dimension `projectileOwner` so `MEMORY_RECENT_PROJECTILE`
+///    (100 ticks) and `DISTURBANCE_LOCATION` override run for cross-portal projectiles.
+/// 9. Submerged boat / lava-submerged strider conversion checks `has_room` / `has_room_after` in
+///    `dismount_for_convert` and `pre_ride_vehicle`, omitting spurious `ClientboundSetPassengers`.
+module test.cal_1462
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.digging.{STAB}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    looting_equipment_drops_on_melee(v, rsa)
+    spear_break_continues_across_targets(v, rsa)
+    guardian_spikes_lethal_mace_and_post_attack(v, rsa)
+    offhand_spear_charge_lethal_retaliation(v, rsa)
+    squid_hurt_false_without_last_hurt_by_mob(v, rsa)
+    cross_dim_wither_skull_kill_heals_owner(v, rsa)
+    warden_deaf_to_cross_dim_living_sources(v, rsa)
+    warden_cross_dim_projectile_owner_memories(v, rsa)
+    submerged_boat_conversion_no_spurious_passengers(v, rsa)
+    println("ok")
+}
+
+fn parse_health(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn send_move(rig: mut Rig, a: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(a, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+// Fix 1: Looting (`minecraft:equipment_drops`) increases mob equipment drop chances on melee kills.
+fn looting_equipment_drops_on_melee(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-loot"), String("Looter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule do_mob_loot true"))
+    rig.console(String("gamemode survival Looter"))
+    rig.console(String("tp Looter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Equip Looting III sword (adds +0.03 to non-zero drop_chances -> 0.98f becomes 1.01f) and
+    // Looting 100 sword (adds +1.00 -> 0.01f becomes 1.01f, impossible without drop_chances).
+    rig.console(String("item replace entity Looter weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:looting\":100\}]"))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    for i in 0..5 {
+        let seen_before = rig.clients[a].seen.len()
+        rig.console(String("summon minecraft:zombie 0.5 -60 2.0 \{NoAI:1b,Health:1.0f,equipment:\{head:\{id:\"minecraft:diamond_helmet\",count:1\}\},drop_chances:\{head:0.01f\}\}"))
+        rig.tick()
+        assert(rig.clients[a].seen.len() > seen_before, "zombie {i} not seen")
+        let zid = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+        rig.send(a, packet(ServerboundAttack { entity_id: zid }, State.Play))
+        rig.tick()
+        let dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_helmet\"\}\}]"))
+        assert(dropped.contains("Test passed"), "Fix 1: expected Looting 100 melee kill #{i} to drop diamond_helmet (base 0.01 + 1.00): {dropped}")
+        rig.console(String("kill @e[type=minecraft:item]"))
+        for _ in 0..12 {
+            rig.tick()
+        }
+    }
+
+    // Survival Looting III on base 0.98f -> 1.01f (100% guaranteed).
+    rig.console(String("item replace entity Looter weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:looting\":3\}]"))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let seen_s = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:zombie 0.5 -60 2.0 \{NoAI:1b,Health:1.0f,equipment:\{head:\{id:\"minecraft:iron_helmet\",count:1\}\},drop_chances:\{head:0.98f\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_s, "looting III zombie not seen")
+    let z3 = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundAttack { entity_id: z3 }, State.Play))
+    rig.tick()
+    let dropped3 = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:iron_helmet\"\}\}]"))
+    assert(dropped3.contains("Test passed"), "Fix 1: expected Looting III melee kill to drop iron_helmet (base 0.98 + 0.03): {dropped3}")
+
+    stopped(mut rig)
+    println("ok 1 looting equipment drops on melee")
+}
+
+// Fix 2: Spear jab continues across remaining targets after breaking on the first target.
+fn spear_break_continues_across_targets(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-stab"), String("Lancer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Lancer"))
+    rig.console(String("tp Lancer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Two husks lined up in front of Lancer (within wooden spear reach 4.5 blocks, eye height crosses both).
+    rig.console(String("summon minecraft:husk 0.5 -60 2.5 \{NoAI:1b,Health:20.0f,Tags:[\"h1\"]\}"))
+    rig.console(String("summon minecraft:husk 0.5 -60 3.6 \{NoAI:1b,Health:20.0f,Tags:[\"h2\"]\}"))
+    // 1-durability wooden spear (max_damage 59, damage 58).
+    rig.console(String("item replace entity Lancer weapon.mainhand with minecraft:wooden_spear[minecraft:damage=58]"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+
+    rig.send(a, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+
+    let held_after = answer(mut rig, String("data get entity Lancer SelectedItem"))
+    assert(held_after.contains("Found no elements"), "Fix 2: expected 1-durability wooden_spear to break on first target: {held_after}")
+    let hp1 = parse_health(answer(mut rig, String("data get entity @e[tag=h1,limit=1] Health")))
+    let hp2 = parse_health(answer(mut rig, String("data get entity @e[tag=h2,limit=1] Health")))
+    assert(hp1 < 20.0, "Fix 2: expected first husk to be damaged by spear jab, hp1={hp1}")
+    assert(hp2 < 20.0, "Fix 2: expected second husk to STILL be damaged after spear broke on first target, hp2={hp2}")
+
+    stopped(mut rig)
+    println("ok 2 spear break continues across targets")
+}
+
+// Fix 3: Lethal Guardian spikes `hand_taken` fallback runs Mace smash and Fire Aspect.
+fn guardian_spikes_lethal_mace_and_post_attack(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-mace"), String("Smasher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Smasher"))
+    rig.console(String("tp Smasher 0.5 -57 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon a NoAI Guardian (spikes extended) and a bystander pig within 3.5 blocks for smash knockback.
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"g1462\"]\}"))
+    rig.console(String("summon minecraft:pig 0.5 -60 3.5 \{NoAI:1b,Health:10.0f,Tags:[\"bystander\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() >= seen_before + 2, "guardian/pig not seen")
+    let guard_id = rig.clients[a].seen[seen_before]
+
+    // Equip Fire Aspect II Mace and lower Smasher to 1 HP.
+    rig.console(String("item replace entity Smasher weapon.mainhand with minecraft:mace[minecraft:enchantments=\{\"minecraft:fire_aspect\":2\}]"))
+    rig.console(String("damage Smasher 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    // Step Smasher downward in air by 2.5 blocks so fall > 1.5 (`can_smash == true`).
+    send_move(mut rig, a, 0.5, -57.5, 0.5, 0u8)
+    send_move(mut rig, a, 0.5, -59.5, 0.5, 0u8)
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Smasher Health")))
+    assert(hp_dead <= 0.0, "Fix 3: expected Guardian spikes to kill 1 HP Smasher: hp={hp_dead}")
+    let g_fire = parse_int(answer(mut rig, String("data get entity @e[tag=g1462,limit=1] Fire")))
+    assert(g_fire > 0, "Fix 3: expected Fire Aspect II to ignite Guardian even after lethal spikes dropped Mace: Fire={g_fire}")
+    // Mace smash sends level_event (2013) and pushes the bystander pig (Motion.y > 0.5).
+    assert(count_heard(rig.clients[a].heard, "level_event") > 0, "Fix 3: expected Mace smash level_event (2013) even after lethal spikes dropped Mace")
+    let pig_motion = answer(mut rig, String("data get entity @e[tag=bystander,limit=1] Motion[1]"))
+    assert(not pig_motion.contains(": 0.0d") and not pig_motion.contains(": -"), "Fix 3: expected Mace smash to launch bystander pig upward, got Motion[1]: {pig_motion}")
+
+    stopped(mut rig)
+    println("ok 3 guardian spikes lethal mace and post_attack")
+}
+
+// Fix 4: Offhand spear charge lethal retaliation awards `minecraft:used` and wears dropped offhand
+// spear instead of mainhand.
+fn offhand_spear_charge_lethal_retaliation(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-off"), String("Charger"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Charger"))
+    rig.console(String("scoreboard objectives add u_spear minecraft.used:minecraft.iron_spear"))
+    rig.console(String("scoreboard objectives add u_sword minecraft.used:minecraft.diamond_sword"))
+    rig.console(String("tp Charger 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Guardian at z=8.5, y=-58.8 (NoGravity so its 0.85-tall hitbox crosses Charger's eye ray at -58.38).
+    rig.console(String("summon minecraft:guardian 0.5 -58.8 8.5 \{NoAI:1b,NoGravity:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"g_off\"]\}"))
+    rig.console(String("item replace entity Charger weapon.mainhand with minecraft:diamond_sword"))
+    rig.console(String("item replace entity Charger weapon.offhand with minecraft:iron_spear"))
+    rig.console(String("damage Charger 19 minecraft:generic"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+
+    // Start charging the offhand iron_spear (hand = 1) and run forward at 0.3 blocks/tick (6 b/s)
+    // for 18 ticks (matching `spear-offhand-break`), stabbing the Guardian and dying to spikes.
+    rig.send(a, packet(ServerboundUseItem { hand: 1, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick()
+    for step in 1..19 {
+        send_move(mut rig, a, 0.5, -60.0, 0.5 + 0.3 * f64(step), 1u8)
+    }
+
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Charger Health")))
+    assert(hp_dead <= 0.0, "Fix 4: expected Guardian spikes to kill 1 HP Charger during offhand spear charge: hp={hp_dead}")
+    let u_spear = answer(mut rig, String("scoreboard players get Charger u_spear"))
+    let u_sword = answer(mut rig, String("scoreboard players get Charger u_sword"))
+    assert(u_spear.contains("has 1"), "Fix 4: expected minecraft.used:iron_spear == 1, got: {u_spear}")
+    assert(not u_sword.contains("has 1"), "Fix 4: expected minecraft.used:diamond_sword == 0, got: {u_sword}")
+    let spear_dmg = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:iron_spear\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(spear_dmg.contains(": 1"), "Fix 4: expected dropped offhand iron_spear to have damage 1, got: {spear_dmg}")
+    let sword_dmg = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_sword\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(not sword_dmg.contains(": 1"), "Fix 4: expected dropped mainhand diamond_sword to have no wear, got: {sword_dmg}")
+
+    stopped(mut rig)
+    println("ok 4 offhand spear charge lethal retaliation")
+}
+
+// Fix 5: `Squid` and `GlowSquid` `hurtServer` return `false` when `lastHurtByMob == null`.
+fn squid_hurt_false_without_last_hurt_by_mob(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-squid"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Watcher"))
+    rig.console(String("tp Watcher 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 5a. Regular Squid hit by unowned burning spectral arrow (simulating dispenser shot).
+    rig.console(String("summon minecraft:squid 0.5 -60 3.0 \{NoAI:1b,Tags:[\"sq1\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:spectral_arrow 0.5 -59.5 1.5 \{Motion:[0.0d,0.0d,1.2d],Fire:100s,Tags:[\"sa1\"]\}"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sq_hp = parse_health(answer(mut rig, String("data get entity @e[tag=sq1,limit=1] Health")))
+    assert(sq_hp < 10.0, "Fix 5a: expected Squid to take damage from unowned spectral arrow, hp={sq_hp}")
+    let sa_exists = answer(mut rig, String("execute if entity @e[tag=sa1]"))
+    assert(sa_exists.contains("Test passed"), "Fix 5a: expected unowned spectral arrow to bounce off Squid instead of discarding: {sa_exists}")
+    let sa_mz = answer(mut rig, String("data get entity @e[tag=sa1,limit=1] Motion[2]"))
+    assert(sa_mz.contains(": -"), "Fix 5a: expected bounced arrow to have negative Motion[2], got: {sa_mz}")
+    let sq_eff = answer(mut rig, String("data get entity @e[tag=sq1,limit=1] active_effects"))
+    assert(not sq_eff.contains("glowing"), "Fix 5a: expected Squid NOT to receive glowing from bounced spectral arrow: {sq_eff}")
+    let sq_fire = parse_int(answer(mut rig, String("data get entity @e[tag=sq1,limit=1] Fire")))
+    assert(sq_fire <= 0, "Fix 5a: expected Squid fire ticks restored after bounced flaming arrow: Fire={sq_fire}")
+
+    // 5b. GlowSquid hit by unowned burning spectral arrow -> same bounce, no glowing, no dark ticks.
+    rig.console(String("summon minecraft:glow_squid 4.5 -60 3.0 \{NoAI:1b,Tags:[\"gsq1\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:spectral_arrow 4.5 -59.5 1.5 \{Motion:[0.0d,0.0d,1.2d],Fire:100s,Tags:[\"sa2\"]\}"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let gsq_hp = parse_health(answer(mut rig, String("data get entity @e[tag=gsq1,limit=1] Health")))
+    assert(gsq_hp < 10.0, "Fix 5b: expected GlowSquid to take damage from unowned spectral arrow, hp={gsq_hp}")
+    let sa2_exists = answer(mut rig, String("execute if entity @e[tag=sa2]"))
+    assert(sa2_exists.contains("Test passed"), "Fix 5b: expected unowned spectral arrow to bounce off GlowSquid: {sa2_exists}")
+    let gsq_eff = answer(mut rig, String("data get entity @e[tag=gsq1,limit=1] active_effects"))
+    assert(not gsq_eff.contains("glowing"), "Fix 5b: expected GlowSquid NOT to receive glowing: {gsq_eff}")
+    let gsq_fire = parse_int(answer(mut rig, String("data get entity @e[tag=gsq1,limit=1] Fire")))
+    assert(gsq_fire <= 0, "Fix 5b: expected GlowSquid fire ticks restored: Fire={gsq_fire}")
+
+    // 5c. Contrast: player-owned spectral arrow sets lastHurtByMob != null -> discards & applies glowing!
+    rig.console(String("summon minecraft:squid -3.5 -60 3.0 \{NoAI:1b,Tags:[\"sq2\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:spectral_arrow -3.5 -59.5 1.5 \{Motion:[0.0d,0.0d,1.2d],Tags:[\"sa3\"]\}"))
+    rig.console(String("data modify entity @e[tag=sa3,limit=1] Owner set from entity Watcher UUID"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sa3_exists = answer(mut rig, String("execute if entity @e[tag=sa3]"))
+    assert(not sa3_exists.contains("Test passed"), "Fix 5c: expected player-owned spectral arrow to discard on Squid hit")
+    let sq2_eff = answer(mut rig, String("data get entity @e[tag=sq2,limit=1] active_effects"))
+    assert(sq2_eff.contains("glowing"), "Fix 5c: expected player-owned spectral arrow to apply glowing: {sq2_eff}")
+
+    stopped(mut rig)
+    println("ok 5 squid hurt false without lastHurtByMob")
+}
+
+// Fix 6: Cross-dimension `WitherSkull` kill heals Wither owner by 5 HP across loaded dimensions.
+fn cross_dim_wither_skull_kill_heals_owner(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, String("cal1462-wither"), String("Scout"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode spectator Scout"))
+    rig.console(String("forceload add 100 0"))
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 498 79 498 502 79 502 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_end run fill 498 80 498 502 84 502 minecraft:air"))
+    rig.console(String("summon minecraft:wither 100.5 -60 0.5 \{NoAI:1b,Health:200.0f,Tags:[\"ow_w\"]\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:pig 500.5 80 500.5 \{NoAI:1b,Health:1.0f,Tags:[\"end_p\"]\}"))
+    rig.tick()
+
+    let hp_before = parse_health(answer(mut rig, String("data get entity @e[tag=ow_w,limit=1] Health")))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:wither_skull 500.5 82.0 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"xskull\"]\}"))
+    rig.console(String("data modify entity @e[tag=xskull,limit=1] Owner set from entity @e[tag=ow_w,limit=1] UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let pig_alive = answer(mut rig, String("execute in minecraft:the_end if entity @e[tag=end_p]"))
+    assert(not pig_alive.contains("Test passed"), "Fix 6: expected cross-dim WitherSkull to kill End pig")
+    let hp_after = parse_health(answer(mut rig, String("data get entity @e[tag=ow_w,limit=1] Health")))
+    assert(hp_after >= hp_before + 4.9, "Fix 6: expected cross-dim Wither owner to heal +5 HP: before={hp_before}, after={hp_after}")
+
+    stopped(mut rig)
+    println("ok 6 cross-dim wither skull kill heals owner")
+}
+
+// Fix 7: `warden_deaf_to` rejects cross-dimension `LivingEntity` vibration sources.
+fn warden_deaf_to_cross_dim_living_sources(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-wdeaf"), String("FarPlayer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival FarPlayer"))
+    rig.console(String("tp FarPlayer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 492 79 492 508 79 508 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 492 80 492 508 86 508 minecraft:air"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:warden 500.5 80 500.5 \{Tags:[\"w_deaf\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:oak_boat 500.5 80 504.5 \{Tags:[\"b_deaf\"]\}"))
+    rig.tick()
+
+    // 7a. Damage the End boat with Overworld FarPlayer as attacker -> cross-dim LivingEntity source
+    // for ENTITY_DAMAGE must be rejected by Warden (`vibration_cooldown` stays absent).
+    rig.console(String("execute in minecraft:the_end run damage @e[tag=b_deaf,limit=1] 1 minecraft:player_attack by FarPlayer"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let cd_after_boat = answer(mut rig, String("data get entity @e[tag=w_deaf,limit=1] Brain.memories.\"minecraft:vibration_cooldown\""))
+    assert(cd_after_boat.contains("Found no elements"), "Fix 7a: Warden must ignore boat ENTITY_DAMAGE caused by cross-dim player: {cd_after_boat}")
+
+    // 7b. Cross-dim SHRIEK from player-placed sculk_shrieker triggered by FarPlayer's snowball.
+    // Place wool wall between snowball (z=508) and Warden (z=500) so Warden only sees the SHRIEK
+    // from shrieker at z=505 (between wool and Warden).
+    rig.console(String("execute in minecraft:the_end run fill 498 80 506 502 83 506 minecraft:white_wool"))
+    rig.console(String("execute in minecraft:the_end run setblock 500 80 505 minecraft:sculk_shrieker[can_summon=false]"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run summon minecraft:snowball 500.5 82.0 507.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"sb_shriek\"]\}"))
+    rig.console(String("data modify entity @e[tag=sb_shriek,limit=1] Owner set from entity FarPlayer UUID"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    let cd_after_shriek = answer(mut rig, String("data get entity @e[tag=w_deaf,limit=1] Brain.memories.\"minecraft:vibration_cooldown\""))
+    assert(cd_after_shriek.contains("Found no elements"), "Fix 7b: Warden must ignore cross-dim SHRIEK triggered by Overworld player: {cd_after_shriek}")
+
+    // 7c. Contrast: move FarPlayer into The End and damage the boat -> Warden DOES hear it!
+    rig.console(String("execute in minecraft:the_end run tp FarPlayer 500.5 80 512.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run damage @e[tag=b_deaf,limit=1] 1 minecraft:player_attack by FarPlayer"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let cd_same = answer(mut rig, String("data get entity @e[tag=w_deaf,limit=1] Brain.memories.\"minecraft:vibration_cooldown\""))
+    assert(not cd_same.contains("Found no elements"), "Fix 7c: Warden should hear same-dim boat ENTITY_DAMAGE: {cd_same}")
+
+    stopped(mut rig)
+    println("ok 7 warden deaf to cross-dim living sources")
+}
+
+// Fix 8: `warden_received` resolves cross-dimension `projectileOwner`, setting
+// `MEMORY_RECENT_PROJECTILE` (100 ticks) and overriding `DISTURBANCE_LOCATION`.
+fn warden_cross_dim_projectile_owner_memories(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-wproj"), String("Shooter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Shooter"))
+    rig.console(String("tp Shooter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 492 79 492 508 79 508 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 492 80 492 508 86 508 minecraft:air"))
+    // Summon Warden and a nearby cow to establish a non-angry active suspect first.
+    rig.console(String("execute in minecraft:the_end run summon minecraft:warden 500.5 80 500.5 \{Tags:[\"w_proj\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:cow 500.5 80 505.5 \{NoAI:1b,Tags:[\"c_proj\"]\}"))
+    rig.tick()
+    // Hurt the cow slightly so it emits a vibration (35 anger < 80 ANGRY) -> active suspect + sniff_cooldown=100.
+    rig.console(String("execute in minecraft:the_end run damage @e[tag=c_proj,limit=1] 1 minecraft:generic"))
+    for _ in 0..46 {
+        rig.tick()
+    }
+    let cow_anger = answer(mut rig, String("data get entity @e[tag=w_proj,limit=1] anger.suspects"))
+    assert(cow_anger.contains("anger:"), "Fix 8 setup: expected cow to be an active suspect, got: {cow_anger}")
+    let sniff_before = parse_int(answer(mut rig, String("data get entity @e[tag=w_proj,limit=1] Brain.memories.\"minecraft:sniff_cooldown\".ttl")))
+    assert(sniff_before < 75, "Fix 8 setup: expected sniff_cooldown to have ticked down below 75, got: {sniff_before}")
+
+    // Now land a snowball at (500.5, 80, 497.5) in The End owned by Overworld player Shooter!
+    rig.console(String("execute in minecraft:the_end run summon minecraft:snowball 500.5 81.5 497.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"sb_xdim\"]\}"))
+    rig.console(String("data modify entity @e[tag=sb_xdim,limit=1] Owner set from entity Shooter UUID"))
+    for _ in 0..16 {
+        rig.tick()
+    }
+    let recent = answer(mut rig, String("data get entity @e[tag=w_proj,limit=1] Brain.memories.\"minecraft:recent_projectile\""))
+    assert(not recent.contains("Found no elements"), "Fix 8: expected MEMORY_RECENT_PROJECTILE set for cross-dim projectile owner, got: {recent}")
+    let sniff_after = parse_int(answer(mut rig, String("data get entity @e[tag=w_proj,limit=1] Brain.memories.\"minecraft:sniff_cooldown\".ttl")))
+    assert(sniff_after >= 80, "Fix 8: expected setDisturbanceLocation (resetting sniff_cooldown to 100) to run for cross-dim projectile owner despite active cow suspect, got: {sniff_after}")
+
+    stopped(mut rig)
+    println("ok 8 warden cross-dim projectile owner memories")
+}
+
+// Fix 9: Submerged boat conversion does not emit a spurious `ClientboundSetPassengers` pairing packet.
+fn submerged_boat_conversion_no_spurious_passengers(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1462-boat"), String("Sailor"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Sailor"))
+    rig.console(String("tp Sailor 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 9a. Build a 3x3x3 enclosed water tank at z=4..6, y=-60..-58 so a boat at y=-60 is submerged
+    // (`water_eyes == true`) during the 59-tick window before outOfControlTicks ejects passengers.
+    rig.console(String("fill -2 -60 3 2 -57 7 minecraft:glass"))
+    rig.console(String("fill -1 -60 4 1 -58 6 minecraft:water"))
+    rig.tick()
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 5.5 \{Tags:[\"sub_boat\"],Passengers:[\{id:\"minecraft:zombie_villager\",NoAI:1b,PersistenceRequired:1b,ConversionTime:4,Tags:[\"sub_zv\"]\}]\}"))
+    rig.tick()
+    // Tick once more so boat updates `water_eyes = true` while ConversionTime counts down.
+    rig.tick()
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+
+    let vill_exists = answer(mut rig, String("execute if entity @e[type=minecraft:villager]"))
+    assert(vill_exists.contains("Test passed"), "Fix 9a: expected cured villager from submerged boat")
+    let boat_pass = answer(mut rig, String("data get entity @e[tag=sub_boat,limit=1] Passengers"))
+    assert(boat_pass.contains("Found no elements"), "Fix 9a: cured villager must NOT be riding submerged boat: {boat_pass}")
+    // Verify no `set_passengers` appeared inside the villager's pairing bundle (`bundle_delimiter` ... `add_entity` ... `bundle_delimiter`).
+    assert(not bundle_contains_set_passengers(rig.clients[a].heard), "Fix 9a: submerged boat cure must NOT send spurious set_passengers in pairing bundle: {rig.clients[a].heard}")
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 9b. `pre_ride_vehicle`: Villager in submerged boat struck by lightning -> Witch pairing bundle
+    // must NOT contain `set_passengers`.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 5.5 \{Tags:[\"sub_boat2\"],Passengers:[\{id:\"minecraft:villager\",NoAI:1b,PersistenceRequired:1b,Tags:[\"sub_vl\"]\}]\}"))
+    for _ in 0..3 {
+        rig.tick()
+    }
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:lightning_bolt 0.5 -56.4 5.5"))
+    for _ in 0..3 {
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+    let witch_exists = answer(mut rig, String("execute if entity @e[type=minecraft:witch]"))
+    assert(witch_exists.contains("Test passed"), "Fix 9b: expected lightning-converted witch from submerged boat")
+    assert(not bundle_contains_set_passengers(rig.clients[a].heard), "Fix 9b: submerged boat lightning conversion must NOT send spurious set_passengers in pairing bundle: {rig.clients[a].heard}")
+
+    stopped(mut rig)
+    println("ok 9 submerged boat conversion no spurious passengers")
+}
+
+// Whether any `bundle_delimiter`..`bundle_delimiter` pairing bundle containing `add_entity` also
+// contains `set_passengers`.
+fn bundle_contains_set_passengers(heard: List<String>) -> bool {
+    var in_bundle = false
+    var has_add = false
+    var has_pass = false
+    for p in heard {
+        if p == "bundle_delimiter" {
+            if in_bundle {
+                if has_add and has_pass {
+                    return true
+                }
+                in_bundle = false
+                has_add = false
+                has_pass = false
+            } else {
+                in_bundle = true
+                has_add = false
+                has_pass = false
+            }
+        } else if in_bundle {
+            if p == "add_entity" {
+                has_add = true
+            } else if p == "set_passengers" {
+                has_pass = true
+            }
+        }
+    }
+    return false
+}
