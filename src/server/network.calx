@@ -13409,10 +13409,25 @@ impl Network {
             return
         }
         let (made, sounds) = self.mobs_from_item(d, f, String("minecraft:zombified_piglin"), Tag.Compound(JavaHashMap<String, Tag>()), x, at + 1, z, false, false, false, none) else return
+        var boarded_vehicles = List<i32>()
         for one in made {
             var mob = one.copy()
             mob.living.body.portal_cooldown = 300
+            if let v = mob.living.body.vehicle {
+                if not made.any(|other| other.living.body.id == v) {
+                    boarded_vehicles.push(v)
+                }
+            }
             self.add_mob(d, mob)
+        }
+        // `NetherPortalBlock.randomTick`: `if (vehicle != null) vehicle.setPortalCooldown()`,
+        // including an existing nearby chicken mounted via `maker.boarded` (CAL-1472).
+        if not boarded_vehicles.is_empty() {
+            var es = self.take_entities(d)
+            for v in boarded_vehicles {
+                es.list.set_portal_cooldown(v, 300)
+            }
+            self.put_entities(d, es)
         }
         for s in sounds {
             self.play_item_sound(d, s)
@@ -19715,11 +19730,18 @@ impl Network {
         }
         let spectator = con.player.mode == GameType.Spectator
         if not spectator {
+            self.refresh_entity_place(d)
             let range = con.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
+            let lent_maps = self.maps_acquire(d)
             match start_open(f, mut self.levels[d], opened, range, event_source_of(con)) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
+            self.maps_release(d, lent_maps)
+            self.give_carts_loot(d)
+            // Flush trapped-chest TNT/attached-block drops before `ClientboundOpenScreen`,
+            // `ClientboundContainerSetContent`, and `anger_piglins` (CAL-1472).
+            self.make_drops_for(mut con)
         }
         // `playSound` sends at once, before the menu.
         self.send_level_events_with(d, mut con)
@@ -20229,12 +20251,14 @@ impl Network {
         let page = lectern_page(self.levels[d], x, y, z)
         let to = if button >= 100 { some(button - 100) } else if button == 1 { some(page - 1) } else if button == 2 { some(page + 1) } else { none }
         if let p = to {
+            self.refresh_entity_place(d)
             let lent_maps = self.maps_acquire(d)
             match turn_lectern_page(f, mut self.levels[d], x, y, z, p) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.give_carts_loot(d)
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
             self.broadcast_container(mut con)
@@ -20244,6 +20268,7 @@ impl Network {
         if button != 3 or not con.player.abilities.may_build {
             return false
         }
+        self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         let book = match take_lectern_book(f, mut self.levels[d], x, y, z) {
             ok(b) => b,
@@ -20253,6 +20278,7 @@ impl Network {
             },
         }
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
         if let stack = book {
@@ -20601,12 +20627,14 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+        self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         match update_output_signal(f, mut self.levels[d], state, x, y, z) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
     }
 
     // `handleSetCommandBlock` (CAL-410): for one who can't use game masters' blocks,
@@ -21551,24 +21579,28 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         if gone {
+            self.refresh_entity_place(d)
             let lent_maps = self.maps_acquire(d)
             match take_lectern_book(f, mut self.levels[d], x, y, z) {
                 ok(_) => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.give_carts_loot(d)
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
             return
         }
         if changed {
             let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+            self.refresh_entity_place(d)
             let lent_maps = self.maps_acquire(d)
             match update_output_signal(f, mut self.levels[d], state, x, y, z) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.give_carts_loot(d)
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
         }
@@ -21955,13 +21987,18 @@ impl Network {
         self.menu_effects(mut con, fx)
         if not open.spectator {
             let d = con.player.dim
+            self.refresh_entity_place(d)
             if let shared = self.levels[d].shared_env() {
                 let Env { facts: f, .. } = shared.value
+                let lent_maps = self.maps_acquire(d)
                 match stop_open(f, mut self.levels[d], open.opening, event_source_of(con)) {
                     ok => {},
                     err(thrown) => self.levels[d].unimplemented(thrown.message),
                 }
+                self.maps_release(d, lent_maps)
             }
+            self.give_carts_loot(d)
+            self.make_drops_for(mut con)
             // `onClose`'s `playSound` sends at once, as `open_made`'s does, not with the next
             // tick's (CAL-928).
             self.send_level_events_with(d, mut con)
@@ -27406,18 +27443,34 @@ impl Network {
         // back, the item gone where it's all taken in.
         self.send_level_events(d)
         var all = es
+        self.refresh_entity_place_from(d, all.list)
         let w = all.list.hopper_world()
         let lent_maps = self.maps_acquire(d)
+        var gone = List<i32>()
+        var moved = false
         if let back = self.levels[d].hopper_inside(x, y, z, id, w) {
-            let gone = all.list.hopper_world_back(back)
+            gone = all.list.hopper_world_back(back)
+            moved = true
+        }
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            all.list.cart_unpacked(cart, slots)
+        }
+        self.put_entities(d, all)
+        self.maps_release(d, lent_maps)
+        // `HopperBlockEntity.tryMoveItems` runs `ejectItems` (which may insert into a jukebox,
+        // priming TNT and breaking attached blocks) before `addItem(hopper, item)` discards the
+        // sucked item entity, so flush drops (with interleaved level events) before `gone_now`
+        // (CAL-1472).
+        if self.levels[d].has_drops() {
+            self.make_drops(d)
+        }
+        all = self.take_entities(d)
+        if moved {
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
             self.refresh_entity_place_from(d, all.list)
         }
-        self.put_entities(d, all)
-        self.maps_release(d, lent_maps)
-        all = self.take_entities(d)
         self.send_level_events(d)
         return all
     }
@@ -27438,6 +27491,7 @@ impl Network {
             return all
         }
         let was = all.list.cart_put_at(id, at)
+        self.refresh_entity_place_from(d, all.list)
         let w = all.list.hopper_world()
         // The world's maps lent for the container's loot to come, made as it's read,
         // `unpackLootTable(null)`, and taken back with the level's entities in (CAL-911).
@@ -27790,12 +27844,24 @@ impl Network {
         let (pos, open) = shown
         // A copper golem's `startOpen` or `stopOpen` of the chest at a place, its game event
         // made by it (CAL-317).
+        self.refresh_entity_place_from(d, es.list)
         self.send_level_events(d)
         let by = es.list.event_source(id)
         let (x, y, z) = pos
+        let lent_maps = self.maps_acquire(d)
         self.levels[d].golem_opens(x, y, z, open, by)
+        self.maps_release(d, lent_maps)
+        var out = es
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            out.list.cart_unpacked(cart, slots)
+        }
+        if self.levels[d].has_drops() {
+            self.put_entities(d, out)
+            self.make_drops(d)
+            out = self.take_entities(d)
+        }
         self.send_level_events(d)
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.ChestLoot`, in a function of its own, so its locals aren't in a debug
@@ -41057,6 +41123,9 @@ impl Network {
         }
         var places = rays.places()
         let pushed = self.blast_entities(d, f, e, source)
+        // Refresh cat/minecart snapshots after `blast_entities` may have killed or blasted sitting
+        // cats or minecarts before `blow_block` notifies comparators (CAL-1472).
+        self.refresh_entity_place(d)
         if e.interacts() {
             self.sequences_to(d)
             // What a creaking heart's creaking dies of (CAL-412).
@@ -52794,12 +52863,14 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = at
+        self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         match update_output_signal(f, mut self.levels[d], f.block(f.ids.air_state), x, y, z) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
     }
 
     // `hurtServer` of the hanging entity `id` in the level `d` by the player `con`'s attack,
@@ -58311,6 +58382,13 @@ impl Network {
             con.player.hurt_by_player_memory -= 1
         } else {
             con.player.hurt_by_player = none
+        }
+        // `LivingEntity.baseTick`: clear `lastHurtMob` once the attacked entity is no longer alive
+        // (`!this.lastHurtMob.isAlive()`, CAL-1472).
+        if let victim = con.player.hurt_mob {
+            if self.living_state_any_dim(con, d, victim) <= 0 {
+                con.player.hurt_mob = none
+            }
         }
         // One read back with their data, by its UUID, found again as it's in their level, its
         // name as it's shown now, `EntityReference.getEntity` (CAL-219); one that isn't there is
@@ -98760,6 +98838,9 @@ impl Network {
             self.entity_seeds = maker.seeds
             self.living_facts = maker.lf.take()
             self.mob_facts = maker.facts.take()
+            // Seat any baby zombie-family jockey on an existing nearby chicken and flush mount /
+            // dismount game events from `finalize_spawn` (CAL-1472).
+            self.seat_boarded(d, mut maker)
             return some((maker.made.copy(), sounds))
         }
         self.entity_ids = maker.ids
@@ -106225,13 +106306,18 @@ impl Network {
                 self.post_by_player_at(mut con, "minecraft:container_close", at)
             }
             if not open.spectator {
+                self.refresh_entity_place(d)
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
+                    let lent_maps = self.maps_acquire(d)
                     match stop_open(f, mut self.levels[d], open.opening, event_source_of(con)) {
                         ok => {},
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
                     }
+                    self.maps_release(d, lent_maps)
                 }
+                self.give_carts_loot(d)
+                self.make_drops(d)
             }
             self.send_level_events(d)
         }

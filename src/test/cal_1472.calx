@@ -1,0 +1,545 @@
+/// Unit tests for CAL-1472 (6 Round 35 normal-play gaps across animals #1,
+/// worldgen-spawning #1-#2, and redstone #1-#3):
+/// 1. `LivingEntity.baseTick` clears stale `Mob.last_hurt_mob` and `Player.hurt_mob` when the
+///    attacked entity dies or is removed, fixing `Fox.DefendTrustedTargetGoal`.
+/// 2. `mobs_from_item` calls `seat_boarded` so portal / spawn-egg / dispenser baby zombie-family
+///    jockeys seat on nearby existing chickens (`jockey = true`, `passengers`, `set_passengers`),
+///    and `portal_piglin` sets `portal_cooldown = 300` on mounted existing chickens.
+/// 3. `Entities.tick_mob` immediately dismounts passengers when `check_despawn` discards a vehicle
+///    mob before `baseTick`, clearing `passengers`/`carries_mob`/`controlled`/`steered_motion` and
+///    emitting `minecraft:entity_dismount` ahead of `baseTick` sounds/events.
+/// 4. `HOPPER_TICKER` yields on `stopped_for_drops` and `hearing_waits()`, and `shown_hopper`
+///    flushes `make_drops(d)` synchronously.
+/// 5. `shown_chest_opened` flushes `make_drops(d)` (with `maps_acquire`/`take_carts_unpacked`),
+///    and `open_made` flushes `make_drops_for` after `start_open` for trapped chests before
+///    `ClientboundOpenScreen`, `ClientboundContainerSetContent`, and `anger_piglins`.
+/// 6. Stale `TickPlace` (`sitting_cats`/`carts`/`cart_outputs`) snapshot windows closed in
+///    `explode`, `shown_hopper`/`shown_cart_pull`/`shown_chest_opened`, and
+///    `lectern_button`/`lectern_clicked`/`slot_state_changed`/`close_container`/`hanging_signal`/
+///    disconnect `stop_open`.
+module test.cal_1472
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundContainerSlotStateChanged, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, answer_fast, check_before, load_vanilla_data, one_player, packet, stopped}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fox_defend_clears_stale_last_hurt_mob(v, rsa)
+    despawn_vehicle_dismounts_passengers_before_base_tick(v, rsa)
+    hopper_ticker_and_shown_hopper_sync_drops(v, rsa)
+    trapped_chest_golem_and_player_sync_drops(v, rsa)
+    stale_tick_place_explode_and_interactions(v, rsa)
+    mobs_from_item_seats_existing_chicken_and_portal_cooldown(v, rsa)
+    println("ok")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_float(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1 (`animals` #1): Clear stale `Mob.last_hurt_mob` and `Player.hurt_mob` in `baseTick` when
+// the referenced victim dies or is removed, so `Fox.DefendTrustedTargetGoal` stops targeting an
+// attacker whose `lastHurtMob` is no longer alive.
+fn fox_defend_clears_stale_last_hurt_mob(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix1"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("time set 18000"))
+    rig.console(String("gamemode survival Tester"))
+    rig.console(String("effect give Tester minecraft:resistance 1000 4 true"))
+    rig.console(String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 1a (Mob attacker): Skeleton `att_dead` hurts `Tester` via owned arrow (sets
+    // `Tester.hurt_by_mob = att_dead`), then kills a 1-HP sheep `vic_dead` via owned arrow (sets
+    // `att_dead.last_hurt_mob = vic_dead`). On the next tick `att_dead`'s `baseTick` clears
+    // `last_hurt_mob`, so a trusting Fox brought within range must NOT defend against `att_dead`.
+    rig.console(String("summon minecraft:skeleton 4.5 -60 0.5 \{NoAI:1b,Health:20.0f,Tags:[\"att_dead\"]\}"))
+    rig.console(String("summon minecraft:sheep 4.5 -60 4.5 \{NoAI:1b,Health:1.0f,Tags:[\"vic_dead\"]\}"))
+    rig.tick()
+    // Arrow owned by `att_dead` hits `Tester`
+    rig.console(String("summon minecraft:arrow 1.2 -59.0 0.5 \{Motion:[-1.0d,0.0d,0.0d],damage:2.0d,Tags:[\"ar1\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar1,limit=1] Owner set from entity @e[tag=att_dead,limit=1] UUID"))
+    rig.tick()
+    rig.tick()
+    // Arrow owned by `att_dead` kills `vic_dead`
+    rig.console(String("summon minecraft:arrow 4.5 -59.5 3.8 \{Motion:[0.0d,0.0d,1.2d],damage:20.0d,Tags:[\"ar2\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar2,limit=1] Owner set from entity @e[tag=att_dead,limit=1] UUID"))
+    rig.tick()
+    rig.tick()
+    let sheep_gone = answer(mut rig, String("execute unless entity @e[tag=vic_dead]"))
+    assert(sheep_gone.contains("Test passed"), "vic_dead should be dead/gone before fox check")
+    // One more tick so `att_dead.baseTick` runs after `vic_dead` died
+    rig.tick()
+
+    // Summon a Fox trusting `Tester` right next to `att_dead`; wait 50 ticks (interval 10 ->
+    // >99.5% chance to roll 0 if eligible). `att_dead` must take zero damage from the Fox.
+    rig.console(String("summon minecraft:fox 3.5 -60 0.5 \{Tags:[\"fox_dead\"]\}"))
+    rig.console(String("data modify entity @e[tag=fox_dead,limit=1] Trusted append from entity Tester UUID"))
+    for _ in 0..50 {
+        rig.tick()
+    }
+    let hp_dead = parse_float(answer(mut rig, String("data get entity @e[tag=att_dead,limit=1] Health")))
+    assert(hp_dead >= 20.0, "Fox must NOT defend against mob whose last_hurt_mob died, got Health={hp_dead}")
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // Contrast 1a-live: Skeleton `att_live` hurts `Tester` and then hurts (without killing) a
+    // 20-HP sheep `vic_live`. `att_live.last_hurt_mob` stays alive -> Fox DOES defend & hurt it!
+    rig.console(String("summon minecraft:skeleton 4.5 -60 0.5 \{NoAI:1b,Health:20.0f,Tags:[\"att_live\"]\}"))
+    rig.console(String("summon minecraft:sheep 4.5 -60 4.5 \{NoAI:1b,Health:20.0f,Tags:[\"vic_live\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:arrow 1.2 -59.0 0.5 \{Motion:[-1.0d,0.0d,0.0d],damage:2.0d,Tags:[\"ar3\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar3,limit=1] Owner set from entity @e[tag=att_live,limit=1] UUID"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:arrow 4.5 -59.5 3.8 \{Motion:[0.0d,0.0d,1.0d],damage:1.0d,Tags:[\"ar4\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar4,limit=1] Owner set from entity @e[tag=att_live,limit=1] UUID"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:fox 3.5 -60 0.5 \{Tags:[\"fox_live\"]\}"))
+    rig.console(String("data modify entity @e[tag=fox_live,limit=1] Trusted append from entity Tester UUID"))
+    var fox_hurt_live = false
+    for _ in 0..60 {
+        rig.tick()
+        let hp = parse_float(answer(mut rig, String("data get entity @e[tag=att_live,limit=1] Health")))
+        if hp < 20.0 {
+            fox_hurt_live = true
+            break
+        }
+    }
+    assert(fox_hurt_live, "Fox must defend against mob whose last_hurt_mob is still alive")
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // Part 1b (Player attacker): Untrusted player `Rival` hurts `Tester` (via owned arrow), then
+    // kills a 1-HP sheep `vic_p`. On the next tick `player_base_hurts` clears `Rival.hurt_mob`, so
+    // a trusting Fox next to `Rival` must NOT attack `Rival`.
+    let b = rig.join(String("Rival"))
+    rig.console(String("gamemode survival Rival"))
+    rig.console(String("tp Rival 4.5 -60 0.5 0 0"))
+    rig.accept_pending(b)
+    rig.tick()
+    rig.console(String("summon minecraft:sheep 4.5 -60 4.5 \{NoAI:1b,Health:1.0f,Tags:[\"vic_p\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:arrow 1.2 -59.0 0.5 \{Motion:[-1.0d,0.0d,0.0d],damage:2.0d,Tags:[\"ar5\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar5,limit=1] Owner set from entity Rival UUID"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:arrow 4.5 -59.5 3.8 \{Motion:[0.0d,0.0d,1.2d],damage:20.0d,Tags:[\"ar6\"]\}"))
+    rig.console(String("data modify entity @e[tag=ar6,limit=1] Owner set from entity Rival UUID"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:fox 3.5 -60 0.5 \{Tags:[\"fox_p\"]\}"))
+    rig.console(String("data modify entity @e[tag=fox_p,limit=1] Trusted append from entity Tester UUID"))
+    for _ in 0..50 {
+        rig.tick()
+    }
+    let rival_hp = parse_float(answer(mut rig, String("data get entity Rival Health")))
+    assert(rival_hp >= 20.0, "Fox must NOT defend against player whose hurt_mob died, got Health={rival_hp}")
+    stopped(mut rig)
+}
+
+// Fix 2 (`worldgen-spawning` #1): `mobs_from_item` calls `seat_boarded` so dispensed / spawn-egg
+// / portal baby zombie-family jockeys seat on existing nearby chickens (`IsChickenJockey:1b` and
+// `Passengers`), and `portal_piglin` sets `PortalCooldown = 300` on mounted existing chickens.
+fn mobs_from_item_seats_existing_chicken_and_portal_cooldown(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix2"), String("Spawner"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Spawner"))
+    rig.console(String("tp Spawner 0.5 -60 6.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 2a (`dispensed_egg` -> `mobs_from_item`): Surround an existing chicken with 8 spaced
+    // dispensers dispensing `zombie_spawn_egg` until a baby zombie rolls the existing-chicken
+    // jockey branch (5% baby * 5% existing-chicken = 0.25% per spawn).
+    rig.console(String("time set 18000"))
+    rig.console(String("summon minecraft:chicken 0.5 -60 0.5 \{NoAI:1b,Tags:[\"chk_egg\"]\}"))
+    for dx in [-3, -1, 1, 3] {
+        rig.console("setblock {dx} -60 2 minecraft:dispenser[facing=north]")
+        rig.console("setblock {dx} -60 -2 minecraft:dispenser[facing=south]")
+    }
+    rig.tick()
+    var egg_seated = false
+    for _ in 0..300 {
+        for dx in [-3, -1, 1, 3] {
+            rig.console_fast("data merge block {dx} -60 2 \{Items:[\{Slot:0b,id:\"minecraft:zombie_spawn_egg\",count:64\}]\}")
+            rig.console_fast("data merge block {dx} -60 -2 \{Items:[\{Slot:0b,id:\"minecraft:zombie_spawn_egg\",count:64\}]\}")
+            rig.console_fast("setblock {dx} -59 2 minecraft:redstone_block")
+            rig.console_fast("setblock {dx} -59 -2 minecraft:redstone_block")
+        }
+        // Tick 5 times (console runs on tick 1 -> dispenser fires on tick 5).
+        for _ in 0..5 {
+            rig.tick()
+        }
+        for dx in [-3, -1, 1, 3] {
+            rig.console_fast("setblock {dx} -59 2 minecraft:air")
+            rig.console_fast("setblock {dx} -59 -2 minecraft:air")
+        }
+        let pax = answer_fast(mut rig, String("data get entity @e[tag=chk_egg,limit=1] Passengers"))
+        if pax.contains("minecraft:zombie") {
+            let jockey = parse_int(answer_fast(mut rig, String("data get entity @e[tag=chk_egg,limit=1] IsChickenJockey")))
+            assert(jockey == 1, "existing chicken mounted via dispensed_egg must have IsChickenJockey=1b, got {jockey}")
+            egg_seated = true
+            break
+        }
+        rig.console_fast(String("kill @e[type=minecraft:zombie]"))
+        rig.console_fast(String("kill @e[type=minecraft:chicken,tag=!chk_egg]"))
+        rig.tick()
+    }
+    assert(egg_seated, "expected dispensed zombie_spawn_egg to roll an existing-chicken jockey")
+    stopped(mut rig)
+
+    // Part 2b (`portal_piglin` -> `mobs_from_item`): Fresh rig so client never hits the 30s
+    // keep-alive timeout. Light 4 framed 11x21 Nether portals around an existing caged chicken
+    // (`PortalCooldown:0`) so every portal column is within inflate(5,3,5) of the chicken, and
+    // boost `random_tick_speed` until a baby zombified piglin mounts the existing chicken. Verify
+    // `IsChickenJockey:1b`, `Passengers`, and `PortalCooldown == 300`.
+    let (made_b, b) = one_player(v, rsa, String("cal1472-fix2b"), String("Portal"))
+    var rig_b = made_b
+    rig_b.console(String("gamerule spawn_mobs false"))
+    rig_b.console(String("gamemode creative Portal"))
+    rig_b.console(String("time set 6000"))
+    rig_b.console(String("tp Portal 7.5 -60 9.5 180 0"))
+    rig_b.accept_pending(b)
+    // Replace flat-world grass with stone so only the portal chunk sections randomly tick (12x faster).
+    rig_b.console_fast(String("fill -32 -61 -32 47 -61 47 minecraft:stone"))
+    for pz in [1, 2, 6, 7] {
+        rig_b.console_fast("fill 1 -61 {pz} 13 -39 {pz} minecraft:obsidian")
+        rig_b.console_fast("fill 2 -60 {pz} 12 -40 {pz} minecraft:air")
+        rig_b.console_fast("setblock 2 -60 {pz} minecraft:fire")
+    }
+    rig_b.console_fast(String("setblock 7 -60 4 minecraft:stone"))
+    rig_b.console_fast(String("setblock 7 -59 3 minecraft:glass"))
+    rig_b.console_fast(String("setblock 7 -59 5 minecraft:glass"))
+    rig_b.console_fast(String("setblock 6 -59 4 minecraft:glass"))
+    rig_b.console_fast(String("setblock 8 -59 4 minecraft:glass"))
+    rig_b.console_fast(String("summon minecraft:chicken 7.5 -59 4.5 \{NoAI:1b,PortalCooldown:0,Tags:[\"chk_portal\"]\}"))
+    rig_b.console_fast(String("gamerule spawn_mobs true"))
+    rig_b.console_fast(String("gamerule random_tick_speed 2000"))
+    rig_b.console_fast(String("difficulty hard"))
+    rig_b.tick()
+    let lit = answer_fast(mut rig_b, String("execute if block 2 -60 1 minecraft:nether_portal"))
+    assert(lit.contains("Test passed"), "portal should be lit at (2, -60, 1): {lit}")
+    var portal_seated = false
+    for _ in 0..800 {
+        rig_b.tick()
+        let jockey = parse_int(answer_fast(mut rig_b, String("data get entity @e[tag=chk_portal,limit=1] IsChickenJockey")))
+        if jockey == 1 {
+            let pax = answer_fast(mut rig_b, String("data get entity @e[tag=chk_portal,limit=1] Passengers"))
+            let cd = parse_int(answer_fast(mut rig_b, String("data get entity @e[tag=chk_portal,limit=1] PortalCooldown")))
+            assert(pax.contains("minecraft:zombified_piglin"), "mounted portal chicken must carry zombified_piglin: {pax}")
+            assert(cd >= 295, "existing chicken mounted via portal_piglin must receive portal_cooldown=300, got {cd}")
+            portal_seated = true
+            break
+        }
+        rig_b.console_fast(String("kill @e[type=minecraft:zombified_piglin]"))
+        rig_b.console_fast(String("kill @e[type=minecraft:chicken,tag=!chk_portal]"))
+    }
+    assert(portal_seated, "expected portal_piglin to roll an existing-chicken jockey with portal_cooldown=300")
+    stopped(mut rig_b)
+}
+
+// Fix 3 (`worldgen-spawning` #2): When `check_despawn` discards a vehicle mob in an entity-ticking
+// chunk, passengers are immediately dismounted before `baseTick`, clearing `passengers` and
+// emitting `minecraft:entity_dismount` (frequency 5) ahead of `baseTick` events such as `splash`
+// (frequency 2).
+fn despawn_vehicle_dismounts_passengers_before_base_tick(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix3"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 0.5 -58 6.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Water basin + nearby sculk sensor; summon a Spider falling into water carrying a Villager.
+    rig.console(String("fill -1 -60 -1 1 -60 1 minecraft:water"))
+    rig.console(String("setblock 0 -60 4 minecraft:sculk_sensor"))
+    rig.tick()
+    // Place Spider right above water with downward velocity so on the next tick its `baseTick`
+    // triggers `doWaterSplashEffect` (`minecraft:splash`, frequency 2), while `checkDespawn()` in
+    // peaceful mode discards it FIRST and dismounts its Villager (`minecraft:entity_dismount`,
+    // frequency 5). Wait until the sculk sensor finishes listening, and verify it locked onto
+    // `entity_dismount` (frequency 5) rather than `splash` (frequency 2).
+    rig.console(String("summon minecraft:spider 0.5 -59.5 0.5 \{Motion:[0.0d,-0.5d,0.0d],Tags:[\"veh1472\"],Passengers:[\{id:\"minecraft:villager\",NoAI:1b,Tags:[\"pax1472\"]\}]\}"))
+    rig.console(String("difficulty peaceful"))
+    rig.tick()
+    let spider_gone = answer(mut rig, String("execute unless entity @e[tag=veh1472]"))
+    assert(spider_gone.contains("Test passed"), "Spider vehicle should despawn immediately in peaceful")
+    let pax_alive = answer(mut rig, String("execute if entity @e[tag=pax1472]"))
+    assert(pax_alive.contains("Test passed"), "Villager passenger should survive vehicle despawn")
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let last_freq = parse_int(answer(mut rig, String("data get block 0 -60 4 last_vibration_frequency")))
+    assert(last_freq == 5, "Sculk sensor must hear entity_dismount (5) on vehicle despawn, got {last_freq}")
+    stopped(mut rig)
+}
+
+// Fix 4 (`redstone` #1): `HOPPER_TICKER` yields on `stopped_for_drops` and `hearing_waits()`, and
+// `shown_hopper` (`HopperBlock.entityInside`) calls `make_drops(d)` synchronously.
+fn hopper_ticker_and_shown_hopper_sync_drops(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix4"), String("Redstone"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Redstone"))
+    rig.console(String("tp Redstone 5.5 -58 5.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 4a (`HOPPER_TICKER`): Hopper H1 (placed first) holds `music_disc_13` and points into a
+    // Jukebox adjacent to TNT with an attached `redstone_wall_torch`; Hopper H2 (placed AFTER H1)
+    // sits directly beneath the torch. On the exact tick H1 inserts the disc, TNT primes and H2
+    // picks up the dropped `redstone_torch` on THAT SAME tick.
+    rig.console(String("setblock 0 -59 0 minecraft:hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:music_disc_13\",count:1\}]\}"))
+    rig.console(String("setblock 1 -59 0 minecraft:jukebox"))
+    rig.console(String("setblock 2 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 3 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 3 -60 0 minecraft:hopper"))
+    rig.tick()
+    let tnt_a = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+    assert(tnt_a.contains("Test passed"), "HOPPER_TICKER inserting disc into jukebox must prime adjacent TNT")
+    let h2_items = answer(mut rig, String("data get block 3 -60 0 Items"))
+    assert(h2_items.contains("redstone_torch"), "later-ticking hopper must suck attached redstone_torch on the exact HOPPER_TICKER tick: {h2_items}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Part 4b (`shown_hopper` / `entityInside`): Hopper H3 holds `music_disc_13` with
+    // `TransferCooldown:0` pointing into a Jukebox -> TNT -> attached `redstone_wall_torch`, with
+    // Hopper H4 below the torch. An item entity summoned in H3's bowl triggers `shown_hopper`
+    // during `tick_entities` (BEFORE `tick_block_entities`), pushing the disc into the jukebox;
+    // `shown_hopper` must call `make_drops(d)` so H4 (or a hopper minecart below) sees the
+    // dropped `redstone_torch` on THAT SAME tick.
+    rig.console(String("setblock 8 -59 0 minecraft:hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:music_disc_13\",count:1\}]\}"))
+    rig.console(String("setblock 9 -59 0 minecraft:jukebox"))
+    rig.console(String("setblock 10 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 11 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 11 -60 0 minecraft:hopper"))
+    rig.console(String("summon minecraft:item 8.5 -58.3 0.5 \{Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    rig.tick()
+    let tnt_b = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+    assert(tnt_b.contains("Test passed"), "shown_hopper inserting disc into jukebox must prime adjacent TNT")
+    let h4_items = answer(mut rig, String("data get block 11 -60 0 Items"))
+    assert(h4_items.contains("redstone_torch"), "hopper in same tick's tick_block_entities must suck torch dropped by shown_hopper: {h4_items}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+    stopped(mut rig)
+}
+
+// Fix 5 (`redstone` #2): `open_made` flushes `make_drops_for` after `start_open` for trapped
+// chests before `ClientboundOpenScreen` / `ClientboundContainerSetContent`, and
+// `shown_chest_opened` flushes `make_drops(d)` synchronously when a Copper Golem opens a trapped
+// chest.
+fn trapped_chest_golem_and_player_sync_drops(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix5"), String("Opener"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Opener"))
+    rig.console(String("tp Opener 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 5a (`open_made`): Player opens a trapped chest adjacent to TNT. `add_entity`
+    // (PrimedTnt) must arrive BEFORE `open_screen` (`ClientboundOpenScreen`) and
+    // `container_set_content` (`ClientboundContainerSetContent`).
+    rig.console(String("setblock 0 -60 2 minecraft:trapped_chest[facing=north]"))
+    rig.console(String("setblock 1 -60 2 minecraft:tnt"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "add_entity", "open_screen")
+    check_before(rig.clients[a].heard, "open_screen", "container_set_content")
+    assert(count_heard(rig.clients[a].heard, "sound") >= 2, "expected both chest open sound and tnt primed sound")
+    rig.send(a, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+
+    // Part 5b (`shown_chest_opened`): Copper Golem transports an item into a trapped chest next to
+    // TNT + attached `redstone_wall_torch` above a hopper. Put a stone floor at y=-60 (except
+    // the hopper at (8,-60,0)) so the golem walks at y=-59 right up to the trapped chest. On the
+    // EXACT tick the golem opens the trapped chest (`tick_entities`), TNT primes and the hopper
+    // below sucks the dropped torch in that SAME tick's `tick_block_entities`.
+    rig.console(String("fill 5 -60 -2 11 -56 3 minecraft:stone hollow"))
+    rig.console(String("fill 6 -59 -1 10 -57 2 minecraft:air"))
+    rig.console(String("fill 6 -60 -1 10 -60 2 minecraft:stone"))
+    rig.console(String("setblock 6 -59 0 minecraft:trapped_chest[facing=south]"))
+    rig.console(String("setblock 7 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 8 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 8 -60 0 minecraft:hopper"))
+    rig.console(String("summon minecraft:copper_golem 6.5 -59 1.5 \{Tags:[\"cg1472\"],equipment:\{mainhand:\{id:\"minecraft:diamond\",count:1\}\}\}"))
+    var golem_fired = false
+    for _ in 0..160 {
+        rig.tick()
+        let gtnt = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+        if gtnt.contains("Test passed") {
+            let ghop = answer(mut rig, String("data get block 8 -60 0 Items"))
+            assert(ghop.contains("redstone_torch"), "hopper in same tick's tick_block_entities must suck torch dropped by golem opening trapped chest: {ghop}")
+            golem_fired = true
+            break
+        }
+    }
+    assert(golem_fired, "Copper Golem never opened trapped chest next to TNT")
+    stopped(mut rig)
+}
+
+// Fix 6 (`redstone` #3): Close remaining stale `TickPlace` (`sitting_cats`/`carts`/`cart_outputs`)
+// snapshot windows in `explode` and `hanging_signal`/`slot_state_changed`/`lectern_button`/
+// `close_container`.
+fn stale_tick_place_explode_and_interactions(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1472-fix6"), String("Signal"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Signal"))
+    rig.console(String("tp Signal 0.5 -60 5.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 6a (`explode`): A `chest_minecart` holding a diamond on a `detector_rail` gives
+    // comparator OutputSignal=1. A primed TNT (`fuse:1s`) destroys the minecart in `blast_entities`
+    // (`removed = true` immediately) and breaks a stone block at (0,-60,2) in `blow_block` (while
+    // extinguishing the ray before it reaches the comparator at (0,-60,1)). Because `explode`
+    // refreshes `TickPlace` after `blast_entities` before `blow_block`, the comparator reads the
+    // live (empty) `cart_outputs` and drops to OutputSignal=0.
+    rig.console(String("fill -1 -61 -1 4 -61 3 minecraft:obsidian"))
+    rig.console(String("setblock 0 -60 0 minecraft:detector_rail"))
+    rig.console(String("setblock 0 -60 1 minecraft:comparator[facing=north]"))
+    // Every ray from TNT at (3.5,-59.5,1.5) to comparator (0,-60,1) passes through stone (1,-60,1)
+    // (which breaks in `blow_block` and extinguishes the ray) or obsidian shielding; meanwhile
+    // (2,-60,1) and (1,-60,0) are open air so TNT destroys the chest_minecart at (0.5,-59.9,0.5)
+    // in `blast_entities`.
+    rig.console(String("setblock 1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -59 1 minecraft:obsidian"))
+    rig.console(String("setblock 1 -59 1 minecraft:obsidian"))
+    rig.console(String("setblock 0 -60 2 minecraft:obsidian"))
+    rig.console(String("setblock 1 -60 2 minecraft:obsidian"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -59.9 0.5 \{Tags:[\"cm_exp\"],Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let exp_before = parse_int(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(exp_before == 1, "detector_rail with filled chest_minecart must output 1 before explosion, got {exp_before}")
+    rig.console(String("summon minecraft:tnt 3.5 -59.5 1.5 \{fuse:1s\}"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let cart_dead = answer(mut rig, String("execute unless entity @e[tag=cm_exp]"))
+    assert(cart_dead.contains("Test passed"), "explosion must destroy chest_minecart")
+    let stone_gone = answer(mut rig, String("execute if block 1 -60 1 minecraft:air"))
+    assert(stone_gone.contains("Test passed"), "explosion must break stone at (1,-60,1) to notify comparator")
+    let exp_after = parse_int(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(exp_after == 0, "comparator notified by blow_block after blast_entities destroyed cart must read signal 0, got {exp_after}")
+
+    // Part 6b (`hanging_signal`): Same-tick cat stand + rotating an item frame in front of a
+    // comparator reading a filled chest refreshes `TickPlace` so comparator outputs 1.
+    rig.console(String("setblock -6 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock -6 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("summon minecraft:cat -5.5 -59.0 0.5 \{Tags:[\"cat_frame\"],Sitting:1b,NoAI:1b\}"))
+    rig.console(String("summon minecraft:item_frame -5.5 -60.0 2.5 \{Facing:1b,Item:\{id:\"minecraft:stick\",count:1\},Tags:[\"frm1472\"]\}"))
+    rig.tick()
+    rig.tick()
+    let frm_before = parse_int(answer(mut rig, String("data get block -6 -60 1 OutputSignal")))
+    assert(frm_before == 0, "chest with sitting cat must output 0 before frame rotate, got {frm_before}")
+    rig.console(String("tp Signal -5.5 -60 3.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    // Stand cat up and update item frame in the SAME tick (`hanging_signal`).
+    rig.console(String("data merge entity @e[tag=cat_frame,limit=1] \{Sitting:0b\}"))
+    // Use `item replace` on the item frame (calls `hanging_signal` during the same tick!).
+    rig.console(String("item replace entity @e[tag=frm1472,limit=1] container.0 with minecraft:diamond"))
+    rig.tick()
+    rig.tick()
+    let frm_after = parse_int(answer(mut rig, String("data get block -6 -60 1 OutputSignal")))
+    assert(frm_after == 1, "comparator notified by hanging_signal after same-tick cat stand must output 1, got {frm_after}")
+
+    // Part 6c (`slot_state_changed` on Crafter): Same-tick cat stand + toggling a crafter slot
+    // adjacent to comparator refreshes `TickPlace` so comparator outputs 1.
+    rig.console(String("setblock -12 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock -12 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("setblock -12 -60 2 minecraft:crafter[orientation=north_up]"))
+    rig.console(String("summon minecraft:cat -11.5 -59.0 0.5 \{Tags:[\"cat_craft\"],Sitting:1b,NoAI:1b\}"))
+    rig.console(String("tp Signal -11.5 -60 4.0 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.tick()
+    let cr_before = parse_int(answer(mut rig, String("data get block -12 -60 1 OutputSignal")))
+    assert(cr_before == 0, "chest with sitting cat must output 0 before crafter slot toggle, got {cr_before}")
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -12, y: -60, z: 2 }, direction: 3, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 1.0f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=cat_craft,limit=1] \{Sitting:0b\}"))
+    rig.send(a, packet(ServerboundContainerSlotStateChanged { slot_id: 0, container_id: 1, new_state: false }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.tick()
+    let cr_after = parse_int(answer(mut rig, String("data get block -12 -60 1 OutputSignal")))
+    assert(cr_after == 1, "comparator notified by slot_state_changed after same-tick cat stand must output 1, got {cr_after}")
+    rig.send(a, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Part 6d (`lectern_button`): Same-tick cat stand + turning a lectern page in front of a
+    // comparator refreshes `TickPlace` so comparator outputs 1.
+    rig.console(String("setblock -18 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock -18 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("setblock -18 -60 2 minecraft:lectern[facing=south,has_book=true]\{Book:\{id:\"minecraft:written_book\",count:1,components:\{\"minecraft:written_book_content\":\{title:\{raw:\"T\"\},author:\"A\",pages:[\{raw:\"p1\"\},\{raw:\"p2\"\}]\}\}\},Page:0\}"))
+    rig.console(String("summon minecraft:cat -17.5 -59.0 0.5 \{Tags:[\"cat_lec\"],Sitting:1b,NoAI:1b\}"))
+    rig.console(String("tp Signal -17.5 -60 4.0 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.tick()
+    let lec_before = parse_int(answer(mut rig, String("data get block -18 -60 1 OutputSignal")))
+    assert(lec_before == 0, "chest with sitting cat must output 0 before lectern page turn, got {lec_before}")
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -18, y: -60, z: 2 }, direction: 3, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 1.0f32, inside: false, border: false, sequence: 3 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=cat_lec,limit=1] \{Sitting:0b\}"))
+    rig.send(a, packet(ServerboundContainerButtonClick { container_id: 2, button_id: 2 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.tick()
+    let lec_after = parse_int(answer(mut rig, String("data get block -18 -60 1 OutputSignal")))
+    assert(lec_after == 1, "comparator notified by lectern_button after same-tick cat stand must output 1, got {lec_after}")
+    stopped(mut rig)
+}
