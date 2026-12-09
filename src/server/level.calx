@@ -528,6 +528,15 @@ fn listens(saved: Tag) -> bool {
     return id == "minecraft:sculk_sensor" or id == "minecraft:calibrated_sculk_sensor" or id == "minecraft:sculk_shrieker" or id == "minecraft:sculk_catalyst"
 }
 
+fn is_catalyst(saved: Tag) -> bool {
+    let Tag.Compound(c) = saved else return false
+    if not c.contains("id") {
+        return false
+    }
+    let Tag.Str(id) = c["id"] else return false
+    return id == "minecraft:sculk_catalyst"
+}
+
 /// A chunk's packet, as the level gives it to send.
 pub enum ChunkPacket {
     /// Its ID and fields.
@@ -15381,6 +15390,10 @@ impl Warding for Level {
         return true
     }
 
+    fn catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        return self.has_catalyst_near(x, y, z)
+    }
+
     fn teleport_spot(self, onto: BlockSet, avoids: BlockSet, border: (f64, f64, f64, f64), x: f64, y: f64, z: f64, width: f32, height: f32, others: List<Aabb>) -> (f64, f64, f64)? {
         let env = self.env.copy() else return none
         let Env { facts: f, .. } = env.value
@@ -17323,6 +17336,75 @@ fn in_valid_across(x: i32, z: i32) -> bool {
 }
 
 impl Level {
+    /// Like `BlockLevel.source_of`, but matching `EntityReference.getEntity` /
+    /// `ServerLevel.getEntity`: returns an empty `EventSource` for a removed player so
+    /// `Projectile.getOwner()` and damage-cause lookups never leak removed players into new game
+    /// events, while `BlockLevel.source_of` still resolves direct in-flight `ServerPlayer`
+    /// vibrations (`VibrationInfo.getEntity`, CAL-1476, CAL-1479).
+    pub fn live_source_of(self, uuid: (i64, i64)?) -> EventSource {
+        let u = uuid else return EventSource {}
+        for s in self.place.sources {
+            if s.uuid == some(u) {
+                return if s.removed { EventSource {} } else { s }
+            }
+        }
+        return EventSource { uuid: some(u) }
+    }
+
+    /// Marks the player `uuid` as removed in `self.place.sources` immediately on `remove_player`,
+    /// so projectiles ticking later in the same tick see `removed == true` (CAL-1479).
+    pub fn mark_source_removed(mut self, uuid: (i64, i64)) {
+        for i in 0..self.place.sources.len() {
+            if self.place.sources[i].uuid == some(uuid) {
+                self.place.sources[i].removed = true
+            }
+        }
+    }
+
+    /// Whether any loaded chunk has a `minecraft:sculk_catalyst` block entity within 8 blocks of
+    /// `(x, y, z)` (matching `GameEventDispatcher.post` + `CatalystListener.getListenerRadius`),
+    /// so `Mob.die_here` draws `experience_reward()` before `equipment_drops` clears dropped slots
+    /// (CAL-1479).
+    pub fn has_catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        let (cx, cy, cz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        for chunk_x in ((cx - 8) >> 4)..(((cx + 8) >> 4) + 1) {
+            for chunk_z in ((cz - 8) >> 4)..(((cz + 8) >> 4) + 1) {
+                let pos = ChunkPos { x: chunk_x, z: chunk_z }
+                if not self.chunk_now(pos) {
+                    continue
+                }
+                let k = pos.pack()
+                if self.columns.listening.contains(k) and not self.columns.stale.contains(k) {
+                    for p in self.columns.listening[k] {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 {
+                            if let saved = self.block_entity_at(k, p) {
+                                if is_catalyst(saved) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                } else if self.columns.block_entities.contains(k) {
+                    for (p, saved) in self.columns.block_entities[k] {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                } else {
+                    for (p, saved) in self.columns.rest_map(k) {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// The point of interest at `at` of the type `was` taken out, and one of the type `is` added,
     /// where each is one, -1 none, `updatePOIOnBlockStateChange`'s tasks (CAL-160, CAL-604).
     pub fn poi_changed(mut self, at: BlockPos, was: i32, is: i32) {
