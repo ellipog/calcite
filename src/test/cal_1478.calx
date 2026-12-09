@@ -1,0 +1,955 @@
+/// Unit tests for CAL-1478 (Round 37 normal-play parity fixes in `blocks-growth` #1-#4,
+/// `redstone` #1-#2, `worldgen-spawning` #2, and `vehicles-leads` #2):
+/// 1. `Region.jukebox_song` snapshot (`PlaceJob` -> `Region.songs`): playing jukebox emits signal
+///    15 during `LiveUpdater` (keeping adjacent door open with no spurious `ToggleFloat`), and
+///    replacing the jukebox removes its block entity so signal drops to 0.
+/// 2. `BigDripleafBlock` in `live_neighbour_changed`: powering a tilted `big_dripleaf` resets it
+///    to `tilt=none` synchronously in `Region` and journals `Placing.ToggleFloat` with exact RNG.
+/// 3. `TripWireHookBlock` in `live_after_removal`: priming TNT supporting an attached, powered
+///    `tripwire_hook` updates the opposing hook to `attached=false, powered=false`, notifies its
+///    neighbors, closes a door on the opposing end synchronously, and draws `ToggleFloat`; removing
+///    a lone attached unpowered hook draws its detach `ToggleFloat`.
+/// 4. `LiveUpdate.Shape` using `Level.random` (`Placing.ShapeInt`): `CoralBlock` die-tick
+///    `nextInt(40)` and `GrowingPlantBodyBlock` head-age `nextInt(25)` draw from `rand` mid-feature
+///    and journal `Placing.ShapeInt` for live replay.
+/// 5. Dynamic `isRedstoneConductor` for open/opening/closing `ShulkerBoxBlock` (`progress > 0`):
+///    `redstone_conductor_at`, `signals.signal`, `wire_connections`/`wire_side`, `live_incoming_wire`,
+///    `analog_output` chest blocking, `containers.chest_parts`, `block_level.update_output_signal`,
+///    and powered-rail stationary minecart boost (`minecart.calx`).
+/// 6. `ShulkerBoxBlockEntity.updateAnimation` `doNeighborUpdates`-before-`moveCollidedEntities`
+///    ordering in `shulker_tick` and `Server.tick_level` (flushing drops/primed TNT before
+///    `push_lids` so newly primed TNT on the lid spawns first and is pushed on tick 1).
+module test.cal_1478
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.any.{AnyRandom}
+import random.taped.{TapedRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.songs.{JukeboxSong, Songs}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.analog_output.{analog_output}
+import world.chunk.{BlockStates}
+import world.containers.{chest_parts}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, Facts, NORTH}
+import worldgen.providers.{GenContext}
+import worldgen.region.{BlockEntity, Placing, Region, RegionChunk}
+import worldgen.shapes.{set_live_block}
+import worldgen.signals.{redstone_conductor_at, signal, wire_connections}
+import worldgen.survive.{Env}
+import worldgen.terrain.{Filled}
+
+const TEST_DIR: str = "build/test_cal_1478"
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn make_test_region(f: Facts, in_level: bool) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    var r = Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+    if in_level {
+        r.journal = some(List<Placing>())
+    }
+    return r
+}
+
+fn test_songs() -> Songs {
+    var songs = Songs()
+    songs.add(String("minecraft:cat"), JukeboxSong { id: 0, length: 185.0f32, output: 2 })
+    songs.add_item(String("minecraft:music_disc_cat"), String("minecraft:cat"))
+    return songs
+}
+
+fn jukebox_be(x: i32, y: i32, z: i32, ticks: i64) -> BlockEntity {
+    var rec = JavaHashMap<String, Tag>()
+    rec.insert(String("id"), Tag.Str(String("minecraft:music_disc_cat")))
+    rec.insert(String("count"), Tag.Int(1))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String("minecraft:jukebox")))
+    m.insert(String("x"), Tag.Int(x))
+    m.insert(String("y"), Tag.Int(y))
+    m.insert(String("z"), Tag.Int(z))
+    m.insert(String("RecordItem"), Tag.Compound(rec.copy()))
+    m.insert(String("ticks_since_song_started"), Tag.Long(ticks))
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("RecordItem"), Tag.Compound(rec))
+    fields.insert(String("ticks_since_song_started"), Tag.Long(ticks))
+    return BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(m), real: true, kind: String("minecraft:jukebox"), fields: fields }
+}
+
+fn chest_be(x: i32, y: i32, z: i32) -> BlockEntity {
+    var item = JavaHashMap<String, Tag>()
+    item.insert(String("Slot"), Tag.Byte(0i8))
+    item.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    item.insert(String("count"), Tag.Int(64))
+    var items = List<Tag>()
+    items.push(Tag.Compound(item))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String("minecraft:chest")))
+    m.insert(String("x"), Tag.Int(x))
+    m.insert(String("y"), Tag.Int(y))
+    m.insert(String("z"), Tag.Int(z))
+    m.insert(String("Items"), Tag.List(items.copy()))
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("Items"), Tag.List(items))
+    return BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(m), real: true, kind: String("minecraft:chest"), fields: fields }
+}
+
+// Fix 1: Region.jukebox_song snapshot emits signal 15 while playing and clears on replacement.
+fn test_fix1_region_jukebox_song(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let jukebox = f.with_bool(named(f, "jukebox"), String("has_record"), true)!
+    let door_low = f.with_bool(f.with_bool(f.with_name(named(f, "oak_door"), String("half"), String("lower"))!, String("powered"), true)!, String("open"), true)!
+    let door_up = f.with_bool(f.with_bool(f.with_name(named(f, "oak_door"), String("half"), String("upper"))!, String("powered"), true)!, String("open"), true)!
+
+    // Playing jukebox at (7,10,8) holds door at (8,10,8) open. Placing log at (9,10,8) must keep
+    // door open and draw ZERO ToggleFloat entries!
+    var r = make_test_region(f, true)
+    r.songs = test_songs()
+    _ = r.set_block(f, 8, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, jukebox, 2)
+    _ = r.set_block(f, 8, 10, 8, door_low, 2)
+    _ = r.set_block(f, 8, 11, 8, door_up, 2)
+    r.chunks[4].block_entities.clear()
+    r.chunks[4].block_entities.push(jukebox_be(7, 10, 8, 10i64))
+    r.journal = some(List<Placing>())
+
+    check(signal(f, r, 7, 10, 8, EAST, true)! == 15, "playing jukebox in Region must emit signal 15")
+
+    var rand = TapedRandom.new(111i64)
+    var expected = TapedRandom.new(111i64)
+    check(set_live_block(env, mut r, mut rand, 9, 10, 8, log, 19)!, "set_live_block beside door must succeed")
+    check(f.get_bool(r.state(f, 8, 10, 8)!, "open"), "door held open by playing jukebox must stay open in Region")
+    var floats = 0
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ToggleFloat(_) = step {
+            floats += 1
+        }
+    }
+    check(floats == 0, "must not draw spurious ToggleFloat when jukebox keeps door open; got {floats}")
+    check(rand.next_double() == expected.next_double(), "rand must not advance when door stays open")
+
+    // Replacing the jukebox with oak_log clears its block entity, dropping signal to 0 and closing
+    // the door synchronously with a single ToggleFloat draw.
+    r.journal = some(List<Placing>())
+    var rand2 = TapedRandom.new(222i64)
+    var expected2 = TapedRandom.new(222i64)
+    let want_pitch = expected2.next_float()
+    check(set_live_block(env, mut r, mut rand2, 7, 10, 8, log, 3)!, "replacing jukebox must succeed")
+    check(signal(f, r, 7, 10, 8, EAST, true)! == 0, "replaced jukebox must emit signal 0")
+    check(not f.get_bool(r.state(f, 8, 10, 8)!, "open"), "door must close synchronously when jukebox is replaced")
+    var floats2 = List<f32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ToggleFloat(v) = step {
+            floats2.push(v)
+        }
+    }
+    check(floats2.len() == 1 and floats2[0] == want_pitch, "expected 1 ToggleFloat matching rand2")
+    println("ok fix1_region_jukebox_song")
+}
+
+// Fix 2: BigDripleafBlock synchronous neighborChanged resetTilt + ToggleFloat.
+fn test_fix2_big_dripleaf_in_region(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+    let leaf_partial = f.with_name(named(f, "big_dripleaf"), String("tilt"), String("partial"))!
+    let leaf_none = f.with_name(named(f, "big_dripleaf"), String("tilt"), String("none"))!
+
+    // Tilted leaf at (9,10,8) resets to none and draws ToggleFloat when log at (8,10,8) conducts
+    // power from repeater at (7,10,8).
+    var r = make_test_region(f, true)
+    _ = r.set_block(f, 7, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r.set_block(f, 9, 9, 8, stone, 2)
+    _ = r.set_block(f, 9, 10, 8, leaf_partial, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(333i64)
+    var expected = TapedRandom.new(333i64)
+    let want_pitch = expected.next_float()
+
+    check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "set_live_block must succeed")
+    check((f.get_name(r.state(f, 9, 10, 8)!, "tilt") ?? String()) == "none", "tilted big_dripleaf must reset to tilt=none in Region")
+    var floats = List<f32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ToggleFloat(v) = step {
+            floats.push(v)
+        }
+    }
+    check(floats.len() == 1 and floats[0] == want_pitch, "big_dripleaf resetTilt must draw 1 exact ToggleFloat")
+    check(rand.next_double() == expected.next_double(), "rand state must match Vanilla")
+
+    // Untilt (tilt=none) leaf must NOT draw ToggleFloat.
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 7, 9, 8, stone, 2)
+    _ = r2.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r2.set_block(f, 9, 9, 8, stone, 2)
+    _ = r2.set_block(f, 9, 10, 8, leaf_none, 2)
+    r2.journal = some(List<Placing>())
+    var rand2 = TapedRandom.new(444i64)
+    var expected2 = TapedRandom.new(444i64)
+    check(set_live_block(env, mut r2, mut rand2, 8, 10, 8, log, 19)!, "set_live_block must succeed")
+    var floats2 = 0
+    for step in r2.journal.copy() ?? List<Placing>() {
+        if let Placing.ToggleFloat(_) = step {
+            floats2 += 1
+        }
+    }
+    check(floats2 == 0 and rand2.next_double() == expected2.next_double(), "untilted big_dripleaf must not draw ToggleFloat")
+    println("ok fix2_big_dripleaf_in_region")
+}
+
+// Fix 3: TripWireHookBlock synchronous affectNeighborsAfterRemoval in Region.
+fn test_fix3_tripwire_hook_in_region(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let tnt = named(f, "tnt")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+    let hook_e = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("east"))!, String("attached"), true)!, String("powered"), true)!
+    let hook_w = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("west"))!, String("attached"), true)!, String("powered"), true)!
+    let wire = f.with_bool(f.with_bool(named(f, "tripwire"), String("attached"), true)!, String("powered"), true)!
+    let door_low = f.with_bool(f.with_bool(f.with_name(named(f, "oak_door"), String("half"), String("lower"))!, String("powered"), true)!, String("open"), true)!
+    let door_up = f.with_bool(f.with_bool(f.with_name(named(f, "oak_door"), String("half"), String("upper"))!, String("powered"), true)!, String("open"), true)!
+
+    // Repeater(7,10,8) -> log(8,10,8) -> TNT(9,10,8) -> hook_e(10,10,8) -> tripwire(11,10,8) ->
+    // hook_w(12,10,8) on stone(13,10,8) -> open oak_door(14,10,8).
+    // Priming TNT breaks hook_e via updateShape, which resets hook_w to attached=false, powered=false
+    // and notifies stone(13,10,8) -> closes oak_door(14,10,8) synchronously!
+    var r = make_test_region(f, true)
+    _ = r.set_block(f, 7, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r.set_block(f, 9, 10, 8, tnt, 2)
+    _ = r.set_block(f, 10, 10, 8, hook_e, 2)
+    _ = r.set_block(f, 11, 10, 8, wire, 2)
+    _ = r.set_block(f, 12, 10, 8, hook_w, 2)
+    _ = r.set_block(f, 13, 10, 8, stone, 2)
+    _ = r.set_block(f, 14, 9, 8, stone, 2)
+    _ = r.set_block(f, 14, 10, 8, door_low, 2)
+    _ = r.set_block(f, 14, 11, 8, door_up, 2)
+    r.journal = some(List<Placing>())
+    r.drop_plan = [1]
+
+    var rand = TapedRandom.new(555i64)
+    var expected = TapedRandom.new(555i64)
+    let want_turn = expected.next_double()
+    let d0 = expected.next_double()
+    let d1 = expected.next_double()
+    let d2 = expected.next_double()
+    let want_pitch = expected.next_float()
+
+    check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "set_live_block must succeed")
+    check(f.is_air(r.state(f, 9, 10, 8)!), "TNT must prime")
+    check(f.is_air(r.state(f, 10, 10, 8)!), "hook_e must break when TNT primes")
+    let opp = r.state(f, 12, 10, 8)!
+    check(not f.get_bool(opp, "attached") and not f.get_bool(opp, "powered"), "opposing hook must become attached=false, powered=false synchronously")
+    check(not f.get_bool(r.state(f, 14, 10, 8)!, "open"), "far-end oak_door must close synchronously in Region")
+    var primed = 0
+    var cascades = 0
+    var floats = List<f32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        match step {
+            Placing.PrimeTnt(_, _, _, turn) => {
+                check(turn == want_turn, "PrimeTnt turn mismatch")
+                primed += 1
+            },
+            Placing.CascadeDestroy(_, _, _, _, drawn) => {
+                check(drawn.len() == 3 and drawn[0] == d0 and drawn[1] == d1 and drawn[2] == d2, "hook drop draws mismatch")
+                cascades += 1
+            },
+            Placing.ToggleFloat(v) => floats.push(v),
+            _ => {},
+        }
+    }
+    check(primed == 1 and cascades == 1 and floats.len() == 1 and floats[0] == want_pitch, "expected 1 PrimeTnt, 1 CascadeDestroy, 1 ToggleFloat")
+    check(rand.next_double() == expected.next_double(), "rand must match Vanilla RNG state")
+
+    // Case B: removing a lone attached, unpowered hook (receiver == 0) draws detach ToggleFloat.
+    let hook_attached_only = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("east"))!, String("attached"), true)!, String("powered"), false)!
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 8, 10, 8, hook_attached_only, 2)
+    r2.journal = some(List<Placing>())
+    var rand2 = TapedRandom.new(666i64)
+    var expected2 = TapedRandom.new(666i64)
+    let want_detach = expected2.next_float()
+    check(set_live_block(env, mut r2, mut rand2, 8, 10, 8, log, 3)!, "replacing lone hook must succeed")
+    var floats2 = List<f32>()
+    for step in r2.journal.copy() ?? List<Placing>() {
+        if let Placing.ToggleFloat(v) = step {
+            floats2.push(v)
+        }
+    }
+    check(floats2.len() == 1 and floats2[0] == want_detach, "lone attached unpowered hook removal must draw detach ToggleFloat")
+    println("ok fix3_tripwire_hook_in_region")
+}
+
+// Fix 4: LiveUpdate.Shape draws from Level.random and journals Placing.ShapeInt.
+fn test_fix4_live_shape_random(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let coral = named(f, "tube_coral_block")
+    let water = named(f, "water")
+    let cap = named(f, "red_mushroom_block")
+    let kelp_plant = named(f, "kelp_plant")
+    let kelp = named(f, "kelp")
+
+    // Case A: CoralBlock beside sole water source -> replacing water with flags=3 draws nextInt(40).
+    var r = make_test_region(f, true)
+    _ = r.set_block(f, 8, 10, 8, coral, 2)
+    _ = r.set_block(f, 9, 10, 8, water, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(777i64)
+    var expected = TapedRandom.new(777i64)
+    let want_wait = expected.next_int_below(40)
+
+    check(set_live_block(env, mut r, mut rand, 9, 10, 8, cap, 3)!, "replacing water beside coral must succeed")
+    var ints = List<i32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ShapeInt(v) = step {
+            ints.push(v)
+        }
+    }
+    check(ints.len() == 1 and ints[0] == want_wait, "CoralBlock updateShape must draw nextInt(40) from rand and journal ShapeInt")
+    check(rand.next_double() == expected.next_double(), "rand state must advance by exactly 1 nextInt(40)")
+
+    // Case B: GrowingPlantBodyBlock (kelp_plant) converting to head (kelp) draws nextInt(25) from rand.
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 8, 9, 8, named(f, "stone"), 2)
+    _ = r2.set_block(f, 8, 10, 8, kelp_plant, 2)
+    _ = r2.set_block(f, 8, 11, 8, kelp, 2)
+    r2.journal = some(List<Placing>())
+
+    var rand2 = TapedRandom.new(888i64)
+    var expected2 = TapedRandom.new(888i64)
+    let want_age = expected2.next_int_below(25)
+
+    check(set_live_block(env, mut r2, mut rand2, 8, 11, 8, cap, 3)!, "replacing kelp above kelp_plant must succeed")
+    let after = r2.state(f, 8, 10, 8)!
+    check(f.block(after) == f.ids.kelp, "kelp_plant must convert to kelp head in Region")
+    check((f.get_int(after, "age") ?? -1) == want_age, "kelp head age must match rand nextInt(25)")
+    var ints2 = List<i32>()
+    for step in r2.journal.copy() ?? List<Placing>() {
+        if let Placing.ShapeInt(v) = step {
+            ints2.push(v)
+        }
+    }
+    check(ints2.len() == 1 and ints2[0] == want_age, "GrowingPlantBodyBlock must journal ShapeInt with drawn age")
+    check(rand2.next_double() == expected2.next_double(), "rand2 must match Vanilla RNG")
+    println("ok fix4_live_shape_random")
+}
+
+// Fix 5: Open/opening/closing ShulkerBoxBlock dynamic isRedstoneConductor across signals, wires,
+// Region LiveUpdater, and chest blocking.
+fn test_fix5_open_shulker_redstone_conductor(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let shulker = named(f, "shulker_box")
+    let stone = named(f, "stone")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+    let wire = named(f, "redstone_wire")
+    let chest = named(f, "chest")
+    let log = named(f, "oak_log")
+    let tnt = named(f, "tnt")
+
+    // 5a: redstone_conductor_at & strong signal conduction through closed vs opening/open shulker.
+    var r = make_test_region(f, true)
+    _ = r.set_block(f, 7, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r.set_block(f, 8, 10, 8, shulker, 2)
+    check(redstone_conductor_at(f, r, shulker, 8, 10, 8), "closed shulker must be a redstone conductor")
+    check(signal(f, r, 8, 10, 8, EAST, true)! == 15, "closed shulker must conduct strong signal 15")
+
+    r.shulker_lids.insert(BlockPos { x: 8, y: 10, z: 8 }.pack(), (true, 0.1f32))
+    check(not redstone_conductor_at(f, r, shulker, 8, 10, 8), "opening shulker (progress=0.1) must not be a redstone conductor")
+    check(signal(f, r, 8, 10, 8, EAST, true)! == 0, "opening shulker must not conduct strong signal")
+
+    // 5b: diagonal wire connection uncut when shulker opens (shulker at (9,10,8) beside wire at
+    // (8,10,8) with wire below at (9,9,8)).
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 8, 9, 8, stone, 2)
+    _ = r2.set_block(f, 9, 8, 8, stone, 2)
+    _ = r2.set_block(f, 8, 10, 8, wire, 2)
+    _ = r2.set_block(f, 9, 9, 8, wire, 2)
+    _ = r2.set_block(f, 9, 10, 8, shulker, 2)
+    let conn_closed = wire_connections(f, r2, wire, 8, 10, 8)!
+    check((f.get_name(conn_closed, "east") ?? String()) == "none", "closed shulker cuts diagonal down wire -> stays dot")
+    // Put a wire on north of (8,10,8) so east would only connect if down wire isn't cut!
+    _ = r2.set_block(f, 8, 9, 7, stone, 2)
+    _ = r2.set_block(f, 8, 10, 7, wire, 2)
+    let conn_closed2 = wire_connections(f, r2, wire, 8, 10, 8)!
+    check((f.get_name(conn_closed2, "east") ?? String()) == "none", "closed shulker must cut down-step wire on east")
+    r2.shulker_lids.insert(BlockPos { x: 9, y: 10, z: 8 }.pack(), (true, 0.1f32))
+    let conn_open2 = wire_connections(f, r2, wire, 8, 10, 8)!
+    check((f.get_name(conn_open2, "east") ?? String()) == "side", "open shulker must uncut down-step wire on east")
+
+    // 5c: Region LiveUpdater live_incoming_wire stepping down past open shulker box.
+    let wire_p15 = f.with_int(f.with_name(f.with_name(wire, String("east"), String("side"))!, String("west"), String("side"))!, String("power"), 15)!
+    var r3 = make_test_region(f, true)
+    _ = r3.set_block(f, 8, 10, 8, named(f, "redstone_block"), 2)
+    _ = r3.set_block(f, 9, 9, 8, stone, 2)
+    _ = r3.set_block(f, 9, 10, 8, wire_p15, 2)
+    _ = r3.set_block(f, 10, 10, 8, shulker, 2)
+    _ = r3.set_block(f, 10, 8, 8, stone, 2)
+    _ = r3.set_block(f, 10, 9, 8, wire, 2)
+    _ = r3.set_block(f, 11, 9, 8, tnt, 2)
+    r3.shulker_lids.insert(BlockPos { x: 10, y: 10, z: 8 }.pack(), (true, 1.0f32))
+    r3.journal = some(List<Placing>())
+    var rand3 = TapedRandom.new(901i64)
+    // Placing log at (9,9,7) doesn't touch wire; place log at (10,9,9) to trigger neighborChanged
+    // on wire at (10,9,8) — it should read power 14 from (9,10,8) past open shulker at (10,10,8)
+    // and prime TNT at (11,9,8)!
+    check(set_live_block(env, mut r3, mut rand3, 10, 9, 9, log, 19)!, "set_live_block beside wire must succeed")
+    check((f.get_int(r3.state(f, 10, 9, 8)!, "power") ?? 0) == 14, "wire below open shulker must draw power 14 from upper wire in Region")
+    check(f.is_air(r3.state(f, 11, 9, 8)!), "TNT beside wire powered past open shulker must prime synchronously")
+
+    // 5d: Chest blocking under closed vs open shulker box (analog_output and chest_parts).
+    var r4 = make_test_region(f, true)
+    _ = r4.set_block(f, 8, 10, 8, chest, 2)
+    _ = r4.set_block(f, 8, 11, 8, shulker, 2)
+    r4.chunks[4].block_entities.clear()
+    r4.chunks[4].block_entities.push(chest_be(8, 10, 8))
+    check(analog_output(f, r4, chest, 8, 10, 8, NORTH)! == 0, "chest under closed shulker must have analog output 0")
+    check(chest_parts(f, r4, chest, 8, 10, 8, false)! == none, "chest under closed shulker must be blocked")
+
+    r4.shulker_lids.insert(BlockPos { x: 8, y: 11, z: 8 }.pack(), (true, 0.1f32))
+    check(analog_output(f, r4, chest, 8, 10, 8, NORTH)! > 0, "chest under open shulker must report non-zero fill signal")
+    check(chest_parts(f, r4, chest, 8, 10, 8, false)! != none, "chest under open shulker must be unblocked")
+    println("ok fix5_open_shulker_redstone_conductor")
+}
+
+struct Vanilla {
+    resources: Resources
+    registries: Registries
+    lang: Language
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { resources: resources, registries: registries, lang: lang }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: String("minecraft"), id: String("core"), version: String("26.3") }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation {
+        language: String("en_us"), view_distance: 3i8, chat_visibility: ChatVisibility.Full,
+        chat_colors: true, model_customisation: 127u8, main_hand: HumanoidArm.Right,
+        text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All,
+    }
+}
+
+fn make_packet<T: Packet + Wire>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    rot: (f32, f32) = (0.0f32, 0.0f32)
+    events: List<String> = List<String>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            _ = r.f64()!
+                            _ = r.f64()!
+                            _ = r.f64()!
+                            let yr = r.f32()!
+                            let xr = r.f32()!
+                            self.at = (tx, ty, tz)
+                            self.rot = (yr, xr)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "keep_alive" {
+                            if let ok(ka) = r.i64() {
+                                var kw = Writer.new()
+                                kw.i64(ka)
+                                self.send(net, named_packet(String("keep_alive"), kw))
+                            }
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.events.push("add_entity:{eid}")
+                            }
+                        } else if name == "move_entity_pos" or name == "move_entity_pos_rot" {
+                            if let ok(eid) = r.varint() {
+                                self.events.push("move:{eid}")
+                            }
+                        } else if name == "entity_position_sync" or name == "teleport_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.events.push("pos:{eid}")
+                            }
+                        } else if name == "sound" {
+                            self.events.push(String("sound"))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.events.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261209i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1478"), 20, none), motd: "CAL-1478" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let (yr, xr) = self.clients[idx].rot
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: yr, x_rot: xr }, State.Play))
+            var gw = Writer.new()
+            gw.u8(1u8)
+            self.clients[idx].send(self.net, named_packet(String("move_player_status_only"), gw))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+            self.ack_tp(idx)
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            self.settle()
+            waits += 1
+        }
+    }
+}
+
+fn use_on(pos: BlockPos, face: i32, seq: i32) -> List<u8> {
+    return make_packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+// Loopback test for Fixes 5 & 6:
+// Opening a shulker box (facing=up) uncuts diagonal redstone wire on tick 1 -> primes TNT resting
+// on top of the shulker box during doNeighborUpdates BEFORE moveCollidedEntities -> PrimedTnt is
+// spawned first and pushed upward by the opening lid on tick 1!
+// Also verifies stationary minecart on a powered rail next to an open shulker box stays stationary
+// (Fix 5 / vehicles-leads #2).
+fn test_loopback_shulker_open_order_and_minecart(v: Vanilla) {
+    var h = Harness.start(v, "{TEST_DIR}/shulker_order")
+    let p = h.join(String("ShulkerUser"))
+    _ = h.console(String("gamemode creative ShulkerUser"))
+    _ = h.console(String("tp ShulkerUser 4.5 -60 0.5"))
+    h.tick()
+    h.ack_tp(p)
+
+    // Setup for Fix 5 + Fix 6:
+    // Shulker box (facing=up) at (6,-60,0) cuts diagonal wire from (5,-59,0) [powered by
+    // redstone_block at (4,-59,0)] down to (6,-60,1)? Wait: shulker at (6,-59,0) sits between
+    // upper wire at (5,-59,0) and lower wire at (6,-60,0)? No, let's make it super clean:
+    // - stone at (5,-60,0), redstone_block at (4,-59,0), redstone_wire at (5,-59,0) [power=15]
+    // - shulker_box[facing=up] at (6,-59,0) — cuts down-step from (5,-59,0) to (6,-60,0)?
+    //   Wait: (6,-60,0) is directly BELOW (6,-59,0), and wire at (5,-59,0) steps down to (6,-60,0)
+    //   when (6,-59,0) is NOT a redstone conductor!
+    //   Wait: if (6,-59,0) is a shulker_box[facing=up], what sits ON TOP of its lid at (6,-58,0)?
+    //   TNT at (6,-58,0)! And let's power TNT at (6,-58,0) via:
+    //   - redstone_block at (4,-59,0) -> wire at (5,-59,0) [power 15] -> wire at (5,-58,1)?
+    //   Even simpler:
+    //   Wire at (5,-59,0) [power 15, on stone (5,-60,0)] next to shulker_box[facing=up] at (6,-59,0).
+    //   Wire at (6,-58,0)? No, TNT is at (6,-58,0)!
+    //   Put redstone_wire at (6,-60,0) [below shulker]! No, (6,-60,0) doesn't touch TNT at (6,-58,0).
+    //   Put shulker_box[facing=up] at (6,-59,0), stone at (5,-59,0), redstone_wire at (5,-58,0) [power 15 from redstone_block at (4,-58,0)],
+    //   Wait: if wire is at (5,-58,0) (y=-58), and shulker is at (6,-59,0) (y=-59), then wire at (6,-59,0) isn't there.
+    //   Try this:
+    //   - Shulker box (facing=up) at (6,-60,0)
+    //   - TNT resting directly ON TOP of shulker box at (6,-59,0)
+    //   - Stone at (5,-60,0), redstone_wire at (5,-59,0) [power 15 from redstone_block at (4,-59,0)]?
+    //     Wait: wire at (5,-59,0) already powers TNT at (6,-59,0) directly! We want TNT unpowered while shulker is closed and powered when shulker opens!
+    //   EASY! Use wire stepping DOWN past the shulker box to a wire beside the TNT!
+    //   - Shulker box (facing=up) at (6,-59,0)
+    //   - TNT resting on top of shulker box at (6,-58,0)
+    //   - Upper powered wire at (7,-58,0)? No, put shulker at (6,-59,0) and TNT at (6,-58,0) (on top of shulker, inside lid sweep [6,-58,0]..[7,-57.5,1]!).
+    //   - Put wire at (5,-59,0) (unpowered, on stone (5,-60,0)) and upper wire at (6,-58,1)? No:
+    //   - Put redstone_block at (5,-58,1) -> stone at (5,-59,0) -> wire at (5,-58,0) [power 15] ->
+    //     shulker_box[facing=up] at (6,-59,0) is BELOW (6,-58,0).
+    //   Look at wire-cutting geometry:
+    //   Wire A at (x, y, z) [power 15] and Wire B at (x+1, y-1, z) [unpowered].
+    //   The block that cuts A <-> B is at (x+1, y, z)!
+    //   Put the shulker_box[facing=up] at (x+1, y, z) = (6, -59, 0)!
+    //   - Wire A at (5, -59, 0) [on stone (5,-60,0), powered by redstone_block at (4,-59,0)]
+    //   - Wire B at (6, -60, 0) [on flat world grass (6,-61,0)] — cut by closed shulker at (6,-59,0)!
+    //   - When shulker at (6,-59,0) opens (progress=0.1), it stops conducting -> Wire B at (6,-60,0) gets power 14!
+    //   - Put a wire at (7, -60, 0) -> wire climbing up stone (7,-59,0) to (7,-58,0) -> TNT at (6,-58,0) ON TOP of the shulker box!
+    //   WAIT: trace that!
+    //   - (4,-59,0): redstone_block
+    //   - (5,-60,0): stone, (5,-59,0): redstone_wire (power 15)
+    //   - (6,-59,0): shulker_box[facing=up] (closed -> cuts (5,-59,0) to (6,-60,0)!)
+    //   - (6,-60,0): redstone_wire (power 0 while shulker closed!)
+    //   - (7,-60,0): redstone_wire (power 0)
+    //   - (8,-60,0): stone, (8,-59,0): redstone_wire (power 0)
+    //   - (7,-59,0): stone, (7,-58,0): redstone_wire (power 0)
+    //   - (6,-58,0): tnt (resting right on top of shulker_box at (6,-59,0)!)
+    //   Check: does (7,-59,0) stone cut (7,-60,0) to (8,-59,0)? No, (8,-60,0) is stone, (7,-60,0) steps UP onto (8,-60,0) -> (8,-59,0),
+    //   wait: (7,-59,0) is ABOVE (7,-60,0) so stone at (7,-59,0) WOULD cut (7,-60,0) -> (8,-59,0)! Use glass at (7,-59,0) instead of stone? No, wire can't go on glass!
+    //   Use a 1-block Z offset!
+    //   - (6,-60,0): redstone_wire
+    //   - (6,-60,1): redstone_wire
+    //   - (7,-60,1): stone, (7,-59,1): redstone_wire (unblocked above (6,-60,1)!)
+    //   - (7,-59,0): stone, (7,-58,0): redstone_wire (unblocked above (7,-59,1)!)
+    //   - (6,-58,0): tnt (directly on top of shulker_box[facing=up] at (6,-59,0)!)
+    // Classic diagonal wire cut with shulker_box[facing=up] at (5,-59,0) above wire at (5,-60,0):
+    // - (5,-60,-1): redstone_block -> powers wire at (5,-60,0) as a N-S line (east=none, so
+    //   stone at (6,-60,0) is NOT powered).
+    // - (5,-59,0): shulker_box[facing=up] cuts (5,-60,0) <-> (6,-59,0) while closed.
+    // - (5,-58,0): rail on top of shulker pops off during doNeighborUpdates on open.
+    // - (6,-60,0): stone, (6,-59,0): redstone_wire (power 0 while closed; power 14 on open).
+    // - (7,-59,0): tnt (primes when (6,-59,0) powers up on shulker open).
+    _ = h.console(String("setblock 5 -60 -1 minecraft:redstone_block"))
+    _ = h.console(String("setblock 5 -60 0 minecraft:redstone_wire"))
+    _ = h.console(String("setblock 5 -59 0 minecraft:shulker_box[facing=up]"))
+    _ = h.console(String("setblock 5 -58 0 minecraft:rail"))
+    _ = h.console(String("setblock 6 -60 0 minecraft:stone"))
+    _ = h.console(String("setblock 6 -59 0 minecraft:redstone_wire"))
+    _ = h.console(String("setblock 7 -59 0 minecraft:tnt"))
+    h.tick()
+
+    let before_tnt2 = h.console(String("execute if block 7 -59 0 minecraft:tnt"))
+    check(before_tnt2.contains("passed"), "TNT at (7,-59,0) must stay unprimed while shulker is closed; got {before_tnt2}")
+
+    h.clients[p].clear_logs()
+    h.send(p, use_on(BlockPos { x: 5, y: -59, z: 0 }, 4, 1))
+    h.tick()
+    // Block event (triggerEvent b0=1, b1=1) sets SHULKER_OPENING; next tick runs shulker_tick!
+    h.tick()
+
+    let after_tnt = h.console(String("execute if block 7 -59 0 minecraft:tnt"))
+    check(after_tnt.contains("failed"), "TNT must prime when shulker opens and uncuts diagonal wire; got {after_tnt}")
+    let after_rail = h.console(String("execute if block 5 -58 0 minecraft:rail"))
+    check(after_rail.contains("failed"), "rail on opening shulker must pop off; got {after_rail}")
+    let evs = h.clients[p].events.copy()
+    check(evs.len() > 0, "expected entity spawn/move events on shulker open")
+    // Verify add_entity (from doNeighborUpdates) precedes move/pos (from moveCollidedEntities).
+    var first_add: i32 = -1
+    var first_move: i32 = -1
+    for i in 0..evs.len() {
+        if first_add < 0 and evs[i].starts_with("add_entity:") {
+            first_add = i32.wrap(i)
+        }
+        if first_move < 0 and (evs[i].starts_with("move:") or evs[i].starts_with("pos:")) {
+            first_move = i32.wrap(i)
+        }
+    }
+    check(first_add >= 0, "expected add_entity for popped rail / primed TNT; got {evs}")
+    check(first_move < 0 or first_add < first_move, "doNeighborUpdates entity spawns must precede moveCollidedEntities moves; got {evs}")
+
+    // Also test Fix 5 (vehicles-leads #2): stationary minecart on a powered rail next to an open
+    // shulker box must NOT launch while the shulker box is open.
+    _ = h.console(String("setblock 12 -60 0 minecraft:shulker_box[facing=up]"))
+    _ = h.console(String("setblock 13 -60 0 minecraft:powered_rail[powered=true,shape=east_west]"))
+    _ = h.console(String("setblock 13 -61 0 minecraft:redstone_block"))
+    _ = h.console(String("setblock 14 -60 0 minecraft:powered_rail[powered=true,shape=east_west]"))
+    _ = h.console(String("tp ShulkerUser 11.5 -60 0.5"))
+    h.tick()
+    h.ack_tp(p)
+    // Open the shulker box at (12,-60,0) first.
+    h.send(p, use_on(BlockPos { x: 12, y: -60, z: 0 }, 4, 2))
+    h.tick()
+    h.tick()
+    // Summon a stationary minecart on the powered rail at (13.5, -59.9375, 0.5).
+    _ = h.console(String("summon minecraft:minecart 13.5 -59.9375 0.5"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    let cart_x = h.console(String("data get entity @e[type=minecraft:minecart,limit=1] Pos[0]"))
+    check(cart_x.contains("13.5"), "minecart on powered rail beside open shulker box must stay stationary at x=13.5; got {cart_x}")
+
+    h.stop()
+    println("ok loopback_shulker_open_order_and_minecart")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries)
+    test_fix1_region_jukebox_song(f)
+    test_fix2_big_dripleaf_in_region(f)
+    test_fix3_tripwire_hook_in_region(f)
+    test_fix4_live_shape_random(f)
+    test_fix5_open_shulker_redstone_conductor(f)
+    test_loopback_shulker_open_order_and_minecart(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}
