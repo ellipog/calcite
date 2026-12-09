@@ -1,0 +1,528 @@
+/// Unit tests for CAL-1476 (9 Round 36 normal-play fixes across bosses #1-#4, combat #1-#2,
+/// commands-advancements #2-#3, and animals #1-#2):
+///  1. `bosses` #1 (`D2235` regression): Direct `ServerPlayer` in-flight vibrations to Sculk Sensor
+///     and Sculk Shrieker still resolve `VibrationInfo.getEntity` after `c.player.removed` becomes
+///     true, while projectile owners still require `not c.player.removed`.
+///  2. `bosses` #2: `DragonRespawnStage.SUMMONING_PILLARS` (`summon_pillar`) and `tick_dragon_fight`
+///     flush `make_drops(d)` before the pillar explosion and after block changes.
+///  3. `bosses` #3: `EnderDragon.checkWalls` (`shown_walls`) flushes `renavigate(d)` and
+///     `make_drops(d)` before `LevelEvent(2008)`.
+///  4. `bosses` #4: Broken shrieking `SculkShrieker` at `warning_level == 4` with failed Warden
+///     summon sends `entity.warden.listening_angry` before Darkness and break drops.
+///  5. `combat` #1 & #2: `Zombie.doHurtTarget` / `Husk.doHurtTarget` check live
+///     `mob.living.equipment[0] == none` instead of pre-attack `held == none`, and Easy difficulty
+///     burning unarmed Zombies call `ignite_for_ticks(0)` on mob targets to clear `TicksFrozen`.
+///  6. `commands-advancements` #2: `INTERACT_SUCCESS` mob interactions (Wolf armor repair, Sniffer
+///     eating) flush `done.sounds` before `PLAYER_INTERACTED_WITH_ENTITY` chat and swing.
+///  7. `commands-advancements` #3: `player_luck` and `player_looted_by_uuid` exclude
+///     `c.player.removed` (plus `team_now` / `owner_among` / `teleport_to_entity` / `uuid_loaded`).
+///  8. `animals` #1: `Network.tear_down_creaking` calls `gone_now` immediately after
+///     `creaking_tear_down` (after crumble particles & death sound).
+///  9. `animals` #2: Equipping wolf armor (`done.body_armor`) flushes `minecraft:equip` game event
+///     before `mob.living.shown` is cleared.
+module test.cal_1476
+
+import java.uuid.{Uuid}
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, check_before, load_vanilla_data, one_player, packet, stopped}
+import world.digging.{START_DESTROY_BLOCK}
+import world.dragon_fight.{DragonFight}
+import world.pos.{BlockPos}
+import worldgen.end.{level_spikes}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    bosses_1_direct_vs_projectile_removed_player_vibration(v, rsa)
+    bosses_2_dragon_respawn_pillar_drops(v, rsa)
+    bosses_3_dragon_check_walls_drops_before_event(v, rsa)
+    bosses_4_broken_shrieking_shrieker_warning_4_sound_order(v, rsa)
+    combat_1_and_2_zombie_husk_live_hand_and_easy_freeze(v, rsa)
+    commands_2_interact_success_sound_before_advancement(v, rsa)
+    commands_3_removed_player_luck_and_loot(v, rsa)
+    animals_1_creaking_teardown_immediate_removal(v, rsa)
+    animals_2_wolf_armor_equip_game_event(v, rsa)
+    println("ok")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1 (`bosses` #1): Direct `ServerPlayer` in-flight vibration (`ENTITY_DIE`) relayed from a
+// Calibrated Sculk Sensor (14 blocks away) to a Sculk Shrieker (7 blocks further, arriving at
+// tick ~21 after `deathTime == 20`, so `player.removed == true`) must still activate and shriek,
+// while a projectile owned by the removed player still must NOT shriek.
+fn bosses_1_direct_vs_projectile_removed_player_vibration(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-b1"), String("DirectGhost"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival DirectGhost"))
+    rig.console(String("forceload add -16 -16 32 32"))
+    rig.console(String("tp DirectGhost 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Direct player vibration: player dies at (0.5, -60, 0.5); calibrated sensor at (0, -60, 14)
+    // hears ENTITY_DIE (14 ticks travel), relays SCULK_SENSOR_TENDRILS_CLICKING to shrieker at
+    // (0, -60, 21) (7 ticks travel -> arrives at tick 21, after deathTime == 20 sets removed=true).
+    rig.console(String("setblock 0 -60 14 minecraft:calibrated_sculk_sensor"))
+    rig.console(String("setblock 0 -60 21 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.tick()
+    rig.console(String("damage DirectGhost 40 minecraft:generic"))
+    for _ in 0..28 {
+        rig.tick()
+    }
+    let b1_shriek = answer(mut rig, String("execute if block 0 -60 21 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(b1_shriek.contains("Test passed"), "Bosses #1: direct player vibration arriving after deathTime==20 must still shriek: {b1_shriek}")
+    let b1_warn = parse_int(answer(mut rig, String("data get entity DirectGhost warden_spawn_tracker.warning_level")))
+    assert(b1_warn == 1, "Bosses #1: expected warning_level == 1 after direct player shriek, got {b1_warn}")
+
+    // Projectile owned by removed player still must NOT shriek.
+    rig.console(String("setblock 10 -60 14 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:arrow 10.5 -59.2 13.5 \{HasBeenShot:1b,Motion:[0.0d,-1.0d,0.0d],Tags:[\"b1_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_arr,limit=1] Owner set from entity DirectGhost UUID"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    let proj_shriek = answer(mut rig, String("execute if block 10 -60 14 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not proj_shriek.contains("Test passed"), "Bosses #1: removed projectile owner must still NOT shriek: {proj_shriek}")
+
+    stopped(mut rig)
+    println("ok 1 bosses direct vs projectile removed player vibration")
+}
+
+// Fix 2 (`bosses` #2): `summon_pillar` calls `make_drops(d)` before the 5.0F pillar explosion,
+// destroying container items dropped by the 21x21x21 `remove_block` pass; `abort_respawn` also
+// flushes `make_drops(d)` synchronously during `tick_dragon_fight`.
+fn bosses_2_dragon_respawn_pillar_drops(v: Vanilla, rsa: RsaKey) {
+    var v1 = v.copy()
+    var df = DragonFight { scanning: false, killed: true, previously_killed: true, exit_portal: some(BlockPos { x: 0, y: 65, z: 0 }) }
+    df.init(Uuid.new(1, 2), v1.world.seed)
+    v1.world.dims[2].fight = some(df)
+    let (made, a) = one_player(v1, rsa, String("cal1476-b2"), String("Respawner"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Respawner"))
+    rig.console(String("execute in minecraft:the_end run forceload add -144 -144 -1 144"))
+    rig.console(String("execute in minecraft:the_end run forceload add 0 -144 144 144"))
+    rig.console(String("execute in minecraft:the_end run setblock 0 65 5 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run setblock 0 65 3 minecraft:bedrock"))
+    rig.console(String("execute in minecraft:the_end run tp Respawner 0.5 66 5.5 180 45"))
+    rig.tick()
+    rig.accept_pending(a)
+    for _ in 0..25 {
+        rig.tick()
+    }
+
+    // Place a chest with diamonds right next to spike 0's top (within the 21x21x21 clear cube and
+    // within the 5.0F pillar explosion radius).
+    let spike0 = level_spikes(v1.world.seed)[0]
+    let cx = spike0.x + 1
+    let cy = spike0.height
+    let cz = spike0.z
+    rig.console("execute in minecraft:the_end run setblock {cx} {cy} {cz} minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}")
+    rig.console(String("execute in minecraft:the_end run setblock 0 65 3 minecraft:bedrock"))
+    rig.tick()
+
+    // Start dragon respawn: summon 3 end crystals on the y=65 podium rim and place the 4th via UseItemOn.
+    rig.console(String("execute in minecraft:the_end run summon minecraft:end_crystal 3.5 66 0.5"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:end_crystal -2.5 66 0.5"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:end_crystal 0.5 66 -2.5"))
+    rig.console(String("item replace entity Respawner weapon.mainhand with minecraft:end_crystal"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: 65, z: 3 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    let beam = answer(mut rig, String("execute in minecraft:the_end run data get entity @e[type=minecraft:end_crystal,x=3.5,y=66,z=0.5,distance=..2,limit=1] beam_target"))
+    assert(beam.contains("128"), "Bosses #2: placing 4th end crystal must start respawn sequence, got: {beam}")
+
+    // START (1) + PREPARING_TO_SUMMON_PILLARS (101) + SUMMONING_PILLARS first pillar (40) = ~145 ticks.
+    for _ in 0..145 {
+        rig.tick()
+    }
+    let pillar_built = answer(mut rig, "execute in minecraft:the_end if block {spike0.x} {spike0.height} {spike0.z} minecraft:bedrock")
+    assert(pillar_built.contains("Test passed"), "Bosses #2: spike 0 bedrock must be placed by summon_pillar: {pillar_built}")
+    let items_near = answer(mut rig, "execute in minecraft:the_end if entity @e[type=minecraft:item,x={cx},y={cy},z={cz},distance=..8]")
+    assert(not items_near.contains("Test passed"), "Bosses #2: chest items dropped before pillar explosion must be destroyed by the 5.0F blast: {items_near}")
+
+    // Verify `abort_respawn` flushes drops synchronously: put a chest inside the exit portal area,
+    // remove all respawn crystals, tick once, and check the item exists immediately.
+    rig.console(String("execute in minecraft:the_end run kill @e[type=minecraft:item]"))
+    rig.console(String("execute in minecraft:the_end run setblock 0 65 1 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.console(String("execute in minecraft:the_end run kill @e[type=minecraft:end_crystal,x=0,y=66,z=0,distance=..10]"))
+    rig.tick()
+    let abort_drop = answer(mut rig, String("execute in minecraft:the_end if entity @e[type=minecraft:item,x=0,y=65,z=1,distance=..5]"))
+    assert(abort_drop.contains("Test passed"), "Bosses #2: abort_respawn must flush spawn_exit_portal drops synchronously: {abort_drop}")
+
+    stopped(mut rig)
+    println("ok 2 bosses dragon respawn pillar and abort drops")
+}
+
+// Fix 3 (`bosses` #3): `EnderDragon.checkWalls` (`shown_walls`) calls `make_drops(d)` and
+// `renavigate(d)` before `LevelEvent(2008)`, so container `ItemEntity` `add_entity` arrives before
+// `level_event`.
+fn bosses_3_dragon_check_walls_drops_before_event(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-b3"), String("DragonWatcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule mob_griefing true"))
+    rig.console(String("gamemode creative DragonWatcher"))
+    rig.console(String("tp DragonWatcher 0.5 -55 12.5 180 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place chests filled with items right where the Ender Dragon's body/head box will break them.
+    rig.console(String("setblock 0 -58 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock 1 -58 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:gold_ingot\",count:1\}]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:ender_dragon 0.5 -59 0.5 \{DragonPhase:0\}"))
+
+    var saw_wall_break = false
+    for _ in 0..20 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.tick()
+        rig.clients[a].listening = false
+        if count_heard(rig.clients[a].heard, "level_event") > 0 and count_heard(rig.clients[a].heard, "add_entity") > 0 {
+            check_before(rig.clients[a].heard, "add_entity", "level_event")
+            saw_wall_break = true
+            break
+        }
+    }
+    assert(saw_wall_break, "Bosses #3: expected dragon checkWalls tick with both add_entity and level_event(2008)")
+
+    stopped(mut rig)
+    println("ok 3 bosses dragon checkWalls drops before level_event")
+}
+
+// Fix 4 (`bosses` #4): Breaking a shrieking `SculkShrieker` at `warning_level == 4` where
+// `trySummonWarden` fails sends `entity.warden.listening_angry` (`sound`) BEFORE Darkness
+// (`update_mob_effect`) and before subsequent block-break drops (`add_entity`), both via
+// `make_drops_for` (player break) and `make_drops` (piston break).
+fn bosses_4_broken_shrieking_shrieker_warning_4_sound_order(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-b4"), String("Miner"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Miner"))
+    rig.console(String("tp Miner 0.5 -46 0.5 0 90"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 4a (`make_drops_for`): Solid stone enclosure with ceiling at y=-45 (only 2 blocks tall:
+    // y=-47..-46, shorter than Warden's 2.9 height) so `trySummonWarden` is guaranteed to fail.
+    rig.console(String("fill -6 -60 -6 6 -48 6 minecraft:stone"))
+    rig.console(String("fill -6 -47 -6 6 -46 6 minecraft:stone"))
+    rig.console(String("fill -1 -47 -1 1 -46 1 minecraft:air"))
+    rig.console(String("fill -6 -45 -6 6 -41 6 minecraft:stone"))
+    let sb = answer(mut rig, String("setblock 0 -48 0 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:4\}"))
+    assert(sb.contains("Changed the block"), "setblock shrieker failed: {sb}")
+    rig.console(String("tp Miner 1.5 -47 0.5 90 45"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 1.5, y: -47.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.console(String("item replace entity Miner weapon.mainhand with minecraft:netherite_hoe[minecraft:enchantments=\{\"minecraft:silk_touch\":1,\"minecraft:efficiency\":5\}]"))
+    rig.console(String("effect give Miner minecraft:haste 100 30 true"))
+    rig.tick()
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -48, z: 0 }, direction: 1, sequence: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    let post_blk = answer(mut rig, String("execute if block 0 -48 0 minecraft:air"))
+    assert(post_blk.contains("Test passed"), "Bosses #4a: expected instant-break of sculk_shrieker: {post_blk}")
+
+    let w_check = answer(mut rig, String("execute if entity @e[type=minecraft:warden]"))
+    assert(not w_check.contains("Test passed"), "Bosses #4a: Warden must fail to summon in 2-block-tall enclosed room")
+    check_before(rig.clients[a].heard, "sound", "update_mob_effect")
+    check_before(rig.clients[a].heard, "update_mob_effect", "add_entity")
+
+    // Part 4b (`make_drops`): Break a second shrieking warning_level=4 shrieker via command
+    // `setblock ... destroy` (non-player break path through `make_drops(d)`).
+    rig.console(String("effect clear Miner"))
+    rig.console(String("setblock 0 -48 0 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:4\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("setblock 0 -48 0 minecraft:air destroy"))
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "sound", "update_mob_effect")
+
+    stopped(mut rig)
+    println("ok 4 bosses broken shrieking shrieker warning_level 4 sound order")
+}
+
+// Fix 5 (`combat` #1 & #2):
+//  #1: `Zombie.doHurtTarget` / `Husk.doHurtTarget` check live `mob.living.equipment[0] == none`
+//      after `Mob.doHurtTarget` (e.g. victim Thorns killing Husk and dropping its 100%-drop-chance
+//      mainhand item).
+//  #2: On Easy difficulty (`effectiveDifficulty < 1.0`, so `lit == 0`), a burning unarmed Zombie
+//      still calls `ignite_for_ticks(0)` on a frozen mob, clearing `TicksFrozen` and raising
+//      `Fire` from `-1` to `0`.
+fn combat_1_and_2_zombie_husk_live_hand_and_easy_freeze(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-c12"), String("Thorny"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Thorny"))
+    rig.console(String("tp Thorny 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 5a (`combat` #1): Thorns III full diamond armor on Thorny; summon 1-HP Husk holding a
+    // wooden sword with `drop_chances:{mainhand:1.0f}`. When Husk attacks Thorny and lethal Thorns
+    // drops its mainhand sword during `Mob.doHurtTarget`, `Husk.doHurtTarget` sees live empty hand
+    // and applies Hunger!
+    rig.console(String("item replace entity Thorny armor.head with minecraft:diamond_helmet[minecraft:enchantments=\{\"minecraft:thorns\":3\}]"))
+    rig.console(String("item replace entity Thorny armor.chest with minecraft:diamond_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":3\}]"))
+    rig.console(String("item replace entity Thorny armor.legs with minecraft:diamond_leggings[minecraft:enchantments=\{\"minecraft:thorns\":3\}]"))
+    rig.console(String("item replace entity Thorny armor.feet with minecraft:diamond_boots[minecraft:enchantments=\{\"minecraft:thorns\":3\}]"))
+    rig.console(String("effect give Thorny minecraft:resistance 1000 3 true"))
+    var got_hunger = false
+    for attempt in 0..8 {
+        rig.console(String("effect clear Thorny minecraft:hunger"))
+        rig.console(String("kill @e[type=minecraft:husk]"))
+        rig.console(String("kill @e[type=minecraft:item]"))
+        rig.console("summon minecraft:husk 0.5 -60 1.4 \{Health:1.0f,equipment:\{mainhand:\{id:\"minecraft:wooden_sword\",count:1\}\},drop_chances:\{mainhand:1.0f\},Tags:[\"h_{attempt}\"]\}")
+        for _ in 0..25 {
+            rig.tick()
+            let eff = answer(mut rig, String("data get entity Thorny active_effects"))
+            if eff.contains("minecraft:hunger") {
+                got_hunger = true
+                break
+            }
+            let alive = answer(mut rig, String("execute if entity @e[type=minecraft:husk]"))
+            if not alive.contains("Test passed") {
+                break
+            }
+        }
+        if got_hunger {
+            break
+        }
+    }
+    assert(got_hunger, "Combat #1: Husk whose mainhand sword dropped on lethal Thorns must apply Hunger via live empty mainhand")
+
+    // Part 5b (`combat` #2): Easy difficulty burning unarmed Zombies attacking a frozen Villager
+    // (`TicksFrozen: 100`) must call `ignite_for_ticks(0)`, clearing `TicksFrozen` to `0`.
+    rig.console(String("kill @e[type=minecraft:husk]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("difficulty easy"))
+    rig.console(String("gamemode creative Thorny"))
+    rig.console(String("summon minecraft:villager 10.5 -60 10.5 \{NoAI:1b,Health:500.0f,attributes:[\{id:\"minecraft:max_health\",base:500.0d\}],TicksFrozen:100,Fire:-1s,Tags:[\"frozen_v\"]\}"))
+    for _ in 0..6 {
+        rig.console("summon minecraft:zombie 10.5 -60 11.3 \{Fire:600s,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"burn_z\"]\}")
+    }
+    var unfroze = false
+    for _ in 0..120 {
+        rig.tick()
+        let tf_out = answer(mut rig, String("data get entity @e[tag=frozen_v,limit=1] TicksFrozen"))
+        if tf_out.contains("Found no elements matching TicksFrozen") or parse_int(tf_out) == 0 {
+            unfroze = true
+            break
+        }
+        rig.console(String("data merge entity @e[tag=frozen_v,limit=1] \{TicksFrozen:100,Fire:-1s\}"))
+    }
+    assert(unfroze, "Combat #2: Easy difficulty burning unarmed Zombie must call ignite_for_ticks(0), clearing TicksFrozen to 0")
+
+    stopped(mut rig)
+    println("ok 5 combat zombie/husk live mainhand and easy freeze clear")
+}
+
+// Fix 6 (`commands-advancements` #2): `INTERACT_SUCCESS` mob interactions (Wolf armor repair,
+// baby Sniffer feeding) flush queued `done.sounds` BEFORE `PLAYER_INTERACTED_WITH_ENTITY`
+// advancement chat (`system_chat`) and swing (`animate`).
+fn commands_2_interact_success_sound_before_advancement(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-ca2"), String("Tamer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Tamer"))
+    rig.console(String("tp Tamer 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 6a: Repairing wolf armor with armadillo_scute -> `sound` before `system_chat`.
+    rig.console(String("advancement revoke Tamer only minecraft:husbandry/repair_wolf_armor"))
+    rig.console(String("summon minecraft:wolf 0.5 -60 2.0 \{NoAI:1b,Sitting:1b,equipment:\{body:\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:damage\":8\}\}\},Tags:[\"rep_wolf\"]\}"))
+    rig.console(String("data modify entity @e[tag=rep_wolf,limit=1] Owner set from entity Tamer UUID"))
+    rig.console(String("item replace entity Tamer weapon.mainhand with minecraft:armadillo_scute 4"))
+    rig.tick()
+    let wolf_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: wolf_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "sound", "system_chat")
+
+    // Part 6b: Feeding baby sniffer torchflower_seeds -> `sound` before `system_chat`.
+    rig.console(String("advancement revoke Tamer only minecraft:husbandry/feed_snifflet"))
+    rig.console(String("summon minecraft:sniffer 2.0 -60 0.5 \{NoAI:1b,Age:-24000,Tags:[\"baby_snif\"]\}"))
+    rig.console(String("item replace entity Tamer weapon.mainhand with minecraft:torchflower_seeds 4"))
+    rig.tick()
+    let snif_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: snif_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "sound_entity", "system_chat")
+
+    stopped(mut rig)
+    println("ok 6 commands INTERACT_SUCCESS sound before advancement chat")
+}
+
+// Fix 7 (`commands-advancements` #3): `player_luck` and `player_looted_by_uuid` exclude
+// `c.player.removed`, so mobs dying within 100 ticks after their attacker became `removed == true`
+// do NOT drop `killed_by_player`-gated loot (e.g. Blaze Rods).
+fn commands_3_removed_player_luck_and_loot(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-ca3"), String("Slayer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule keep_inventory true"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Slayer"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp Slayer 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon 8 blazes with `last_hurt_by_player = Slayer` and `last_hurt_by_player_memory_time = 100`.
+    // Kill Slayer and wait 25 ticks so `Slayer.removed == true`, then kill all 8 blazes.
+    // Because `killed_by_player` must be false when Slayer is removed, 0 blaze rods must drop.
+    for i in 0..8 {
+        rig.console("summon minecraft:blaze {2 + i}.5 -60 2.5 \{NoAI:1b,Health:1.0f,Tags:[\"blz_{i}\"]\}")
+        rig.console("data modify entity @e[tag=blz_{i},limit=1] last_hurt_by_player set from entity Slayer UUID")
+        rig.console("data merge entity @e[tag=blz_{i},limit=1] \{last_hurt_by_player_memory_time:100\}")
+    }
+    rig.console(String("damage Slayer 40 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    for i in 0..8 {
+        rig.console("damage @e[tag=blz_{i},limit=1] 10 minecraft:generic")
+    }
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let rods = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(not rods.contains("Test passed"), "Commands #3: blazes killed while attacker is removed must NOT drop killed_by_player loot: {rods}")
+
+    stopped(mut rig)
+    println("ok 7 commands removed player luck and loot excluded")
+}
+
+// Fix 8 (`animals` #1): `Network.tear_down_creaking` calls `gone_now(es, d, id)` immediately after
+// `creaking_tear_down`, sending `sound` then `remove_entities` on the exact teardown tick and
+// leaving no lingering creaking in `es.list`.
+fn animals_1_creaking_teardown_immediate_removal(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-a1"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 18000"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("setblock 4 -60 4 minecraft:pale_oak_log[axis=y]"))
+    rig.console(String("setblock 4 -59 4 minecraft:creaking_heart[axis=y,creaking_heart_state=awake,natural=true]"))
+    rig.console(String("setblock 4 -58 4 minecraft:pale_oak_log[axis=y]"))
+    rig.console(String("summon minecraft:creaking 6.5 -60 4.5 \{home_pos:[I;4,-59,4],Tags:[\"crk1\"]\}"))
+    rig.console(String("data modify block 4 -59 4 creaking set from entity @e[tag=crk1,limit=1] UUID"))
+    rig.tick()
+
+    // Switch to day: `CreakingHeartBlockEntity.serverTick` tears down the creaking on the next tick.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("time set 1000"))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let still_here = answer(mut rig, String("execute if entity @e[type=minecraft:creaking]"))
+    assert(not still_here.contains("Test passed"), "Animals #1: torn-down creaking must be removed on the exact teardown tick: {still_here}")
+    check_before(rig.clients[a].heard, "sound", "remove_entities")
+
+    stopped(mut rig)
+    println("ok 8 animals creaking teardown immediate removal")
+}
+
+// Fix 9 (`animals` #2): Equipping wolf armor (`done.body_armor`) flushes
+// `self.post_shown(d, mob.living.take_game_events())` so `minecraft:equip` (frequency 5) is emitted
+// before `mob.living.shown` is cleared.
+fn animals_2_wolf_armor_equip_game_event(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1476-a2"), String("Armorer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Armorer"))
+    rig.console(String("tp Armorer 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Calibrated sculk sensor at (0, -60, 13) facing south (back is north = z=12), fed power 5
+    // (frequency 5 = `minecraft:equip`) from a redstone block at z=1 via wire z=2..12 (15 - 10 = 5).
+    rig.console(String("setblock 0 -60 13 minecraft:calibrated_sculk_sensor[facing=south]"))
+    rig.console(String("setblock 0 -60 1 minecraft:redstone_block"))
+    rig.console(String("fill 0 -60 2 0 -60 12 minecraft:redstone_wire"))
+    rig.tick()
+
+    rig.console(String("summon minecraft:wolf 2.5 -60 10.5 \{NoAI:1b,Sitting:1b,Tags:[\"arm_wolf\"]\}"))
+    rig.console(String("data modify entity @e[tag=arm_wolf,limit=1] Owner set from entity Armorer UUID"))
+    rig.console(String("tp Armorer 2.5 -60 9.0 0 0"))
+    rig.console(String("item replace entity Armorer weapon.mainhand with minecraft:wolf_armor"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Verify sensor has not fired yet.
+    let pre_freq = parse_int(answer(mut rig, String("data get block 0 -60 13 last_vibration_frequency")))
+    assert(pre_freq == 0, "Animals #2: expected calibrated sensor idle before equip, got freq={pre_freq}")
+
+    let wolf_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: wolf_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let post_freq = parse_int(answer(mut rig, String("data get block 0 -60 13 last_vibration_frequency")))
+    assert(post_freq == 5, "Animals #2: calibrated sculk sensor tuned to freq 5 must hear minecraft:equip on wolf armor equip, got freq={post_freq}")
+
+    stopped(mut rig)
+    println("ok 9 animals wolf armor equip emits minecraft:equip")
+}

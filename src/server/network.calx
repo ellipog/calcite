@@ -9571,7 +9571,7 @@ impl Network {
         }
         for (at, by) in self.levels[d].take_shrieks() {
             if let uuid = by {
-                if let slot = self.slot_of_uuid_anywhere(uuid) {
+                if let slot = self.connected_slot_of_uuid_anywhere(uuid) {
                     if let had = self.connections[slot].take() {
                         var con = had
                         self.try_shriek(d, at, mut con)
@@ -9780,6 +9780,8 @@ impl Network {
                     // break end crystals, which the fight hears of.
                     self.world.dims[d].fight = some(fight)
                     self.respawn_stage_tick(d, crystals, time)
+                    self.make_drops(d)
+                    self.send_level_events(d)
                     fight = match self.world.dims[d].fight.take() {
                         some(back) => back,
                         none => return,
@@ -9821,6 +9823,8 @@ impl Network {
                 none => {
                     let had = fight.exit_portal
                     let at = self.levels[d].spawn_exit_portal(had, false)
+                    self.make_drops(d)
+                    self.send_level_events(d)
                     if had == none {
                         fight.exit_portal = some(at)
                         fight.dirty = true
@@ -9949,6 +9953,8 @@ impl Network {
         self.send_boss(sent)
         let exit = fight.exit_portal
         let at = self.levels[d].spawn_exit_portal(exit, true)
+        self.make_drops(d)
+        self.send_level_events(d)
         if exit == none {
             fight.exit_portal = some(at)
             fight.dirty = true
@@ -10200,6 +10206,8 @@ impl Network {
             }
         }
         self.maps_release(d, lent_clear)
+        self.make_drops(d)
+        self.send_level_events(d)
         let interaction = self.world.explosions.interaction(Cause.Block, self.world.mob_griefing)
         let e = Explosion { x: f64(s.x) + 0.5, y: f64(s.height), z: f64(s.z) + 0.5, radius: PILLAR_BLAST, fire: false, interaction: interaction, calculator: Calculator.Plain, mob_griefing: self.world.mob_griefing }
         self.explode(d, e, Damage.of(types, "explosion"), plain_look(), false)
@@ -10209,6 +10217,8 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.maps_release(d, lent_spike)
+        self.make_drops(d)
+        self.send_level_events(d)
         var random = self.unseeded_random()
         let turn = random.next_float() * 360.0f32
         self.entity_ids += 1
@@ -10224,6 +10234,8 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.maps_release(d, lent_top)
+        self.make_drops(d)
+        self.send_level_events(d)
     }
 
     // A random of its own where vanilla makes one unseeded, `RandomSource.create()` (CAL-167):
@@ -10261,6 +10273,8 @@ impl Network {
         self.reset_spike_crystals(d)
         let exit = fight.exit_portal
         let at = self.levels[d].spawn_exit_portal(exit, true)
+        self.make_drops(d)
+        self.send_level_events(d)
         if exit == none {
             fight.exit_portal = some(at)
         }
@@ -13625,15 +13639,14 @@ impl Network {
                 unspectating_boxes.push(boxes[i])
             }
         }
-        // The players as what makes game events (CAL-275), including online non-removed players
-        // in other dimensions so in-flight vibrations and cross-dimension projectile owners
-        // resolve them (`VibrationInfo.getEntity` / `ServerLevel.getEntityInAnyDimension`, CAL-1467).
+        // The players as what makes game events (CAL-275), including connected removed players so
+        // in-flight direct `ServerPlayer` vibrations still resolve `VibrationInfo.getEntity`, while
+        // `EventSource.removed` keeps projectile owners requiring `not c.player.removed`
+        // (`VibrationInfo.getProjectileOwner`, CAL-1467, CAL-1476).
         var sources = List<EventSource>()
         for s in self.level_slots(d) {
             if let c = self.connections[s] {
-                if not c.player.removed {
-                    sources.push(event_source_of(c))
-                }
+                sources.push(event_source_of(c))
             }
         }
         for slot in 0..self.connections.len() {
@@ -13641,7 +13654,7 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.dim != d and not c.player.removed {
+            if c.player.dim != d {
                 sources.push(event_source_of(c))
             }
         }
@@ -18872,8 +18885,10 @@ impl Network {
 
     // The team of the entity of the UUID `u` in the level `d` as it is now, `getTeam` (CAL-517):
     // its own, by its UUID, else, a tame animal's whose owner is `owner`, its owner's where
-    // they're a player in its level, `TamableAnimal.getTeam`'s `getRootOwner`.
+    // they're a non-removed player in any level, `TamableAnimal.getTeam`'s `getRootOwner`
+    // (`EntityReference.getLivingEntity`, CAL-1476).
     fn team_now(self, d: usize, u: (i64, i64), owner: (i64, i64)?) -> Team? {
+        _ = d
         if self.world.scoreboard.teams.is_empty() {
             return none
         }
@@ -18881,14 +18896,10 @@ impl Network {
             return some(t)
         }
         let o = owner else return none
-        for slot in self.level_slots(d) {
-            let c = self.connections[slot] else continue
-            let p = c.profile else continue
-            if p.id.most == o.0 and p.id.least == o.1 {
-                return self.world.scoreboard.team(p.name.copy())
-            }
-        }
-        return none
+        let slot = self.slot_of_uuid_anywhere(o) else return none
+        let c = self.connections[slot] else return none
+        let p = c.profile else return none
+        return self.world.scoreboard.team(p.name.copy())
     }
 
     // The display name `shown` of the entity of the UUID `u` in the level `d`, `getDisplayName`
@@ -22568,9 +22579,11 @@ impl Network {
                 }
                 if let Dropped.Warden(wx, wy, wz, replies) = dropped {
                     // A shrieker they removed calling its warden, which they hear and see come
-                    // as the others do, `summon_warden_with` (CAL-1070).
+                    // as the others do, `summon_warden_with` (CAL-1070); its reply sound flushes
+                    // immediately before `applyDarknessAround` and subsequent break drops (CAL-1476).
                     if not self.summon_warden_with(d, (wx, wy, wz), mut con) and replies {
                         self.warden_reply(d, wx, wy, wz)
+                        self.send_level_events_with(d, mut con)
                     }
                     continue
                 }
@@ -27657,45 +27670,53 @@ impl Network {
     fn shown_walls(mut self, es: own LevelEntities, d: usize, id: i32, boxes: List<Aabb>) -> LevelEntities {
         // An ender dragon's `checkWalls` where it would break what it flies into (D614):
         // its head's, neck's and body's boxes in turn, each checked as the level has it
-        // then; where one broke a block, a place in its box drawn from the dragon's random,
-        // and level event 2008 there, its explosion's sound and smoke; whether any was a
-        // wall, `inWall`, kept for its next flight.
+        // then; drops and navigation updates flush before level event 2008 at a place in its box
+        // drawn from the dragon's random (CAL-1476); whether any was a wall, `inWall`, kept for
+        // its next flight.
         self.send_level_events(d)
-        let lf = self.living_facts.take() else return es
+        let (transparent, immune) = match self.living_facts {
+            some(lf) => (lf.dragon_transparent.copy(), lf.dragon_immune.copy()),
+            none => return es,
+        }
         let griefing = self.world.mob_griefing
         var hit = false
+        self.put_entities(d, es)
         for b in boxes {
             let (x0, y0, z0) = (i32.saturate(b.min_x.floor()), i32.saturate(b.min_y.floor()), i32.saturate(b.min_z.floor()))
             let (x1, y1, z1) = (i32.saturate(b.max_x.floor()), i32.saturate(b.max_y.floor()), i32.saturate(b.max_z.floor()))
             // The world's maps lent for a container's loot rolled as it's removed,
-            // `removeBlock`'s `preRemoveSideEffects` (CAL-911). The dragon's level's
-            // entities are out, so the chunks a search read wait for its next pass.
+            // `removeBlock`'s `preRemoveSideEffects` (CAL-911).
             let watery = self.watery_biomes()
             self.maps_to(d, watery)
-            let (wall, destroyed) = self.levels[d].dragon_wall(x0, y0, z0, x1, y1, z1, griefing, lf.dragon_transparent, lf.dragon_immune)
+            let (wall, destroyed) = self.levels[d].dragon_wall(x0, y0, z0, x1, y1, z1, griefing, transparent.copy(), immune.copy())
             self.maps_back(d)
             if wall {
                 hit = true
             }
             if destroyed {
-                if let lent = es.list.lend_mob(id) {
+                self.renavigate(d)
+                self.make_drops(d)
+                self.send_level_events(d)
+                var cur = self.take_entities(d)
+                if let lent = cur.list.lend_mob(id) {
                     var mob = lent
                     let rx = x0 + mob.living.body.random.next_int_below(x1 - x0 + 1)
                     let ry = y0 + mob.living.body.random.next_int_below(y1 - y0 + 1)
                     let rz = z0 + mob.living.body.random.next_int_below(z1 - z0 + 1)
-                    es.list.give_back_mob(mob)
+                    cur.list.give_back_mob(mob)
                     self.levels[d].mob_level_event(2008, rx, ry, rz, 0)
                 }
+                self.put_entities(d, cur)
             }
             self.send_level_events(d)
         }
-        self.living_facts = some(lf)
-        if let lent = es.list.lend_mob(id) {
+        var out = self.take_entities(d)
+        if let lent = out.list.lend_mob(id) {
             var mob = lent
             mob.set_dragon_in_wall(hit)
-            es.list.give_back_mob(mob)
+            out.list.give_back_mob(mob)
         }
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.Took`, in a function of its own, so its locals aren't in a debug
@@ -29540,7 +29561,7 @@ impl Network {
         // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie, a husk,
         // a wither skeleton or a cave spider does after it (CAL-493).
         mob = self.lent_mob_piercing(d, mob)
-        if mob.zombie_class() and held == none and mob.living.on_fire() {
+        if mob.zombie_class() and mob.living.equipment[0] == none and mob.living.on_fire() {
             // `Zombie.doHurtTarget`: by a draw under 0.3 of the local difficulty, the player
             // set on fire for twice its whole part in seconds, `igniteForSeconds`, their
             // freezing gone.
@@ -29559,7 +29580,7 @@ impl Network {
                 }
             }
         }
-        if mob.species == HUSK and held == none {
+        if mob.species == HUSK and mob.living.equipment[0] == none {
             // `Husk.doHurtTarget`, after a zombie's: hunger on them for 140 ticks each whole
             // part of the local difficulty (CAL-175), from the husk (CAL-755).
             let (bx, by, bz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
@@ -30667,15 +30688,15 @@ impl Network {
         all.list.give_back_mob(mob)
         all = self.mob_piercing_effects(all, d, id)
         mob = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
-        var lit = 0
-        if zombie and held == none and mob.living.on_fire() {
+        var ignite: i32? = none
+        if zombie and mob.living.equipment[0] == none and mob.living.on_fire() {
             let (bx, by, bz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
             let difficulty = self.difficulty_at(d, bx, by, bz).effective
             if mob.living.body.random.next_float() < difficulty * 0.3f32 {
-                lit = 2 * i32.saturate(f64(difficulty).floor()) * 20
+                ignite = some(2 * i32.saturate(f64(difficulty).floor()) * 20)
             }
         }
-        let starves = mob.species == HUSK and held == none
+        let starves = mob.species == HUSK and mob.living.equipment[0] == none
         let species = mob.species
         let (hx, hy, hz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
         all.list.give_back_mob(mob)
@@ -30702,7 +30723,7 @@ impl Network {
                 all.list.give_back_mob(t)
             }
         }
-        if lit > 0 {
+        if let lit = ignite {
             if let lent = all.list.lend_mob(target) {
                 var t = lent
                 t.living.ignite_for_ticks(lit)
@@ -34440,8 +34461,9 @@ impl Network {
             es = self.show(es, d, id, shown[n].copy())
         }
         _ = self.play_until(d, sounds, k, sounds.len())
-        self.put_entities(d, es)
         self.send_level_events(d)
+        es = self.gone_now(es, d, id)
+        self.put_entities(d, es)
     }
 
     // `CreakingHeartBlockEntity.emitParticles` of the heart at x, y, z of the level `d` toward its
@@ -44149,7 +44171,8 @@ impl Network {
         }
     }
 
-    // The player of the UUID `who` as loot reads them, `looted`, where they're playing (CAL-494).
+    // The player of the UUID `who` as loot reads them, `looted`, where they're playing and not
+    // removed, `EntityReference.getPlayer` (CAL-494, CAL-1476).
     fn player_looted_by_uuid(mut self, who: (i64, i64)) -> LootEntity? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
@@ -44158,9 +44181,11 @@ impl Network {
             }
             let c = self.connections[slot].take() else continue
             var found: LootEntity? = none
-            if let p = c.profile {
-                if p.id.most == most and p.id.least == least {
-                    found = self.looted(c)
+            if not c.player.removed {
+                if let p = c.profile {
+                    if p.id.most == most and p.id.least == least {
+                        found = self.looted(c)
+                    }
                 }
             }
             self.connections[slot] = some(c)
@@ -44171,8 +44196,9 @@ impl Network {
         return none
     }
 
-    // The luck of the player of the UUID `who`, `getLuck`, where they're playing (D424), in any
-    // level, as `getLastHurtByPlayer` finds them, `getPlayerInAnyDimension` (CAL-1396).
+    // The luck of the player of the UUID `who`, `getLuck`, where they're playing and not removed
+    // (D424), in any level, as `getLastHurtByPlayer` finds them, `EntityReference.getPlayer`
+    // (`getPlayerInAnyDimension`, CAL-1396, CAL-1476).
     fn player_luck(self, who: (i64, i64)) -> f32? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
@@ -44180,6 +44206,9 @@ impl Network {
                 continue
             }
             if let c = self.connections[slot] {
+                if c.player.removed {
+                    continue
+                }
                 if let p = c.profile {
                     if p.id.most == most and p.id.least == least {
                         return some(f32.nearest(c.player.attributes.value(attribute_id(String("luck")) ?? 0)))
@@ -45973,9 +46002,11 @@ impl Network {
     // the one throwing it, `thrower`, or another player in any level (D579), or one of `list`.
     fn owner_among(self, d: usize, uuid: (i64, i64)?, list: Entities, con: Connection) -> i32 {
         let (most, least) = uuid else return 0
-        if let p = con.profile {
-            if p.id.most == most and p.id.least == least and con.player.dim == d and in_world(con) {
-                return con.player.entity_id
+        if not con.player.removed {
+            if let p = con.profile {
+                if p.id.most == most and p.id.least == least and con.player.dim == d and in_world(con) {
+                    return con.player.entity_id
+                }
             }
         }
         // The player throwing it, out of the connections as they throw (D579).
@@ -45984,9 +46015,13 @@ impl Network {
                 return id
             }
         }
-        // A player in any level, as `getOwner` finds its owner, `getEntityInAnyDimension` (D579).
+        // A non-removed player in any level, as `getOwner` finds its owner,
+        // `EntityReference.get` / `getEntityInAnyDimension` (D579, CAL-1476).
         for slot in 0..self.connections.len() {
             if let c = self.connections[slot] {
+                if c.player.removed {
+                    continue
+                }
                 if let p = c.profile {
                     if p.id.most == most and p.id.least == least and in_world(c) {
                         return c.player.entity_id
@@ -64231,6 +64266,9 @@ impl Network {
             }
             for slot in self.level_slots(d) {
                 let c = self.connections[slot] else continue
+                if c.player.removed {
+                    continue
+                }
                 if let p = c.profile {
                     if found == none and (p.id.most, p.id.least) == wanted {
                         found = some((d, c.player.x, c.player.y, c.player.z, c.player.y_rot, c.player.x_rot))
@@ -72992,9 +73030,15 @@ impl Network {
         if done.body_armor {
             if let s = held.copy() {
                 if let items = self.items.take() {
-                    mob.wear_body(items, s, mut done.sounds)
+                    var heard = List<EntitySound>()
+                    mob.wear_body(items, s, mut heard)
                     self.items = some(items)
+                    for h in heard {
+                        self.play_item_sound(d, h)
+                    }
+                    self.send_level_events_with(d, mut con)
                 }
+                self.post_shown(d, mob.living.take_game_events())
             }
         }
         // What the player's told above their hotbar (CAL-402).
@@ -73509,9 +73553,9 @@ impl Network {
         for s in done.sounds {
             self.play_item_sound(d, s)
         }
-        if (heard or had_entity_event) and wear == 0 and (done.result == INTERACT_SERVER or by_entity) {
-            // Sent before the swing, as vanilla sends them as they're played, a leash's tie's
-            // (CAL-179).
+        if (heard or had_entity_event) and wear == 0 and (done.result == INTERACT_SERVER or done.result == INTERACT_SUCCESS or by_entity) {
+            // Sent before `PLAYER_INTERACTED_WITH_ENTITY` and the swing, as vanilla sends them as
+            // they're played, a leash's tie's or a wolf armor repair's (CAL-179, CAL-1476).
             self.send_level_events_with(d, mut con)
         }
         if wear > 0 {
@@ -73551,7 +73595,7 @@ impl Network {
         // `SUCCESS` swung for those who see them, `SUCCESS_SERVER` for them too (CAL-285), after
         // what the use made, its game events' debug views among them, sent as vanilla sends them
         // as they're made, before `performInteraction` swings (CAL-1156).
-        if done.result == INTERACT_SERVER {
+        if done.result == INTERACT_SERVER or done.result == INTERACT_SUCCESS {
             self.send_level_events_with(d, mut con)
         }
         if done.result == INTERACT_SERVER or done.result == INTERACT_SUCCESS {
@@ -89894,6 +89938,9 @@ impl Network {
         }
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             if let p = c.profile {
                 if p.id.most == uuid.0 and p.id.least == uuid.1 {
                     return true
@@ -107350,7 +107397,7 @@ fn player_burning(con: Connection, ticks: i32) -> i32 {
 // they're a spectator or step carefully, holding shift, and they're the player behind it.
 fn event_source_of(con: Connection) -> EventSource {
     let uuid = match con.profile { some(prof) => some((prof.id.most, prof.id.least)), none => none }
-    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid, living: true, consumed: con.player.xp_consumed }
+    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid, living: true, consumed: con.player.xp_consumed, removed: con.player.removed }
 }
 
 // An armor stand as what makes a game event, living, as a catalyst asks of its death (CAL-1017).
@@ -107644,6 +107691,7 @@ fn heard_at_once(d: Dropped) -> bool {
         Dropped.Swallow(_, _) => true,
         Dropped.Prime(_) => true,
         Dropped.Shear(_, _) => true,
+        Dropped.Warden(_, _, _, _) => true,
         _ => lit_tnt(d),
     }
 }
