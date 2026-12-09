@@ -272,6 +272,9 @@ impl Section {
     /// The state at `x`, `y`, `z`, each from 0 to 15.
     @track_caller
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        if self.block_container.bits() == 0 {
+            return self.block_container.get_at(0)
+        }
         return self.block_container.get(x, y, z)
     }
 
@@ -1300,6 +1303,7 @@ impl Chunk {
             heightmaps.push(SentHeightmap { kind: kind, data: self.heightmap_longs(kind) })
         }
         var sections = List<u8>()
+        sections.reserve(self.place.len() * 1024usize)
         for i in 0..self.place.len() {
             let p = self.place[i]
             if p != SHARED {
@@ -1360,6 +1364,195 @@ unsafe fn read_be_u64(ptr: *const u8, off: usize) -> u64 {
         let b7 = u64(ptr.add(off + 7).read())
         return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
     }
+}
+
+fn diff_packed_states(a: Packed, b: Packed, out: mut List<(i32, u32, u32)>) -> bool {
+    let pal_a_len = a.palette.len()
+    let pal_b_len = b.palette.len()
+    if pal_a_len == 0usize or pal_b_len == 0usize or pal_a_len > 256usize or pal_b_len > 256usize {
+        return false
+    }
+    let ba: i32 = if pal_a_len <= 1usize { 0 } else if pal_a_len <= 16usize { 4 } else if pal_a_len <= 32usize { 5 } else if pal_a_len <= 64usize { 6 } else if pal_a_len <= 128usize { 7 } else { 8 }
+    let bb: i32 = if pal_b_len <= 1usize { 0 } else if pal_b_len <= 16usize { 4 } else if pal_b_len <= 32usize { 5 } else if pal_b_len <= 64usize { 6 } else if pal_b_len <= 128usize { 7 } else { 8 }
+    if ba == 0 and bb == 0 {
+        let va = a.palette[0]
+        let vb = b.palette[0]
+        if va != vb {
+            for idx in 0..4096 {
+                out.push((idx, vb, va))
+            }
+        }
+        return true
+    }
+    if ba == 0 {
+        let va = a.palette[0]
+        let db = b.data else return false
+        let per = usize.wrap(64 / bb)
+        let mask = (1u64 << u64.wrap(bb)) - 1u64
+        let shift = u64.wrap(bb)
+        if db.len() * per < 4096usize {
+            return false
+        }
+        unsafe {
+            let dp = db.as_ptr()
+            let pp = b.palette.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                var xb = u64.wrap(dp.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                var k = idx
+                while k < end {
+                    let vb = pp.add(usize.wrap(xb & mask)).read()
+                    if va != vb {
+                        out.push((i32.wrap(k), vb, va))
+                    }
+                    xb = xb >> shift
+                    k += 1
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    if bb == 0 {
+        let vb = b.palette[0]
+        let da = a.data else return false
+        let per = usize.wrap(64 / ba)
+        let mask = (1u64 << u64.wrap(ba)) - 1u64
+        let shift = u64.wrap(ba)
+        if da.len() * per < 4096usize {
+            return false
+        }
+        unsafe {
+            let dp = da.as_ptr()
+            let pp = a.palette.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                var xa = u64.wrap(dp.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                var k = idx
+                while k < end {
+                    let va = pp.add(usize.wrap(xa & mask)).read()
+                    if va != vb {
+                        out.push((i32.wrap(k), vb, va))
+                    }
+                    xa = xa >> shift
+                    k += 1
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    let da = a.data else return false
+    let db = b.data else return false
+    if ba == bb {
+        let per = usize.wrap(64 / ba)
+        let mask = (1u64 << u64.wrap(ba)) - 1u64
+        let shift = u64.wrap(ba)
+        if da.len() * per < 4096usize or db.len() * per < 4096usize {
+            return false
+        }
+        var same_pal = pal_a_len == pal_b_len
+        if same_pal {
+            for j in 0..pal_a_len {
+                if a.palette[j] != b.palette[j] {
+                    same_pal = false
+                    break
+                }
+            }
+        }
+        unsafe {
+            let dpa = da.as_ptr()
+            let dpb = db.as_ptr()
+            let ppa = a.palette.as_ptr()
+            let ppb = b.palette.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                let wa = u64.wrap(dpa.add(w).read())
+                let wb = u64.wrap(dpb.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                if not same_pal or wa != wb {
+                    var xa = wa
+                    var xb = wb
+                    var k = idx
+                    while k < end {
+                        let ia = usize.wrap(xa & mask)
+                        let ib = usize.wrap(xb & mask)
+                        if not same_pal or ia != ib {
+                            let va = ppa.add(ia).read()
+                            let vb = ppb.add(ib).read()
+                            if va != vb {
+                                out.push((i32.wrap(k), vb, va))
+                            }
+                        }
+                        xa = xa >> shift
+                        xb = xb >> shift
+                        k += 1
+                    }
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    // Different bit widths (e.g. 4-bit vs 5-bit): unpack both directly from native longs.
+    let per_a = usize.wrap(64 / ba)
+    let mask_a = (1u64 << u64.wrap(ba)) - 1u64
+    let shift_a = u64.wrap(ba)
+    let per_b = usize.wrap(64 / bb)
+    let mask_b = (1u64 << u64.wrap(bb)) - 1u64
+    let shift_b = u64.wrap(bb)
+    if da.len() * per_a < 4096usize or db.len() * per_b < 4096usize {
+        return false
+    }
+    var va_buf: [u32; 4096] = [0u32; 4096]
+    unsafe {
+        let dpa = da.as_ptr()
+        let ppa = a.palette.as_ptr()
+        let vp = va_buf.as_mut_ptr()
+        var idx: usize = 0
+        var w: usize = 0
+        while idx < 4096usize {
+            var xa = u64.wrap(dpa.add(w).read())
+            w += 1
+            let end = (idx + per_a).min(4096usize)
+            var k = idx
+            while k < end {
+                vp.add(k).write(ppa.add(usize.wrap(xa & mask_a)).read())
+                xa = xa >> shift_a
+                k += 1
+            }
+            idx = end
+        }
+        let dpb = db.as_ptr()
+        let ppb = b.palette.as_ptr()
+        idx = 0
+        w = 0
+        while idx < 4096usize {
+            var xb = u64.wrap(dpb.add(w).read())
+            w += 1
+            let end = (idx + per_b).min(4096usize)
+            var k = idx
+            while k < end {
+                let va = vp.add(k).read()
+                let vb = ppb.add(usize.wrap(xb & mask_b)).read()
+                if va != vb {
+                    out.push((i32.wrap(k), vb, va))
+                }
+                xb = xb >> shift_b
+                k += 1
+            }
+            idx = end
+        }
+    }
+    return true
 }
 
 fn packed_equal(a: Packed, b: Packed) -> bool {
@@ -1566,6 +1759,9 @@ fn section_diff_states(fresh: Section, was: Section, wire_a: mut List<u8>, wire_
     if let pa_pk = fresh.packed_blocks {
         if let pb_pk = was.packed_blocks {
             if packed_equal(pa_pk.value, pb_pk.value) {
+                return
+            }
+            if diff_packed_states(pa_pk.value, pb_pk.value, mut out) {
                 return
             }
         }

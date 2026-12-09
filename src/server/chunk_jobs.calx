@@ -58,6 +58,7 @@ import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
+import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
@@ -66,6 +67,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
+import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
@@ -136,6 +138,9 @@ pub struct ChunkContext {
     pub sections: i32
     pub sky_light: bool
     pub compression: Compression = Compression.Deflate
+    /// Obfuscated world seed (`BiomeManager.obfuscateSeed`) used when upscaling 26.3 -> 26.4
+    /// `noise_biomes` to 16 × 16 × 16 `biomes`.
+    pub biome_seed: i64 = 0
     /// Where a chunk that can't be read or saved gets a report in `debug/`, as
     /// `storeChunkIoError` writes one, or none, as a replay or a test writes none (CAL-507).
     pub io_report: IoReport? = none
@@ -202,6 +207,9 @@ pub struct SavedChunk {
     /// Whether it's whole and old, saved with `blending_data`: vanilla saves it again once it's
     /// lit, with the heights its data has worked out by then (CAL-502).
     pub old: bool = false
+    /// Whether this chunk had its 4 × 4 × 4 `noise_biomes` upscaled to 16 × 16 × 16 `biomes` on
+    /// load (26.3 -> 26.4 upgrade) and should be marked unsaved so it writes back in 26.4 format.
+    pub upgraded_biomes: bool = false
     /// How many ticks it's been where mobs may spawn by a player, `InhabitedTime`, as it was
     /// saved, which the level goes on counting (CAL-145).
     pub inhabited: i64 = 0
@@ -680,9 +688,19 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         lines.push(failed_load(pos).with_thrown(String("net.minecraft.ReportedException: Chunk found in invalid location")))
         report_chunk_io(context.io_report, "Chunk found in invalid location", "java.lang.IllegalStateException: Retrieved chunk position {at(data.pos)} does not match requested {at(pos)}", [Category { title: String("Misplaced Chunk"), details: [(String("Stored Position"), at(data.pos))] }], pos, mut lines)
     }
-    let lit_only = not context.format.is_full(data.status)
-    if lit_only and not context.format.has_light(data.status) {
+    let eff_status = data.effective_status(context.format)
+    let biomes_upgraded = eff_status != data.status
+    let lit_only = not context.format.is_full(eff_status)
+    if lit_only and not context.format.has_light(eff_status) {
         return Loaded.Generate
+    }
+    var upscaled_biomes = List<BiomeContainer>()
+    if biomes_upgraded {
+        let quarts = chunk_biomes(context.format, data, context.min_section, context.sections)
+        match upscale_single_chunk(pos.x, pos.z, context.min_section * 16, context.sections * 16, quarts, context.biome_seed, context.table.biome_count()) {
+            ok(u) => upscaled_biomes = u,
+            err(_) => {},
+        }
     }
     let count = usize.wrap(context.sections)
     let listed = listed_of(context, data)
@@ -703,7 +721,13 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         let i = section.y - context.min_section
         if i >= 0 and usize.wrap(i) < count and placed[usize.wrap(i)] == none {
             if let states = section.blocks.take() {
-                if let biomes = section.biomes.take() {
+                if biomes_upgraded and usize.wrap(i) < upscaled_biomes.len() {
+                    var sec = Section.from(context.table, states, upscaled_biomes[usize.wrap(i)].copy())
+                    if lit_only {
+                        sec.set_noise_biomes(section.noise_biomes.take())
+                    }
+                    placed[usize.wrap(i)] = some(sec)
+                } else if let biomes = section.biomes.take() {
                     var sec = Section.from(context.table, states, biomes)
                     sec.set_noise_biomes(section.noise_biomes.take())
                     placed[usize.wrap(i)] = some(sec)
@@ -786,11 +810,11 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
         return Loaded.Generate
     }
-    let retrogen = lit_only and data.retrogen != none
+    let retrogen = lit_only and not biomes_upgraded and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
     let rest = some(PackedRest.of(data.take_rest(count)))
-    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: upgrade_left, upgrading: retrogen }
+    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, upgraded_biomes: biomes_upgraded, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(eff_status), upgrade: upgrade_left, upgrading: retrogen }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -2545,7 +2569,8 @@ pub fn whole_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> WholeCh
         err(_) => return none,
     }
     let data = parsed else return none
-    if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(data.status) or not context.format.has_light(data.status) {
+    let eff = data.effective_status(context.format)
+    if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(eff) or not context.format.has_light(eff) {
         return none
     }
     let biomes = chunk_biomes(context.format, data, context.min_section, context.sections)
@@ -2740,21 +2765,24 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
     // them, `setAllReferences`, and its generation makes them no more (CAL-1334).
     let refs = if context.format.has_references(data.status) { references_in(data.structures) } else { none }
     let old = old_chunk_of(context.format, context.table, data, context.min_section, context.sections)
-    if not context.format.has_terrain(data.status) {
+    let eff = data.effective_status(context.format)
+    if not context.format.has_terrain(eff) {
         // Saved before the world grew down, it's made again below zero, with the starts it
         // saved, which vanilla's `ProtoChunk` read back keeps whatever its status (CAL-74).
         if let r = data.retrogen {
-            let target = r.target_status
-            let saved_starts = starts_in(data.structures)
-            let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
-            return (Saved.Retrogen(retro), saved_starts, old, refs)
+            if r.has_below_zero_retrogen {
+                let target = r.target_status
+                let saved_starts = starts_in(data.structures)
+                let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
+                return (Saved.Retrogen(retro), saved_starts, old, refs)
+            }
         }
         return (Saved.Nothing, starts, old, refs)
     }
-    if context.format.has_light(data.status) {
+    if context.format.has_light(eff) {
         return (Saved.Full, starts, old, refs)
     }
-    if context.format.has_features(data.status) {
+    if context.format.has_features(eff) {
         return (Saved.Decorated(data), starts, old, refs)
     }
     return (Saved.Terrain(data), starts, old, refs)
