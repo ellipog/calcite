@@ -53,21 +53,21 @@ pub struct Zoom {
     /// Each chunk's biomes as `BiomeSource.chunk` gives them, the chunks from the lower corner
     /// with `x` fastest.
     pub chunks: List<Shared<List<i32>>>
-    /// The fiddles of the quart corners the middle chunk's blocks are zoomed between, three
-    /// each, worked out the first time each is needed; `UNFIDDLED` until then.
+    /// Direct-mapped 64-slot cache of quart corner fiddles (`key` + 3 `f64`s = 2 KiB small-class,
+    /// replacing the 85 KiB dense `[UNFIDDLED; 10584]` large_alloc per mixed chunk).
+    fiddle_key: List<i32> = List<i32>()
     fiddles: List<f64> = List<f64>()
     /// For each quart cell of the middle chunk's, by its lower corner: the biome all eight of
     /// its corners have, which every block in it zooms to whichever corner is nearest,
     /// `MIXED` where they differ, or `UNSEEN`.
     cells: List<i32> = List<i32>()
+    /// Single biome covering all 6x6xN quarts of this chunk + 1-quart border (`-1` if unknown/mixed).
+    uniform_biome: i32 = -1
     /// Which of the nine are full chunks read through an imposter, as `chunks` has them, none
     /// where none is (CAL-1185); and `minecraft:plains`, what an imposter's own sections hold.
     pub imposters: List<bool> = List<bool>()
     pub plains: i32 = -1
 }
-
-// What no fiddle is: each is under 0.45 across.
-const UNFIDDLED: f64 = 9.0
 
 // A cell whose corners' biomes differ, and one not yet looked at.
 const MIXED: i32 = -1
@@ -95,11 +95,18 @@ impl BlockBiomes for Zoom {
         let qy0 = (self.min_y - 2) >> 2
         let ys = ((self.min_y + self.height - 3) >> 2) + 2 - qy0
         if px >= qx0 and px + 1 < qx0 + ACROSS and pz >= qz0 and pz + 1 < qz0 + ACROSS and py >= qy0 and py + 1 < qy0 + ys {
+            if self.uniform_biome >= 0 {
+                return self.uniform_biome
+            }
             if self.cells.is_empty() {
                 self.cells = [UNSEEN; usize.wrap(ACROSS * ACROSS * ys)]
             }
             let at = usize.wrap(((px - qx0) * ACROSS + (pz - qz0)) * ys + (py - qy0))
-            if self.cells[at] == UNSEEN {
+            let cached = unsafe { self.cells.as_ptr().add(at).read() }
+            if cached >= 0 {
+                return cached
+            }
+            if cached == UNSEEN {
                 let first = try self.quart(px, py, pz)
                 var same = true
                 for i in 1..8 {
@@ -109,10 +116,11 @@ impl BlockBiomes for Zoom {
                         break
                     }
                 }
-                self.cells[at] = if same { first } else { MIXED }
-            }
-            if self.cells[at] != MIXED {
-                return self.cells[at]
+                let v = if same { first } else { MIXED }
+                unsafe { self.cells.as_mut_ptr().add(at).write(v) }
+                if same {
+                    return first
+                }
             }
         }
         let (qx, qy, qz) = self.kept_corner(x, y, z)
@@ -145,17 +153,68 @@ impl BlockBiomes for Zoom {
             }
             return out
         }
-        let low = self.min_y >> 2
-        let high = low + (self.height >> 2) - 1
+        let nsec = usize.wrap(self.height >> 4)
+        var last_b = -1
         for qx in self.chunk_x * 4 - 1..self.chunk_x * 4 + 5 {
+            let cx = (qx >> 2) - self.chunk_x + 1
+            let lx = usize.wrap(qx & 3)
             for qz in self.chunk_z * 4 - 1..self.chunk_z * 4 + 5 {
-                for qy in low..high + 1 {
-                    let b = try self.quart(qx, qy, qz)
-                    if not out.contains(b) {
-                        out.push(b)
+                let cz = (qz >> 2) - self.chunk_z + 1
+                let lz = usize.wrap(qz & 3)
+                let c = usize.wrap(cz * 3 + cx)
+                let xz_off = (lx << 4) | lz
+                if nsec * 64usize <= self.chunks[c].value.len() {
+                    unsafe {
+                        let vp = self.chunks[c].value.as_ptr()
+                        for s in 0..nsec {
+                            let base = (s << 6) | xz_off
+                            let b0 = vp.add(base).read()
+                            if b0 != last_b {
+                                last_b = b0
+                                if not out.contains(b0) {
+                                    out.push(b0)
+                                }
+                            }
+                            let b1 = vp.add(base + 4usize).read()
+                            if b1 != last_b {
+                                last_b = b1
+                                if not out.contains(b1) {
+                                    out.push(b1)
+                                }
+                            }
+                            let b2 = vp.add(base + 8usize).read()
+                            if b2 != last_b {
+                                last_b = b2
+                                if not out.contains(b2) {
+                                    out.push(b2)
+                                }
+                            }
+                            let b3 = vp.add(base + 12usize).read()
+                            if b3 != last_b {
+                                last_b = b3
+                                if not out.contains(b3) {
+                                    out.push(b3)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let low = self.min_y >> 2
+                    let high = low + (self.height >> 2) - 1
+                    for qy in low..high + 1 {
+                        let b = try self.quart(qx, qy, qz)
+                        if b != last_b {
+                            last_b = b
+                            if not out.contains(b) {
+                                out.push(b)
+                            }
+                        }
                     }
                 }
             }
+        }
+        if out.len() == 1 {
+            self.uniform_biome = out[0]
         }
         return out
     }
@@ -250,35 +309,56 @@ impl Zoom {
         if px < qx0 or px + 1 >= qx0 + ACROSS or pz < qz0 or pz + 1 >= qz0 + ACROSS or py < qy0 or py + 1 >= qy0 + ys {
             return corner(self.seed, x, y, z)
         }
-        if self.fiddles.is_empty() {
-            self.fiddles = [UNFIDDLED; usize.wrap(ACROSS * ACROSS * ys * 3)]
+        if self.fiddle_key.is_empty() {
+            self.fiddle_key = [-1; 64usize]
+            self.fiddles = [0.0; 192usize]
         }
-        let fx = f64(ax & 3) / 4.0
-        let fy = f64(ay & 3) / 4.0
-        let fz = f64(az & 3) / 4.0
+        let fx = f64(ax & 3) * 0.25
+        let fy = f64(ay & 3) * 0.25
+        let fz = f64(az & 3) * 0.25
         var min_i = 0
         var min = f64.INFINITY
-        for i in 0..8 {
-            let x_even = (i & 4) == 0
-            let y_even = (i & 2) == 0
-            let z_even = (i & 1) == 0
-            let cx = if x_even { px } else { px + 1 }
-            let cy = if y_even { py } else { py + 1 }
-            let cz = if z_even { pz } else { pz + 1 }
-            let dx = if x_even { fx } else { fx - 1.0 }
-            let dy = if y_even { fy } else { fy - 1.0 }
-            let dz = if z_even { fz } else { fz - 1.0 }
-            let at = usize.wrap((((cx - qx0) * ACROSS + (cz - qz0)) * ys + (cy - qy0)) * 3)
-            if self.fiddles[at] == UNFIDDLED {
-                let (ox, oy, oz) = fiddles(self.seed, cx, cy, cz)
-                self.fiddles[at] = ox
-                self.fiddles[at + 1] = oy
-                self.fiddles[at + 2] = oz
-            }
-            let next = square(dz + self.fiddles[at + 2]) + square(dy + self.fiddles[at + 1]) + square(dx + self.fiddles[at])
-            if min > next {
-                min_i = i
-                min = next
+        unsafe {
+            let kp = self.fiddle_key.as_mut_ptr()
+            let fp = self.fiddles.as_mut_ptr()
+            for i in 0..8 {
+                let x_even = (i & 4) == 0
+                let y_even = (i & 2) == 0
+                let z_even = (i & 1) == 0
+                let cx = if x_even { px } else { px + 1 }
+                let cy = if y_even { py } else { py + 1 }
+                let cz = if z_even { pz } else { pz + 1 }
+                let dx = if x_even { fx } else { fx - 1.0 }
+                let dy = if y_even { fy } else { fy - 1.0 }
+                let dz = if z_even { fz } else { fz - 1.0 }
+                let rx = cx - qx0
+                let ry = cy - qy0
+                let rz = cz - qz0
+                let key = (rx << 20) | (rz << 12) | ry
+                let slot = usize.wrap(((rx * 29) ^ (rz * 13) ^ ry) & 63)
+                let at = slot * 3usize
+                var ox = 0.0
+                var oy = 0.0
+                var oz = 0.0
+                if kp.add(slot).read() == key {
+                    ox = fp.add(at).read()
+                    oy = fp.add(at + 1usize).read()
+                    oz = fp.add(at + 2usize).read()
+                } else {
+                    let (nx, ny, nz) = fiddles(self.seed, cx, cy, cz)
+                    ox = nx
+                    oy = ny
+                    oz = nz
+                    kp.add(slot).write(key)
+                    fp.add(at).write(ox)
+                    fp.add(at + 1usize).write(oy)
+                    fp.add(at + 2usize).write(oz)
+                }
+                let next = square(dz + oz) + square(dy + oy) + square(dx + ox)
+                if min > next {
+                    min_i = i
+                    min = next
+                }
             }
         }
         let bx = if (min_i & 4) == 0 { px } else { px + 1 }
