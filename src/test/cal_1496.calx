@@ -1,0 +1,423 @@
+/// Unit tests for CAL-1496 (Round 40 normal-play fixes across `combat` #1-#2,
+/// `commands-advancements` #1, and `villagers` #1):
+///  1. `combat` #1: `Network.shoot_mob` refreshes `tp_mob.living.teleport_boxes` for `ENDERMAN`
+///     using live entity colliders (`Boat`, living `Shulker`, stationary grown `HappyGhast`)
+///     before synchronous `tp_mob.hurt_teleport`, preventing teleports into live colliders on the
+///     Enderman's spawn tick or after mid-tick collider spawns/removals.
+///  2. `combat` #2: `PLAYER_HURT_ENTITY` (`shot_by_player` in `shoot_mob` and `player_hurt_entity`
+///     in `hurt_mob`) is gated on `h.living_hurt` (whether `LivingEntity.hurtServer` reached its
+///     end), preventing spurious triggers (`adventure/shoot_arrow`, `adventure/throw_trident`, or
+///     melee `PLAYER_HURT_ENTITY`) on a heart-bound `Creaking`, a block-carrying `SulfurCube` hit
+///     by `#sulfur_cube_with_block_immune_to`, or an `EnderDragon` during its 10-tick damage
+///     cooldown — while preserving `h.hurt == true` post-hit semantics.
+///  3. `commands-advancements` #1: `Network.arrow_hits` flushes `self.grants_due_slots()` right
+///     after `hurt_player_by` puts `con` back, so PvP `PLAYER_HURT_ENTITY` (`adventure/shoot_arrow`
+///     "Take Aim" and `adventure/throw_trident` "A Throwaway Joke") broadcasts BEFORE
+///     `arrow_post_attack`, `arrow_effects` (`update_mob_effect`), `PLAY_ARROW_HIT_SOUND`
+///     (`game_event`), `KILLED_BY_ARROW`, hit sound (`sound`), and arrow removal.
+///  4. `villagers` #1: `MinecartTNT` preserves `source.cause_uuid` / `ignitionSource` and
+///     `player_explosion` across burning unowned `AbstractArrow`, unowned `SmallFireball`,
+///     `EndCrystal` broken by an unowned projectile, and a living igniter removed during the
+///     0-38 tick fuse, so `Villager.die` -> `tellWitnessesThatIWasMurdered` records
+///     `major_negative` (25) gossip under the igniter's UUID.
+module test.cal_1496
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_enderman_shoot_mob_teleport_boxes(v, rsa)
+    fix2_player_hurt_entity_guards(v, rsa)
+    fix3_pvp_arrow_trident_grants_ordering(v, rsa)
+    fix4_minecart_tnt_witness_gossip(v, rsa)
+    println("ok")
+}
+
+fn first_index(heard: List<String>, name: str) -> usize? {
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+fn parse_pos(out: String) -> (f64, f64, f64) {
+    let lo = out.find("[") ?? panic("expected '[' in Pos output: {out}")
+    let hi = out.find("]") ?? panic("expected ']' in Pos output: {out}")
+    let parts = out[lo + 1..hi].split(",")
+    assert(parts.len() == 3, "expected 3 coords in Pos output: {out}")
+    var coords = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") or s.ends_with("f") {
+            s = s[0..s.len() - 1]
+        }
+        coords.push(f64.parse(s) ?? panic("bad coord '{s}' in: {out}"))
+    }
+    return (coords[0], coords[1], coords[2])
+}
+
+// Fix 1 (`combat` #1): Inside a 3x3 worldborder with `(1, -60, 0)` as the unique valid teleport
+// landing spot (all other columns cleared to void), an Enderman synchronously dodging an arrow in
+// `Network.shoot_mob` on its spawn tick (before its `mob_tick` runs) must NOT teleport into a live
+// Boat or Shulker placed at `(1.5, -60.0, 0.5)`, and MUST teleport onto `(1.x, -60.0, 0.x)` once
+// that collider is removed mid-tick.
+fn fix1_enderman_shoot_mob_teleport_boxes(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1496-fix1"), String("Observer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Observer"))
+    rig.console(String("tp Observer 0.5 -55.0 0.5 0 90"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Restrict teleport candidates via worldborder to [-1.0, 2.0] x [-1.0, 2.0] and clear every
+    // solid block inside it except the single landing stone at (1, -61, 0).
+    rig.console(String("worldborder center 0.5 0.5"))
+    rig.console(String("worldborder set 3"))
+    rig.console(String("fill -2 -64 -2 2 -50 2 minecraft:air"))
+    rig.console(String("setblock 1 -61 0 minecraft:stone"))
+    rig.tick()
+
+    // 1a: Live Boat blocks the unique landing spot on the Enderman's spawn tick.
+    // Place Enderman at (-0.5, -60.0, 0.5), 2 blocks from the Boat at (1.5, -60.0, 0.5), so the
+    // Boat's 0.2-block passenger pickup box cannot pull the Enderman in.
+    rig.console(String("summon minecraft:oak_boat 1.5 -60.0 0.5 \{NoGravity:1b,Tags:[\"b1496\"]\}"))
+    rig.console(String("summon minecraft:enderman -0.5 -60.0 0.5 \{NoAI:1b,NoGravity:1b,Tags:[\"em1496a\"]\}"))
+    rig.console(String("summon minecraft:arrow -0.5 -58.5 1.5 \{Motion:[0.0d,0.0d,-1.5d]\}"))
+    rig.tick()
+    let (x1a, _, z1a) = parse_pos(answer(mut rig, String("data get entity @e[tag=em1496a,limit=1] Pos")))
+    assert(x1a < 0.0 and z1a > 0.1 and z1a < 0.9, "Fix 1a: Enderman must not teleport into Boat on spawn tick (pos=({x1a}, {z1a}))")
+
+    // 1b: Remove the Boat and fire another arrow; live refresh clears the stale box so Enderman
+    // DOES teleport onto (1.x, -60.0, 0.x).
+    rig.console(String("kill @e[tag=b1496]"))
+    rig.console(String("summon minecraft:arrow -0.5 -58.5 1.5 \{Motion:[0.0d,0.0d,-1.5d]\}"))
+    rig.tick()
+    let (x1b, y1b, z1b) = parse_pos(answer(mut rig, String("data get entity @e[tag=em1496a,limit=1] Pos")))
+    assert(x1b >= 1.0 and x1b <= 2.0 and y1b >= -60.5 and y1b <= -59.5 and z1b >= 0.0 and z1b <= 1.0, "Fix 1b: Enderman must teleport onto freed landing block once Boat is removed (pos=({x1b}, {y1b}, {z1b}))")
+    rig.console(String("kill @e[tag=em1496a]"))
+    rig.tick()
+
+    // 1c: Live Shulker blocks the unique landing spot on the Enderman's spawn tick.
+    rig.console(String("summon minecraft:shulker 1.5 -60.0 0.5 \{NoAI:1b,Tags:[\"sh1496\"]\}"))
+    rig.console(String("summon minecraft:enderman -0.5 -60.0 0.5 \{NoAI:1b,NoGravity:1b,Tags:[\"em1496c\"]\}"))
+    rig.console(String("summon minecraft:arrow -0.5 -58.5 1.5 \{Motion:[0.0d,0.0d,-1.5d]\}"))
+    rig.tick()
+    let (x1c, _, z1c) = parse_pos(answer(mut rig, String("data get entity @e[tag=em1496c,limit=1] Pos")))
+    assert(x1c < 0.0 and z1c > 0.1 and z1c < 0.9, "Fix 1c: Enderman must not teleport into Shulker on spawn tick (pos=({x1c}, {z1c}))")
+
+    stopped(mut rig)
+    println("ok fix1_enderman_shoot_mob_teleport_boxes")
+}
+
+// Fix 2 (`combat` #2): Heart-bound Creaking, block-carrying SulfurCube, and EnderDragon during its
+// 10-tick damage cooldown return `h.hurt == true` without `LivingEntity.hurtServer` completing
+// (`h.living_hurt == false`), so neither ranged (`shoot_mob`) nor melee (`hurt_mob`) hits fire
+// spurious `PLAYER_HURT_ENTITY` triggers (`adventure/shoot_arrow` / `adventure/throw_trident`),
+// while normal hits (heartless Creaking, empty SulfurCube, EnderDragon off cooldown) DO fire it.
+fn fix2_player_hurt_entity_guards(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1496-fix2"), String("Hunter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Hunter"))
+    rig.console(String("advancement revoke Hunter everything"))
+    rig.console(String("tp Hunter 0.5 -60.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 2a: Heart-bound Creaking — arrow, trident, and melee must NOT trigger `PLAYER_HURT_ENTITY`.
+    rig.console(String("time set midnight"))
+    rig.console(String("setblock 0 -60 8 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -58 8 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -59 8 minecraft:creaking_heart[creaking_heart_state=awake]\{creaking:[I;40,2,2,1]\}"))
+    rig.console(String("summon minecraft:creaking 0.5 -60.0 3.0 \{UUID:[I;40,2,2,1],NoAI:1b,home_pos:[I;0,-59,8],Tags:[\"cr1496\"]\}"))
+    rig.tick()
+    let cr_alive = answer(mut rig, String("execute if entity @e[tag=cr1496]"))
+    assert(cr_alive.contains("Test passed"), "Fix 2a: heart-bound Creaking must stay alive at midnight: {cr_alive}")
+    let cr_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+
+    // Arrow owned by Hunter hits heart-bound Creaking.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -58.5 2.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"a2a\"]\}"))
+    rig.console(String("data modify entity @e[tag=a2a,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(3)
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "entity_event") != none, "Fix 2a arrow: heart-bound Creaking should still emit shudder EntityEvent(66): {rig.clients[a].heard}")
+    assert(first_index(rig.clients[a].heard, "system_chat") == none, "Fix 2a arrow: heart-bound Creaking must NOT grant adventure/shoot_arrow: {rig.clients[a].heard}")
+
+    // Wait out 8-tick shudder cooldown, then hit with thrown trident owned by Hunter.
+    rig.tick_n(10)
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:trident 0.5 -58.5 2.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"t2a\"]\}"))
+    rig.console(String("data modify entity @e[tag=t2a,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(3)
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "entity_event") != none, "Fix 2a trident: heart-bound Creaking should still emit shudder EntityEvent(66): {rig.clients[a].heard}")
+    assert(first_index(rig.clients[a].heard, "system_chat") == none, "Fix 2a trident: heart-bound Creaking must NOT grant adventure/throw_trident: {rig.clients[a].heard}")
+
+    // Melee hit on heart-bound Creaking (verify `hurt_mob` runs shudder cleanly without error).
+    rig.tick_n(10)
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: cr_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "entity_event") != none, "Fix 2a melee: heart-bound Creaking should emit EntityEvent(66): {rig.clients[a].heard}")
+    rig.console(String("kill @e[tag=cr1496]"))
+    rig.console(String("kill @e[type=minecraft:trident]"))
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    rig.tick()
+
+    // 2b: Block-carrying SulfurCube — arrow and trident must NOT grant Take Aim / Throwaway Joke,
+    // while arrow is still consumed (`h.hurt == true`); empty SulfurCube DOES grant Take Aim.
+    rig.console(String("summon minecraft:sulfur_cube 0.5 -60.0 3.0 \{NoAI:1b,Size:2,equipment:\{body:\{id:\"minecraft:dirt\",count:1\}\},Tags:[\"sc1496\"]\}"))
+    rig.tick()
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -59.5 2.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"a2b\"]\}"))
+    rig.console(String("data modify entity @e[tag=a2b,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(3)
+    rig.clients[a].listening = false
+    let arr_gone = answer(mut rig, String("execute unless entity @e[tag=a2b]"))
+    assert(arr_gone.contains("Test passed"), "Fix 2b arrow: arrow hitting block-carrying SulfurCube must still be consumed (h.hurt == true): {arr_gone}")
+    assert(first_index(rig.clients[a].heard, "system_chat") == none, "Fix 2b arrow: block-carrying SulfurCube must NOT grant adventure/shoot_arrow: {rig.clients[a].heard}")
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:trident 0.5 -59.5 2.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"t2b\"]\}"))
+    rig.console(String("data modify entity @e[tag=t2b,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(3)
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "system_chat") == none, "Fix 2b trident: block-carrying SulfurCube must NOT grant adventure/throw_trident: {rig.clients[a].heard}")
+
+    // Remove body block -> now SulfurCube takes normal damage and DOES grant adventure/shoot_arrow.
+    rig.console(String("data modify entity @e[tag=sc1496,limit=1] equipment set value \{\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -59.5 2.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"a2b_ok\"]\}"))
+    rig.console(String("data modify entity @e[tag=a2b_ok,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(3)
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "system_chat") != none, "Fix 2b empty: empty SulfurCube must grant adventure/shoot_arrow: {rig.clients[a].heard}")
+    rig.console(String("kill @e[tag=sc1496]"))
+    rig.console(String("kill @e[type=minecraft:trident]"))
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    rig.tick()
+
+    // 2c: EnderDragon during 10-tick damage cooldown — weak arrow while `damageCooldownTime > 10`
+    // and `damage <= lastHurt` must NOT grant `adventure/shoot_arrow`, while arrow after cooldown
+    // expires DOES grant it.
+    rig.console(String("advancement revoke Hunter everything"))
+    rig.console(String("summon minecraft:ender_dragon 0.5 -58.0 6.0 \{DragonPhase:10,Tags:[\"ed1496\"]\}"))
+    rig.tick()
+    // Put dragon into 20-tick damage cooldown with `lastHurt = 20.0` via a strong player damage.
+    rig.console(String("damage @e[tag=ed1496,limit=1] 20 minecraft:generic by Hunter"))
+    rig.tick()
+    // Revoke any advancement granted by the initial hit; dragon still has cooldown > 10 for 9 ticks.
+    rig.console(String("advancement revoke Hunter everything"))
+    rig.tick()
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -57.0 1.5 \{Motion:[0.0d,0.0d,2.0d],damage:0.5d,Tags:[\"a2c_cd\"]\}"))
+    rig.console(String("data modify entity @e[tag=a2c_cd,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(4)
+    rig.clients[a].listening = false
+    let cd_gone = answer(mut rig, String("execute unless entity @e[tag=a2c_cd]"))
+    assert(cd_gone.contains("Test passed"), "Fix 2c cooldown: arrow hitting EnderDragon on cooldown must still be consumed (h.hurt == true): {cd_gone}")
+    assert(first_index(rig.clients[a].heard, "system_chat") == none, "Fix 2c cooldown: EnderDragon on 10-tick damage cooldown must NOT grant adventure/shoot_arrow: {rig.clients[a].heard}")
+
+    // Wait out remaining cooldown (> 10 ticks), then shoot again -> MUST grant adventure/shoot_arrow.
+    rig.tick_n(12)
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -57.0 1.5 \{Motion:[0.0d,0.0d,2.0d],damage:2.0d,Tags:[\"a2c_ok\"]\}"))
+    rig.console(String("data modify entity @e[tag=a2c_ok,limit=1] Owner set from entity Hunter UUID"))
+    rig.tick_n(4)
+    rig.clients[a].listening = false
+    assert(first_index(rig.clients[a].heard, "system_chat") != none, "Fix 2c off-cooldown: EnderDragon off damage cooldown must grant adventure/shoot_arrow: {rig.clients[a].heard}")
+
+    stopped(mut rig)
+    println("ok fix2_player_hurt_entity_guards")
+}
+
+// Fix 3 (`commands-advancements` #1): PvP arrow (`adventure/shoot_arrow`), tipped arrow
+// (`adventure/shoot_arrow` + `update_mob_effect`), and thrown trident (`adventure/throw_trident`)
+// flush `grants_due_slots()` immediately after `hurt_player_by`, so `system_chat` precedes
+// `update_mob_effect`, `game_event` (`PLAY_ARROW_HIT_SOUND`), `sound` (`entity.arrow.hit` /
+// `item.trident.hit`), and `remove_entities`.
+fn fix3_pvp_arrow_trident_grants_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1496-fix3"), String("Archer"))
+    var rig = made
+    let b = rig.join(String("Target"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Archer"))
+    rig.console(String("gamemode survival Target"))
+    rig.console(String("advancement revoke Archer everything"))
+    rig.console(String("advancement revoke Target everything"))
+    rig.console(String("tp Archer 0.5 -60.0 0.5 0 0"))
+    rig.console(String("tp Target 0.5 -60.0 4.5 180 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // 3a: PvP normal arrow -> `system_chat` ("Take Aim") BEFORE `game_event` (PLAY_ARROW_HIT_SOUND)
+    // and `remove_entities` (arrow discard).
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -59.0 3.6 \{Motion:[0.0d,0.0d,1.5d],damage:1.0d,Tags:[\"pvp_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=pvp_arr,limit=1] Owner set from entity Archer UUID"))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let heard_a = rig.clients[a].heard.copy()
+    let chat_a = first_index(heard_a, "system_chat") ?? panic("Fix 3a: expected Take Aim system_chat on Archer: {heard_a}")
+    let ge_a = first_index(heard_a, "game_event") ?? panic("Fix 3a: expected PLAY_ARROW_HIT_SOUND game_event on Archer: {heard_a}")
+    let rem_a = first_index(heard_a, "remove_entities") ?? panic("Fix 3a: expected arrow remove_entities on Archer: {heard_a}")
+    assert(chat_a < ge_a, "Fix 3a: Take Aim system_chat must precede PLAY_ARROW_HIT_SOUND game_event (chat={chat_a}, ge={ge_a}): {heard_a}")
+    assert(chat_a < rem_a, "Fix 3a: Take Aim system_chat must precede arrow remove_entities (chat={chat_a}, rem={rem_a}): {heard_a}")
+
+    // 3b: PvP tipped arrow -> `system_chat` ("Take Aim") BEFORE `update_mob_effect` on Target.
+    rig.tick_n(12)
+    rig.console(String("advancement revoke Archer everything"))
+    rig.tick()
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -59.0 3.6 \{Motion:[0.0d,0.0d,1.5d],damage:1.0d,item:\{id:\"minecraft:tipped_arrow\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:swiftness\"\}\}\},Tags:[\"pvp_tip\"]\}"))
+    rig.console(String("data modify entity @e[tag=pvp_tip,limit=1] Owner set from entity Archer UUID"))
+    rig.tick()
+    rig.clients[b].listening = false
+
+    let heard_b = rig.clients[b].heard.copy()
+    let chat_b = first_index(heard_b, "system_chat") ?? panic("Fix 3b: expected Take Aim system_chat on Target: {heard_b}")
+    let eff_b = first_index(heard_b, "update_mob_effect") ?? panic("Fix 3b: expected tipped-arrow update_mob_effect on Target: {heard_b}")
+    assert(chat_b < eff_b, "Fix 3b: Take Aim system_chat must precede tipped-arrow update_mob_effect on Target (chat={chat_b}, eff={eff_b}): {heard_b}")
+
+    // 3c: PvP thrown trident -> `system_chat` ("A Throwaway Joke") BEFORE `item.trident.hit` sound.
+    rig.tick_n(12)
+    rig.console(String("advancement revoke Archer everything"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:trident 0.5 -59.0 3.6 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"pvp_tri\"]\}"))
+    rig.console(String("data modify entity @e[tag=pvp_tri,limit=1] Owner set from entity Archer UUID"))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let heard_tri = rig.clients[a].heard.copy()
+    let chat_tri = first_index(heard_tri, "system_chat") ?? panic("Fix 3c: expected Throwaway Joke system_chat on Archer: {heard_tri}")
+    var snd_after_chat = false
+    for i in 0..heard_tri.len() {
+        if heard_tri[i] == "sound" and i > chat_tri {
+            snd_after_chat = true
+        }
+    }
+    assert(snd_after_chat, "Fix 3c: item.trident.hit sound must come AFTER Throwaway Joke system_chat (chat={chat_tri}): {heard_tri}")
+
+    stopped(mut rig)
+    println("ok fix3_pvp_arrow_trident_grants_ordering")
+}
+
+// Fix 4 (`villagers` #1): `MinecartTNT` preserves `source.cause_uuid` and `player_explosion`
+// across burning unowned arrow, unowned small fireball, EndCrystal broken by unowned arrow, and
+// a living mob igniter removed during the 0-38 tick fuse, recording `major_negative` (25) gossip
+// on witness villagers under the igniter's UUID.
+fn fix4_minecart_tnt_witness_gossip(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1496-fix4"), String("Witness"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Witness"))
+    rig.console(String("tp Witness 0.5 -57.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Blast-proof obsidian floor + pen for victim at (0.5, -60, 4.5) and witness at (3.5, -60, 4.5).
+    rig.console(String("fill -2 -61 0 5 -61 6 minecraft:obsidian"))
+    rig.console(String("setblock -1 -60 4 minecraft:obsidian"))
+    rig.console(String("setblock 1 -60 4 minecraft:obsidian"))
+    rig.console(String("setblock 0 -60 5 minecraft:obsidian"))
+    rig.console(String("setblock 0 -58 4 minecraft:obsidian"))
+    rig.console(String("summon minecraft:villager 3.5 -60.0 4.5 \{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"w1496\"]\}"))
+    rig.tick()
+
+    // 4a: Burning unowned Arrow [40, 1, 1, 1] -> MinecartTNT immediate `shot_burning` explosion.
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v4a\"]\}"))
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60.0 3.2 \{Tags:[\"c4a\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:arrow 0.5 -59.5 2.0 \{UUID:[I;40,1,1,1],Fire:100s,Motion:[0.0d,0.0d,1.5d]\}"))
+    rig.tick_n(5)
+    let g4a = answer(mut rig, String("data get entity @e[tag=w1496,limit=1] Gossips"))
+    assert(g4a.contains("40, 1, 1, 1") and g4a.contains("major_negative") and g4a.contains("25"), "Fix 4a (burning unowned arrow -> MinecartTNT): expected major_negative 25 for [40,1,1,1], got: {g4a}")
+
+    // 4b: Unowned SmallFireball [40, 1, 1, 2] -> primes MinecartTNT -> explodes after 0-38 tick fuse.
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v4b\"]\}"))
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60.0 3.2 \{Tags:[\"c4b\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:small_fireball 0.5 -59.5 2.0 \{UUID:[I;40,1,1,2],Motion:[0.0d,0.0d,1.5d]\}"))
+    rig.tick_n(45)
+    let g4b = answer(mut rig, String("data get entity @e[tag=w1496,limit=1] Gossips"))
+    assert(g4b.contains("40, 1, 1, 2"), "Fix 4b (unowned small_fireball -> MinecartTNT): expected major_negative 25 for [40,1,1,2], got: {g4b}")
+
+    // 4c: EndCrystal broken by unowned Arrow [40, 1, 1, 3] -> primes MinecartTNT -> explodes after fuse.
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"v4c\"]\}"))
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60.0 3.2 \{Tags:[\"c4c\"]\}"))
+    rig.console(String("summon minecraft:end_crystal 0.5 -59.0 1.8 \{ShowBottom:0b\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:arrow 0.5 -58.5 0.6 \{UUID:[I;40,1,1,3],Motion:[0.0d,0.0d,1.5d]\}"))
+    // Wait until crystal breaks (priming c4c), then immediately make v4c vulnerable before c4c blows.
+    for _ in 0..5 {
+        rig.tick()
+        let crystal_gone = answer(mut rig, String("execute unless entity @e[type=minecraft:end_crystal]"))
+        if crystal_gone.contains("Test passed") {
+            rig.console(String("data merge entity @e[tag=v4c,limit=1] \{Invulnerable:0b\}"))
+            break
+        }
+    }
+    rig.tick_n(45)
+    let g4c = answer(mut rig, String("data get entity @e[tag=w1496,limit=1] Gossips"))
+    assert(g4c.contains("40, 1, 1, 3"), "Fix 4c (unowned arrow -> EndCrystal -> MinecartTNT): expected major_negative 25 for [40,1,1,3], got: {g4c}")
+
+    // 4d: Living mob (Blaze [40, 1, 1, 4]) ignites MinecartTNT via owned SmallFireball, then Blaze
+    // is despawned via `difficulty peaceful` BEFORE the cart's fuse finishes.
+    rig.console(String("summon minecraft:blaze 0.5 -58.0 0.5 \{UUID:[I;40,1,1,4],NoAI:1b,Tags:[\"ig4d\"]\}"))
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v4d\"]\}"))
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60.0 3.2 \{Tags:[\"c4d\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:small_fireball 0.5 -59.5 2.0 \{Owner:[I;40,1,1,4],Motion:[0.0d,0.0d,1.5d]\}"))
+    for _ in 0..5 {
+        rig.tick()
+        let fb_gone = answer(mut rig, String("execute unless entity @e[type=minecraft:small_fireball]"))
+        if fb_gone.contains("Test passed") {
+            // Despawn Blaze before cart ticks next (Blaze was summoned before cart).
+            rig.console(String("difficulty peaceful"))
+            break
+        }
+    }
+    rig.tick_n(45)
+    let blaze_gone = answer(mut rig, String("execute unless entity @e[tag=ig4d]"))
+    assert(blaze_gone.contains("Test passed"), "Fix 4d: Blaze igniter must have been removed before detonation: {blaze_gone}")
+    let g4d = answer(mut rig, String("data get entity @e[tag=w1496,limit=1] Gossips"))
+    assert(g4d.contains("40, 1, 1, 4"), "Fix 4d (removed Blaze igniter -> MinecartTNT): expected major_negative 25 for [40,1,1,4], got: {g4d}")
+
+    stopped(mut rig)
+    println("ok fix4_minecart_tnt_witness_gossip")
+}

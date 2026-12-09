@@ -30953,7 +30953,7 @@ impl Network {
                 all = back
                 hurt = did
             } else if all.list.is_boat(s.target) or all.list.is_cart(s.target) {
-                let (back, did) = self.shoot_vehicle(all, d, s.target, source, damage, false, false, none, 0.0)
+                let (back, did) = self.shoot_vehicle(all, d, s.target, source, damage, false, false, source.mob, 0.0)
                 all = back
                 hurt = did
                 // A broken boat's or minecart's item, made and seen now, before the rest of the
@@ -31938,11 +31938,12 @@ impl Network {
             if burns and cart.body.fire < 100 {
                 cart.body.fire = 100
             }
-            // Any arrow on fire, a trident too, `AbstractArrow` (CAL-700).
+            let igniter = owner ?? source.player ?? source.mob ?? source.cause_uuid
+            // Any arrow on fire, a trident too, `AbstractArrow` (CAL-700, CAL-1496).
             if arrow and fired == some(true) {
-                cart.shot_burning(speed_sqr, owner)
+                cart.shot_burning(speed_sqr, igniter, source.cause)
             }
-            hurt = cart.hurt(lf.damage, source.kind, amount, source.creative, drops, owner, by, fired, 0)
+            hurt = cart.hurt(lf.damage, source.kind, amount, source.creative, drops, igniter, by, fired, 0, source.cause)
             if not hurt {
                 cart.body.fire = fire
             }
@@ -32232,9 +32233,11 @@ impl Network {
         // `onHitEntity` (CAL-200).
         let burns = a.body.fire > 0 and not trident
         let stuck = a.pierce() <= 0i8 and not trident
-        // Its speed squared, which a TNT minecart it sets off blows up by (CAL-417).
+        // Its speed squared, which a TNT minecart it sets off blows up by (CAL-417), and the
+        // igniter UUID (`source.getEntity()`, falling back to the arrow itself when unowned or
+        // whose owner is gone, CAL-1496).
         let speed_sqr = a.body.vx * a.body.vx + a.body.vy * a.body.vy + a.body.vz * a.body.vz
-        let shooter = a.owner
+        let shooter = source.player ?? source.mob ?? source.cause_uuid
         // A spectral arrow's makes what it hurts glow for its duration, `doPostHurtEffects`
         // (CAL-214).
         let effects = if trident { List<ActiveEffect>() } else if a.spectral { [ActiveEffect.new(GLOWING, a.duration, 0)] } else { self.arrow_potion(a.item) }
@@ -32290,6 +32293,11 @@ impl Network {
                         self.living_facts = some(lf)
                     }
                     self.connections[slot] = some(con)
+                    // Flush shooter `PLAYER_HURT_ENTITY` grants (`adventure/shoot_arrow`,
+                    // `adventure/throw_trident`) synchronously after `hurtOrSimulate`, before
+                    // `doPostAttackEffects`, `doPostHurtEffects`, `PLAY_ARROW_HIT_SOUND`,
+                    // `KILLED_BY_ARROW`, hit sound, and arrow discard (CAL-1496).
+                    self.grants_due_slots()
                 }
             }
             all = self.take_entities(d)
@@ -39137,11 +39145,17 @@ impl Network {
         if let owner = dmg.tamed_by {
             dmg.tamed_by_live = self.player_uuid_online(owner, none)
         }
+        if ward.totem != none {
+            mob.living.teleport_boxes = all.list.teleport_colliders(target)
+        }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
             some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, dmg, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
+        }
+        if ward.totem != none {
+            mob.living.teleport_boxes.clear()
         }
         self.give_back_mob_random(d, mut mob, lent_random)
         mob.trade_pays = false
@@ -39395,7 +39409,7 @@ impl Network {
         for w in infested {
             all = self.show(all, d, target, w)
         }
-        if h.hurt {
+        if h.living_hurt {
             if let who = source.player {
                 self.put_entities(d, all)
                 self.shot_by_player(who, victim, projectile, h.dealt, h.taken, hit_tags, hit_kind)
@@ -39432,10 +39446,18 @@ impl Network {
                             if tp_mob.species == SHULKER {
                                 // The boats and shulkers about it, which it finds no room in (CAL-489).
                                 tp_mob.living.body.others = all.list.hard_boxes_about(tp_mob)
+                            } else if tp_mob.species == ENDERMAN {
+                                // Live entity colliders (Boats, living Shulkers, stationary grown
+                                // Happy Ghasts) for `Enderman` `randomTeleport` -> `noCollision`
+                                // (CAL-1496).
+                                tp_mob.living.teleport_boxes = all.list.teleport_colliders(target)
                             }
                             let tp_from = tp_mob.living.shown.len()
                             tp_mob.hurt_teleport(tp_lf, f, held, self.levels[d], mut tp_sounds)
                             tp_mob.living.body.others.clear()
+                            if tp_mob.species == ENDERMAN {
+                                tp_mob.living.teleport_boxes.clear()
+                            }
                             var kept_tp = List<Shown>()
                             var kept_tp_after = List<usize>()
                             for n in 0..tp_mob.living.shown.len() {
@@ -39884,6 +39906,7 @@ impl Network {
                     self.living_facts = some(lf)
                 }
                 self.connections[slot] = some(con)
+                self.grants_due_slots()
             }
         }
         return self.take_entities(d)
@@ -39935,6 +39958,7 @@ impl Network {
             source.stand_cause = not o.mob and o.living != none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             attacker = o.loot.copy()
             stand_by = StandHurter { mob_without_griefing: o.mob and not self.world.mob_griefing, player_without_building: o.player != none and not o.may_build }
@@ -39978,7 +40002,7 @@ impl Network {
         }
         if all.list.is_cart(target) or all.list.is_boat(target) {
             // A boat or a minecart, hurt by 1 (CAL-417).
-            let (back, _) = self.shoot_vehicle(all, d, target, source, 1.0f32, false, false, s.owner, 0.0)
+            let (back, _) = self.shoot_vehicle(all, d, target, source, 1.0f32, false, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
             return back
         }
         if all.list.is_unliving_target(target) {
@@ -40038,6 +40062,7 @@ impl Network {
                     }
                 }
                 self.connections[slot] = some(con)
+                self.grants_due_slots()
                 // What they wear against the player who owns the charge, thorns hurting them
                 // (CAL-547).
                 if against_player {
@@ -40540,8 +40565,8 @@ impl Network {
             return (back, part_hurt)
         }
         if all.list.is_cart(target) or all.list.is_boat(target) {
-            // A boat or a minecart (CAL-417).
-            return self.shoot_vehicle(all, d, target, source, amount, burns, false, s.owner, 0.0)
+            // A boat or a minecart (CAL-417, CAL-1496).
+            return self.shoot_vehicle(all, d, target, source, amount, burns, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
         }
         if all.list.is_unliving_target(target) {
             // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet; set
@@ -40608,11 +40633,13 @@ impl Network {
                             none => none,
                         }
                         self.connections[slot] = some(con)
+                        self.grants_due_slots()
                         let itself: i32? = if damage == "unattributed_fireball" { some(s.id) } else { none }
                         self.player_worn_against(d, slot, from_player, itself, none, some(s.id), context, "a fireball")
                     }
                 } else {
                     self.connections[slot] = some(con)
+                    self.grants_due_slots()
                 }
             }
         }
@@ -40827,6 +40854,7 @@ impl Network {
                 self.living_facts = some(held)
             }
             self.connections[slot] = some(con)
+            self.grants_due_slots()
             return
         }
         var con = self.connections[slot].take() else {
@@ -41050,6 +41078,7 @@ impl Network {
             source.stand_cause = not o.mob and o.living != none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             blame.weapon = o.weapon.copy()
             attacker = o.loot.copy()
@@ -41661,13 +41690,13 @@ impl Network {
             // among the level's drops (CAL-315).
             let by = self.cause_source(d, all.list, source)
             let fired = source.projectile_fire ?? all.list.projectile_fire_of(source.direct)
-            let igniter = source.player ?? source.mob ?? (if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none })
+            let igniter = source.player ?? source.mob ?? source.cause_uuid ?? (if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none })
             var cart = all.list.lend_cart(id) else return all
             cart.tnt_explodes = self.world.explosions.tnt_explodes
             var gone = false
             let drops = self.world.entity_drops
             if let lf = self.living_facts {
-                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, igniter, by, fired, 0)
+                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, igniter, by, fired, 0, source.cause)
                 gone = cart.body.removed
             }
             // A chest minecart's `ENTITY_DAMAGE` and spilled contents before its removal,
@@ -42379,6 +42408,14 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let es = self.take_entities(d)
         let owner = self.shooter_of(d, es.list, b.owner)
+        var cart_cause = -1
+        if b.cart and owner == none {
+            if b.cause_id >= 0 {
+                cart_cause = b.cause_id
+            } else if let u = b.owner {
+                cart_cause = es.list.id_with_uuid(u) ?? -1
+            }
+        }
         self.put_entities(d, es)
         var source = Damage { kind: types.id("explosion"), direct: id, at: some(b.at) }
         var indirect: (i64, i64)? = none
@@ -42391,11 +42428,22 @@ impl Network {
             source.living_cause = o.player == none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.player ?? o.living ?? o.cause_uuid ?? b.owner
             // A TNT minecart's blast has no one behind it, as `getIndirectSourceEntity` finds no
             // one behind a minecart; who lit it is only in its damage (CAL-1176).
             if not b.cart {
                 indirect = b.owner
                 by_player = o.player != none
+            }
+        } else if b.cart {
+            // `MinecartTNT.ignitionSource` / `MinecartTNT.hurtServer` retains the direct `Entity`
+            // reference (`source.getEntity()`) even for non-living projectiles or igniters removed
+            // before detonation, keeping `PLAYER_EXPLOSION` and `cause_uuid` for villager murder
+            // witness gossip (CAL-1496).
+            if let u = b.owner {
+                source.kind = types.id("player_explosion")
+                source.cause = cart_cause
+                source.cause_uuid = some(u)
             }
         }
         var calculator = match f.block_named(String("minecraft:nether_portal")) {
@@ -69400,7 +69448,7 @@ impl Network {
         }
         let who = player_id(con)
         b.tnt_explodes = self.world.explosions.tnt_explodes
-        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, some((who.most, who.least)), event_source_of(con), none, 0)
+        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, some((who.most, who.least)), event_source_of(con), none, 0, con.player.entity_id)
         self.living_facts = some(lf)
         if b.body.removed {
             self.cart_gone(mut con, d, mut b, not s.source.creative)
@@ -70652,7 +70700,7 @@ impl Network {
                 if let lf = self.living_facts.take() {
                     let kind = lf.damage.id_named(name)
                     if kind >= 0 {
-                        _ = c.hurt(lf.damage, kind, amount, creative, drops, some((who.most, who.least)), event_source_of(con), none, 0)
+                        _ = c.hurt(lf.damage, kind, amount, creative, drops, some((who.most, who.least)), event_source_of(con), none, 0, con.player.entity_id)
                     }
                     self.living_facts = some(lf)
                 }
@@ -71133,11 +71181,17 @@ impl Network {
         if let owner = dmg.tamed_by {
             dmg.tamed_by_live = self.player_uuid_online(owner, con_uuid)
         }
+        if ward.totem != none {
+            mob.living.teleport_boxes = es.list.teleport_colliders(mob.living.body.id)
+        }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
             some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
+        }
+        if ward.totem != none {
+            mob.living.teleport_boxes.clear()
         }
         self.give_back_mob_random(d, mut mob, lent_random)
         let id = mob.living.body.id
@@ -71413,10 +71467,12 @@ impl Network {
             self.let_out_infested_now(d, infested, mut con)
         }
         // `PLAYER_HURT_ENTITY` as `LivingEntity.hurtServer` ends, after `die()` and `onMobHurt`,
-        // the player both what caused it and what dealt it (CAL-164, CAL-1487).
-        if let me_looted = self.looted(con) {
-            let hit = Hit { attacker: some(me_looted.copy()), direct: some(me_looted), is_direct: true, tags: hit_tags, kind: source.kind }
-            self.player_hurt_entity(mut con, hurt_victim, h.dealt, h.taken, false, hit)
+        // the player both what caused it and what dealt it (CAL-164, CAL-1487, CAL-1496).
+        if h.living_hurt {
+            if let me_looted = self.looted(con) {
+                let hit = Hit { attacker: some(me_looted.copy()), direct: some(me_looted), is_direct: true, tags: hit_tags, kind: source.kind }
+                self.player_hurt_entity(mut con, hurt_victim, h.dealt, h.taken, false, hit)
+            }
         }
         if not self.holding_grants {
             self.grants_due(mut con)
@@ -87757,8 +87813,8 @@ impl Network {
                     if let lent = all.list.lend_cart(id) {
                         var cart = lent
                         cart.tnt_explodes = self.world.explosions.tnt_explodes
-                        let by = if source.player != none { source.player } else if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none }
-                        cart.shot_burning(a.body.vx * a.body.vx + a.body.vy * a.body.vy + a.body.vz * a.body.vz, by)
+                        let by = source.player ?? source.mob ?? source.cause_uuid ?? (if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none })
+                        cart.shot_burning(a.body.vx * a.body.vx + a.body.vy * a.body.vy + a.body.vz * a.body.vz, by, source.cause)
                         let blasts = cart.blasts.copy()
                         cart.blasts.clear()
                         let gone = cart.body.removed
@@ -87776,7 +87832,8 @@ impl Network {
                     }
                 }
             }
-            return self.shoot_vehicle(all, d, id, source, amount, false, false, none, 0.0)
+            let igniter = source.player ?? source.mob ?? source.cause_uuid ?? (if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none })
+            return self.shoot_vehicle(all, d, id, source, amount, false, false, igniter, 0.0)
         }
         if all.list.is_hanging(id) or all.list.is_knot(id) {
             return self.damage_hanging(all, d, id, source, breaker)
@@ -101568,7 +101625,7 @@ impl Network {
         }
         if all.list.is_cart(target) or all.list.is_boat(target) {
             // A boat or a minecart, rocked even by none, `VehicleEntity.hurtServer` (CAL-417).
-            let (back, hurt) = self.shoot_vehicle(all, d, target, source, amount, false, false, h.owner, 0.0)
+            let (back, hurt) = self.shoot_vehicle(all, d, target, source, amount, false, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
             return if hurt { self.spit_weapon_after(back, d, spat_by, target, weapon, unliving_post) } else { back }
         }
         if all.list.is_unliving_target(target) {
@@ -101604,6 +101661,7 @@ impl Network {
                     }
                 }
                 self.connections[slot] = some(con)
+                self.grants_due_slots()
                 self.run_bursts(d)
             }
         }
