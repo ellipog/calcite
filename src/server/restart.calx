@@ -40,7 +40,7 @@ import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import std.c.{CLibrary}
 import std.env.{os, started_as}
-import std.fs.{absolute, is_file, read_text, remove_file}
+import std.fs.{absolute, is_file, read, read_text, remove_file}
 import std.net.{Conn, Event, Net, close_socket}
 import std.process.{Child, Command, current_exe, exit, which}
 import std.signal.{Signal, raise, take}
@@ -63,6 +63,10 @@ const WINDOW_MS: i64 = 27000
 
 /// How long the new program waits for the old one to answer `ready`, beyond which it's gone.
 const ANSWER_MS: i64 = 30000
+
+/// The most a pre-warmed new process reads as words from the old server, `drop` or `abort`, rather
+/// than as the handoff (CAL-909).
+const WORDS_MOST: usize = 65536
 
 /// How long the new program runs, once it has the players, before it says it's running, which
 /// lets the old one go.
@@ -103,6 +107,45 @@ pub struct QueryPlace {
     pub ip: String
     pub port: i32
     pub info: QueryInfo
+}
+
+// A hot restart's new process started before the server freezes, `--prewarm` (CAL-909): it boots
+// as far as what this server doesn't change while it runs, as this one ticks on, then says it's
+// warm, and this one freezes and hands it the server. What the restart runs with, and what it was
+// handed as it started: the listener, the holder's end it keeps, and each in-world player's socket
+// with their entity ID, which one who joined since has another of.
+struct Prewarm {
+    program: String
+    config: CalciteConfig
+    save_ms: i64
+    theirs_once: List<String>
+    started: Instant
+    listener: i64
+    holder_mine: i64
+    players: List<(i64, i32)>
+    // The files the new process read as it started that this server may write, each as it was
+    // then: read again once frozen, any changed lets it go (`Network.kept_files`).
+    files: List<(String, List<u8>?)>
+    control: Control
+    child: Child
+    state: Warming = Warming.Waiting
+}
+
+// What a new process warming for a restart has said: nothing yet; that it's warm; something else,
+// or it ended; or nothing in `restart-timeout`.
+enum Warming {
+    Waiting
+    Warm
+    Gone
+    Late
+}
+
+// A server frozen for a restart: when, by the clock and the wall's, and when its clients were told
+// the time, from which their 30 seconds count.
+struct Frozen {
+    frozen_ms: i64
+    frozen: Instant
+    refreshed: Instant
 }
 
 /// What a server needs to restart: the program it was started as, at the path it was started
@@ -154,6 +197,58 @@ pub struct Restarter {
     // What the players are told over the hotbar where this restart fails, empty for nothing, as
     // calcite.properties said as it began (CAL-1047).
     failed_text: String = String()
+    // The new process warming for a restart begun, till `prewarm_ready` says it's to run.
+    prewarm: Prewarm? = none
+}
+
+// Lets go of a new process that warmed for a restart it won't take: told so, then ended.
+fn let_go(control: own Control, child: own Child) {
+    control.say(String("abort"))
+    control.drain(200)
+    var c = child
+    c.kill()
+    _ = c.wait()
+    control.free()
+}
+
+/// Each file as it is now, or `none` where it can't be read: what a pre-warmed hot restart's new
+/// process read as it warmed, checked with `unchanged` once the old server froze (CAL-909).
+pub fn snapshot_files(paths: own List<String>) -> List<(String, List<u8>?)> {
+    var out = List<(String, List<u8>?)>()
+    while let path = paths.pop() {
+        let bytes = match read(path) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+        out.push((path, bytes))
+    }
+    return out
+}
+
+/// Whether each file is as `snapshot_files` found it.
+pub fn unchanged(files: List<(String, List<u8>?)>) -> bool {
+    for (path, was) in files {
+        let now = match read(path) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+        if now != was {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether each player in the world, `now`, by their socket and entity ID, is among those a new
+/// process was handed as it started warming, `had`: one who joined since isn't, even on a socket
+/// that came again with the same number.
+pub fn holds_all(had: List<(i64, i32)>, now: List<(i64, i32)>) -> bool {
+    for p in now {
+        if not had.contains(p) {
+            return false
+        }
+    }
+    return true
 }
 
 // A restart's message to the players over the hotbar, in `color`, where `on`: nothing where it's
@@ -204,6 +299,10 @@ impl Restarter {
         var i: usize = 0
         while i < arguments.len() {
             let a = arguments[i].copy()
+            if a == "--prewarm" {
+                i += 1
+                continue
+            }
             if a == "--handoff" or a == "--holder" or a == "--program" or a == "--gated" or a == "--after-crash" {
                 i += 2
                 continue
@@ -250,11 +349,56 @@ impl Restarter {
     }
 
     /// Whether a restart may begin: not while this program, which a restart started, still has the
-    /// old server waiting to see it run, as that would take the server back from under it.
+    /// old server waiting to see it run, as that would take the server back from under it, nor
+    /// while a new process warms for a restart already begun.
     pub fn can_restart(self) -> bool {
+        if self.prewarm != none {
+            return false
+        }
         return match self.adopted {
             some(_) => false,
             none => true,
+        }
+    }
+
+    /// Whether a new process warms for a restart, which `prewarm_ready` says is to run.
+    pub fn prewarming(self) -> bool {
+        return self.prewarm != none
+    }
+
+    /// Whether the restart a new process warms for is to run now, `restart_prewarmed`: it said it's
+    /// warm, or it ended or said something else, so the restart runs without it, or it didn't say
+    /// it was warm in `restart-timeout`, which fails it. Asked each turn of the loop, without
+    /// waiting (CAL-909).
+    pub fn prewarm_ready(mut self) -> bool {
+        var pw = self.prewarm.take() else return false
+        if pw.state == Warming.Waiting {
+            match pw.control.next(0) {
+                Heard.Said(m) => {
+                    let line = String.from_utf8(m) ?? String()
+                    pw.state = if line == "warm" { Warming.Warm } else { Warming.Gone }
+                },
+                Heard.Closed => pw.state = Warming.Gone,
+                Heard.Nothing => {
+                    let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(pw.started) / 1000000)
+                    if spent >= i64(pw.config.restart_timeout) * 1000 {
+                        pw.state = Warming.Late
+                    } else if let _ = pw.child.try_wait() {
+                        pw.state = Warming.Gone
+                    }
+                },
+            }
+        }
+        let ready = pw.state != Warming.Waiting
+        self.prewarm = some(pw)
+        return ready
+    }
+
+    /// Lets go of a new process warming for a restart, as the server stops before it's warm.
+    pub fn cancel_prewarm(mut self) {
+        if let pw = self.prewarm.take() {
+            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _ } = pw
+            let_go(control, child)
         }
     }
 
@@ -497,6 +641,132 @@ impl Restarter {
         return told
     }
 
+    // Starts `program` for a hot restart before the server freezes, `--prewarm`, handed what it's
+    // handed then: the listener, each in-world player's socket, the holder's channel and the control
+    // channel; this server ticks on till it says it's warm (CAL-909). Whether it started.
+    fn begin_prewarm(mut self, program: own String, config: own CalciteConfig, save_ms: i64, theirs_once: own List<String>, net: Net, network: Network) -> bool {
+        let listener = net.listen_socket(self.port) ?? -1
+        let control_net = match Net.new() {
+            ok(n) => n,
+            err(_) => return false,
+        }
+        let (control_conn, theirs) = match control_net.pair() {
+            ok(p) => p,
+            err(_) => {
+                control_net.free()
+                return false
+            },
+        }
+        let control = Control.of(control_net, control_conn)
+        // The holder's channel, as `hand_over` hands it.
+        var holder_child: i64 = -1
+        var holder_mine: i64 = -1
+        var made_holder = false
+        if let c = self.holder_conn {
+            holder_child = net.socket(c) ?? -1
+        } else if self.holder >= 0 {
+            holder_child = self.holder
+        } else if not self.holder_gone {
+            match control_net.pair() {
+                ok((mine, child_end)) => {
+                    holder_mine = control_net.socket(mine) ?? -1
+                    holder_child = child_end
+                    made_holder = true
+                },
+                err(_) => {},
+            }
+        }
+        let players = network.in_world_sockets(net)
+        // Read before the new process can read them, so a change it might have missed is seen.
+        let files = snapshot_files(network.kept_files())
+        var command = Command.new(program.copy()).args(self.arguments.copy()).args([String("--program"), self.program.copy(), String("--handoff"), "{theirs}", String("--prewarm")]).pass(theirs)
+        for d in theirs_once {
+            command = command.args([String("--hot-test-once"), d.copy()])
+        }
+        if holder_child >= 0 {
+            command = command.arg(String(if self.gated { "--gated" } else { "--holder" })).arg("{holder_child}").pass(holder_child)
+        }
+        if listener >= 0 {
+            command = command.pass(listener)
+        }
+        for (fd, _) in players {
+            command = command.pass(fd)
+        }
+        let child = match command.spawn() {
+            ok(c) => c,
+            err(_) => {
+                close_socket(theirs)
+                if made_holder and holder_child >= 0 {
+                    close_socket(holder_child)
+                }
+                control.free()
+                return false
+            },
+        }
+        close_socket(theirs)
+        if made_holder and holder_child >= 0 {
+            close_socket(holder_child)
+        }
+        self.prewarm = some(Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: unsafe { Instant.now() }, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child })
+        return true
+    }
+
+    /// The restart a new process warmed for, once `prewarm_ready` says it's to run (CAL-909): where
+    /// it's warm, the server freezes, and where every player in the world then is one whose socket
+    /// it was handed, it's handed the server, the sockets of those who left since closed. Where it
+    /// isn't warm, or a player joined as it warmed, it's let go, and the restart runs as one
+    /// without, its new process started once the server's frozen; where its time ran out, the
+    /// restart fails, and the server runs on.
+    pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+        let pw = self.prewarm.take() else return
+        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state } = pw
+        if state == Warming.Late {
+            let_go(control, child)
+            out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it didn't say it was ready in {config.restart_timeout} seconds", Look.Words("Restart failed, so the server runs on with its players: it didn't say it was ready in {config.restart_timeout} seconds"))
+            hotbar(mut network, config.restart_messages, self.failed_text.copy(), "red")
+            flush_logs(mut network, mut out)
+            return
+        }
+        if state != Warming.Warm or self.holder_gone or not holds_all(players, network.in_world_sockets(net)) {
+            let_go(control, child)
+            self.restart_with(program, false, config, false, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            return
+        }
+        let fz = self.freeze(program, config, save_ms, net, mut network, start, mut out) else {
+            let_go(control, child)
+            return
+        }
+        // Frozen, no one joins: the players in the world now are those handed over. Where one joined,
+        // or a list or setting the new process read as it started was written since, it's let go.
+        if not holds_all(players, network.in_world_sockets(net)) or not unchanged(files) {
+            let_go(control, child)
+            self.hand_over(program, false, config, false, theirs_once, fz, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            return
+        }
+        let now = unsafe { Instant.now() }.nanos_since(start)
+        let handed = network.handed(net, listener, self.port, fz.frozen_ms, now)
+        var queued: usize = 0
+        var kept = List<i64>()
+        for p in handed.players {
+            queued += p.unsent.len()
+            kept.push(p.socket)
+        }
+        var dropped = List<String>()
+        for (fd, _) in players {
+            if not kept.contains(fd) {
+                dropped.push("{fd}")
+            }
+        }
+        if not dropped.is_empty() {
+            control.say("drop {dropped.join(",")}")
+        }
+        control.send(handed.to_blob())
+        let still = if queued > 0 { ", with {queued} bytes they're still to be sent," } else { String() }
+        say(mut out, Level.Info, "Handed {handed.players.len()} players{still} to the new process ({child.id()}), waiting for it")
+        flush_logs(mut network, mut out)
+        self.complete_handoff(control, child, false, config, i64(config.restart_timeout) * 1000, listener, holder_mine, fz.frozen, fz.refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
+    }
+
     /// The restart `ask` asked for, run between ticks (CAL-909). It returns where the server runs
     /// on: the restart couldn't start, or the new program failed and the server's taken back, or
     /// it stopped by transfer; and doesn't where the new program runs, as this one ends or holds
@@ -548,7 +818,28 @@ impl Restarter {
                 theirs_once.push(d.copy())
             }
         }
-        let ready_ms = i64(config.restart_timeout) * 1000
+        // In place, the new process starts now and boots as far as it can while this server ticks
+        // on, and the server freezes once it says it's warm, `restart_prewarmed`; by transfer, or
+        // with the check's handoff no build reads, the restart runs at once.
+        if not transfer and not bad_format and not self.holder_gone {
+            if self.begin_prewarm(program.copy(), config.copy(), save_ms, theirs_once.copy(), net, network) {
+                return
+            }
+        }
+        self.restart_with(program, transfer, config, bad_format, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+    }
+
+    // The restart, once it's begun: the server frozen and saved, then handed to `program`, started
+    // now.
+    fn restart_with(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, save_ms: i64, theirs_once: List<String>, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+        let frozen = self.freeze(program, config, save_ms, net, mut network, start, mut out) else return
+        self.hand_over(program, transfer, config, bad_format, theirs_once, frozen, net, mut network, mut rcon, mut query, start, mut console, mut out)
+    }
+
+    // The server frozen for a restart into `program`, its world saved and sealed, its lock let go,
+    // and what the players were sent with the network: when it froze, and when the clients were
+    // told the time; or none where it couldn't be, and the server runs on (CAL-909).
+    fn freeze(mut self, program: String, config: CalciteConfig, save_ms: i64, net: Net, network: mut Network, start: Instant, out: mut Log) -> Frozen? {
         // A supervisor's hang guard waits out the restart: the new process's ticks, or this one's
         // again, tell it the server's back (CAL-1038).
         self.tell(net, "busy {RESTART_BUSY_S}")
@@ -565,7 +856,7 @@ impl Restarter {
         flush_logs(mut network, mut out)
         if not self.settle(net, mut network, save_ms, mut out) {
             self.failed(net, mut network, none, config.restart_messages, String("the world's save wasn't written in 30 seconds"), mut out)
-            return
+            return none
         }
         // The clients are told the time, so the 30 seconds each waits for a silent server count
         // from here; then what's still queued for a client that reads slowly is taken with it.
@@ -573,11 +864,11 @@ impl Restarter {
         let refreshed = unsafe { Instant.now() }
         if not self.settle(net, mut network, 0, mut out) {
             self.failed(net, mut network, none, config.restart_messages, String("what the players were sent didn't go out"), mut out)
-            return
+            return none
         }
         if self.holder_gone {
             self.failed(net, mut network, none, config.restart_messages, String("the holder's channel closed"), mut out)
-            return
+            return none
         }
         _ = net.drain(1000)
         flush_logs(mut network, mut out)
@@ -590,6 +881,16 @@ impl Restarter {
             _ = held.unlock()
             self.folder = some(held)
         }
+        return some(Frozen { frozen_ms: frozen_ms, frozen: frozen, refreshed: refreshed })
+    }
+
+    // The frozen server handed to `program`, started now with the listener, the players' sockets,
+    // the holder's channel and the control channel, which the handoff's sent on (CAL-909).
+    fn hand_over(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, theirs_once: List<String>, fz: Frozen, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+        let ready_ms = i64(config.restart_timeout) * 1000
+        let frozen_ms = fz.frozen_ms
+        let frozen = fz.frozen
+        let refreshed = fz.refreshed
         let listener = net.listen_socket(self.port) ?? -1
         let control_net = match Net.new() {
             ok(n) => n,
@@ -606,7 +907,7 @@ impl Restarter {
                 return
             },
         }
-        var control = Control.of(control_net, control_conn)
+        let control = Control.of(control_net, control_conn)
         // The holder's channel: this server's, inherited (asked through `net.socket` so `Net`
         // marks the descriptor shared and won't call `shutdown` when this process lets go), or a
         // new pair, whose other end this process keeps, in the control channel's `Net`, for the
@@ -677,6 +978,13 @@ impl Restarter {
         let still = if queued > 0 { ", with {queued} bytes they're still to be sent," } else { String() }
         say(mut out, Level.Info, "Handed {players} players{still} to the new process ({child.id()}), waiting for it")
         flush_logs(mut network, mut out)
+        self.complete_handoff(control, child, transfer, config, ready_ms, listener, holder_mine, frozen, refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
+    }
+
+    // The handoff sent on `raw_control` to the new process, `child`: its answer waited for, or its
+    // end, or the time running out, then the server let go of, or taken back where it failed.
+    fn complete_handoff(mut self, raw_control: own Control, child: own Child, transfer: bool, config: CalciteConfig, ready_ms: i64, listener: i64, holder_mine: i64, frozen: Instant, refreshed: Instant, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+        var control = raw_control
         // Its answer, or its end, or the time running out: `restart-timeout`, or what's left of
         // the clients' 30 seconds, whichever comes first.
         let left = WINDOW_MS - i64.wrap(unsafe { Instant.now() }.nanos_since(refreshed) / 1000000)
@@ -712,6 +1020,8 @@ impl Restarter {
         if said == "ready" and not transfer {
             // RCON's, the query's and the management server's ports, which the new program
             // listens on as it starts, are freed first.
+            // Its management server's clients told of the stop, and of each player leaving, first.
+            network.restart_stopping_notes()
             self.stop_listeners(mut network, mut rcon, mut query, mut out)
             control.say(String("go"))
             // What was typed into the console from the freeze on is the new program's to run.
@@ -941,7 +1251,7 @@ impl Restarter {
                 network.refresh_for_restart()
                 fresh = unsafe { Instant.now() }
             }
-            net.poll(10, mut events)
+            net.poll(1, mut events)
             let now = unsafe { Instant.now() }.nanos_since(began)
             for e in events {
                 if self.takes(net, e) {
@@ -1136,6 +1446,50 @@ pub struct Adoption {
     pub holder: i64
 }
 
+/// The control channel `fd` a pre-warmed hot restart's new process was started with, `--handoff FD
+/// --prewarm`, taken without reading from it: it says it's warm on it once it's booted as far as it
+/// can before the old server freezes (CAL-909).
+pub fn adopt_control(fd: i64) -> Control? {
+    return Control.adopt(fd)
+}
+
+/// The handoff a pre-warmed new process waits for on `raw_control` once it's said it's warm, as
+/// `receive` reads one, with the sockets of the players who left as it warmed, `drop`, which the
+/// old server closed; or none where it's told it's not wanted, `abort`, or the old server's gone.
+/// It waits as long as the old server's freeze may take, its save and the clients' window.
+pub fn receive_prewarmed(raw_control: own Control, holder: i64) -> (Adoption, List<i64>)? {
+    var control = raw_control
+    var dropped = List<i64>()
+    loop {
+        match control.next(ANSWER_MS * 2) {
+            Heard.Said(msg) => {
+                // What the old server says is a few words; the handoff, which is more, isn't read as
+                // them.
+                let line = if msg.len() <= WORDS_MOST { String.from_utf8(msg.copy()) ?? String() } else { String() }
+                if line == "abort" {
+                    control.free()
+                    return none
+                }
+                if line.starts_with("drop ") {
+                    for part in line[5..].split(",") {
+                        if let fd = i64.parse(part) {
+                            if fd >= 0 {
+                                dropped.push(fd)
+                            }
+                        }
+                    }
+                    continue
+                }
+                return some((Adoption { control: control, received: from_blob(msg), holder: holder }, dropped))
+            },
+            _ => {
+                control.free()
+                return none
+            },
+        }
+    }
+}
+
 /// The handoff this program was started to take, `--handoff FD`, read at once from the control
 /// channel `fd`, or none where there's none to read.
 pub fn receive(fd: i64, holder: i64) -> Adoption? {
@@ -1235,7 +1589,7 @@ impl Adoption {
                         failure = some(String("the players' chunks didn't load in time"))
                         break
                     }
-                    net.poll(10, mut events)
+                    net.poll(1, mut events)
                     let now = unsafe { Instant.now() }.nanos_since(start)
                     for e in events {
                         _ = network.handle(e, now)
