@@ -33,13 +33,13 @@ import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.util.Crypt;
-import net.minecraft.util.CryptException;
+import net.minecraft.util.crypto.CryptException;
+import net.minecraft.util.crypto.SigningCryptoUtils;
 import net.minecraft.util.SignatureValidator;
 import net.minecraft.world.entity.player.ProfilePublicKey;
 
 /**
- * Reads the signed chat Calcite's tests were sent as a 26.3 client takes it in, with vanilla's own
+ * Reads the signed chat Calcite's tests were sent as a 26.4 client takes it in, with vanilla's own
  * chat validation: each player's chat session is checked against the key standing in for
  * Mojang's, each message's last-seen list is unpacked from the client's signature cache, and each
  * signature is checked, in its sender's chain. The tests run on a fixed clock, so a key's expiry
@@ -61,7 +61,7 @@ public final class ChatCheck {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         Path folder = Path.of(args[0]);
-        PublicKey services = Crypt.byteToPublicKey(Files.readAllBytes(folder.resolve("services.der")));
+        PublicKey services = SigningCryptoUtils.byteToPublicKey(Files.readAllBytes(folder.resolve("services.der")));
         // Mojang signs a player's chat key as ServicesKeyType.PROFILE_KEY's keys do.
         SignatureValidator mojang = SignatureValidator.from(services, "SHA1withRSA");
         List<Path> files;

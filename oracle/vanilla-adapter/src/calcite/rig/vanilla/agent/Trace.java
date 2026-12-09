@@ -432,8 +432,12 @@ public final class Trace {
         }
         var move = mob.getMoveControl();
         var look = mob.getLookControl();
+        var wanted = look.getWantedPosition();
+        double lx = wanted != null ? wanted.x : 0.0;
+        double ly = wanted != null ? wanted.y : 0.0;
+        double lz = wanted != null ? wanted.z : 0.0;
         return " " + move.getWantedX() + " " + move.getWantedY() + " " + move.getWantedZ() + " " + move.getSpeedModifier()
-                + " " + move.hasWanted() + " " + look.getWantedX() + " " + look.getWantedY() + " " + look.getWantedZ()
+                + " " + move.hasWanted() + " " + lx + " " + ly + " " + lz
                 + " " + look.isLookingAtTarget() + " " + seedOf(mob);
     }
 

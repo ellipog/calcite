@@ -810,6 +810,8 @@ fn entity_facts_module(index: Json, facts: Json) -> String {
         "    /// Half its spawn box's width, and its height, as `getSpawnAABB` works them out.",
         "    pub half_width: f32",
         "    pub height: f32",
+        "    /// Its `clientTrackingRange`, in chunks.",
+        "    pub tracking_range: i32",
         "    /// Its spawn group: which states `isValidSpawn` holds on for it.",
         "    pub spawn_group: i32",
         "    /// Where `SpawnPlacements` registers it, its placement type and its place in `rules`, or",
@@ -835,7 +837,7 @@ fn entity_facts_module(index: Json, facts: Json) -> String {
         let heightmap = if placed { place_in(heightmaps(), text(at(t, "heightmap"))) } else { place_in(heightmaps(), "MOTION_BLOCKING_NO_LEAVES") }
         let rule = if placed { "some({place_in(rules, text(at(t, "rule")))})" } else { String("none") }
         lines.push("        // {text(at(t, "id"))}")
-        lines.push("        TypeFacts \{ category: {place_in(categories, text(at(t, "category")))}, flags: {flags}, immune_to: {place_in(immune, text(at(t, "immune_to")))}, half_width: {calx_float(num(at(t, "half_width")))}, height: {calx_float(num(at(t, "height")))}, spawn_group: {int(at(t, "spawn_group"))}, placement: {placement}, heightmap: {heightmap}, rule: {rule} \},")
+        lines.push("        TypeFacts \{ category: {place_in(categories, text(at(t, "category")))}, flags: {flags}, immune_to: {place_in(immune, text(at(t, "immune_to")))}, half_width: {calx_float(num(at(t, "half_width")))}, height: {calx_float(num(at(t, "height")))}, tracking_range: {int(at(t, "tracking_range"))}, spawn_group: {int(at(t, "spawn_group"))}, placement: {placement}, heightmap: {heightmap}, rule: {rule} \},")
     }
     add(mut lines, [
         "    ]",
@@ -1054,21 +1056,19 @@ fn item_defaults_module(items_table: Json) -> String {
     return lines.join("\n")
 }
 
-// The custom suggestions vanilla's arguments ask for, as command_tree.json names them; a node's
-// place among them, plus one, is in its facts.
-fn suggestions() -> List<String> {
-    return ["minecraft:ask_server", "minecraft:available_sounds", "minecraft:summonable_entities", "minecraft:post_effects"]
-}
-
 /// The text of src/command/tree.calx: vanilla's command tree, as a dedicated server registers it,
 /// from command_tree.json (CAL-165). Each node's parent, so its children are those after it whose
-/// parent it is, in order; its facts; its name; its argument type's properties; and the nodes that
-/// redirect, and where to.
+/// parent it is, in order; its facts; its name; its argument type's properties; its custom
+/// suggestion type and optional literal strings; and the nodes that redirect, and where to.
 fn command_tree_module(index: Json, tree: Json) -> String {
     let gv = text(at(index, "game_version"))
     let made = text(at(tree, "game_version"))
     if made != gv {
         bad("command_tree.json is {made}, the tables {gv}")
+    }
+    let suggestion_types = texts(at(tree, "suggestion_types"))
+    if suggestion_types.len() > 7 {
+        bad("command_tree.json has {suggestion_types.len()} suggestion types, more than 3 bits hold")
     }
     let nodes = items(at(tree, "nodes"))
     if text(at(nodes[0], "kind")) != "root" {
@@ -1102,7 +1102,8 @@ fn command_tree_module(index: Json, tree: Json) -> String {
     var names: List<String> = []
     var properties: List<String> = []
     var redirects: List<String> = []
-    var sameness: List<String> = []
+    var literal_nodes: List<String> = []
+    var literal_values: List<String> = []
     for (i, n) in nodes.enumerate() {
         let kind_name = text(at(n, "kind"))
         let kind: i64 = if kind_name == "root" { 0 } else if kind_name == "literal" { 1 } else if kind_name == "argument" { 2 } else { bad("node {i} is a {kind_name}") }
@@ -1122,8 +1123,25 @@ fn command_tree_module(index: Json, tree: Json) -> String {
             if props.len() > 127 or parser > 255 {
                 bad("node {i}'s argument doesn't fit its facts")
             }
-            if has(n, "suggestions") {
-                f |= i64.wrap(place_in(suggestions(), text(at(n, "suggestions"))) + 1) << 6
+            if has(n, "suggestion_type") {
+                let sug_id = int(at(n, "suggestion_type"))
+                if sug_id < 0 or usize.wrap(sug_id) >= suggestion_types.len() {
+                    bad("node {i}'s suggestion_type {sug_id} is out of range")
+                }
+                if suggestion_types[usize.wrap(sug_id)] != text(at(n, "suggestions")) {
+                    bad("node {i}'s suggestion name doesn't match suggestion_type {sug_id}")
+                }
+                f |= (sug_id + 1) << 6
+                if has(n, "suggestion_literals") {
+                    let lits = texts(at(n, "suggestion_literals"))
+                    for l in lits {
+                        if l.contains("\"") or l.contains("\\") or l.contains("\{") {
+                            bad("literal suggestion {l} can't be written in a Calx string")
+                        }
+                    }
+                    literal_nodes.push("{i}")
+                    literal_values.push("        [{strings(lits)}],")
+                }
             }
             f |= (i64.wrap(props.len()) << 9) | (parser << 16)
             for b in props {
@@ -1131,8 +1149,6 @@ fn command_tree_module(index: Json, tree: Json) -> String {
             }
         }
         facts.push("{f}")
-        sameness.push(if has(n, "same_type") { "{int(at(n, "same_type"))}" } else { String("-1") })
-        sameness.push(if has(n, "same_command") { "{int(at(n, "same_command"))}" } else { String("-1") })
         let redirect = int(at(n, "redirect"))
         if redirect >= 0 {
             if not ints(at(n, "children")).is_empty() {
@@ -1153,9 +1169,27 @@ fn command_tree_module(index: Json, tree: Json) -> String {
         "/// How many nodes there are, the root first.",
         "pub const NODES: usize = {nodes.len()}",
         "",
-        "/// The custom suggestions an argument may ask for, as the packet names them.",
+        "/// The custom suggestion types, in `minecraft:command_suggestion_type` registry ID order.",
         "pub fn suggestion_names() -> List<str> \{",
-        "    return [{strings(suggestions())}]",
+        "    return [{strings(suggestion_types)}]",
+        #"}"#,
+        "",
+        "/// The node indices whose custom suggestion is `minecraft:literal`, in node order.",
+        "pub fn suggestion_literal_nodes() -> List<u32> \{",
+        "    let values: List<u32> = [{literal_nodes.join(", ")}]",
+        "    return values",
+        #"}"#,
+        "",
+        "/// The literal suggestion string lists for each node in `suggestion_literal_nodes`, in the",
+        "/// same order.",
+        "pub fn suggestion_literal_values() -> List<List<str>> \{",
+        "    return [",
+    ]
+    for lv in literal_values {
+        lines.push(lv.copy())
+    }
+    add(mut lines, [
+        "    ]",
         #"}"#,
         "",
         "/// Each node's parent, the root's -1. A node's children are those whose parent it is, in",
@@ -1169,9 +1203,9 @@ fn command_tree_module(index: Json, tree: Json) -> String {
         "",
         "/// Each node's facts: its kind, 0 the root, 1 a literal and 2 an argument; 4 where a",
         "/// command may end there; the lowest permission level that may use it, shifted by 3; for",
-        "/// an argument, its custom suggestions' place in `suggestion_names` plus one, or 0 for",
-        "/// none, shifted by 6, how many bytes its properties take, shifted by 9, and its type's ID",
-        "/// in `command_argument_type`, shifted by 16.",
+        "/// an argument, its custom suggestion type ID in `command_suggestion_type` plus one, or 0",
+        "/// for none, shifted by 6, how many bytes its properties take, shifted by 9, and its type's",
+        "/// ID in `command_argument_type`, shifted by 16.",
         "pub fn node_facts() -> List<u32> \{",
         "    let values: List<u32> = [",
         "{numbers(facts, 12)},",
@@ -1182,7 +1216,7 @@ fn command_tree_module(index: Json, tree: Json) -> String {
         "/// Each node's name, the root's empty: a literal's word or an argument's name.",
         "pub fn node_names() -> List<str> \{",
         "    return [",
-    ]
+    ])
     var k = 0usize
     while k < names.len() {
         let end = (k + 8).min(names.len())
@@ -1193,8 +1227,8 @@ fn command_tree_module(index: Json, tree: Json) -> String {
         "    ]",
         #"}"#,
         "",
-        "/// The arguments' properties, as `ArgumentTypeInfo.serializeToNetwork` writes them, one",
-        "/// after another in node order.",
+        "/// The arguments' properties, as `SerializableArgumentTypes.STREAM_CODEC` writes them after",
+        "/// the type ID, one after another in node order.",
         "pub fn node_properties() -> List<u8> \{",
         "    let values: List<u8> = [",
         "{numbers(properties, 24)},",
@@ -1206,16 +1240,6 @@ fn command_tree_module(index: Json, tree: Json) -> String {
         "pub fn node_redirects() -> List<i32> \{",
         "    let values: List<i32> = [",
         "{numbers(redirects, 24)},",
-        "    ]",
-        "    return values",
-        #"}"#,
-        "",
-        "/// Two numbers for each node: its argument type's and its command's, each the place of the",
-        "/// first equal to it by vanilla's `equals`, or -1 where it has none, as the commands packet",
-        "/// tells nodes apart (CAL-345).",
-        "pub fn node_sameness() -> List<i32> \{",
-        "    let values: List<i32> = [",
-        "{numbers(sameness, 24)},",
         "    ]",
         "    return values",
         #"}"#,
@@ -1272,7 +1296,7 @@ struct Args {
     /// Fail if a committed module is out of date.
     check: bool
     /// The game version whose tables to read.
-    version: String = "26.3"
+    version: String = "26.4"
     /// The tables folder, instead of generated/<version>/tables.
     tables: String?
 }

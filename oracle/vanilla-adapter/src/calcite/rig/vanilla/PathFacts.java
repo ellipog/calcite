@@ -65,8 +65,20 @@ final class PathFacts {
     static final int LEAVES = 5;
     static final int GATE_SHUT = 6;
     /** The tags {@code getPathTypeFromState} reads. */
-    static final List<TagKey<Block>> BLOCK_TAGS =
-        List.of(BlockTags.TRAPDOORS, BlockTags.SPELEOTHEMS, BlockTags.FENCES, BlockTags.WALLS, BlockTags.FIRE, BlockTags.CAMPFIRES);
+    static final List<TagKey<Block>> BLOCK_TAGS = List.of(
+        BlockTags.PATHFINDING_OPEN,
+        BlockTags.PATHFINDING_DROP_DOWN,
+        BlockTags.PATHFINDING_POWDER_SNOW,
+        BlockTags.PATHFINDING_RAILS,
+        BlockTags.PATHFINDING_DAMAGING,
+        BlockTags.PATHFINDING_LEAVES,
+        BlockTags.PATHFINDING_STICKY,
+        BlockTags.PATHFINDING_AVOID_IN_AIR,
+        BlockTags.PATHFINDING_DAMAGE_CAUTIOUS,
+        BlockTags.FENCES,
+        BlockTags.WALLS,
+        BlockTags.FIRE,
+        BlockTags.CAMPFIRES);
     static final List<TagKey<Fluid>> FLUID_TAGS = List.of(FluidTags.WATER, FluidTags.LAVA);
 
     /** Each state's facts, in ID order, with the tags as {@code Bootstrap} leaves them, empty. */
@@ -167,25 +179,31 @@ final class PathFacts {
 
     // The path type, as Calcite works it out from the state's facts and the tags.
     private static PathType pathType(BlockState state, int facts) {
-        if (state.isAir()) {
+        if (state.is(BlockTags.PATHFINDING_OPEN)) {
             return PathType.OPEN;
         }
-        if (state.is(BlockTags.TRAPDOORS) || state.is(Blocks.LILY_PAD) || state.is(Blocks.BIG_DRIPLEAF)) {
-            return PathType.TRAPDOOR;
+        if (state.is(BlockTags.PATHFINDING_DROP_DOWN)) {
+            return PathType.DROP_DOWN;
         }
-        if (state.is(Blocks.POWDER_SNOW)) {
+        if (state.is(BlockTags.PATHFINDING_POWDER_SNOW)) {
             return PathType.POWDER_SNOW;
         }
-        if (state.is(Blocks.CACTUS) || state.is(Blocks.SWEET_BERRY_BUSH)) {
+        if (state.is(BlockTags.PATHFINDING_RAILS)) {
+            return PathType.RAIL;
+        }
+        if (state.is(BlockTags.PATHFINDING_DAMAGING)) {
             return PathType.DAMAGING;
         }
-        if (state.is(Blocks.HONEY_BLOCK)) {
-            return PathType.STICKY_HONEY;
+        if (state.is(BlockTags.PATHFINDING_LEAVES)) {
+            return PathType.LEAVES;
         }
-        if (state.is(Blocks.COCOA)) {
-            return PathType.COCOA;
+        if (state.is(BlockTags.PATHFINDING_STICKY)) {
+            return PathType.STICKY;
         }
-        if (state.is(Blocks.WITHER_ROSE) || state.is(BlockTags.SPELEOTHEMS)) {
+        if (state.is(BlockTags.PATHFINDING_AVOID_IN_AIR)) {
+            return PathType.AVOID_IN_AIR;
+        }
+        if (state.is(BlockTags.PATHFINDING_DAMAGE_CAUTIOUS)) {
             return PathType.DAMAGE_CAUTIOUS;
         }
         if (state.getFluidState().is(FluidTags.LAVA)) {
@@ -203,10 +221,6 @@ final class PathFacts {
                 return PathType.DOOR_WOOD_CLOSED;
             case DOOR_SHUT:
                 return PathType.DOOR_IRON_CLOSED;
-            case RAIL:
-                return PathType.RAIL;
-            case LEAVES:
-                return PathType.LEAVES;
             default:
                 break;
         }

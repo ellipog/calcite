@@ -25,10 +25,10 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
@@ -162,10 +162,10 @@ final class BiomesProbe implements Probe {
             for (Holder<Biome> biome : source.possibleBiomes()) {
                 possible.add(name(biome));
             }
-            RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings);
+            RandomState state = RandomState.createForTesting(access.lookupOrThrow(Registries.NOISE), seed, settings);
             SamplerContext context = cached ? SamplerContext.builder().enableCaches().build() : SamplerContext.EMPTY_UNCACHED;
             Climate.Sampler sampler = state.createClimateSampler(context);
-            BiomeResolver resolver = source.createResolver(sampler);
+            NoiseBiomeResolver resolver = source.createResolver(sampler);
             for (JsonArray op : steps) {
                 switch (op.get(0).getAsString()) {
                     case "list" -> {
@@ -217,7 +217,7 @@ final class BiomesProbe implements Probe {
                         Climate.Sampler chunkSampler = state.createClimateSampler(SamplerContext.builder().enableCaches().build());
                         int quartX = QuartPos.fromBlock(chunkX * 16);
                         int quartZ = QuartPos.fromBlock(chunkZ * 16);
-                        BiomeResolver chunk = source.createResolverForChunk(
+                        NoiseBiomeResolver chunk = source.createResolverForChunk(
                                 chunkSampler, quartX, QuartPos.fromBlock(minY), quartZ, 4, QuartPos.fromBlock(height), 4);
                         for (int sectionY = minY >> 4; sectionY < (minY + height) >> 4; sectionY++) {
                             int quartY = QuartPos.fromSection(sectionY);

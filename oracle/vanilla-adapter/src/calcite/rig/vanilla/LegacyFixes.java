@@ -36,12 +36,13 @@ import java.util.function.Function;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.util.datafix.DataFixers;
+import net.minecraft.util.datafix.fixes.References;
 import net.minecraft.util.datafix.fixes.AdvancementsRenameFix;
 import net.minecraft.util.datafix.fixes.BlockStateData;
 import net.minecraft.util.datafix.fixes.ItemIdFix;
-import net.minecraft.util.datafix.fixes.ItemRenameFix;
 import net.minecraft.util.datafix.fixes.ItemStackTheFlatteningFix;
 import net.minecraft.util.datafix.fixes.LegacyBlockRenameFix;
+import net.minecraft.util.datafix.fixes.NamespacedStringRenameFix;
 import net.minecraft.util.datafix.fixes.NamespacedTypeRenameFix;
 import net.minecraft.util.datafix.fixes.SimplestEntityRenameFix;
 import net.minecraft.util.datafix.fixes.StatsCounterFix;
@@ -123,8 +124,9 @@ public final class LegacyFixes {
             }
             String kind = null;
             Function<String, String> rename = null;
-            if (fix instanceof ItemRenameFix) {
-                kind = "item";
+            if (fix instanceof NamespacedStringRenameFix) {
+                DSL.TypeReference ref = (DSL.TypeReference) field(fix, NamespacedStringRenameFix.class, "namespacedStringType");
+                kind = ref == References.ITEM_NAME ? "item" : ref == References.FLUID_NAME ? "fluid" : ref.typeName();
                 rename = captured(fix, asked);
             } else if (fix instanceof LegacyBlockRenameFix) {
                 kind = "block";

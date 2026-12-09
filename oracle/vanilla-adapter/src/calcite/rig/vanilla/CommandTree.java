@@ -1,32 +1,41 @@
 package calcite.rig.vanilla;
 
+import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 import com.mojang.brigadier.tree.RootCommandNode;
 import io.netty.buffer.Unpooled;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import net.minecraft.SharedConstants;
-import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.CommandBox;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.synchronization.ArgumentTypeInfo;
-import net.minecraft.commands.synchronization.ArgumentTypeInfos;
-import net.minecraft.commands.synchronization.SuggestionProviders;
+import net.minecraft.commands.SuggestionBox;
+import net.minecraft.commands.arguments.SerializableArgument;
+import net.minecraft.commands.arguments.SerializableArgumentTypes;
+import net.minecraft.commands.suggestions.CustomSuggestion;
+import net.minecraft.commands.suggestions.SerializableCustomSuggestion;
+import net.minecraft.commands.suggestions.SerializableSuggestionTypes;
+import net.minecraft.commands.suggestions.SuggestLiteralString;
+import net.minecraft.commands.suggestions.SuggestionContext;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.data.registries.VanillaRegistries;
-import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.permissions.PermissionProviderCheck;
+import net.minecraft.server.permissions.PermissionSetSupplier;
 
 /**
  * Writes the dedicated server's command tree to the JSON file named by its argument, read by
@@ -35,57 +44,63 @@ import net.minecraft.server.permissions.PermissionLevel;
  *
  * <p>The data generator's {@code commands.json} sorts each node's children by name, but the
  * {@code commands} packet numbers the nodes breadth first in the order they were registered,
- * which {@code CommandDispatcher} keeps, so this walks vanilla's own {@code Commands} as a
+ * which {@code CommandDispatcher} keeps, so this walks vanilla's own {@code SuggestionBox} as a
  * dedicated server builds it. Each node, in that walk's order from the root: its kind, its name,
  * its children by their places in the list, whether it's executable, the node it redirects to,
  * the lowest permission level whose source may use it, {@code canUse}, and for an argument, its
- * argument type's ID in {@code command_argument_type} and name, its properties as the packet
- * writes them, {@code serializeToNetwork}, in hex, and its custom suggestions' name, where it has
- * them.
- *
- * <p>Each argument's type and each node's command are also numbered by vanilla's own {@code equals},
- * each the place of the first equal to it, {@code same_type} and {@code same_command}: the
- * commands packet numbers its nodes in a map that goes by {@code CommandNode.equals}, which
- * compares a node's name, its type, its command and its children, so nodes alike in those are
- * written once (CAL-345).
+ * argument type's ID in {@code command_argument_type} and name, its properties as
+ * {@code SerializableArgumentTypes.STREAM_CODEC} writes them after the type ID, in hex, and its
+ * custom suggestion's ID in {@code command_suggestion_type}, name, and optional literal list.
  */
 final class CommandTree {
     private CommandTree() {}
 
-    public static void main(String[] args) throws IOException {
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) throws IOException, ReflectiveOperationException {
         if (args.length != 1) {
             throw new IllegalArgumentException("usage: CommandTree <out.json>");
         }
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        Commands commands = new Commands(Commands.CommandSelection.DEDICATED,
-                Commands.createValidationContext(VanillaRegistries.createWorldLookup()));
-        RootCommandNode<CommandSourceStack> root = commands.getDispatcher().getRoot();
-        List<CommandNode<CommandSourceStack>> nodes = new ArrayList<>();
-        Map<CommandNode<CommandSourceStack>, Integer> ids = new IdentityHashMap<>();
+        Commands commands = Commands.createVanilla(Commands.CommandSelection.DEDICATED, Commands.createValidationContext());
+        SuggestionBox box = commands.suggestionBox();
+        Field dispatcherField = CommandBox.class.getDeclaredField("dispatcher");
+        dispatcherField.setAccessible(true);
+        CommandDispatcher<SuggestionContext> dispatcher = (CommandDispatcher<SuggestionContext>) dispatcherField.get(box);
+        RootCommandNode<SuggestionContext> root = dispatcher.getRoot();
+        List<CommandNode<SuggestionContext>> nodes = new ArrayList<>();
+        Map<CommandNode<SuggestionContext>, Integer> ids = new IdentityHashMap<>();
         walk(root, nodes, ids);
-        List<CommandSourceStack> sources = new ArrayList<>();
+        List<PermissionSetSupplier> sources = new ArrayList<>();
         for (int level = 0; level <= 4; level++) {
-            sources.add(Commands.createCompilationContext(LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level))));
+            LevelBasedPermissionSet perms = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level));
+            sources.add(() -> perms);
         }
-        Map<Object, Integer> types = new HashMap<>();
-        Map<Object, Integer> commandsSeen = new HashMap<>();
+        RegistryAccess builtIn = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
         StringBuilder json = new StringBuilder();
         json.append("{\n  \"game_version\": \"").append(SharedConstants.getCurrentVersion().name()).append("\",\n");
-        json.append("  \"nodes\": [\n");
+        json.append("  \"suggestion_types\": [");
+        for (int s = 0; s < BuiltInRegistries.COMMAND_SUGGESTION_TYPE.size(); s++) {
+            if (s > 0) {
+                json.append(", ");
+            }
+            json.append(quote(BuiltInRegistries.COMMAND_SUGGESTION_TYPE.getKey(
+                    BuiltInRegistries.COMMAND_SUGGESTION_TYPE.byId(s)).toString()));
+        }
+        json.append("],\n  \"nodes\": [\n");
         for (int i = 0; i < nodes.size(); i++) {
-            CommandNode<CommandSourceStack> node = nodes.get(i);
+            CommandNode<SuggestionContext> node = nodes.get(i);
             json.append("    {\"kind\": \"");
             if (node instanceof RootCommandNode) {
                 json.append("root\"");
-            } else if (node instanceof LiteralCommandNode<CommandSourceStack> literal) {
+            } else if (node instanceof LiteralCommandNode<SuggestionContext> literal) {
                 json.append("literal\", \"name\": ").append(quote(literal.getLiteral()));
             } else {
                 json.append("argument\", \"name\": ").append(quote(node.getName()));
             }
             json.append(", \"children\": [");
             boolean first = true;
-            for (CommandNode<CommandSourceStack> child : node.getChildren()) {
+            for (CommandNode<SuggestionContext> child : node.getChildren()) {
                 if (!first) {
                     json.append(", ");
                 }
@@ -93,27 +108,41 @@ final class CommandTree {
                 json.append(ids.get(child));
             }
             json.append("], \"executable\": ").append(node.getCommand() != null);
-            if (node.getCommand() != null) {
-                json.append(", \"same_command\": ").append(numbered(commandsSeen, node.getCommand()));
-            }
             json.append(", \"redirect\": ").append(node.getRedirect() == null ? -1 : ids.get(node.getRedirect()));
             int level = 5;
             for (int l = 0; l <= 4; l++) {
-                if (node.canUse(sources.get(l))) {
+                if (canUse(node, sources.get(l))) {
                     level = l;
                     break;
                 }
             }
             json.append(", \"level\": ").append(level);
-            if (node instanceof ArgumentCommandNode<CommandSourceStack, ?> argument) {
-                ArgumentTypeInfo.Template<?> template = ArgumentTypeInfos.unpack(argument.getType());
-                ArgumentTypeInfo<?, ?> info = template.type();
-                json.append(", \"parser\": ").append(BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getId(info));
-                json.append(", \"same_type\": ").append(numbered(types, argument.getType()));
-                json.append(", \"parser_name\": ").append(quote(BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getKey(info).toString()));
-                json.append(", \"properties\": ").append(quote(properties(template)));
+            if (node instanceof ArgumentCommandNode<SuggestionContext, ?> argument) {
+                SerializableArgument<?> arg = SerializableArgument.unwrapOrThrow(argument.getType());
+                SerializableArgument.Type<?> type = arg.type();
+                int parserId = BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getId(type);
+                json.append(", \"parser\": ").append(parserId);
+                json.append(", \"parser_name\": ").append(quote(BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getKey(type).toString()));
+                json.append(", \"properties\": ").append(quote(properties(arg, parserId, builtIn)));
                 if (argument.getCustomSuggestions() != null) {
-                    json.append(", \"suggestions\": ").append(quote(SuggestionProviders.getName(argument.getCustomSuggestions()).toString()));
+                    SerializableCustomSuggestion suggestion = CustomSuggestion.unwrapOrThrow(argument.getCustomSuggestions()).serializable();
+                    SerializableCustomSuggestion.Type<?> sugType = suggestion.type();
+                    int sugId = BuiltInRegistries.COMMAND_SUGGESTION_TYPE.getId(sugType);
+                    json.append(", \"suggestion_type\": ").append(sugId);
+                    json.append(", \"suggestions\": ").append(quote(BuiltInRegistries.COMMAND_SUGGESTION_TYPE.getKey(sugType).toString()));
+                    if (suggestion instanceof SuggestLiteralString literal) {
+                        json.append(", \"suggestion_literals\": [");
+                        List<String> values = literal.values();
+                        for (int v = 0; v < values.size(); v++) {
+                            if (v > 0) {
+                                json.append(", ");
+                            }
+                            json.append(quote(values.get(v)));
+                        }
+                        json.append("]");
+                    } else {
+                        verifyEmptySuggestionPayload(suggestion, sugId, builtIn);
+                    }
                 }
             }
             json.append("}").append(i + 1 < nodes.size() ? ",\n" : "\n");
@@ -122,39 +151,53 @@ final class CommandTree {
         Files.writeString(Path.of(args[0]), json, StandardCharsets.UTF_8);
     }
 
-    // The number of the first key seen equal to `key`, by its `equals`, or the next number.
-    private static int numbered(Map<Object, Integer> seen, Object key) {
-        Integer n = seen.get(key);
-        if (n == null) {
-            n = seen.size();
-            seen.put(key, n);
+    private static boolean canUse(CommandNode<SuggestionContext> node, PermissionSetSupplier source) {
+        if (node instanceof RootCommandNode) {
+            return true;
         }
-        return n;
+        Predicate<SuggestionContext> req = node.getRequirement();
+        if (req instanceof PermissionProviderCheck<?> check) {
+            return check.test(source);
+        }
+        throw new IllegalStateException("unexpected requirement predicate on node " + node.getName() + ": " + req);
     }
 
     // Each node from `node` down, in the order brigadier keeps its children, numbered as it's
     // first come to.
-    private static void walk(CommandNode<CommandSourceStack> node, List<CommandNode<CommandSourceStack>> nodes,
-            Map<CommandNode<CommandSourceStack>, Integer> ids) {
+    private static void walk(CommandNode<SuggestionContext> node, List<CommandNode<SuggestionContext>> nodes,
+            Map<CommandNode<SuggestionContext>, Integer> ids) {
         if (ids.containsKey(node)) {
             return;
         }
         ids.put(node, nodes.size());
         nodes.add(node);
-        for (CommandNode<CommandSourceStack> child : node.getChildren()) {
+        for (CommandNode<SuggestionContext> child : node.getChildren()) {
             walk(child, nodes, ids);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static <A extends com.mojang.brigadier.arguments.ArgumentType<?>, T extends ArgumentTypeInfo.Template<A>> String properties(
-            ArgumentTypeInfo.Template<A> template) {
-        FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        ArgumentTypeInfo<A, T> info = (ArgumentTypeInfo<A, T>) template.type();
-        info.serializeToNetwork((T) template, buf);
+    private static String properties(SerializableArgument<?> arg, int parserId, RegistryAccess builtIn) {
+        RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), builtIn);
+        SerializableArgumentTypes.STREAM_CODEC.encode(buf, arg);
+        int encodedId = buf.readVarInt();
+        if (encodedId != parserId) {
+            throw new IllegalStateException("encoded parser ID " + encodedId + " != registry ID " + parserId);
+        }
         byte[] bytes = new byte[buf.readableBytes()];
         buf.readBytes(bytes);
         return HexFormat.of().formatHex(bytes);
+    }
+
+    private static void verifyEmptySuggestionPayload(SerializableCustomSuggestion suggestion, int sugId, RegistryAccess builtIn) {
+        RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), builtIn);
+        SerializableSuggestionTypes.STREAM_CODEC.encode(buf, suggestion);
+        int encodedId = buf.readVarInt();
+        if (encodedId != sugId) {
+            throw new IllegalStateException("encoded suggestion ID " + encodedId + " != registry ID " + sugId);
+        }
+        if (buf.readableBytes() != 0) {
+            throw new IllegalStateException("custom suggestion " + suggestion + " wrote " + buf.readableBytes() + " unexpected payload bytes");
+        }
     }
 
     private static String quote(String s) {

@@ -10,6 +10,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.function.Supplier;
 import it.unimi.dsi.fastutil.shorts.ShortList;
@@ -20,12 +21,13 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.context.ContextMap;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
-import net.minecraft.world.level.NoiseColumn;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.biome.FixedBiomeSource;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -33,14 +35,16 @@ import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.Beardifier;
+import net.minecraft.world.level.levelgen.ChunkTerrainBuilder;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
+import net.minecraft.world.level.levelgen.NoiseColumn;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
-import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.material.rule.BlockRule;
 
 /**
  * `terrain`: a noise settings' terrain shape, as {@code NoiseBasedChunkGenerator} fills a chunk
@@ -55,10 +59,7 @@ final class TerrainProbe implements Probe {
     private static final long MAX_VALUES = 1L << 22;
     private static final Heightmap.Types[] KINDS = Heightmap.Types.values();
     private static final Field FLUID_PICKER = field(NoiseBasedChunkGenerator.class, "globalFluidPicker");
-    private static final Field COLUMN_MIN_Y = field(NoiseColumn.class, "minY");
-    private static final Field COLUMN = field(NoiseColumn.class, "column");
     private static final Method CHUNK_VOLUME = method("chunkVolume", ChunkAccess.class, NoiseSettings.class);
-    private static final Method DO_FILL = method("doFill", NoiseChunk.class, ChunkAccess.class);
 
     @Override
     public String name() {
@@ -147,7 +148,7 @@ final class TerrainProbe implements Probe {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         try {
-            RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
+            RandomState state = RandomState.createForTesting(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
             for (JsonArray op : steps) {
                 int a = op.get(1).getAsInt();
                 int b = op.get(2).getAsInt();
@@ -173,7 +174,7 @@ final class TerrainProbe implements Probe {
         NoiseSettings noise = settings.noiseSettings().clampToHeightAccessor(chunk.getHeightAccessorForGeneration());
         if (noise.height() > 0) {
             try (NoiseChunk noiseChunk = noiseChunk(generator, settings, state, chunk, noise)) {
-                doFill(generator, noiseChunk, chunk);
+                doFill(state, noiseChunk, chunk);
             }
         }
         write(chunk, out);
@@ -187,11 +188,24 @@ final class TerrainProbe implements Probe {
     /** The {@code NoiseChunk} {@code buildTerrain} makes with the beardifier, nothing to blend. */
     static NoiseChunk noiseChunk(
             NoiseBasedChunkGenerator generator, NoiseGeneratorSettings settings, RandomState state, ChunkAccess chunk, NoiseSettings noise, Beardifier beardifier) {
-        return new NoiseChunk(state, beardifier, settings, fluidPicker(generator), Blender.empty(), (DensityVolume) invoke(CHUNK_VOLUME, null, chunk, noise));
+        ContextMap fields = beardifier == null ? ContextMap.EMPTY : ContextMap.builder().set(Beardifier.CONTEXT_KEY, beardifier).build();
+        DensityVolume volume = (DensityVolume) invoke(CHUNK_VOLUME, null, chunk, noise);
+        return new NoiseChunk(state, volume, fields, settings.noiseRouter().finalDensity(), settings.aquifers().orElse(null), fluidPicker(generator));
     }
 
-    static void doFill(NoiseBasedChunkGenerator generator, NoiseChunk noiseChunk, ChunkAccess chunk) {
-        invoke(DO_FILL, generator, noiseChunk, chunk);
+    static void doFill(RandomState state, NoiseChunk noiseChunk, ChunkAccess chunk) {
+        DensityVolume volume = noiseChunk.volume();
+        ChunkTerrainBuilder builder = new ChunkTerrainBuilder(
+                state, noiseChunk.cachingSamplers(), noiseChunk.volumeWithBlocks(), new BlockRule(Blocks.STONE.defaultBlockState()), chunk, null);
+        for (int x = 0; x < volume.sizeX(); x++) {
+            int blockX = volume.blockX(x);
+            for (int z = 0; z < volume.sizeZ(); z++) {
+                int blockZ = volume.blockZ(z);
+                NoiseColumn column = noiseChunk.prepareColumn(x, z);
+                builder.fillColumn(chunk, column, blockX, blockZ, null, noiseChunk.aquifer());
+            }
+        }
+        Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG, Heightmap.Types.OCEAN_FLOOR_WG));
     }
 
     /** The chunk's blocks, `_WG` heightmaps and marked blocks. */
@@ -242,15 +256,16 @@ final class TerrainProbe implements Probe {
         if (column == null) {
             out.writeInt(-1);
         } else {
-            BlockState[] states = (BlockState[]) get(COLUMN, column);
-            out.writeInt(states.length);
-            out.writeInt((int) get(COLUMN_MIN_Y, column));
-            for (BlockState s : states) {
-                out.writeInt(Block.BLOCK_STATE_REGISTRY.getId(s));
+            int size = column.sizeY();
+            out.writeInt(size);
+            out.writeInt(column.minBlockY());
+            for (int i = 0; i < size; i++) {
+                BlockState s = column.getBlockForIndex(i);
+                out.writeInt(Block.BLOCK_STATE_REGISTRY.getId(s == null ? Blocks.STONE.defaultBlockState() : s));
             }
         }
         for (Heightmap.Types kind : KINDS) {
-            out.writeInt(generator.getBaseHeight(x, z, kind, heights, state));
+            out.writeInt(generator.getFirstFreeHeight(x, z, kind, heights, state));
         }
     }
 

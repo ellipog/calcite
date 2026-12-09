@@ -401,7 +401,7 @@ public final class Gate {
         }
         if (l instanceof ServerLoginPacketListenerImpl) {
             String state = ((Enum<?>) loginState.get(l)).name();
-            return state.equals("HELLO") || state.equals("KEY") || state.equals("PROTOCOL_SWITCHING");
+            return state.equals("HELLO") || state.equals("KEY") || state.equals("APPLYING_ENCRYPTION") || state.equals("PROTOCOL_SWITCHING");
         }
         if (!(l instanceof ServerConfigurationPacketListenerImpl)) {
             return false;

@@ -133,7 +133,7 @@ final class SpawnProbe implements Probe {
 
         // Never run: the level is made with `Unsafe.allocateInstance`.
         private Level() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
         }
 
         @Override

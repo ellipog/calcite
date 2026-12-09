@@ -55,12 +55,13 @@ import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.CarvingMask;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
@@ -72,18 +73,17 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.Beardifier;
+import net.minecraft.world.level.levelgen.ChunkTerrainBuilder;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
-import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.blending.Blender;
-import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
@@ -98,7 +98,7 @@ import net.minecraft.world.ticks.SavedTick;
 
 /**
  * `features`: chunks decorated as {@code ChunkGenerator.applyBiomeDecoration} decorates them in
- * 26.3, or one placed feature placed, in a {@code WorldGenRegion} over chunks the probe makes
+ * 26.4, or one placed feature placed, in a {@code WorldGenRegion} over chunks the probe makes
  * (rig/PROTOCOL.md).
  *
  * <p>For an op at a chunk, the 5×5 chunks around it get their biomes as {@code createBiomes}
@@ -120,15 +120,6 @@ import net.minecraft.world.ticks.SavedTick;
  */
 final class FeaturesProbe implements Probe {
     private static final long MAX_CHUNKS = 64;
-    private static final Method GENERATE_CARVERS = TerrainProbe.method(
-            "generateCarvers",
-            ChunkAccess.class,
-            Blender.class,
-            NoiseChunk.class,
-            RandomState.class,
-            BiomeManager.class,
-            WorldGenRegion.class,
-            MaterialRule.class);
     private static final Heightmap.Types[] FINAL = {
         Heightmap.Types.WORLD_SURFACE, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
     };
@@ -176,7 +167,7 @@ final class FeaturesProbe implements Probe {
 
         // Never run: the level is made with `Unsafe.allocateInstance`.
         private Level() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false);
         }
 
         @Override
@@ -338,14 +329,8 @@ final class FeaturesProbe implements Probe {
         }
 
         @Override
-        public StructureTemplate getOrCreate(Identifier id) {
-            Optional<StructureTemplate> found = get(id);
-            if (found.isPresent()) {
-                return found.get();
-            }
-            StructureTemplate made = new StructureTemplate();
-            loaded.put(id, Optional.of(made));
-            return made;
+        public StructureTemplate getOrEmpty(Identifier id) {
+            return get(id).orElse(StructureTemplate.EMPTY);
         }
 
         @Override
@@ -361,8 +346,8 @@ final class FeaturesProbe implements Probe {
                 }
                 CompoundTag tag = NbtIo.readCompressed(in, NbtAccounter.unlimitedHeap());
                 int version = NbtUtils.getDataVersion(tag, 500);
-                StructureTemplate template = new StructureTemplate();
-                template.load(blocks, DataFixTypes.STRUCTURE.updateToCurrentVersion(DataFixers.getDataFixer(), tag, version));
+                StructureTemplate template = StructureTemplate.load(
+                        blocks, DataFixTypes.STRUCTURE.updateToCurrentVersion(DataFixers.getDataFixer(), tag, version));
                 return Optional.of(template);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -514,7 +499,7 @@ final class FeaturesProbe implements Probe {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         try {
-            RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
+            RandomState state = RandomState.createForTesting(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
             Level fake = (Level) allocate(Level.class);
             fake.source = (Source) allocate(Source.class);
             fake.source.state = state;
@@ -569,8 +554,8 @@ final class FeaturesProbe implements Probe {
                         }
                     }
                 }
-                Map<Long, ProtoChunk> chunks = terrain(generator, settings.value(), state, source, seed, heights, containers, cx, cz, beards, world);
-                WorldGenRegion region = region(fake, chunks, generator, source, state, seed, heights, containers, cx, cz, starts);
+                Map<Long, ProtoChunk> chunks = terrain(generator, settings.value(), state, source, heights, containers, cx, cz, beards, world);
+                WorldGenRegion region = region(fake, chunks, state, seed, heights, containers, cx, cz, starts);
                 ProtoChunk center = chunks.get(ChunkPos.pack(cx, cz));
                 if (op[0] == 0) {
                     StructureManager structures = new StructureManager(region, new WorldOptions(seed, false, false), null);
@@ -663,7 +648,6 @@ final class FeaturesProbe implements Probe {
             NoiseGeneratorSettings settings,
             RandomState state,
             BiomeSource source,
-            long seed,
             LevelHeightAccessor heights,
             PalettedContainerFactory containers,
             int cx,
@@ -679,16 +663,8 @@ final class FeaturesProbe implements Probe {
                     continue;
                 }
                 ProtoChunk chunk = new ProtoChunk(pos, UpgradeData.EMPTY, heights, containers, null);
-                Climate.Sampler climate = state.createClimateSampler(SamplerContext.builder().enableCaches().build());
-                chunk.fillBiomesFromNoise(source.createResolverForChunk(
-                        climate,
-                        QuartPos.fromBlock(pos.getMinBlockX()),
-                        QuartPos.fromBlock(chunk.getMinY()),
-                        QuartPos.fromBlock(pos.getMinBlockZ()),
-                        QuartPos.fromBlock(16),
-                        QuartPos.fromBlock(chunk.getHeight()),
-                        QuartPos.fromBlock(16)));
-                chunk.setPersistedStatus(ChunkStatus.BIOMES);
+                generator.createNoiseBiomes(state, Blender.empty(), chunk, containers).join();
+                chunk.setPersistedStatus(ChunkStatus.NOISE_BIOMES);
                 chunks.put(pos.pack(), chunk);
             }
         }
@@ -701,34 +677,50 @@ final class FeaturesProbe implements Probe {
                 if (world != null && world.containsKey(ChunkPos.pack(x, z))) {
                     continue;
                 }
-                Set<Holder<Biome>> possibleBiomes = new ObjectOpenHashSet<>();
-                for (int nz = -1; nz <= 1; nz++) {
-                    for (int nx = -1; nx <= 1; nx++) {
-                        chunks.get(ChunkPos.pack(x + nx, z + nz)).collectBiomesInPalette(possibleBiomes);
-                    }
-                }
-                BiomeManager biomes = new BiomeManager((quartX, quartY, quartZ) -> {
+                NoiseBiomeResolver noiseBiomes = (quartX, quartY, quartZ) -> {
                     int sx = QuartPos.toSection(quartX);
                     int sz = QuartPos.toSection(quartZ);
                     if (Math.abs(sx - x) > 1 || Math.abs(sz - z) > 1) {
                         throw new IllegalStateException("a biome outside the chunk's neighbours");
                     }
-                    return chunks.get(ChunkPos.pack(sx, sz)).getNoiseBiome(quartX, quartY, quartZ);
-                }, BiomeManager.obfuscateSeed(seed));
+                    ProtoChunk neighbour = chunks.get(ChunkPos.pack(sx, sz));
+                    if (neighbour.getNoiseBiomeChunk() != null) {
+                        return neighbour.getNoiseBiomeChunk().getNoiseBiome(quartX, quartY, quartZ);
+                    }
+                    return neighbour.getBiome(QuartPos.toBlock(quartX), QuartPos.toBlock(quartY), QuartPos.toBlock(quartZ));
+                };
+                generator.createBiomes(noiseBiomes, state, chunk).join();
+                chunk.setPersistedStatus(ChunkStatus.BIOMES);
+                Set<Holder<Biome>> possibleBiomes = chunk.collectBiomesInPalette(new ObjectOpenHashSet<>());
                 NoiseSettings noise = settings.noiseSettings().clampToHeightAccessor(chunk.getHeightAccessorForGeneration());
                 if (noise.height() > 0) {
                     try (NoiseChunk noiseChunk = TerrainProbe.noiseChunk(generator, settings, state, chunk, noise, beards.get(ChunkPos.pack(x, z)))) {
-                        TerrainProbe.doFill(generator, noiseChunk, chunk);
-                        WorldGenerationContext context = new WorldGenerationContext(generator, chunk.getHeightAccessorForGeneration());
-                        state.surfaceSystem().buildSurface(state, biomes, context, chunk, noiseChunk, rule, possibleBiomes);
-                        TerrainProbe.invoke(GENERATE_CARVERS, generator, chunk, Blender.empty(), noiseChunk, state, biomes, null, rule);
+                        Climate.Sampler noiseClimateSampler = settings.noiseRouter().createClimateSampler(noiseChunk.cachingSamplers());
+                        NoiseBiomeResolver noiseBiomeResolver = source.createResolver(noiseClimateSampler);
+                        CarvingMask mask = (CarvingMask) TerrainProbe.invoke(
+                                SurfaceProbe.GENERATE_CARVING_MASK,
+                                generator,
+                                chunk,
+                                Blender.empty(),
+                                state,
+                                null,
+                                noiseBiomeResolver,
+                                chunk.getHeightAccessorForGeneration(),
+                                state.verticalAnchors());
+                        ChunkTerrainBuilder terrainBuilder = new ChunkTerrainBuilder(
+                                state, noiseChunk.cachingSamplers(), noiseChunk.volumeWithBlocks(), rule, chunk, possibleBiomes);
+                        terrainBuilder.fillChunk(chunk, noiseChunk, mask);
                     }
                 }
+                Heightmap.primeHeightmaps(chunk, ChunkStatus.FINAL_HEIGHTMAPS);
+                Heightmap.copyHeightmap(chunk, Heightmap.Types.WORLD_SURFACE, Heightmap.Types.WORLD_SURFACE_WG);
+                Heightmap.copyHeightmap(chunk, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.OCEAN_FLOOR_WG);
             }
         }
         for (int dz = -1; dz <= 1; dz++) {
             for (int dx = -1; dx <= 1; dx++) {
                 ProtoChunk chunk = chunks.get(ChunkPos.pack(cx + dx, cz + dz));
+                chunk.setNoiseBiomeChunk(null);
                 chunk.setPersistedStatus(ChunkStatus.TERRAIN);
                 if (world != null) {
                     world.put(chunk.getPos().pack(), chunk);
@@ -742,8 +734,6 @@ final class FeaturesProbe implements Probe {
     private static WorldGenRegion region(
             Level level,
             Map<Long, ProtoChunk> chunks,
-            NoiseBasedChunkGenerator generator,
-            BiomeSource source,
             RandomState state,
             long seed,
             LevelHeightAccessor heights,
@@ -775,11 +765,9 @@ final class FeaturesProbe implements Probe {
         set(region, "fluidTicks", new net.minecraft.world.ticks.WorldGenTickAccess<Fluid>(pos -> region.getChunk(pos).getFluidTicks()));
         set(region, "generatingStep", ChunkPyramid.GENERATION_PYRAMID.getStepTo(ChunkStatus.FEATURES));
         set(region, "subTickCount", new AtomicLong());
-        set(region, "uncachedBiomeResolver", source.createUncachedResolver(state));
         set(region, "centerChunkX", cx);
         set(region, "centerChunkZ", cz);
         set(region, "writeRadius", ChunkPyramid.GENERATION_PYRAMID.getStepTo(ChunkStatus.FEATURES).blockStateWriteRadius());
-        set(region, "biomeManager", new BiomeManager(region, BiomeManager.obfuscateSeed(seed)));
         EnvironmentAttributeSystem attributes = EnvironmentAttributeSystem.builder().addStaticLayers(region).build();
         set(region, "environmentAttributes", attributes);
         level.attributes = attributes;

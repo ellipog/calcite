@@ -17,10 +17,10 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.Interval;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.VerticalAnchor;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
@@ -155,8 +155,8 @@ final class DensityProbe implements Probe {
                 about.add(a);
             }
             RandomState state = settings != null
-                    ? RandomState.create(noises, seed, settings)
-                    : RandomState.create(noises, seed, legacy, Blocks.STONE.defaultBlockState(), 63, zeroRouter());
+                    ? RandomState.createForTesting(noises, seed, settings)
+                    : new RandomState(noises, seed, legacy, zeroRouter(), new VerticalAnchor.Context(-64, 384, 63));
             List<DensitySampler> samplers = new ArrayList<>();
             for (DensityFunction f : functions) {
                 samplers.add(state.getSampler(f));

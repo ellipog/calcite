@@ -137,6 +137,7 @@ final class EntityFacts {
             json.append(", \"immune_to\": \"").append(tag.location()).append("\"");
             json.append(", \"half_width\": ").append((float) box.maxX);
             json.append(", \"height\": ").append((float) box.maxY);
+            json.append(", \"tracking_range\": ").append(type.clientTrackingRange());
             json.append(", \"spawn_group\": ").append(groupOf[t]);
             String rule = rules.get(type);
             if (rule != null) {

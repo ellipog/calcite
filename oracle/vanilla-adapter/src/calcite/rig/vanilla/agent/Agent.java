@@ -963,7 +963,7 @@ public final class Agent {
     // without running: its BIOMES and NOISE steps' work, createBiomes and buildTerrain, and the
     // parsing of what an IO read gave, parseChunk, upgradeChunk and parseSection (CAL-719).
     private static final java.util.Set<String> STEP_TASKS = java.util.Set.of(
-            "createBiomes", "buildTerrain", "parseChunk", "upgradeChunk", "parseSection");
+            "createNoiseBiomes", "createBiomes", "createStructures", "buildTerrain", "parseChunk", "upgradeChunk", "parseSection");
 
     /**
      * The executor {@code TracingExecutor.forName} gives for {@code name}, which, where that's one

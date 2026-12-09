@@ -115,6 +115,7 @@ final class BlockFlags {
     static final int COLLISION_TOP_ANY = 1 << 31;
     // The fluid, in a long's high half.
     static final int FLUID_TYPE_SHIFT = 32;
+    static final long FLUID_SOURCE = 1L << 35;
     static final int FLUID_AMOUNT_SHIFT = 36;
     // Which faces the occlusion shape covers whole, a bit each from here.
     static final int OCCLUSION_FACE_SHIFT = 40;
@@ -538,17 +539,24 @@ final class BlockFlags {
         for (int id = 0; id < BuiltInRegistries.BLOCK.size(); id++) {
             itemsOfBlocks.append(id == 0 ? "" : ", ").append(BuiltInRegistries.ITEM.getId(BuiltInRegistries.BLOCK.byId(id).asItem()));
         }
-        // Each state's sound type's place sound, by the sound event's name, with its volume and
-        // pitch, which `BlockItem.place` plays (CAL-139), and its step and fall sounds, which an
-        // entity walking and landing on it plays (CAL-155): the different ones, then each state's
-        // index into them, in state ID order.
+        // Each state's block sound set (place/step/fall/break/hit sounds, volume, pitch, and sound
+        // set key), resolved from vanilla's block_sound_set registry: the different ones, then
+        // each state's index into them, in state ID order.
+        var soundSets = RegistriesProbe.access().lookupOrThrow(net.minecraft.core.registries.Registries.BLOCK_SOUND_SET);
         StringBuilder soundTypes = new StringBuilder();
         StringBuilder stateSounds = new StringBuilder();
         Map<String, Integer> soundIndex = new HashMap<>();
         for (int id = 0; id < count; id++) {
-            net.minecraft.world.level.block.SoundType type = Block.BLOCK_STATE_REGISTRY.byId(id).getSoundType();
-            String key = "\"" + type.getPlaceSound().location().getPath() + "\", " + type.getVolume() + ", " + type.getPitch()
-                    + ", \"" + type.getStepSound().location().getPath() + "\", \"" + type.getFallSound().location().getPath() + "\"";
+            var soundKey = Block.BLOCK_STATE_REGISTRY.byId(id).getSounds();
+            net.minecraft.world.level.block.sounds.BlockSoundSet set = soundKey
+                    .flatMap(soundSets::get)
+                    .map(net.minecraft.core.Holder::value)
+                    .orElse(net.minecraft.world.level.block.sounds.BlockSoundSet.EMPTY);
+            String setName = soundKey.map(k -> k.identifier().toString()).orElse("");
+            String key = "\"" + optionalSound(set.placeSound()) + "\", " + set.volume() + ", " + set.pitch()
+                    + ", \"" + optionalSound(set.stepSound()) + "\", \"" + optionalSound(set.fallSound()) + "\""
+                    + ", \"" + optionalSound(set.breakSound()) + "\", \"" + optionalSound(set.hitSound()) + "\""
+                    + ", \"" + setName + "\"";
             Integer at = soundIndex.get(key);
             if (at == null) {
                 at = soundIndex.size();
@@ -767,6 +775,10 @@ final class BlockFlags {
 
     private static String soundName(net.minecraft.sounds.SoundEvent sound) {
         return BuiltInRegistries.SOUND_EVENT.getKey(sound).getPath();
+    }
+
+    private static String optionalSound(java.util.Optional<net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent>> sound) {
+        return sound.map(h -> h.value().location().getPath()).orElse("");
     }
 
     // The field `name` of `o`, from its class or the nearest above it that declares it.
@@ -1234,7 +1246,12 @@ final class BlockFlags {
         if (type < 0 || type > 7 || fluid.getAmount() > 15) {
             throw new IllegalStateException("a fluid that doesn't fit: " + fluid);
         }
+        boolean source = fluid.isSource();
+        if (fluid.isFalling() != (!source && fluid.getAmount() == 8)) {
+            throw new IllegalStateException("unexpected falling fluid state: " + fluid);
+        }
         f |= (long) type << FLUID_TYPE_SHIFT;
+        f |= source ? FLUID_SOURCE : 0L;
         f |= (long) fluid.getAmount() << FLUID_AMOUNT_SHIFT;
         for (Direction d : Direction.values()) {
             f |= Block.isShapeFullBlock(state.getFaceOcclusionShape(d)) ? 1L << (OCCLUSION_FACE_SHIFT + d.ordinal()) : 0;

@@ -50,7 +50,7 @@ import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStr
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
 
 /**
- * `structures`: where 26.3's structure sets place structures, and the structure starts
+ * `structures`: where 26.4's structure sets place structures, and the structure starts
  * {@code ChunkGenerator.createStructures} makes, through vanilla's own classes (rig/PROTOCOL.md).
  *
  * <p>The generator is a {@code NoiseBasedChunkGenerator} with the case's settings and biome source,
@@ -118,7 +118,7 @@ final class StructuresProbe implements Probe {
         }
         BiomeSource source = parsedSource.getOrThrow();
         NoiseBasedChunkGenerator generator = new NoiseBasedChunkGenerator(source, settings);
-        RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
+        RandomState state = RandomState.createForTesting(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
         ChunkGeneratorStructureState structures = generator.createState(access.lookupOrThrow(Registries.STRUCTURE_SET), state, seed);
         LevelHeightAccessor heights = LevelHeightAccessor.create(minY, height);
         PalettedContainerFactory containers = PalettedContainerFactory.create(access);
@@ -126,7 +126,7 @@ final class StructuresProbe implements Probe {
         templates.loaded = new HashMap<>();
         templates.blocks = access.lookupOrThrow(Registries.BLOCK);
         ResourceKey<Level> dimension = id.getPath().equals("nether") ? Level.NETHER : id.getPath().equals("end") ? Level.END : Level.OVERWORLD;
-        StructurePieceSerializationContext context = new StructurePieceSerializationContext(null, access, templates);
+        StructurePieceSerializationContext context = new StructurePieceSerializationContext(access, templates);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         for (int i = 0; i < opList.size(); i++) {
@@ -159,7 +159,7 @@ final class StructuresProbe implements Probe {
                 ChunkPos pos = new ChunkPos(Args.asInt(op.get(1), what + "[1]"), Args.asInt(op.get(2), what + "[2]"));
                 ProtoChunk chunk = new ProtoChunk(pos, UpgradeData.EMPTY, heights, containers, null);
                 StructureManager manager = (StructureManager) FeaturesProbe.allocate(StructureManager.class);
-                generator.createStructures(access, structures, manager, chunk, templates, dimension);
+                generator.createStructures(access, structures, manager, chunk, templates, dimension).join();
                 starts(context, chunk, out);
             } else if (kind.equals("ring_starts")) {
                 if (op.size() != 2) {
@@ -178,7 +178,7 @@ final class StructuresProbe implements Probe {
                         for (int k = 0; k < n; k++) {
                             ProtoChunk chunk = new ProtoChunk(positions.get(k), UpgradeData.EMPTY, heights, containers, null);
                             StructureManager manager = (StructureManager) FeaturesProbe.allocate(StructureManager.class);
-                            generator.createStructures(access, structures, manager, chunk, templates, dimension);
+                            generator.createStructures(access, structures, manager, chunk, templates, dimension).join();
                             starts(context, chunk, out);
                         }
                     }
@@ -303,7 +303,7 @@ final class StructuresProbe implements Probe {
         NoiseSettings noise = settings.noiseSettings().clampToHeightAccessor(chunk.getHeightAccessorForGeneration());
         if (noise.height() > 0) {
             try (NoiseChunk noiseChunk = TerrainProbe.noiseChunk(generator, settings, state, chunk, noise, beardifier)) {
-                TerrainProbe.doFill(generator, noiseChunk, chunk);
+                TerrainProbe.doFill(state, noiseChunk, chunk);
             }
         }
         TerrainProbe.write(chunk, out);
@@ -325,7 +325,7 @@ final class StructuresProbe implements Probe {
             for (int z = target.z() - radius; z <= target.z() + radius; z++) {
                 ProtoChunk chunk = new ProtoChunk(new ChunkPos(x, z), UpgradeData.EMPTY, heights, containers, null);
                 StructureManager manager = (StructureManager) FeaturesProbe.allocate(StructureManager.class);
-                generator.createStructures(access, structures, manager, chunk, templates, dimension);
+                generator.createStructures(access, structures, manager, chunk, templates, dimension).join();
                 chunks.put(ChunkPos.pack(x, z), chunk);
             }
         }

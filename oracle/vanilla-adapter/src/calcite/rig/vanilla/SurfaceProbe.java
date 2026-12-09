@@ -15,7 +15,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import net.minecraft.IdentifierException;
 import net.minecraft.core.BlockPos;
@@ -32,9 +31,9 @@ import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.chunk.CarvingMask;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -42,7 +41,8 @@ import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.levelgen.BelowZeroRetrogen;
+import net.minecraft.world.level.levelgen.ChunkTerrainBuilder;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
@@ -50,11 +50,11 @@ import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.RandomSupport;
-import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.RetroGen;
+import net.minecraft.world.level.levelgen.VerticalAnchor;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.carver.WorldCarver;
-import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
 
 /**
@@ -73,25 +73,15 @@ import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
  */
 final class SurfaceProbe implements Probe {
     private static final long MAX_VALUES = 1L << 22;
-    private static final Method GENERATE_CARVERS = TerrainProbe.method(
-            "generateCarvers",
+    static final Method GENERATE_CARVING_MASK = TerrainProbe.method(
+            "generateCarvingMask",
             ChunkAccess.class,
             Blender.class,
-            NoiseChunk.class,
             RandomState.class,
-            BiomeManager.class,
             WorldGenRegion.class,
-            MaterialRule.class);
-    private static final Method APPLY_CARVING_MASK = TerrainProbe.method(
-            "applyCarvingMask",
-            ChunkAccess.class,
-            CarvingMask.class,
-            RandomState.class,
-            MaterialRule.class,
-            WorldGenerationContext.class,
-            NoiseChunk.class,
-            Function.class,
-            CarvingMask.Filter.class);
+            NoiseBiomeResolver.class,
+            LevelHeightAccessor.class,
+            VerticalAnchor.Context.class);
 
     /** Whether the carvers run after the surface: the `carvers` probe. */
     private final boolean carve;
@@ -237,9 +227,9 @@ final class SurfaceProbe implements Probe {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         try {
-            RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
+            RandomState state = RandomState.createForTesting(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
             for (int[] op : steps) {
-                surface(generator, settings.value(), state, source, seed, rule, carve, carvers, heights, containers, retro, op[0], op[1], out);
+                surface(generator, settings.value(), state, source, rule, carve, carvers, heights, containers, retro, op[0], op[1], out);
             }
         } catch (CaseError e) {
             throw e;
@@ -259,7 +249,7 @@ final class SurfaceProbe implements Probe {
      * the chunk and then single blocks, each block's default state, and its {@code
      * below_zero_retrogen}, with the columns whose bedrock was missing.
      */
-    private record Retro(List<Object[]> blocks, BelowZeroRetrogen retrogen) {
+    private record Retro(List<Object[]> blocks, RetroGen retrogen) {
         static Retro read(JsonElement value, int minY, int height) {
             if (!value.isJsonObject()) {
                 throw new CaseError("`retrogen` must be an object");
@@ -308,12 +298,14 @@ final class SurfaceProbe implements Probe {
             }
             JsonObject tag = new JsonObject();
             tag.addProperty("target_status", Args.string(m, "target_status"));
+            tag.add("statuses_to_rerun", m.has("statuses_to_rerun") ? Args.array(m, "statuses_to_rerun") : new JsonArray());
+            tag.addProperty("has_below_zero_retrogen", !m.has("has_below_zero_retrogen") || m.get("has_below_zero_retrogen").getAsBoolean());
             JsonArray longs = new JsonArray();
             for (long w : java.util.BitSet.valueOf(words).toLongArray()) {
                 longs.add(w);
             }
             tag.add("missing_bedrock", longs);
-            var parsed = BelowZeroRetrogen.CODEC.parse(JsonOps.INSTANCE, tag);
+            var parsed = RetroGen.CODEC.parse(JsonOps.INSTANCE, tag);
             if (parsed.isError()) {
                 throw new CaseError("`retrogen` doesn't read: " + parsed.error().orElseThrow().message());
             }
@@ -354,7 +346,6 @@ final class SurfaceProbe implements Probe {
             NoiseGeneratorSettings settings,
             RandomState state,
             BiomeSource source,
-            long seed,
             MaterialRule rule,
             boolean carve,
             HolderSet<WorldCarver> carvers,
@@ -364,94 +355,87 @@ final class SurfaceProbe implements Probe {
             int chunkX,
             int chunkZ,
             DataOutputStream out) throws IOException {
-        // The chunk and its neighbours, with their biomes, as createBiomes gives them.
+        // The chunk and its neighbours get noise biomes, then the center upscales to per-block biomes.
         Map<Long, ProtoChunk> chunks = new HashMap<>();
         ProtoChunk center = null;
         for (int dz = -1; dz <= 1; dz++) {
             for (int dx = -1; dx <= 1; dx++) {
                 ChunkPos pos = new ChunkPos(chunkX + dx, chunkZ + dz);
                 ProtoChunk chunk = new ProtoChunk(pos, UpgradeData.EMPTY, heights, containers, null);
-                Climate.Sampler climate = state.createClimateSampler(SamplerContext.builder().enableCaches().build());
-                chunk.fillBiomesFromNoise(source.createResolverForChunk(
-                        climate,
-                        QuartPos.fromBlock(pos.getMinBlockX()),
-                        QuartPos.fromBlock(chunk.getMinY()),
-                        QuartPos.fromBlock(pos.getMinBlockZ()),
-                        QuartPos.fromBlock(16),
-                        QuartPos.fromBlock(chunk.getHeight()),
-                        QuartPos.fromBlock(16)));
-                // Done with createBiomes, as the chunks around one at NOISE are.
-                chunk.setPersistedStatus(ChunkStatus.BIOMES);
+                generator.createNoiseBiomes(state, Blender.empty(), chunk, containers).join();
+                chunk.setPersistedStatus(ChunkStatus.NOISE_BIOMES);
                 chunks.put(pos.pack(), chunk);
                 if (dx == 0 && dz == 0) {
                     center = chunk;
                 }
             }
         }
+        NoiseBiomeResolver noiseBiomes = (quartX, quartY, quartZ) -> {
+            ProtoChunk chunk = chunks.get(ChunkPos.pack(QuartPos.toSection(quartX), QuartPos.toSection(quartZ)));
+            if (chunk == null || chunk.getNoiseBiomeChunk() == null) {
+                throw new IllegalStateException("a biome outside the chunk's neighbours");
+            }
+            return chunk.getNoiseBiomeChunk().getNoiseBiome(quartX, quartY, quartZ);
+        };
+        generator.createBiomes(noiseBiomes, state, center).join();
+        center.setPersistedStatus(ChunkStatus.BIOMES);
         if (retro != null) {
-            // What was saved of it, as SerializableChunkData.read puts it in its sections, with
-            // its `_WG` heightmaps as the blocks leave them, then its below_zero_retrogen.
             for (Object[] b : retro.blocks()) {
                 center.setBlockState(new BlockPos(chunkX * 16 + (int) b[0], (int) b[1], chunkZ * 16 + (int) b[2]), (BlockState) b[3], 0);
             }
-            center.setBelowZeroRetrogen(retro.retrogen());
+            center.setRetroGen(retro.retrogen());
         }
-        Set<Holder<Biome>> possibleBiomes = new ObjectOpenHashSet<>();
-        for (int dz = -1; dz <= 1; dz++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                chunks.get(ChunkPos.pack(chunkX + dx, chunkZ + dz)).collectBiomesInPalette(possibleBiomes);
-            }
-        }
-        // As a WorldGenRegion reads biomes, from its chunks: the zoom only reaches a quart past
-        // the chunk, so never past its neighbours.
-        BiomeManager biomes = new BiomeManager((quartX, quartY, quartZ) -> {
-            ProtoChunk chunk = chunks.get(ChunkPos.pack(QuartPos.toSection(quartX), QuartPos.toSection(quartZ)));
-            if (chunk == null) {
-                throw new IllegalStateException("a biome outside the chunk's neighbours");
-            }
-            return chunk.getNoiseBiome(quartX, quartY, quartZ);
-        }, BiomeManager.obfuscateSeed(seed));
+        Set<Holder<Biome>> possibleBiomes = center.collectBiomesInPalette(new ObjectOpenHashSet<>());
         NoiseSettings noise = settings.noiseSettings().clampToHeightAccessor(center.getHeightAccessorForGeneration());
         if (noise.height() > 0) {
             try (NoiseChunk noiseChunk = TerrainProbe.noiseChunk(generator, settings, state, center, noise)) {
-                TerrainProbe.doFill(generator, noiseChunk, center);
-                WorldGenerationContext context = new WorldGenerationContext(generator, center.getHeightAccessorForGeneration());
-                state.surfaceSystem().buildSurface(state, biomes, context, center, noiseChunk, rule, possibleBiomes);
+                CarvingMask mask = null;
                 if (carve && carvers == null) {
-                    TerrainProbe.invoke(GENERATE_CARVERS, generator, center, Blender.empty(), noiseChunk, state, biomes, null, rule);
+                    Climate.Sampler noiseClimateSampler = settings.noiseRouter().createClimateSampler(noiseChunk.cachingSamplers());
+                    NoiseBiomeResolver noiseBiomeResolver = source.createResolver(noiseClimateSampler);
+                    mask = (CarvingMask) TerrainProbe.invoke(
+                            GENERATE_CARVING_MASK,
+                            generator,
+                            center,
+                            Blender.empty(),
+                            state,
+                            null,
+                            noiseBiomeResolver,
+                            center.getHeightAccessorForGeneration(),
+                            state.verticalAnchors());
                 } else if (carve) {
-                    carveWith(generator, carvers, center, noiseChunk, state, biomes, rule);
+                    mask = carveMaskWith(carvers, center, state);
                 }
+                ChunkTerrainBuilder terrainBuilder = new ChunkTerrainBuilder(
+                        state, noiseChunk.cachingSamplers(), noiseChunk.volumeWithBlocks(), rule, center, possibleBiomes);
+                terrainBuilder.fillChunk(center, noiseChunk, mask);
             }
         }
         if (retro != null) {
-            // As ChunkStatusTasks.buildTerrain finishes one made again below zero.
-            BelowZeroRetrogen.replaceOldBedrock(center);
+            RetroGen.replaceOldBedrock(center);
             if (retro.retrogen().hasBedrockHoles()) {
                 retro.retrogen().applyBedrockMask(center);
             }
         }
+        Heightmap.primeHeightmaps(center, ChunkStatus.FINAL_HEIGHTMAPS);
+        Heightmap.copyHeightmap(center, Heightmap.Types.WORLD_SURFACE, Heightmap.Types.WORLD_SURFACE_WG);
+        Heightmap.copyHeightmap(center, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.OCEAN_FLOOR_WG);
         TerrainProbe.write(center, out);
     }
 
     /**
-     * {@code generateCarvers}' loop, with {@code carvers} in every chunk around in place of its
-     * biome's, then its {@code applyCarvingMask}.
+     * {@code generateCarvingMask}'s loop, with {@code carvers} in every chunk around in place of its
+     * biome's.
      */
-    private static void carveWith(
-            NoiseBasedChunkGenerator generator,
-            HolderSet<WorldCarver> carvers,
-            ProtoChunk chunk,
-            NoiseChunk noiseChunk,
-            RandomState state,
-            BiomeManager biomes,
-            MaterialRule rule) {
+    private static CarvingMask carveMaskWith(HolderSet<WorldCarver> carvers, ProtoChunk chunk, RandomState state) {
         WorldgenRandom random = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
         ChunkPos pos = chunk.getPos();
-        WorldGenerationContext context = new WorldGenerationContext(generator, chunk.getHeightAccessorForGeneration());
+        VerticalAnchor.Context context = state.verticalAnchors();
+        LevelHeightAccessor heightAccessor = chunk.getHeightAccessorForGeneration();
         int protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7;
-        int maxY = context.getMinGenY() + context.getGenDepth() - 1 - protectedBlocksOnTop;
-        CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
+        int minY = Math.max(context.minY(), heightAccessor.getMinY()) + 1;
+        int maxY = Math.min(context.maxY(), heightAccessor.getMaxY()) - protectedBlocksOnTop;
+        CarvingMask mask = new CarvingMask(minY, maxY);
         for (int dx = -8; dx <= 8; dx++) {
             for (int dz = -8; dz <= 8; dz++) {
                 ChunkPos sourcePos = new ChunkPos(pos.x() + dx, pos.z() + dz);
@@ -466,10 +450,6 @@ final class SurfaceProbe implements Probe {
                 }
             }
         }
-        if (!mask.isEmpty()) {
-            BiomeManager correct = biomes.withDifferentSource(generator.getBiomeSource().createUncachedResolver(state));
-            Function<BlockPos, Holder<Biome>> getter = correct::getBiome;
-            TerrainProbe.invoke(APPLY_CARVING_MASK, generator, chunk, mask, state, rule, context, noiseChunk, getter, null);
-        }
+        return mask.isEmpty() ? null : mask;
     }
 }
