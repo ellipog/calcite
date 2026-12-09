@@ -25,8 +25,6 @@ const NO_LOCATION: i64 = 0x7FFFFFFFFFFFFFFF
 /// The most cells an aquifer's caches hold. Vanilla runs out of memory long before a chunk in
 /// the world needs this many; only coordinates near the ends of `int` ask for more.
 const MAX_CELLS: i32 = 16777216
-/// `FLOWING_UPDATE_SIMULARITY`: `similarity(10 * 10, 12 * 12)`.
-const FLOWING: f64 = -0.76
 /// The quart columns across the window `SurfaceLevels` keeps, and how many it keeps.
 const LEVEL_SIDE: i32 = 128
 const LEVEL_PLACES: usize = 16384
@@ -120,9 +118,7 @@ pub struct SurfaceLevels {
     judged: bool = false
     bearded: bool = false
     // Reusable Aquifer and fill_noise scratch buffers to eliminate per-chunk allocator churn.
-    aq_known: List<bool>? = none
-    aq_levels: List<i32>? = none
-    aq_fluids: List<u32>? = none
+    aq_status: List<u64>? = none
     aq_locations: List<i64>? = none
     aq_band_state: List<u8>? = none
     aq_band_hits: List<u8>? = none
@@ -929,10 +925,8 @@ pub struct Aquifer {
     enabled: bool
     samplers: AquiferSamplers
     random: AnyPositional
-    // `aquiferCache`: whether each cell's status is known, and the status.
-    known: List<bool>
-    levels: List<i32>
-    fluids: List<u32>
+    // Packed cell cache (`0` = unknown; `(1 << 63) | (fluid << 32) | u32.wrap(level)` = known):
+    cell_status: List<u64>
     // `aquiferLocationCache`.
     locations: List<i64>
     /// `shouldScheduleFluidUpdate`, of the last block.
@@ -977,9 +971,7 @@ impl Aquifer {
             enabled: false,
             samplers: AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 },
             random: s.random,
-            known: [],
-            levels: [],
-            fluids: [],
+            cell_status: [],
             locations: [],
             schedule: false,
             skip_above: 0,
@@ -1041,9 +1033,7 @@ impl Aquifer {
             fail Thrown { exception: "OutOfMemoryError", message: "Java heap space" }
         }
         let cells = usize.wrap(total)
-        a.known = take_bool_buf(a.surfaces.aq_known.take(), cells, false)
-        a.levels = take_i32_buf(a.surfaces.aq_levels.take(), cells, 0)
-        a.fluids = take_u32_buf(a.surfaces.aq_fluids.take(), cells, 0u32)
+        a.cell_status = take_u64_buf(a.surfaces.aq_status.take(), cells, 0u64)
         a.locations = take_i64_buf(a.surfaces.aq_locations.take(), cells, NO_LOCATION)
         a.band_state = take_u8_buf(a.surfaces.aq_band_state.take(), cells, 0u8)
         a.band_hits = take_u8_buf(a.surfaces.aq_band_hits.take(), cells, 0u8)
@@ -1126,9 +1116,7 @@ impl Aquifer {
     pub fn give_back(own self) -> SurfaceLevels {
         var s = self.surfaces
         if self.enabled {
-            s.aq_known = some(self.known)
-            s.aq_levels = some(self.levels)
-            s.aq_fluids = some(self.fluids)
+            s.aq_status = some(self.cell_status)
             s.aq_locations = some(self.locations)
             s.aq_band_state = some(self.band_state)
             s.aq_band_hits = some(self.band_hits)
@@ -1279,10 +1267,11 @@ impl Aquifer {
         let d1 = k1 >> 4
         let d2 = k2 >> 4
         let c1 = self.near_index[usize.wrap((15 - (k1 & 15)).min(11))]
-        if not unsafe { self.known.as_ptr().add(c1).read() } {
-            try self.learn(p, mut ctx, s, c1)
+        var raw1 = unsafe { self.cell_status.as_ptr().add(c1).read() }
+        if raw1 == 0u64 {
+            raw1 = try self.learn(p, mut ctx, s, c1)
         }
-        let st1 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c1).read(), state: self.fluids.as_ptr().add(c1).read() } }
+        let st1 = unpack_status(raw1)
         let fluid = if y < st1.level { st1.state } else { AIR_STATE }
         let diff12 = d2 - d1
         if diff12 >= 45 {
@@ -1290,23 +1279,20 @@ impl Aquifer {
             return fluid
         }
         let c2 = self.near_index[usize.wrap((15 - (k2 & 15)).min(11))]
-        let sim12 = similarity(d1, d2)
         if diff12 >= 25 {
-            if sim12 >= FLOWING {
-                if not unsafe { self.known.as_ptr().add(c2).read() } {
-                    try self.learn(p, mut ctx, s, c2)
-                }
-                let st2 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c2).read(), state: self.fluids.as_ptr().add(c2).read() } }
-                self.schedule = st1.level != st2.level or st1.state != st2.state
-            } else {
-                self.schedule = false
+            // `diff12 < 45` guarantees `similarity(d1, d2) >= FLOWING` (-0.8) without any `vdivsd`.
+            var raw2 = unsafe { self.cell_status.as_ptr().add(c2).read() }
+            if raw2 == 0u64 {
+                raw2 = try self.learn(p, mut ctx, s, c2)
             }
+            self.schedule = raw1 != raw2
             return fluid
         }
         if s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1)) {
             self.schedule = true
             return fluid
         }
+        let sim12 = SIM_LUT[usize.wrap(diff12)]
         let t01 = (if v0 > k2 { v0 } else { i32.MAX }).min(if v1 > k2 { v1 } else { i32.MAX })
         let t23 = (if v2 > k2 { v2 } else { i32.MAX }).min(if v3 > k2 { v3 } else { i32.MAX })
         let t45 = (if v4 > k2 { v4 } else { i32.MAX }).min(if v5 > k2 { v5 } else { i32.MAX })
@@ -1326,46 +1312,48 @@ impl Aquifer {
         let c3 = self.near_index[usize.wrap((15 - (k3 & 15)).min(11))]
         let c4 = self.near_index[usize.wrap((15 - (k4 & 15)).min(11))]
         var barrier = f64.NAN
-        if not unsafe { self.known.as_ptr().add(c2).read() } {
-            try self.learn(p, mut ctx, s, c2)
+        var raw2 = unsafe { self.cell_status.as_ptr().add(c2).read() }
+        if raw2 == 0u64 {
+            raw2 = try self.learn(p, mut ctx, s, c2)
         }
-        let st2 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c2).read(), state: self.fluids.as_ptr().add(c2).read() } }
+        let st2 = unpack_status(raw2)
         let b12 = sim12 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st2)
         if density + b12 > 0.0 {
             self.schedule = false
             return SOLID
         }
-        if not unsafe { self.known.as_ptr().add(c3).read() } {
-            try self.learn(p, mut ctx, s, c3)
+        var raw3 = unsafe { self.cell_status.as_ptr().add(c3).read() }
+        if raw3 == 0u64 {
+            raw3 = try self.learn(p, mut ctx, s, c3)
         }
-        let st3 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c3).read(), state: self.fluids.as_ptr().add(c3).read() } }
-        let sim13 = similarity(d1, d3)
-        if sim13 > 0.0 {
-            let b13 = sim12 * sim13 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st3)
+        let st3 = unpack_status(raw3)
+        let diff13 = d3 - d1
+        if diff13 < 25 {
+            let b13 = sim12 * SIM_LUT[usize.wrap(diff13)] * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st3)
             if density + b13 > 0.0 {
                 self.schedule = false
                 return SOLID
             }
         }
-        let sim23 = similarity(d2, d3)
-        if sim23 > 0.0 {
-            let b23 = sim12 * sim23 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st2, st3)
+        let diff23 = d3 - d2
+        if diff23 < 25 {
+            let b23 = sim12 * SIM_LUT[usize.wrap(diff23)] * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st2, st3)
             if density + b23 > 0.0 {
                 self.schedule = false
                 return SOLID
             }
         }
-        let flow12 = st1.level != st2.level or st1.state != st2.state
-        let flow23 = sim23 >= FLOWING and (st2.level != st3.level or st2.state != st3.state)
-        let flow13 = sim13 >= FLOWING and (st1.level != st3.level or st1.state != st3.state)
+        let flow12 = raw1 != raw2
+        let flow23 = diff23 < 45 and raw2 != raw3
+        let flow13 = diff13 < 45 and raw1 != raw3
         if not flow12 and not flow23 and not flow13 {
             var schedule = false
-            if sim13 >= FLOWING and similarity(d1, d4) >= FLOWING {
-                if not unsafe { self.known.as_ptr().add(c4).read() } {
-                    try self.learn(p, mut ctx, s, c4)
+            if diff13 < 45 and d4 - d1 < 45 {
+                var raw4 = unsafe { self.cell_status.as_ptr().add(c4).read() }
+                if raw4 == 0u64 {
+                    raw4 = try self.learn(p, mut ctx, s, c4)
                 }
-                let st4 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c4).read(), state: self.fluids.as_ptr().add(c4).read() } }
-                schedule = st1.level != st4.level or st1.state != st4.state
+                schedule = raw1 != raw4
             }
             self.schedule = schedule
         } else {
@@ -1400,10 +1388,11 @@ impl Aquifer {
                         let oz = r.next_int_below(10)
                         self.locations[idx] = block_pack((gx << 4) + ox, gy * 12 + oy, (gz << 4) + oz)
                     }
-                    if not self.known[idx] {
-                        try self.learn(p, mut ctx, s, idx)
+                    var raw = self.cell_status[idx]
+                    if raw == 0u64 {
+                        raw = try self.learn(p, mut ctx, s, idx)
                     }
-                    let st = self.status(idx)
+                    let st = unpack_status(raw)
                     if st.level > max_lvl {
                         max_lvl = st.level
                     }
@@ -1537,19 +1526,13 @@ impl Aquifer {
         return 2.0 * (noise + gradient)
     }
 
-    /// `getAquiferStatus` of a cell `learn` has worked out. Where it's asked, the cell is learnt
-    /// first if it isn't known, so reading a known one is a few loads where it's asked (D296).
-    fn status(self, index: usize) -> FluidStatus {
-        return FluidStatus { level: self.levels[index], state: self.fluids[index] }
-    }
-
-    /// The fluid of a cell not yet known, worked out and kept.
-    fn learn(mut self, p: Program, ctx: mut Context, s: Shape, index: usize) ! Thrown {
+    /// The fluid of a cell not yet known, worked out and kept in `cell_status`.
+    fn learn(mut self, p: Program, ctx: mut Context, s: Shape, index: usize) -> u64 ! Thrown {
         let location = self.locations[index]
         let st = try self.compute_fluid(p, mut ctx, s, block_x(location), block_y(location), block_z(location))
-        self.known[index] = true
-        self.levels[index] = st.level
-        self.fluids[index] = st.state
+        let packed = (1u64 << 63) | (u64(st.state) << 32) | u64(u32.wrap(st.level))
+        self.cell_status[index] = packed
+        return packed
     }
 
     /// `computeFluid`: an aquifer's fluid from the surface around its location.
@@ -1635,10 +1618,33 @@ impl Aquifer {
     }
 }
 
-/// `similarity`: 1 where two aquifers are equally near, falling by 1 for every 25 the second's
-/// squared distance is past the first's.
-fn similarity(d1: i32, d2: i32) -> f64 {
-    return 1.0 - f64(d2 - d1) / 25.0
+const SIM_LUT: [f64; 25] = [
+    1.0 - 0.0 / 25.0, 1.0 - 1.0 / 25.0, 1.0 - 2.0 / 25.0, 1.0 - 3.0 / 25.0, 1.0 - 4.0 / 25.0,
+    1.0 - 5.0 / 25.0, 1.0 - 6.0 / 25.0, 1.0 - 7.0 / 25.0, 1.0 - 8.0 / 25.0, 1.0 - 9.0 / 25.0,
+    1.0 - 10.0 / 25.0, 1.0 - 11.0 / 25.0, 1.0 - 12.0 / 25.0, 1.0 - 13.0 / 25.0, 1.0 - 14.0 / 25.0,
+    1.0 - 15.0 / 25.0, 1.0 - 16.0 / 25.0, 1.0 - 17.0 / 25.0, 1.0 - 18.0 / 25.0, 1.0 - 19.0 / 25.0,
+    1.0 - 20.0 / 25.0, 1.0 - 21.0 / 25.0, 1.0 - 22.0 / 25.0, 1.0 - 23.0 / 25.0, 1.0 - 24.0 / 25.0,
+]
+
+fn unpack_status(raw: u64) -> FluidStatus {
+    return FluidStatus { level: i32.wrap(raw), state: u32.wrap((raw >> 32) & 0x7FFFFFFFu64) }
+}
+
+fn take_u64_buf(given: own List<u64>?, n: usize, init: u64) -> List<u64> {
+    var b = given ?? List<u64>()
+    if b.len() < n {
+        b.reserve(n - b.len())
+        unsafe { b.set_len(n) }
+    } else if b.len() > n {
+        b.truncate(n)
+    }
+    unsafe {
+        let p = b.as_mut_ptr()
+        for i in 0..n {
+            p.add(i).write(init)
+        }
+    }
+    return b
 }
 
 /// `Mth.floor`.
@@ -1689,23 +1695,6 @@ fn block_y(packed: i64) -> i32 {
 
 fn block_z(packed: i64) -> i32 {
     return i32.wrap((packed << 26) >> 38)
-}
-
-fn take_bool_buf(given: own List<bool>?, n: usize, init: bool) -> List<bool> {
-    var b = given ?? List<bool>()
-    if b.len() < n {
-        b.reserve(n - b.len())
-        unsafe { b.set_len(n) }
-    } else if b.len() > n {
-        b.truncate(n)
-    }
-    unsafe {
-        let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
-        }
-    }
-    return b
 }
 
 fn take_u8_buf(given: own List<u8>?, n: usize, init: u8) -> List<u8> {
