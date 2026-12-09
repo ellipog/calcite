@@ -1781,70 +1781,14 @@ fn density_at(v: Volume, values: List<f32>, s: usize, p: Program, ctx: mut Conte
 /// with the eroded badlands' pillars before and the frozen oceans' icebergs after.
 pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, cx: i32, cz: i32) ! Thrown {
     let level_min = f.min_y
-    let nsec = usize.wrap(f.height >> 4)
-    let stored_sec = f.states.len() / 4096usize
-    // Single contiguous pass over each stored 16x16x16 section (8 KiB sequential, 100% L1-friendly)
-    // to find `highest` non-air section AND record uniform sections (`sec_uni_kind`: 0 = mixed,
-    // 1 = uniform air, 2 = uniform solid, 3 = uniform fluid) so the 256 column scans skip whole
-    // uniform 16-block sections in O(1) without stride-512 cache misses.
-    var sec_uni_kind: [u8; 64] = [0u8; 64]
-    var sec_uni_state: [u16; 64] = [0u16; 64]
-    let has_uni = nsec <= 64usize
     var highest = -1
-    let air_zero = (states.entry(0u32) & AIR) != 0
-    if has_uni {
-        unsafe {
-            let sp = f.states.as_ptr()
-            let ep = states.entries_ptr()
-            for s in 0..nsec {
-                if s >= stored_sec {
-                    sec_uni_kind[s] = 1u8
-                    sec_uni_state[s] = 0u16
-                    continue
-                }
-                let base_s = sp.add(s * 4096usize)
-                let v0 = base_s.read()
-                var diff: u16 = 0u16
-                var i: usize = 0
-                while i < 4096usize {
-                    let q = base_s.add(i)
-                    let d0 = (q.read() ^ v0) | (q.add(1).read() ^ v0) | (q.add(2).read() ^ v0) | (q.add(3).read() ^ v0)
-                    let d1 = (q.add(4).read() ^ v0) | (q.add(5).read() ^ v0) | (q.add(6).read() ^ v0) | (q.add(7).read() ^ v0)
-                    if (d0 | d1) != 0u16 {
-                        diff = d0 | d1
-                        break
-                    }
-                    i += 8usize
-                }
-                if diff == 0u16 {
-                    sec_uni_state[s] = v0
-                    let fl = ep.add(usize(v0)).read()
-                    if (fl & AIR) != 0 {
-                        sec_uni_kind[s] = 1u8
-                    } else if (fl & FLUID) != 0 {
-                        sec_uni_kind[s] = 3u8
-                        highest = i32.wrap(s)
-                    } else {
-                        sec_uni_kind[s] = 2u8
-                        highest = i32.wrap(s)
-                    }
-                } else {
-                    sec_uni_kind[s] = 0u8
-                    if filled_section(f, states, i32.wrap(s)) {
-                        highest = i32.wrap(s)
-                    }
-                }
-            }
+    var section = (f.height >> 4) - 1
+    while section >= 0 {
+        if filled_section(f, states, section) {
+            highest = section
+            break
         }
-    } else {
-        var section = (f.height >> 4) - 1
-        while section >= 0 {
-            if filled_section(f, states, section) {
-                highest = section
-                break
-            }
-            section -= 1
-        }
+        section -= 1
     }
     let max_block_y = (highest + (level_min >> 4)) * 16 + 15
     let narrowed = try volume(16, (max_block_y - mat.low + 1).max(1), 16, cx << 4, mat.low, cz << 4, 1, 1, 1)
@@ -1864,6 +1808,7 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
     var depth_noise = ctx.take_f32(256usize)
     mat.surface.eval_grid_16x16_2d(cx << 4, cz << 4, mut depth_noise)
     let f_top = level_min + f.height
+    let air_zero = (states.entry(0u32) & AIR) != 0
     for x in 0..16 {
         for z in 0..16 {
             let bx = (cx << 4) + x
@@ -1871,10 +1816,8 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             let column = usize.wrap(x + z * 16)
             let starting = f.world_surface[column]
             let surface_biome = try biomes.biome(functions.program, bx, starting, bz)
-            var col_uni_ok = has_uni
             if surface_biome == mat.eroded_badlands {
                 eroded_badlands(mut f, mat, states, bx, bz, x, z, starting)
-                col_uni_ok = false
             }
             let height = f.world_surface[column]
             let gx = f.world_surface[usize.wrap((x + 1).min(15) + z * 16)] - f.world_surface[usize.wrap((x - 1).max(0) + z * 16)]
@@ -1928,49 +1871,7 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
                 unsafe {
                     let sp = f.states.as_ptr()
                     let ep = states.entries_ptr()
-                    let ukp = sec_uni_kind.as_ptr()
-                    let usp = sec_uni_state.as_ptr()
                     while y >= level_min {
-                        // O(1) whole-section skip for uniform sections (zero stride-512 reads).
-                        if col_uni_ok and ((y - level_min) & 15) == 15 {
-                            let s_idx = usize.wrap((y - level_min) >> 4)
-                            let uk = ukp.add(s_idx).read()
-                            if uk == 2u8 {
-                                if top == i32.MIN {
-                                    top = y
-                                    top_above = above + 1
-                                    top_water = water
-                                }
-                                above += 16
-                                last_solid = usize(usp.add(s_idx).read())
-                                y -= 16
-                                idx = idx.wrapping_sub(4096usize)
-                                continue
-                            }
-                            if uk == 1u8 {
-                                if top != i32.MIN {
-                                    col.add(top, y + 1, top_above, top_water)
-                                    top = i32.MIN
-                                }
-                                above = 0
-                                water = i32.MIN
-                                y -= 16
-                                idx = idx.wrapping_sub(4096usize)
-                                continue
-                            }
-                            if uk == 3u8 {
-                                if top != i32.MIN {
-                                    col.add(top, y + 1, top_above, top_water)
-                                    top = i32.MIN
-                                }
-                                if water == i32.MIN {
-                                    water = y + 1
-                                }
-                                y -= 16
-                                idx = idx.wrapping_sub(4096usize)
-                                continue
-                            }
-                        }
                         let st = usize(sp.add(idx).read())
                         if st == last_solid {
                             if top == i32.MIN {
