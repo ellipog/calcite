@@ -1,0 +1,445 @@
+/// Unit tests for CAL-1485 (Round 38 normal-play parity gaps in `animals` #1-#4 and `villagers` #1):
+///  1. `animals` #1 (`D2243` regression): `Bat.customServerAiStep` (`Bat.java:135`) passes `pos`,
+///     not `above`, to `getBlockState(above).isRedstoneConductor(level, pos)`, so opening a shulker
+///     box directly above a resting bat keeps the bat asleep (while breaking it wakes the bat).
+///  2. `animals` #2: Frog `TryFindLand` and `TryFindLandNearLiquid` evaluate `getCollisionShape`
+///     with entity `CollisionContext` (`MovementStates.collision_empty_for` with `body.mover()`),
+///     respecting frog `y` on `scaffolding`, `fallDistance > 2.5` on `powder_snow`, and live
+///     `moving_piston` shapes.
+///  3. `animals` #3: Creaking `looked_at_by` (`Creaking.java:471` -> `LivingEntity.isLookingAtMe`)
+///     passes player `isDescending()` (`p.discrete`) into `Mover`, so a sneaking player looking down
+///     through `scaffolding` sees and activates/freezes the Creaking.
+///  4. `animals` #4: Copper Golem `transport_sees_side` (`TransportItemsBetweenContainers.java:482`)
+///     uses `self.living.body.mover()` (preserving `fall_distance`), so `powder_snow` blocks chest
+///     line-of-sight when `fallDistance > 2.5` and marks the chest unreachable.
+///  5. `villagers` #1: `Mob.can_stand_on` (shared by `InsideBrownianWalk` and `DrownedGoToBeachGoal`
+///     `beach_at`) evaluates live `UP`-face fullness via `CollisionContext.of(body)`: open sideways
+///     `ShulkerBoxBlock` returns `false`, open `up`/`down` `ShulkerBoxBlock` returns `true`, live
+///     full-top `moving_piston` returns `true`, and `powder_snow` under leather-booted /
+///     `#powder_snow_walkable_mobs` above it (`fall <= 2.5`) returns `true`.
+module test.cal_1485
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClose, ServerboundMovePlayerPosRot, ServerboundPlayerInput, ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.block_level.{MovingPiston}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{CollisionBlocks}
+import world.movement.{MovementStates, Mover}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import worldgen.facts.{EAST, Facts}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn use_block(rig: mut Rig, c: usize, x: i32, y: i32, z: i32, dir: i32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: dir, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play))
+}
+
+fn close_container(rig: mut Rig, c: usize, cid: i32) {
+    rig.send(c, packet(ServerboundContainerClose { container_id: cid }, State.Play))
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+struct MockBlocks {
+    states: Map<(i32, i32, i32), u32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+}
+
+impl CollisionBlocks for MockBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(self.states.get((x, y, z)) ?? AIR_STATE)
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_bat_resting_open_shulker(v, rsa)
+    fix2_frog_collision_context(v, rsa)
+    fix3_creaking_gaze_descending_scaffolding(v, rsa)
+    fix4_copper_golem_chest_sight_fall_distance(v, rsa)
+    fix5_can_stand_on_live_dynamic_top_faces(v, rsa)
+    println("ok")
+}
+
+// Fix 1 (`animals` #1): Opening a shulker box directly above a resting bat from 4.25 blocks away
+// (outside BAT_RESTING_TARGETING range 4.0) keeps the bat asleep, matching `Bat.java:135`.
+fn fix1_bat_resting_open_shulker(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1485-fix1"), String("BatWatch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival BatWatch"))
+    rig.console(String("setblock 0 -58 0 minecraft:shulker_box[facing=east]"))
+    rig.console(String("tp BatWatch 4.65 -59 0.5 90 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("summon minecraft:bat 0.5 -59.0 0.5 \{BatFlags:1b,Tags:[\"bat1485\"]\}"))
+    rig.tick()
+    let before = answer(mut rig, String("data get entity @e[tag=bat1485,limit=1] BatFlags"))
+    assert(before.contains("1b"), "Fix 1: bat must start resting: {before}")
+
+    // Open the shulker box above the bat from 4.25 blocks away (within block reach 4.5, outside bat wake range 4.0).
+    use_block(mut rig, a, 0, -58, 0, 5, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let while_open = answer(mut rig, String("data get entity @e[tag=bat1485,limit=1] BatFlags"))
+    assert(while_open.contains("1b"), "Fix 1: resting bat must stay asleep under open shulker box: {while_open}")
+
+    close_container(mut rig, a, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Breaking the shulker box removes the redstone conductor and immediately wakes the bat.
+    rig.console(String("setblock 0 -58 0 minecraft:air"))
+    rig.tick()
+    let after_break = answer(mut rig, String("data get entity @e[tag=bat1485,limit=1] BatFlags"))
+    assert(after_break.contains("0b"), "Fix 1: bat must wake when block above becomes air: {after_break}")
+    stopped(mut rig)
+}
+
+// Fix 2 (`animals` #2): `MovementStates.collision_empty_for` + Frog `TryFindLand` and
+// `TryFindLandNearLiquid` entity `CollisionContext`.
+fn fix2_frog_collision_context(v: Vanilla, rsa: RsaKey) {
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let scaf_block = f.named_block(String("scaffolding"))!
+    let scaf_stable = f.with_bool(f.with_int(f.default_state(scaf_block), String("distance"), 0)!, String("bottom"), false)!
+    let scaf_unstable = f.with_bool(f.with_int(f.default_state(scaf_block), String("distance"), 1)!, String("bottom"), true)!
+    let powder_snow = f.default_state(f.named_block(String("powder_snow"))!)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let mp = f.default_state(f.ids.moving_piston)
+
+    var mb = MockBlocks { states: Map<(i32, i32, i32), u32>(), moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>() }
+    let pieces = moving_pieces(f, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.5f32 }, -1)!
+    mb.moving.insert((0, 64, 0), pieces)
+
+    // Direct checks on `collision_empty_for`:
+    assert(m.collision_empty_for(f, mb, scaf_stable, 0, 64, 0, Mover { y: 64.0, fall: 0.0 }), "Fix 2: scaffolding at same Y must be empty")
+    assert(not m.collision_empty_for(f, mb, scaf_stable, 0, 64, 0, Mover { y: 65.0, fall: 0.0 }), "Fix 2: scaffolding below feet must be non-empty")
+    assert(m.collision_empty_for(f, mb, scaf_stable, 0, 64, 0, Mover { y: 65.0, fall: 0.0, descending: true }), "Fix 2: scaffolding while descending must be empty")
+    assert(m.collision_empty_for(f, mb, scaf_unstable, 0, 64, 0, Mover { y: 63.5, fall: 0.0 }), "Fix 2: unstable scaffolding above feet must be empty")
+    assert(not m.collision_empty_for(f, mb, scaf_unstable, 0, 64, 0, Mover { y: 64.1, fall: 0.0 }), "Fix 2: unstable scaffolding bottom slab must be non-empty when y > pos.y")
+    assert(m.collision_empty_for(f, mb, powder_snow, 0, 64, 0, Mover { y: 64.0, fall: 0.0 }), "Fix 2: powder_snow with fall=0 must be empty")
+    assert(not m.collision_empty_for(f, mb, powder_snow, 0, 64, 0, Mover { y: 64.0, fall: 3.0 }), "Fix 2: powder_snow with fall>2.5 must be non-empty")
+    assert(not m.collision_empty_for(f, mb, powder_snow, 0, 64, 0, Mover { y: 65.0, fall: 0.0, walks_on_snow: true }), "Fix 2: powder_snow under snow-walker above it must be non-empty")
+    assert(not m.collision_empty_for(f, mb, mp, 0, 64, 0, Mover { y: 64.0, fall: 0.0 }), "Fix 2: live moving_piston with stone piece must be non-empty")
+    assert(m.collision_empty_for(f, mb, mp, 1, 64, 0, Mover { y: 64.0, fall: 0.0 }), "Fix 2: empty moving_piston must be empty")
+
+    // End-to-end Frog `TryFindLand`: frog in 1x1 water surrounded by glass walls except (1, -59, 0)
+    // holding scaffolding[distance=0,bottom=false] on stone (1, -60, 0). With entity context, frog
+    // treats scaffolding at same Y as collision-empty and walks onto it!
+    let (made, a) = one_player(v, rsa, String("cal1485-fix2"), String("FrogWatch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative FrogWatch"))
+    rig.console(String("tp FrogWatch 0.5 -55 5.5 180 30"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Build an elevated stone basin so only (1, -59, 0) is a valid land target for TryFindLand.
+    rig.console(String("fill -2 -60 -2 3 -58 2 minecraft:stone"))
+    rig.console(String("setblock 0 -59 0 minecraft:water"))
+    rig.console(String("setblock 0 -58 0 minecraft:air"))
+    rig.console(String("setblock 1 -59 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 1 -58 0 minecraft:air"))
+    rig.console(String("summon minecraft:frog 0.5 -59.0 0.5 \{Tags:[\"fr1485a\"]\}"))
+    for _ in 0..80 {
+        rig.tick()
+    }
+    let reached_scaf = answer(mut rig, String("execute if entity @e[tag=fr1485a,x=0.8,y=-60,z=-0.5,dx=1.5,dy=3,dz=2]"))
+    assert(reached_scaf.contains("Test passed"), "Fix 2: swimming frog must target and walk onto scaffolding at same Y: {reached_scaf}")
+
+    // End-to-end Frog `TryFindLandNearLiquid`: frog standing on stone at (10, -59, 0) surrounded
+    // by stone walls; only candidate beside water (12, -60, 0) is (11, -59, 0) above scaffolding at
+    // (11, -60, 0). Vanilla checks `belowState.getCollisionShape(level, pos=(11,-59,0), context)`
+    // which is empty for a frog at y=-59.0, so the frog must NOT target (11, -59, 0).
+    rig.console(String("fill 8 -60 -2 14 -58 2 minecraft:stone"))
+    rig.console(String("setblock 10 -59 0 minecraft:air"))
+    rig.console(String("setblock 10 -58 0 minecraft:air"))
+    rig.console(String("setblock 11 -60 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 11 -59 0 minecraft:air"))
+    rig.console(String("setblock 11 -58 0 minecraft:air"))
+    rig.console(String("setblock 12 -60 0 minecraft:water"))
+    rig.console(String("setblock 12 -59 0 minecraft:air"))
+    rig.console(String("setblock 12 -58 0 minecraft:air"))
+    rig.console(String("summon minecraft:frog 10.5 -59.0 0.5 \{Tags:[\"fr1485b\"]\}"))
+    for _ in 0..50 {
+        rig.tick()
+    }
+    let stayed = answer(mut rig, String("execute if entity @e[tag=fr1485b,x=10.0,y=-59.5,z=0.0,dx=0.99,dy=1.0,dz=0.99]"))
+    assert(stayed.contains("Test passed"), "Fix 2: frog must not target block over scaffolding in TryFindLandNearLiquid: {stayed}")
+    stopped(mut rig)
+}
+
+// Fix 3 (`animals` #3): Sneaking (`isDescending() == true`) player looking down through
+// `scaffolding` activates/freezes a Creaking below, matching `Creaking.java:471`.
+fn fix3_creaking_gaze_descending_scaffolding(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1485-fix3"), String("Sneaker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Sneaker"))
+    rig.console(String("setblock 0 -57 0 minecraft:stone"))
+    rig.console(String("fill 1 -60 0 1 -57 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    // Keep the Creaking in place at (2.5, -60.0, 0.5) while player is standing (not sneaking).
+    rig.console(String("fill 3 -60 -1 3 -58 1 minecraft:stone"))
+    rig.console(String("fill 2 -60 -1 2 -58 -1 minecraft:stone"))
+    rig.console(String("fill 2 -60 1 2 -58 1 minecraft:stone"))
+    rig.console(String("tp Sneaker 0.5 -56.0 0.5 -90 58"))
+    rig.accept_pending(a)
+    rig.tick()
+    // Sync client rotation cleanly onto the server.
+    rig.send(a, packet(ServerboundMovePlayerPosRot { x: 0.5, y: -56.0, z: 0.5, y_rot: -90.0f32, x_rot: 58.0f32, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Summon silent Creaking below and east so only activation sound (`entity.creaking.activate`,
+    // which uses `makeSound` -> still checks `!isSilent()`, so keep Silent:0b and check
+    // `entity_action` via a sculk sensor + `sound` packet!).
+    rig.console(String("setblock 2 -60 3 minecraft:sculk_sensor"))
+    rig.console(String("summon minecraft:creaking 2.5 -60.0 0.5 \{Tags:[\"cr1485\"]\}"))
+    for _ in 0..45 {
+        rig.tick()
+    }
+    let sensor_standing = answer(mut rig, String("execute if block 2 -60 3 minecraft:sculk_sensor[sculk_sensor_phase=inactive]"))
+    assert(sensor_standing.contains("Test passed"), "Fix 3: standing (non-sneaking) player must NOT activate Creaking through scaffolding: {sensor_standing}")
+
+    // Now press sneak (`flags = 32` -> `isDescending() == true`): scaffolding visual shape becomes
+    // empty, Creaking immediately activates (`entity.creaking.activate` sound + `ENTITY_ACTION`).
+    rig.clients[a].listening = true
+    rig.clients[a].heard.clear()
+    rig.send(a, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sounds_sneaking = count_heard(rig.clients[a].heard, "sound")
+    assert(sounds_sneaking > 0, "Fix 3: sneaking player must see through scaffolding and activate Creaking (heard: {rig.clients[a].heard.join(" ")})")
+    stopped(mut rig)
+}
+
+// Fix 4 (`animals` #4): Copper Golem `transport_sees_side` respects `fall_distance > 2.5` on
+// `powder_snow`, matching `TransportItemsBetweenContainers.java:482`.
+fn fix4_copper_golem_chest_sight_fall_distance(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1485-fix4"), String("GolemWatch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative GolemWatch"))
+    rig.console(String("tp GolemWatch 0.5 -55 5.5 180 30"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place copper_chest at (1, -59, 0) (surrounded horizontally by stone so only the EAST face
+    // ray through powder_snow at (1, -58, 0) hits the chest from path end (0, -58, 0)).
+    // Golem drops 3 blocks from (-2, -56, 0) stone (y=-55.0) onto (-1, -59, 0) stone (y=-58.0),
+    // well outside chest reach (x_min=0.5625) so it stays `TRANSPORT_TRAVELLING` through the
+    // entire 3.0-block fall and crosses fallDistance > 2.5 at y=-57.69 > -58.0; on that tick
+    // `transport_sees_side` from path end (0, -58, 0) hits powder_snow's `FALLING_COLLISION_SHAPE`
+    // and marks (1, -59, 0) unreachable, then switches to the reachable chest at (-7, -58, 0)!
+    rig.console(String("fill -7 -59 0 0 -59 0 minecraft:stone"))
+    rig.console(String("fill -3 -56 -1 -3 -54 1 minecraft:stone"))
+    rig.console(String("fill -2 -56 -1 0 -54 -1 minecraft:stone"))
+    rig.console(String("fill -2 -56 1 0 -54 1 minecraft:stone"))
+    rig.console(String("fill -2 -60 0 2 -60 0 minecraft:stone"))
+    rig.console(String("setblock 2 -59 0 minecraft:stone"))
+    rig.console(String("setblock 1 -59 -1 minecraft:stone"))
+    rig.console(String("setblock 1 -59 1 minecraft:stone"))
+    rig.console(String("setblock 1 -59 0 minecraft:copper_chest\{Items:[\{Slot:0b,id:\"minecraft:stick\",count:1\}]\}"))
+    rig.console(String("setblock -7 -58 0 minecraft:copper_chest\{Items:[\{Slot:0b,id:\"minecraft:stick\",count:1\}]\}"))
+    rig.console(String("setblock 1 -58 0 minecraft:powder_snow"))
+    rig.console(String("setblock -2 -56 0 minecraft:stone"))
+    rig.console(String("setblock -2 -54 0 minecraft:oak_fence"))
+    rig.console(String("setblock -1 -55 0 minecraft:stone"))
+
+    // Case A: Hold Copper Golem leashed on (-2, -56, 0) stone (y=-55.0) for 105 ticks so its
+    // initial 60..99 tick cooldown expires. Then release: while on ground it computes a path
+    // ending at (0, -58, 0), walks off into (-1, -55..-58, 0) (outside chest reach -> stays
+    // `TRANSPORT_TRAVELLING`), and crosses fallDistance > 2.5 before landing on (-1, -59, 0); on
+    // that tick `transport_sees_side` from (0, -58, 0) hits `powder_snow` and marks `(1, -59, 0)`
+    // unreachable!
+    rig.console(String("summon minecraft:copper_golem -1.5 -55.0 0.5 \{leash:[I;-2,-54,0],Tags:[\"cg1485_fall\"]\}"))
+    for _ in 0..105 {
+        rig.tick()
+    }
+    rig.console(String("kill @e[type=minecraft:leash_knot]"))
+    rig.console(String("setblock -2 -54 0 minecraft:air"))
+    rig.console(String("setblock -1 -55 0 minecraft:air"))
+    for _ in 0..30 {
+        rig.tick()
+    }
+    let unreach_fall = answer(mut rig, String("data get entity @e[tag=cg1485_fall,limit=1] Brain.memories.\"minecraft:unreachable_transport_block_positions\""))
+    assert(unreach_fall.contains("pos: [I; 1, -59, 0]"), "Fix 4: falling Copper Golem (fall>2.5) must mark chest behind powder_snow unreachable: {unreach_fall}")
+    rig.console(String("kill @e[tag=cg1485_fall]"))
+    rig.tick()
+
+    // Case B: Identical Copper Golem standing at (0.5, -58.0, 0.5) (fallDistance == 0) sees
+    // through powder_snow and does NOT mark (1, -59, 0) unreachable!
+    rig.console(String("setblock 0 -56 0 minecraft:oak_fence"))
+    rig.console(String("summon minecraft:copper_golem 0.5 -58.0 0.5 \{leash:[I;0,-56,0],Tags:[\"cg1485_ok\"]\}"))
+    for _ in 0..105 {
+        rig.tick()
+    }
+    rig.console(String("kill @e[type=minecraft:leash_knot]"))
+    rig.console(String("setblock 0 -56 0 minecraft:air"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    let unreach_ok = answer(mut rig, String("data get entity @e[tag=cg1485_ok,limit=1] Brain.memories.\"minecraft:unreachable_transport_block_positions\""))
+    assert(not unreach_ok.contains("pos: [I; 1, -59, 0]"), "Fix 4: non-falling Copper Golem must see chest through powder_snow: {unreach_ok}")
+    stopped(mut rig)
+}
+
+// Fix 5 (`villagers` #1): `Mob.can_stand_on` live dynamic top faces for `InsideBrownianWalk` and
+// `DrownedGoToBeachGoal`: open sideways shulker box (`false`), open up shulker box (`true`),
+// live full-top `moving_piston` (`true`), and `powder_snow` under leather-booted villager (`true`).
+fn fix5_can_stand_on_live_dynamic_top_faces(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1485-fix5"), String("StandWatch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("time set 14000"))
+    rig.console(String("gamemode survival StandWatch"))
+    rig.console(String("tp StandWatch 0.5 -59 3.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Helper room: 3x3 anvil floor at y=-60 (top=1.0 so villager stands at y=-59.0, yet
+    // COLLISION_TOP_FULL==false so anvils are never standable), solid roof at y=-56 (outside 3x3x3
+    // y=-60..-58 so roof isn't a candidate, while blocking sky light everywhere inside).
+    rig.console(String("fill -1 -60 -1 1 -60 1 minecraft:anvil"))
+    rig.console(String("fill -2 -56 -2 2 -56 2 minecraft:stone"))
+
+    // Case 5a: Open sideways shulker_box[facing=east] at (1, -60, 0) -> NOT standable!
+    rig.console(String("setblock 1 -60 0 minecraft:shulker_box[facing=east]"))
+    use_block(mut rig, a, 1, -60, 0, 1, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:villager 0.5 -59.0 0.5 \{Tags:[\"vil1485a\"]\}"))
+    for _ in 0..30 {
+        rig.tick()
+    }
+    let stayed_side = answer(mut rig, String("execute if entity @e[tag=vil1485a,x=0.1,y=-59.5,z=0.1,dx=0.8,dy=1.0,dz=0.8]"))
+    assert(stayed_side.contains("Test passed"), "Fix 5a: villager must NOT walk onto open sideways shulker box: {stayed_side}")
+    close_container(mut rig, a, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.console(String("kill @e[tag=vil1485a]"))
+    rig.tick()
+
+    // Case 5b: Open upward shulker_box[facing=up] at (1, -60, 0) -> IS standable (Vanilla
+    // `VoxelShape.calculateFace(UP)` slices [0..1.5] at 0.9999999 -> `Shapes.block()`)!
+    rig.console(String("setblock 1 -60 0 minecraft:shulker_box[facing=up]"))
+    use_block(mut rig, a, 1, -60, 0, 1, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:villager 0.5 -59.0 0.5 \{Tags:[\"vil1485b\"]\}"))
+    for _ in 0..35 {
+        rig.tick()
+    }
+    let moved_up = answer(mut rig, String("execute if entity @e[tag=vil1485b,x=0.8,y=-59.5,z=0.0,dx=1.2,dy=2.0,dz=1.0]"))
+    assert(moved_up.contains("Test passed"), "Fix 5b: villager must stand/walk onto open upward shulker box: {moved_up}")
+    close_container(mut rig, a, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.console(String("kill @e[tag=vil1485b]"))
+    rig.tick()
+
+    // Case 5c: `powder_snow` at (1, -60, 0): barefoot villager stays put, leather-booted villager walks onto it!
+    rig.console(String("setblock 1 -60 0 minecraft:powder_snow"))
+    rig.console(String("summon minecraft:villager 0.5 -59.0 0.5 \{Tags:[\"vil1485c_bare\"]\}"))
+    for _ in 0..30 {
+        rig.tick()
+    }
+    let bare_stayed = answer(mut rig, String("execute if entity @e[tag=vil1485c_bare,x=0.1,y=-59.5,z=0.1,dx=0.8,dy=1.0,dz=0.8]"))
+    assert(bare_stayed.contains("Test passed"), "Fix 5c: barefoot villager must NOT walk onto powder_snow: {bare_stayed}")
+    rig.console(String("kill @e[tag=vil1485c_bare]"))
+    rig.tick()
+
+    rig.console(String("summon minecraft:villager 0.5 -59.0 0.5 \{equipment:\{feet:\{id:\"minecraft:leather_boots\",count:1\}\},Tags:[\"vil1485c_boots\"]\}"))
+    for _ in 0..35 {
+        rig.tick()
+    }
+    let boots_moved = answer(mut rig, String("execute if entity @e[tag=vil1485c_boots,x=0.8,y=-59.5,z=0.0,dx=1.2,dy=1.5,dz=1.0]"))
+    assert(boots_moved.contains("Test passed"), "Fix 5c: leather-booted villager must walk onto powder_snow: {boots_moved}")
+    rig.console(String("kill @e[tag=vil1485c_boots]"))
+    rig.tick()
+
+    // Case 5d: Live full-top `moving_piston` at (1, -60, 0): extend `piston[facing=down]` into air
+    // at (1, -61, 0), then unpower it so (1, -60, 0) becomes a retracting DOWN `moving_piston`
+    // (full UP back face, with open air above at (1, -59, 0)) on the villager's very first tick!
+    rig.console(String("setblock 1 -61 0 minecraft:air"))
+    rig.console(String("setblock 1 -60 0 minecraft:piston[facing=down]"))
+    rig.console(String("setblock 2 -60 0 minecraft:redstone_block"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    rig.console(String("setblock 2 -60 0 minecraft:air"))
+    rig.console(String("summon minecraft:villager 0.5 -59.0 0.5 \{Tags:[\"vil1485d\"]\}"))
+    rig.tick()
+    let is_mp = answer(mut rig, String("execute if block 1 -60 0 minecraft:moving_piston"))
+    assert(is_mp.contains("Test passed"), "Fix 5d: (1, -60, 0) must be live moving_piston on tick 1: {is_mp}")
+    for _ in 0..35 {
+        rig.tick()
+    }
+    let moved_piston = answer(mut rig, String("execute if entity @e[tag=vil1485d,x=0.8,y=-59.5,z=0.0,dx=1.2,dy=1.5,dz=1.0]"))
+    assert(moved_piston.contains("Test passed"), "Fix 5d: villager must walk onto live full-top moving_piston: {moved_piston}")
+    rig.console(String("kill @e[tag=vil1485d]"))
+    rig.tick()
+
+    // Case 5e: `DrownedGoToBeachGoal` (`beach_at`) on `powder_snow` with leather boots vs barefoot!
+    rig.console(String("fill 18 -60 -2 24 -60 2 minecraft:anvil"))
+    rig.console(String("fill 18 -59 -2 24 -58 2 minecraft:air"))
+    rig.console(String("setblock 20 -59 0 minecraft:water"))
+    rig.console(String("setblock 21 -60 0 minecraft:powder_snow"))
+    // Summon barefoot drowned in water at (20.5, -59.0, 0.5): cannot stand on powder_snow.
+    rig.console(String("summon minecraft:drowned 20.5 -59.0 0.5 \{Tags:[\"dr1485_bare\"]\}"))
+    for _ in 0..30 {
+        rig.tick()
+    }
+    let dr_bare = answer(mut rig, String("execute if entity @e[tag=dr1485_bare,x=20.0,y=-60.0,z=-0.5,dx=0.95,dy=2.0,dz=2.0]"))
+    assert(dr_bare.contains("Test passed"), "Fix 5e: barefoot drowned must not beach onto powder_snow: {dr_bare}")
+    rig.console(String("kill @e[tag=dr1485_bare]"))
+    rig.tick()
+
+    // Summon leather-booted drowned in water at (20.5, -59.0, 0.5): CAN stand on powder_snow!
+    rig.console(String("summon minecraft:drowned 20.5 -59.0 0.5 \{equipment:\{feet:\{id:\"minecraft:leather_boots\",count:1\}\},Tags:[\"dr1485_boots\"]\}"))
+    for _ in 0..40 {
+        rig.tick()
+    }
+    let dr_boots = answer(mut rig, String("execute if entity @e[tag=dr1485_boots,x=20.8,y=-60.0,z=-0.5,dx=1.5,dy=2.0,dz=2.0]"))
+    assert(dr_boots.contains("Test passed"), "Fix 5e: leather-booted drowned must beach onto powder_snow: {dr_boots}")
+    stopped(mut rig)
+}

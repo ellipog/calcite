@@ -1,0 +1,67 @@
+---
+title: 設定
+description: バニラ互換の server.properties、Calcite 独自設定の calcite.properties、サーバーアイコン、および参加許可リストについて説明します。
+---
+
+# 設定
+
+Calcite サーバーのフォルダ構成はバニラサーバーと同じであり、バニラのファイルをそのままバニラと同様に読み込むため、既存のサーバーフォルダを変更せずに移行できます。Calcite 独自の設定は専用の `calcite.properties` に記述します。
+
+## server.properties {#serverproperties}
+
+バニラのファイルであり、バニラと同じ仕様で読み込みます。UTF-8（UTF-8 でない場合は ISO-8859-1）で、エスケープ・行継続・コメントは Java のルールに従います。記述がない項目やパースできない項目はデフォルト値が使われます。
+
+サーバー起動時にバニラと同様にファイルを書き戻すため、新規サーバーにはバニラの全設定がデフォルト値で書かれたファイルが生成されます（改行コードを除きバニラの jar が出力するものとバイト単位で同一です）。バニラが読み込まないキーはそのまま保持されます。
+
+現在 Calcite が読み込む設定は以下のとおりです。
+
+| 設定 | 内容 |
+| --- | --- |
+| `server-ip`, `server-port` | 待ち受けアドレスとポート。デフォルトは 25565 |
+| `online-mode` | Mojang でプレイヤーのアカウントを検証します。デフォルトは有効 |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | サーバーリストに表示される情報 |
+| `white-list` | `whitelist.json` に載っているプレイヤーと OP のみ参加を許可します。デフォルトは有効 |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | ワールドのフォルダ名と、新規ワールド生成時の設定 |
+| `gamemode`, `difficulty`, `hardcore` | `creative` などの名前、またはバニラの数値 |
+| `view-distance`, `simulation-distance` | プレイヤーの描画距離とワールドのシミュレーション距離（チャンク単位） |
+| `network-compression-threshold`, `rate-limit` | 指定サイズを超えるパケットを圧縮します。1 秒あたりのパケット数が `rate-limit` を超えたプレイヤーはキックされます |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | 署名付きチャット、プロキシ検出、サーバー転送（バニラと同様） |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | プレイヤーが連続送信できるチャットとコマンドのバースト量 |
+| `log-ips` | `false` にするとすべての IP アドレスが `IP hidden` と記録されます |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | プレイヤーに提示するリソースパックの設定 |
+| `enable-code-of-conduct` | `codeofconduct/` 内の `.txt` ファイルを各プレイヤーの言語で表示し、参加前の同意を求めます |
+| `bug-report-link` | ゲームのポーズ画面に表示されるバグ報告用リンク |
+| `region-file-compression`, `sync-chunk-writes` | リージョンファイルの書き込み方法 |
+| `entity-broadcast-range-percentage` | プレイヤーにエンティティが表示される距離（種別ごとの既定範囲に対する割合） |
+| `max-tick-time` | 1 ティックの遅延がこのミリ秒数を超えるとサーバーを停止し、`crash-reports/` にクラッシュレポートを書き出します。`-1` で無効 |
+
+残りの設定もバニラと同様に書き戻され、対象機能が Calcite に実装され次第有効になります。
+
+## calcite.properties {#calciteproperties}
+
+Calcite 独自の設定ファイルです。形式と読み込み規則は `server.properties` と同じです。ファイルが存在しない場合、各設定をデフォルト値と説明コメント付きで自動生成します。
+
+<!-- calcite.properties -->
+
+シークレットなしでフォワーディングを有効にするなど、起動を続行できない設定がある場合は `Failed to start the minecraft server: ...` とログに出力して停止します。
+
+## サーバーアイコン {#the-server-icon}
+
+`server.properties` と同じ場所にある `server-icon.png` がサーバーリストのアイコンになります。バニラと同様に 64 × 64 の PNG である必要があります。
+
+## 参加できるプレイヤー {#who-may-join}
+
+Calcite はバニラと同じ形式で以下のリストを起動時に読み込み、ファイルがなければ空のファイルを生成します。
+
+| ファイル | 内容 |
+| --- | --- |
+| `whitelist.json` | `white-list=true` のときに参加を許可するプレイヤー（UUID と名前） |
+| `ops.json` | OP のリスト（`level` と満員時でも参加できるかを示す `bypassesPlayerLimit`） |
+| `banned-players.json` | BAN されたプレイヤー（理由と、期限がある場合はその日時） |
+| `banned-ips.json` | BAN された IP アドレス |
+
+プレイヤーへの通知メッセージはバニラと同じです（BAN されている旨・理由・期限、ホワイトリストにない旨、満員である旨）。`ban`、`pardon`、`whitelist`、`op`、`deop` コマンドはバニラと同様にリストを更新して保存します。手動で編集したリストは次回起動時に再読み込みされます（ホワイトリストは `whitelist reload` でも再読み込みできます）。
+
+## ログイン試行の制限 {#tries-to-log-in}
+
+バニラでは同じ IP アドレスから何度でも連続してログインを試行できます。公開サーバーでは `calcite.properties` に `login-throttle=4000` のように設定すると、前回試行から 4 秒未満の同一アドレスからのログインを拒否し、少し待つようプレイヤーに伝えます。

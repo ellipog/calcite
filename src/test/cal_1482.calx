@@ -1,0 +1,396 @@
+/// Unit tests for CAL-1482 (Round 38 normal-play fixes across vehicles-leads #1 and movement #1-#2):
+/// 1. Below-world minecart gravity/movement before `MinecartTNT` `fuse == 0` (`vehicles-leads` #1):
+///    `Minecart.tick` does not return early on `y < min_y - 64` before `applyGravity()` and
+///    `come_off_track` (`move_by` + `0.95` air drag), matching Vanilla `AbstractMinecart.tick` ->
+///    `behavior.tick()` before `MinecartTNT.tick` runs `fuse == 0`, while preserving pre-move
+///    dismount/spill coordinates and causing no spurious side effects for non-TNT carts.
+/// 2. Live `any_boats` / `collider_ids` cache after `Entities.put_new` (`movement` #1):
+///    Inserting a `Boat`, `Shulker`, or `HappyGhast` via `put_new` immediately updates
+///    `collider_ids` and `any_boats` (and `remove` cleans up `collider_ids`), so mid-tick spawned
+///    or loaded colliders participate in `teleport_colliders`, `mob_boat_boxes`, `boat_boxes_near`,
+///    and `pushed_others` before the next `begin_tick`.
+/// 3. `Entities.pushed_others` search radius includes `f64(b.step)` (`movement` #2):
+///    Piston-pushed Camels (`step = 1.5`) and shulker-box-lid-pushed Striders (`step = 1.0`) see
+///    entity colliders between `b.max_y + reach` and `b.max_y + b.step` and cannot step up into
+///    or through a Boat, Shulker, or Happy Ghast.
+module test.cal_1482
+
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundContainerClose, ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{CollisionBlocks}
+import world.damage.{DamageTypes}
+import world.entities.{Entities}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts}
+import world.minecart.{Minecart}
+import world.mob.{HAPPY_GHAST, Mob, SHULKER, ZOMBIE}
+import world.movement.{MovementStates}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    below_world_minecart_gravity_move_and_tnt_blast(v, rsa)
+    put_new_updates_collider_cache_live(v)
+    pushed_others_includes_step_height(v, rsa)
+    println("ok")
+}
+
+struct EmptyBlocks {}
+
+impl CollisionBlocks for EmptyBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, y, z)
+        return some(AIR_STATE)
+    }
+}
+
+impl Rain for EmptyBlocks {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+impl Gateways for EmptyBlocks {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = (x, y, z)
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn parse_pos_from_reply(reply: String) -> (f64, f64, f64) {
+    // Format: "... has the following entity data: [X.Xd, Y.Yd, Z.Zd]"
+    let lb = reply.find("[") ?? panic("no '[' in reply: {reply}")
+    let rb = reply.find("]") ?? panic("no ']' in reply: {reply}")
+    let inner = reply[lb + 1..rb]
+    let parts = inner.split(",")
+    assert(parts.len() == 3, "expected 3 coords in: {reply}")
+    var vals = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") {
+            s = s[..s.len() - 1]
+        }
+        let n = f64.parse(s) ?? panic("bad float {s} in {reply}")
+        vals.push(n)
+    }
+    return (vals[0], vals[1], vals[2])
+}
+
+// Fix 1 (vehicles-leads #1): Below-world `Minecart.tick` applies gravity and `come_off_track`
+// (`move_by` + `0.95` air drag) before `MinecartTNT` `fuse == 0` explodes, preserves pre-move
+// spill/dismount positions, and emits no spurious effects for non-TNT carts.
+fn below_world_minecart_gravity_move_and_tnt_blast(v: Vanilla, rsa: RsaKey) {
+    let f = facts_from_registries(v.registries.value)
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    let dt = DamageTypes.vanilla()
+    let empty = EmptyBlocks {}
+
+    // 1a. Primed TNT minecart (`fuse == 0`) below `min_y - 64` (old behavior):
+    // applies -0.04 gravity, moves by (0.3, -1.04, 0.2), scales velocity by 0.95f32, and explodes
+    // at post-move (2.8, -131.04, 0.7) using post-drag horizontal speed.
+    var tnt = Minecart.placed(1, 42, 2.5, -130.0, 0.5, String("minecraft:tnt_minecart"))
+    tnt.fuse = 0
+    tnt.body.vx = 0.3
+    tnt.body.vy = -1.0
+    tnt.body.vz = 0.2
+    tnt.body.on_ground = false
+    var sounds1 = List<EntitySound>()
+    _ = tnt.tick(f, ms, bf, dt, empty, -64, none, true, mut sounds1)
+    assert(tnt.body.removed, "below-world TNT cart must be marked removed")
+    assert((tnt.body.x - 2.8).abs() < 1.0e-12, "expected x=2.8, got {tnt.body.x}")
+    assert((tnt.body.y - (-131.04)).abs() < 1.0e-12, "expected y=-131.04, got {tnt.body.y}")
+    assert((tnt.body.z - 0.7).abs() < 1.0e-12, "expected z=0.7, got {tnt.body.z}")
+    let drag = f64(0.95f32)
+    assert((tnt.body.vx - 0.3 * drag).abs() < 1.0e-12, "expected dragged vx, got {tnt.body.vx}")
+    assert((tnt.body.vy - (-1.04) * drag).abs() < 1.0e-12, "expected dragged vy, got {tnt.body.vy}")
+    assert((tnt.body.vz - 0.2 * drag).abs() < 1.0e-12, "expected dragged vz, got {tnt.body.vz}")
+    if let (rx, ry, rz, _, _) = tnt.removed_pos {
+        assert((rx - 2.5).abs() < 1.0e-12 and (ry - (-130.0)).abs() < 1.0e-12 and (rz - 0.5).abs() < 1.0e-12, "removed_pos must capture pre-move position")
+    } else {
+        panic("removed_pos must be set on below-world discard")
+    }
+    // Predict exact explosion power using the cart's RNG state right before tick_end's random draw.
+    var expected_rng = tnt.body.random
+    let expected_speed = ((0.3 * drag) * (0.3 * drag) + (0.2 * drag) * (0.2 * drag)).sqrt().min(5.0)
+    let expected_power = f32.nearest(4.0 + expected_rng.next_double() * 1.5 * expected_speed)
+    tnt.tick_end(f, bf, dt, empty, false, true, mut sounds1)
+    assert(tnt.blasts.len() == 1, "expected 1 blast on fuse==0, got {tnt.blasts.len()}")
+    assert((tnt.blasts[0].x - 2.8).abs() < 1.0e-12, "blast x must be post-move 2.8, got {tnt.blasts[0].x}")
+    assert((tnt.blasts[0].y - (-131.04)).abs() < 1.0e-12, "blast y must be post-move -131.04, got {tnt.blasts[0].y}")
+    assert((tnt.blasts[0].z - 0.7).abs() < 1.0e-12, "blast z must be post-move 0.7, got {tnt.blasts[0].z}")
+    assert(tnt.blasts[0].power == expected_power, "blast power must use 0.95-dragged speed: got {tnt.blasts[0].power}, want {expected_power}")
+    assert(sounds1.is_empty(), "no spurious sounds during void TNT cart tick")
+
+    // 1b. Non-TNT plain minecart below `min_y - 64`: no spurious acts, sounds, or blasts.
+    var plain = Minecart.placed(2, 43, 2.5, -130.0, 0.5, String("minecraft:minecart"))
+    plain.body.vx = 0.2
+    plain.body.vy = -0.5
+    var sounds2 = List<EntitySound>()
+    _ = plain.tick(f, ms, bf, dt, empty, -64, none, true, mut sounds2)
+    plain.tick_end(f, bf, dt, empty, false, true, mut sounds2)
+    assert(plain.body.removed, "plain cart must be removed")
+    assert(plain.acted.is_empty(), "plain cart below world must produce no acts")
+    assert(plain.blasts.is_empty(), "plain cart below world must produce no blasts")
+    assert(sounds2.is_empty(), "plain cart below world must produce no sounds")
+
+    // 1c. Chest minecart below `min_y - 64`: spills contents ONCE at pre-move (2.5, -130.0, 0.5).
+    var chest = Minecart.placed(3, 44, 2.5, -130.0, 0.5, String("minecraft:chest_minecart"))
+    chest.items[0] = some(Tag.Int(1))
+    chest.body.vx = 0.3
+    chest.body.vy = -1.0
+    var sounds3 = List<EntitySound>()
+    _ = chest.tick(f, ms, bf, dt, empty, -64, none, true, mut sounds3)
+    chest.tick_end(f, bf, dt, empty, false, true, mut sounds3)
+    let spills = chest.take_spills()
+    assert(spills.len() == 1, "chest cart must spill exactly once, got {spills.len()}")
+    let ((sx, sy, sz), _, _, _) = spills[0]
+    assert((sx - 2.5).abs() < 1.0e-12 and (sy - (-130.0)).abs() < 1.0e-12 and (sz - 0.5).abs() < 1.0e-12, "chest cart must spill at pre-move position, got ({sx},{sy},{sz})")
+    assert(sounds3.is_empty(), "chest cart below world must produce no sounds")
+
+    // 1d. Experimental (`NewMinecartBehavior`) TNT minecart below `min_y - 64`: applies gravity
+    // (`vy -= 0.04`), but `moveAlongTrack` exits immediately (`!isAlive()`), so position stays
+    // at (2.5, -130.0, 0.5).
+    var exp_tnt = Minecart.placed(4, 45, 2.5, -130.0, 0.5, String("minecraft:tnt_minecart"))
+    exp_tnt.experimental = true
+    exp_tnt.fuse = 0
+    exp_tnt.body.vx = 0.3
+    exp_tnt.body.vy = -1.0
+    var sounds4 = List<EntitySound>()
+    _ = exp_tnt.tick(f, ms, bf, dt, empty, -64, none, true, mut sounds4)
+    exp_tnt.tick_end(f, bf, dt, empty, false, true, mut sounds4)
+    assert(exp_tnt.body.removed, "experimental TNT cart must be removed")
+    assert((exp_tnt.body.vy - (-1.04)).abs() < 1.0e-12, "experimental cart must still apply gravity")
+    assert((exp_tnt.body.x - 2.5).abs() < 1.0e-12 and (exp_tnt.body.y - (-130.0)).abs() < 1.0e-12, "experimental cart must not iterate moveAlongTrack when removed")
+    assert(exp_tnt.blasts.len() == 1 and (exp_tnt.blasts[0].y - (-130.0)).abs() < 1.0e-12, "experimental TNT cart blast must be at pre-move y")
+
+    // 1e. Full server check: void-falling ridden minecart dismounts its pig rider at pre-move x=2.5
+    // (not post-move x=2.8), and void-falling moving TNT minecart explodes after remove_entities.
+    let (made, c) = one_player(v, rsa, String("cal1482-voidcart"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("tp Watch 2.5 -90 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.console(String("summon minecraft:tnt_minecart 2.5 -130 0.5 \{fuse:0,Motion:[0.3d,-1.0d,0.0d],Tags:[\"c1482_vtnt\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h = rig.clients[c].heard.copy()
+    let rem_i = find_heard(h, "remove_entities", 0) ?? panic("missing remove_entities: {h.join(" ")}")
+    let exp_i = find_heard(h, "explode", 0) ?? panic("missing explode: {h.join(" ")}")
+    assert(rem_i < exp_i, "void discard must precede fuse==0 explode")
+
+    // Plain minecart carrying NoAI pig below world: pig dismounts at pre-move x=2.5 (not 2.8).
+    rig.console(String("summon minecraft:minecart 2.5 -130 0.5 \{Motion:[0.3d,-1.0d,0.0d],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,NoGravity:1b,Invulnerable:1b,Tags:[\"c1482_vpig\"]\}]\}"))
+    rig.tick()
+    let pig_reply = answer(mut rig, String("data get entity @e[tag=c1482_vpig,limit=1] Pos"))
+    let (px, _, _) = parse_pos_from_reply(pig_reply)
+    assert((px - 2.5).abs() < 1.0e-6, "void-discarded cart rider must dismount at pre-move x=2.5, got {px} ({pig_reply})")
+
+    stopped(mut rig)
+    println("ok 1 below-world minecart gravity/movement and TNT fuse==0 blast")
+}
+
+// Fix 2 (movement #1): `Entities.put_new` keeps `any_boats` and `collider_ids` updated
+// immediately for Boats, Shulkers, and Happy Ghasts, and `remove` cleans `collider_ids` safely.
+fn put_new_updates_collider_cache_live(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    var es = Entities.new()
+    // Start a tick with zero colliders -> `any_boats == false`, `collider_ids` empty.
+    es.begin_tick()
+    let probe = Mob.made(lf, mf, ZOMBIE, 1, 100, 1, 2.5, 0.0, 0.5)
+    assert(es.teleport_colliders(-1).is_empty(), "empty world must have no teleport_colliders")
+    assert(es.hard_boxes_about(probe).is_empty(), "empty world must have no hard_boxes_about")
+
+    // 2a. Mid-tick Boat insertion via `add_boat` (`put_new`) without another `begin_tick()`.
+    let boat = Boat.placed(200, 2, 2.5, 0.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    es.add_boat(boat)
+    assert(es.teleport_colliders(-1).len() == 1, "mid-tick boat must appear immediately in teleport_colliders")
+    assert(es.hard_boxes_about(probe).len() == 1, "mid-tick boat must enable any_boats for hard_boxes_about")
+    // Removing the boat cleans `collider_ids`.
+    es.remove(200)
+    assert(es.teleport_colliders(-1).is_empty(), "removed boat must disappear from teleport_colliders")
+
+    // 2b. Fresh tick with zero colliders, then mid-tick living Shulker insertion.
+    es.begin_tick()
+    assert(es.teleport_colliders(-1).is_empty(), "clean tick must start with no colliders")
+    let shulker = Mob.made(lf, mf, SHULKER, 2, 201, 3, 2.5, 0.0, 0.5)
+    es.add_mob(shulker)
+    assert(es.teleport_colliders(-1).len() == 1, "mid-tick shulker must appear immediately in teleport_colliders")
+    assert(es.hard_boxes_about(probe).len() == 1, "mid-tick shulker must enable any_boats for hard_boxes_about")
+    // Re-running begin_tick does not duplicate the ID.
+    es.begin_tick()
+    assert(es.teleport_colliders(-1).len() == 1, "begin_tick must not duplicate shulker collider_id")
+    es.remove(201)
+    assert(es.teleport_colliders(-1).is_empty(), "removed shulker must disappear from teleport_colliders")
+
+    // 2c. Fresh tick with zero colliders, then mid-tick solid HappyGhast insertion.
+    es.begin_tick()
+    var ghast = Mob.made(lf, mf, HAPPY_GHAST, 3, 202, 4, 2.5, 0.0, 0.5)
+    ghast.still_timeout = 10
+    es.add_mob(ghast)
+    assert(es.teleport_colliders(-1).len() == 1, "mid-tick solid happy ghast must appear immediately in teleport_colliders")
+    assert(es.hard_boxes_about(probe).len() == 1, "mid-tick solid happy ghast must enable any_boats for hard_boxes_about")
+    // Re-inserting with the same ID after removal does not duplicate.
+    es.remove(202)
+    var ghast2 = Mob.made(lf, mf, HAPPY_GHAST, 3, 202, 5, 2.5, 0.0, 0.5)
+    ghast2.still_timeout = 10
+    es.add_mob(ghast2)
+    assert(es.teleport_colliders(-1).len() == 1, "re-inserted ID must not duplicate in collider_ids")
+
+    println("ok 2 Entities.put_new updates any_boats and collider_ids immediately")
+}
+
+// Fix 3 (movement #2): `Entities.pushed_others` expands upward by `f64(b.step)` so piston-pushed
+// Camels (`step = 1.5`) and shulker-lid-pushed Striders (`step = 1.0`) collide with Boats/Shulkers
+// in `[b.max_y + reach, b.max_y + b.step]` instead of stepping up into them.
+fn pushed_others_includes_step_height(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1482-step"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 10 minecraft:air"))
+    rig.console(String("tp Watch 2.5 -58 5.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 3a. Piston pushes Camel (`step = 1.5`, `height = 2.375`, `max_y = -57.625`) east by `0.51`
+    // against a 1.5-block ledge at `x = 3` (`(3,-60,0)` stone + `(3,-59,0)` bottom slab).
+    // Overhanging oak_boat at `(3.65, -56.5, 0.5)` supported on bottom slab `(4, -57, 0)` has
+    // `min_y = -56.5`, which is above old `max_y + reach` (`-57.625 + 1.01 = -56.615`) and below
+    // stepped-up `max_y` (`-58.5 + 2.375 = -56.125`). Boat must block the step-up!
+    rig.console(String("setblock 3 -60 0 minecraft:stone"))
+    rig.console(String("setblock 3 -59 0 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock 4 -57 0 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock -1 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 0 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:oak_boat 3.65 -56.5 0.5 \{Tags:[\"c1482_boat\"]\}"))
+    rig.console(String("summon minecraft:camel 2.15 -60.0 0.5 \{NoAI:1b,OnGround:1b,Tags:[\"c1482_camel\"]\}"))
+    rig.tick()
+    rig.console(String("setblock -1 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let camel_blocked = answer(mut rig, String("data get entity @e[tag=c1482_camel,limit=1] Pos"))
+    let (_, cy_blocked, _) = parse_pos_from_reply(camel_blocked)
+    assert((cy_blocked - (-60.0)).abs() < 1.0e-4, "Boat above ledge must block Camel step-up, got y={cy_blocked} ({camel_blocked})")
+
+    // Contrast: remove the overhanging Boat and repeat -> Camel DOES step up to y = -58.5!
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.console(String("fill -2 -60 -2 6 -55 2 minecraft:air"))
+    rig.tick()
+    rig.console(String("setblock 3 -60 0 minecraft:stone"))
+    rig.console(String("setblock 3 -59 0 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock 4 -57 0 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock -1 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 0 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:camel 2.15 -60.0 0.5 \{NoAI:1b,OnGround:1b,Tags:[\"c1482_camel2\"]\}"))
+    rig.tick()
+    rig.console(String("setblock -1 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let camel_free = answer(mut rig, String("data get entity @e[tag=c1482_camel2,limit=1] Pos"))
+    let (_, cy_free, _) = parse_pos_from_reply(camel_free)
+    assert((cy_free - (-58.5)).abs() < 1.0e-4, "Without Boat, Camel must step up onto 1.5-block ledge y=-58.5, got y={cy_free} ({camel_free})")
+
+    // 3b. Shulker-box lid pushes Enderman (`step = 1.0`, `height = 2.9`, `max_y = -57.1`) east by
+    // `dx = 0.05` per tick against a 1-block step at `x = 13`. Overhanging oak_boat at
+    // `(13.65, -56.5, 0.5)` supported on bottom slab `(14, -57, 0)` has `min_y = -56.5` (above old
+    // `max_y + reach` `-57.1 + 0.55 = -56.55`, below stepped-up `max_y` `-59.0 + 2.9 = -56.1`).
+    // Use separate arena `x = 10..14` so the dying Camel from 3a cannot push the Boat.
+    rig.console(String("setblock 13 -60 0 minecraft:stone"))
+    rig.console(String("setblock 14 -57 0 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock 11 -60 0 minecraft:shulker_box[facing=east]"))
+    rig.console(String("summon minecraft:oak_boat 13.65 -56.5 0.5 \{Tags:[\"c1482_sboat\"]\}"))
+    rig.console(String("summon minecraft:enderman 12.68 -60.0 0.5 \{NoAI:1b,OnGround:1b,Tags:[\"c1482_eman\"]\}"))
+    rig.console(String("tp Watch 11.5 -59 2.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 11, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let eman_blocked = answer(mut rig, String("data get entity @e[tag=c1482_eman,limit=1] Pos"))
+    let (_, ey_blocked, _) = parse_pos_from_reply(eman_blocked)
+    assert((ey_blocked - (-60.0)).abs() < 1.0e-4, "Boat above 1-block step must block shulker-lid Enderman step-up, got y={ey_blocked} ({eman_blocked})")
+    rig.send(c, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.tick()
+
+    // Contrast without Boat (in separate z = 6 lane): shulker-box lid pushes Enderman up onto y = -59.0!
+    rig.console(String("setblock 13 -60 6 minecraft:stone"))
+    rig.console(String("setblock 14 -57 6 minecraft:stone_slab[type=bottom]"))
+    rig.console(String("setblock 11 -60 6 minecraft:shulker_box[facing=east]"))
+    rig.console(String("summon minecraft:enderman 12.68 -60.0 6.5 \{NoAI:1b,OnGround:1b,Tags:[\"c1482_eman2\"]\}"))
+    rig.console(String("tp Watch 11.5 -59 8.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 11, y: -60, z: 6 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let eman_free = answer(mut rig, String("data get entity @e[tag=c1482_eman2,limit=1] Pos"))
+    let (_, ey_free, _) = parse_pos_from_reply(eman_free)
+    assert((ey_free - (-59.0)).abs() < 1.0e-4, "Without Boat, shulker-lid must push Enderman up onto 1-block ledge y=-59.0, got y={ey_free} ({eman_free})")
+
+    stopped(mut rig)
+    println("ok 3 Entities.pushed_others includes f64(b.step) in upward search bound")
+}

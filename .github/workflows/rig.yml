@@ -19,13 +19,13 @@
 # - Object caches use 2-level restore-keys (exact `calx_sha` first, then cross-`calx_sha` fallback)
 #   because Calx hashes module C text, runtime header, flags, and clang identity rather than commit
 #   SHA, preserving warm caches across most Calx compiler updates.
-# - `nightly.yml` picks the newest commit on main whose run here passed and reads `calx-commit=`
-#   from `Plan`'s log.
+# - `nightly.yml` picks the newest commit on main (or a 26.* branch) whose run here passed and
+#   reads `calx-commit=` from `Plan`'s log.
 name: rig
 
 on:
   push:
-    branches: [main]
+    branches: [main, '26.*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -36,7 +36,7 @@ on:
 
 concurrency:
   group: rig-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/26.') }}
 
 env:
   CXX: clang++
@@ -84,6 +84,7 @@ jobs:
         id: calx
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_BRANCH: ${{ github.base_ref || github.ref_name }}
         run: |
           set -euo pipefail
           sha=$(gh api repos/ellipog/calx/commits/main --jq .sha)
@@ -108,7 +109,10 @@ jobs:
             plan_version=${plan_release#v}
           fi
           calx_changed="false"
-          last_run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""') || last_run=""
+          last_run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""') || last_run=""
+          if [ -z "$last_run" ] && [ "$REF_BRANCH" != "main" ]; then
+            last_run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""') || last_run=""
+          fi
           if [ -n "$last_run" ]; then
             last_sha=$(
               for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$last_run/jobs?per_page=30" --jq '.jobs[] | select(.name == "Plan") | .id'); do
@@ -121,7 +125,7 @@ jobs:
           fi
           echo "calx-commit=$sha"
           echo "calx-build-linux-$sha"
-          echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; changed since last green main: $calx_changed)"
+          echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; changed since last green $REF_BRANCH: $calx_changed)"
           {
             echo "sha=$sha"
             echo "release=$release"
@@ -258,7 +262,7 @@ jobs:
           ninja -C calx/build/compiler/${{ matrix.platform }}
 
   debug:
-    name: Debug (${{ matrix.os }})
+    name: Debug (${{ matrix.label }})
     needs: [plan, calx-compiler]
     if: >-
       always() &&
@@ -270,12 +274,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: ubuntu-latest 1/2
+            os: ubuntu-latest
             platform: linux
             archive_ext: tar.gz
-          - os: windows-latest
+            shard: "1/2"
+            primary: true
+          - label: ubuntu-latest 2/2
+            os: ubuntu-latest
+            platform: linux
+            archive_ext: tar.gz
+            shard: "2/2"
+            primary: false
+          - label: windows-latest 1/2
+            os: windows-latest
             platform: windows
             archive_ext: zip
+            shard: "1/2"
+            primary: true
+          - label: windows-latest 2/2
+            os: windows-latest
+            platform: windows
+            archive_ext: zip
+            shard: "2/2"
+            primary: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -375,30 +397,35 @@ jobs:
           sleep 1
 
       - name: Run Calcite tests (debug)
-        if: needs.plan.outputs.run_tests == 'true' || needs.plan.outputs.run_docs == 'true'
+        if: needs.plan.outputs.run_tests == 'true' || (matrix.primary && needs.plan.outputs.run_docs == 'true')
         working-directory: calcite
         shell: bash
         env:
+          # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
+          # Linux Debug (1/2, 2/2) and Stack depth (1/2, 2/2) run the full suite with CALX_LEAKS=1.
+          CALX_LEAKS: ${{ matrix.platform == 'windows' && '0' || '1' }}
           RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
           TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
           TESTS: ${{ needs.plan.outputs.tests }}
           RUN_DOCS: ${{ needs.plan.outputs.run_docs }}
+          SHARD: ${{ matrix.shard }}
+          PRIMARY: ${{ matrix.primary }}
         run: |
           set -euo pipefail
-          args=(src/test/run.calx --suite --jobs 4 --mode debug --no-packets --no-builds)
+          args=(src/test/run.calx --suite --jobs 4 --shard "$SHARD" --mode debug --no-packets --no-builds)
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           elif [ "$TEST_SCOPE" = "subset" ]; then
             printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
             args+=(--only-file "$RUNNER_TEMP/tests.txt")
           fi
-          if [ "$RUN_DOCS" != "true" ]; then
+          if [ "$RUN_DOCS" != "true" ] || [ "$PRIMARY" != "true" ]; then
             args+=(--no-docs)
           fi
           calx "${args[@]}"
 
       - name: Rig and oracle tests
-        if: needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true'
+        if: matrix.primary && (needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true')
         working-directory: calcite
         shell: bash
         env:
@@ -416,6 +443,7 @@ jobs:
           fi
 
       - name: Prune unused objects before caching
+        if: matrix.primary
         shell: bash
         run: |
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
@@ -425,13 +453,13 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || steps.obj-cache.outputs.cache-matched-key == '')
+        if: matrix.primary && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
         with:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
 
   stack:
-    name: Stack depth
+    name: Stack depth (${{ matrix.shard }})
     needs: [plan, calx-compiler]
     if: >-
       always() &&
@@ -439,6 +467,10 @@ jobs:
       (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
       needs.plan.outputs.run_ci == 'true' &&
       needs.plan.outputs.run_stack == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -537,9 +569,10 @@ jobs:
         env:
           STACK_SCOPE: ${{ needs.plan.outputs.stack_scope }}
           TESTS: ${{ needs.plan.outputs.tests }}
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          args=(tools/stack_depth.calx --jobs 4)
+          args=(tools/stack_depth.calx --jobs 4 --shard "$SHARD")
           if [ "$STACK_SCOPE" = "subset" ]; then
             printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
             args+=(--only-file "$RUNNER_TEMP/tests.txt")
@@ -547,7 +580,7 @@ jobs:
           calx "${args[@]}"
 
       - name: Prune unused objects before caching
-        if: always()
+        if: always() && matrix.shard == '1/2'
         run: |
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
           if [ -d "$obj" ]; then
@@ -556,7 +589,7 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: always() && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || steps.obj-cache.outputs.cache-matched-key == '')
+        if: always() && matrix.shard == '1/2' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
         with:
           path: |
             calx-cache/obj
@@ -757,7 +790,7 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || steps.obj-cache.outputs.cache-matched-key == '')
+        if: steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
         with:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
@@ -843,6 +876,9 @@ jobs:
         working-directory: calcite
         shell: bash
         env:
+          # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
+          # Linux Debug (1/2, 2/2) and Stack depth (1/2, 2/2) run the full suite with CALX_LEAKS=1.
+          CALX_LEAKS: ${{ matrix.platform == 'windows' && '0' || '1' }}
           RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
           TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
           TESTS: ${{ needs.plan.outputs.tests }}

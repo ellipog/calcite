@@ -1,0 +1,805 @@
+/// Unit tests for CAL-1469 (Round 34 normal-play fixes across movement #1-#6 and
+/// vehicles-leads #1-#5; note vehicles-leads #1 == movement #2):
+/// 1. Piston and Shulker Box lid / peek vehicle destruction (`Entities.piston_effects`,
+///    `Entities.shove`, `Network.push_lids`, `Network.shown_peek_push`) splits `acted` on
+///    `removed_at`, dismounts riders via `dismount_removed_vehicle`, respects `gone_shown`, and
+///    flushes `players_got_off`, so dismount and `ClientboundRemoveEntities` precede `ENTITY_DIE`,
+///    vehicle drop, and lava burn sound.
+/// 2. Boat 60-tick underwater ejection (`Entities.tick_boat`) pushes `Shown.PlayersOff` so player
+///    dismount flushes synchronously before same-tick `SWIM`/splash/damage/removal.
+/// 3. `Boat.tick_rest` includes `not self.body.removed` in `working` so a destroyed boat does not
+///    play a phantom paddle sound on its death tick.
+/// 4. TNT minecart priming (`EntityEvent 70` + `entity.tnt.primed`) precedes lava burn / rain
+///    extinguish in `Minecart` and follows `ENTITY_DAMAGE` in `shoot_vehicle` and `blast_hurt`.
+/// 5. Mob `ENTITY_DISMOUNT` precedes `ClientboundRemoveEntities` and `ENTITY_DIE` on projectile,
+///    explosion, and melee vehicle breaks, and respects `[Player, Mob]` passenger order.
+/// 6. `Arrow`, non-bobber/non-rocket `ThrownItem`, and `Fireball` invoke `step_on_block`
+///    (`Block.stepOn`) when `onGround` is set (e.g. downward piston push onto redstone ore/slime).
+/// 7. Portal-traveling `EvokerFangs`, `LightningBolt`, and `OminousItemSpawner` set `out.fell` on
+///    cross-dimension travel so `ClientboundRemoveEntities` precedes post-portal side effects,
+///    `EvokerFangs` omits `ClientboundEntityEvent(4)`, and `LightningBolt` keeps its `EventSource`.
+/// 8. `Entities.piston_effects` syncs `difficulty`, `mob_griefing`, `game_time`, `hard`, and
+///    `steerer_known` onto `Mob`, and `set_player_rider` updates `portal_delay`.
+/// 9. `onChangedBlock` (`Shown.ChangedBlock`) runs on falling `ArmorStand` and on shoved `Mob` and
+///    `ArmorStand` in `push_lids` and `shown_peek_push` (including fatal shoved falls).
+/// 10. Passenger `Boat` riding a `Minecart` is excluded from `maxEntityCramming` in
+///     `Entities.push_entities_from` and `Entities.pushed_by_player`.
+module test.cal_1469
+
+import protocol.play.{ServerboundDebugSubscriptionRequest, ServerboundPaddleBoat, ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import test.support.fluids.{with_fluid_tags}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.inside.{GatewayExit, Gateways}
+import world.lightning.{LightningBolt}
+import world.omen_spawner.{OminousItemSpawner}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    piston_and_lid_vehicle_destruction_ordering(v, rsa)
+    boat_underwater_60_tick_eject_sync_flush(v, rsa)
+    destroyed_boat_no_phantom_paddle_sound(v, rsa)
+    tnt_minecart_priming_order(v, rsa)
+    mob_dismount_ordering_on_vehicle_destruction(v, rsa)
+    projectile_step_on_block(v, rsa)
+    portal_traveling_fangs_bolt_omen_ordering(v, rsa)
+    piston_effects_mob_sync_and_portal_delay(v, rsa)
+    on_changed_block_falling_stand_and_shoved_living(v, rsa)
+    passenger_boat_excluded_from_cramming(v, rsa)
+    println("ok")
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn count_heard(heard: List<String>, name: str) -> usize {
+    var n = 0usize
+    for s in heard {
+        if s == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn parse_int_data(out: String) -> i32 {
+    let colon = out.find(": ") ?? panic("no ': ' in data output: {out}")
+    var tail = out[colon + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_health(out: String) -> f64 {
+    let colon = out.find(": ") ?? panic("no ': ' in health output: {out}")
+    var tail = out[colon + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn use_block(x: i32, y: i32, z: i32, dir: i32, seq: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: dir, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+fn subscribe_game_events(rig: mut Rig, c: usize) {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "game_events" {
+            rig.send(c, packet(ServerboundDebugSubscriptionRequest { subscriptions: [i32.wrap(i)] }, State.Play))
+            return
+        }
+    }
+    panic("no game_events debug subscription")
+}
+
+struct AirWorld {}
+
+impl Gateways for AirWorld {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
+
+impl CollisionBlocks for AirWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + y + z
+        return some(0u32)
+    }
+}
+
+// Fix 1 (vehicles-leads #1 / movement #2): Piston and Shulker Box lid destruction of Boat/Minecart
+// orders dismount and `remove_entities` before `add_entity` (drop) and `sound` (lava burn).
+fn piston_and_lid_vehicle_destruction_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-pistonveh"), String("Pilot"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Pilot"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -56 10 minecraft:air"))
+    rig.console(String("tp Pilot 0.5 -60 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Piston pushes a pre-damaged player-ridden Boat into lava ->
+    // `set_passengers` < `player_position` < `remove_entities` < `add_entity` (drop) < `sound` (burn).
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock -1 -60 2 minecraft:stone"))
+    rig.console(String("setblock 1 -60 2 minecraft:stone"))
+    rig.console(String("setblock 0 -60 3 minecraft:stone"))
+    rig.console(String("setblock 0 -60 2 minecraft:lava"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 1.4 \{Tags:[\"pb1\"]\}"))
+    rig.console(String("ride Pilot mount @e[tag=pb1,limit=1]"))
+    rig.console(String("damage @e[tag=pb1,limit=1] 3.5 minecraft:generic"))
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    var broke_a = false
+    for _ in 0..6 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        let alive = answer(mut rig, String("execute if entity @e[tag=pb1]"))
+        if not alive.contains("Test passed") {
+            let p_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("Case A: missing set_passengers: {rig.clients[c].heard.join(" ")}")
+            let p_pos = find_heard(rig.clients[c].heard, "player_position", 0) ?? panic("Case A: missing player_position: {rig.clients[c].heard.join(" ")}")
+            let p_rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("Case A: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+            let p_drop = find_heard(rig.clients[c].heard, "add_entity", p_rem + 1) ?? panic("Case A: missing boat drop after remove: {rig.clients[c].heard.join(" ")}")
+            let p_burn = find_heard(rig.clients[c].heard, "sound", p_drop + 1) ?? panic("Case A: missing burn sound after drop: {rig.clients[c].heard.join(" ")}")
+            assert(p_pass < p_pos and p_pos < p_rem and p_rem < p_drop and p_drop < p_burn, "Case A order mismatch: pass={p_pass} pos={p_pos} rem={p_rem} drop={p_drop} burn={p_burn}; heard={rig.clients[c].heard.join(" ")}")
+            broke_a = true
+            break
+        }
+    }
+    assert(broke_a, "Case A: piston-pushed boat should break in lava")
+    rig.accept_pending(c)
+    // Verify Pilot is cleanly dismounted and can mount another boat immediately.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 6.5 \{Tags:[\"chk_a\"]\}"))
+    let m_a = answer(mut rig, String("ride Pilot mount @e[tag=chk_a,limit=1]"))
+    assert(m_a.contains("started riding"), "Case A: Pilot stuck riding removed boat: {m_a}")
+    rig.console(String("ride Pilot dismount"))
+    rig.console(String("kill @e[tag=chk_a]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("effect clear Pilot"))
+    rig.console(String("tp Pilot 7.5 -60 0.5 270 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case B: Shulker Box lid opens south, pushing a pre-damaged player-ridden Minecart into lava ->
+    // `set_passengers` < `player_position` < `remove_entities` < `add_entity` (drop) < `sound` (burn).
+    rig.console(String("setblock 8 -60 0 minecraft:shulker_box[facing=south]"))
+    rig.console(String("setblock 7 -60 2 minecraft:stone"))
+    rig.console(String("setblock 9 -60 2 minecraft:stone"))
+    rig.console(String("setblock 8 -60 3 minecraft:stone"))
+    rig.console(String("setblock 8 -60 2 minecraft:lava"))
+    rig.tick()
+    // Open the shulker box at (8, -60, 0) first while (8, -60, 1) is clear, then place the cart
+    // right in front of the opening lid and mount Pilot onto it.
+    rig.send(c, use_block(8, -60, 0, 1, 1))
+    rig.tick()
+    rig.console(String("summon minecraft:minecart 8.5 -60.0 1.48 \{Tags:[\"lc1\"]\}"))
+    rig.console(String("ride Pilot mount @e[tag=lc1,limit=1]"))
+    rig.console(String("damage @e[tag=lc1,limit=1] 3.5 minecraft:generic"))
+    var broke_b = false
+    for _ in 0..8 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        let alive = answer(mut rig, String("execute if entity @e[tag=lc1]"))
+        if not alive.contains("Test passed") {
+            let p_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("Case B: missing set_passengers: {rig.clients[c].heard.join(" ")}")
+            let p_pos = find_heard(rig.clients[c].heard, "player_position", 0) ?? panic("Case B: missing player_position: {rig.clients[c].heard.join(" ")}")
+            let p_rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("Case B: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+            let p_drop = find_heard(rig.clients[c].heard, "add_entity", p_rem + 1) ?? panic("Case B: missing cart drop after remove: {rig.clients[c].heard.join(" ")}")
+            let p_burn = find_heard(rig.clients[c].heard, "sound", p_drop + 1) ?? panic("Case B: missing burn sound after drop: {rig.clients[c].heard.join(" ")}")
+            assert(p_pass < p_pos and p_pos < p_rem and p_rem < p_drop and p_drop < p_burn, "Case B order mismatch: pass={p_pass} pos={p_pos} rem={p_rem} drop={p_drop} burn={p_burn}; heard={rig.clients[c].heard.join(" ")}")
+            broke_b = true
+            break
+        }
+    }
+    assert(broke_b, "Case B: lid-pushed minecart should break in lava")
+    stopped(mut rig)
+    println("ok piston and lid vehicle destruction ordering")
+}
+
+// Fix 2 (vehicles-leads #2): Boat 60-tick underwater ejection flushes `Shown.PlayersOff`
+// synchronously before same-tick cactus/removal/lily/swim events.
+fn boat_underwater_60_tick_eject_sync_flush(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-submerge"), String("Diver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Diver"))
+    rig.console(String("effect give Diver minecraft:water_breathing 600 0 true"))
+    rig.console(String("fill -3 -61 -3 3 -61 3 minecraft:stone"))
+    rig.console(String("fill -3 -60 -3 3 -55 3 minecraft:stone"))
+    rig.console(String("fill -2 -60 -2 2 -57 2 minecraft:water"))
+    // Stone roof over the water holds the boat submerged so outOfControlTicks climbs to 60.
+    rig.console(String("fill -2 -56 -2 2 -56 2 minecraft:stone"))
+    rig.console(String("tp Diver 0.5 -59 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.console(String("summon minecraft:oak_boat 0.5 -59.5 0.5 \{Tags:[\"sub\"]\}"))
+    rig.console(String("ride Diver mount @e[tag=sub,limit=1]"))
+    // Advance 58 ticks submerged (outOfControlTicks reaches 58 -> 59).
+    for _ in 0..58 {
+        rig.tick()
+    }
+    // Place a sculk sensor nearby and damage boat to 3.5 so we also have a same-tick event/swim:
+    // Actually on tick 60, `ejectPassengers` runs BEFORE `floatBoat`/`move` (which emits SWIM
+    // vibration `level_particles` to the nearby sculk sensor!).
+    rig.console(String("setblock 0 -55 0 minecraft:sculk_sensor"))
+    rig.tick()
+    var flushed = false
+    for _ in 0..5 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if let p_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) {
+            let p_pos = find_heard(rig.clients[c].heard, "player_position", p_pass + 1) ?? panic("missing player_position after set_passengers: {rig.clients[c].heard.join(" ")}")
+            // After ejecting Diver, the boat is unsteered and moves/floats in water, emitting SWIM
+            // or entity updates after the player dismount. Verify `set_passengers` and `player_position`
+            // precede any `move_entity_pos` / `sound` / later vibration on that tick.
+            if let p_move = find_heard(rig.clients[c].heard, "move_entity_pos", 0) {
+                assert(p_pos < p_move, "60-tick underwater dismount ({p_pass}, {p_pos}) must precede same-tick boat move ({p_move}): {rig.clients[c].heard.join(" ")}")
+            }
+            if let p_snd = find_heard(rig.clients[c].heard, "sound", 0) {
+                assert(p_pos < p_snd, "60-tick underwater dismount ({p_pass}, {p_pos}) must precede same-tick sound ({p_snd}): {rig.clients[c].heard.join(" ")}")
+            }
+            flushed = true
+            break
+        }
+    }
+    assert(flushed, "submerged boat should eject Diver at 60 ticks")
+    stopped(mut rig)
+    println("ok boat underwater 60 tick eject sync flush")
+}
+
+// Fix 3 (vehicles-leads #3): Destroyed boat does not play phantom paddle sound on its death tick.
+fn destroyed_boat_no_phantom_paddle_sound(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-paddle"), String("Rower"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rower"))
+    rig.console(String("fill -4 -61 -4 4 -61 4 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 4 -57 4 minecraft:air"))
+    rig.console(String("setblock 1 -60 0 minecraft:sand"))
+    rig.console(String("setblock 1 -59 0 minecraft:cactus"))
+    rig.console(String("tp Rower 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    // Summon boat touching cactus (x=0.45 is right next to cactus at x=1) and pre-damage to 3.5 so
+    // the very next cactus tick breaks it cleanly (cactus emits NO burn sound!).
+    rig.console(String("summon minecraft:oak_boat 0.45 -59.0 0.5 \{Tags:[\"pb\"]\}"))
+    rig.console(String("ride Rower mount @e[tag=pb,limit=1]"))
+    // Start paddling: tick 1 advances paddle_left from 0 -> PI/8 (~0.3927).
+    rig.send(c, packet(ServerboundPaddleBoat { left: true, right: false }, State.Play))
+    rig.tick()
+    // Pre-damage boat right before tick 2, where paddle_left crosses PI/4 (~0.7854) and WOULD play
+    // `entity.boat.paddle_land` if `working` did not check `not self.body.removed`!
+    rig.console(String("damage @e[tag=pb,limit=1] 3.5 minecraft:generic"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let alive = answer(mut rig, String("execute if entity @e[tag=pb]"))
+    assert(not alive.contains("Test passed"), "boat should break from cactus on tick 2")
+    let snds = count_heard(rig.clients[c].heard, "sound")
+    assert(snds == 0, "destroyed boat must not play phantom paddle sound on death tick, got {snds} sounds: {rig.clients[c].heard.join(" ")}")
+    stopped(mut rig)
+    println("ok destroyed boat no phantom paddle sound")
+}
+
+// Fix 4 (vehicles-leads #4): TNT minecart priming (`entity_event` 70 + `entity.tnt.primed`)
+// precedes lava burn sound in `Minecart` and follows `ENTITY_DAMAGE` in `shoot_vehicle` / `blast_hurt`.
+fn tnt_minecart_priming_order(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-tntcart"), String("Demo"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Demo"))
+    rig.console(String("gamemode creative Demo"))
+    rig.console(String("fill -4 -61 -4 14 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -56 8 minecraft:air"))
+    rig.console(String("tp Demo 0.5 -60 5.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: TNT minecart in lava -> `entity_event` (70) < `sound` (tnt.primed) < `sound` (burn).
+    rig.console(String("fill -1 -60 -1 1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 0 minecraft:lava"))
+    rig.tick()
+    rig.console(String("summon minecraft:tnt_minecart 0.5 -60.0 0.5 \{Tags:[\"tc1\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let ev_a = find_heard(rig.clients[c].heard, "entity_event", 0) ?? panic("Case A: missing entity_event 70: {rig.clients[c].heard.join(" ")}")
+    let snd1 = find_heard(rig.clients[c].heard, "sound", 0) ?? panic("Case A: missing primed sound: {rig.clients[c].heard.join(" ")}")
+    let snd2 = find_heard(rig.clients[c].heard, "sound", snd1 + 1) ?? panic("Case A: missing burn sound: {rig.clients[c].heard.join(" ")}")
+    assert(ev_a < snd1 and snd1 < snd2, "Case A: entity_event ({ev_a}) must precede tnt.primed ({snd1}) and burn ({snd2}): {rig.clients[c].heard.join(" ")}")
+    rig.console(String("kill @e[tag=tc1]"))
+    rig.tick()
+
+    // Case B: Explosion primes TNT minecart next to a sculk sensor ->
+    // `debug/event` (`ENTITY_DAMAGE` from `broken(d, before)`) precedes `entity_event` (70)!
+    subscribe_game_events(mut rig, c)
+    rig.console(String("setblock 10 -60 3 minecraft:sculk_sensor"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:tnt_minecart 10.5 -60.0 0.5 \{Tags:[\"tc2\"]\}"))
+    rig.console(String("summon minecraft:tnt 10.5 -60.0 -1.5 \{fuse:2s\}"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let fuse_b = parse_int_data(answer(mut rig, String("data get entity @e[tag=tc2,limit=1] fuse")))
+    assert(fuse_b >= 0, "Case B: explosion should prime TNT minecart, got fuse={fuse_b}")
+    let ev_b = find_heard(rig.clients[c].heard, "entity_event", 0) ?? panic("Case B: missing entity_event 70: {rig.clients[c].heard.join(" ")}")
+    let ge_b = find_heard(rig.clients[c].heard, "debug/event", 0) ?? panic("Case B: missing debug/event for ENTITY_DAMAGE: {rig.clients[c].heard.join(" ")}")
+    assert(ge_b < ev_b, "Case B: ENTITY_DAMAGE debug/event ({ge_b}) must precede entity_event 70 ({ev_b}): {rig.clients[c].heard.join(" ")}")
+    rig.console(String("kill @e[tag=tc2]"))
+    rig.tick()
+
+    // Case C: Projectile (`shoot_vehicle`) primes a moving TNT minecart ->
+    // `debug/event` (`ENTITY_DAMAGE`) precedes `entity_event` (70)!
+    rig.console(String("setblock 10 -60 3 minecraft:sculk_sensor"))
+    rig.console(String("summon minecraft:tnt_minecart 10.5 -60.0 0.5 \{Tags:[\"tc3\"],Motion:[0.2d,0.0d,0.0d]\}"))
+    rig.console(String("damage @e[tag=tc3,limit=1] 3.5 minecraft:generic"))
+    rig.console(String("summon minecraft:arrow 10.5 -59.2 0.5 \{Motion:[0.0d,-0.6d,0.0d],damage:2.0d\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let fuse_c = parse_int_data(answer(mut rig, String("data get entity @e[tag=tc3,limit=1] fuse")))
+    assert(fuse_c >= 0, "Case C: arrow should prime moving TNT minecart, got fuse={fuse_c}")
+    let ev_c = find_heard(rig.clients[c].heard, "entity_event", 0) ?? panic("Case C: missing entity_event 70: {rig.clients[c].heard.join(" ")}")
+    let ge_c = find_heard(rig.clients[c].heard, "debug/event", 0) ?? panic("Case C: missing debug/event for ENTITY_DAMAGE: {rig.clients[c].heard.join(" ")}")
+    assert(ge_c < ev_c, "Case C: ENTITY_DAMAGE debug/event ({ge_c}) must precede entity_event 70 ({ev_c}): {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok tnt minecart priming order")
+}
+
+// Fix 5 (vehicles-leads #5): Mob `ENTITY_DISMOUNT` precedes `remove_entities` and `ENTITY_DIE` on
+// projectile/explosion vehicle destruction, and respects `[Player, Mob]` passenger order.
+fn mob_dismount_ordering_on_vehicle_destruction(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-mobdis"), String("Archer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Archer"))
+    rig.console(String("gamemode survival Archer"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -56 10 minecraft:air"))
+    rig.console(String("tp Archer 0.5 -60 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Arrow breaks a boat carrying ONLY a Pig next to a sculk sensor with game_events
+    // debug subscription: `ENTITY_DAMAGE` and mob `ENTITY_DISMOUNT` (`debug/event` x2) MUST
+    // both precede `remove_entities`, and `ENTITY_DIE` (`debug/event` #3) follows `remove_entities`!
+    subscribe_game_events(mut rig, c)
+    rig.console(String("setblock 3 -60 0 minecraft:sculk_sensor"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 0.5 \{Tags:[\"mb1\"]\}"))
+    rig.console(String("summon minecraft:pig 0.5 -60.0 0.5 \{Tags:[\"mp1\"],NoAI:1b\}"))
+    rig.console(String("ride @e[tag=mp1,limit=1] mount @e[tag=mb1,limit=1]"))
+    rig.console(String("damage @e[tag=mb1,limit=1] 3.5 minecraft:generic"))
+    rig.tick()
+    // Fire arrow straight down into the boat so `shoot_vehicle` breaks it on the next tick.
+    rig.console(String("summon minecraft:arrow 0.5 -59.2 0.5 \{Motion:[0.0d,-0.6d,0.0d],damage:2.0d\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(not answer(mut rig, String("execute if entity @e[tag=mb1]")).contains("Test passed"), "Case A: arrow should break boat")
+    // Two `debug/event`s (ENTITY_DAMAGE + mob ENTITY_DISMOUNT) must precede `remove_entities`,
+    // and ENTITY_DIE must follow `remove_entities`.
+    let ge1 = find_heard(rig.clients[c].heard, "debug/event", 0) ?? panic("Case A: missing 1st debug/event (ENTITY_DAMAGE): {rig.clients[c].heard.join(" ")}")
+    let ge2 = find_heard(rig.clients[c].heard, "debug/event", ge1 + 1) ?? panic("Case A: missing 2nd debug/event (mob ENTITY_DISMOUNT): {rig.clients[c].heard.join(" ")}")
+    let p_rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("Case A: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+    let ge3 = find_heard(rig.clients[c].heard, "debug/event", p_rem + 1) ?? panic("Case A: missing 3rd debug/event (ENTITY_DIE) after remove: {rig.clients[c].heard.join(" ")}")
+    assert(ge1 < ge2 and ge2 < p_rem and p_rem < ge3, "Case A: expected ENTITY_DAMAGE ({ge1}) < mob ENTITY_DISMOUNT ({ge2}) < remove_entities ({p_rem}) < ENTITY_DIE ({ge3}): {rig.clients[c].heard.join(" ")}")
+
+    // Case B: Mixed `[Player, Mob]` boat broken by explosion -> player dismounts (`set_passengers`,
+    // `player_position`) before mob `ENTITY_DISMOUNT`, and both before `remove_entities`!
+    rig.console(String("kill @e[tag=mp1]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    rig.tick()
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 0.5 \{Tags:[\"mb2\"]\}"))
+    rig.console(String("summon minecraft:pig 0.5 -60.0 0.5 \{Tags:[\"mp2\"],NoAI:1b\}"))
+    rig.console(String("ride Archer mount @e[tag=mb2,limit=1]"))
+    rig.console(String("ride @e[tag=mp2,limit=1] mount @e[tag=mb2,limit=1]"))
+    rig.console(String("summon minecraft:tnt 0.5 -60.0 -1.5 \{fuse:2s\}"))
+    rig.tick()
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(not answer(mut rig, String("execute if entity @e[tag=mb2]")).contains("Test passed"), "Case B: explosion should break [Player, Mob] boat")
+    // Order: `set_passengers` < `player_position` < mob `ENTITY_DISMOUNT` (`debug/event`) < `remove_entities`!
+    let b_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("Case B: missing set_passengers: {rig.clients[c].heard.join(" ")}")
+    let b_pos = find_heard(rig.clients[c].heard, "player_position", b_pass + 1) ?? panic("Case B: missing player_position: {rig.clients[c].heard.join(" ")}")
+    let b_mob_ge = find_heard(rig.clients[c].heard, "debug/event", b_pos + 1) ?? panic("Case B: missing mob ENTITY_DISMOUNT debug/event after player_position: {rig.clients[c].heard.join(" ")}")
+    let b_rem = find_heard(rig.clients[c].heard, "remove_entities", b_mob_ge + 1) ?? panic("Case B: missing remove_entities after dismount debug/event: {rig.clients[c].heard.join(" ")}")
+    assert(b_pass < b_pos and b_pos < b_mob_ge and b_mob_ge < b_rem, "Case B: order mismatch: pass={b_pass} pos={b_pos} ge={b_mob_ge} rem={b_rem}; heard={rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok mob dismount ordering on vehicle destruction")
+}
+
+// Fix 6 (movement #1): Downward piston push onto redstone_ore triggers `step_on_block` for
+// Arrow, Snowball (`ThrownItem`), and WindCharge (`Fireball`).
+fn projectile_step_on_block(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-stepon"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("fill -4 -61 -4 14 -61 6 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -54 6 minecraft:air"))
+    rig.console(String("tp Watcher 4.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 6a. Arrow pushed down onto redstone_ore at (0, -61, 0) -> lit=true!
+    rig.console(String("setblock 0 -61 0 minecraft:redstone_ore[lit=false]"))
+    rig.console(String("setblock 0 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:arrow 0.5 -59.8 0.5 \{NoGravity:1b\}"))
+    rig.tick()
+    rig.console(String("setblock 0 -58 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let lit_arrow = answer(mut rig, String("execute if block 0 -61 0 minecraft:redstone_ore[lit=true]"))
+    assert(lit_arrow.contains("Test passed"), "piston-pushed Arrow should light redstone_ore: {lit_arrow}")
+
+    // 6b. Snowball (non-bobber/non-rocket ThrownItem) pushed down onto redstone_ore at (4, -61, 0) -> lit=true!
+    rig.console(String("setblock 4 -61 0 minecraft:redstone_ore[lit=false]"))
+    rig.console(String("setblock 4 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:snowball 4.5 -59.8 0.5 \{NoGravity:1b\}"))
+    rig.tick()
+    rig.console(String("setblock 4 -58 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let lit_snow = answer(mut rig, String("execute if block 4 -61 0 minecraft:redstone_ore[lit=true]"))
+    assert(lit_snow.contains("Test passed"), "piston-pushed Snowball should light redstone_ore: {lit_snow}")
+
+    // 6c. SmallFireball (`Fireball`) pushed down onto redstone_ore at (8, -61, 0) -> lit=true!
+    rig.console(String("setblock 8 -61 0 minecraft:redstone_ore[lit=false]"))
+    rig.console(String("setblock 8 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:small_fireball 8.5 -59.8 0.5 \{acceleration_power:0.0d\}"))
+    rig.tick()
+    rig.console(String("setblock 8 -58 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let lit_fb = answer(mut rig, String("execute if block 8 -61 0 minecraft:redstone_ore[lit=true]"))
+    assert(lit_fb.contains("Test passed"), "piston-pushed SmallFireball should light redstone_ore: {lit_fb}")
+
+    stopped(mut rig)
+    println("ok projectile step on block")
+}
+
+// Fix 7 (movement #3): Portal-traveling EvokerFangs, LightningBolt, and OminousItemSpawner set
+// `out.fell` so `remove_entities` precedes post-portal effects, EvokerFangs skips event 4, and
+// LightningBolt keeps its `EventSource` for `minecraft:lightning_strike`.
+fn portal_traveling_fangs_bolt_omen_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-portal"), String("Seer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Seer"))
+    rig.console(String("gamemode creative Seer"))
+    rig.console(String("fill -4 -61 -4 14 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -54 8 minecraft:air"))
+    rig.console(String("tp Seer 4.5 -60 5.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 7a. EvokerFangs pushed into a Nether portal with Warmup:1 (so on the travel tick warmup
+    // becomes -1 and would send `entity_event` 4 if `out.fell` weren't set!).
+    rig.console(String("setblock 0 -60 2 minecraft:end_portal"))
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:evoker_fangs 0.5 -60 1.4 \{Warmup:3,Tags:[\"pf1\"]\}"))
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    var saw_remove_ef = false
+    for _ in 0..6 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        let still = answer(mut rig, String("execute in minecraft:overworld positioned 0 -60 2 if entity @e[tag=pf1,distance=..10]"))
+        if not still.contains("Test passed") {
+            let rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("7a: missing remove_entities for portal EvokerFangs: {rig.clients[c].heard.join(" ")}")
+            let ev4 = find_heard(rig.clients[c].heard, "entity_event", 0)
+            assert(ev4 == none, "7a: portal-traveling EvokerFangs must not send entity_event 4 to old dimension (rem={rem}): {rig.clients[c].heard.join(" ")}")
+            saw_remove_ef = true
+            break
+        }
+    }
+    assert(saw_remove_ef, "7a: EvokerFangs should travel through Nether portal")
+
+    // 7b. OminousItemSpawner traveling through a portal on its drop tick sets `out.fell = true`
+    // alongside `out.drop = true` so `omen_does` calls `gone_now` before dropping the item!
+    {
+        var blocks_reg = Registry.new(Identifier { namespace: "minecraft", path: "block" }, false)
+        for e in builtin_entries(4) {
+            blocks_reg.add(Identifier { namespace: "minecraft", path: e.copy() }, none)
+        }
+        var fluids_reg = Registry.new(Identifier { namespace: "minecraft", path: "fluid" }, false)
+        for e in builtin_entries(2) {
+            fluids_reg.add(Identifier { namespace: "minecraft", path: e.copy() }, none)
+        }
+        let f = match Facts.new(blocks_reg, with_fluid_tags(fluids_reg), BlockStates.new([1], [1], 1)) {
+            ok(ff) => ff,
+            err(e) => panic("facts: {e}"),
+        }
+        let t = BodyFacts.new(f)
+        var spawner = OminousItemSpawner.new(99, 12345i64)
+        spawner.after = 1i64
+        spawner.body.end_open = true
+        spawner.body.inside_portal(5, -60, 2, 300, true)
+        var sounds = List<EntitySound>()
+        let out = spawner.tick(f, t, AirWorld {}, -64, false, mut sounds)
+        assert(out.fell and out.drop, "7b: portal-traveling OminousItemSpawner on drop tick must set both fell and drop, got fell={out.fell} drop={out.drop}")
+        var bolt = LightningBolt.made(100, 54321i64, 10.5, -59.5, 2.01)
+        bolt.body.end_open = true
+        bolt.body.inside_portal(10, -60, 2, 300, true)
+        let bout = bolt.tick(f, t, AirWorld {}, -64, false, mut sounds)
+        assert(bout.fell and bout.strike, "7b: portal-traveling LightningBolt on strike tick must set both fell and strike, got fell={bout.fell} strike={bout.strike}")
+    }
+
+    // 7c. LightningBolt pushed into an End portal by a MovingPiston: on the travel tick (`t=1`),
+    // `gone_now` (`remove_entities`) must precede `bolt_hits` (`thunder_hit` -> `ENTITY_DAMAGE`
+    // `debug/event` on an adjacent Pig)!
+    subscribe_game_events(mut rig, c)
+    rig.console(String("setblock 10 -60 2 minecraft:end_portal"))
+    rig.console(String("setblock 10 -60 4 minecraft:sculk_sensor"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("setblock 10 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 10 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.console(String("summon minecraft:lightning_bolt 10.5 -59.5 1.7 \{Tags:[\"pl1\"]\}"))
+    var saw_bolt = false
+    for t in 0..4 {
+        if t == 1 {
+            // Spawn target cow right before the travel tick so bolt_hits hurts it on the travel tick.
+            rig.console(String("summon minecraft:cow 10.5 -60.0 3.5 \{Tags:[\"lcow\"],NoAI:1b\}"))
+        }
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        let still = answer(mut rig, String("execute in minecraft:overworld positioned 10 -60 2 if entity @e[tag=pl1,distance=..10]"))
+        if not still.contains("Test passed") {
+            let rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("7c t={t}: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+            let ge = find_heard(rig.clients[c].heard, "debug/event", 0) ?? panic("7c t={t}: missing thunder_hit debug/event: {rig.clients[c].heard.join(" ")}")
+            assert(rem < ge, "7c: remove_entities ({rem}) must precede bolt_hits debug/event ({ge}): {rig.clients[c].heard.join(" ")}")
+            saw_bolt = true
+            break
+        }
+    }
+    assert(saw_bolt, "7c: LightningBolt should travel through Nether portal")
+
+    stopped(mut rig)
+    println("ok portal traveling fangs bolt omen ordering")
+}
+
+// Fix 8 (movement #4): `Entities.piston_effects` syncs `difficulty`, `mob_griefing`, `game_time`,
+// `hard`, `steerer_known` onto `Mob`, and `set_player_rider` updates `portal_delay`.
+fn piston_effects_mob_sync_and_portal_delay(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-mobsync"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("fill -4 -61 -4 14 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -56 8 minecraft:air"))
+    rig.console(String("tp Tester 4.5 -60 5.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 8a. Freshly summoned Pig in `peaceful` difficulty pushed by a piston into a Wither Rose
+    // BEFORE its first `tick_mob`: must NOT receive Wither effect!
+    rig.console(String("difficulty peaceful"))
+    rig.console(String("setblock 0 -61 2 minecraft:dirt"))
+    rig.console(String("setblock 0 -60 2 minecraft:wither_rose"))
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    // Summon fresh pig right before MovingPiston ticks (MovingPiston ticks BEFORE entities!).
+    rig.console(String("summon minecraft:pig 0.5 -60 1.4 \{Tags:[\"p_rose\"],NoAI:1b\}"))
+    rig.tick()
+    let eff = answer(mut rig, String("data get entity @e[tag=p_rose,limit=1] active_effects"))
+    assert(not eff.contains("wither"), "8a: peaceful piston-pushed mob must not get wither from wither_rose: {eff}")
+    rig.console(String("difficulty normal"))
+
+    // 8b. Freshly summoned Ravager with `mob_griefing false` pushed by a piston into wheat crops
+    // BEFORE its first `tick_mob`: must NOT break the wheat!
+    rig.console(String("gamerule mob_griefing false"))
+    rig.console(String("setblock 5 -61 3 minecraft:farmland"))
+    rig.console(String("setblock 5 -60 3 minecraft:wheat[age=7]"))
+    rig.console(String("setblock 5 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 5 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.console(String("summon minecraft:ravager 5.5 -60 1.5 \{Tags:[\"p_rav\"],NoAI:1b\}"))
+    rig.tick()
+    let wheat = answer(mut rig, String("execute if block 5 -60 3 minecraft:wheat"))
+    assert(wheat.contains("Test passed"), "8b: mob_griefing=false piston-pushed Ravager must not break wheat: {wheat}")
+    rig.console(String("gamerule mob_griefing true"))
+
+    // 8c. `set_player_rider` updates `portal_delay` immediately: mount Tester on a Pig with
+    // `PortalCooldown: 5` and push it into an End portal -> `inside_portal` refreshes
+    // `PortalCooldown` to `PLAYER_PORTAL_DELAY` (10), NOT `PORTAL_DELAY` (300)!
+    rig.console(String("setblock 10 -60 2 minecraft:end_portal"))
+    rig.console(String("setblock 10 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 10 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.console(String("summon minecraft:pig 10.5 -60 1.4 \{Tags:[\"p_port\"],NoAI:1b,PortalCooldown:5\}"))
+    let mounted = answer(mut rig, String("ride Tester mount @e[tag=p_port,limit=1]"))
+    assert(mounted.contains("started riding"), "8c: mount failed: {mounted}")
+    rig.tick()
+    let cd = parse_int_data(answer(mut rig, String("data get entity @e[tag=p_port,limit=1] PortalCooldown")))
+    assert(cd == 10, "8c: player-ridden mob pushed into portal should refresh PortalCooldown=10, got {cd}")
+
+    stopped(mut rig)
+    println("ok piston effects mob sync and portal delay")
+}
+
+// Fix 9 (movement #5): `onChangedBlock` runs on falling ArmorStand and on shoved Mob/ArmorStand
+// in `push_lids` and `shown_peek_push`.
+fn on_changed_block_falling_stand_and_shoved_living(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-frost"), String("IceMan"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative IceMan"))
+    rig.console(String("fill -4 -61 -4 14 -61 6 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 6 minecraft:air"))
+    rig.console(String("tp IceMan 4.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 9a. Falling ArmorStand wearing Frost Walker boots lands on stone next to water -> water
+    // freezes to `frosted_ice` on landing!
+    rig.console(String("setblock 1 -61 0 minecraft:water"))
+    rig.console(String("summon minecraft:armor_stand 0.5 -56.0 0.5 \{Tags:[\"as_fall\"],equipment:\{feet:\{id:\"minecraft:iron_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":1\}\}\}\}\}"))
+    var froze_a = false
+    for _ in 0..25 {
+        rig.tick()
+        let ice = answer(mut rig, String("execute if block 1 -61 0 minecraft:frosted_ice"))
+        if ice.contains("Test passed") {
+            froze_a = true
+            break
+        }
+    }
+    assert(froze_a, "9a: falling ArmorStand with Frost Walker boots should freeze adjacent water on landing")
+
+    // 9b. Falling Mob (Zombie) wearing Frost Walker boots pushed downward onto stone next to water
+    // by a piston (fatal fall from fall_distance: 40 so it dies in `shove`) -> water STILL freezes!
+    rig.console(String("setblock 6 -61 0 minecraft:water"))
+    rig.console(String("setblock 5 -58 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:zombie 5.5 -59.7 0.5 \{Tags:[\"z_shove\"],NoAI:1b,NoGravity:1b,fall_distance:40.0d,equipment:\{feet:\{id:\"minecraft:iron_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":1\}\}\}\}\}"))
+    rig.tick()
+    rig.console(String("setblock 5 -57 0 minecraft:redstone_block"))
+    var froze_b = false
+    for _ in 0..5 {
+        rig.tick()
+        let ice = answer(mut rig, String("execute if block 6 -61 0 minecraft:frosted_ice"))
+        if ice.contains("Test passed") {
+            froze_b = true
+            break
+        }
+    }
+    assert(froze_b, "9b: piston-shoved falling Zombie with Frost Walker boots should freeze water on shove tick")
+
+    // 9c. Falling ArmorStand wearing Frost Walker boots pushed downward onto stone next to water
+    // by a piston (note: ArmorStand with NoGravity has noPhysics=true, so summon a normal falling
+    // ArmorStand at y=-59.7 right as the piston finishes extending!) -> water freezes on shove tick!
+    rig.console(String("setblock 11 -61 0 minecraft:water"))
+    rig.console(String("setblock 10 -58 0 minecraft:piston[facing=down]"))
+    rig.console(String("setblock 10 -57 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.console(String("summon minecraft:armor_stand 10.5 -59.7 0.5 \{Tags:[\"as_shove\"],fall_distance:5.0d,equipment:\{feet:\{id:\"minecraft:iron_boots\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:frost_walker\":1\}\}\}\}\}"))
+    var froze_c = false
+    for _ in 0..5 {
+        rig.tick()
+        let ice = answer(mut rig, String("execute if block 11 -61 0 minecraft:frosted_ice"))
+        if ice.contains("Test passed") {
+            froze_c = true
+            break
+        }
+    }
+    assert(froze_c, "9c: piston-shoved falling ArmorStand with Frost Walker boots should freeze water on shove tick")
+
+    stopped(mut rig)
+    println("ok onChangedBlock falling stand and shoved living")
+}
+
+// Fix 10 (movement #6): Passenger Boat riding a Minecart does not count toward `maxEntityCramming`.
+fn passenger_boat_excluded_from_cramming(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1469-cram"), String("Squeezed"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule max_entity_cramming 2"))
+    rig.console(String("gamemode survival Squeezed"))
+    rig.console(String("fill -3 -61 -3 3 -61 3 minecraft:stone"))
+    rig.console(String("fill -3 -60 -3 3 -58 3 minecraft:stone"))
+    rig.console(String("fill 0 -60 0 0 -58 0 minecraft:air"))
+    rig.console(String("tp Squeezed 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    // Put 1 Minecart carrying 1 Boat as passenger, plus a Pig and Squeezed in the 1x1 cell.
+    //Wait: test Pig alone with Minecart + passenger Boat first (total overlapping for Pig = 2:
+    // Minecart [non-passenger] + Boat [passenger] -> non-passenger count = 1 <= 1, NO cramming!).
+    rig.console(String("tp Squeezed 0.5 -57 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.console(String("summon minecraft:minecart 0.5 -60.0 0.5 \{Tags:[\"cm1\"]\}"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 0.5 \{Tags:[\"cb1\"]\}"))
+    rig.console(String("ride @e[tag=cb1,limit=1] mount @e[tag=cm1,limit=1]"))
+    rig.console(String("summon minecraft:pig 0.5 -60.0 0.5 \{Tags:[\"cp1\"],NoAI:1b\}"))
+    for _ in 0..40 {
+        rig.tick()
+    }
+    let hp_riding = parse_health(answer(mut rig, String("data get entity @e[tag=cp1,limit=1] Health")))
+    assert(hp_riding == 10.0, "pig overlapping Minecart + passenger Boat must not take cramming damage (max=2), got Health={hp_riding}")
+
+    // Also test player overlapping Minecart + passenger Boat (pushed_by_player)!
+    rig.console(String("kill @e[tag=cp1]"))
+    rig.console(String("tp Squeezed 0.5 -60.0 0.5 0 0"))
+    rig.accept_pending(c)
+    for _ in 0..40 {
+        rig.tick()
+    }
+    let p_hp_riding = parse_health(answer(mut rig, String("data get entity Squeezed Health")))
+    assert(p_hp_riding == 20.0, "player overlapping Minecart + passenger Boat must not take cramming damage (max=2), got Health={p_hp_riding}")
+
+    // Dismount the Boat so both Minecart and Boat are non-passengers (count = 2 > 1) -> cramming!
+    rig.console(String("ride @e[tag=cb1,limit=1] dismount"))
+    var crammed = false
+    for _ in 0..40 {
+        rig.tick()
+        let p_hp = parse_health(answer(mut rig, String("data get entity Squeezed Health")))
+        if p_hp < 20.0 {
+            crammed = true
+            break
+        }
+    }
+    assert(crammed, "player overlapping unmounted Minecart + Boat should take cramming damage (max=2)")
+
+    stopped(mut rig)
+    println("ok passenger boat excluded from cramming")
+}

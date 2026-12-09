@@ -5,6 +5,7 @@
 // can't draw, it draws on the page. Under it, for visitors who don't scroll, a block is mined.
 
 import { useEffect, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { ordered } from '@/lib/dither/bayer';
 import { surface } from '@/lib/dither/canvas';
 import { PAPER, rgb } from '@/lib/dither/math';
@@ -12,14 +13,22 @@ import { still } from '@/lib/dither/motion';
 import { hash } from '@/lib/brand/blocks';
 import { cracks } from '@/lib/brand/slab';
 import { Hero } from '@/lib/brand/hero';
+import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
-
-const LABEL = 'A world of blocks flown over, its chunks generated as fast as Calcite generates them';
 
 type Message = { type: 'size'; w: number; h: number; dpr: number } | { type: 'point'; p: [number, number] | null } | { type: 'wake' } | { type: 'show'; on: boolean };
 
 export function Flyover({ className, cue = false, cps = 2000 }: { className?: string; cue?: boolean; cps?: number }) {
 	const fly = useRef<HTMLDivElement>(null), count = useRef<HTMLSpanElement>(null);
+	const { dict, intl } = useLocale();
+	const chunkTpl = useRef(dict.flyover.chunks);
+	const labelRef = useRef(dict.flyover.label);
+	const intlRef = useRef(intl);
+	useEffect(() => {
+		chunkTpl.current = dict.flyover.chunks;
+		labelRef.current = dict.flyover.label;
+		intlRef.current = intl;
+	}, [dict.flyover.chunks, dict.flyover.label, intl]);
 
 	useEffect(() => {
 		const box = fly.current;
@@ -32,14 +41,14 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 			seed: Math.floor(Math.random() * 1e9),
 		};
 		const shown = (n: number) => {
-			if (count.current) count.current.textContent = `${n.toLocaleString('en-US')} chunks`;
+			if (count.current) count.current.textContent = t(chunkTpl.current, { n: n.toLocaleString(intlRef.current) });
 		};
 		// a canvas of its own each time, since one can be handed to a worker only once
 		const make = () => {
 			const c = document.createElement('canvas');
 			c.className = 'absolute inset-0 size-full cursor-crosshair touch-pan-y';
 			c.setAttribute('role', 'img');
-			c.setAttribute('aria-label', LABEL);
+			c.setAttribute('aria-label', labelRef.current);
 			box.prepend(c);
 			return c;
 		};
@@ -137,14 +146,14 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 
 	return (
 		<div ref={fly} className={cn('relative min-h-[260px]', className)}>
-			<span className="pointer-events-none absolute top-4 right-(--side) z-10 rule bg-paper pointer-coarse:hidden motion-reduce:hidden px-2.5 py-2 font-mono text-xs leading-none">point to steer</span>
+			<span className="pointer-events-none absolute top-4 right-(--side) z-10 rule bg-paper pointer-coarse:hidden motion-reduce:hidden px-2.5 py-2 font-mono text-xs leading-none">{dict.flyover.pointToSteer}</span>
 			<div className="pointer-events-none absolute bottom-5 left-(--side) z-10 flex flex-wrap gap-2 font-mono text-xs leading-none max-sm:hidden">
 				<span ref={count} className="rule bg-paper px-2.5 py-2 tabular-nums">
-					0 chunks
+					{t(dict.flyover.chunks, { n: 0 })}
 				</span>
-				<span className="rule bg-paper px-2.5 py-2">generated at {Math.round(cps).toLocaleString('en-US')} a second, Calcite&apos;s rate</span>
+				<span className="rule bg-paper px-2.5 py-2">{t(dict.flyover.generatedRate, { n: Math.round(cps).toLocaleString(intl) })}</span>
 			</div>
-			{cue && <MineCue />}
+			{cue && <MineCue moreBelow={dict.flyover.moreBelow} />}
 		</div>
 	);
 }
@@ -156,7 +165,7 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 const BLOCK = 16, STAGES = 10, MINE = 1.6, CRUMBLE = 0.45;
 const PAPER_RGB = rgb(PAPER);
 
-function MineCue() {
+function MineCue({ moreBelow }: { moreBelow: string }) {
 	const [on, setOn] = useState(false);
 	const cv = useRef<HTMLCanvasElement>(null);
 
@@ -229,7 +238,7 @@ function MineCue() {
 			onClick={() => document.getElementById('more')?.scrollIntoView({ behavior: still() ? 'auto' : 'smooth' })}
 		>
 			<canvas ref={cv} className="size-8" aria-hidden />
-			<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">more below</span>
+			<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{moreBelow}</span>
 		</button>
 	);
 }

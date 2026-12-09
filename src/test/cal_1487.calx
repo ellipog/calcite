@@ -1,0 +1,508 @@
+/// Unit tests for CAL-1487 (Round 39 normal-play fixes across `combat` #1-#2 and
+/// `commands-advancements` #1-#3):
+///  1. `combat` #1: Splash Water Bottle hurting/killing an Enderman in `Network.shoot_mob` runs
+///     `Network.died` (drops, carried block, XP orbs, `ENTITY_DIE`, kill credit/advancements,
+///     `EntityEvent(3)`) and `PLAYER_HURT_ENTITY` before post-`super.hurtServer` teleport
+///     (`repeatedlyTryToTeleport`, skipped when dead), while genuine arrow dodges still return
+///     with 0 damage and synchronous teleport.
+///  2. `combat` #2: Synchronous `mob.hurt_teleport` inside `Network.hurt_mob` (Shulker `< 50%` HP
+///     melee hit) and `Network.shoot_mob` (Enderman non-living damage `teleport_due`) updates
+///     position and flushes teleport sound/events on the exact hit tick.
+///  3. `commands-advancements` #1: Lethal `PLAYER_HURT_ENTITY` (`adventure/overoverkill`) runs
+///     after `after_kill` (drops, XP orbs, Sculk Catalyst bloom, `EntityEvent(3)`) and before
+///     post-`super.hurtServer` `IronGolem.hurtServer` (`entity.iron_golem.damage`) and
+///     `Squid.hurtServer` (`entity.squid.squirt`/`entity.glow_squid.squirt` + 30 ink particles)
+///     across both `hurt_mob` and `shoot_mob`.
+///  4. `commands-advancements` #2: `block_reacts` `TargetBlock` flushes on
+///     `has_drops() or has_events()` before `target_hit`, so adjacent trapdoor/note-block sounds
+///     and block events precede `adventure/bullseye` (`set_experience` + `system_chat`).
+///  5. `commands-advancements` #3: `hurt_player_by` flushes hurt (`entity.player.hurt`) and Thorns
+///     (`enchant.thorns.hit`) sounds before `entity_hurt_player` (`story/deflect_arrow`
+///     `"Not Today, Thank You"` chat) and `player_hurt_player`.
+module test.cal_1487
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundUseItem}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, check_before, load_vanilla_data, one_player, packet, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_splash_water_enderman_kill_hurt_and_arrow_dodge(v, rsa)
+    fix2_sync_hurt_teleport_shulker_and_enderman(v, rsa)
+    fix3_lethal_overoverkill_golem_and_squid_ordering(v, rsa)
+    fix4_target_block_flush_before_bullseye(v, rsa)
+    fix5_hurt_player_flush_before_deflect_arrow(v, rsa)
+    println("ok")
+}
+
+fn first_index(heard: List<String>, name: str) -> usize? {
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+fn last_index(heard: List<String>, name: str) -> usize? {
+    var found: usize? = none
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            found = some(i)
+        }
+    }
+    return found
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn indices_of(heard: List<String>, name: str) -> List<usize> {
+    var out = List<usize>()
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+// Fix 1 (`combat` #1): Splash Water Bottle killing an Enderman runs `Network.died` (carried block
+// drop, XP orb, `EntityEvent(3)`, kill credit/advancement, zero teleport); non-lethal Splash Water
+// Bottle deals 1.0 damage and teleports synchronously after hurt; genuine arrow dodge deals 0
+// damage and teleports synchronously.
+fn fix1_splash_water_enderman_kill_hurt_and_arrow_dodge(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1487-fix1"), String("Thrower"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Thrower"))
+    rig.console(String("advancement revoke Thrower everything"))
+    rig.console(String("tp Thrower 0.5 -60 0.5 0 55"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 1a: Lethal Splash Water Bottle on a 1 HP Enderman carrying a grass_block.
+    rig.console(String("summon minecraft:enderman 0.5 -60 2.5 \{NoAI:1b,Health:1.0f,carriedBlockState:\{Name:\"minecraft:grass_block\"\},Tags:[\"em_die\"]\}"))
+    rig.console(String("item replace entity Thrower weapon.mainhand with minecraft:splash_potion[minecraft:potion_contents=\{potion:\"minecraft:water\"\}]"))
+    rig.tick()
+
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 55.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    var saw_event3 = false
+    var saw_kill_chat = false
+    var saw_damage = false
+    for _ in 0..25 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.tick()
+        rig.clients[a].listening = false
+        if first_index(rig.clients[a].heard, "damage_event") != none {
+            saw_damage = true
+        }
+        if first_index(rig.clients[a].heard, "entity_event") != none {
+            saw_event3 = true
+        }
+        if first_index(rig.clients[a].heard, "system_chat") != none {
+            saw_kill_chat = true
+        }
+        let item_ok = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+        if item_ok.contains("Test passed") {
+            break
+        }
+    }
+    assert(saw_damage, "Fix 1a: lethal Splash Water Bottle must emit damage_event")
+    assert(saw_event3, "Fix 1a: lethal Splash Water Bottle must emit EntityEvent(3) via Network.died")
+    assert(saw_kill_chat, "Fix 1a: lethal Splash Water Bottle must award Monster Hunter kill advancement")
+    let dropped_item = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(dropped_item.contains("Test passed"), "Fix 1a: killed Enderman must drop carried block/pearl: {dropped_item}")
+    let dropped_xp = answer(mut rig, String("execute if entity @e[type=minecraft:experience_orb]"))
+    assert(dropped_xp.contains("Test passed"), "Fix 1a: killed Enderman must drop XP orb: {dropped_xp}")
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 1b: Non-lethal Splash Water Bottle on a 40 HP Enderman deals 1 damage and teleports after hurt.
+    rig.console(String("summon minecraft:enderman 0.5 -60 2.5 \{NoAI:1b,Tags:[\"em_hurt\"]\}"))
+    rig.console(String("item replace entity Thrower weapon.mainhand with minecraft:splash_potion[minecraft:potion_contents=\{potion:\"minecraft:water\"\}]"))
+    rig.tick()
+    let pos_before = answer(mut rig, String("data get entity @e[tag=em_hurt,limit=1] Pos"))
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: 55.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    var hurt_tick = List<String>()
+    for _ in 0..25 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.tick()
+        rig.clients[a].listening = false
+        if first_index(rig.clients[a].heard, "damage_event") != none {
+            hurt_tick = rig.clients[a].heard.copy()
+            break
+        }
+    }
+    assert(not hurt_tick.is_empty(), "Fix 1b: non-lethal Splash Water Bottle must damage Enderman")
+    check_before(hurt_tick, "damage_event", "entity_event")
+    check_before(hurt_tick, "damage_event", "level_event")
+    let hp_after = answer(mut rig, String("data get entity @e[tag=em_hurt,limit=1] Health"))
+    assert(hp_after.contains("39.0f"), "Fix 1b: Enderman must take 1.0 water damage, got: {hp_after}")
+    let pos_after = answer(mut rig, String("data get entity @e[tag=em_hurt,limit=1] Pos"))
+    assert(pos_after != pos_before, "Fix 1b: hurt Enderman must teleport away (before={pos_before}, after={pos_after})")
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 1c: Genuine arrow dodge on an Enderman deals 0 damage and teleports synchronously.
+    rig.console(String("summon minecraft:enderman 0.5 -60 3.5 \{NoAI:1b,Tags:[\"em_dodge\"]\}"))
+    rig.tick()
+    let dodge_before = answer(mut rig, String("data get entity @e[tag=em_dodge,limit=1] Pos"))
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -58.5 2.8 \{Motion:[0.0d,0.0d,1.5d]\}"))
+    rig.tick()
+    rig.clients[a].listening = false
+    let dodge_hp = answer(mut rig, String("data get entity @e[tag=em_dodge,limit=1] Health"))
+    assert(dodge_hp.contains("40.0f"), "Fix 1c: arrow dodge must deal 0 damage, got: {dodge_hp}")
+    let dodge_after = answer(mut rig, String("data get entity @e[tag=em_dodge,limit=1] Pos"))
+    assert(dodge_after != dodge_before, "Fix 1c: Enderman must teleport synchronously on arrow dodge")
+    assert(first_index(rig.clients[a].heard, "damage_event") == none, "Fix 1c: arrow dodge must not emit damage_event: {rig.clients[a].heard}")
+    assert(first_index(rig.clients[a].heard, "level_event") != none, "Fix 1c: arrow dodge must emit level_event 2018 synchronously")
+
+    stopped(mut rig)
+    println("ok fix1_splash_water_enderman_kill_hurt_and_arrow_dodge")
+}
+
+// Fix 2 (`combat` #2): Synchronous `mob.hurt_teleport` in `Network.hurt_mob` (Shulker `< 50%` HP)
+// and `Network.shoot_mob` (Enderman non-living `teleport_due`) teleports and flushes on the exact
+// hit tick rather than waiting for the next tick.
+fn fix2_sync_hurt_teleport_shulker_and_enderman(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1487-fix2"), String("Striker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty peaceful"))
+    rig.console(String("gamemode survival Striker"))
+    rig.console(String("tp Striker 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 2a: Melee hit on Shulkers below 50% HP triggers synchronous `hurt_teleport` inside `hurt_mob`.
+    // Use peaceful-safe? No, shulkers despawn in peaceful; switch to normal and use stone room.
+    rig.console(String("difficulty normal"))
+    rig.tick()
+    var shulker_teleported_same_tick = false
+    for attempt in 0..48 {
+        rig.console(String("kill @e[tag=sh_tp]"))
+        rig.tick()
+        rig.console(String("summon minecraft:shulker 0.5 -60 2.5 \{Health:10.0f,Peek:30b,Tags:[\"sh_tp\"]\}"))
+        rig.tick()
+        let sid = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+        let before = answer(mut rig, String("data get entity @e[tag=sh_tp,limit=1] Pos"))
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.send(a, packet(ServerboundAttack { entity_id: sid }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        rig.clients[a].listening = false
+        let after = answer(mut rig, String("data get entity @e[tag=sh_tp,limit=1] Pos"))
+        if after != before {
+            // Must have emitted `level_event` (2016) synchronously on this exact attack tick!
+            assert(first_index(rig.clients[a].heard, "level_event") != none, "Fix 2a (attempt {attempt}): Shulker teleport must flush level_event 2016 on the exact attack tick: {rig.clients[a].heard}")
+            check_before(rig.clients[a].heard, "damage_event", "level_event")
+            shulker_teleported_same_tick = true
+            break
+        }
+    }
+    assert(shulker_teleported_same_tick, "Fix 2a: Shulker below 50% HP never teleported synchronously on melee hit across 48 attempts")
+    rig.console(String("kill @e[tag=sh_tp]"))
+    rig.tick()
+
+    // 2b: Non-living `shoot_mob` damage on an Enderman triggers synchronous `hurt_teleport`.
+    var enderman_teleported_same_tick = false
+    for attempt in 0..24 {
+        rig.console(String("kill @e[tag=em_nl]"))
+        rig.tick()
+        rig.console(String("summon minecraft:enderman 0.5 -60 2.5 \{NoAI:1b,Tags:[\"em_nl\"]\}"))
+        rig.tick()
+        let before = answer(mut rig, String("data get entity @e[tag=em_nl,limit=1] Pos"))
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.console(String("damage @e[tag=em_nl,limit=1] 1 minecraft:falling_anvil"))
+        rig.tick()
+        rig.clients[a].listening = false
+        let after = answer(mut rig, String("data get entity @e[tag=em_nl,limit=1] Pos"))
+        if first_index(rig.clients[a].heard, "level_event") != none {
+            assert(after != before, "Fix 2b (attempt {attempt}): Enderman Pos must update synchronously on teleport")
+            check_before(rig.clients[a].heard, "damage_event", "entity_event")
+            check_before(rig.clients[a].heard, "damage_event", "level_event")
+            enderman_teleported_same_tick = true
+            break
+        }
+    }
+    assert(enderman_teleported_same_tick, "Fix 2b: Enderman non-living shoot_mob damage never teleported synchronously across 24 attempts")
+
+    stopped(mut rig)
+    println("ok fix2_sync_hurt_teleport_shulker_and_enderman")
+}
+
+// Fix 3 (`commands-advancements` #1):
+//  3a: Lethal >=100-damage Mace smash killing an Iron Golem sends death drops (`add_entity`) and
+//      `EntityEvent(3)` BEFORE `adventure/overoverkill` (`set_experience` + `system_chat`), and
+//      sends `entity.iron_golem.damage` (`sound`) AFTER `system_chat`.
+//  3b: Lethal melee Squid kill near a Sculk Catalyst and ranged Glow Squid kill near a Sculk
+//      Catalyst send `"It Spreads"` (`system_chat`), death drops (`add_entity`), and
+//      `EntityEvent(3)` BEFORE `entity.squid.squirt`/`entity.glow_squid.squirt` (`sound`) and
+//      30 ink `level_particles`.
+fn fix3_lethal_overoverkill_golem_and_squid_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1487-fix3"), String("Smasher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Smasher"))
+    rig.console(String("effect give Smasher minecraft:resistance 600 4 true"))
+    rig.console(String("advancement revoke Smasher everything"))
+    rig.console(String("tp Smasher 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 3a: Lethal >=100-dmg Mace smash killing an Iron Golem.
+    rig.console(String("item replace entity Smasher weapon.mainhand with minecraft:mace[minecraft:enchantments=\{\"minecraft:density\":5\}]"))
+    rig.console(String("summon minecraft:iron_golem 0.5 -60 2.5 \{NoAI:1b,Tags:[\"f3_golem\"]\}"))
+    rig.tick()
+    let golem_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    // Teleport up 30 blocks and descend in <=7-block airborne steps (avoiding moved-too-quickly)
+    // so fall_distance >= 29 (Density V Mace >= 100 dmg) with full attack charge.
+    rig.console(String("tp Smasher 0.5 -30.0 1.5 0 35"))
+    rig.tick()
+    rig.accept_pending(a)
+    for _ in 0..20 {
+        rig.tick()
+    }
+    for py in [-37.0, -44.0, -51.0, -58.0, -59.5] {
+        rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: py, z: 1.5, flags: 0u8 }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+    }
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: golem_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let golem_heard = rig.clients[a].heard.copy()
+    let xp_idx = first_index(golem_heard, "set_experience") ?? panic("Fix 3a: expected set_experience from Over-Overkill: {golem_heard}")
+    let chat_idx = first_index(golem_heard, "system_chat") ?? panic("Fix 3a: expected system_chat from Over-Overkill: {golem_heard}")
+    let ev3_idx = first_index(golem_heard, "entity_event") ?? panic("Fix 3a: expected EntityEvent(3) from Iron Golem death: {golem_heard}")
+    let drop_idx = first_index(golem_heard, "add_entity") ?? panic("Fix 3a: expected death drop add_entity from Iron Golem: {golem_heard}")
+    assert(drop_idx < xp_idx and drop_idx < chat_idx, "Fix 3a: death drops must precede Over-Overkill XP/chat (drop={drop_idx}, xp={xp_idx}, chat={chat_idx}): {golem_heard}")
+    assert(ev3_idx < xp_idx and ev3_idx < chat_idx, "Fix 3a: EntityEvent(3) must precede Over-Overkill XP/chat (ev3={ev3_idx}, xp={xp_idx}, chat={chat_idx}): {golem_heard}")
+    // `entity.iron_golem.damage` plays after `super.hurtServer` returns (after `system_chat`!).
+    let last_sound = last_index(golem_heard, "sound") ?? panic("Fix 3a: expected sounds: {golem_heard}")
+    assert(last_sound > chat_idx, "Fix 3a: entity.iron_golem.damage sound must come AFTER Over-Overkill system_chat (chat={chat_idx}, last_sound={last_sound}): {golem_heard}")
+
+    // 3b: Lethal melee Squid kill near Sculk Catalyst (Squid squirt + 30 ink particles AFTER
+    // "It Spreads" chat, catalyst bloom, drops, and EntityEvent(3)).
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.console(String("advancement revoke Smasher everything"))
+    rig.console(String("item replace entity Smasher weapon.mainhand with minecraft:diamond_sword"))
+    rig.console(String("tp Smasher 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.console(String("setblock 0 -60 4 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:squid 0.5 -60 2.5 \{NoAI:1b,Health:1.0f,Tags:[\"f3_squid\"]\}"))
+    rig.tick()
+    let squid_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: squid_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let sq_heard = rig.clients[a].heard.copy()
+    let sq_chat = first_index(sq_heard, "system_chat") ?? panic("Fix 3b melee: expected It Spreads system_chat: {sq_heard}")
+    let sq_ev3 = first_index(sq_heard, "entity_event") ?? panic("Fix 3b melee: expected EntityEvent(3): {sq_heard}")
+    let sq_particles = indices_of(sq_heard, "level_particles")
+    let sq_sounds = indices_of(sq_heard, "sound")
+    assert(sq_chat < sq_ev3, "Fix 3b melee: It Spreads chat must precede EntityEvent(3): {sq_heard}")
+    // All 30 squid_ink particles must come AFTER EntityEvent(3) (Sculk Catalyst's 1 bloom
+    // particle comes before EntityEvent(3), and squirt sound comes strictly between EntityEvent(3)
+    // and the 30 ink particles).
+    var sq_ink_after_ev3 = List<usize>()
+    for pi in sq_particles {
+        if pi > sq_ev3 {
+            sq_ink_after_ev3.push(pi)
+        }
+    }
+    assert(sq_ink_after_ev3.len() >= 30, "Fix 3b melee: all 30 squid_ink particles must come AFTER EntityEvent(3) (got {sq_ink_after_ev3.len()}): {sq_heard}")
+    let first_sq_ink = sq_ink_after_ev3[0]
+    var squirt_after_ev3 = false
+    for si in sq_sounds {
+        if si > sq_ev3 and si < first_sq_ink {
+            squirt_after_ev3 = true
+        }
+    }
+    assert(squirt_after_ev3, "Fix 3b melee: entity.squid.squirt sound must come AFTER EntityEvent(3) and BEFORE 30 ink particles (ev3={sq_ev3}, ink={first_sq_ink}, sounds={sq_sounds}): {sq_heard}")
+
+    // 3c: Lethal ranged Glow Squid kill near Sculk Catalyst (`shoot_mob` path).
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.console(String("advancement revoke Smasher everything"))
+    rig.console(String("summon minecraft:glow_squid 0.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:[\"f3_glow\"]\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:arrow 0.5 -59.5 2.4 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"f3_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=f3_arr,limit=1] Owner set from entity Smasher UUID"))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let gs_heard = rig.clients[a].heard.copy()
+    let gs_chat = first_index(gs_heard, "system_chat") ?? panic("Fix 3c ranged: expected It Spreads system_chat: {gs_heard}")
+    let gs_ev3 = first_index(gs_heard, "entity_event") ?? panic("Fix 3c ranged: expected EntityEvent(3): {gs_heard}")
+    let gs_particles = indices_of(gs_heard, "level_particles")
+    let gs_sounds = indices_of(gs_heard, "sound")
+    assert(gs_chat < gs_ev3, "Fix 3c ranged: It Spreads chat must precede EntityEvent(3): {gs_heard}")
+    var gs_ink_after_ev3 = List<usize>()
+    for pi in gs_particles {
+        if pi > gs_ev3 {
+            gs_ink_after_ev3.push(pi)
+        }
+    }
+    assert(gs_ink_after_ev3.len() >= 30, "Fix 3c ranged: all 30 glow_squid_ink particles must come AFTER EntityEvent(3) (got {gs_ink_after_ev3.len()}): {gs_heard}")
+    let first_gs_ink = gs_ink_after_ev3[0]
+    var glow_squirt_after_ev3 = false
+    for si in gs_sounds {
+        if si > gs_ev3 and si < first_gs_ink {
+            glow_squirt_after_ev3 = true
+        }
+    }
+    assert(glow_squirt_after_ev3, "Fix 3c ranged: entity.glow_squid.squirt sound must come AFTER EntityEvent(3) and BEFORE 30 ink particles (ev3={gs_ev3}, ink={first_gs_ink}, sounds={gs_sounds}): {gs_heard}")
+
+    stopped(mut rig)
+    println("ok fix3_lethal_overoverkill_golem_and_squid_ordering")
+}
+
+// Fix 4 (`commands-advancements` #2): `block_reacts` flushes `TargetBlock` redstone events
+// (`has_drops() or has_events()`) before `target_hit`, so an adjacent bell/trapdoor's
+// `sound` (with zero drops) precedes `adventure/bullseye` (`set_experience` and `system_chat`).
+fn fix4_target_block_flush_before_bullseye(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1487-fix4"), String("Archer"))
+    var rig = made
+    let b = rig.join(String("Listener"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Archer"))
+    rig.console(String("gamemode survival Listener"))
+    rig.console(String("advancement revoke Archer everything"))
+    rig.console(String("tp Archer -15.5 -60 0.5 -90 0"))
+    rig.console(String("tp Listener 14.5 -60 2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Target at (15, -59, 0): 30.5 blocks from Archer (>= 30 for Bullseye, < 32 for Bell sound).
+    rig.console(String("setblock 15 -59 0 minecraft:target"))
+    rig.console(String("setblock 15 -58 0 minecraft:bell[attachment=floor,facing=north]"))
+    rig.console(String("setblock 15 -59 1 minecraft:oak_trapdoor[facing=north,half=bottom,open=false]"))
+    rig.tick()
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.console(String("summon minecraft:arrow 14.8 -58.5 0.5 \{Motion:[1.0d,0.0d,0.0d],Tags:[\"f4_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=f4_arr,limit=1] Owner set from entity Archer UUID"))
+    rig.tick()
+    rig.clients[a].listening = false
+    rig.clients[b].listening = false
+
+    let heard_a = rig.clients[a].heard.copy()
+    let xp_idx = first_index(heard_a, "set_experience") ?? panic("Fix 4: expected set_experience from Bullseye on Archer: {heard_a}")
+    let chat_a = first_index(heard_a, "system_chat") ?? panic("Fix 4: expected system_chat from Bullseye on Archer: {heard_a}")
+    let snd_a = first_index(heard_a, "sound") ?? panic("Fix 4: expected bell sound on Archer: {heard_a}")
+    assert(snd_a < xp_idx and snd_a < chat_a, "Fix 4: bell sound must precede Bullseye XP/chat on Archer (snd={snd_a}, xp={xp_idx}, chat={chat_a}): {heard_a}")
+
+    let heard_b = rig.clients[b].heard.copy()
+    let chat_b = first_index(heard_b, "system_chat") ?? panic("Fix 4: expected Bullseye system_chat on Listener: {heard_b}")
+    let sounds_b = indices_of(heard_b, "sound")
+    var before_b = 0
+    for si in sounds_b {
+        if si < chat_b {
+            before_b += 1
+        }
+    }
+    assert(before_b >= 2, "Fix 4: Listener must receive both bell and trapdoor sounds before Bullseye chat (sounds={sounds_b}, chat={chat_b}): {heard_b}")
+
+    stopped(mut rig)
+    println("ok fix4_target_block_flush_before_bullseye")
+}
+
+// Fix 5 (`commands-advancements` #3): `hurt_player_by` flushes `entity.player.hurt` and
+// `enchant.thorns.hit` sounds before `entity_hurt_player` (`story/deflect_arrow`
+// `"Not Today, Thank You"` chat) and `player_hurt_player`.
+fn fix5_hurt_player_flush_before_deflect_arrow(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1487-fix5"), String("Defender"))
+    var rig = made
+    let b = rig.join(String("Watcher"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Defender"))
+    rig.console(String("gamemode survival Watcher"))
+    rig.console(String("advancement revoke Defender everything"))
+    rig.console(String("advancement revoke Watcher everything"))
+    rig.console(String("tp Defender 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Watcher 2.5 -60 0.5 90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Defender raises a shield facing south (`+Z`) for 6 ticks so the shield is active.
+    rig.console(String("item replace entity Defender weapon.mainhand with minecraft:shield"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..7 {
+        rig.tick()
+    }
+
+    // Shoot an arrow straight into Defender's shield from south (`+Z`); Watcher must receive BOTH
+    // `item.shield.block` and `entity.player.hurt` (`sound` x2) BEFORE `"Not Today, Thank You"`
+    // (`system_chat`).
+    rig.console(String("summon minecraft:arrow 0.5 -59.0 3.0 \{Motion:[0.0d,0.0d,-1.5d]\}"))
+    var watcher_heard = List<String>()
+    for _ in 0..10 {
+        rig.clients[b].heard = List<String>()
+        rig.clients[b].listening = true
+        rig.tick()
+        rig.clients[b].listening = false
+        if first_index(rig.clients[b].heard, "system_chat") != none {
+            watcher_heard = rig.clients[b].heard.copy()
+            break
+        }
+    }
+    assert(not watcher_heard.is_empty(), "Fix 5: Defender blocking arrow never broadcast Not Today, Thank You to Watcher")
+    let chat_idx = first_index(watcher_heard, "system_chat") ?? panic("Fix 5: expected system_chat on Watcher: {watcher_heard}")
+    let sounds = indices_of(watcher_heard, "sound")
+    var sounds_before_chat = 0
+    for si in sounds {
+        if si < chat_idx {
+            sounds_before_chat += 1
+        }
+    }
+    assert(sounds_before_chat >= 2, "Fix 5: Watcher must receive both item.shield.block AND entity.player.hurt before Not Today, Thank You chat (sounds={sounds}, chat={chat_idx}): {watcher_heard}")
+    assert(count_heard(watcher_heard, "sound") >= 2, "Fix 5: expected at least 2 sounds on Watcher: {watcher_heard}")
+
+    stopped(mut rig)
+    println("ok fix5_hurt_player_flush_before_deflect_arrow")
+}

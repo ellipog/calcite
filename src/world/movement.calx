@@ -419,6 +419,35 @@ impl MovementStates {
         return some(top + oy)
     }
 
+    /// `shape_top` evaluating live block-entity collision shapes at `x`, `y`, `z`: open
+    /// `ShulkerBoxBlock` lids (`lid_box`) and `minecraft:moving_piston` pieces (`moving_shape`),
+    /// matching `BlockStateBase.getCollisionShape(level, pos).max(Y)` (`EvokerAttackSpellGoal`,
+    /// CAL-1471).
+    pub fn shape_top_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> f64? {
+        if self.kinds[usize(state)] == SHULKER {
+            let progress = blocks.shulker_progress(x, y, z)
+            if progress > 0.0f32 {
+                return some(self.lid_box(state, progress).max_y)
+            }
+            return some(1.0)
+        }
+        if f.block(state) == f.ids.moving_piston {
+            let pieces = blocks.moving_shape(x, y, z, -1) else return none
+            var top: f64? = none
+            for (s, _, dy, _) in pieces {
+                if let pt = self.shape_top(f, s, x, z) {
+                    let y1 = pt + dy
+                    top = match top {
+                        some(cur) => some(if y1 > cur { y1 } else { cur }),
+                        none => some(y1),
+                    }
+                }
+            }
+            return top
+        }
+        return self.shape_top(f, state, x, z)
+    }
+
     /// The bottom of the state's collision shape with an empty context at `x`, `z`, as
     /// `shape_top` has its top, `getCollisionShape(level, pos).min(Y)`: none where it has no
     /// shape, as `DismountHelper.findCeilingFrom` reads it (CAL-700).
@@ -445,6 +474,35 @@ impl MovementStates {
         return some(bottom + oy)
     }
 
+    /// `shape_bottom` evaluating live block-entity collision shapes at `x`, `y`, `z`: open
+    /// `ShulkerBoxBlock` lids (`lid_box`) and `minecraft:moving_piston` pieces (`moving_shape`),
+    /// matching `BlockStateBase.getCollisionShape(level, pos).min(Y)` (`DismountHelper.findCeilingFrom`,
+    /// CAL-1477).
+    pub fn shape_bottom_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> f64? {
+        if self.kinds[usize(state)] == SHULKER {
+            let progress = blocks.shulker_progress(x, y, z)
+            if progress > 0.0f32 {
+                return some(self.lid_box(state, progress).min_y)
+            }
+            return some(0.0)
+        }
+        if f.block(state) == f.ids.moving_piston {
+            let pieces = blocks.moving_shape(x, y, z, -1) else return none
+            var bottom: f64? = none
+            for (s, _, dy, _) in pieces {
+                if let pb = self.shape_bottom(f, s, x, z) {
+                    let y0 = pb + dy
+                    bottom = match bottom {
+                        some(cur) => some(if y0 < cur { y0 } else { cur }),
+                        none => some(y0),
+                    }
+                }
+            }
+            return bottom
+        }
+        return self.shape_bottom(f, state, x, z)
+    }
+
     /// Whether the state is a shulker box's, whose shape is its lid's (D695).
     pub fn is_lid(self, state: u32) -> bool {
         return self.kinds[usize(state)] == SHULKER
@@ -458,15 +516,86 @@ impl MovementStates {
     }
 
     /// `state_boxes` in `blocks`, where a shulker box's lid opens as its block entity has it, its
-    /// shape growing with it, `lid_box` (D695).
+    /// shape growing with it, `lid_box` (D695), and a moving piston's live shape comes from its
+    /// block entity, `moving_shape` (CAL-1477).
     pub fn boxes_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32, mover: Mover) -> List<Aabb> {
         if self.kinds[usize(state)] == SHULKER {
             return [self.lid_box(state, blocks.shulker_progress(x, y, z))]
+        }
+        if f.block(state) == f.ids.moving_piston {
+            var out = List<Aabb>()
+            if let pieces = blocks.moving_shape(x, y, z, mover.noclip) {
+                let empty = Mover.empty()
+                for (s, dx, dy, dz) in pieces {
+                    for part in self.state_boxes(f, s, x, y, z, empty) {
+                        out.push(Aabb {
+                            min_x: part.min_x + dx,
+                            min_y: part.min_y + dy,
+                            min_z: part.min_z + dz,
+                            max_x: part.max_x + dx,
+                            max_y: part.max_y + dy,
+                            max_z: part.max_z + dz,
+                        })
+                    }
+                }
+            }
+            return out
         }
         if self.on_lava(blocks, state, x, y, z, mover) {
             return [Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 }]
         }
         return self.state_boxes(f, state, x, y, z, mover)
+    }
+
+    /// `state.getCollisionShape(level, pos, context).isEmpty()` for an entity `mover` at `x`, `y`,
+    /// `z`, evaluating live `moving_piston` pieces, `scaffolding` feet height/descending,
+    /// `powder_snow` fall distance/walking, and `lava` strider standing (CAL-1485).
+    pub fn collision_empty_for<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32, mover: Mover) -> bool {
+        if f.block(state) == f.ids.moving_piston {
+            let pieces = blocks.moving_shape(x, y, z, mover.noclip) else return true
+            for (pstate, _, _, _) in pieces {
+                if not f.collision_empty(pstate) {
+                    return false
+                }
+            }
+            return true
+        }
+        let kind = self.kinds[usize(state)]
+        if kind == SHULKER or kind == MOVED {
+            return false
+        }
+        if kind == PLAIN {
+            return self.shapes[usize(state)] == 0
+        }
+        if kind == LAVA_SOURCE {
+            return not self.on_lava(blocks, state, x, y, z, mover)
+        }
+        if kind == LAVA_FLOWING {
+            return true
+        }
+        if mover.placement and (kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE or kind == POWDER_SNOW) {
+            return true
+        }
+        let fy = f64(y)
+        if kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE {
+            if mover.y > fy + 1.0 - f64(1.0e-5f32) and not mover.descending {
+                return false
+            }
+            if kind == SCAFFOLD_UNSTABLE and mover.y > fy + 0.0 - f64(1.0e-5f32) {
+                return false
+            }
+            return true
+        }
+        if kind == POWDER_SNOW {
+            if mover.fall > 2.5 {
+                return false
+            }
+            if mover.falling_block or (mover.walks_on_snow and mover.y > fy + 1.0 - f64(1.0e-5f32) and not mover.descending) {
+                return false
+            }
+            return true
+        }
+        return true
     }
 
     // Whether `mover` stands on the lava `state` at x, y, z, as `LiquidBlock.getCollisionShape`

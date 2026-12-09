@@ -96,7 +96,7 @@ import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{tick_fluid}
 import world.brewing.{BrewingState, brewing_tick, loaded_ingredient}
 import world.furnace.{campfire_tick, furnace_tick}
-import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick, replace_container_slot, set_container_slot}
+import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.post_process.{post_process}
@@ -147,12 +147,12 @@ import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.natural.{SpawnLevel, StartAt, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import world.pos.{BlockPos, ChunkPos}
-import world.spawn.{respawn_pos, respawn_pos_in_cave, standing_y}
+import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.chunk_reads.{ChunkReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
-import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
+import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
@@ -170,7 +170,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
-import worldgen.shapes.{update_from_neighbours, update_shape}
+import worldgen.shapes.{Shape, edge_faces, update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, direction_property}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Bounds, EntityInfo, Template, TemplateAsk, empty_template, template_file_parts, template_from, template_of, tree_report}
@@ -526,6 +526,15 @@ fn listens(saved: Tag) -> bool {
     }
     let Tag.Str(id) = c["id"] else return false
     return id == "minecraft:sculk_sensor" or id == "minecraft:calibrated_sculk_sensor" or id == "minecraft:sculk_shrieker" or id == "minecraft:sculk_catalyst"
+}
+
+fn is_catalyst(saved: Tag) -> bool {
+    let Tag.Compound(c) = saved else return false
+    if not c.contains("id") {
+        return false
+    }
+    let Tag.Str(id) = c["id"] else return false
+    return id == "minecraft:sculk_catalyst"
 }
 
 /// A chunk's packet, as the level gives it to send.
@@ -1439,11 +1448,6 @@ pub struct Level {
     /// The item codecs, which the network lends while the block ticks run, for what a crafter
     /// crafts (CAL-338).
     pub items: ItemCodecs? = none
-    /// The maps there's data for, the next map ID and the maps a crafter made, the network giving
-    /// the first two while the block ticks run and making the last (CAL-495).
-    pub map_facts: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
-    pub next_map: i32 = 0
-    pub made_maps: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
     /// The server's crafter `RecipeCache`, lent with the maps while the block ticks run, and
     /// given back (CAL-1201).
     pub crafter_recipes: RecipeCache? = none
@@ -1566,9 +1570,17 @@ pub struct Level {
     /// Whether the block entity `resume_block_entities` last stopped at ticks for the first time,
     /// which a creaking heart's tick reads (CAL-412, CAL-752).
     pub resumed_first: bool = false
-    // The doubles a planted huge fungus's worker drew for the stacks the block it breaks drops,
-    // three a stack, which `drop_resources` pops them by as the level breaks it (CAL-754).
-    drawn_drops: List<f64>? = none
+    // The doubles a planted huge fungus's worker drew for the stacks each block it breaks (and
+    // any synchronous `updateNeighbourShapes` cascade breaks) drops, three a stack, which
+    // `drop_resources` pops in order as the level breaks them (CAL-754, CAL-1466).
+    drawn_drops: List<List<f64>> = List<List<f64>>()
+    drawn_drops_at: usize = 0
+    drawn_tnt_turns: List<f64> = List<f64>()
+    drawn_tnt_at: usize = 0
+    drawn_toggle_floats: List<f32> = List<f32>()
+    drawn_toggle_at: usize = 0
+    drawn_shape_ints: List<i32> = List<i32>()
+    drawn_shape_at: usize = 0
     /// What the last placing kept threw, `PlaceBack.thrown`, for `place feature` and `place
     /// template` to report (CAL-799).
     pub place_thrown: Thrown? = none
@@ -1598,6 +1610,10 @@ pub struct Level {
     /// Whether `resume_block_entities` last stopped for synchronous drops from a finishing piston
     /// move (`PistonMovingBlockEntity.tick`, CAL-1463).
     pub stopped_for_drops: bool = false
+    /// Pending second phase (`suckInItems`) of a `HOPPER_TICKER` that yielded between `ejectItems`
+    /// and `suckInItems` so synchronous drops/events from `ejectItems` flush into `hopper_world`
+    /// first (`HopperBlockEntity.tryMoveItems`, CAL-1475).
+    pub hopper_resume: (i32, i32, i32, u32, bool)? = none
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -2385,20 +2401,21 @@ impl Level {
         if not self.full(pos) {
             return none
         }
+        let facts = if let shared = self.shared_env() { some(shared.value.facts.copy()) } else { none }
         let k = pos.pack()
         if self.columns.live.contains(k) {
             let from = if ceiling { top } else { top.min(self.columns.live[k].height(MOTION_BLOCKING, x & 15, z & 15)) }
-            return standing_y(states, self.columns.live[k], self, x, from, z)
+            return standing_y_live(states, facts, self.columns.live[k], self, x, from, z)
         }
         match self.columns.slots[k] {
             Body.Saved(s) => {
                 let from = if ceiling { top } else { top.min(s.chunk.value.height(MOTION_BLOCKING, x & 15, z & 15)) }
-                return standing_y(states, s.chunk.value, self, x, from, z)
+                return standing_y_live(states, facts, s.chunk.value, self, x, from, z)
             },
             Body.Flat => {
                 if let f = self.columns.flat {
                     let from = if ceiling { top } else { top.min(f.chunk.height(MOTION_BLOCKING, x & 15, z & 15)) }
-                    return standing_y(states, f.chunk, self, x, from, z)
+                    return standing_y_live(states, facts, f.chunk, self, x, from, z)
                 }
             },
             Body.Loading => {},
@@ -3408,15 +3425,16 @@ impl Level {
         if not self.full(pos) {
             return none
         }
+        let facts = if let shared = self.shared_env() { some(shared.value.facts.copy()) } else { none }
         let k = pos.pack()
         if self.columns.live.contains(k) {
-            return column_respawn_pos(states, self.columns.live[k], x, z, cave_top)
+            return column_respawn_pos(states, facts, self.columns.live[k], self, x, z, cave_top)
         }
         match self.columns.slots[k] {
-            Body.Saved(s) => return column_respawn_pos(states, s.chunk.value, x, z, cave_top),
+            Body.Saved(s) => return column_respawn_pos(states, facts, s.chunk.value, self, x, z, cave_top),
             Body.Flat => {
                 if let f = self.columns.flat {
-                    return column_respawn_pos(states, f.chunk, x, z, cave_top)
+                    return column_respawn_pos(states, facts, f.chunk, self, x, z, cave_top)
                 }
             },
             Body.Loading => {},
@@ -4009,13 +4027,6 @@ impl Level {
         if self.env == none {
             self.running.clear()
         }
-    }
-
-    // `map_post_processed` of what a crafter made, `stack`, with the maps the network gave the
-    // level, where it has the item codecs (CAL-495).
-    fn map_crafted(self, stack: Tag) -> (Tag?, (i32, i32, bool)?) {
-        let items = self.items else return (some(stack.copy()), none)
-        return map_post_processed(some(stack.copy()), items, self.map_facts, self.next_map)
     }
 
     /// Whether a tick of one of the blocks `blocks` is among the block ticks taken, as a dropper's
@@ -5138,7 +5149,9 @@ impl Level {
                 return
             }
         }
-        _ = self.set_block_limited(x, y, z, faced, 3, UPDATE_LIMIT)
+        if not self.set_block_limited(x, y, z, faced, 3, UPDATE_LIMIT) {
+            return
+        }
         if let n = name {
             var parts = JavaHashMap<String, Tag>()
             parts.insert(String("minecraft:custom_name"), n.copy())
@@ -6770,6 +6783,7 @@ impl Level {
         self.ticker_at = 0
         self.tickers_kept.clear()
         self.tickers_run = runs
+        self.hopper_resume = none
     }
 
     // Whether a shrieker heard a vibration or an entity's listener heard a game event, for the
@@ -6858,6 +6872,24 @@ impl Level {
         var kept = self.tickers_kept.copy()
         self.tickers_kept.clear()
         var i = self.ticker_at
+        if let (hx, hy, hz, hstate, hejected) = self.hopper_resume.take() {
+            let hp = BlockPos { x: hx, y: hy, z: hz }.pack()
+            push_context_values("block_entity", [hp])
+            self.ticker_framed = true
+            let had = self.dropped.len()
+            let hoppers = self.hoppers.take() ?? Hoppers()
+            match hopper_tick_suck(f, mut self, hstate, hx, hy, hz, hejected, hoppers) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+            self.hoppers = some(hoppers)
+            if self.dropped.len() > had or self.hearing_waits() {
+                self.stopped_for_drops = self.dropped.len() > had
+                self.ticker_at = i
+                self.tickers_kept = kept
+                return some((hx, hy, hz))
+            }
+        }
         while i < self.tickers.len() {
             let t = self.tickers[i]
             i += 1
@@ -6897,6 +6929,7 @@ impl Level {
                 continue
             }
             if ticker == COOKING_TICKER or ticker == COOLING_TICKER {
+                let had = self.dropped.len()
                 // `CampfireBlockEntity.cookTick` and `cooldownTick` (CAL-465), apart as they need
                 // the world's recipes.
                 match campfire_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, ticker == COOKING_TICKER) {
@@ -6904,8 +6937,10 @@ impl Level {
                     err(thrown) => self.report(thrown.message),
                 }
                 // Its `BLOCK_CHANGE` as it cooked something heard by an entity's listener, told it
-                // then (CAL-1017).
-                if self.hearing_waits() {
+                // then (CAL-1017), and cooked items dropped synchronously before later block
+                // entities tick (CAL-1468).
+                if self.dropped.len() > had or self.hearing_waits() {
+                    self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
                     self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -6913,14 +6948,39 @@ impl Level {
                 continue
             }
             if ticker == HOPPER_TICKER {
-                // `HopperBlockEntity.pushItemsTick` (CAL-277), apart as it needs the world's items
-                // and keeps when each hopper ticked.
+                let had = self.dropped.len()
+                let heard_before = self.events.len()
+                // `HopperBlockEntity.pushItemsTick` (CAL-277, CAL-1475): run `ejectItems` first
+                // and yield before `suckInItems` whenever `ejectItems` produced drops, events, or
+                // pending hearings so newly dropped items enter `hopper_world` and events/spawns
+                // precede any sucked-item removal.
                 var hoppers = self.hoppers.take() ?? Hoppers()
-                match hopper_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, mut hoppers) {
-                    ok => {},
+                var ejected: bool? = none
+                match hopper_tick_eject(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, mut hoppers) {
+                    ok(v) => ejected = v,
                     err(thrown) => self.report(thrown.message),
                 }
+                if let e = ejected {
+                    if self.dropped.len() > had or self.hearing_waits() or self.events.len() > heard_before {
+                        self.hoppers = some(hoppers)
+                        self.hopper_resume = some((t.pos.x, t.pos.y, t.pos.z, state, e))
+                        self.stopped_for_drops = self.dropped.len() > had or self.events.len() > heard_before
+                        self.ticker_at = i
+                        self.tickers_kept = kept
+                        return some((t.pos.x, t.pos.y, t.pos.z))
+                    }
+                    match hopper_tick_suck(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, e, hoppers) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
                 self.hoppers = some(hoppers)
+                if self.dropped.len() > had or self.hearing_waits() {
+                    self.stopped_for_drops = self.dropped.len() > had
+                    self.ticker_at = i
+                    self.tickers_kept = kept
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             if ticker == BELL_TICKER {
@@ -6945,11 +7005,20 @@ impl Level {
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
             if ticker == BREWING_TICKER {
+                let had = self.dropped.len()
                 // `BrewingStandBlockEntity.serverTick` (CAL-337), apart as a furnace's is.
                 let brewed = self.brewing.remove(p) ?? BrewingState()
                 match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first) {
                     ok(after) => self.brewing.insert(p, after),
                     err(thrown) => self.report(thrown.message),
+                }
+                // Crafting remainder items dropped by brewing spawn synchronously before later
+                // block entities tick (CAL-1468).
+                if self.dropped.len() > had or self.hearing_waits() {
+                    self.stopped_for_drops = self.dropped.len() > had
+                    self.ticker_at = i
+                    self.tickers_kept = kept
+                    return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
             }
@@ -6967,9 +7036,14 @@ impl Level {
                 // own tick, as `serverTick` does them, before the next block entity ticks and
                 // draws from the level's random (CAL-1157); and potent sulfur its gas and its
                 // launch, as its tickers do them, so a later push in the pass doesn't send them
-                // with the entities out (CAL-1246).
+                // with the entities out (CAL-1246). Non-piston tickers (such as sculk sensors
+                // and daylight detectors) that prime TNT or drop items flush drops synchronously
+                // before later block entities tick (CAL-1468).
                 let pulsed = (ticker == CONDUIT_TICKER or ticker == POTENT_SULFUR_TICKER) and self.pulsed_since(heard)
-                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or pulsed or self.hearing_waits() or self.stopped_for_push {
+                let bees = ticker == BEEHIVE_TICKER and self.let_out_since(had)
+                let dropped = not bees and not pulsed and not self.stopped_for_push and self.dropped.len() > had
+                if bees or pulsed or dropped or self.hearing_waits() or self.stopped_for_push {
+                    self.stopped_for_drops = dropped
                     self.ticker_at = i
                     self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -10297,19 +10371,28 @@ impl Level {
             live = some(l)
         }
         var shulker_lids = OpenHashMap<i64, (bool, f32)>()
+        var open_counts = OpenHashMap<i64, i32>()
         var moving_pistons = OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)>()
         if copies {
             for (packed, o) in self.container_openers {
-                let open = o.status != SHULKER_CLOSED
-                let progress = o.progress_old + 1.0f32 * (o.progress - o.progress_old)
-                if not open and progress <= 0.0f32 {
-                    continue
-                }
                 let pos = BlockPos.unpack(packed)
                 let pcx = pos.x >> 4
                 let pcz = pos.z >> 4
-                if pcx >= cx - reach and pcx <= cx + reach and pcz >= cz - reach and pcz <= cz + reach {
+                if pcx < cx - reach or pcx > cx + reach or pcz < cz - reach or pcz > cz + reach {
+                    continue
+                }
+                let open = o.status != SHULKER_CLOSED
+                let progress = o.progress_old + 1.0f32 * (o.progress - o.progress_old)
+                if open or progress > 0.0f32 {
                     shulker_lids.insert(packed, (open, progress))
+                }
+                if o.count > 0 {
+                    if let saved = self.block_entity_tag(pos.x, pos.y, pos.z) {
+                        let kind = kind_of(saved) ?? String()
+                        if kind == "minecraft:chest" or kind == "minecraft:trapped_chest" {
+                            open_counts.insert(packed, o.count)
+                        }
+                    }
                 }
             }
             for (packed, m) in self.motions {
@@ -10326,7 +10409,8 @@ impl Level {
             }
         }
         let random = self.lend_random()
-        var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live, shulker_lids: shulker_lids, moving_pistons: moving_pistons }
+        let job_songs = if copies { self.songs.copy() } else { Songs() }
+        var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live, shulker_lids: shulker_lids, open_counts: open_counts, songs: job_songs, moving_pistons: moving_pistons, tnt_explodes: self.tnt_explodes }
         var back = self.run_place_job(job.copy(), mut lines)
         // A block a planted huge fungus breaks drops what its loot gives, `popResource` drawing
         // three doubles a stack from the level's random between the fungus's own draws, which the
@@ -10389,9 +10473,53 @@ impl Level {
         for p in got.problems {
             lines.push(Entry.warn(p.copy()))
         }
-        for step in got.done {
-            match step {
-                Placing.Set(bx, by, bz, state, flags) => _ = self.set_block_limited(bx, by, bz, state, flags, UPDATE_LIMIT),
+        var si: usize = 0
+        while si < got.done.len() {
+            match got.done[si] {
+                Placing.Set(bx, by, bz, state, flags) => {
+                    var drop_queue = List<List<f64>>()
+                    var tnt_queue = List<f64>()
+                    var toggle_queue = List<f32>()
+                    var shape_queue = List<i32>()
+                    while si + 1 < got.done.len() {
+                        match got.done[si + 1] {
+                            Placing.CascadeDestroy(_, _, _, _, cdrawn) => {
+                                drop_queue.push(cdrawn.copy())
+                                si += 1
+                            },
+                            Placing.PrimeTnt(_, _, _, turn) => {
+                                tnt_queue.push(turn)
+                                si += 1
+                            },
+                            Placing.ToggleFloat(pitch) => {
+                                toggle_queue.push(pitch)
+                                si += 1
+                            },
+                            Placing.ShapeInt(v) => {
+                                shape_queue.push(v)
+                                si += 1
+                            },
+                            _ => break,
+                        }
+                    }
+                    self.drawn_drops = drop_queue
+                    self.drawn_drops_at = 0
+                    self.drawn_tnt_turns = tnt_queue
+                    self.drawn_tnt_at = 0
+                    self.drawn_toggle_floats = toggle_queue
+                    self.drawn_toggle_at = 0
+                    self.drawn_shape_ints = shape_queue
+                    self.drawn_shape_at = 0
+                    _ = self.set_block_limited(bx, by, bz, state, flags, UPDATE_LIMIT)
+                    self.drawn_drops.clear()
+                    self.drawn_drops_at = 0
+                    self.drawn_tnt_turns.clear()
+                    self.drawn_tnt_at = 0
+                    self.drawn_toggle_floats.clear()
+                    self.drawn_toggle_at = 0
+                    self.drawn_shape_ints.clear()
+                    self.drawn_shape_at = 0
+                },
                 Placing.Section(bx, by, bz, state) => self.set_in_section(bx, by, bz, state),
                 Placing.BlockTick(block, bx, by, bz, delay, priority) => self.schedule_block_tick(block, bx, by, bz, delay, priority),
                 Placing.FluidTick(fluid, bx, by, bz) => self.schedule_fluid(fluid, bx, by, bz),
@@ -10420,20 +10548,72 @@ impl Level {
                 },
                 // `Level.destroyBlock` of what a planted huge fungus breaks (CAL-706): its break
                 // shown, its drops, each stack where the worker drew it from the level's random
-                // between the fungus's own draws (CAL-754), the fluid it held in its place, and
+                // between the fungus's own draws (CAL-754), plus any synchronous dependent
+                // `CascadeDestroy` drops (CAL-1466), the fluid it held in its place, and
                 // `BLOCK_DESTROY`, by nothing.
                 Placing.Destroy(bx, by, bz, _, drawn) => {
-                    self.drawn_drops = some(drawn.copy())
+                    var queue = List<List<f64>>()
+                    var tnt_queue = List<f64>()
+                    var toggle_queue = List<f32>()
+                    var shape_queue = List<i32>()
+                    queue.push(drawn.copy())
+                    while si + 1 < got.done.len() {
+                        match got.done[si + 1] {
+                            Placing.CascadeDestroy(_, _, _, _, cdrawn) => {
+                                queue.push(cdrawn.copy())
+                                si += 1
+                            },
+                            Placing.PrimeTnt(_, _, _, turn) => {
+                                tnt_queue.push(turn)
+                                si += 1
+                            },
+                            Placing.ToggleFloat(pitch) => {
+                                toggle_queue.push(pitch)
+                                si += 1
+                            },
+                            Placing.ShapeInt(v) => {
+                                shape_queue.push(v)
+                                si += 1
+                            },
+                            _ => break,
+                        }
+                    }
+                    self.drawn_drops = queue
+                    self.drawn_drops_at = 0
+                    self.drawn_tnt_turns = tnt_queue
+                    self.drawn_tnt_at = 0
+                    self.drawn_toggle_floats = toggle_queue
+                    self.drawn_toggle_at = 0
+                    self.drawn_shape_ints = shape_queue
+                    self.drawn_shape_at = 0
                     match destroy_block(shared.value, mut self, bx, by, bz, true, none, UPDATE_LIMIT) {
                         ok(_) => {},
                         err(thrown) => self.report(thrown.message),
                     }
-                    self.drawn_drops = none
+                    self.drawn_drops.clear()
+                    self.drawn_drops_at = 0
+                    self.drawn_tnt_turns.clear()
+                    self.drawn_tnt_at = 0
+                    self.drawn_toggle_floats.clear()
+                    self.drawn_toggle_at = 0
+                    self.drawn_shape_ints.clear()
+                    self.drawn_shape_at = 0
+                },
+                Placing.CascadeDestroy(_, _, _, _, _) => {},
+                Placing.PrimeTnt(_, _, _, _) => {},
+                Placing.ToggleFloat(_) => {},
+                Placing.ShapeInt(_) => {},
+                // `StructureTemplate.updateShapeAtEdge` run live on `Level` after all `flags = 19`
+                // tree placements so post-`neighborChanged` states are preserved (CAL-1466).
+                Placing.EdgeShape(min_x, min_y, min_z, xs, ys, zs, full, flags) => {
+                    let shape = Shape { min_x: min_x, min_y: min_y, min_z: min_z, xs: xs, ys: ys, zs: zs, full: full.copy() }
+                    self.update_edges_live(shared.value, shape, flags)
                 },
                 // A sound a placed block played, as a dried ghast a template waterlogs plays its
                 // own (CAL-1198).
                 Placing.Sound(bx, by, bz, sound) => self.play_sound(bx, by, bz, sound.copy(), 1.0f32, 1.0f32),
             }
+            si += 1
         }
         return some(got)
     }
@@ -10469,6 +10649,44 @@ impl Level {
         return back
     }
 
+    // Runs `StructureTemplate.updateShapeAtEdge` live on this `Level` (CAL-1466).
+    fn update_edges_live(mut self, e: Env, shape: Shape, flags: i32) {
+        let Env { facts: f, .. } = e
+        for (d, x, y, z) in edge_faces(shape) {
+            let nx = x + step_x(d)
+            let ny = y + step_y(d)
+            let nz = z + step_z(d)
+            let state = match self.state(f, x, y, z) {
+                ok(s) => s,
+                err(_) => f.ids.air_state,
+            }
+            let neighbour = match self.state(f, nx, ny, nz) {
+                ok(s) => s,
+                err(_) => f.ids.air_state,
+            }
+            let changed = match update_shape(e, mut self, state, x, y, z, d, neighbour) {
+                ok(s) => s,
+                err(thrown) => {
+                    self.report(thrown.message)
+                    state
+                },
+            }
+            if changed != state {
+                _ = self.set_block_limited(x, y, z, changed, flags & -2, UPDATE_LIMIT)
+            }
+            let neighbour_changed = match update_shape(e, mut self, neighbour, nx, ny, nz, opposite(d), changed) {
+                ok(s) => s,
+                err(thrown) => {
+                    self.report(thrown.message)
+                    neighbour
+                },
+            }
+            if neighbour_changed != neighbour {
+                _ = self.set_block_limited(nx, ny, nz, neighbour_changed, flags & -2, UPDATE_LIMIT)
+            }
+        }
+    }
+
     // How many stacks each block `done` breaks drops, in order, its loot rolled as the level will
     // roll it as it breaks it, `get_drops`, from its random sequence: the sequences put back as
     // they were after, and a table with none, which draws from the level's random, drawn from
@@ -10478,8 +10696,10 @@ impl Level {
         var out = List<i32>()
         var breaks = false
         for step in done {
-            if let Placing.Destroy(_, _, _, _, _) = step {
-                breaks = true
+            match step {
+                Placing.Destroy(_, _, _, _, _) => breaks = true,
+                Placing.CascadeDestroy(_, _, _, _, _) => breaks = true,
+                _ => {},
             }
         }
         if not breaks {
@@ -10489,9 +10709,16 @@ impl Level {
         let held = self.random.take()
         self.random = some(random.copy())
         for step in done {
-            if let Placing.Destroy(bx, by, bz, state, _) = step {
-                let be = if f.has_block_entity(state) { self.read_block_entity_at(bx, by, bz) } else { none }
-                out.push(i32.wrap(get_drops(f, mut self, state, bx, by, bz, be, none, none).len()))
+            match step {
+                Placing.Destroy(bx, by, bz, state, _) => {
+                    let be = if f.has_block_entity(state) { self.read_block_entity_at(bx, by, bz) } else { none }
+                    out.push(i32.wrap(get_drops(f, mut self, state, bx, by, bz, be, none, none).len()))
+                },
+                Placing.CascadeDestroy(bx, by, bz, state, _) => {
+                    let be = if f.has_block_entity(state) { self.read_block_entity_at(bx, by, bz) } else { none }
+                    out.push(i32.wrap(get_drops(f, mut self, state, bx, by, bz, be, none, none).len()))
+                },
+                _ => {},
             }
         }
         self.sequences = sequences
@@ -14149,6 +14376,28 @@ impl SpawnLevel for Level {
         return o.status != SHULKER_CLOSED
     }
 
+    // `ShulkerBoxBlockEntity.getProgress(1.0F)` at the block (CAL-1475).
+    fn spawn_lid_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let o = self.container_openers.get(BlockPos { x: x, y: y, z: z }.pack()) else return 0.0f32
+        return o.progress_old + 1.0f32 * (o.progress - o.progress_old)
+    }
+
+    // A moving piston's live full-cube collision shape (CAL-1475).
+    fn spawn_moving_whole(self, x: i32, y: i32, z: i32) -> bool {
+        return self.motion_whole(x, y, z)
+    }
+
+    // A moving piston's live collision-shape pieces (CAL-1475).
+    fn spawn_moving_pieces(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        let m = self.motions.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        let shared = self.env.copy() else return none
+        let Env { facts: f, .. } = shared.value
+        return match moving_pieces(f, m, -1) {
+            ok(pieces) => some(pieces),
+            err(_) => none,
+        }
+    }
+
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
@@ -15012,7 +15261,7 @@ impl MobLight for Level {
         }
         let above = self.block_state(x, y + 1, z) ?? f.ids.air_state
         let locked = tags.contains("lock") and not no_lock(tags["lock"])
-        return some(ChestAt { state: state, parts: parts, opens: opens, items: items, limits: limits, locked: locked, loot: loot, blocked: f.redstone_conductor(above) or self.cat_sitting_on(x, y, z), users: users, made: self.block_entity_made.get(BlockPos { x: x, y: y, z: z }.pack()) ?? 0 })
+        return some(ChestAt { state: state, parts: parts, opens: opens, items: items, limits: limits, locked: locked, loot: loot, blocked: redstone_conductor_at(f, self, above, x, y + 1, z) or self.cat_sitting_on(x, y, z), users: users, made: self.block_entity_made.get(BlockPos { x: x, y: y, z: z }.pack()) ?? 0 })
     }
 }
 
@@ -15153,6 +15402,10 @@ impl Warding for Level {
     fn post_chunks_now(self, event: String, x: f64, z: f64) -> bool {
         post_chunk_reads(self, event, x, z)
         return true
+    }
+
+    fn catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        return self.has_catalyst_near(x, y, z)
     }
 
     fn teleport_spot(self, onto: BlockSet, avoids: BlockSet, border: (f64, f64, f64, f64), x: f64, y: f64, z: f64, width: f32, height: f32, others: List<Aabb>) -> (f64, f64, f64)? {
@@ -15682,8 +15935,11 @@ impl BlockLevel for Level {
     }
 
     fn drop_resources(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, breaker: i32?, tool: Tag?) {
-        // What a planted huge fungus breaks pops its stacks where its worker drew them (CAL-754).
-        if let drawn = self.drawn_drops.take() {
+        // What a planted huge fungus breaks (and any synchronous dependent cascade breaks) pops
+        // its stacks where its worker drew them (CAL-754, CAL-1466).
+        if self.drawn_drops_at < self.drawn_drops.len() {
+            let drawn = self.drawn_drops[self.drawn_drops_at].copy()
+            self.drawn_drops_at += 1
             drop_block_resources_drawn(f, mut self, state, x, y, z, block_entity, breaker, tool, drawn)
             return
         }
@@ -15928,10 +16184,13 @@ impl BlockLevel for Level {
         let recipes = self.recipes.copy() else return none
         let items = self.items.copy() else return none
         var input = CraftInput.of(3, 3, grid.copy())
-        // The maps' scales, which extending a map reads, `MapExtendingRecipe.matches` with the
-        // level's map data (CAL-495).
-        for (id, scale, _) in self.map_facts {
-            input.map_scales.push((id, scale))
+        // The maps' scales from the live `map_loan`, which extending a map reads,
+        // `MapExtendingRecipe.matches`, sharing newly scaled maps across same-tick crafters and
+        // exploration map rolls (CAL-495, CAL-1484).
+        if let loan = self.map_loan {
+            for (id, scale, _) in loan.maps.facts() {
+                input.map_scales.push((id, scale))
+            }
         }
         // `getPotentialResults`, the server's `RecipeCache` the network lent, then `assemble`,
         // each template that wasn't valid warned of (CAL-1201). What's left is the recipe's
@@ -15958,11 +16217,21 @@ impl BlockLevel for Level {
     }
 
     fn crafted_by_system(mut self, stack: Tag) -> Tag {
-        let (out, made) = self.map_crafted(stack)
-        if let m = made {
-            self.next_map += 1
-            self.made_maps.push(m)
+        let items = self.items.copy() else return stack.copy()
+        let held = self.map_loan.take() else return stack.copy()
+        var loan = held
+        let (out, made) = map_post_processed(some(stack.copy()), items, loan.maps.facts(), loan.maps.last + 1)
+        if let (id, from, lock) = made {
+            if let source = loan.maps.lend(from) {
+                let copy = if lock { source.locked_copy() } else { source.scaled() }
+                loan.maps.give_back(from, source)
+                let given = loan.maps.next_id()
+                if given == id {
+                    loan.maps.set(given, copy)
+                }
+            }
         }
+        self.map_loan = some(loan)
         return out ?? stack.copy()
     }
 
@@ -16017,6 +16286,19 @@ impl BlockLevel for Level {
                 }
             }
             self.cart_output_on = some((at, kept))
+        }
+        if let hw = self.hopper_world.take() {
+            var kept = hw
+            for i in 0..kept.boxes.len() {
+                if kept.boxes[i].id == id {
+                    kept.boxes[i].slots = slots.copy()
+                    kept.boxes[i].loot = false
+                    kept.boxes[i].loot_table = none
+                    kept.boxes[i].unpacked = true
+                    kept.boxes[i].changed = true
+                }
+            }
+            self.hopper_world = some(kept)
         }
         self.carts_unpacked.push((id, slots))
     }
@@ -16103,7 +16385,13 @@ impl BlockLevel for Level {
             return false
         }
         let (tx, ty, tz) = (f64(x) + 0.5, f64(y), f64(z) + 0.5)
-        let turn = self.next_double()
+        let turn = if not short and self.drawn_tnt_at < self.drawn_tnt_turns.len() {
+            let drawn = self.drawn_tnt_turns[self.drawn_tnt_at]
+            self.drawn_tnt_at += 1
+            drawn
+        } else {
+            self.next_double()
+        }
         var fuse: i32? = none
         if short {
             fuse = some(short_fuse(DEFAULT_FUSE, mut self))
@@ -16645,6 +16933,15 @@ impl BlockLevel for Level {
         self.events.push(Heard.Sound(LevelSound { sound: sound, x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, volume: volume, pitch: pitch, seed: seed }))
     }
 
+    fn draw_toggle_float(mut self) -> f32 {
+        if self.drawn_toggle_at < self.drawn_toggle_floats.len() {
+            let drawn = self.drawn_toggle_floats[self.drawn_toggle_at]
+            self.drawn_toggle_at += 1
+            return drawn
+        }
+        return self.next_float()
+    }
+
     fn play_sound_from(mut self, player: i32, x: i32, y: i32, z: i32, sound: own String, volume: f32, pitch: f32) {
         self.sound_seeds += -7046029254386353131
         let seed = mix_stafford13(self.sound_seeds)
@@ -17066,6 +17363,75 @@ fn in_valid_across(x: i32, z: i32) -> bool {
 }
 
 impl Level {
+    /// Like `BlockLevel.source_of`, but matching `EntityReference.getEntity` /
+    /// `ServerLevel.getEntity`: returns an empty `EventSource` for a removed player so
+    /// `Projectile.getOwner()` and damage-cause lookups never leak removed players into new game
+    /// events, while `BlockLevel.source_of` still resolves direct in-flight `ServerPlayer`
+    /// vibrations (`VibrationInfo.getEntity`, CAL-1476, CAL-1479).
+    pub fn live_source_of(self, uuid: (i64, i64)?) -> EventSource {
+        let u = uuid else return EventSource {}
+        for s in self.place.sources {
+            if s.uuid == some(u) {
+                return if s.removed { EventSource {} } else { s }
+            }
+        }
+        return EventSource { uuid: some(u) }
+    }
+
+    /// Marks the player `uuid` as removed in `self.place.sources` immediately on `remove_player`,
+    /// so projectiles ticking later in the same tick see `removed == true` (CAL-1479).
+    pub fn mark_source_removed(mut self, uuid: (i64, i64)) {
+        for i in 0..self.place.sources.len() {
+            if self.place.sources[i].uuid == some(uuid) {
+                self.place.sources[i].removed = true
+            }
+        }
+    }
+
+    /// Whether any loaded chunk has a `minecraft:sculk_catalyst` block entity within 8 blocks of
+    /// `(x, y, z)` (matching `GameEventDispatcher.post` + `CatalystListener.getListenerRadius`),
+    /// so `Mob.die_here` draws `experience_reward()` before `equipment_drops` clears dropped slots
+    /// (CAL-1479).
+    pub fn has_catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        let (cx, cy, cz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        for chunk_x in ((cx - 8) >> 4)..(((cx + 8) >> 4) + 1) {
+            for chunk_z in ((cz - 8) >> 4)..(((cz + 8) >> 4) + 1) {
+                let pos = ChunkPos { x: chunk_x, z: chunk_z }
+                if not self.chunk_now(pos) {
+                    continue
+                }
+                let k = pos.pack()
+                if self.columns.listening.contains(k) and not self.columns.stale.contains(k) {
+                    for p in self.columns.listening[k] {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 {
+                            if let saved = self.block_entity_at(k, p) {
+                                if is_catalyst(saved) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                } else if self.columns.block_entities.contains(k) {
+                    for (p, saved) in self.columns.block_entities[k] {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                } else {
+                    for (p, saved) in self.columns.rest_map(k) {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// The point of interest at `at` of the type `was` taken out, and one of the type `is` added,
     /// where each is one, -1 none, `updatePOIOnBlockStateChange`'s tasks (CAL-160, CAL-604).
     pub fn poi_changed(mut self, at: BlockPos, was: i32, is: i32) {
@@ -17270,6 +17636,16 @@ impl BlockAccess for Level {
 
     fn jukebox_song(self, record: Tag) -> JukeboxSong? {
         return self.songs.of(record)
+    }
+
+    fn draw_shape_int(mut self, bound: i32) -> i32? {
+        _ = bound
+        if self.drawn_shape_at < self.drawn_shape_ints.len() {
+            let drawn = self.drawn_shape_ints[self.drawn_shape_at]
+            self.drawn_shape_at += 1
+            return some(drawn)
+        }
+        return none
     }
 
     // The frames on the block are the ones held to it, `at`, as each's box is within it.
@@ -18293,12 +18669,13 @@ fn block_dist_sqr(a: BlockPos, b: BlockPos) -> i64 {
 }
 
 // `getLevelRespawnPos` in `chunk`'s column at `x`, `z`: from the top of `MOTION_BLOCKING`, or in a
-// level with a ceiling from `cave_top`, its generator's spawn height (CAL-705).
-fn column_respawn_pos(states: CollisionStates, chunk: Chunk, x: i32, z: i32, cave_top: i32?) -> BlockPos? {
+// level with a ceiling from `cave_top`, its generator's spawn height (CAL-705), evaluating live
+// dynamic collision shapes (`ShulkerBoxBlock` open lids and `moving_piston` pieces, CAL-1495).
+fn column_respawn_pos<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, chunk: Chunk, blocks: B, x: i32, z: i32, cave_top: i32?) -> BlockPos? {
     if let top = cave_top {
-        return respawn_pos_in_cave(states, chunk, x, z, top)
+        return respawn_pos_in_cave_live(states, facts, chunk, blocks, x, z, top)
     }
-    return respawn_pos(states, chunk, x, z)
+    return respawn_pos_live(states, facts, chunk, blocks, x, z)
 }
 
 // Whether each break a placement made was planned the stacks its loot rolled, `rolled`, each its

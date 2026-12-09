@@ -1,10 +1,6 @@
+import { DEFAULT_LOCALE, HTML_LANG, localePath, type Locale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
 import { SITE } from '@/lib/site';
-
-// Structured data, for search engines: what the site is and who makes it, what Calcite is, where
-// each page sits under the home page, and the docs as articles. Each thing has an @id, so a page
-// can point at the site or the software without saying it all again; a page that points at one
-// it doesn't also hold says it again, as search engines read each page alone, except the software,
-// which only the home page describes.
 
 type Thing = Record<string, unknown>;
 
@@ -13,39 +9,73 @@ const abs = (path: string) => SITE.url + (path === '/' ? '' : path);
 
 export const STUDIO: Thing = { '@type': 'Organization', '@id': id('studio'), name: 'Aaen Studios', url: SITE.studio };
 
-export const WEBSITE: Thing = { '@type': 'WebSite', '@id': id('site'), name: 'calcite', url: SITE.url, description: SITE.description, inLanguage: 'en', publisher: { '@id': id('studio') } };
+export function websiteLd(locale: Locale = DEFAULT_LOCALE): Thing {
+	const d = getServerDict(locale);
+	return {
+		'@type': 'WebSite',
+		'@id': id('site'),
+		name: 'calcite',
+		url: abs(localePath(locale, '/')),
+		description: d.site.description,
+		inLanguage: HTML_LANG[locale],
+		publisher: { '@id': id('studio') },
+	};
+}
 
-export const SOFTWARE: Thing = {
-	'@type': 'SoftwareApplication',
-	'@id': id('software'),
-	name: 'Calcite',
-	description: SITE.description,
-	url: SITE.url,
-	applicationCategory: 'GameApplication',
-	applicationSubCategory: 'Minecraft: Java Edition server',
-	softwareRequirements: 'Minecraft: Java Edition to join',
-	isAccessibleForFree: true,
-	license: `${SITE.blob}LICENSE`,
-	author: { '@id': id('studio') },
-	sameAs: [SITE.github],
-};
+export function softwareLd(locale: Locale = DEFAULT_LOCALE): Thing {
+	const d = getServerDict(locale);
+	return {
+		'@type': 'SoftwareApplication',
+		'@id': id('software'),
+		name: 'Calcite',
+		description: d.site.description,
+		url: SITE.url,
+		applicationCategory: 'GameApplication',
+		applicationSubCategory: d.site.softwareSubCategory,
+		softwareRequirements: d.site.softwareRequirements,
+		isAccessibleForFree: true,
+		license: `${SITE.blob}LICENSE`,
+		author: { '@id': id('studio') },
+		sameAs: [SITE.github],
+	};
+}
+
+export const WEBSITE: Thing = websiteLd('en');
+export const SOFTWARE: Thing = softwareLd('en');
 
 /** The trail from the home page to a page: each step's name and address. */
-export function trail(steps: [name: string, path: string][]): Thing {
+export function trail(steps: [name: string, path: string][], locale: Locale = DEFAULT_LOCALE): Thing {
 	return {
 		'@type': 'BreadcrumbList',
-		itemListElement: [['calcite', '/'] as const, ...steps].map(([name, path], i) => ({ '@type': 'ListItem', position: i + 1, name, item: abs(path) })),
+		itemListElement: [['calcite', localePath(locale, '/')] as const, ...steps.map(([n, p]) => [n, localePath(locale, p)] as const)].map(([name, path], i) => ({
+			'@type': 'ListItem',
+			position: i + 1,
+			name,
+			item: abs(path),
+		})),
 	};
 }
 
 /** A page of the docs, as an article about Calcite. */
-export function article({ title, description, path, modified }: { title: string; description: string; path: string; modified?: string }): Thing {
+export function article({
+	title,
+	description,
+	path,
+	locale = DEFAULT_LOCALE,
+	modified,
+}: {
+	title: string;
+	description: string;
+	path: string;
+	locale?: Locale;
+	modified?: string;
+}): Thing {
 	return {
 		'@type': 'TechArticle',
 		headline: title,
 		description,
-		url: abs(path),
-		inLanguage: 'en',
+		url: abs(localePath(locale, path)),
+		inLanguage: HTML_LANG[locale],
 		...(modified ? { dateModified: modified } : {}),
 		isPartOf: { '@id': id('site') },
 		about: { '@id': id('software') },

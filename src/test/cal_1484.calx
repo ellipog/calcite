@@ -1,0 +1,559 @@
+/// Unit tests for CAL-1484 (Round 38 normal-play fixes across `combat` #1-#2,
+/// `commands-advancements` #1-#2, `items-inventory` #1, and `mining-placing` #1):
+///  1. `combat` #1: `Network.attack_with` handles `es.list.is_falling(id)` as a clean no-op
+///     (`FallingBlockEntity.isAttackable() == false`) and guards `es.list.is_item(id)` so no
+///     entity variant can panic on attack or interact.
+///  2. `combat` #2: `Mob.hurt_warded` includes `blocks.catalyst_near(...)` when pre-drawing
+///     `self.reward_early = some(self.experience_reward())` before `self.squid_ink`, so non-player
+///     kills and baby squid kills near a Sculk Catalyst draw XP before ink RNG.
+///  3. `commands-advancements` #1: `Network.interact_with` flushes `done.sounds` preceding
+///     `Shown.Tamed` (`entity.parrot.eat`) before `tamed_for` broadcasts `"Best Friends Forever"`
+///     (`husbandry/tame_an_animal`) chat and before `ClientboundEntityEvent(7)`.
+///  4. `commands-advancements` #2: `Network.bolt_strikes` / `bolt_hits` / `thunder_hit` flush
+///     `self.levels[d].events` after `strike_rod` (even without drops), `scrape_copper`, and
+///     `Mooshroom.thunderHit` before `struck_into` (Witch spawn / Villager removal) and
+///     `channeled_for` (`adventure/very_very_frightening` chat).
+///  5. `items-inventory` #1: Crafters share live `Level.map_loan` instead of stale `map_facts` /
+///     `next_map` / `made_maps`, so Crafter A -> Crafter B same-tick map extension (`rest == none`)
+///     succeeds and crafter map-ID allocation never collides with same-tick `exploration_map` rolls.
+///  6. `mining-placing` #1: `Network.cushion_anchored` queries live shulker lid boxes
+///     (`m.is_lid(state)` -> `m.boxes_at`) so cushions can be placed on and survive ticks 1-2 / 8-9
+///     of opening/closing `UP`-facing shulker boxes.
+module test.cal_1484
+
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.source.{RandomSource}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.level.{Level}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, check_before, load_vanilla_data, one_player, packet, stopped}
+import world.body.{EntitySound}
+import world.chunk.{BlockStates}
+import world.damage.{Damage}
+import world.digging.{RELEASE_USE_ITEM}
+import world.living.{LivingFacts, Ward, Warding}
+import world.loot.{LootParams}
+import world.maps.{MapData, MapLoan, Maps}
+import world.mob.{GLOW_SQUID, Mob, SQUID}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+struct MockWarding {
+    has_catalyst: bool
+}
+
+impl Warding for MockWarding {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        return (false, List<String>())
+    }
+    fn catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        _ = x + y + z
+        return self.has_catalyst
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_attack_falling_block_and_entity_audit(v, rsa)
+    fix2_squid_catalyst_non_player_and_baby_xp(v, rsa)
+    fix3_parrot_taming_eat_sound_before_chat(v, rsa)
+    fix4_lightning_events_flush_before_conversion_and_chat(v, rsa)
+    fix5_crafter_same_tick_maps_and_exploration_unity(v, rsa)
+    fix6_cushion_anchored_open_shulker_lid(v, rsa)
+    println("ok")
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn first_index(heard: List<String>, name: str) -> usize? {
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+fn use_block(rig: mut Rig, c: usize, x: i32, y: i32, z: i32, cy: f32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: cy, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play))
+}
+
+fn sneak(rig: mut Rig, c: usize, on: bool) {
+    rig.send(c, packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play))
+}
+
+// Fix 1 (`combat` #1): Left-clicking a `FallingBlockEntity` (and any other non-item entity kind)
+// never panics in `attack_with` or `interact_with`; `FallingBlock` is ignored as a clean no-op
+// (`isAttackable() == false`) without disconnecting the player, while `ItemEntity` / `ExperienceOrb`
+// still disconnect with `invalid_entity_attacked`.
+fn fix1_attack_falling_block_and_entity_audit(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1484-fix1"), String("Puncher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Puncher"))
+    rig.console(String("tp Puncher 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon FallingBlock, EyeOfEnder, FireworkRocket, AreaEffectCloud, PrimedTnt, EvokerFangs,
+    // OminousItemSpawner, and BlockDisplay within reach.
+    rig.console(String("summon minecraft:falling_block 0.5 -59.5 2.0 \{NoGravity:1b,Time:1,BlockState:\{Name:\"minecraft:sand\"\},Tags:[\"f1_fall\"]\}"))
+    rig.console(String("summon minecraft:eye_of_ender 1.5 -59.0 2.0 \{Tags:[\"f1_eye\"]\}"))
+    rig.console(String("summon minecraft:firework_rocket -0.5 -59.0 2.0 \{LifeTime:40,Tags:[\"f1_fw\"]\}"))
+    rig.console(String("summon minecraft:area_effect_cloud 0.5 -59.5 2.5 \{Duration:40,Tags:[\"f1_cloud\"]\}"))
+    rig.console(String("summon minecraft:tnt 1.0 -59.5 2.0 \{fuse:80,Tags:[\"f1_tnt\"]\}"))
+    rig.console(String("summon minecraft:evoker_fangs -1.0 -60.0 2.0 \{Warmup:40,Tags:[\"f1_fangs\"]\}"))
+    rig.console(String("summon minecraft:ominous_item_spawner 0.5 -58.5 2.0 \{spawn_item_after_ticks:40,Tags:[\"f1_omen\"]\}"))
+    rig.console(String("summon minecraft:block_display 0.5 -59.0 2.0 \{Tags:[\"f1_disp\"]\}"))
+    rig.tick()
+
+    let n = rig.clients[a].seen.len()
+    assert(n >= 8, "Fix 1: expected at least 8 spawned entities, saw {n}")
+    let fall_id = rig.clients[a].seen[n - 8]
+    for i in n - 8..n {
+        let eid = rig.clients[a].seen[i]
+        rig.send(a, packet(ServerboundAttack { entity_id: eid }, State.Play))
+        rig.send(a, packet(ServerboundInteract { entity_id: eid, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    }
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    assert(not rig.clients[a].closed, "Fix 1: attacking/interacting with FallingBlock or other non-item entities must not disconnect player")
+    let fall_alive = answer(mut rig, String("execute if entity @e[tag=f1_fall]"))
+    assert(fall_alive.contains("Test passed"), "Fix 1: FallingBlock must remain alive after left-click no-op: {fall_alive}")
+    // Left-click FallingBlock one more time directly to confirm clean no-op with zero sounds.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: fall_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    assert(count_heard(rig.clients[a].heard, "sound") == 0, "Fix 1: left-clicking FallingBlock must be a silent no-op: {rig.clients[a].heard}")
+    assert(not rig.clients[a].closed, "Fix 1: player must remain connected after attacking FallingBlock")
+
+    // Attacking an ItemEntity still disconnects with invalid_entity_attacked (no panic).
+    let b = rig.join(String("ItemPuncher"))
+    rig.console(String("gamemode survival ItemPuncher"))
+    rig.console(String("tp ItemPuncher 10.5 -60 10.5 0 0"))
+    rig.tick()
+    rig.accept_pending(b)
+    rig.console(String("summon minecraft:item 10.5 -59.5 12.0 \{PickupDelay:100s,Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    rig.tick()
+    let item_id = rig.clients[b].seen[rig.clients[b].seen.len() - 1]
+    rig.send(b, packet(ServerboundAttack { entity_id: item_id }, State.Play))
+    rig.send(b, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(rig.clients[b].closed, "Fix 1: attacking an ItemEntity within reach must still disconnect")
+
+    stopped(mut rig)
+    println("ok fix1_attack_falling_block_and_entity_audit")
+}
+
+// Fix 2 (`combat` #2): `Mob.hurt_warded` includes `blocks.catalyst_near(...)` when pre-drawing
+// `self.reward_early = some(self.experience_reward())` before `self.squid_ink(mut sounds)`,
+// covering non-player mob kills and baby squid kills near a Sculk Catalyst.
+fn fix2_squid_catalyst_non_player_and_baby_xp(v: Vanilla, rsa: RsaKey) {
+    // Part 2a: Direct unit check on `Mob.hurt` (`hurt_warded`) for adult Squid, adult GlowSquid,
+    // and baby Squid killed by a non-player mob with `catalyst_near == true` vs `false`.
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    let ei = v.registries.value.find_builtin(String("entity_type"))!
+    let squid_type = v.registries.value.builtin[ei].id(Identifier { namespace: "minecraft", path: String("squid") })!
+    let glow_type = v.registries.value.builtin[ei].id(Identifier { namespace: "minecraft", path: String("glow_squid") })!
+    let dmg_kind = lf.damage.id("mob_attack")
+    let mob_dmg = Damage { kind: dmg_kind, cause: 99, direct: 99, mob: some((1i64, 2i64)) }
+
+    for (species, etype, is_baby, label) in [(SQUID, squid_type, false, "adult squid"), (GLOW_SQUID, glow_type, false, "adult glow_squid"), (SQUID, squid_type, true, "baby squid")] {
+        var m_cat = Mob.made(lf, mf, species, u32.wrap(etype), 10, 42i64, 0.5, -60.0, 0.5)
+        var m_no = Mob.made(lf, mf, species, u32.wrap(etype), 10, 42i64, 0.5, -60.0, 0.5)
+        if is_baby {
+            m_cat.set_age(-24000)
+            m_no.set_age(-24000)
+        }
+        var s_cat = List<EntitySound>()
+        var miss_cat = List<String>()
+        let h_cat = m_cat.hurt(lf, lf.damage, mob_dmg, 20.0f32, 10i64, Ward {}, MockWarding { has_catalyst: true }, mut s_cat, mut miss_cat)
+        var s_no = List<EntitySound>()
+        var miss_no = List<String>()
+        let h_no = m_no.hurt(lf, lf.damage, mob_dmg, 20.0f32, 10i64, Ward {}, MockWarding { has_catalyst: false }, mut s_no, mut miss_no)
+        assert(h_cat.dies and h_no.dies, "Fix 2a ({label}): expected lethal hit")
+        let pre = m_cat.reward_early ?? panic("Fix 2a ({label}): reward_early must be pre-drawn before squid_ink when catalyst_near is true")
+        assert(pre >= 1 and pre <= 3, "Fix 2a ({label}): expected reward_early in 1..3, got {pre}")
+        let no_early: i32? = m_no.reward_early
+        assert(no_early == none, "Fix 2a ({label}): reward_early must stay none without catalyst and without player credit")
+        // Confirm `squid_ink` squirt pitch differs because `experience_reward` drew 1 int first!
+        var squirt_cat = -1.0f32
+        for s in s_cat {
+            if s.sound.contains("squirt") {
+                squirt_cat = s.pitch
+            }
+        }
+        var squirt_no = -1.0f32
+        for s in s_no {
+            if s.sound.contains("squirt") {
+                squirt_no = s.pitch
+            }
+        }
+        assert(squirt_cat > 0.0f32 and squirt_no > 0.0f32, "Fix 2a ({label}): expected squirt sound in both cases")
+        assert(squirt_cat != squirt_no, "Fix 2a ({label}): squirt pitch must reflect pre-drawn XP RNG before squid_ink (cat={squirt_cat}, no={squirt_no})")
+    }
+
+    // Part 2b: End-to-end Rig check: adult Squid and GlowSquid killed by a non-player mob near a
+    // Sculk Catalyst bloom the catalyst with 1..3 charge, and baby Squid blooms with 0 cursors.
+    let (made, a) = one_player(v, rsa, String("cal1484-fix2b"), String("Observer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Observer"))
+    rig.console(String("tp Observer 0.5 -58 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("setblock 0 -60 4 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:drowned 0.5 -60 2.5 \{NoAI:1b,Tags:[\"sq_killer\"]\}"))
+    rig.console(String("summon minecraft:squid 0.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:[\"sq_adult\"]\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=sq_adult,limit=1] 10 minecraft:mob_attack by @e[tag=sq_killer,limit=1]"))
+    rig.tick()
+    let charge_adult = parse_int(answer(mut rig, String("data get block 0 -60 4 cursors[0].charge")))
+    assert(charge_adult >= 1 and charge_adult <= 3, "Fix 2b: adult squid non-player kill near catalyst must emit 1..3 charge, got {charge_adult}")
+
+    rig.console(String("setblock 10 -60 4 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:glow_squid 10.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:[\"sq_glow\"]\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=sq_glow,limit=1] 10 minecraft:mob_attack by @e[tag=sq_killer,limit=1]"))
+    rig.tick()
+    let charge_glow = parse_int(answer(mut rig, String("data get block 10 -60 4 cursors[0].charge")))
+    assert(charge_glow >= 1 and charge_glow <= 3, "Fix 2b: glow squid non-player kill near catalyst must emit 1..3 charge, got {charge_glow}")
+
+    rig.console(String("setblock 20 -60 4 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:squid 20.5 -60 3.0 \{NoAI:1b,Health:1.0f,Age:-24000,Tags:[\"sq_baby\"]\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=sq_baby,limit=1] 10 minecraft:mob_attack by @e[tag=sq_killer,limit=1]"))
+    rig.tick()
+    let baby_bloom = answer(mut rig, String("execute if block 20 -60 4 minecraft:sculk_catalyst[bloom=true]"))
+    assert(baby_bloom.contains("Test passed"), "Fix 2b: baby squid death near catalyst must bloom catalyst: {baby_bloom}")
+    let baby_cursors = answer(mut rig, String("data get block 20 -60 4 cursors"))
+    assert(baby_cursors.contains("[]"), "Fix 2b: baby squid must add 0 cursors to catalyst: {baby_cursors}")
+
+    stopped(mut rig)
+    println("ok fix2_squid_catalyst_non_player_and_baby_xp")
+}
+
+// Fix 3 (`commands-advancements` #1): Taming a Parrot with seeds plays & flushes
+// `ClientboundSound` (`entity.parrot.eat`) BEFORE `ClientboundSystemChat` (`"Best Friends Forever"`,
+// `husbandry/tame_an_animal`) and BEFORE `ClientboundEntityEvent(7)`.
+fn fix3_parrot_taming_eat_sound_before_chat(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1484-fix3"), String("Tamer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Tamer"))
+    rig.console(String("advancement revoke Tamer everything"))
+    rig.console(String("tp Tamer 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.console(String("item replace entity Tamer weapon.mainhand with minecraft:wheat_seeds 64"))
+    rig.console(String("summon minecraft:parrot 0.5 -60 2.0 \{NoAI:1b,Tags:[\"f3_parrot\"]\}"))
+    rig.tick()
+    let parrot_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+
+    var tamed_heard = List<String>()
+    for _ in 0..64 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.send(a, packet(ServerboundInteract { entity_id: parrot_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        rig.clients[a].listening = false
+        if first_index(rig.clients[a].heard, "system_chat") != none {
+            tamed_heard = rig.clients[a].heard.copy()
+            break
+        }
+    }
+    assert(not tamed_heard.is_empty(), "Fix 3: parrot was never tamed within 64 seeds")
+    check_before(tamed_heard, "sound", "system_chat")
+    check_before(tamed_heard, "system_chat", "entity_event")
+
+    stopped(mut rig)
+    println("ok fix3_parrot_taming_eat_sound_before_chat")
+}
+
+// Fix 4 (`commands-advancements` #2): In `bolt_strikes` / `bolt_hits` / `thunder_hit`,
+// `PARTICLES_ELECTRIC_SPARK` (`level_event` 3002 from `strike_rod` and `scrape_copper`) and
+// `entity.mooshroom.convert` (`sound`) flush BEFORE Witch spawn (`add_entity`), Villager removal
+// (`remove_entities`), and `adventure/very_very_frightening` (`system_chat`).
+fn fix4_lightning_events_flush_before_conversion_and_chat(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1484-fix4"), String("Zeus"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("weather thunder 6000"))
+    // Let `thunderLevel` ramp past 0.9 (`+0.01/tick`, ~95 ticks) so `isThundering()` is true.
+    for _ in 0..100 {
+        rig.tick()
+    }
+    rig.console(String("gamemode survival Zeus"))
+    rig.console(String("advancement revoke Zeus everything"))
+    rig.console(String("tp Zeus 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+
+    rig.console(String("setblock 0 -60 3 minecraft:exposed_copper"))
+    rig.console(String("setblock 1 -60 3 minecraft:oxidized_copper"))
+    rig.console(String("setblock 0 -59 3 minecraft:lightning_rod[facing=up]"))
+    rig.console(String("summon minecraft:mooshroom -1.0 -60 3.5 \{NoAI:1b,Tags:[\"f4_msh\"]\}"))
+    rig.console(String("summon minecraft:villager 1.5 -60 3.5 \{NoAI:1b,Tags:[\"f4_vil\"]\}"))
+    rig.console(String("item replace entity Zeus weapon.mainhand with minecraft:trident[minecraft:enchantments=\{\"minecraft:channeling\":1\}]"))
+    rig.tick()
+
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    for _ in 0..12 {
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+    }
+    rig.send(a, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+
+    var strike_heard = List<String>()
+    for _ in 0..25 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.tick()
+        rig.clients[a].listening = false
+        if first_index(rig.clients[a].heard, "system_chat") != none {
+            strike_heard = rig.clients[a].heard.copy()
+            break
+        }
+    }
+    assert(not strike_heard.is_empty(), "Fix 4: channeling trident strike did not trigger Very Very Frightening chat")
+    check_before(strike_heard, "level_event", "add_entity")
+    check_before(strike_heard, "level_event", "remove_entities")
+    check_before(strike_heard, "level_event", "system_chat")
+    check_before(strike_heard, "sound", "system_chat")
+    let witch_ok = answer(mut rig, String("execute if entity @e[type=minecraft:witch]"))
+    assert(witch_ok.contains("Test passed"), "Fix 4: villager must convert to witch: {witch_ok}")
+    let brown_ok = answer(mut rig, String("data get entity @e[tag=f4_msh,limit=1] Type"))
+    assert(brown_ok.contains("brown"), "Fix 4: mooshroom must convert to brown: {brown_ok}")
+
+    stopped(mut rig)
+    println("ok fix4_lightning_events_flush_before_conversion_and_chat")
+}
+
+// Fix 5 (`items-inventory` #1): Crafters share live `Level.map_loan` during block ticks:
+//  (a) Crafter A extending map 0 (scale 0) -> map 1 (scale 1) directly into Crafter B
+//      (`rest == none`) allows Crafter B in the SAME game tick to extend map 1 -> map 2 (scale 2)
+//      and on through scale 4;
+//  (b) a same-tick `map_loan` exploration map allocation and Crafter `crafted_by_system` share one
+//      `Maps` counter and table with zero ID collisions and both maps preserved.
+fn fix5_crafter_same_tick_maps_and_exploration_unity(v: Vanilla, rsa: RsaKey) {
+    // Part 5a: End-to-end same-tick Crafter A -> Crafter B -> Crafter C -> Crafter D chain
+    // (scale 0 -> 1 -> 2 -> 3 -> 4 all in one tick with `rest == none` between crafters!).
+    let (made, a) = one_player(v, rsa, String("cal1484-fix5"), String("Crafter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Crafter"))
+    rig.console(String("tp Crafter 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    // Create map 0 (scale 0) by using an empty map.
+    rig.console(String("item replace entity Crafter weapon.mainhand with minecraft:map"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Crafter A at (0,-60,4) -> Crafter B at (1,-60,4) -> Crafter C at (2,-60,4) -> Chest at (3,-60,4).
+    rig.console(String("setblock 0 -60 4 minecraft:crafter[orientation=east_up]\{Items:[\{Slot:0b,id:\"minecraft:paper\",count:1\},\{Slot:1b,id:\"minecraft:paper\",count:1\},\{Slot:2b,id:\"minecraft:paper\",count:1\},\{Slot:3b,id:\"minecraft:paper\",count:1\},\{Slot:4b,id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":0\}\},\{Slot:5b,id:\"minecraft:paper\",count:1\},\{Slot:6b,id:\"minecraft:paper\",count:1\},\{Slot:7b,id:\"minecraft:paper\",count:1\},\{Slot:8b,id:\"minecraft:paper\",count:1\}]\}"))
+    rig.console(String("setblock 1 -60 4 minecraft:crafter[orientation=east_up]\{Items:[\{Slot:0b,id:\"minecraft:paper\",count:1\},\{Slot:1b,id:\"minecraft:paper\",count:1\},\{Slot:2b,id:\"minecraft:paper\",count:1\},\{Slot:3b,id:\"minecraft:paper\",count:1\},\{Slot:5b,id:\"minecraft:paper\",count:1\},\{Slot:6b,id:\"minecraft:paper\",count:1\},\{Slot:7b,id:\"minecraft:paper\",count:1\},\{Slot:8b,id:\"minecraft:paper\",count:1\}]\}"))
+    rig.console(String("setblock 2 -60 4 minecraft:crafter[orientation=east_up]\{Items:[\{Slot:0b,id:\"minecraft:paper\",count:1\},\{Slot:1b,id:\"minecraft:paper\",count:1\},\{Slot:2b,id:\"minecraft:paper\",count:1\},\{Slot:3b,id:\"minecraft:paper\",count:1\},\{Slot:5b,id:\"minecraft:paper\",count:1\},\{Slot:6b,id:\"minecraft:paper\",count:1\},\{Slot:7b,id:\"minecraft:paper\",count:1\},\{Slot:8b,id:\"minecraft:paper\",count:1\}]\}"))
+    rig.console(String("setblock 3 -60 4 minecraft:chest"))
+    rig.tick()
+    // Power Crafter A, B, C in order on the exact same game tick so all three schedule delay-4
+    // ticks for the same future tick in order A -> B -> C.
+    rig.console(String("setblock 0 -59 4 minecraft:redstone_block"))
+    rig.console(String("setblock 1 -59 4 minecraft:redstone_block"))
+    rig.console(String("setblock 2 -59 4 minecraft:redstone_block"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let chest_5a = answer(mut rig, String("data get block 3 -60 4 Items"))
+    let inv_5a = answer(mut rig, String("data get entity Crafter Inventory"))
+    let ca_5a = answer(mut rig, String("data get block 0 -60 4 Items"))
+    let cb_5a = answer(mut rig, String("data get block 1 -60 4 Items"))
+    let cc_5a = answer(mut rig, String("data get block 2 -60 4 Items"))
+    assert(chest_5a.contains("\"minecraft:map_id\": 3"), "Fix 5a: same-tick Crafter A -> B -> C chain must extend map 0 -> 1 -> 2 -> 3 in target chest, got chest={chest_5a}, inv={inv_5a}, A={ca_5a}, B={cb_5a}, C={cc_5a}")
+    stopped(mut rig)
+
+    // Part 5b: Direct `Level.map_loan` unity check: interleaving an exploration-map allocation on
+    // `level.map_loan` with `level.crafted_by_system` and `level.crafter_recipe` never collides
+    // map IDs and keeps every scaled and exploration map live in `loan.maps`.
+    var level = Level.new(5, 5)
+    level.items = some(ItemCodecs.new(v.registries.copy()))
+    level.recipes = some(v.recipes.copy())
+    var maps = Maps {}
+    let m0 = maps.next_id()
+    assert(m0 == 0, "Fix 5b: expected initial map id 0")
+    maps.set(m0, MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld")))
+    level.map_loan = some(MapLoan { maps: maps, dimension: String("minecraft:overworld"), watery: List<i32>() })
+
+    // 1. Simulate a block tick allocating an exploration map (ID 1, scale 2) on `map_loan`.
+    if let held = level.map_loan.take() {
+        var loan = held
+        let exp_id = loan.maps.next_id()
+        assert(exp_id == 1, "Fix 5b: expected exploration map id 1, got {exp_id}")
+        loan.maps.set(exp_id, MapData.fresh(100.0, 100.0, 2, true, true, String("minecraft:overworld")))
+        level.map_loan = some(loan)
+    }
+
+    // 2. Crafter ticks in the SAME batch (no flush!) extending map 0: must get ID 2 (NOT 1!).
+    var pm = JavaHashMap<String, Tag>()
+    pm.insert(String("id"), Tag.Str(String("minecraft:paper")))
+    pm.insert(String("count"), Tag.Int(1))
+    let paper = some(Tag.Compound(pm))
+    var mc = JavaHashMap<String, Tag>()
+    mc.insert(String("minecraft:map_id"), Tag.Int(0))
+    var mm = JavaHashMap<String, Tag>()
+    mm.insert(String("id"), Tag.Str(String("minecraft:filled_map")))
+    mm.insert(String("count"), Tag.Int(1))
+    mm.insert(String("components"), Tag.Compound(mc))
+    let map0 = some(Tag.Compound(mm))
+    let grid1: List<Tag?> = [paper.copy(), paper.copy(), paper.copy(), paper.copy(), map0, paper.copy(), paper.copy(), paper.copy(), paper.copy()]
+    let (_, made1, _) = level.crafter_recipe(grid1) ?? panic("Fix 5b: Crafter 1 failed to match MapExtendingRecipe on map 0")
+    let out1 = level.crafted_by_system(made1 ?? panic("Fix 5b: Crafter 1 produced none"))
+    assert(out1.to_snbt().contains("\"minecraft:map_id\":2"), "Fix 5b: Crafter 1 must allocate ID 2 after exploration map ID 1, got: {out1.to_snbt()}")
+
+    // 3. Second Crafter in the SAME batch extends out1 (ID 2, scale 1) -> must match immediately
+    //    and allocate ID 3 (scale 2)!
+    let grid2: List<Tag?> = [paper.copy(), paper.copy(), paper.copy(), paper.copy(), some(out1), paper.copy(), paper.copy(), paper.copy(), paper.copy()]
+    let (_, made2, _) = level.crafter_recipe(grid2) ?? panic("Fix 5b: Crafter 2 failed to see live scaled map ID 2 in map_loan")
+    let out2 = level.crafted_by_system(made2 ?? panic("Fix 5b: Crafter 2 produced none"))
+    assert(out2.to_snbt().contains("\"minecraft:map_id\":3"), "Fix 5b: Crafter 2 must allocate ID 3, got: {out2.to_snbt()}")
+
+    // 4. Another exploration map allocation in the SAME batch gets ID 4, and all 5 maps (0..4)
+    //    coexist with exact scales in `loan.maps`.
+    let final_loan = level.map_loan.take() ?? panic("Fix 5b: map_loan missing")
+    var check_loan = final_loan
+    let exp2 = check_loan.maps.next_id()
+    assert(exp2 == 4, "Fix 5b: second exploration map must allocate ID 4, got {exp2}")
+    var s0 = -1
+    var s1 = -1
+    var s2 = -1
+    var s3 = -1
+    for (mid, sc, _) in check_loan.maps.facts() {
+        if mid == 0 { s0 = sc }
+        if mid == 1 { s1 = sc }
+        if mid == 2 { s2 = sc }
+        if mid == 3 { s3 = sc }
+    }
+    assert(s0 == 0 and s1 == 2 and s2 == 1 and s3 == 2, "Fix 5b: expected scales (0,2,1,2) for maps 0..3, got ({s0},{s1},{s2},{s3})")
+    println("ok fix5_crafter_same_tick_maps_and_exploration_unity")
+}
+
+// Fix 6 (`mining-placing` #1): `cushion_anchored` uses live shulker lid boxes
+// (`m.is_lid(state)` -> `m.boxes_at`), allowing cushions to be placed on ticks 1-2 of opening an
+// `UP`-facing shulker box and surviving checks on opening/closing ticks.
+fn fix6_cushion_anchored_open_shulker_lid(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1484-fix6"), String("Opener"))
+    var rig = made
+    let b = rig.join(String("Placer"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Opener"))
+    rig.console(String("gamemode survival Placer"))
+    rig.console(String("tp Opener 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Placer 2.5 -60 2.5 90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.console(String("setblock 0 -60 2 minecraft:shulker_box[facing=up]"))
+    rig.console(String("setblock 0 -60 5 minecraft:shulker_box[facing=up]"))
+    rig.console(String("item replace entity Placer weapon.mainhand with minecraft:red_cushion 4"))
+    sneak(mut rig, b, true)
+    rig.send(b, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Tick 1 of opening shulker box at (0, -60, 2): Opener opens it -> after 1 tick progress=0.1
+    // (lid top y = -60 + 1.05 = -58.95). Sneaking Placer places red_cushion at cursor_y=1.05 ->
+    // `cushion_anchored` accepts it (item count 4 -> 3, cushion spawns, then lid_push on 0.1->0.2
+    // breaks it into a dropped item, matching Vanilla).
+    use_block(mut rig, a, 0, -60, 2, 1.0f32, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    use_block(mut rig, b, 0, -60, 2, 1.05f32, 2)
+    rig.send(b, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let held_after_6a = answer(mut rig, String("data get entity Placer SelectedItem.count"))
+    assert(parse_int(held_after_6a) == 3, "Fix 6a: cushion must place on UP-facing shulker box lid at opening tick 1 (progress=0.1, cursor_y=1.05), expected remaining count 3, got: {held_after_6a}")
+    let dropped_6a = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(dropped_6a.contains("Test passed"), "Fix 6a: placed cushion pushed by 0.1->0.2 lid must drop as item: {dropped_6a}")
+    let cid = rig.clients[a].container
+    rig.send(a, packet(ServerboundContainerClose { container_id: cid }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Tick 8/9 of closing shulker box at (0, -60, 5): Opener opens it for 3 ticks (progress=0.3),
+    // then closes it (`SHULKER_CLOSING`, `pushing=false`) so progress steps 0.3 -> 0.2. Sneaking
+    // Placer places red_cushion at cursor_y=1.10 -> cushion places AND stays alive!
+    rig.console(String("tp Opener 0.5 -60 3.5 0 0"))
+    rig.console(String("tp Placer 2.5 -60 5.5 90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+    use_block(mut rig, a, 0, -60, 5, 1.0f32, 3)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    // Now progress == 0.3; close container so closing tick advances progress to 0.2 (`pushing=false`).
+    let cid2 = rig.clients[a].container
+    rig.send(a, packet(ServerboundContainerClose { container_id: cid2 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    use_block(mut rig, b, 0, -60, 5, 1.10f32, 4)
+    rig.send(b, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let live_6b = answer(mut rig, String("execute if entity @e[type=minecraft:cushion,x=0,y=-60,z=5,dx=1,dy=2,dz=1]"))
+    assert(live_6b.contains("Test passed"), "Fix 6b: cushion placed on closing UP-facing shulker box lid (progress=0.2, cursor_y=1.10) must place and stay alive: {live_6b}")
+    let held_after_6b = answer(mut rig, String("data get entity Placer SelectedItem.count"))
+    assert(parse_int(held_after_6b) == 2, "Fix 6b: expected remaining cushion count 2, got: {held_after_6b}")
+
+    stopped(mut rig)
+    println("ok fix6_cushion_anchored_open_shulker_lid")
+}

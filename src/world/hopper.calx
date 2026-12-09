@@ -116,21 +116,61 @@ pub struct Hoppers {
 /// cooldown's run out, `tryMoveItems`: where it's `enabled`, an item pushed where it holds any and
 /// one pulled where it isn't full, and where either moved, it waits 8 ticks and its `setChanged`.
 pub fn hopper_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) ! Thrown {
+    if let ejected = try hopper_tick_eject(f, mut level, state, x, y, z, mut hoppers) {
+        try hopper_tick_suck(f, mut level, state, x, y, z, ejected, hoppers)
+    }
+}
+
+/// First phase of `HopperBlockEntity.pushItemsTick`: decrements cooldown, records `tickedGameTime`,
+/// unpacks pending loot if needed, and runs `ejectItems`. Returns `some(changed)` if `suckInItems`
+/// and cooldown/setChanged still need to run (so the caller can flush synchronous drops and refresh
+/// `hopper_world` between `eject` and `suck`, CAL-1475), or `none` if the hopper was on cooldown
+/// or disabled.
+pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) -> bool? ! Thrown {
     let tags = tags_at(level, x, y, z)
     let had = int_at(tags, "TransferCooldown") ?? -1
     let cooldown = had - 1
     hoppers.ticked.insert(BlockPos { x: x, y: y, z: z }.pack(), level.time_now())
     if cooldown > 0 {
         level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(cooldown))
-        return
+        return none
     }
     if had != 0 {
         level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(0))
     }
     if not f.get_bool(state, "enabled") {
-        return
+        return none
     }
-    try move_items(f, mut level, state, x, y, z, tags.contains("LootTable"), none, hoppers)
+    if tags.contains("LootTable") {
+        try level.unpack_container_loot(f, x, y, z)
+    }
+    var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: items_at(level, x, y, z, 5) }
+    var changed = false
+    if not is_empty(me) {
+        changed = try eject(f, mut level, mut me, hoppers)
+    }
+    return some(changed)
+}
+
+/// Second phase of `HopperBlockEntity.pushItemsTick`: runs `suckInItems` against the live
+/// `hopper_world` (seeing any items dropped during `ejectItems`) and applies the 8-tick cooldown
+/// and `setChanged` when either phase moved an item (CAL-1475).
+pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, ejected: bool, hoppers: Hoppers) ! Thrown {
+    var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: items_at(level, x, y, z, 5) }
+    var changed = ejected
+    let full = match level.world_loot() {
+        some(shared) => hopper_full(me, shared.value),
+        none => false,
+    }
+    if not full {
+        if try suck(f, mut level, mut me, hoppers) {
+            changed = true
+        }
+    }
+    if changed {
+        level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(8))
+        try touch(f, mut level, x, y, z)
+    }
 }
 
 /// `HopperBlockEntity.entityInside` of the hopper `state` at x, y, z and the item entity `item`

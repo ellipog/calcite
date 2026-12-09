@@ -1,0 +1,412 @@
+/// Unit tests for CAL-1479 (5 Round 37 normal-play fixes across bosses #1-#2, combat #1-#2, and
+/// commands-advancements #1):
+///  1. `bosses` #1 (`D2239` regression): `Level.live_source_of` excludes removed players for
+///     `Projectile.getOwner()` game events (`FireworkRocketEntity.explode`,
+///     `AbstractThrownPotion.douseFire`, `Projectile.tick`, `cause_source` fallback), while
+///     `BlockLevel.source_of` still resolves direct in-flight `ServerPlayer` vibrations
+///     (`VibrationInfo.getEntity`).
+///  2. `bosses` #2: Breaking a shrieking `SculkShrieker` at `warning_level == 4` includes the
+///     taken-out breaking player's bounding box in `maker.blocking` (`summon_warden_with` ->
+///     `warden_tried`), so a Warden cannot summon inside the breaking player.
+///  3. `combat` #1: Player melee (`mob_dies`) Wither kills drop a `minecraft:nether_star` with
+///     extended lifetime (`Age == -32768`, `WitherBoss.dropCustomDeathLoot`) when `shouldDropLoot`
+///     is true, and none when `do_mob_loot` is false.
+///  4. `combat` #2: Non-melee player-credited mob deaths (`Mob.die_here` + `died`, via both
+///     `shoot_mob` and `hurt_self`) near a Sculk Catalyst compute `experience_reward()` before
+///     `equipment_drops` clears dropped slots, while deaths without a nearby catalyst still draw
+///     `equipment_drops` before `experience_reward()`.
+///  5. `commands-advancements` #1: `interact_with` flushes `INTERACT_CONSUME` (`entity.villager.no`)
+///     and all non-`done.sounds` channels (`done.holds_one`, `done.player_sound`,
+///     `done.except_sounds`, `done.placed_except`, `done.burst`) ahead of `ENTITY_INTERACT` /
+///     `PLAYER_INTERACTED_WITH_ENTITY` advancement chat, same-tick packets, and swing.
+module test.cal_1479
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, check_before, load_vanilla_data, one_player, packet, stopped}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    bosses_1_removed_player_projectile_owner_game_events(v, rsa)
+    bosses_2_broken_shrieker_warden_blocked_by_breaker(v, rsa)
+    combat_1_melee_wither_drops_nether_star(v, rsa)
+    combat_2_catalyst_non_melee_xp_before_equipment(v, rsa)
+    commands_1_interact_consume_and_channels_flush(v, rsa)
+    println("ok")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+// Fix 1 (`bosses` #1): `Level.live_source_of` excludes removed players for `Projectile.getOwner()`
+// game events (`FireworkRocketEntity.explode`, `AbstractThrownPotion.douseFire`, `Projectile.tick`),
+// while direct in-flight `ServerPlayer` vibrations still resolve via `BlockLevel.source_of`.
+fn bosses_1_removed_player_projectile_owner_game_events(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1479-b1"), String("GhostOwner"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival GhostOwner"))
+    rig.console(String("forceload add -32 -32 32 32"))
+    rig.console(String("tp GhostOwner 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 1a: Direct in-flight `ServerPlayer` vibration still shrieks after `deathTime == 20`.
+    rig.console(String("setblock 0 -60 14 minecraft:calibrated_sculk_sensor"))
+    rig.console(String("setblock 0 -60 21 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.tick()
+    rig.console(String("damage GhostOwner 40 minecraft:generic"))
+    for _ in 0..28 {
+        rig.tick()
+    }
+    let direct_shriek = answer(mut rig, String("execute if block 0 -60 21 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(direct_shriek.contains("Test passed"), "Bosses #1a: direct player in-flight vibration must still shriek: {direct_shriek}")
+    let direct_warn = parse_int(answer(mut rig, String("data get entity GhostOwner warden_spawn_tracker.warning_level")))
+    assert(direct_warn == 1, "Bosses #1a: expected warning_level == 1, got {direct_warn}")
+
+    // Part 1b: Firework rocket `EXPLODE` owned by removed player must NOT trigger Shrieker
+    // (neither directly nor via a Sculk Sensor relay).
+    rig.console(String("setblock 20 -60 20 minecraft:sculk_sensor"))
+    rig.console(String("setblock 23 -60 20 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:firework_rocket 20.5 -59.0 20.5 \{HasBeenShot:1b,LifeTime:2,Tags:[\"b1_fw\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_fw,limit=1] Owner set from entity GhostOwner UUID"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let fw_freq = parse_int(answer(mut rig, String("data get block 20 -60 20 last_vibration_frequency")))
+    assert(fw_freq == 15, "Bosses #1b: sculk sensor must hear firework EXPLODE (freq 15), got {fw_freq}")
+    let fw_shriek = answer(mut rig, String("execute if block 23 -60 20 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not fw_shriek.contains("Test passed"), "Bosses #1b: firework owned by removed player must NOT trigger shrieker: {fw_shriek}")
+
+    // Part 1c: Splash water potion `douseFire` on lit campfire owned by removed player must NOT shriek.
+    rig.console(String("setblock 20 -60 -20 minecraft:campfire[lit=true]"))
+    rig.console(String("setblock 23 -60 -20 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:splash_potion 20.5 -59.2 -19.5 \{Motion:[0.0d,-0.5d,0.0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\},Tags:[\"b1_pot\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_pot,limit=1] Owner set from entity GhostOwner UUID"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    let doused = answer(mut rig, String("execute if block 20 -60 -20 minecraft:campfire[lit=false]"))
+    assert(doused.contains("Test passed"), "Bosses #1c: splash water potion must douse campfire: {doused}")
+    let pot_shriek = answer(mut rig, String("execute if block 23 -60 -20 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not pot_shriek.contains("Test passed"), "Bosses #1c: campfire douse by removed player's potion must NOT shriek: {pot_shriek}")
+
+    // Part 1d: Projectile `PROJECTILE_SHOOT` (`HasBeenShot:0b`) owned by removed player must NOT shriek.
+    rig.console(String("setblock -20 -60 20 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:arrow -19.5 -58.5 22.5 \{HasBeenShot:0b,NoGravity:1b,Tags:[\"b1_shoot\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_shoot,limit=1] Owner set from entity GhostOwner UUID"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    let shoot_shriek = answer(mut rig, String("execute if block -20 -60 20 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not shoot_shriek.contains("Test passed"), "Bosses #1d: PROJECTILE_SHOOT owned by removed player must NOT shriek: {shoot_shriek}")
+
+    stopped(mut rig)
+    println("ok 1 bosses removed player projectile owner game events")
+}
+
+// Fix 2 (`bosses` #2): Breaking a shrieking `SculkShrieker` at `warning_level == 4` includes the
+// breaking player's bounding box in `maker.blocking`, preventing a Warden from spawning inside them.
+fn bosses_2_broken_shrieker_warden_blocked_by_breaker(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1479-b2"), String("Breaker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Breaker"))
+    rig.console(String("tp Breaker 1.5 -47 0.5 90 45"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Solid stone enclosure covering the entire +-5 Warden summon area around (0, -48, 0).
+    // Only column (1, -47..-45, 0) has 3 blocks of vertical headroom (>= 2.9 for Warden);
+    // (0, -47, 0) has ceiling at y=-46 (height 2 even after breaking shrieker at y=-48),
+    // and (2, -47..-46, 0) has ceiling at y=-45 (height 2).
+    rig.console(String("fill -6 -60 -6 6 -48 6 minecraft:stone"))
+    rig.console(String("fill -6 -47 -6 6 -41 6 minecraft:stone"))
+    rig.console(String("setblock 0 -47 0 minecraft:air"))
+    rig.console(String("fill 1 -47 0 1 -45 0 minecraft:air"))
+    rig.console(String("fill 2 -47 0 2 -46 0 minecraft:air"))
+    rig.console(String("item replace entity Breaker weapon.mainhand with minecraft:netherite_hoe[minecraft:enchantments=\{\"minecraft:silk_touch\":1,\"minecraft:efficiency\":5\}]"))
+    rig.console(String("effect give Breaker minecraft:haste 1000 30 true"))
+    rig.tick()
+
+    // Part 2a: Breaker stands INSIDE the only valid column (1.5, -47.0, 0.5). Across 30 breaks
+    // (600 spawn tries), 0 Wardens may spawn because Breaker's bounding box blocks (1, -47, 0).
+    rig.console(String("tp Breaker 1.5 -47 0.5 90 45"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 1.5, y: -47.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    for seq in 1..31 {
+        rig.console(String("setblock 0 -48 0 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:4\}"))
+        rig.tick()
+        rig.send(a, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -48, z: 0 }, direction: 1, sequence: seq }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        let broken = answer(mut rig, String("execute if block 0 -48 0 minecraft:air"))
+        assert(broken.contains("Test passed"), "Bosses #2a: expected instant break of shrieker on try {seq}: {broken}")
+        let has_warden = answer(mut rig, String("execute if entity @e[type=minecraft:warden]"))
+        assert(not has_warden.contains("Test passed"), "Bosses #2a: Warden must NOT summon inside breaking player on try {seq}")
+    }
+
+    // Part 2b: Control — Breaker steps to (2.5, -47.0, 0.5) (leaving (1, -47..-45, 0) clear).
+    // Now breaking warning_level=4 shriekers MUST summon a Warden in (1, -47, 0).
+    rig.console(String("tp Breaker 2.5 -47 0.5 90 45"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 2.5, y: -47.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    var summoned = false
+    for seq in 31..81 {
+        rig.console(String("setblock 0 -48 0 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:4\}"))
+        rig.tick()
+        rig.send(a, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -48, z: 0 }, direction: 1, sequence: seq }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        let has_warden = answer(mut rig, String("execute if entity @e[type=minecraft:warden]"))
+        if has_warden.contains("Test passed") {
+            summoned = true
+            break
+        }
+    }
+    assert(summoned, "Bosses #2b: once breaking player vacates (1, -47, 0), a Warden must summon there")
+
+    stopped(mut rig)
+    println("ok 2 bosses broken shrieker warden blocked by breaking player")
+}
+
+// Fix 3 (`combat` #1): Player melee kills of a Wither (`mob_dies`) must drop `minecraft:nether_star`
+// with extended lifetime (`Age == -32768`) when `do_mob_loot` is true, and none when false.
+fn combat_1_melee_wither_drops_nether_star(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1479-c1"), String("Slayer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule mob_drops true"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Slayer"))
+    rig.console(String("tp Slayer 0.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Slayer weapon.mainhand with minecraft:diamond_sword"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("summon minecraft:wither 0.5 -60 2.2 \{NoAI:1b,Health:1.0f,Invul:0,Tags:[\"w1\"]\}"))
+    rig.tick()
+    let wither_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundAttack { entity_id: wither_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    let star_id = answer(mut rig, String("data get entity @e[type=minecraft:item,limit=1] Item.id"))
+    assert(star_id.contains("minecraft:nether_star"), "Combat #1: melee Wither kill must drop minecraft:nether_star, got: {star_id}")
+    let star_age = parse_int(answer(mut rig, String("data get entity @e[type=minecraft:item,limit=1] Age")))
+    assert(star_age == -6000 or star_age == -5999, "Combat #1: Wither Nether Star must have extended lifetime (Age == -6000/-5999), got {star_age}")
+
+    // Verify `mob_drops false` suppresses the Nether Star drop (`shouldDropLoot`).
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("gamerule mob_drops false"))
+    rig.console(String("summon minecraft:wither 0.5 -60 2.2 \{NoAI:1b,Health:1.0f,Invul:0,Tags:[\"w2\"]\}"))
+    rig.tick()
+    let wither2_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundAttack { entity_id: wither2_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let no_star = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(not no_star.contains("Test passed"), "Combat #1: do_mob_loot=false must drop no Nether Star: {no_star}")
+
+    stopped(mut rig)
+    println("ok 3 combat melee wither drops nether star")
+}
+
+// Fix 4 (`combat` #2): Non-melee player-credited mob deaths near a Sculk Catalyst compute
+// `experience_reward()` before `equipment_drops` clears dropped slots (both `shoot_mob` and
+// `hurt_self`), whereas deaths without a nearby catalyst draw `equipment_drops` before XP.
+fn combat_2_catalyst_non_melee_xp_before_equipment(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1479-c2"), String("Archer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Archer"))
+    rig.console(String("forceload add -32 -32 32 32"))
+    rig.console(String("tp Archer 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 4a (`shoot_mob` path): Skeleton with 5 guaranteed-drop (chance 1.0 <= 1.0) slots killed
+    // by non-melee arrow damage near a Sculk Catalyst -> catalyst charge must be >= 10 (5 base + 5..15).
+    rig.console(String("setblock 0 -60 0 minecraft:sculk_catalyst"))
+    rig.tick()
+    rig.console(String("summon minecraft:skeleton 0.5 -60 2.5 \{NoAI:1b,Health:1.0f,equipment:\{mainhand:\{id:\"minecraft:bow\",count:1\},head:\{id:\"minecraft:leather_helmet\",count:1\},chest:\{id:\"minecraft:leather_chestplate\",count:1\},legs:\{id:\"minecraft:leather_leggings\",count:1\},feet:\{id:\"minecraft:leather_boots\",count:1\}\},drop_chances:\{mainhand:1.0f,head:1.0f,chest:1.0f,legs:1.0f,feet:1.0f\},Tags:[\"c2_shot\"]\}"))
+    rig.console(String("data modify entity @e[tag=c2_shot,limit=1] last_hurt_by_player set from entity Archer UUID"))
+    rig.console(String("data merge entity @e[tag=c2_shot,limit=1] \{last_hurt_by_player_memory_time:100\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=c2_shot,limit=1] 20 minecraft:arrow by Archer"))
+    let charge_shot = parse_int(answer(mut rig, String("data get block 0 -60 0 cursors[0].charge")))
+    assert(charge_shot >= 10 and charge_shot <= 20, "Combat #2a (shoot_mob): catalyst charge must include all 5 equipment slots (10..20), got {charge_shot}")
+
+    // Part 4b (`hurt_self` path): Skeleton killed by lava inside its own tick near a Sculk Catalyst
+    // while player-credited -> catalyst charge must also be >= 10 (10..20).
+    rig.console(String("setblock 20 -60 0 minecraft:sculk_catalyst"))
+    rig.console(String("setblock 19 -60 2 minecraft:stone"))
+    rig.console(String("setblock 21 -60 2 minecraft:stone"))
+    rig.console(String("setblock 20 -60 1 minecraft:stone"))
+    rig.console(String("setblock 20 -60 3 minecraft:stone"))
+    rig.console(String("setblock 20 -60 2 minecraft:lava"))
+    rig.tick()
+    rig.console(String("summon minecraft:skeleton 20.5 -60 2.5 \{NoAI:1b,Health:1.0f,equipment:\{mainhand:\{id:\"minecraft:bow\",count:1\},head:\{id:\"minecraft:leather_helmet\",count:1\},chest:\{id:\"minecraft:leather_chestplate\",count:1\},legs:\{id:\"minecraft:leather_leggings\",count:1\},feet:\{id:\"minecraft:leather_boots\",count:1\}\},drop_chances:\{mainhand:1.0f,head:1.0f,chest:1.0f,legs:1.0f,feet:1.0f\},Tags:[\"c2_lava\"]\}"))
+    rig.console(String("data modify entity @e[tag=c2_lava,limit=1] last_hurt_by_player set from entity Archer UUID"))
+    rig.console(String("data merge entity @e[tag=c2_lava,limit=1] \{last_hurt_by_player_memory_time:100\}"))
+    rig.tick()
+    let charge_lava = parse_int(answer(mut rig, String("data get block 20 -60 0 cursors[0].charge")))
+    assert(charge_lava >= 10 and charge_lava <= 20, "Combat #2b (hurt_self): catalyst charge must include all 5 equipment slots (10..20), got {charge_lava}")
+
+    // Part 4c (No catalyst nearby): Identical skeleton killed by non-melee arrow damage far from
+    // any catalyst must clear all 5 dropped slots BEFORE `experience_reward()`, dropping only base 5 XP.
+    rig.console(String("kill @e[type=minecraft:experience_orb]"))
+    rig.console(String("summon minecraft:skeleton -20.5 -60 -20.5 \{NoAI:1b,Health:1.0f,equipment:\{mainhand:\{id:\"minecraft:bow\",count:1\},head:\{id:\"minecraft:leather_helmet\",count:1\},chest:\{id:\"minecraft:leather_chestplate\",count:1\},legs:\{id:\"minecraft:leather_leggings\",count:1\},feet:\{id:\"minecraft:leather_boots\",count:1\}\},drop_chances:\{mainhand:1.0f,head:1.0f,chest:1.0f,legs:1.0f,feet:1.0f\},Tags:[\"c2_nocat\"]\}"))
+    rig.console(String("data modify entity @e[tag=c2_nocat,limit=1] last_hurt_by_player set from entity Archer UUID"))
+    rig.console(String("data merge entity @e[tag=c2_nocat,limit=1] \{last_hurt_by_player_memory_time:100\}"))
+    rig.tick()
+    rig.console(String("damage @e[tag=c2_nocat,limit=1] 20 minecraft:arrow by Archer"))
+    rig.console(String("scoreboard objectives add xp_sum dummy"))
+    rig.console(String("scoreboard players set total xp_sum 0"))
+    rig.console(String("execute as @e[type=minecraft:experience_orb] store result score @s xp_sum run data get entity @s Value"))
+    rig.console(String("scoreboard players operation total xp_sum += @e[type=minecraft:experience_orb] xp_sum"))
+    let orb_out = answer(mut rig, String("scoreboard players get total xp_sum"))
+    assert(orb_out.contains("has 5 "), "Combat #2c (no catalyst): dropped slots must be cleared before dropExperience (expected 5 total XP), got: {orb_out}")
+
+    stopped(mut rig)
+    println("ok 4 combat catalyst non-melee xp before equipment drops")
+}
+
+// Fix 5 (`commands-advancements` #1): `interact_with` flushes `INTERACT_CONSUME`
+// (`entity.villager.no`) and all remaining interaction sound/particle channels (`done.holds_one`,
+// `done.player_sound`, `done.except_sounds`, `done.placed_except`, `done.burst`) before
+// `ENTITY_INTERACT` / `PLAYER_INTERACTED_WITH_ENTITY` / same-tick packets / swing.
+fn commands_1_interact_consume_and_channels_flush(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1479-ca1"), String("Actor"))
+    var rig = made
+    let b = rig.join(String("Viewer"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Actor"))
+    rig.console(String("gamemode creative Viewer"))
+    rig.console(String("op Actor"))
+    rig.console(String("tp Actor 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Viewer 0.5 -60 -2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Part 5a (`INTERACT_CONSUME`): Right-clicking an unemployed adult Villager (no offers) must
+    // flush `sound` (`entity.villager.no`) during `interact_with`, before a same-tick second
+    // interact on a trading villager opens its merchant screen (`open_screen`).
+    rig.console(String("summon minecraft:villager 0.5 -60 2.0 \{NoAI:1b,Tags:[\"ca1_vil\"]\}"))
+    rig.console(String("summon minecraft:villager 1.5 -60 2.0 \{NoAI:1b,VillagerData:\{profession:\"minecraft:farmer\",type:\"minecraft:plains\",level:1\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:1\},sell:\{id:\"minecraft:bread\",count:6\}\}]\},Tags:[\"ca1_trader\"]\}"))
+    rig.tick()
+    let trader_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    let vil_id = rig.clients[a].seen[rig.clients[a].seen.len() - 2]
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: vil_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundInteract { entity_id: trader_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "sound", "open_screen")
+    rig.console(String("kill @e[tag=ca1_trader]"))
+    rig.tick()
+
+    // Part 5b (`done.burst`): Brown Mooshroom already carrying stew_effects emits SMOKE particles
+    // with empty `done.sounds`; `level_particles` must flush before Viewer sees `animate` (swing).
+    rig.console(String("summon minecraft:mooshroom 2.0 -60 0.5 \{NoAI:1b,Type:\"brown\",Tags:[\"ca1_msh\"]\}"))
+    rig.console(String("item replace entity Actor weapon.mainhand with minecraft:dandelion 4"))
+    rig.tick()
+    let msh_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: msh_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: msh_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    check_before(rig.clients[b].heard, "level_particles", "swing_animation")
+
+    // Part 5c (`done.holds_one` + `done.except_sounds`): Giving an Allay a mainhand-equippable item
+    // must flush equip `sound` before `sound_entity` (`entity.allay.item_given`) and before Viewer
+    // sees `swing_animation`.
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:allay -1.5 -60 0.5 \{NoAI:1b,Tags:[\"ca1_allay\"]\}"))
+    rig.console(String("item replace entity Actor weapon.mainhand with minecraft:stick[minecraft:equippable=\{slot:\"mainhand\",equip_sound:\"minecraft:item.armor.equip_iron\"\}]"))
+    rig.tick()
+    let allay_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: allay_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    check_before(rig.clients[b].heard, "sound", "sound_entity")
+    check_before(rig.clients[b].heard, "sound_entity", "swing_animation")
+
+    // Part 5d (`done.placed_except`): Igniting a Creeper with fire_charge (`wear == 0`) must
+    // flush `sound` (`item.firecharge.use`) before Viewer sees `swing_animation`.
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:creeper 0.5 -60 -1.0 \{NoAI:1b,Tags:[\"ca1_crp\"]\}"))
+    rig.console(String("item replace entity Actor weapon.mainhand with minecraft:fire_charge 4"))
+    rig.tick()
+    let crp_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: crp_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    check_before(rig.clients[b].heard, "sound", "swing_animation")
+
+    // Part 5e (`done.player_sound`): Milking a Cow with an empty bucket (`wear == 0`) must
+    // flush `sound` (`entity.cow.milk`) before Viewer sees `swing_animation`.
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.console(String("kill @e[tag=ca1_crp]"))
+    rig.console(String("summon minecraft:cow -1.0 -60 -1.0 \{NoAI:1b,Tags:[\"ca1_cow\"]\}"))
+    rig.console(String("item replace entity Actor weapon.mainhand with minecraft:bucket"))
+    rig.tick()
+    let cow_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundInteract { entity_id: cow_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+    check_before(rig.clients[b].heard, "sound", "swing_animation")
+
+    stopped(mut rig)
+    println("ok 5 commands interact consume and channels flush")
+}

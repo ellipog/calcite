@@ -5,10 +5,12 @@
 // passed the top third of the window.
 
 import { useEffect, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
 
 export function PageNav({ items, className }: { items: readonly (readonly [id: string, title: string])[]; className?: string }) {
 	const [on, setOn] = useState(items[0]?.[0]);
+	const { dict } = useLocale();
 	useEffect(() => {
 		let frame = 0;
 		const look = () => {
@@ -34,8 +36,8 @@ export function PageNav({ items, className }: { items: readonly (readonly [id: s
 		};
 	}, [items]);
 	return (
-		<nav aria-label="On this page" className={cn('sticky top-24', className)}>
-			<p className="label mb-3">On this page</p>
+		<nav aria-label={dict.pageNav.onThisPage} className={cn('sticky top-24', className)}>
+			<p className="label mb-3">{dict.pageNav.onThisPage}</p>
 			<ul className="grid gap-0.5">
 				{items.map(([id, title]) => (
 					<li key={id}>

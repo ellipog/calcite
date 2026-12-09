@@ -1,0 +1,153 @@
+---
+title: はじめに
+description: Calcite のナイトリービルドをダウンロードするかソースからビルドして起動し、Minecraft: Java Edition から参加する手順です。
+---
+
+# はじめに
+
+Calcite の正式リリースはまだありません。ナイトリービルドをダウンロードするか、ソースからビルドして利用できます。Calx をインストールすれば、ビルドはコマンド 1 つです。
+
+## ナイトリービルドをダウンロード {#download-a-nightly}
+
+毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けにビルドされます。[calcitemc.com/download](https://calcitemc.com/download) および GitHub の [`nightly` リリース](https://github.com/ellipog/calcite/releases/tag/nightly)からダウンロードでき、各ビルドのコミットとチェックサムも確認できます。アーカイブの URL は毎日同じです。
+
+- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
+- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+
+ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、`LICENSE`、`NOTICE`、短い readme が入っています。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
+
+ダウンロードページでは[事前にサーバーをセットアップ](/ja/download#setup)することもできます。フレンドとのサバイバルやフラットなクリエイティブワールドなどのプリセットを選び、好みに合わせて設定を変更して参加を許可するプレイヤーを指定すると、`server.properties`、`whitelist.json`、`ops.json`、`calcite.properties`、`server-icon.png` を同梱し、サーバー名のフォルダに展開されるアーカイブを作成できます。アーカイブはブラウザ内で生成されます。
+
+Linux でビルドを実行するには以下が必要です。
+
+- リリースノートに記載されたバージョン以上の glibc
+- libcurl（`libcurl.so.4`）とシステムの CA 証明書。Calcite は libcurl 経由で HTTPS リクエストを行います（初回起動時のバニラデータのダウンロードや、オンラインモード時の Mojang セッションサーバーへの接続）。これがないと初回起動時に「there's no HTTP client on this system for the request; on Linux, install libcurl」というエラーで失敗します。
+
+| システム | インストールコマンド |
+| --- | --- |
+| Ubuntu 24.04 以降、Debian 13 | `apt install libcurl4t64 ca-certificates` |
+| Ubuntu 22.04、Debian 12 | `apt install libcurl4 ca-certificates` |
+| Fedora、RHEL、Rocky、Alma | `dnf install libcurl ca-certificates` |
+| Arch | `pacman -S curl ca-certificates` |
+
+デスクトップ環境や多くのサーバーイメージには最初から両方入っています。`ubuntu` や `debian` などの最小コンテナイメージには入っていないため、[Docker](#docker) を参照してください。
+
+macOS（Apple Silicon）ではビルドはアドホック署名されています。ブラウザでアーカイブをダウンロードした場合は、起動前に検疫属性を削除してください。
+
+```sh
+xattr -dr com.apple.quarantine calcite
+```
+
+## ビルドに必要なもの {#what-you-need-to-build-it}
+
+- Windows または Linux（x86-64 または ARM64）、あるいは Apple Silicon 搭載の macOS
+- [Calx](https://calxlang.com) と LLVM 18 以降の clang・lld（Calx インストーラーに同梱されています。macOS では Apple の Command Line Tools も使用します）。入手方法は [Calx のインストール](https://calxlang.com/guide/install/) を参照してください。
+- Git
+- 接続用の Minecraft: Java Edition
+
+## Calx をインストール {#install-calx}
+
+Windows（PowerShell）の場合：
+
+```powershell
+irm https://calxlang.com/install.ps1 | iex
+```
+
+Linux または macOS の場合：
+
+```sh
+curl -fsSL https://calxlang.com/install.sh | sh
+```
+
+## Calcite をビルド {#build-calcite}
+
+```sh
+git clone https://github.com/ellipog/calcite
+cd calcite
+calx build --release src/calcite.calx -o server/calcite
+```
+
+Windows では出力先を `server/calcite.exe` にしてください。実行には必ずリリースビルドを使ってください。デバッグビルドは何倍も遅くなります。
+
+## 起動する {#start-it}
+
+Calcite はバニラと同様に、起動されたフォルダ内でファイルの読み書きを行います。
+
+```sh
+cd server
+./calcite
+```
+
+初回起動時はバニラと同様に、バニラの全設定をデフォルト値で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
+
+- Calcite 独自の設定を記した `calcite.properties` を生成する（[設定](configuration.md)）
+- Minecraft のクライアント jar からバニラデータを読み込む（Mojang のランチャー、Prism Launcher、Modrinth App でインストール済みのゲームがあればそこから読み込み、なければ jar 内の該当する 5.6 MB のみを Mojang からダウンロードし、固定ハッシュを検証した上で `cache/` に保存します）
+- 空の `banned-players.json`、`banned-ips.json`、`ops.json`、`whitelist.json` を生成する
+- `level-seed` と `level-type` に基づき、`world/`（または `level-name` で指定されたフォルダ）にワールドを作成する
+
+準備が完了すると、端末では以下のようにカードが表示されます（2 回目以降の起動例）。
+
+```text
+   calcite   Minecraft 26.3 · ready in 4.8 ms
+
+  ›  Address    localhost:25565
+  ›  Accounts   checked with Mojang
+  ›  World      Default, 10 chunks in view, 10 simulated
+  ›  Players    up to 20
+```
+
+ファイルやパイプへの出力（ホスティングパネルがサーバーを実行する形態）では、代わりにバニラと完全に同じ行が出力されます（[コンソール](console.md)）。初回起動時には起動キャッシュ `cache/boot.bin` を作成するため、追加で約 50 ms（ダウンロードを含む場合は約 0.5 秒）かかります。2 回目以降はこれを読み込み、起動から数ミリ秒で待ち受けを開始します。
+
+## プレイヤーの参加を許可する {#let-players-in}
+
+バニラのデフォルトと同様にホワイトリストが有効になっています。また、Calcite にはそれを変更するコマンドがまだありません。以下のいずれかを行ってください。
+
+- `server.properties` で `white-list=false` に設定してホワイトリストを無効にする
+- [ダウンロードページのセットアップ](/ja/download#setup)でプレイヤーを指定する（各プレイヤー名を Mojang に問い合わせて `whitelist.json` を生成し、OP 指定したプレイヤーには `ops.json` も生成します）
+- バニラと同じ形式で `whitelist.json` に各プレイヤーを追加する
+
+  ```json
+  [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
+  ```
+
+これらのリストはサーバー起動時に読み込まれるため、変更後はサーバーを再起動してください。OP は同様に `level` を指定して `ops.json` に記載します。`pregen` にはレベル 4 またはコンソールからの実行が必要です。
+
+## 参加する {#join}
+
+Minecraft で「マルチプレイ」→「サーバーを追加」を開き、`localhost`（別マシンからの場合はそのマシンのアドレス）を入力します。`server-port` を変更していない限り、Calcite は 25565 番ポートで待ち受けます。
+
+サーバーを停止するにはコンソールで `stop` と入力するか、Ctrl+C を押します。`docker stop`、`systemctl stop`、`kill` が送る SIGTERM、ならびに SIGINT・SIGHUP でも同様に停止します。ワールドとプレイヤーを保存してから終了コード 0 で終了します。停止処理中に追加のシグナルを受け取っても無視されるため、保存は必ず完了します。
+
+## Docker {#docker}
+
+最小イメージには libcurl と CA 証明書を追加する必要があります。以下の `Dockerfile` は `/data` にファイルを置いてナイトリービルドを実行し、Docker の `TARGETARCH` に応じて `calcite-linux-x64.tar.gz` または `calcite-linux-arm64.tar.gz` を選ぶため、同じファイルで x86-64 と ARM64 の両方をビルドできます。
+
+```dockerfile
+FROM ubuntu:26.04
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
+ && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+    | tar -xz -C /opt
+WORKDIR /data
+EXPOSE 25565
+CMD ["/opt/calcite/calcite"]
+```
+
+```sh
+docker build -t calcite .
+docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 60 calcite
+```
+
+初回起動時は他の環境と同様に EULA で停止します。`data/eula.txt` に `eula=true` を設定してからコンテナを再度起動してください。`docker stop` は SIGTERM を送り、デフォルトでは 10 秒待ってからサーバーを強制終了します。大きなワールドでは保存にそれ以上かかることがあるため、`--stop-timeout` で 1 分の猶予を与えています。
+
+## 次のステップ {#next}
+
+- [設定](configuration.md)：変更できる項目と設定方法
+- [チャンクの事前生成](../pregen.md)：プレイヤーが訪れる前にワールドのチャンクを生成しておく
+- [プロキシの背後での運用](proxies.md)：Velocity の背後で実行する

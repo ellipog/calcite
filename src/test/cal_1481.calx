@@ -1,0 +1,626 @@
+/// Unit tests for CAL-1481 (Round 37 normal-play fixes across movement #1-#3 and
+/// vehicles-leads #1, #3, #4):
+/// 1. Live `shape_top_at` in `MoveControl.tick` and `WalkNodeEvaluator.getFloorLevel` (`movement` #1):
+///    `MoveControl.tick` and `floor_at` query live block-entity collision tops for open
+///    `ShulkerBoxBlock` lids and `minecraft:moving_piston` pieces instead of static `shape_top`.
+/// 2. `WalkNodeEvaluator.hasCollisions` `stands_on_lava` and `walks_on_snow` (`movement` #2):
+///    `PathFinder.collides` populates `stands_on_lava` and `walks_on_snow` on `Mover` (and
+///    `Mob.walker` propagates `walks_on_snow`) so Striders on lava and `#powder_snow_walkable_mobs`
+///    / leather-booted mobs above `powder_snow` match Vanilla `tryJumpOn` / `canReachWithoutCollision`.
+/// 3. `LivingEntity.checkPositionAndTeleport` (`randomTeleport`) uses `Mover.empty()` (`movement` #3):
+///    `teleport_fits` rejects destinations inside `minecraft:scaffolding` (matching
+///    `CollisionContext.empty()` where `ScaffoldingBlock` returns `SHAPE_STABLE`).
+/// 4. TNT minecart `tick_end` explosions when already removed earlier in `tick()` (`vehicles-leads` #1):
+///    `Entities.cart_ticked` drains `c.blasts` alongside `early_end_acted` inside `if removed`, so
+///    void-removed / cactus-broken primed TNT minecarts still explode at `fuse == 0` and falling
+///    TNT minecarts hitting `fuse == 0` on landing explode twice.
+/// 5. Deferred `give_back_boat` / `give_back_cart` -> `self.remove(id)` (`vehicles-leads` #3):
+///    `Server.boat_gone` preserves seat-0 player `player_off` before seat-1 mob `ENTITY_DISMOUNT`;
+///    `Server.shoot_vehicle`, `Server.blast_hurt`, and `/damage` preserve the TNT minecart UUID on
+///    `GameEvent.EXPLODE` and rider dismounts before `gone_now`.
+/// 6. Multi-player dying/void-removed Happy Ghast per-rider ordering (`vehicles-leads` #4):
+///    `Entities.dismount_removed_vehicle` + `Shown.PlayerOff(rider)` + `Server.player_vehicle_gone`
+///    interleave each rider's `ClientboundEntityPositionSync`, `ENTITY_DISMOUNT`,
+///    `ClientboundRemoveMobEffect`, `ClientboundSetPassengers`, `ClientboundPlayerPosition`, and
+///    final `entity.happy_ghast.goggles_up` in exact Vanilla per-rider order.
+module test.cal_1481
+
+import protocol.play.{ServerboundAttack, ServerboundDebugSubscriptionRequest}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entity_facts.{PATH_DOOR_IRON_CLOSED, PATH_LAVA, PATH_POWDER_SNOW}
+import world.living.{LivingFacts, random_teleport_spot}
+import world.mob.{FOX, Mob, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{MOVE_JUMPING, MOVE_TO, MoveControl, NavFacts, Walker}
+import world.path_finder.{Seeker, default_maluses, find_path, floor_at}
+import world.paths.{PathStates, PathTypeCache}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    live_shape_top_in_move_control_and_floor_at(v)
+    walk_node_has_collisions_lava_and_snow(v)
+    random_teleport_rejects_scaffolding(v)
+    tnt_minecart_tick_end_blasts_when_already_removed(v, rsa)
+    deferred_vehicle_remove_order_and_explode_uuid(v, rsa)
+    multi_player_dying_happy_ghast_per_rider_order(v, rsa)
+    println("ok")
+}
+
+struct MockShapeBlocks {
+    state_map: Map<(i32, i32, i32), u32>
+    shulker_prog: Map<(i32, i32, i32), f32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+    floor_y: i32 = -1
+    floor_state: u32 = 0
+}
+
+impl CollisionBlocks for MockShapeBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if let s = self.state_map.get((x, y, z)) {
+            return some(s)
+        }
+        if y <= self.floor_y and self.floor_state != 0 {
+            return some(self.floor_state)
+        }
+        return some(AIR_STATE)
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.shulker_prog.get((x, y, z)) ?? 0.0f32
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn count_heard(heard: List<String>, name: str) -> usize {
+    var n = 0usize
+    for s in heard {
+        if s == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn subscribe_game_events(rig: mut Rig, c: usize) {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "game_events" {
+            rig.send(c, packet(ServerboundDebugSubscriptionRequest { subscriptions: [i32.wrap(i)] }, State.Play))
+            return
+        }
+    }
+    panic("no game_events debug subscription")
+}
+
+// Fix 1 (movement #1): `MoveControl.tick` and `WalkNodeEvaluator.getFloorLevel` (`floor_at`) use
+// live `shape_top_at` for open `ShulkerBoxBlock` lids and `minecraft:moving_piston` pieces.
+fn live_shape_top_in_move_control_and_floor_at(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let ms = MovementStates.new(f)
+    let mp = f.default_state(f.named_block(String("moving_piston"))!)
+    let shulker_up = f.default_state(f.named_block(String("shulker_box"))!)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let slab = f.default_state(f.named_block(String("stone_slab"))!)
+
+    var sm = Map<(i32, i32, i32), u32>()
+    sm.insert((0, 0, 0), mp)
+    sm.insert((2, 0, 0), shulker_up)
+    var sp = Map<(i32, i32, i32), f32>()
+    sp.insert((2, 0, 0), 1.0f32)
+    var mv = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    mv.insert((0, 0, 0), [(slab, 0.0, 0.25, 0.0)])
+    let mb = MockShapeBlocks { state_map: sm.copy(), shulker_prog: sp.copy(), moving: mv }
+
+    // 1a. `floor_at` over `minecraft:moving_piston` carrying a stone slab shifted up by 0.25 -> 0.75.
+    let fl_mp = floor_at(f, ms, mb, 0, 1, 0)
+    assert((fl_mp - 0.75).abs() < 1.0e-6, "floor_at over moving_piston slab (+0.25) must be 0.75, got {fl_mp}")
+
+    // 1b. `floor_at` over open upward-facing `shulker_box` (`progress = 1.0`) -> 1.5.
+    let fl_sh = floor_at(f, ms, mb, 2, 1, 0)
+    assert((fl_sh - 1.5).abs() < 1.0e-6, "floor_at over open UP shulker_box must be 1.5, got {fl_sh}")
+
+    // 1c. `MoveControl.tick` inside `minecraft:moving_piston` with live slab top 0.75:
+    // mob at y = 0.2 (< 0.75) jumps (`MOVE_JUMPING`), while mob at y = 0.8 (>= 0.75) does not.
+    var mob = Mob.made(lf, mf, ZOMBIE, 1, 1, 100, 0.5, 0.2, 0.5)
+    var cache = PathTypeCache.new()
+    let nf = NavFacts { min_y: -64, top_y: 319, time: 0, floatable: 0 }
+    var mc1 = MoveControl { wanted_x: 3.5, wanted_y: 0.2, wanted_z: 0.5, speed_modifier: 1.0, operation: MOVE_TO }
+    let w1 = Walker {
+        x: 0.5, y: 0.2, z: 0.5,
+        bounds: Aabb { min_x: 0.2, min_y: 0.2, min_z: 0.2, max_x: 0.8, max_y: 2.15, max_z: 0.8 },
+        width: 0.6f32, height: 1.95f32, eyes: 1.74f32,
+        on_ground: true, in_liquid: false, floating: false, fall: 0.0,
+        step: 0.6f32, speed: 0.23f32, follow_range: 16.0, movement_speed: 0.23,
+    }
+    let j1 = mc1.tick(lf, f, nf, ms, mb, mut cache, mut mob.living, w1)
+    assert(j1 and mc1.operation == MOVE_JUMPING, "MoveControl.tick inside moving_piston (y=0.2 < top=0.75) must jump")
+
+    var mc2 = MoveControl { wanted_x: 3.5, wanted_y: 0.8, wanted_z: 0.5, speed_modifier: 1.0, operation: MOVE_TO }
+    let w2 = Walker {
+        x: 0.5, y: 0.8, z: 0.5,
+        bounds: Aabb { min_x: 0.2, min_y: 0.8, min_z: 0.2, max_x: 0.8, max_y: 2.75, max_z: 0.8 },
+        width: 0.6f32, height: 1.95f32, eyes: 1.74f32,
+        on_ground: true, in_liquid: false, floating: false, fall: 0.0,
+        step: 0.6f32, speed: 0.23f32, follow_range: 16.0, movement_speed: 0.23,
+    }
+    let j2 = mc2.tick(lf, f, nf, ms, mb, mut cache, mut mob.living, w2)
+    assert(not j2 and mc2.operation != MOVE_JUMPING, "MoveControl.tick inside moving_piston (y=0.8 >= top=0.75) must not jump")
+
+    // Also verify full-block stone in moving_piston at y = 0.8 (< 1.0) DOES jump.
+    var mv2 = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    mv2.insert((0, 0, 0), [(stone, 0.0, 0.0, 0.0)])
+    let mb_full = MockShapeBlocks { state_map: sm, shulker_prog: sp, moving: mv2 }
+    var mc3 = MoveControl { wanted_x: 3.5, wanted_y: 0.8, wanted_z: 0.5, speed_modifier: 1.0, operation: MOVE_TO }
+    let j3 = mc3.tick(lf, f, nf, ms, mb_full, mut cache, mut mob.living, w2)
+    assert(j3 and mc3.operation == MOVE_JUMPING, "MoveControl.tick inside moving_piston stone (y=0.8 < top=1.0) must jump")
+
+    println("ok 1 live shape_top_at in MoveControl.tick and floor_at")
+}
+
+// Fix 2 (movement #2): `WalkNodeEvaluator.hasCollisions` populates `stands_on_lava` and
+// `walks_on_snow` on `Mover`.
+fn walk_node_has_collisions_lava_and_snow(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let p = PathStates.new(f)
+    let ms = MovementStates.new(f)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let lava = f.default_state(f.named_block(String("lava"))!)
+    let powder_snow = f.default_state(f.named_block(String("powder_snow"))!)
+
+    // 2a. Baby Strider (`on_lava: true`, `width: 0.45, height: 0.85`) standing on lava at (0, 2, 0)
+    // (`mob.y = 2.5`), stepping onto `iron_door[facing=south,open=false]` (`PATH_DOOR_IRON_CLOSED`,
+    // `doesBlockHavePartialCollision == true`, thin panel on z=0.8125..1.0) at (1, 2, 0), and
+    // evaluating neighbor (2, 2, 0) (`lava`, with `top_slab` ceiling at (2, 3, 0)).
+    // `canReachWithoutCollision` sweeps `mob.bounds` from y=2.5 down to y=2.425, intersecting lava
+    // `(2, 2, 0)`'s `STABLE_SHAPE [2.0..2.5]` because `mob.y = 2.5 > 2.5 - 1e-5`. With
+    // `on_lava: true`, `hasCollisions` rejects (2, 2, 0); with `on_lava: false`, it accepts it.
+    let door = f.with_name(f.default_state(f.named_block(String("iron_door"))!), String("facing"), String("north"))!
+    let top_slab = f.with_name(f.default_state(f.named_block(String("stone_slab"))!), String("type"), String("top"))!
+    var sm_lava = Map<(i32, i32, i32), u32>()
+    sm_lava.insert((0, 1, 0), stone)
+    sm_lava.insert((1, 1, 0), stone)
+    sm_lava.insert((2, 1, 0), stone)
+    sm_lava.insert((0, 2, 0), lava)
+    sm_lava.insert((1, 2, 0), door)
+    sm_lava.insert((2, 2, 0), lava)
+    sm_lava.insert((2, 3, 0), top_slab)
+    let mb_lava = MockShapeBlocks {
+        state_map: sm_lava,
+        shulker_prog: Map<(i32, i32, i32), f32>(),
+        moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        floor_y: -10,
+        floor_state: stone,
+    }
+    var maluses = default_maluses()
+    maluses[usize(PATH_LAVA)] = 0.0f32
+    maluses[usize(PATH_DOOR_IRON_CLOSED)] = 0.0f32
+    let strider_box = Aabb { min_x: 0.275, min_y: 2.5, min_z: 0.275, max_x: 0.725, max_y: 3.35, max_z: 0.725 }
+    let strider = Seeker {
+        x: 0.5, y: 2.5, z: 0.5,
+        bounds: strider_box,
+        width: 0.45f32, height: 0.85f32,
+        on_ground: true,
+        maluses: maluses.copy(),
+        on_lava: true,
+    }
+    var cache_lava = PathTypeCache.new()
+    var rng1 = LegacyRandom.new(1)
+    let p_lava = find_path(p, ms, f, mb_lava, mut cache_lava, mut rng1, strider, -64, [(2, 2, 0)], 16.0f32, 0, 256, 1.0f32)!
+    var ns = String("")
+    for nd in p_lava.nodes {
+        ns.push_str("({nd.x},{nd.y},{nd.z}:{nd.kind}) ")
+    }
+    assert(not p_lava.reached, "Strider on_lava=true must see lava STABLE_SHAPE collision in canReachWithoutCollision and not reach (2,2,0), nodes={ns}")
+
+    // Contrast: same setup with `on_lava: false` (no lava STABLE_SHAPE collision) reaches (2, 2, 0).
+    let non_strider = Seeker {
+        x: 0.5, y: 2.5, z: 0.5,
+        bounds: strider_box,
+        width: 0.45f32, height: 0.85f32,
+        on_ground: true,
+        maluses: maluses.copy(),
+        on_lava: false,
+    }
+    var cache_lava2 = PathTypeCache.new()
+    var rng2 = LegacyRandom.new(1)
+    let p_nolava = find_path(p, ms, f, mb_lava, mut cache_lava2, mut rng2, non_strider, -64, [(2, 2, 0)], 16.0f32, 0, 256, 1.0f32)!
+    assert(p_nolava.reached, "Contrast on_lava=false should reach (2,2,0), nodes={p_nolava.nodes.len()} n0=({p_nolava.nodes[0].x},{p_nolava.nodes[0].y},{p_nolava.nodes[0].z}) kind={p_nolava.nodes[0].kind}")
+
+    // 2b. Zombie in leather boots (`walks_on_snow: true`, `width: 0.6, height: 1.95`, `tall = 2`,
+    // `default_maluses()`) starting on stone at (0, 3, 0) (`mob.y = 4.0`), dropping 3 blocks to
+    // (0, 1, 1) -> (1, 1, 1) -> (1, 1, 0) with air at (1, 1, 0) & (1, 2, 0) and `powder_snow` at
+    // (1, 3, 0), then attempting `tryJumpOn` onto stone at (2, 1, 0) (node (2, 2, 0)).
+    // `tryJumpOn` tests `grow` at x=1.5 with `y in [1.001..3.948]`, intersecting `powder_snow` at
+    // (1, 3, 0) (`[3.0..4.0]`). Because `mob.y = 4.0 > 3.0 + 1.0 - 1e-5`, `walks_on_snow = true`
+    // sees full-block collision and rejects (2, 2, 0), while `walks_on_snow = false` accepts it.
+    var sm_snow = Map<(i32, i32, i32), u32>()
+    sm_snow.insert((0, 3, 0), stone)
+    sm_snow.insert((0, 0, 1), stone)
+    sm_snow.insert((1, 0, 1), stone)
+    sm_snow.insert((1, 0, 0), stone)
+    sm_snow.insert((1, 3, 0), powder_snow)
+    sm_snow.insert((1, 4, 0), stone)
+    sm_snow.insert((1, 5, 0), stone)
+    sm_snow.insert((2, 1, 1), stone)
+    sm_snow.insert((2, 2, 1), stone)
+    sm_snow.insert((2, 3, 1), stone)
+    sm_snow.insert((2, 1, 0), stone)
+    sm_snow.insert((2, 0, 0), stone)
+    let mb_snow = MockShapeBlocks {
+        state_map: sm_snow,
+        shulker_prog: Map<(i32, i32, i32), f32>(),
+        moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        floor_y: -10,
+        floor_state: stone,
+    }
+    var snow_maluses = default_maluses()
+    snow_maluses[usize(PATH_POWDER_SNOW)] = 8.0f32
+    let zmb_box = Aabb { min_x: 0.2, min_y: 4.0, min_z: 0.2, max_x: 0.8, max_y: 5.95, max_z: 0.8 }
+    let booted_seeker = Seeker {
+        x: 0.5, y: 4.0, z: 0.5,
+        bounds: zmb_box,
+        width: 0.6f32, height: 1.95f32,
+        on_ground: true,
+        maluses: snow_maluses.copy(),
+        walks_on_snow: true,
+    }
+    var cache_snow1 = PathTypeCache.new()
+    var rng3 = LegacyRandom.new(1)
+    let p_snow = find_path(p, ms, f, mb_snow, mut cache_snow1, mut rng3, booted_seeker, -64, [(2, 2, 0)], 16.0f32, 0, 256, 1.0f32)!
+    var sns = String("")
+    for nd in p_snow.nodes {
+        sns.push_str("({nd.x},{nd.y},{nd.z}:{nd.kind}) ")
+    }
+    assert(not p_snow.reached, "walks_on_snow=true must see PowderSnowBlock full collision in tryJumpOn and not reach (2,2,0), nodes={sns}")
+
+    let nosnow_seeker = Seeker {
+        x: 0.5, y: 4.0, z: 0.5,
+        bounds: zmb_box,
+        width: 0.6f32, height: 1.95f32,
+        on_ground: true,
+        maluses: snow_maluses.copy(),
+        walks_on_snow: false,
+    }
+    var cache_snow2 = PathTypeCache.new()
+    var rng4 = LegacyRandom.new(1)
+    let p_nosnow = find_path(p, ms, f, mb_snow, mut cache_snow2, mut rng4, nosnow_seeker, -64, [(2, 2, 0)], 16.0f32, 0, 256, 1.0f32)!
+    var sns2 = String("")
+    for nd in p_nosnow.nodes {
+        sns2.push_str("({nd.x},{nd.y},{nd.z}:{nd.kind}) ")
+    }
+    assert(p_nosnow.reached, "Contrast walks_on_snow=false should reach (2,2,0), nodes={sns2}")
+
+    // Also verify `Mob.living.walks_on_snow()` is true for Fox and false for barefoot Zombie.
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let fox = Mob.made(lf, mf, FOX, 10, 10, 110, 0.5, 2.0, 0.5)
+    let zmb = Mob.made(lf, mf, ZOMBIE, 11, 11, 111, 0.5, 2.0, 0.5)
+    assert(fox.living.walks_on_snow(), "Fox must walk on powder snow")
+    assert(not zmb.living.walks_on_snow(), "Barefoot Zombie must not walk on powder snow")
+
+    println("ok 2 WalkNodeEvaluator.hasCollisions stands_on_lava and walks_on_snow")
+}
+
+// Fix 3 (movement #3): `LivingEntity.checkPositionAndTeleport` (`random_teleport_spot`) uses
+// `Mover.empty()`, rejecting destinations inside `minecraft:scaffolding`.
+fn random_teleport_rejects_scaffolding(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let ms = MovementStates.new(f)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let scaffold = f.default_state(f.named_block(String("scaffolding"))!)
+    let border = (-1000.0, -1000.0, 1000.0, 1000.0)
+
+    // 3a. Scaffolding at feet (0, 0, 0) above stone (0, -1, 0): must be rejected.
+    var sm1 = Map<(i32, i32, i32), u32>()
+    sm1.insert((0, 0, 0), scaffold)
+    let mb1 = MockShapeBlocks {
+        state_map: sm1,
+        shulker_prog: Map<(i32, i32, i32), f32>(),
+        moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        floor_y: -1,
+        floor_state: stone,
+    }
+    let got1 = random_teleport_spot(f, ms, mb1, lf.teleport_onto, lf.consumable_avoids, -64, border, 0.5, 0.0, 0.5, 0.6f32, 1.8f32, false, List<Aabb>())
+    assert(got1 == none, "random_teleport_spot must reject destination inside scaffolding at feet")
+
+    // 3b. Scaffolding at (0, 1, 0) (`SHAPE_STABLE` at y=[1.875..2.0]) for an Enderman (`height=2.9`)
+    // above air (0, 0, 0) and stone (0, -1, 0): must be rejected.
+    var sm2 = Map<(i32, i32, i32), u32>()
+    sm2.insert((0, 1, 0), scaffold)
+    let mb2 = MockShapeBlocks {
+        state_map: sm2,
+        shulker_prog: Map<(i32, i32, i32), f32>(),
+        moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        floor_y: -1,
+        floor_state: stone,
+    }
+    let got2 = random_teleport_spot(f, ms, mb2, lf.teleport_onto, lf.enderman_avoids, -64, border, 0.5, 0.0, 0.5, 0.6f32, 2.9f32, true, List<Aabb>())
+    assert(got2 == none, "random_teleport_spot must reject Enderman destination intersecting scaffolding SHAPE_STABLE")
+
+    // 3c. Clear air above stone (0, -1, 0): accepted.
+    let mb3 = MockShapeBlocks {
+        state_map: Map<(i32, i32, i32), u32>(),
+        shulker_prog: Map<(i32, i32, i32), f32>(),
+        moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        floor_y: -1,
+        floor_state: stone,
+    }
+    let got3 = random_teleport_spot(f, ms, mb3, lf.teleport_onto, lf.consumable_avoids, -64, border, 0.5, 0.0, 0.5, 0.6f32, 1.8f32, false, List<Aabb>())
+    assert(got3 != none, "random_teleport_spot must accept clear air above stone")
+
+    println("ok 3 random_teleport_spot rejects scaffolding with Mover.empty()")
+}
+
+// Fix 4 (vehicles-leads #1): TNT minecart `tick_end` explosions (`fuse == 0` / high-speed wall
+// collision) are still drained when the cart was already marked `removed` earlier in `tick()`.
+fn tnt_minecart_tick_end_blasts_when_already_removed(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1481-cartend"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 10 minecraft:air"))
+    rig.console(String("tp Watch 2.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Primed TNT minecart in void (y = -130, `onBelowWorld` -> `discard()` in `super.tick()`)
+    // on its `fuse == 0` tick: `tick_end` still explodes (emitting `explode` after `remove_entities`).
+    // Put Watch at y = -90 so Watch is within 64 blocks of y = -130 to receive `explode` packet.
+    rig.console(String("tp Watch 2.5 -90 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("summon minecraft:tnt_minecart 2.5 -130 0.5 \{fuse:0,Tags:[\"c1481_voidtnt\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h_a = rig.clients[c].heard.copy()
+    let rem_a = find_heard(h_a, "remove_entities", 0) ?? panic("Case A: missing remove_entities: {h_a.join(" ")}")
+    let exp_a = find_heard(h_a, "explode", 0) ?? panic("Case A: missing fuse==0 explode on void-removed TNT minecart: {h_a.join(" ")}")
+    assert(rem_a < exp_a, "Case A: void discard should precede tick_end explode, got rem={rem_a} exp={exp_a}; heard={h_a.join(" ")}")
+
+    // Case B: Falling TNT minecart (`fallDistance >= 3`) hitting stone on its `fuse == 0` tick:
+    // explodes TWICE (once in `causeFallDamage` during `super.tick()`, once in `tick_end` `fuse == 0`).
+    rig.console(String("tp Watch 6.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    // Summon at y = -59.5 with downward velocity -0.8 and pre-existing fall_distance >= 3 so it
+    // lands on stone at y = -61 on the very next tick while fuse == 0.
+    rig.console(String("summon minecraft:tnt_minecart 6.5 -59.5 0.5 \{fuse:0,fall_distance:5.0d,Motion:[0.0d,-0.8d,0.0d],Tags:[\"c1481_falltnt\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h_b = rig.clients[c].heard.copy()
+    let exp_count = count_heard(h_b, "explode")
+    assert(exp_count == 2, "Case B: falling TNT minecart landing on fuse==0 tick must explode twice, got {exp_count}; heard={h_b.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 4 TNT minecart tick_end blasts drained when already removed")
+}
+
+// Fix 5 (vehicles-leads #3): Defer `give_back_boat` / `give_back_cart` -> `self.remove(id)` until
+// after `passengers_of(id)` (`boat_gone`) and `tnt_explodes` + `passengers_of(id)` (`shoot_vehicle`,
+// `blast_hurt`, `/damage`).
+fn deferred_vehicle_remove_order_and_explode_uuid(v: Vanilla, rsa: RsaKey) {
+    let (made, c1) = one_player(v, rsa, String("cal1481-vehrem"), String("Seat0"))
+    var rig = made
+    let c2 = rig.join(String("Breaker"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("op Seat0"))
+    rig.console(String("op Breaker"))
+    rig.console(String("gamemode survival Seat0"))
+    rig.console(String("gamemode creative Breaker"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 10 minecraft:air"))
+    rig.console(String("tp Seat0 2.5 -60 0.5 0 0"))
+    rig.console(String("tp Breaker 2.5 -60 2.0 180 0"))
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    subscribe_game_events(mut rig, c1)
+    rig.tick()
+
+    // Case A: 2-passenger boat `[Seat0 (seat 0), Pig (seat 1)]` broken by Breaker melee (`boat_gone`).
+    // Place a sculk_sensor nearby so `game_events` debug packets emit on `ENTITY_DISMOUNT`.
+    // Seat-0 player's `ENTITY_DISMOUNT` + `set_passengers` + `player_position` must precede
+    // Seat-1 Pig's `ENTITY_DISMOUNT`, and both must precede `remove_entities`.
+    rig.console(String("setblock 2 -60 4 minecraft:sculk_sensor"))
+    let seen_before = rig.clients[c2].seen.len()
+    rig.console(String("summon minecraft:oak_boat 2.5 -60 0.5 \{Tags:[\"c1481_bt\"],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,Tags:[\"c1481_pig\"]\}]\}"))
+    rig.tick()
+    assert(rig.clients[c2].seen.len() > seen_before, "boat not seen by Breaker")
+    let boat_id = rig.clients[c2].seen[seen_before]
+    rig.console(String("ride Seat0 mount @e[tag=c1481_bt,limit=1]"))
+    rig.accept_pending(c1)
+    rig.tick()
+
+    rig.clients[c1].heard = List<String>()
+    rig.clients[c1].listening = true
+    rig.send(c2, packet(ServerboundAttack { entity_id: boat_id }, State.Play))
+    rig.tick()
+    rig.clients[c1].listening = false
+    let h_a = rig.clients[c1].heard.copy()
+    let evt1 = find_heard(h_a, "debug/event", 0) ?? panic("Case A: missing first debug/event (Seat0 dismount): {h_a.join(" ")}")
+    let pass = find_heard(h_a, "set_passengers", evt1 + 1) ?? panic("Case A: missing set_passengers after Seat0 dismount: {h_a.join(" ")}")
+    let pos = find_heard(h_a, "player_position", pass + 1) ?? panic("Case A: missing player_position after set_passengers: {h_a.join(" ")}")
+    let evt2 = find_heard(h_a, "debug/event", pos + 1) ?? panic("Case A: missing second debug/event (Pig dismount) after player_position: {h_a.join(" ")}")
+    let rem = find_heard(h_a, "remove_entities", evt2 + 1) ?? panic("Case A: missing remove_entities after Pig dismount: {h_a.join(" ")}")
+    assert(evt1 < pass and pass < pos and pos < evt2 and evt2 < rem, "Case A: expected Seat0 dismount < set_passengers < player_position < Pig dismount < remove_entities; heard={h_a.join(" ")}")
+
+    // Case B: TNT minecart hit by a flaming arrow (`/damage` and projectile `shoot_vehicle`)
+    // near a Sculk Sensor preserves the cart's UUID on `GameEvent.EXPLODE`.
+    rig.console(String("setblock 8 -60 6 minecraft:obsidian"))
+    rig.console(String("setblock 8 -60 7 minecraft:sculk_sensor"))
+    rig.console(String("summon minecraft:tnt_minecart 8.5 -60 0.5 \{Tags:[\"c1481_ftnt\"]\}"))
+    rig.console(String("summon minecraft:arrow 8.5 -59.5 0.5 \{Fire:100s,Motion:[0.0d,-0.5d,0.0d],Tags:[\"c1481_farr\"]\}"))
+    rig.tick()
+    let uuid_str = answer(mut rig, String("data get entity @e[tag=c1481_ftnt,limit=1] UUID"))
+    let bracket = uuid_str.find("[I;") ?? panic("no UUID in {uuid_str}")
+    let expected_uuid = uuid_str[bracket..uuid_str.len()].trim()
+    rig.console(String("damage @e[tag=c1481_ftnt,limit=1] 1 minecraft:arrow by @e[tag=c1481_farr,limit=1]"))
+    rig.tick()
+    let sensor_data = answer(mut rig, String("data get block 8 -60 7 listener.event.source"))
+    assert(sensor_data.contains(expected_uuid), "Case B: sculk sensor EXPLODE source must carry TNT minecart UUID {expected_uuid}, got: {sensor_data}")
+
+    stopped(mut rig)
+    println("ok 5 deferred vehicle remove order and TNT minecart EXPLODE UUID")
+}
+
+// Fix 6 (vehicles-leads #4): Multi-player dying / void-removed Happy Ghast emits each rider's
+// `ClientboundEntityPositionSync`, `ENTITY_DISMOUNT`, `ClientboundRemoveMobEffect`,
+// `ClientboundSetPassengers`, `ClientboundPlayerPosition`, and final `goggles_up` sound in exact
+// Vanilla per-rider order.
+fn multi_player_dying_happy_ghast_per_rider_order(v: Vanilla, rsa: RsaKey) {
+    let (made, c1) = one_player(v, rsa, String("cal1481-ghast2p"), String("Pilot"))
+    var rig = made
+    let c2 = rig.join(String("Copilot"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Pilot"))
+    rig.console(String("op Copilot"))
+    rig.console(String("gamemode creative Pilot"))
+    rig.console(String("gamemode creative Copilot"))
+    rig.console(String("fill -4 -61 -4 16 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 16 -46 10 minecraft:air"))
+    rig.console(String("tp Pilot 2.5 -60 4.5 180 0"))
+    rig.console(String("tp Copilot 4.5 -60 4.5 180 0"))
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    subscribe_game_events(mut rig, c1)
+    subscribe_game_events(mut rig, c2)
+    rig.tick()
+
+    // Case A: Dying Happy Ghast carrying `[Pilot (seat 0), Copilot (seat 1)]` with Speed effect.
+    // Place a sculk_sensor nearby so `game_events` debug packets emit on `ENTITY_DISMOUNT`.
+    rig.console(String("setblock 2 -60 4 minecraft:sculk_sensor"))
+    rig.console(String("summon minecraft:happy_ghast 2.5 -58 0.5 \{NoAI:1b,Tags:[\"c1481_hg1\"],equipment:\{body:\{id:\"minecraft:white_harness\",count:1\}\}\}"))
+    rig.console(String("effect give @e[tag=c1481_hg1,limit=1] minecraft:speed 100 0"))
+    rig.console(String("ride Pilot mount @e[tag=c1481_hg1,limit=1]"))
+    rig.console(String("ride Copilot mount @e[tag=c1481_hg1,limit=1]"))
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    // Tick 12 times so `still_timeout` reaches 0 before death.
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.console(String("damage @e[tag=c1481_hg1,limit=1] 100 minecraft:generic"))
+    for _ in 0..19 {
+        rig.tick()
+    }
+    rig.clients[c1].heard = List<String>()
+    rig.clients[c2].heard = List<String>()
+    rig.clients[c1].listening = true
+    rig.clients[c2].listening = true
+    rig.tick()
+    rig.clients[c1].listening = false
+    rig.clients[c2].listening = false
+
+    let h1 = rig.clients[c1].heard.copy()
+    let sync1 = find_heard(h1, "entity_position_sync", 0) ?? panic("Case A Pilot: missing entity_position_sync: {h1.join(" ")}")
+    let ev1a = find_heard(h1, "debug/event", sync1 + 1) ?? panic("Case A Pilot: missing Pilot dismount debug/event: {h1.join(" ")}")
+    let pass1 = find_heard(h1, "set_passengers", ev1a + 1) ?? panic("Case A Pilot: missing set_passengers: {h1.join(" ")}")
+    let pos1 = find_heard(h1, "player_position", pass1 + 1) ?? panic("Case A Pilot: missing player_position: {h1.join(" ")}")
+    let snd1 = find_heard(h1, "sound", pos1 + 1) ?? panic("Case A Pilot: goggles_up sound must come AFTER Pilot's player_position: {h1.join(" ")}")
+    let ev1b = find_heard(h1, "debug/event", snd1 + 1) ?? panic("Case A Pilot: missing Copilot dismount debug/event after goggles_up: {h1.join(" ")}")
+    let gone1 = find_heard(h1, "remove_entities", ev1b + 1) ?? panic("Case A Pilot: missing remove_entities: {h1.join(" ")}")
+    assert(sync1 < ev1a and ev1a < pass1 and pass1 < pos1 and pos1 < snd1 and snd1 < ev1b and ev1b < gone1, "Case A Pilot: wrong order: {h1.join(" ")}")
+
+    let h2 = rig.clients[c2].heard.copy()
+    let sync2 = find_heard(h2, "entity_position_sync", 0) ?? panic("Case A Copilot: missing entity_position_sync: {h2.join(" ")}")
+    let ev2a = find_heard(h2, "debug/event", sync2 + 1) ?? panic("Case A Copilot: missing Pilot dismount debug/event: {h2.join(" ")}")
+    let snd2 = find_heard(h2, "sound", ev2a + 1) ?? panic("Case A Copilot: missing goggles_up sound after Pilot dismount: {h2.join(" ")}")
+    let ev2b = find_heard(h2, "debug/event", snd2 + 1) ?? panic("Case A Copilot: missing Copilot dismount debug/event: {h2.join(" ")}")
+    let pass2 = find_heard(h2, "set_passengers", ev2b + 1) ?? panic("Case A Copilot: missing set_passengers: {h2.join(" ")}")
+    let pos2 = find_heard(h2, "player_position", pass2 + 1) ?? panic("Case A Copilot: missing player_position: {h2.join(" ")}")
+    let gone2 = find_heard(h2, "remove_entities", pos2 + 1) ?? panic("Case A Copilot: missing remove_entities: {h2.join(" ")}")
+    assert(sync2 < ev2a and ev2a < snd2 and snd2 < ev2b and ev2b < pass2 and pass2 < pos2 and pos2 < gone2, "Case A Copilot: wrong order: {h2.join(" ")}")
+
+    // Case B: Void-killed Happy Ghast carrying `[Pilot, Copilot]` (`out_of_world` -> `deathTime == 20`).
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    rig.console(String("summon minecraft:happy_ghast 8.5 -58 0.5 \{NoAI:1b,Health:4.0f,Tags:[\"c1481_hg2\"],equipment:\{body:\{id:\"minecraft:white_harness\",count:1\}\}\}"))
+    rig.console(String("ride Pilot mount @e[tag=c1481_hg2,limit=1]"))
+    rig.console(String("ride Copilot mount @e[tag=c1481_hg2,limit=1]"))
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.console(String("tp @e[tag=c1481_hg2,limit=1] 8.5 -130 0.5"))
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    // 1st tick takes fatal 4.0 out_of_world damage and increments deathTime to 1; 19 ticks -> deathTime == 19.
+    for _ in 0..19 {
+        rig.tick()
+    }
+    rig.clients[c1].heard = List<String>()
+    rig.clients[c2].heard = List<String>()
+    rig.clients[c1].listening = true
+    rig.clients[c2].listening = true
+    rig.tick()
+    rig.clients[c1].listening = false
+    rig.clients[c2].listening = false
+
+    let hv1 = rig.clients[c1].heard.copy()
+    let vsync1 = find_heard(hv1, "entity_position_sync", 0) ?? panic("Case B Pilot: missing entity_position_sync: {hv1.join(" ")}")
+    let vpass1 = find_heard(hv1, "set_passengers", vsync1 + 1) ?? panic("Case B Pilot: missing set_passengers: {hv1.join(" ")}")
+    let vpos1 = find_heard(hv1, "player_position", vpass1 + 1) ?? panic("Case B Pilot: missing player_position: {hv1.join(" ")}")
+    let vsnd1 = find_heard(hv1, "sound", vpos1 + 1) ?? panic("Case B Pilot: goggles_up sound must come AFTER Pilot's player_position on void death: {hv1.join(" ")}")
+    let vgone1 = find_heard(hv1, "remove_entities", vsnd1 + 1) ?? panic("Case B Pilot: missing remove_entities: {hv1.join(" ")}")
+    assert(vsync1 < vpass1 and vpass1 < vpos1 and vpos1 < vsnd1 and vsnd1 < vgone1, "Case B Pilot: wrong order: {hv1.join(" ")}")
+
+    let hv2 = rig.clients[c2].heard.copy()
+    let vsync2 = find_heard(hv2, "entity_position_sync", 0) ?? panic("Case B Copilot: missing entity_position_sync: {hv2.join(" ")}")
+    let vsnd2 = find_heard(hv2, "sound", vsync2 + 1) ?? panic("Case B Copilot: missing goggles_up sound: {hv2.join(" ")}")
+    let vpass2 = find_heard(hv2, "set_passengers", vsnd2 + 1) ?? panic("Case B Copilot: missing set_passengers: {hv2.join(" ")}")
+    let vpos2 = find_heard(hv2, "player_position", vpass2 + 1) ?? panic("Case B Copilot: missing player_position: {hv2.join(" ")}")
+    let vgone2 = find_heard(hv2, "remove_entities", vpos2 + 1) ?? panic("Case B Copilot: missing remove_entities: {hv2.join(" ")}")
+    assert(vsync2 < vsnd2 and vsnd2 < vpass2 and vpass2 < vpos2 and vpos2 < vgone2, "Case B Copilot: wrong order: {hv2.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 6 multi-player dying/void-removed Happy Ghast per-rider ordering")
+}

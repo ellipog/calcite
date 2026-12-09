@@ -123,6 +123,10 @@ pub struct Boat {
     /// `Entity.setRemoved` so dismount and `ClientboundRemoveEntities` order before `ENTITY_DIE`,
     /// vehicle drop, and lava burn sound (CAL-1463).
     pub removed_at: (usize, usize)? = none
+    /// Position and yaw at the moment `self.body.removed` became true during its own tick, so
+    /// riders dismount and emit `ENTITY_DISMOUNT` at the removal-time coordinates even when
+    /// post-removal `float_boat`/`move_boat` subsequently moves the boat (CAL-1488).
+    pub removed_pos: (f64, f64, f64, f32, bool)? = none
     /// How far round each paddle is, left then right, `paddlePositions`.
     paddle_left: f32 = 0.0f32
     paddle_right: f32 = 0.0f32
@@ -250,11 +254,12 @@ impl Boat {
     /// `steerer` the UUID of the player steering it, its first rider, `getControllingPassenger`,
     /// whom a sculk shrieker it's on shrieks for, `tryGetPlayer` (CAL-619).
     pub fn tick_rest<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, steerer: (i64, i64)?, sounds: mut List<EntitySound>) {
-        let steered = steerer != none
         self.leash_tick(f, m, t, blocks, drops, mut sounds)
-        if self.body.removed {
-            return
-        }
+        // If removed during `base_tick` (e.g. `on_fire`, below-world, or portal travel),
+        // `Entity.setRemoved` already ejected all passengers, so `getControllingPassenger()` is
+        // null and `isLocalInstanceAuthoritative()` is true (`AbstractBoat.tick`, CAL-1488).
+        let active_steerer: (i64, i64)? = if self.body.removed { none } else { steerer }
+        let steered = active_steerer != none
         if steered {
             // Its player's client moves it, so the server's keeps it still,
             // `isLocalInstanceAuthoritative`.
@@ -268,18 +273,23 @@ impl Boat {
             self.float_boat(f, m, blocks)
             let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
             self.move_boat(f, m, t, blocks, vx, vy, vz)
-            for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-                self.act(a.copy(), heard)
+            if not self.body.removed {
+                for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
+                    self.act(a.copy(), heard)
+                }
             }
         }
         for _ in 0..2 {
             let moves = self.body.final_moves()
-            self.blocks_act(f, t, types, blocks, moves, drops, steerer, mut sounds)
+            self.blocks_act(f, t, types, blocks, moves, drops, active_steerer, mut sounds)
         }
         // Riders a column drags down lets go are gone before the paddles turn, so none's worked
-        // then, `getPaddleState`'s `getControllingPassenger` (CAL-1191).
-        let ejected = self.tick_bubble_column(steered, sounds.len())
-        let working = steered and not ejected
+        // then, `getPaddleState`'s `getControllingPassenger` (CAL-1191); likewise a boat broken in
+        // `base_tick` or `blocks_act` has already dismounted its riders in `Entity.setRemoved`
+        // (CAL-1469, CAL-1488).
+        let bubble_steered = steered and not self.body.removed
+        let ejected = self.tick_bubble_column(bubble_steered, sounds.len())
+        let working = steered and not ejected and not self.body.removed
         let left = self.paddle_left
         self.paddle_left = self.paddle(f, m, blocks, 0, left, working, mut sounds)
         let right = self.paddle_right
@@ -427,6 +437,7 @@ impl Boat {
             self.spill(sounds.len())
             self.unleash(true, sounds.len())
             self.removed_at = some((self.acted.len(), sounds.len()))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
         }
         let shown = self.body.fire_shown()
         self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, shown)
@@ -1142,11 +1153,13 @@ impl Boat {
             self.spill(heard)
             self.unleash(true, heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
         } else if damage > 40.0f32 {
             self.body.removed = true
             self.spill(heard)
             self.unleash(true, heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
             let itself = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
             self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself)), heard)
             if drops {

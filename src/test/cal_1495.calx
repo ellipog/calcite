@@ -1,0 +1,503 @@
+/// Unit tests for CAL-1495 (Round 40 normal-play parity fixes in `blocks-growth` #1-#2,
+/// `worldgen-spawning` #1, and `mining-placing` #1-#2):
+///  1. `FireBlock.onPlace` mid-feature `nextInt(10)` in `LiveUpdater` (`src/worldgen/shapes.calx`)
+///     and `Placing.ShapeInt` consumption in `fire_delay` (`src/world/block_updates.calx`).
+///  2. `DiodeBlock.onPlace` `updateNeighborsInFront` cascade in `LiveUpdater`
+///     (`src/worldgen/shapes.calx`) when `RepeaterBlock.updateShape` toggles `locked`.
+///  3. `PlayerSpawnFinder.getLevelRespawnPos` (`respawn_pos_live` / `standing_y_live` in
+///     `src/world/spawn.calx` and `src/server/level.calx`) evaluating live open `ShulkerBoxBlock`
+///     and `moving_piston` dynamic `top_full`.
+///  4. `ArmorStandItem.useOn` (`stand_on` in `src/server/network.calx`) checking `no_hard_box`
+///     (`1.0E-7` inflation against living Shulkers, Boats, stationary grown HappyGhasts) and
+///     using `f64(1.975f32)`.
+///  5. `Item.getPlayerPOVHitResult` (`clip_outline*` in `src/world/clip.calx` and callers in
+///     `src/server/network.calx`) passing main-hand `minecraft:scaffolding` so
+///     `ScaffoldingBlock.getShape` returns full cube `Shapes.block()`.
+module test.cal_1495
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.any.{AnyRandom}
+import random.taped.{TapedRandom}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.block_level.{MovingPiston}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
+import world.clip.{clip_outline, clip_outline_fluids, clip_outline_sources}
+import world.collision.{CollisionBlocks, CollisionStates}
+import world.movement.{MovementStates}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import world.spawn.{respawn_pos_live, standing_y_live}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, Facts, WEST}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Placing, Region, RegionChunk}
+import worldgen.shapes.{set_live_block}
+import worldgen.survive.{Env}
+import worldgen.terrain.{Filled}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn use_block(rig: mut Rig, c: usize, hand: i32, x: i32, y: i32, z: i32, dir: i32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItemOn { hand: hand, pos: BlockPos { x: x, y: y, z: z }, direction: dir, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play))
+}
+
+fn use_item(rig: mut Rig, c: usize, hand: i32, yaw: f32, pitch: f32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItem { hand: hand, sequence: seq, y_rot: yaw, x_rot: pitch }, State.Play))
+}
+
+struct MockBlocks {
+    states: Map<(i32, i32, i32), u32>
+    progress: Map<(i32, i32, i32), f32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+}
+
+impl MockBlocks {
+    fn new() -> MockBlocks {
+        return MockBlocks {
+            states: Map<(i32, i32, i32), u32>(),
+            progress: Map<(i32, i32, i32), f32>(),
+            moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        }
+    }
+}
+
+impl CollisionBlocks for MockBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(self.states.get((x, y, z)) ?? AIR_STATE)
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.progress.get((x, y, z)) ?? 0.0f32
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+fn make_test_region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    var r = Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+    r.journal = some(List<Placing>())
+    return r
+}
+
+fn shape_ints(r: Region) -> List<i32> {
+    var out = List<i32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ShapeInt(v) = step {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let f = facts_from_registries(v.registries.value)
+    fix1_live_fire_on_place(f)
+    fix2_live_diode_on_place(f)
+    fix3_respawn_pos_dynamic_top_full(f)
+    fix4_armor_stand_hard_box_e2e(v, rsa)
+    fix5_scaffolding_pov_clip_unit(f)
+    fix5_scaffolding_pov_clip_e2e(v, rsa)
+    println("ok")
+}
+
+// Fix 1 (unit): `FireBlock.onPlace` inside `LiveUpdater` draws `nextInt(10)`, journals
+// `Placing.ShapeInt`, and schedules the fire tick on `Region`; unchanged `fire` and `soul_fire`
+// draw nothing.
+fn fix1_live_fire_on_place(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let planks = named(f, "oak_planks")
+    let fire_base = named(f, "fire")
+    let fire_east = f.with_bool(fire_base, String("east"), true)!
+    let fire_es = f.with_bool(fire_east, String("south"), true)!
+    let soul_sand = named(f, "soul_sand")
+    let soul_fire = named(f, "soul_fire")
+
+    // Case A: Placing sturdy block under side-burning fire changes fire[east=true] -> fire[east=false],
+    // invoking `FireBlock.onPlace` -> draws 1 `nextInt(10)`, journals `ShapeInt`, schedules tick.
+    {
+        var r = make_test_region(f)
+        _ = r.set_block(f, 10, 10, 8, planks, 2)
+        _ = r.set_block(f, 9, 10, 8, fire_east, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(401i64)
+        var exp = TapedRandom.new(401i64)
+        let want = exp.next_int_below(10)
+
+        check(set_live_block(env, mut r, mut rand, 9, 9, 8, stone, 3)!, "Fix 1A: set_live_block failed")
+        let after = r.state(f, 9, 10, 8)!
+        check(f.block(after) == f.block(fire_base) and not f.get_bool(after, "east"), "Fix 1A: fire must clear east side on sturdy base")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "Fix 1A: expected 1 ShapeInt={want}, got {draws.len()}")
+        check(r.has_block_tick(f.block(fire_base), 9, 10, 8), "Fix 1A: fire tick must be recorded in Region")
+        check(rand.next_double() == exp.next_double(), "Fix 1A: rand diverged")
+    }
+
+    // Case B: Replacing one of two flammable neighbors beside side-burning fire clears that side
+    // while keeping fire alive, drawing 1 `nextInt(10)`.
+    {
+        var r = make_test_region(f)
+        _ = r.set_block(f, 10, 10, 8, planks, 2)
+        _ = r.set_block(f, 9, 10, 9, planks, 2)
+        _ = r.set_block(f, 9, 10, 8, fire_es, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(402i64)
+        var exp = TapedRandom.new(402i64)
+        let want = exp.next_int_below(10)
+
+        check(set_live_block(env, mut r, mut rand, 10, 10, 8, stone, 2)!, "Fix 1B: set_live_block failed")
+        let after = r.state(f, 9, 10, 8)!
+        check(f.block(after) == f.block(fire_base) and not f.get_bool(after, "east") and f.get_bool(after, "south"), "Fix 1B: fire must clear east and keep south")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "Fix 1B: expected 1 ShapeInt={want}, got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "Fix 1B: rand diverged")
+    }
+
+    // Case C: Unchanged fire (already on stone) and soul_fire on soul_sand must draw 0 ShapeInts.
+    {
+        var r = make_test_region(f)
+        _ = r.set_block(f, 9, 9, 8, stone, 2)
+        _ = r.set_block(f, 9, 10, 8, fire_base, 2)
+        _ = r.set_block(f, 7, 9, 8, soul_sand, 2)
+        _ = r.set_block(f, 7, 10, 8, soul_fire, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(403i64)
+        var exp = TapedRandom.new(403i64)
+
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, stone, 3)!, "Fix 1C: set_live_block failed")
+        check(shape_ints(r).is_empty() and rand.next_double() == exp.next_double(), "Fix 1C: unchanged fire and soul_fire must draw 0 ShapeInts")
+    }
+}
+
+// Fix 2 (unit): `DiodeBlock.onPlace` inside `LiveUpdater` runs `updateNeighborsInFront` when
+// `RepeaterBlock.updateShape` toggles `locked`, notifying `oppositePos` and its 5 neighbors with
+// `source = repeater` (`isSignalSource() == true`) so a T-junction rail flips synchronously.
+fn fix2_live_diode_on_place(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let stem = named(f, "crimson_stem")
+    let coral = named(f, "tube_coral_block")
+    let torch = named(f, "redstone_torch")
+    let rail_ns = f.with_name(named(f, "rail"), String("shape"), String("north_south"))!
+    let rail_ew = f.with_name(named(f, "rail"), String("shape"), String("east_west"))!
+    let rail_se = f.with_name(named(f, "rail"), String("shape"), String("south_east"))!
+    // Main repeater at (9,10,8) facing west (output east -> (10,10,8)).
+    let rep_locked = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("locked"), true)!
+    let rep_unlocked = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("locked"), false)!
+    // Side locking repeater at (9,10,7) facing north (output south -> (9,10,8)), powered=true.
+    let side_rep = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("north"))!, String("powered"), true)!
+
+    // Case A: Unlocking repeater (`locked: true -> false`) via `flags = 2` (so only `updateShape`
+    // fires, not `neighborChanged` on the rail directly) triggers `DiodeBlock.onPlace` ->
+    // `updateNeighborsInFront` around `(10,10,8)` (strongly powered by torch at `(10,9,8)`),
+    // flipping the T-junction rail at `(11,10,8)` from `south_east` to `north_east` and drawing
+    // 1 `ShapeInt` on dry coral at `(11,11,8)`.
+    {
+        var r = make_test_region(f)
+        for dx in 8..=12 {
+            for dz in 6..=10 {
+                _ = r.set_block(f, dx, 9, dz, stone, 2)
+            }
+        }
+        _ = r.set_block(f, 10, 8, 8, stone, 2)
+        _ = r.set_block(f, 10, 9, 8, torch, 2)
+        _ = r.set_block(f, 10, 10, 8, stone, 2)
+        _ = r.set_block(f, 9, 10, 8, rep_locked, 2)
+        _ = r.set_block(f, 9, 10, 7, side_rep, 2)
+        _ = r.set_block(f, 11, 10, 8, rail_se, 2)
+        _ = r.set_block(f, 11, 10, 7, rail_ns, 2)
+        _ = r.set_block(f, 11, 10, 9, rail_ns, 2)
+        _ = r.set_block(f, 12, 10, 8, rail_ew, 2)
+        _ = r.set_block(f, 11, 11, 8, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(411i64)
+        var exp = TapedRandom.new(411i64)
+        let want = exp.next_int_below(40)
+
+        check(set_live_block(env, mut r, mut rand, 9, 10, 7, stem, 2)!, "Fix 2A: set_live_block failed")
+        check(not f.get_bool(r.state(f, 9, 10, 8)!, "locked"), "Fix 2A: repeater must unlock")
+        let shape = f.get_name(r.state(f, 11, 10, 8)!, "shape") ?? String()
+        check(shape == "north_east", "Fix 2A: DiodeBlock.onPlace must flip T-junction rail to north_east, got {shape}")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "Fix 2A: expected 1 ShapeInt={want}, got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "Fix 2A: rand diverged")
+    }
+
+    // Case B: Locking repeater (`locked: false -> true`) also triggers `DiodeBlock.onPlace` ->
+    // `updateNeighborsInFront`, flipping the T-junction rail and drawing 1 `ShapeInt`.
+    {
+        var r = make_test_region(f)
+        for dx in 8..=12 {
+            for dz in 6..=10 {
+                _ = r.set_block(f, dx, 9, dz, stone, 2)
+            }
+        }
+        _ = r.set_block(f, 10, 8, 8, stone, 2)
+        _ = r.set_block(f, 10, 9, 8, torch, 2)
+        _ = r.set_block(f, 10, 10, 8, stone, 2)
+        _ = r.set_block(f, 9, 10, 8, rep_unlocked, 2)
+        _ = r.set_block(f, 11, 10, 8, rail_se, 2)
+        _ = r.set_block(f, 11, 10, 7, rail_ns, 2)
+        _ = r.set_block(f, 11, 10, 9, rail_ns, 2)
+        _ = r.set_block(f, 12, 10, 8, rail_ew, 2)
+        _ = r.set_block(f, 11, 11, 8, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(412i64)
+        var exp = TapedRandom.new(412i64)
+        let want = exp.next_int_below(40)
+
+        check(set_live_block(env, mut r, mut rand, 9, 10, 7, side_rep, 2)!, "Fix 2B: set_live_block failed")
+        check(f.get_bool(r.state(f, 9, 10, 8)!, "locked"), "Fix 2B: repeater must lock")
+        let shape = f.get_name(r.state(f, 11, 10, 8)!, "shape") ?? String()
+        check(shape == "north_east", "Fix 2B: locking repeater must flip T-junction rail to north_east, got {shape}")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "Fix 2B: expected 1 ShapeInt={want}, got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "Fix 2B: rand diverged")
+    }
+}
+
+// Fix 3 (unit): `respawn_pos_live` and `standing_y_live` evaluate live dynamic collision shapes
+// (`ShulkerBoxBlock` open lids and `moving_piston` pieces).
+fn fix3_respawn_pos_dynamic_top_full(f: Facts) {
+    let cs = CollisionStates.new()
+    let stone = named(f, "stone")
+    let shulker_e = f.with_name(named(f, "shulker_box"), String("facing"), String("east"))!
+    let shulker_u = f.with_name(named(f, "shulker_box"), String("facing"), String("up"))!
+    let mp = f.default_state(f.ids.moving_piston)
+
+    let mb_blocks: List<i32> = [i32.wrap(f.block(stone)), i32.wrap(f.block(shulker_e)), i32.wrap(f.block(mp))]
+    let table = BlockStates.new(mb_blocks.copy(), mb_blocks, 1)
+    var chunk = Chunk.new(table, 0, 8, 0)
+    var mb = MockBlocks.new()
+
+    // Column (0,0): stone at 63, open horizontal shulker_box (progress=0.5) at 64.
+    // Open horizontal shulker is NOT top-full -> falls through to stone at 63 -> returns y=64!
+    // `standing_y_live` rejects y=65 (not top-full) and y=64 (fits fails inside shulker) -> none!
+    _ = chunk.set_block(table, 0, 63, 0, stone)
+    _ = chunk.set_block(table, 0, 64, 0, shulker_e)
+    mb.states.insert((0, 63, 0), stone)
+    mb.states.insert((0, 64, 0), shulker_e)
+    mb.progress.insert((0, 64, 0), 0.5f32)
+
+    // Column (1,0): stone at 63, closed horizontal shulker_box (progress=0.0) at 64 -> y=65.
+    _ = chunk.set_block(table, 1, 63, 0, stone)
+    _ = chunk.set_block(table, 1, 64, 0, shulker_e)
+    mb.states.insert((1, 63, 0), stone)
+    mb.states.insert((1, 64, 0), shulker_e)
+
+    // Column (2,0): stone at 63, open upward shulker_box (progress=0.5) at 64 -> top-full -> y=65.
+    _ = chunk.set_block(table, 2, 63, 0, stone)
+    _ = chunk.set_block(table, 2, 64, 0, shulker_u)
+    mb.states.insert((2, 63, 0), stone)
+    mb.states.insert((2, 64, 0), shulker_u)
+    mb.progress.insert((2, 64, 0), 0.5f32)
+
+    // Column (3,0): moving_piston at 64 carrying stone at progress=1.0 (full top) -> y=65.
+    _ = chunk.set_block(table, 3, 64, 0, mp)
+    mb.states.insert((3, 64, 0), mp)
+    mb.moving.insert((3, 64, 0), moving_pieces(f, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 1.0f32 }, -1)!)
+
+    // Column (4,0): moving_piston at 64 carrying stone at progress=0.5 (shifted, not full top) -> none.
+    _ = chunk.set_block(table, 4, 64, 0, mp)
+    mb.states.insert((4, 64, 0), mp)
+    mb.moving.insert((4, 64, 0), moving_pieces(f, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.5f32 }, -1)!)
+
+    // Column (5,0): empty moving_piston at 64, stone at 63 -> falls through to stone -> y=64.
+    _ = chunk.set_block(table, 5, 63, 0, stone)
+    _ = chunk.set_block(table, 5, 64, 0, mp)
+    mb.states.insert((5, 63, 0), stone)
+    mb.states.insert((5, 64, 0), mp)
+
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 0, 0) == some(BlockPos { x: 0, y: 64, z: 0 }), "Fix 3: open horizontal shulker must NOT be accepted at y=64")
+    check(standing_y_live(cs, some(f.copy()), chunk, mb, 0, 68, 0) == none, "Fix 3: standing_y over open horizontal shulker must be none")
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 1, 0) == some(BlockPos { x: 1, y: 65, z: 0 }), "Fix 3: closed horizontal shulker must be accepted at y=65")
+    check(standing_y_live(cs, some(f.copy()), chunk, mb, 1, 68, 0) == some(65), "Fix 3: standing_y over closed horizontal shulker must be 65")
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 2, 0) == some(BlockPos { x: 2, y: 65, z: 0 }), "Fix 3: open upward shulker must be accepted by respawn_pos_live at y=65")
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 3, 0) == some(BlockPos { x: 3, y: 65, z: 0 }), "Fix 3: progress=1.0 full-top moving_piston must be accepted at y=65")
+    check(standing_y_live(cs, some(f.copy()), chunk, mb, 3, 68, 0) == some(65), "Fix 3: standing_y over progress=1.0 moving_piston must be 65")
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 4, 0) == none, "Fix 3: progress=0.5 shifted moving_piston must NOT be accepted")
+    check(standing_y_live(cs, some(f.copy()), chunk, mb, 4, 68, 0) == none, "Fix 3: standing_y over progress=0.5 moving_piston must be none")
+    check(respawn_pos_live(cs, some(f.copy()), chunk, mb, 5, 0) == some(BlockPos { x: 5, y: 64, z: 0 }), "Fix 3: empty moving_piston must fall through to stone at y=63")
+}
+
+// Fix 4 (end-to-end): `ArmorStandItem.useOn` (`stand_on`) refuses placement when a living
+// Shulker or Boat touches `room` within `1.0E-7` (e.g. flush at `max_y == room.min_y`).
+fn fix4_armor_stand_hard_box_e2e(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1495-fix4"), String("StandTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival StandTester"))
+    rig.console(String("setblock 3 -59 0 minecraft:stone"))
+    rig.console(String("summon minecraft:shulker 4.5 -60 0.5 \{NoAI:1b\}"))
+    rig.console(String("item replace entity StandTester weapon.mainhand with minecraft:armor_stand 2"))
+    rig.console(String("tp StandTester 4.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Click EAST face of (3,-59,0) to place armor_stand at (4,-59,0) flush above Shulker (max_y=-59.0).
+    use_block(mut rig, a, 0, 3, -59, 0, EAST, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let blocked = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    check(not blocked.contains("Test passed"), "Fix 4: armor_stand flush above living shulker must be refused: {blocked}")
+
+    // Remove the shulker; placement at (4,-59,0) must now succeed.
+    rig.console(String("kill @e[type=minecraft:shulker]"))
+    rig.tick()
+    use_block(mut rig, a, 0, 3, -59, 0, EAST, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let placed = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    check(placed.contains("Test passed"), "Fix 4: armor_stand after removing shulker must succeed: {placed}")
+
+    // Flush boat (height 0.5625) with max_y == -59.0 (at y = -59.5625) must also refuse placement.
+    rig.console(String("kill @e[type=minecraft:armor_stand]"))
+    rig.console(String("summon minecraft:oak_boat 4.5 -59.5625 0.5 \{NoGravity:1b\}"))
+    rig.tick()
+    use_block(mut rig, a, 0, 3, -59, 0, EAST, 3)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let boat_blocked = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    check(not boat_blocked.contains("Test passed"), "Fix 4: armor_stand flush above oak_boat must be refused: {boat_blocked}")
+
+    stopped(mut rig)
+}
+
+// Fix 5 (unit): `clip_outline`, `clip_outline_sources`, and `clip_outline_fluids` treat
+// `minecraft:scaffolding` as full cube `Shapes.block()` when `holding_scaffolding` is true, and
+// hollow `SHAPE_STABLE` when false.
+fn fix5_scaffolding_pov_clip_unit(f: Facts) {
+    let m = MovementStates.new(f)
+    let scaf = f.with_bool(f.with_int(f.default_state(f.ids.scaffolding), String("distance"), 0)!, String("bottom"), false)!
+    let water = f.ids.water_state
+    let stone = named(f, "stone")
+
+    var mb = MockBlocks.new()
+    mb.states.insert((2, 64, 0), scaf)
+    mb.states.insert((3, 64, 0), water)
+    mb.states.insert((4, 64, 0), stone)
+
+    let from = (0.5, 64.5, 0.5)
+    let to = (5.0, 64.5, 0.5)
+
+    // Without holding scaffolding: ray passes through hollow middle of scaffolding at (2,64,0).
+    let h_out_no = clip_outline(f, m, mb, from, to, false)
+    check(not h_out_no.missed and h_out_no.bx == 4 and h_out_no.by == 64 and h_out_no.bz == 0, "Fix 5 unit: clip_outline(false) must pass through scaffolding to stone at (4,64,0)")
+    let h_src_no = clip_outline_sources(f, m, mb, from, to, false)
+    check(not h_src_no.missed and h_src_no.bx == 3 and h_src_no.by == 64 and h_src_no.bz == 0, "Fix 5 unit: clip_outline_sources(false) must pass through scaffolding to water at (3,64,0)")
+    let h_fld_no = clip_outline_fluids(f, m, mb, from, to, false)
+    check(not h_fld_no.missed and h_fld_no.bx == 3 and h_fld_no.by == 64 and h_fld_no.bz == 0, "Fix 5 unit: clip_outline_fluids(false) must pass through scaffolding to water at (3,64,0)")
+
+    // Holding scaffolding: ray hits full-cube scaffolding at (2,64,0) on its WEST face.
+    let h_out_yes = clip_outline(f, m, mb, from, to, true)
+    check(not h_out_yes.missed and h_out_yes.bx == 2 and h_out_yes.by == 64 and h_out_yes.bz == 0 and h_out_yes.face == WEST, "Fix 5 unit: clip_outline(true) must hit scaffolding WEST face")
+    let h_src_yes = clip_outline_sources(f, m, mb, from, to, true)
+    check(not h_src_yes.missed and h_src_yes.bx == 2 and h_src_yes.by == 64 and h_src_yes.bz == 0 and h_src_yes.face == WEST, "Fix 5 unit: clip_outline_sources(true) must hit scaffolding WEST face")
+    let h_fld_yes = clip_outline_fluids(f, m, mb, from, to, true)
+    check(not h_fld_yes.missed and h_fld_yes.bx == 2 and h_fld_yes.by == 64 and h_fld_yes.bz == 0 and h_fld_yes.face == WEST, "Fix 5 unit: clip_outline_fluids(true) must hit scaffolding WEST face")
+}
+
+// Fix 5 (end-to-end): Holding `scaffolding` in main hand causes offhand `glass_bottle` and
+// `water_bucket` (`Item.getPlayerPOVHitResult`) to hit the full-cube scaffolding instead of
+// passing through its hollow side to water/air behind it.
+fn fix5_scaffolding_pov_clip_e2e(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1495-fix5"), String("ClipTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival ClipTester"))
+    // Build a 1-block enclosed water tank at (5,-60,0) behind dry scaffolding at (4,-60,0).
+    // Player stands in a 1-block pit at (2.5,-61,0.5) facing east (yaw=-90, pitch=0) so eyes are
+    // at y = -61 + 1.62 = -59.38 (local y=0.62 inside block y=-60, right in scaffolding's hollow).
+    rig.console(String("setblock 2 -61 0 minecraft:air"))
+    rig.console(String("setblock 2 -62 0 minecraft:stone"))
+    rig.console(String("setblock 4 -61 0 minecraft:stone"))
+    rig.console(String("setblock 4 -60 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 5 -61 0 minecraft:stone"))
+    rig.console(String("setblock 6 -60 0 minecraft:stone"))
+    rig.console(String("setblock 5 -60 1 minecraft:stone"))
+    rig.console(String("setblock 5 -60 -1 minecraft:stone"))
+    rig.console(String("setblock 5 -60 0 minecraft:water"))
+    rig.console(String("tp ClipTester 2.5 -61 0.5 -90 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 1. Mainhand scaffolding + offhand glass_bottle: hits scaffolding (not water behind) -> stays glass_bottle.
+    rig.console(String("item replace entity ClipTester weapon.mainhand with minecraft:scaffolding"))
+    rig.console(String("item replace entity ClipTester weapon.offhand with minecraft:glass_bottle"))
+    rig.tick()
+    use_item(mut rig, a, 1, -90.0f32, 0.0f32, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let still_bottle = answer(mut rig, String("execute if items entity ClipTester weapon.offhand minecraft:glass_bottle"))
+    check(still_bottle.contains("Test passed"), "Fix 5 e2e: offhand glass_bottle with mainhand scaffolding must hit scaffolding, not water behind: {still_bottle}")
+
+    // 2. Mainhand stick + offhand glass_bottle: passes through hollow scaffolding -> fills water bottle (potion)!
+    rig.console(String("item replace entity ClipTester weapon.mainhand with minecraft:stick"))
+    rig.tick()
+    use_item(mut rig, a, 1, -90.0f32, 0.0f32, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let filled_potion = answer(mut rig, String("execute if items entity ClipTester weapon.offhand minecraft:potion"))
+    check(filled_potion.contains("Test passed"), "Fix 5 e2e: offhand glass_bottle with mainhand stick must pass through scaffolding to fill water: {filled_potion}")
+
+    // 3. Mainhand scaffolding + offhand water_bucket: hits scaffolding at (4,-60,0) and waterlogs it!
+    rig.console(String("item replace entity ClipTester weapon.mainhand with minecraft:scaffolding"))
+    rig.console(String("item replace entity ClipTester weapon.offhand with minecraft:water_bucket"))
+    rig.tick()
+    use_item(mut rig, a, 1, -90.0f32, 0.0f32, 3)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let waterlogged = answer(mut rig, String("execute if block 4 -60 0 minecraft:scaffolding[waterlogged=true]"))
+    check(waterlogged.contains("Test passed"), "Fix 5 e2e: offhand water_bucket with mainhand scaffolding must waterlog scaffolding: {waterlogged}")
+
+    stopped(mut rig)
+}

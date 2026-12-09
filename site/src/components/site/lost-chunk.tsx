@@ -12,9 +12,11 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
 import { still } from '@/lib/dither/motion';
 import { drawSlab, H, D, Slab, Step, type View } from '@/lib/brand/slab';
+import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
 const CELL = 2;
@@ -56,6 +58,8 @@ export function LostChunk({ className }: { className?: string }) {
 	const [done, setDone] = useState(0);
 	const [run, setRun] = useState(0);
 	const pathname = usePathname(), router = useRouter();
+	const { dict, intl, href } = useLocale();
+	const steps = dict.lostChunk.steps;
 
 	// where this address is, and its world, sized to the window, with the hole in the middle
 	const world = useRef<Slab | null>(null);
@@ -160,7 +164,7 @@ export function LostChunk({ className }: { className?: string }) {
 		const a = 'abcdefghijkmnpqrstuvwxyz23456789';
 		let p = '';
 		for (let i = 0; i < 6; i++) p += a[Math.floor(Math.random() * a.length)];
-		router.push(`/nowhere/${p}`);
+		router.push(href(`/nowhere/${p}`));
 	};
 	return (
 		<div className={cn('relative', className)}>
@@ -168,52 +172,52 @@ export function LostChunk({ className }: { className?: string }) {
 				<canvas
 					ref={cv}
 					role="img"
-					aria-label="A strip of a world with one chunk missing, where this page would be. The server generates it step by step, and the structure it builds there spells 404 in bricks."
+					aria-label={dict.lostChunk.label}
 					className="block w-full"
 					style={{ height: v && lay ? v.rows * lay.cell : 'clamp(280px, 30vw, 560px)' }}
 				/>
 				{v && lay && (
 					<p className="absolute top-full mt-3 grid gap-1.5 border-t border-solid border-ink pt-3 font-mono text-xs leading-none" style={{ left: (v.ox + lay.mid * 16 * v.s) * lay.cell, width: 16 * v.s * lay.cell }}>
-						<span className="label leading-none">{done >= STEPS.length ? 'generated' : under === 0 ? 'not generated' : `${String(under).padStart(2, '0')} ${STEPS[under - 1]}`}</span>
-						<span className="tabular-nums">chunk {at}</span>
+						<span className="label leading-none">{done >= STEPS.length ? dict.lostChunk.generated : under === 0 ? dict.lostChunk.notGenerated : `${String(under).padStart(2, '0')} ${steps[under - 1]}`}</span>
+						<span className="tabular-nums">{t(dict.lostChunk.chunkPrefix, { at })}</span>
 					</p>
 				)}
 			</div>
 			<div className="wrap mt-24 grid grid-cols-1 gap-8 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10">
 				<ol aria-hidden className="grid max-w-[64ch] content-start gap-1.5 rule p-5 font-mono text-xs leading-normal">
 					<li className="[overflow-wrap:anywhere]">GET {place?.path ?? '/'}</li>
-					<li>chunk {at} has never been generated; generating it</li>
-					{STEPS.slice(0, done).map((s, i) => (
+					<li>{t(dict.lostChunk.logNeverGenerated, { at })}</li>
+					{steps.slice(0, done).map((s, i) => (
 						<li key={s} className="flex gap-3">
 							<span className="w-[22ch] shrink-0 whitespace-nowrap tabular-nums">
 								{String(i + 1).padStart(2, '0')} {s}
 							</span>
-							done
+							{dict.lostChunk.logDone}
 						</li>
 					))}
 					{done >= STEPS.length && (
 						<li className="mt-2 [overflow-wrap:anywhere]">
-							chunk {at} generated. There&apos;s still no page at {place?.path}.
+							{t(dict.lostChunk.logStillNoPage, { at, path: place?.path ?? '/' })}
 						</li>
 					)}
 				</ol>
 				<div className="flex flex-col items-start gap-6">
-					<p className="sr-only">The server looked for this address, found nothing, and generated a chunk of world in its place. It spells 404.</p>
-					<p className="max-w-[44ch] leading-normal">Each address has a world of its own, from a hash of it, and a chunk in that world. This one is here:</p>
+					<p className="sr-only">{dict.lostChunk.srSummary}</p>
+					<p className="max-w-[44ch] leading-normal">{dict.lostChunk.intro}</p>
 					<dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 font-mono text-xs tabular-nums">
-						<dt className="label">seed</dt>
-						<dd>{place ? place.seed.toLocaleString('en-US') : ''}</dd>
-						<dt className="label">chunk</dt>
+						<dt className="label">{dict.lostChunk.seed}</dt>
+						<dd>{place ? place.seed.toLocaleString(intl) : ''}</dd>
+						<dt className="label">{dict.lostChunk.chunk}</dt>
 						<dd>{at}</dd>
-						<dt className="label">from 0, 0</dt>
-						<dd>{far.toLocaleString('en-US')} blocks</dd>
+						<dt className="label">{dict.lostChunk.fromOrigin}</dt>
+						<dd>{t(dict.lostChunk.blocks, { n: far.toLocaleString(intl) })}</dd>
 					</dl>
 					<div className="flex flex-wrap gap-x-6 gap-y-3 font-mono text-xs">
 						<button type="button" className="link disabled:opacity-40" onClick={() => setRun((r) => r + 1)} disabled={done < STEPS.length}>
-							generate it again
+							{dict.lostChunk.generateAgain}
 						</button>
 						<button type="button" className="link" onClick={elsewhere}>
-							go somewhere else
+							{dict.lostChunk.goElsewhere}
 						</button>
 					</div>
 				</div>

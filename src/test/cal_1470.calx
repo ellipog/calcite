@@ -1,0 +1,984 @@
+/// Unit tests for CAL-1470 (Round 35 normal-play parity fixes across fluids-lighting, blocks-growth,
+/// mining-placing, and items-inventory):
+/// 1. `geyser_state_passable` / `geyser_passable` / `gas_source` treat stationary
+///    `minecraft:scaffolding` (dry or waterlogged) as passable while `moving_piston` carrying
+///    `scaffolding` remains impassable.
+/// 2. `HugeFungusFeature` `set_live_block(..., 3)` cascades synchronous `updateNeighbourShapes`
+///    breaks (`lily_pad` and `frogspawn` on `water`) with planned `popResource` draws and leaves
+///    `AIR` in `Region` before later iterations.
+/// 3. Runtime `TreeFeature` (`flags = 19`) and `HugeFungusFeature` (`flags = 3`) prime newly
+///    powered adjacent `tnt` synchronously mid-feature (`Placing.PrimeTnt`), drawing `PrimedTnt`'s
+///    `nextDouble()` mid-feature and setting the cell to `AIR` for subsequent foliage/hat blocks.
+/// 4. `player_trample` and mob `trample` flush `make_drops[_for]` before `send_level_events[_with]`,
+///    giving the trampling player immediate `AddEntity` and preserving `dropped_heard` interleaving
+///    for 2-block `pitcher_crop`.
+/// 5. `player_egg`, `shown_egg_fall`, `shown_egg_step`, and `revive_statue` flush
+///    `make_drops[_for]` before `send_level_events[_with]` so stacked dependent carpets interleave
+///    each `LevelEvent(2001)` with its `AddEntity`.
+/// 6. `use_on_block` flushes drops and level events/sounds before `item_used_on_block` /
+///    `default_block_use` advancement `ClientboundSystemChat`.
+/// 7. `block_break_action` (`START_DESTROY_BLOCK`) flushes `hit_block` drops & `LevelEvent(2015)`
+///    before `ClientboundBlockUpdate` and `ClientboundBlockDestruction`.
+/// 8. `brush_use_tick` calls `refresh_entity_place(d)` before `brush_block` mutates blocks so
+///    same-tick `chest_minecart` destruction updates comparator reads immediately.
+/// 9. `mud_on` flushes `make_drops_for` before `send_level_events_with`, preserving `dropped_heard`
+///    interleaving for adjacent unsupported blocks.
+/// 10. `blast_hurt` (explosion & `thunder_hit`) and `damage_unliving` drain `Acted.Emptied` from
+///     destroyed shulker box and bundle `ItemEntity`s to spill contained items before `gone_now`.
+/// 11. `container_menu_click` and `Menu.click_marked` run `MerchantMenu` `THROW` (`button == 1`,
+///     Ctrl+Q) per-trade around `self.traded`, unlocking level-up offers for subsequent iterations.
+module test.cal_1470
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundAttack, ServerboundContainerClick, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.any.{AnyRandom}
+import random.taped.{TapedRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.chunk.{BlockStates}
+import world.pos.{BlockPos}
+import world.potent_sulfur.{gas_source, geyser_passable, geyser_state_passable}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{Facts}
+import worldgen.nether.{HugeFungus, place_huge_fungus}
+import worldgen.predicates.{Pred}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Placing, Region, RegionChunk}
+import worldgen.shapes.{set_live_block}
+import worldgen.survive.{Env}
+import worldgen.terrain.{Filled}
+
+const TEST_DIR: str = "build/test_cal_1470"
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn make_test_region(f: Facts, in_level: bool) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    var r = Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+    if in_level {
+        r.journal = some(List<Placing>())
+    }
+    return r
+}
+
+fn test_geyser_scaffolding(f: Facts) {
+    let water = named(f, "water")
+    let scaf_dry = named(f, "scaffolding")
+    let scaf_wet = f.with_bool(scaf_dry, String("waterlogged"), true)!
+    let mp = named(f, "moving_piston")
+
+    var r = make_test_region(f, true)
+    // Potent sulfur at (4, 10, 4), waterlogged scaffolding at y=11, water at y=12, dry scaffolding at y=13.
+    _ = r.set_block(f, 4, 11, 4, scaf_wet, 2)
+    _ = r.set_block(f, 4, 12, 4, water, 2)
+    _ = r.set_block(f, 4, 13, 4, scaf_dry, 2)
+
+    check(geyser_state_passable(f, r, scaf_wet, 4, 11, 4), "waterlogged scaffolding must be geyser passable")
+    check(geyser_state_passable(f, r, scaf_dry, 4, 13, 4), "dry scaffolding must be geyser passable")
+    check(geyser_passable(f, r, 4, 11, 4)!, "geyser_passable for waterlogged scaffolding must be true")
+    check(geyser_passable(f, r, 4, 13, 4)!, "geyser_passable for dry scaffolding must be true")
+    check(gas_source(f, r, 4, 10, 4)! == some(13), "gas_source through waterlogged scaffolding to dry scaffolding must be 13")
+
+    // A moving_piston carrying scaffolding uses CollisionContext.empty() (impassable!).
+    _ = r.set_block(f, 4, 13, 4, mp, 2)
+    let k13 = BlockPos { x: 4, y: 13, z: 4 }.pack()
+    r.moving_pistons.insert(k13, (some([(scaf_dry, 0.0, 0.0, 0.0)]), true))
+    check(not geyser_state_passable(f, r, mp, 4, 13, 4), "moving_piston carrying scaffolding must remain impassable")
+    check(gas_source(f, r, 4, 10, 4)! == none, "gas_source blocked by moving_piston carrying scaffolding must be none")
+    println("ok geyser_scaffolding")
+}
+
+fn test_fungus_set_block_cascades(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let nylium = named(f, "crimson_nylium")
+    let stem = named(f, "crimson_stem")
+    let hat = named(f, "nether_wart_block")
+    let decor = named(f, "shroomlight")
+    let fungus = named(f, "crimson_fungus")
+    let water = named(f, "water")
+    let lily = named(f, "lily_pad")
+    let frogspawn = named(f, "frogspawn")
+
+    // Case A: lily_pad on water in stem (dy=1 water, dy=2 lily_pad) -> CascadeDestroy on Set at y=11,
+    // consuming 3 doubles mid-placeStem, NO primary Destroy at y=12, stem fills y=12.
+    var r1 = make_test_region(f, true)
+    _ = r1.set_block(f, 8, 9, 8, nylium, 2)
+    _ = r1.set_block(f, 8, 10, 8, fungus, 2)
+    _ = r1.set_block(f, 8, 11, 8, water, 2)
+    _ = r1.set_block(f, 8, 12, 8, lily, 2)
+    r1.journal = some(List<Placing>())
+    // 0 drops for fungus/water, 1 drop for lily_pad cascade.
+    r1.drop_plan = [0, 1, 0, 0, 0, 0, 0, 0]
+
+    var repl = f.tag(String("minecraft:replaceable_by_trees"))
+    repl.add(f.block(lily))
+    let h = HugeFungus {
+        base: nylium,
+        stem: stem,
+        hat: hat,
+        decor: decor,
+        replaceable: Pred.Blocks { dx: 0, dy: 0, dz: 0, set: repl },
+        planted: true,
+    }
+    var rand1 = TapedRandom.new(42i64)
+    check(place_huge_fungus(env, 64, mut r1, mut rand1, h, 8, 10, 8)!, "fungus with lily_pad must place")
+    var destroy_12 = 0
+    var cascade_12 = 0
+    for step in r1.journal.copy() ?? List<Placing>() {
+        match step {
+            Placing.Destroy(bx, by, bz, _, _) => {
+                if bx == 8 and by == 12 and bz == 8 { destroy_12 += 1 }
+            },
+            Placing.CascadeDestroy(bx, by, bz, _, drawn) => {
+                if bx == 8 and by == 12 and bz == 8 {
+                    cascade_12 += 1
+                    check(drawn.len() == 3, "lily_pad cascade must draw 3 doubles, got {drawn.len()}")
+                }
+            },
+            _ => {},
+        }
+    }
+    check(cascade_12 == 1, "expected 1 CascadeDestroy for lily_pad at y=12, got {cascade_12}")
+    check(destroy_12 == 0, "expected 0 duplicate Destroy for lily_pad at y=12, got {destroy_12}")
+    check(r1.state(f, 8, 12, 8)! == stem, "stem must occupy y=12 after lily_pad cascade")
+
+    // Case B: frogspawn on water in stem -> breaks on Set at y=11, leaving AIR so dy=2 places stem (no gap!).
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 8, 9, 8, nylium, 2)
+    _ = r2.set_block(f, 8, 10, 8, fungus, 2)
+    _ = r2.set_block(f, 8, 11, 8, water, 2)
+    _ = r2.set_block(f, 8, 12, 8, frogspawn, 2)
+    r2.journal = some(List<Placing>())
+    r2.drop_plan = [0, 0, 0, 0, 0, 0]
+    var rand2 = TapedRandom.new(42i64)
+    check(place_huge_fungus(env, 64, mut r2, mut rand2, h, 8, 10, 8)!, "fungus with frogspawn must place")
+    check(r2.state(f, 8, 12, 8)! == stem, "stem must fill y=12 (no air gap) after frogspawn cascade")
+    println("ok fungus_set_block_cascades")
+}
+
+fn test_live_tnt_prime_in_region(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let log = named(f, "oak_log")
+    let stone = named(f, "stone")
+    let tnt = named(f, "tnt")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+
+    // Repeater at (7, 10, 8) on stone facing west outputs east into (8, 10, 8); TNT sits at (9, 10, 8).
+    var r = make_test_region(f, true)
+    _ = r.set_block(f, 7, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r.set_block(f, 9, 10, 8, tnt, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(777i64)
+    var expected_rand = TapedRandom.new(777i64)
+    let expected_turn = expected_rand.next_double()
+
+    check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "set_live_block must succeed")
+    check(f.is_air(r.state(f, 9, 10, 8)!), "TNT cell must become AIR in Region immediately after conductive log placement")
+    var primed_count = 0
+    var primed_turn = -1.0
+    for step in r.journal ?? List<Placing>() {
+        if let Placing.PrimeTnt(px, py, pz, turn) = step {
+            check(px == 9 and py == 10 and pz == 8, "PrimeTnt at wrong pos ({px},{py},{pz})")
+            primed_count += 1
+            primed_turn = turn
+        }
+    }
+    check(primed_count == 1, "expected 1 PrimeTnt journal entry, got {primed_count}")
+    check(primed_turn == expected_turn, "PrimeTnt turn must match synchronous Level.random.nextDouble()")
+    check(rand.next_double() == expected_rand.next_double(), "Region rand must advance by exactly 1 nextDouble()")
+
+    // With tnt_explodes = false, TNT must NOT be primed or removed.
+    var r_off = make_test_region(f, true)
+    r_off.tnt_explodes = false
+    _ = r_off.set_block(f, 7, 9, 8, stone, 2)
+    _ = r_off.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r_off.set_block(f, 9, 10, 8, tnt, 2)
+    r_off.journal = some(List<Placing>())
+    var rand_off = TapedRandom.new(777i64)
+    check(set_live_block(env, mut r_off, mut rand_off, 8, 10, 8, log, 19)!, "set_live_block with tnt_explodes=false must succeed")
+    check(r_off.state(f, 9, 10, 8)! == tnt, "TNT must stay intact when tnt_explodes is false")
+    println("ok live_tnt_prime_in_region")
+}
+
+struct Vanilla {
+    resources: Resources
+    registries: Registries
+    lang: Language
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { resources: resources, registries: registries, lang: lang }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: String("minecraft"), id: String("core"), version: String("26.3") }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation {
+        language: String("en_us"), view_distance: 3i8, chat_visibility: ChatVisibility.Full,
+        chat_colors: true, model_customisation: 127u8, main_hand: HumanoidArm.Right,
+        text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All,
+    }
+}
+
+fn make_packet<T: Packet + Wire>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    last_added_entity: i32 = -1
+    last_container_id: i32 = 0
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    rot: (f32, f32) = (0.0f32, 0.0f32)
+    events: List<String> = List<String>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            _ = r.f64()!
+                            _ = r.f64()!
+                            _ = r.f64()!
+                            let yr = r.f32()!
+                            let xr = r.f32()!
+                            self.at = (tx, ty, tz)
+                            self.rot = (yr, xr)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "keep_alive" {
+                            if let ok(ka) = r.i64() {
+                                var kw = Writer.new()
+                                kw.i64(ka)
+                                self.send(net, named_packet(String("keep_alive"), kw))
+                            }
+                        } else if name == "open_screen" {
+                            if let ok(cid) = r.varint() {
+                                self.last_container_id = cid
+                            }
+                            self.events.push(String("open_screen"))
+                        } else if name == "system_chat" {
+                            self.events.push(String("system_chat"))
+                        } else if name == "sound" {
+                            self.events.push(String("sound"))
+                        } else if name == "block_update" {
+                            self.events.push(String("block_update"))
+                        } else if name == "block_destruction" {
+                            self.events.push(String("block_destruction"))
+                        } else if name == "damage_event" {
+                            self.events.push(String("damage_event"))
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.last_added_entity = eid
+                                self.events.push("add_entity:{eid}")
+                            }
+                        } else if name == "level_event" {
+                            if let ok(ev) = r.i32() {
+                                self.events.push("level_event:{ev}")
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.events.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261209i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1470"), 20, none), motd: "CAL-1470" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let rsa = RsaKey.generate(1024)
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), key_ready(rsa), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
+            var events = List<Event>()
+            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (not busy and quiet >= 1) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        var first = List<Event>()
+        self.net.poll(0i64, mut first)
+        if first.is_empty() {
+            self.net.poll(1i64, mut first)
+        }
+        for e in first {
+            if self.server.handle(e, self.now) {
+                continue
+            }
+            match e {
+                Event.Received(conn) => {
+                    for i in 0..self.clients.len() {
+                        if self.clients[i].conn == conn {
+                            _ = self.clients[i].codec.read_from(self.net, conn)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let (yr, xr) = self.clients[idx].rot
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: yr, x_rot: xr }, State.Play))
+            var gw = Writer.new()
+            gw.u8(1u8)
+            self.clients[idx].send(self.net, named_packet(String("move_player_status_only"), gw))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+            self.ack_tp(idx)
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            for e in events {
+                _ = self.server.handle(e, self.now)
+            }
+            waits += 1
+        }
+        self.settle()
+    }
+}
+
+fn find_event(events: List<String>, needle: String, start: usize) -> i32 {
+    for i in start..events.len() {
+        if events[i] == needle {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+fn find_prefix(events: List<String>, prefix: String, start: usize) -> i32 {
+    for i in start..events.len() {
+        if events[i].starts_with(prefix.copy()) {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+fn use_on(pos: BlockPos, face: i32, seq: i32) -> List<u8> {
+    return make_packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+fn interact_entity(eid: i32) -> List<u8> {
+    var w = Writer.new()
+    w.f32(0.0f32)
+    w.f32(0.5f32)
+    w.f32(0.0f32)
+    w.bool(false)
+    return make_packet(ServerboundInteract { entity_id: eid, hand: 0, rest: w.into_bytes() }, State.Play)
+}
+
+fn click_container(cid: i32, slot: i16, button: i8, input: i32) -> List<u8> {
+    return make_packet(ServerboundContainerClick { container_id: cid, state_id: 0, slot: slot, button: button, input: input, rest: [0u8, 0u8] }, State.Play)
+}
+
+fn run_loopback(v: Vanilla) {
+    let dir = "{TEST_DIR}/world"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    let bob = h.join(String("Bob"))
+    _ = h.console(String("gamerule minecraft:random_tick_speed 0"))
+    _ = h.console(String("gamerule minecraft:spawn_mobs false"))
+    _ = h.console(String("gamerule minecraft:natural_health_regeneration false"))
+    _ = h.console(String("gamerule minecraft:show_advancement_messages true"))
+    _ = h.console(String("gamerule minecraft:tnt_explodes true"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("gamemode survival Bob"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    _ = h.console(String("tp Bob 2.5 -60 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.ack_tp(bob)
+    h.tick()
+    var seq = 1
+
+    // Fix 3 (loopback): TreeFeature priming TNT mid-feature via strongly powered log.
+    _ = h.console(String("fill -12 -60 6 -4 -44 14 minecraft:air"))
+    _ = h.console(String("setblock -8 -61 10 minecraft:dirt"))
+    _ = h.console(String("setblock -6 -60 10 minecraft:redstone_block"))
+    _ = h.console(String("setblock -7 -60 10 minecraft:repeater[facing=east,powered=true]"))
+    _ = h.console(String("setblock -9 -60 10 minecraft:tnt"))
+    h.tick()
+    _ = h.console(String("place feature minecraft:oak -8 -60 10"))
+    h.tick()
+    let tnt_gone = h.console(String("execute if block -9 -60 10 minecraft:air"))
+    check(tnt_gone.contains("Test passed"), "TreeFeature log must prime and remove adjacent TNT: {tnt_gone}")
+    let primed_exists = h.console(String("execute if entity @e[type=minecraft:tnt]"))
+    check(primed_exists.contains("Test passed"), "TreeFeature must spawn PrimedTnt entity: {primed_exists}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill -12 -60 6 -4 -44 14 minecraft:air"))
+    println("ok loopback_tree_prime_tnt")
+
+    // Fix 4: player_trample flushes make_drops_for before send_level_events_with and before player_fall.
+    // Stand at x=3.88 (outside pitcher_crop's 10x10 collision box [4.1875, 4.8125] while supported by farmland at x=4).
+    _ = h.console(String("setblock 4 -60 0 minecraft:farmland[moisture=7]"))
+    _ = h.console(String("setblock 4 -59 0 minecraft:pitcher_crop[age=3,half=lower]"))
+    _ = h.console(String("setblock 4 -58 0 minecraft:pitcher_crop[age=3,half=upper]"))
+    _ = h.console(String("tp Alice 3.88 -54.0 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.tick()
+    h.clients[alice].clear_logs()
+    // Fall onto farmland (fall distance = 5.0625 -> guaranteed trample).
+    _ = h.console(String("gamerule minecraft:player_movement_check false"))
+    h.tick()
+    h.send(alice, make_packet(ServerboundMovePlayerPos { x: 3.88, y: -55.0, z: 0.5, flags: 0u8 }, State.Play))
+    h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
+    h.tick()
+    h.send(alice, make_packet(ServerboundMovePlayerPos { x: 3.88, y: -57.0, z: 0.5, flags: 0u8 }, State.Play))
+    h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.send(alice, make_packet(ServerboundMovePlayerPos { x: 3.88, y: -59.0625, z: 0.5, flags: 1u8 }, State.Play))
+    h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
+    h.tick()
+    let tr_ev1 = find_event(h.clients[alice].events, String("level_event:2001"), 0)
+    let tr_add = find_prefix(h.clients[alice].events, String("add_entity:"), 0)
+    let tr_ev2 = if tr_ev1 >= 0 { find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(tr_ev1) + 1) } else { -1 }
+    let tr_dmg = find_event(h.clients[alice].events, String("damage_event"), 0)
+    check(tr_ev1 >= 0 and tr_add >= 0 and tr_ev2 >= 0, "player_trample pitcher_crop must emit 2 LevelEvent(2001) and AddEntity: {h.clients[alice].events}")
+    check(tr_ev1 < tr_add and tr_add < tr_ev2, "player_trample must interleave LevelEvent(lower) < AddEntity < LevelEvent(upper): {h.clients[alice].events}")
+    check(tr_dmg < 0 or tr_add < tr_dmg, "player_trample AddEntity must precede fall damage_event: {h.clients[alice].events}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 4 -60 0 minecraft:air"))
+    println("ok player_trample_order")
+
+    // Fix 5a: player_egg flushes make_drops_for before send_level_events_with on stacked carpets.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("attribute Alice minecraft:scale base set 0.2"))
+    _ = h.console(String("fill 4 -60 0 4 -55 0 minecraft:air"))
+    var egg_ok = false
+    for attempt in 0..20 {
+        _ = h.console(String("kill @e[type=!minecraft:player]"))
+        _ = h.console(String("setblock 4 -60 0 minecraft:turtle_egg[eggs=1]"))
+        _ = h.console(String("setblock 4 -59 0 minecraft:white_carpet"))
+        _ = h.console(String("setblock 4 -58 0 minecraft:white_carpet"))
+        _ = h.console(String("tp Alice 4.5 -59.4 0.5 0 0"))
+        h.tick()
+        h.ack_tp(alice)
+        h.tick()
+        h.send(alice, make_packet(ServerboundMovePlayerPos { x: 4.5, y: -59.5, z: 0.5, flags: 0u8 }, State.Play))
+        h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
+        h.tick()
+        h.clients[alice].clear_logs()
+        h.send(alice, make_packet(ServerboundMovePlayerPos { x: 4.5, y: -59.5625, z: 0.5, flags: 1u8 }, State.Play))
+        h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
+        h.tick()
+        let e1 = find_event(h.clients[alice].events, String("level_event:2001"), 0)
+        if e1 >= 0 {
+            let e2 = find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(e1) + 1)
+            let e3 = if e2 >= 0 { find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(e2) + 1) } else { -1 }
+            let a1 = find_prefix(h.clients[alice].events, String("add_entity:"), 0)
+            let a2 = if a1 >= 0 { find_prefix(h.clients[alice].events, String("add_entity:"), usize.wrap(a1) + 1) } else { -1 }
+            check(e2 >= 0 and e3 >= 0 and a1 >= 0 and a2 >= 0, "player_egg attempt {attempt} must emit 3 LevelEvent(2001) and 2 AddEntity: {h.clients[alice].events}")
+            check(e2 < a1 and a1 < e3 and e3 < a2, "player_egg must interleave carpet LevelEvent(2001) and AddEntity: {h.clients[alice].events}")
+            egg_ok = true
+            break
+        }
+    }
+    check(egg_ok, "player_egg never triggered within 20 attempts")
+    _ = h.console(String("attribute Alice minecraft:scale base set 1.0"))
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 4 -60 0 4 -55 0 minecraft:air"))
+    println("ok player_egg_order")
+
+    // Fix 5b: revive_statue flushes make_drops_for before send_level_events_with on stacked carpets.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("setblock 0 -60 2 minecraft:copper_golem_statue"))
+    _ = h.console(String("setblock 0 -59 2 minecraft:white_carpet"))
+    _ = h.console(String("setblock 0 -58 2 minecraft:white_carpet"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:iron_axe 1"))
+    h.send(alice, make_packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    h.tick()
+    h.clients[alice].clear_logs()
+    seq += 1
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    h.tick()
+    let st_e1 = find_event(h.clients[alice].events, String("level_event:2001"), 0)
+    let st_e2 = if st_e1 >= 0 { find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(st_e1) + 1) } else { -1 }
+    let st_a1 = if st_e1 >= 0 { find_prefix(h.clients[alice].events, String("add_entity:"), usize.wrap(st_e1) + 1) } else { -1 }
+    let st_a2 = if st_a1 >= 0 { find_prefix(h.clients[alice].events, String("add_entity:"), usize.wrap(st_a1) + 1) } else { -1 }
+    check(st_e1 >= 0 and st_e2 >= 0 and st_a1 >= 0 and st_a2 >= 0, "revive_statue must emit 2 carpet LevelEvent(2001) and 2 AddEntity: {h.clients[alice].events}")
+    check(st_e1 < st_a1 and st_a1 < st_e2 and st_e2 < st_a2, "revive_statue must interleave carpet LevelEvent(2001) and AddEntity: {h.clients[alice].events}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 0 -60 2 0 -58 2 minecraft:air"))
+    println("ok revive_statue_order")
+
+    // Fix 6: use_on_block flushes sound/events/drops before item_used_on_block advancement chat.
+    _ = h.console(String("advancement revoke Alice only minecraft:husbandry/make_a_sign_glow"))
+    _ = h.console(String("setblock 0 -60 2 minecraft:oak_sign\{front_text:\{messages:[\"hi\",\"\",\"\",\"\"]\}\}"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:glow_ink_sac 1"))
+    h.send(alice, make_packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    h.tick()
+    h.clients[alice].clear_logs()
+    seq += 1
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    h.tick()
+    let sign_snd = find_event(h.clients[alice].events, String("sound"), 0)
+    let sign_chat = find_event(h.clients[alice].events, String("system_chat"), 0)
+    check(sign_snd >= 0 and sign_chat >= 0, "glow_ink_sac on sign must emit sound and advancement system_chat: {h.clients[alice].events}")
+    check(sign_snd < sign_chat, "use_on_block sound must precede advancement system_chat: {h.clients[alice].events}")
+    _ = h.console(String("setblock 0 -60 2 minecraft:air"))
+    println("ok use_on_block_advancement_order")
+
+    // Fix 7: block_break_action flushes hit_block LevelEvent(2015) before BlockUpdate and BlockDestruction.
+    _ = h.console(String("setblock 1 -60 2 minecraft:stone"))
+    _ = h.console(String("setblock 0 -60 2 minecraft:dragon_egg"))
+    _ = h.console(String("clear Alice"))
+    h.tick()
+    // Start digging stone at (1, -60, 2) so Alice has an active destroyPos.
+    seq += 1
+    h.send(alice, make_packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 1, y: -60, z: 2 }, direction: 2u8, sequence: seq }, State.Play))
+    h.tick()
+    h.clients[alice].clear_logs()
+    h.clients[bob].clear_logs()
+    // Now punch dragon_egg at (0, -60, 2).
+    seq += 1
+    h.send(alice, make_packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: seq }, State.Play))
+    h.tick()
+    let egg_ev_a = find_event(h.clients[alice].events, String("level_event:2015"), 0)
+    let egg_upd_a = find_event(h.clients[alice].events, String("block_update"), 0)
+    check(egg_ev_a >= 0 and egg_upd_a >= 0, "dragon_egg punch must send LevelEvent(2015) and BlockUpdate to Alice: {h.clients[alice].events}")
+    check(egg_ev_a < egg_upd_a, "LevelEvent(2015) must precede BlockUpdate on Alice: {h.clients[alice].events}")
+    let egg_ev_b = find_event(h.clients[bob].events, String("level_event:2015"), 0)
+    let egg_dst_b = find_event(h.clients[bob].events, String("block_destruction"), 0)
+    check(egg_ev_b >= 0 and egg_dst_b >= 0, "dragon_egg punch must send LevelEvent(2015) and BlockDestruction to Bob: {h.clients[bob].events}")
+    check(egg_ev_b < egg_dst_b, "LevelEvent(2015) must precede BlockDestruction on Bob: {h.clients[bob].events}")
+    _ = h.console(String("fill -16 -60 -16 16 -50 16 minecraft:air"))
+    println("ok block_break_action_hit_block_flush")
+
+    // Fix 8: brush_use_tick calls refresh_entity_place(d) before brush_block mutates blocks.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 10"))
+    _ = h.console(String("tp Bob 1.5 -60 5.0 180 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.ack_tp(bob)
+    h.tick()
+    _ = h.console(String("setblock 0 -60 2 minecraft:stone"))
+    _ = h.console(String("setblock 1 -60 2 minecraft:stone"))
+    _ = h.console(String("setblock 1 -60 3 minecraft:stone"))
+    _ = h.console(String("setblock 0 -59 2 minecraft:suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}"))
+    _ = h.console(String("setblock 1 -59 2 minecraft:comparator[facing=south]"))
+    _ = h.console(String("setblock 1 -59 3 minecraft:detector_rail[powered=true]"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:brush 1"))
+    _ = h.console(String("item replace entity Bob hotbar.0 with minecraft:netherite_sword[minecraft:enchantments=\{\"minecraft:sharpness\":255\}] 1"))
+    h.send(alice, make_packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    h.send(alice, make_packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 10.0f32, flags: 1u8 }, State.Play))
+    h.send(bob, make_packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    h.tick()
+    _ = h.console(String("summon minecraft:chest_minecart 1.5 -58.9 3.5 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}"))
+    let cart_id = h.clients[bob].last_added_entity
+    for _ in 0..4 {
+        h.tick()
+    }
+    let cmp_on = h.console(String("execute if block 1 -59 2 minecraft:comparator[powered=true]"))
+    check(cmp_on.contains("Test passed"), "comparator must be powered by chest_minecart before brush: {cmp_on}")
+    // Start brushing suspicious_sand; advance 4 ticks so tick 5 triggers brush_use_tick dusted 0->1.
+    seq += 1
+    h.send(alice, use_on(BlockPos { x: 0, y: -59, z: 2 }, 2, seq))
+    for _ in 0..4 {
+        h.tick()
+    }
+    // On tick 5, Bob destroys the chest_minecart in the same tick right before Alice's brush_use_tick updates dusted!
+    h.send(bob, make_packet(ServerboundAttack { entity_id: cart_id }, State.Play))
+    for _ in 0..3 {
+        h.tick()
+    }
+    let dusted = h.console(String("execute if block 0 -59 2 minecraft:suspicious_sand[dusted=1]"))
+    check(dusted.contains("Test passed"), "suspicious_sand must reach dusted=1 on brush tick 5: {dusted}")
+    let cmp_off = h.console(String("execute if block 1 -59 2 minecraft:comparator[powered=false]"))
+    check(cmp_off.contains("Test passed"), "brush_use_tick must refresh_entity_place so comparator sees cart destroyed: {cmp_off}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill -1 -60 1 2 -58 4 minecraft:air"))
+    println("ok brush_use_tick_refresh")
+
+    // Fix 9: mud_on flushes make_drops_for before send_level_events_with (preserving carpet interleaving).
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("setblock 0 -60 2 minecraft:dirt"))
+    _ = h.console(String("setblock -1 -61 2 minecraft:air"))
+    _ = h.console(String("setblock -1 -60 2 minecraft:white_carpet"))
+    _ = h.console(String("setblock 1 -61 2 minecraft:air"))
+    _ = h.console(String("setblock 1 -60 2 minecraft:white_carpet"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:potion[minecraft:potion_contents=\{potion:\"minecraft:water\"\}] 1"))
+    h.send(alice, make_packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    h.tick()
+    h.clients[alice].clear_logs()
+    seq += 1
+    h.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2, seq))
+    h.tick()
+    let mud_e1 = find_event(h.clients[alice].events, String("level_event:2001"), 0)
+    let mud_e2 = if mud_e1 >= 0 { find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(mud_e1) + 1) } else { -1 }
+    let mud_a1 = find_prefix(h.clients[alice].events, String("add_entity:"), 0)
+    let mud_a2 = if mud_a1 >= 0 { find_prefix(h.clients[alice].events, String("add_entity:"), usize.wrap(mud_a1) + 1) } else { -1 }
+    check(mud_e1 >= 0 and mud_e2 >= 0 and mud_a1 >= 0 and mud_a2 >= 0, "mud_on must emit 2 LevelEvent(2001) and 2 AddEntity: {h.clients[alice].events}")
+    check(mud_e1 < mud_a1 and mud_a1 < mud_e2 and mud_e2 < mud_a2, "mud_on must interleave LevelEvent(2001) and AddEntity: {h.clients[alice].events}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill -1 -61 1 2 -58 3 minecraft:air"))
+    _ = h.console(String("fill -1 -61 1 2 -61 3 minecraft:dirt"))
+    println("ok mud_on_order")
+
+    // Fix 10: Shulker box & bundle ItemEntity destroyed by explosion, lightning, and /damage spill contents.
+    // 10a. TNT explosion destroys shulker box and bundle.
+    _ = h.console(String("summon minecraft:item 8.5 -59.5 0.5 \{PickupDelay:32767,Item:\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[\{slot:0,item:\{id:\"minecraft:diamond\",count:3\}\}]\}\}\}"))
+    _ = h.console(String("summon minecraft:item 8.5 -59.5 0.5 \{PickupDelay:32767,Item:\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:emerald\",count:2\}]\}\}\}"))
+    _ = h.console(String("summon minecraft:tnt 8.5 -59.5 0.5 \{fuse:1s\}"))
+    h.tick()
+    h.tick()
+    let got_dia_tnt = h.console(String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}]"))
+    let got_em_tnt = h.console(String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:emerald\"\}\}]"))
+    check(got_dia_tnt.contains("Test passed"), "TNT explosion must spill shulker box diamond contents: {got_dia_tnt}")
+    check(got_em_tnt.contains("Test passed"), "TNT explosion must spill bundle emerald contents: {got_em_tnt}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+
+    // 10b. Lightning bolt destroys shulker box (`thunder_hit` -> `blast_hurt`) on tick 1 (before tick 2's second strike).
+    _ = h.console(String("summon minecraft:item 8.5 -59.5 0.5 \{PickupDelay:32767,Item:\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[\{slot:0,item:\{id:\"minecraft:gold_ingot\",count:2\}\}]\}\}\}"))
+    _ = h.console(String("summon minecraft:lightning_bolt 6.5 -60.0 0.5"))
+    h.tick()
+    let got_gold_bolt = h.console(String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:gold_ingot\"\}\}]"))
+    check(got_gold_bolt.contains("Test passed"), "lightning strike must spill shulker box contents: {got_gold_bolt}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+
+    // 10c. `/damage` (`damage_unliving`) destroys bundle -> spills contents.
+    _ = h.console(String("summon minecraft:item 8.5 -59.5 0.5 \{Tags:[\"dmg_bundle\"],PickupDelay:32767,Item:\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:iron_ingot\",count:4\}]\}\}\}"))
+    _ = h.console(String("damage @e[tag=dmg_bundle,limit=1] 10 minecraft:generic"))
+    h.tick()
+    let got_iron_dmg = h.console(String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:iron_ingot\"\}\}]"))
+    check(got_iron_dmg.contains("Test passed"), "/damage on bundle item must spill contents: {got_iron_dmg}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    println("ok container_item_destroy_spills")
+
+    // Fix 11: MerchantMenu THROW (Ctrl+Q, button=1, input=4) loops per-trade around self.traded.
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.tick()
+    h.ack_tp(alice)
+    h.tick()
+    _ = h.console(String("clear Alice"))
+    _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:emerald 6"))
+    _ = h.console(String("summon minecraft:villager 0.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cl1470\"],Xp:9,VillagerData:\{profession:\"minecraft:cleric\",level:1,type:\"minecraft:plains\"\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:5\},sell:\{id:\"minecraft:lapis_lazuli\",count:1\},maxUses:12,xp:1\}]\}\}"))
+    h.tick()
+    let cleric_id = h.clients[alice].last_added_entity
+    h.send(alice, interact_entity(cleric_id))
+    h.tick()
+    let cid = h.clients[alice].last_container_id
+    check(cid > 0, "merchant screen must open")
+    // Move 6 emeralds from hotbar 0 (slot 30 in MerchantMenu) to payment slot 0.
+    h.send(alice, click_container(cid, 30i16, 0i8, 0))
+    h.send(alice, click_container(cid, 0i16, 0i8, 0))
+    h.tick()
+    // Ctrl+Q (THROW, input=4, button=1) on merchant result slot 2!
+    h.send(alice, click_container(cid, 2i16, 1i8, 4))
+    h.tick()
+    let level_up = h.console(String("execute if entity @e[tag=cl1470,nbt=\{VillagerData:\{level:2\}\}]"))
+    check(level_up.contains("Test passed"), "cleric must level up to 2 on Ctrl+Q: {level_up}")
+    let lapis_count = h.console(String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:lapis_lazuli\"\}\}]"))
+    check(lapis_count.contains("Test passed"), "Ctrl+Q must drop lapis_lazuli items: {lapis_count}")
+    // Both trades ran (5 emeralds + 1 emerald = 6 emeralds spent -> cleric Xp == 11 or 15, >= 11!).
+    let xp_res = h.console(String("data get entity @e[tag=cl1470,limit=1] Xp"))
+    check(not xp_res.contains("has the following entity data: 10"), "second trade from level-2 offer must also execute on Ctrl+Q (Xp must exceed 10): {xp_res}")
+    println("ok merchant_ctrl_q_level_up")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries)
+    test_geyser_scaffolding(f)
+    test_fungus_set_block_cascades(f)
+    test_live_tnt_prime_in_region(f)
+    run_loopback(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}

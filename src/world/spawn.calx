@@ -18,6 +18,7 @@ module world.spawn
 import world.chunk.{Chunk, MOTION_BLOCKING, OCEAN_FLOOR, WORLD_SURFACE}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, player_box}
 import world.pos.{BlockPos}
+import worldgen.facts.{Facts, UP}
 
 /// The most candidates a search has, `ABSOLUTE_MAX_ATTEMPTS`.
 pub const MOST_CANDIDATES: i32 = 1024
@@ -111,23 +112,59 @@ impl SpawnSearch {
     }
 }
 
+struct StaticBlocks {}
+
+impl CollisionBlocks for StaticBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + y + z
+        return none
+    }
+}
+
+// Live `Block.isFaceFull(blockState.getCollisionShape(level, pos), Direction.UP)` aware of open
+// `ShulkerBoxBlock` lids and live `moving_piston` shapes (CAL-1495).
+fn top_full_at<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, blocks: B, state: u32, x: i32, y: i32, z: i32) -> bool {
+    if let f = facts {
+        if f.lidded(state) and blocks.shulker_progress(x, y, z) > 0.0f32 {
+            return f.open_shulker_collision_face_full(state, UP)
+        }
+        if f.block(state) == f.ids.moving_piston {
+            let pieces = blocks.moving_shape(x, y, z, -1) else return false
+            return f.pieces_face_full(pieces, UP)
+        }
+    }
+    return states.top_full(state)
+}
+
 /// The block a player would stand in at `x`, `z` of `chunk`, the chunk holding that column, as
 /// `getLevelRespawnPos` finds it in a dimension with no ceiling: above the highest block below
 /// the top of `MOTION_BLOCKING` that something can stand on, unless a liquid comes first, the
 /// column is under water, or there's nothing.
 pub fn respawn_pos(states: CollisionStates, chunk: Chunk, x: i32, z: i32) -> BlockPos? {
-    return respawn_pos_from(states, chunk, x, z, chunk.height(MOTION_BLOCKING, x & 15, z & 15) - 1)
+    return respawn_pos_from(states, none, chunk, StaticBlocks {}, x, z, chunk.height(MOTION_BLOCKING, x & 15, z & 15) - 1)
+}
+
+/// `respawn_pos` evaluating live dynamic collision shapes (`ShulkerBoxBlock` open lids and
+/// `moving_piston` pieces) via `facts` and `blocks` (CAL-1495).
+pub fn respawn_pos_live<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, chunk: Chunk, blocks: B, x: i32, z: i32) -> BlockPos? {
+    return respawn_pos_from(states, facts, chunk, blocks, x, z, chunk.height(MOTION_BLOCKING, x & 15, z & 15) - 1)
 }
 
 /// `respawn_pos` in a dimension with a ceiling, as `getLevelRespawnPos` finds it there: from
 /// `spawn_height`, its generator's `getSpawnHeight`, rather than the top of `MOTION_BLOCKING`
 /// (CAL-705).
 pub fn respawn_pos_in_cave(states: CollisionStates, chunk: Chunk, x: i32, z: i32, spawn_height: i32) -> BlockPos? {
-    return respawn_pos_from(states, chunk, x, z, spawn_height)
+    return respawn_pos_from(states, none, chunk, StaticBlocks {}, x, z, spawn_height)
+}
+
+/// `respawn_pos_in_cave` evaluating live dynamic collision shapes via `facts` and `blocks`
+/// (CAL-1495).
+pub fn respawn_pos_in_cave_live<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, chunk: Chunk, blocks: B, x: i32, z: i32, spawn_height: i32) -> BlockPos? {
+    return respawn_pos_from(states, facts, chunk, blocks, x, z, spawn_height)
 }
 
 // `getLevelRespawnPos` from `top`, the highest block it looks from.
-fn respawn_pos_from(states: CollisionStates, chunk: Chunk, x: i32, z: i32, top: i32) -> BlockPos? {
+fn respawn_pos_from<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, chunk: Chunk, blocks: B, x: i32, z: i32, top: i32) -> BlockPos? {
     let cx = x & 15
     let cz = z & 15
     let min_y = chunk.min_y()
@@ -144,7 +181,7 @@ fn respawn_pos_from(states: CollisionStates, chunk: Chunk, x: i32, z: i32, top: 
         if states.has_fluid(state) {
             return none
         }
-        if states.top_full(state) {
+        if top_full_at(states, facts, blocks, state, x, y, z) {
             return some(BlockPos { x: x, y: y + 1, z: z })
         }
         y -= 1
@@ -169,12 +206,17 @@ pub fn spawn_in(states: CollisionStates, chunk: Chunk, cx: i32, cz: i32) -> Bloc
 /// highest they fit in, liquids counting as blocks, above a block something can stand on that
 /// isn't a liquid, or `none` where the column has none. `blocks` has the column's chunk.
 pub fn standing_y<B: CollisionBlocks>(states: CollisionStates, chunk: Chunk, blocks: B, x: i32, top: i32, z: i32) -> i32? {
+    return standing_y_live(states, none, chunk, blocks, x, top, z)
+}
+
+/// `standing_y` evaluating live dynamic collision shapes via `facts` and `blocks` (CAL-1495).
+pub fn standing_y_live<B: CollisionBlocks>(states: CollisionStates, facts: Facts?, chunk: Chunk, blocks: B, x: i32, top: i32, z: i32) -> i32? {
     let cx = x & 15
     let cz = z & 15
     var y = top
     while y > chunk.min_y() {
         let below = chunk.block(cx, y - 1, cz)
-        if states.top_full(below) and not states.has_fluid(below) and fits(states, blocks, x, y, z, List<Aabb>()) {
+        if top_full_at(states, facts, blocks, below, x, y - 1, z) and not states.has_fluid(below) and fits(states, blocks, x, y, z, List<Aabb>()) {
             return some(y)
         }
         y -= 1

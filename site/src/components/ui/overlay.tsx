@@ -1,8 +1,10 @@
 'use client';
 
 import { cloneElement, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { still } from '@/lib/dither/motion';
 import { highlight, type Kind } from '@/lib/highlight';
+import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 import { Button } from './button';
 
@@ -134,6 +136,7 @@ export function CodeBlock({
 	className?: string;
 }) {
 	const toast = useToast();
+	const { dict } = useLocale();
 	const [done, setDone] = useState(0);
 	const lines = code.split('\n');
 	const tokens = useMemo(() => highlight(code, lang), [code, lang]);
@@ -143,10 +146,10 @@ export function CodeBlock({
 		try {
 			await navigator.clipboard.writeText(keep.join('\n') + '\n');
 		} catch {
-			return toast('Couldn’t copy: the browser said no');
+			return toast(dict.code.copyFailed);
 		}
 		setDone((k) => k + 1);
-		toast(`Copied ${keep.length} line${keep.length === 1 ? '' : 's'}`);
+		toast(t(keep.length === 1 ? dict.code.copiedLinesOne : dict.code.copiedLinesMany, { n: keep.length }));
 	};
 	useEffect(() => {
 		if (!done) return;
@@ -180,7 +183,7 @@ export function CodeBlock({
 				// ground free to fill on a hover
 				<div className="absolute top-2.5 right-2.5 bg-paper">
 					<Button variant="secondary" size="sm" onClick={run}>
-						{done ? 'copied' : 'copy'}
+						{done ? dict.code.copied : dict.code.copy}
 					</Button>
 				</div>
 			)}

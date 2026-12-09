@@ -1,0 +1,59 @@
+---
+title: 控制台
+description: Calcite 控制台的两种样式、状态栏仪表盘、支持的命令与日志文件。
+---
+
+# 控制台
+
+Calcite 的控制台行为与原版兼容，因此依赖原版日志输出的托管面板和封装脚本都可以直接适配 Calcite。在交互式终端中，它还可以切换为 Calcite 专属样式。
+
+## 两种样式 {#two-styles}
+
+通过 `calcite.properties` 中的 `console-style` 选择样式：
+
+- **`auto`**（默认）：在终端中使用 Calcite 专属外观；输出到文件或管道时输出与原版完全一致的日志行，适配 Pterodactyl、AMP、Crafty 等面板及封装程序对 `Done (...)! For help` 等日志行的匹配。
+- **`calcite`** 或 **`vanilla`**：始终强制使用对应样式。
+
+`logs/latest.log` 始终以原版格式记录日志。
+
+Calcite 样式在服务端就绪时会显示启动信息卡片，取代原版从 `Starting minecraft server version` 到 `Done` 的一长串启动日志。此后的每条日志均由时间戳、事件符号与正文组成：`→` 表示玩家进入，`←` 表示玩家离开或被拒绝，`▲` 表示警告，`×` 表示错误。对运维没有新信息的日志（如 `Loading properties`）会被省略。设置环境变量 `NO_COLOR` 可关闭颜色输出同时保留排版。
+
+## 状态栏仪表盘 {#the-dashboard}
+
+设置 `console-dashboard=bottom` 或 `top` 可在终端底部或顶部固定一条每秒刷新一次的状态栏，日志则在其余区域正常滚动：
+
+```text
+            ›  stop
+    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 players · 441 chunks · up 12m 4s
+```
+
+- **TPS** 为最近 100 个游戏刻的每秒刻数，**MSPT** 为平均每刻耗时（毫秒）。TPS 低于 19.5 时变为琥珀色、低于 15 时变红；MSPT 高于 40 时变为琥珀色、高于 50 时变红。
+- **CPU** 为该进程在过去一秒内占全部处理器的比例，**RAM** 为当前内存占用及可用上限（物理机内存或容器内存限额）。
+- **Players** 为当前在线人数，**chunks** 为玩家视距内加载的区块数，**up** 为已运行时长。
+
+命令直接输入在状态栏旁的 `›` 后，支持常规 Shell 编辑快捷键：方向键、Home 与 End、Ctrl+左右按词移动，上下键翻阅历史命令。按一次 Ctrl+C 优雅停止服务端，再按一次立即终止进程。
+
+仅当终端提供窗口尺寸并支持原始输入模式时才会绘制状态栏；重定向至文件、管道或托管面板时不会启用，而是输出纯文本日志。
+
+## 命令 {#commands}
+
+控制台在游戏刻间隙处理命令，与原版一致，因此托管面板发出的 `stop` 可正常工作。原版独立服务端的所有命令均可用——命令树直接取自原版，参数解析、错误提示、执行反馈与返回值均与原版一致，并同时支持控制台以及按权限等级区分的玩家执行。未知命令返回原版提示。
+
+Calcite 与原版存在差异的命令：
+
+- **`locate`**：在拥有目标的维度内全局查找距离最近的结构、生物群系或兴趣点（POI），而原版会在找到第一个结果时即停止（见 [locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。耗时较长的搜索会在完成后返回结果，不会卡住游戏刻。
+- **`jfr`**：由于 Calcite 不运行在 JVM 上，表现与未启用 Flight Recorder 的 JVM 一致，执行会报错（见 [jfr](../../rig/differences/no-flight-recorder.md)）。`perf` 与 `debug` 会记录 Calcite 自身支持的数据。
+- **`test`**：支持运行函数测试；基于方块的测试目前尚不支持，会按未实现的测试类型返回失败（见 [CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)）。
+
+Calcite 额外提供的专用命令如下：
+
+| 命令 | 说明 |
+| --- | --- |
+| `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | `gamemode creative`、`survival`、`adventure`、`spectator` 的简写 |
+| `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
+| `calcite flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
+| `calcite dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
+
+## 日志 {#logs}
+
+每条日志会同时输出到控制台和 `logs/latest.log`，格式遵循 Mojang 规范 `[12:04:31] [Server thread/INFO]: ...`。日志轮转策略与原版一致：每次启动以及每日首条日志产生时轮转为 `logs/<day>-<N>.log.gz`，每天最多保留七份。日志的写入、轮转与压缩均在服务端主线程之外执行，磁盘缓慢不会拖慢游戏刻。

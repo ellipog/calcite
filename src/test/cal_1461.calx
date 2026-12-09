@@ -387,11 +387,12 @@ impl Harness {
     fn settle(mut self) {
         var quiet = 0
         loop {
+            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(2i64, mut events)
+            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
             if events.is_empty() {
                 quiet += 1
-                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                if (not busy and quiet >= 1) or quiet >= 2000 {
                     break
                 }
             } else {
@@ -426,6 +427,26 @@ impl Harness {
 
     fn send(mut self, idx: usize, payload: own List<u8>) {
         self.clients[idx].send(self.net, payload)
+        var first = List<Event>()
+        self.net.poll(0i64, mut first)
+        if first.is_empty() {
+            self.net.poll(1i64, mut first)
+        }
+        for e in first {
+            if self.server.handle(e, self.now) {
+                continue
+            }
+            match e {
+                Event.Received(conn) => {
+                    for i in 0..self.clients.len() {
+                        if self.clients[i].conn == conn {
+                            _ = self.clients[i].codec.read_from(self.net, conn)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
         self.settle()
     }
 
@@ -489,9 +510,14 @@ impl Harness {
         self.server.halt()
         var waits = 0
         while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
-            self.settle()
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            for e in events {
+                _ = self.server.handle(e, self.now)
+            }
             waits += 1
         }
+        self.settle()
     }
 }
 
@@ -587,28 +613,41 @@ fn run_loopback(v: Vanilla) {
 
     // Fix 3: Runtime `Region` live `block_ticks` — breaking the top `base` of a 4-block hanging
     // stalactite schedules a 2-tick fall tick on the `middle` segment; growing a tree placing a
-    // block above that `middle` segment on tick T+1 must keep `thickness=middle`.
-    _ = h.console(String("fill 8 -60 8 16 -44 16 minecraft:air"))
-    _ = h.console(String("setblock 10 -50 10 minecraft:stone"))
-    _ = h.console(String("setblock 10 -51 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=base]"))
-    _ = h.console(String("setblock 10 -52 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=middle]"))
-    _ = h.console(String("setblock 10 -53 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=frustum]"))
-    _ = h.console(String("setblock 10 -54 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=tip]"))
-    _ = h.console(String("setblock 12 -54 10 minecraft:dirt"))
-    h.tick()
-    // Break the top `base` segment -> schedules a 2-tick fall tick on (10, -52, 10).
-    _ = h.console(String("setblock 10 -51 10 minecraft:air"))
-    let mid_before = h.console(String("execute if block 10 -52 10 minecraft:pointed_dripstone[thickness=middle]"))
-    check(mid_before.contains("Test passed"), "stalactite segment must stay middle after base broken: {mid_before}")
-    // Advance 1 tick (fall tick is still pending for tick T+2), then place an oak tree at
-    // (12, -53, 10) whose radius-2 leaves occupy (10, -51, 10) directly above the falling middle segment.
-    h.tick()
-    let drip_oak = h.console(String("place feature minecraft:oak 12 -53 10"))
-    check(drip_oak.contains("Placed "), "oak placement above falling dripstone failed: {drip_oak}")
-    let leaf_above = h.console(String("execute if block 10 -51 10 minecraft:oak_leaves"))
-    check(leaf_above.contains("Test passed"), "oak leaves must occupy (10, -51, 10) above falling dripstone: {leaf_above}")
-    let mid_after = h.console(String("execute if block 10 -52 10 minecraft:pointed_dripstone[thickness=middle]"))
-    check(mid_after.contains("Test passed"), "falling dripstone must stay thickness=middle during update_edges: {mid_after}")
+    // block above that `middle` segment on tick T+1 must keep `thickness=middle`. Retry if
+    // `minecraft:oak` rolls height 6 (leaves at y=-50..-49 instead of y=-51).
+    var drip_checked = false
+    for _ in 0..20 {
+        _ = h.console(String("fill 6 -60 6 18 -42 18 minecraft:air"))
+        _ = h.console(String("kill @e[type=!minecraft:player]"))
+        _ = h.console(String("setblock 10 -50 10 minecraft:stone"))
+        _ = h.console(String("setblock 10 -51 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=base]"))
+        _ = h.console(String("setblock 10 -52 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=middle]"))
+        _ = h.console(String("setblock 10 -53 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=frustum]"))
+        _ = h.console(String("setblock 10 -54 10 minecraft:pointed_dripstone[vertical_direction=down,thickness=tip]"))
+        _ = h.console(String("setblock 12 -54 10 minecraft:dirt"))
+        h.tick()
+        // Break the top `base` segment -> schedules a 2-tick fall tick on (10, -52, 10).
+        _ = h.console(String("setblock 10 -51 10 minecraft:air"))
+        let mid_before = h.console(String("execute if block 10 -52 10 minecraft:pointed_dripstone[thickness=middle]"))
+        check(mid_before.contains("Test passed"), "stalactite segment must stay middle after base broken: {mid_before}")
+        // Advance 1 tick (fall tick is still pending for tick T+2), then place an oak tree at
+        // (12, -53, 10) whose radius-2 leaves occupy (10, -51, 10) directly above the falling middle segment.
+        h.tick()
+        let drip_oak = h.console(String("place feature minecraft:oak 12 -53 10"))
+        check(drip_oak.contains("Placed "), "oak placement above falling dripstone failed: {drip_oak}")
+        let leaf_above = h.console(String("execute if block 10 -51 10 minecraft:oak_leaves"))
+        if leaf_above.contains("Test passed") {
+            let mid_after = h.console(String("execute if block 10 -52 10 minecraft:pointed_dripstone[thickness=middle]"))
+            check(mid_after.contains("Test passed"), "falling dripstone must stay thickness=middle during update_edges: {mid_after}")
+            drip_checked = true
+            break
+        }
+        // Drain the pending T+2 fall tick on (10, -52, 10) before retrying so it cannot fire on the next attempt.
+        _ = h.console(String("fill 6 -60 6 18 -42 18 minecraft:air"))
+        h.tick()
+        h.tick()
+    }
+    check(drip_checked, "oak leaves must occupy (10, -51, 10) above falling dripstone within 20 attempts")
     _ = h.console(String("fill 6 -60 6 18 -42 18 minecraft:air"))
     _ = h.console(String("kill @e[type=!minecraft:player]"))
     println("ok live_region_block_ticks")

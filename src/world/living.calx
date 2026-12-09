@@ -310,6 +310,10 @@ pub enum Shown {
     /// The players riding it it let go, `ejectPassengers`, put where they get off before what it
     /// shows next, as each player's `removeVehicle` tells them at once (CAL-1191).
     PlayersOff
+    /// One player riding it (by entity ID) it let go during `Entity.setRemoved`, so each rider's
+    /// `removePassenger` sync/sound, `ENTITY_DISMOUNT`, `ClientboundSetPassengers`, and
+    /// `ClientboundPlayerPosition` interleave in exact passenger-list order (CAL-1481).
+    PlayerOff(i32)
     /// Its way through a nether portal, which its level takes it on (D578).
     Travel(Travel)
     /// An end gateway it went into, at its place, whose cooldown its level begins, its block
@@ -376,9 +380,9 @@ pub enum Shown {
     /// looked at, as it tells the debug view `pois`, `updatePoi`, which its level sends with the
     /// point as it is then (CAL-604).
     PoiTold(BlockPos)
-    /// An ender dragon's strikes on the players its wings and head reach in its tick, in turn,
-    /// which its level deals, `knockBack` and `hurt` (D615).
-    Beaten(List<Beat>)
+    /// An ender dragon's strikes on the entities its wings and head/neck reach in its tick, in
+    /// turn, queried live per box by its level, `knockBack` and `hurt` (D615, CAL-1471).
+    Beaten(List<DragonStrike>)
     /// An ender dragon's breath, the cloud it leaves at its place, owned by the dragon of its
     /// UUID, which its level makes and the dragon keeps, `DragonSittingFlamingPhase` (D617); and
     /// that cloud, by entity ID, gone as its breath ends, `end`.
@@ -686,6 +690,9 @@ pub enum Shown {
     Mount(i32)
     /// A mob getting off the entity it rides, `stopRiding` (CAL-200).
     Dismount(i32)
+    /// A mob getting off the entity it rides without overwriting its already-teleported position
+    /// in `seat_off` (CAL-1498).
+    DismountInPlace(i32)
     /// What boarded the entity given, as a boat or a minecart took it in, where that was then:
     /// `startRiding`'s `sendEventAndTriggers`, its `ENTITY_MOUNT` there and each player riding that
     /// entity, all the way up, given `started_riding`, which its level does (CAL-1106).
@@ -860,6 +867,12 @@ pub struct Blast {
     pub name: Tag? = none
     /// Whether it was in water, `isInWater` (CAL-1016).
     pub wet: bool = false
+    /// Source entity UUID snapshotted when the blast was queued, so `GameEvent.EXPLODE` still
+    /// carries the source entity's UUID if it was removed before the blast runs (CAL-1481).
+    pub source_uuid: (i64, i64)? = none
+    /// Igniter entity ID for `MinecartTNT` (`ignitionSource.getEntity()`), preserved across
+    /// non-living projectiles and igniters removed before detonation (CAL-1496).
+    pub cause_id: i32 = -1
 }
 
 // A spider's flags, `Spider.DATA_FLAGS_ID`, the first of a monster's own values (CAL-159).
@@ -1199,6 +1212,15 @@ pub fn aim_of(b: Body) -> Aim {
     return Aim { eyes: (b.x, b.y + f64(b.eyes), b.z), look: view_vector(b.x_rot, b.y_rot), feet: (b.x, b.y, b.z) }
 }
 
+/// One box of an ender dragon's strikes in its tick (`wing1`, `wing2`, `head`, `neck`), queried
+/// live by its level so each box sees entities after earlier strikes and interleaves mobs, armor
+/// stands and players in chunk-section order (CAL-1471).
+pub struct DragonStrike {
+    pub area: Aabb
+    pub from: (f64, f64)?
+    pub sitting: bool
+}
+
 /// An ender dragon's strike on a player in its tick (D615), or on a mob or an armor stand of its
 /// level, `living` (D677): what it struck, by entity ID; where one of its wings knocked them back,
 /// `knockBack`, the middle of its body across, which pushes them away from it, else none, its
@@ -1338,6 +1360,9 @@ pub struct Death {
     /// experience at all, `shouldDropExperience`; and who hurt it last, `getLastHurtByMob`: what a
     /// catalyst that hears its death reads of it (CAL-275).
     pub reward_drawn: bool = false
+    /// Whether `reward` was drawn solely for a nearby sculk catalyst (`CatalystListener`) and
+    /// must not drop as XP orbs if no catalyst claims it (CAL-1479).
+    pub catalyst_only: bool = false
     pub experience_drops: bool = false
     pub last_hurt_by: (i64, i64)? = none
     /// Whether it drops a nether star, a wither (CAL-401).
@@ -1635,6 +1660,11 @@ pub struct Hurt {
     /// `Squid.hurtServer` (and `GlowSquid.hurtServer`) does when `getLastHurtByMob() == null`
     /// (CAL-1462).
     pub returned_false: bool = false
+    /// Whether `LivingEntity.hurtServer` reached its end (triggering `PLAYER_HURT_ENTITY`), as
+    /// distinct from `hurt` which subclass overrides (`Creaking` heart-bound, block-carrying
+    /// `SulfurCube`, `EnderDragon` on cooldown, `Ghast` reflected fireball) can return `true`
+    /// without `LivingEntity.hurtServer` completing (CAL-1496).
+    pub living_hurt: bool = false
 }
 
 impl LivingFacts {
@@ -1945,8 +1975,14 @@ pub struct Living {
     pub last_damage_stamp: i64 = 0
     pub hurt_by_player: (i64, i64)? = none
     pub hurt_by_player_memory: i32 = 0
+    /// Whether `hurt_by_player` currently resolves to an online (non-removed) player in any
+    /// dimension, `EntityReference.getPlayer` (CAL-1468).
+    pub hurt_by_player_live: bool = true
     pub hurt_by_mob: (i64, i64)? = none
     pub hurt_by_mob_stamp: i32 = 0
+    /// Whether `hurt_by_mob` currently resolves to a non-removed living entity in any loaded
+    /// dimension, `EntityReference.getLivingEntity` (CAL-1468).
+    pub hurt_by_mob_live: bool = true
     /// Whether that living entity, where its level found it among its mobs and armor stands before
     /// its tick, not gone, is alive, `getLastHurtByMob` (D676); none where it wasn't found there.
     pub hurt_by_found: bool? = none
@@ -2575,6 +2611,7 @@ impl Living {
             out.hurt_sound = true
         }
         out.hurt = true
+        out.living_hurt = true
         self.last_damage = some(d)
         self.last_damage_tags = types.tags_of(d.kind)
         self.last_damage_stamp = now
@@ -2923,25 +2960,39 @@ impl Living {
         self.absorption = if amount < 0.0f32 { 0.0f32 } else { amount.min(most) }
     }
 
+    /// Whether `getLastHurtByMob()` currently resolves to a live (non-removed) living entity
+    /// (`EntityReference.getLivingEntity`, CAL-1468).
+    pub fn has_hurt_by_mob(self) -> bool {
+        return self.hurt_by_mob != none and self.hurt_by_mob_live
+    }
+
     /// What it blames for the damage `d`, as `hurt` does and `Creaking.blameSourceForDamage` asks
     /// (CAL-412): `resolveMobResponsibleForDamage`, what caused it, where that's living, a player
     /// or a mob, kept, `setLastHurtByMob`, unless its type's `#no_anger`, or a wind charge's where
-    /// its kind isn't angered by those (D676); then `resolvePlayerResponsibleForDamage`, the
-    /// player who caused it, or the owner of a tame wolf that did, `tamed_by` (CAL-201), kept for
-    /// 100 ticks, and whether there's one.
+    /// its kind isn't angered by those (D676); then `resolvePlayerResponsibleForDamage`, updating
+    /// `hurt_by_player` when `d` is from a player or tamed wolf (`tamed_by`, CAL-201) and
+    /// resolving `EntityReference.getPlayer(this.lastHurtByPlayer, this.level())` (CAL-1468).
     pub fn blame(mut self, lf: LivingFacts, types: DamageTypes, d: Damage) -> bool {
         if self.angered_by(lf, types, d) {
             if let who = d.player ?? d.mob {
                 self.hurt_by_mob = some(who)
                 self.hurt_by_mob_stamp = self.body.tick_count
+                self.hurt_by_mob_live = true
             }
         }
-        if let who = d.player ?? d.tamed_by {
+        if let who = d.player {
             self.hurt_by_player = some(who)
             self.hurt_by_player_memory = 100
+            self.hurt_by_player_live = true
             return true
         }
-        return false
+        if let who = d.tamed_by {
+            self.hurt_by_player = some(who)
+            self.hurt_by_player_memory = 100
+            self.hurt_by_player_live = d.tamed_by_live
+            return d.tamed_by_live
+        }
+        return self.hurt_by_player != none and self.hurt_by_player_live
     }
 
     /// `knockback(power, xd, zd)` (D416): its motion pushed `power` away from the way `xd`, `zd`
@@ -3384,6 +3435,7 @@ impl Living {
             self.hurt_by_player_memory -= 1
         } else {
             self.hurt_by_player = none
+            self.hurt_by_player_live = false
         }
         if let who = self.hurt_by_mob {
             var alive = self.hurt_by_found
@@ -3397,8 +3449,15 @@ impl Living {
                 if not is or self.body.tick_count - self.hurt_by_mob_stamp > 100 {
                     self.hurt_by_mob = none
                     self.hurt_by_mob_stamp = self.body.tick_count
+                    self.hurt_by_mob_live = false
+                } else {
+                    self.hurt_by_mob_live = true
                 }
+            } else {
+                self.hurt_by_mob_live = false
             }
+        } else {
+            self.hurt_by_mob_live = false
         }
         self.hurt_by_found = none
     }
@@ -3845,14 +3904,21 @@ impl Living {
     /// it let go where it's dying; whether it isn't, so may think.
     pub fn ai_start(mut self) -> bool {
         let dying = not (self.health() > 0.0f32)
-        return self.ai_start_as(dying)
+        return self.ai_start_as(dying, true)
     }
 
-    /// `ai_start` for an entity whose `isImmobile` is `immobile`: all it's told let go there, and
-    /// whether it may think.
-    pub fn ai_start_as(mut self, immobile: bool) -> bool {
+    /// `ai_start` for an entity whose `isImmobile` is `immobile` and `canSimulateMovement` is
+    /// `can_simulate`: when `not can_simulate` (e.g. a player-steered living mount, alive or
+    /// dying, `LivingEntity.aiStep`, CAL-179, CAL-1497), scales motion by 0.98 before clamping
+    /// components below 0.003; all input let go where `immobile`, and whether it may think.
+    pub fn ai_start_as(mut self, immobile: bool, can_simulate: bool) -> bool {
         if self.no_jump_delay > 0 {
             self.no_jump_delay -= 1
+        }
+        if not can_simulate and not self.body.still {
+            self.body.vx = self.body.vx * 0.98
+            self.body.vy = self.body.vy * 0.98
+            self.body.vz = self.body.vz * 0.98
         }
         if self.body.vx.abs() < 0.003 {
             self.body.vx = 0.0
@@ -4713,7 +4779,7 @@ impl Living {
                 self.post_now(blocks, String("minecraft:bounce"), none, sounds.len())
             }
         }
-        if self.body.vehicle == none and (not self.body.player or not (self.flying or (self.body.on_ground and self.body.shift))) {
+        if (self.emits_sounds or self.emits_events) and self.body.vehicle == none and (not self.body.player or not (self.flying or (self.body.on_ground and self.body.shift))) {
             self.emit(lf, f, t, blocks, went, mut sounds)
         }
         // A player who flies or glides isn't slowed by what they're on, `Player.getBlockSpeedFactor`
@@ -4740,8 +4806,19 @@ impl Living {
             self.update_fluids(f, t, blocks, fast_lava, mut sounds)
         }
         if self.body.on_ground and self.body.fall > 0.0 {
-            // `onChangedBlock` as it lands, which a mob's next coming to tick runs (CAL-218).
+            // `onChangedBlock` as it lands, `LivingEntity.checkFallDamage`, before landing dust,
+            // `fallOn`, and `HIT_GROUND` (CAL-218, CAL-1469).
             self.landed = true
+            var worn = false
+            for s in self.equipment {
+                if s != none {
+                    worn = true
+                    break
+                }
+            }
+            if worn {
+                self.show(Shown.ChangedBlock, sounds.len())
+            }
             self.throw_dust(lf, f, went, sounds.len())
         }
         if let fell = self.body.fall_check(went.my) {
@@ -6730,7 +6807,7 @@ fn teleport_fits<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, avo
     }
     let half = f64(width / 2.0f32)
     let b = Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + f64(height), max_z: z + half }
-    let mover = Mover { y: y, fall: 0.0 }
+    let mover = Mover.empty()
     if not m.colliders(f, blocks, b, mover).is_empty() or any_liquid(f, blocks, b) {
         return none
     }
@@ -6974,6 +7051,12 @@ pub interface Warding {
     /// reach of x, z, asked for where it's raised, as `post_chunk_reads` asks (CAL-542, CAL-1360);
     /// whether they were, so its post asks nothing more. None where the level has no chunk cache.
     fn post_chunks_now(self, event: String, x: f64, z: f64) -> bool {
+        return false
+    }
+    /// Whether a sculk catalyst within 8 blocks of `x, y, z` will hear `ENTITY_DIE` before
+    /// `dropAllDeathLoot` (CAL-1479).
+    fn catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        _ = x + y + z
         return false
     }
     /// The place a body `width` by `height` teleports to about x, y, z, within the border

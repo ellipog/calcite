@@ -1,0 +1,714 @@
+/// Unit tests for CAL-1477 (Round 36 normal-play fixes across movement #1-#4 and
+/// vehicles-leads #1-#4):
+/// 1. Non-first player passenger mob effect sync (`movement` #1, `D2236` regression):
+///    `Entities.refresh_player_rider` keeps `player_rider` and `portal_delay` seat-0-only while
+///    separately tracking whether ANY seat has a player rider and passing that to
+///    `t.living.ridden_by_player(...)`, so seat-1 players still receive mob effect updates/removals.
+/// 2. `handlePlayerPositionChange` `movedUpwards` fall-distance reset (`movement` #2):
+///    `Network.position_change` passes `ty - ly > 0.0` (`targetY - lastGoodY`) to `player_moved`
+///    instead of `y - fy > 0.0` (`targetY - startY`).
+/// 3. Live dynamic shapes in `world.dismount` and `Boat.ground_friction` (`movement` #3 &
+///    `vehicles-leads` #3): open Shulker Box lids and `moving_piston` pieces in `shape_top_at`,
+///    `shape_bottom_at`, `animal_dismount`, `cart_dismount`, `cart_top_pose`, `boat_dismount`,
+///    `stand_up_position`, and `Boat.ground_friction` (`boxes_at`).
+/// 4. `Living.move_self` `MovementEmission.NONE` gate (`movement` #4): piston-pushed Shulkers do
+///    not enter `Living.emit`, accumulate `move_dist`, or emit `minecraft:step` game events.
+/// 5. Lava-destroyed / water-or-lava-exploding minecart removal ordering (`vehicles-leads` #1):
+///    `Entities.cart_ticked` puts back the cart without calling `give_back_cart` -> `self.remove`
+///    prematurely, so `ENTITY_DAMAGE`, chest spills, rider dismounts, and `Shown.Blew` happen
+///    before `ClientboundRemoveEntities`, and `entity.generic.burn` plays after.
+/// 6. Dying/void-removed ridden mount or riding mob ordering (`vehicles-leads` #2, `D2236`
+///    ordering interaction): `Entities.tick_mob_rest` + `Server.tick_one` drain Happy Ghast/Cushion
+///    `said`/`synced`, mob `dismounts`, and `players_off` (with snapshotted vehicle effect IDs)
+///    before `item_gone` emits `ClientboundRemoveEntities` and deletes `es.trackers[id]`.
+/// 7. Unsynced `Minecart.tnt_explodes` on spawn/place/dispense, off-tick hits, and piston pushes
+///    (`vehicles-leads` #4): fresh TNT minecarts in `tnt_explodes=false` worlds respect the rule
+///    before their first tick, and toggling the rule takes effect immediately on off-tick hits.
+module test.cal_1477
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundDebugSubscriptionRequest, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import registry.builtin.{builtin_entries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_top_pose, stand_up_position}
+import world.effects.{ActiveEffect, REGENERATION}
+import world.entities.{Entities}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, RiderTold}
+import world.mob.{CAMEL, Mob, PIG, ZOMBIE}
+import world.movement.{MovementStates, Mover}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts, NORTH}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    seat1_player_mob_effect_sync_and_portal_delay()
+    moved_upwards_uses_last_good_y(v, rsa)
+    live_dynamic_shapes_dismount_and_boat_friction(v)
+    piston_pushed_shulker_no_step_event(v, rsa)
+    lava_destroyed_and_wet_exploding_minecart_order(v, rsa)
+    dying_ridden_mount_and_riding_mob_order(v, rsa)
+    tnt_minecart_tnt_explodes_sync(v, rsa)
+    println("ok")
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn count_heard(heard: List<String>, name: str) -> usize {
+    var n = 0usize
+    for s in heard {
+        if s == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn parse_int_data(out: String) -> i32 {
+    let colon = out.find(": ") ?? panic("no ': ' in data output: {out}")
+    var tail = out[colon + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_double_data(out: String) -> f64 {
+    let colon = out.find(": ") ?? panic("no ': ' in data output: {out}")
+    var tail = out[colon + 2..out.len()].trim()
+    if tail.ends_with("d") or tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn send_move(rig: mut Rig, c: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+fn subscribe_game_events(rig: mut Rig, c: usize) {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "game_events" {
+            rig.send(c, packet(ServerboundDebugSubscriptionRequest { subscriptions: [i32.wrap(i)] }, State.Play))
+            return
+        }
+    }
+    panic("no game_events debug subscription")
+}
+
+// Fix 1 (movement #1): Non-first player passenger still receives mob effect updates/removals
+// (`player_ridden == true`) while `player_rider` and `portal_delay` stay seat-0-only.
+fn seat1_player_mob_effect_sync_and_portal_delay() {
+    var blocks = Registry.new(Identifier { namespace: "minecraft", path: String("block") }, false)
+    for e in builtin_entries(4) {
+        blocks.add(Identifier { namespace: "minecraft", path: e.copy() }, none)
+    }
+    var fluids = Registry.new(Identifier { namespace: "minecraft", path: String("fluid") }, false)
+    for e in builtin_entries(2) {
+        fluids.add(Identifier { namespace: "minecraft", path: e.copy() }, none)
+    }
+    let f = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    es.add_mob(Mob.made(lf, mf, CAMEL, 1, 10, 100, 0.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 2, 11, 101, 0.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, PIG, 3, 12, 102, 0.5, 64.0, 0.5))
+    _ = es.start_riding(11, 10, true)
+    assert(es.seat_player(20, (1, 2), 10, false), "player should seat on camel")
+    assert(es.mob(10).living.portal_delay == PLAYER_PORTAL_DELAY, "seat-0 player sets portal_delay=10")
+
+    // Reorder seats to [Zombie(11), Player(20)] and refresh via Pig(12) mount/dismount:
+    if let lent = es.lend_mob(10) {
+        var cm = lent
+        cm.living.body.passengers = [11, 20]
+        es.give_back_mob(cm)
+    }
+    _ = es.start_riding(12, 10, true)
+    es.stop_riding(12)
+    let seat1 = es.mob(10)
+    assert(seat1.living.body.passengers == [11, 20], "seats should be [Zombie, Player]")
+    assert(seat1.player_rider == none, "non-player in seat 0 must clear player_rider")
+    assert(seat1.living.portal_delay == PORTAL_DELAY, "non-player in seat 0 must keep portal_delay=300")
+
+    // Adding and removing a mob effect on the mount must still queue RiderTold for seat-1 player:
+    var sounds = List<EntitySound>()
+    if let lent = es.lend_mob(10) {
+        var cm = lent
+        _ = cm.living.add_effect(lf, ActiveEffect.new(REGENERATION, 200, 0), mut sounds)
+        _ = cm.living.remove_effect(lf, REGENERATION)
+        es.give_back_mob(cm)
+    }
+    let told = es.take_rider_told(10)
+    assert(told.len() == 2, "seat-1 player must receive Shown and Gone effect syncs, got {told.len()}")
+    let got_shown = match told[0] {
+        RiderTold.Shown(_) => true,
+        _ => false,
+    }
+    let got_gone = match told[1] {
+        RiderTold.Gone(id) => id == REGENERATION,
+        _ => false,
+    }
+    assert(got_shown and got_gone, "expected RiderTold.Shown then RiderTold.Gone(REGENERATION)")
+
+    // Once the seat-1 player unseats, `player_ridden` clears and no further effects are queued:
+    es.unseat_player(20)
+    if let lent = es.lend_mob(10) {
+        var cm = lent
+        _ = cm.living.add_effect(lf, ActiveEffect.new(REGENERATION, 200, 0), mut sounds)
+        es.give_back_mob(cm)
+    }
+    assert(es.take_rider_told(10).is_empty(), "after last player unseats, no RiderTold should be queued")
+    println("ok 1 seat-1 player mob effect sync and portal_delay")
+}
+
+// Fix 2 (movement #2): `handlePlayerPositionChange` `movedUpwards` uses `targetY - lastGoodY`,
+// not `targetY - startY`.
+fn moved_upwards_uses_last_good_y(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1477-movedup"), String("Faller"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival Faller"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -45 10 minecraft:air"))
+
+    // Case A (downward piston push with targetY > startY and targetY <= lastGoodY):
+    // Accumulate fall distance to lastGoodY = -56.0 (in air), then place a downward piston so
+    // on the push tick ServerLevel.tick() pushes player down to startY = -56.51 (lastGoodY stays
+    // -56.0) right before ServerConnectionListener processes our queued move to targetY = -56.45:
+    // targetY > startY, yet targetY <= lastGoodY, so fall_distance must NOT reset!
+    rig.console(String("gamerule player_movement_check false"))
+    rig.console(String("tp Faller 2.5 -52.0 2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+    // Move down in air to accumulate fall distance = 4.0 at lastGoodY = -56.0.
+    send_move(mut rig, c, 2.5, -56.0, 2.5, 0u8)
+    let fall_before = parse_double_data(answer(mut rig, String("data get entity Faller fall_distance")))
+    assert(fall_before > 3.5, "Case A: expected fall_distance > 3.5 before piston push, got {fall_before}")
+
+    // Piston at (2, -53, 2) pushing stone from (2, -54, 2) into (2, -55, 2) pushes player down
+    // during tick 1's ServerLevel.tick() (progress 0.0 -> 0.5, moving player from -56.0 to ~-56.51).
+    rig.console(String("setblock 2 -53 2 minecraft:piston[facing=down]"))
+    rig.console(String("setblock 2 -54 2 minecraft:stone"))
+    rig.console(String("setblock 2 -52 2 minecraft:redstone_block"))
+    // Queue move BEFORE rig.tick() so it processes in the SAME tick after ServerLevel.tick()
+    // pushed the player to startY ~= -56.51 while lastGoodY is still -56.0!
+    // targetY = -56.45 > startY (-56.51), but targetY <= lastGoodY (-56.0) -> must NOT reset fall!
+    rig.send(c, packet(ServerboundMovePlayerPos { x: 2.5, y: -56.45, z: 2.5, flags: 0u8 }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let y_after_a = parse_double_data(answer(mut rig, String("data get entity Faller Pos[1]")))
+    let fall_after_a = parse_double_data(answer(mut rig, String("data get entity Faller fall_distance")))
+    assert((y_after_a - (-56.45)).abs() < 0.01, "Case A: move to -56.45 should be accepted, got y={y_after_a}")
+    assert(fall_after_a > 3.5, "Case A: targetY > startY with targetY <= lastGoodY must NOT reset fall_distance, got {fall_after_a}")
+
+    // Case B (upward piston push with targetY <= startY and targetY > lastGoodY):
+    // Fall to lastGoodY = -58.0, then upward piston at (6, -60, 2) pushing stone from (6, -59, 2)
+    // into (6, -58, 2) pushes player up during ServerLevel.tick() to startY ~= -57.49 while
+    // lastGoodY is still -58.0. Queued move to targetY = -57.49 has targetY <= startY, yet
+    // targetY > lastGoodY (-58.0), so fall_distance MUST reset to 0!
+    rig.console(String("fill 1 -60 1 8 -50 4 minecraft:air"))
+    rig.console(String("tp Faller 6.5 -52.0 2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+    send_move(mut rig, c, 6.5, -58.0, 2.5, 0u8)
+    let fall_before_b = parse_double_data(answer(mut rig, String("data get entity Faller fall_distance")))
+    assert(fall_before_b > 5.5, "Case B: expected fall_distance > 5.5 before upward push, got {fall_before_b}")
+
+    rig.console(String("setblock 6 -60 2 minecraft:piston[facing=up]"))
+    rig.console(String("setblock 6 -59 2 minecraft:stone"))
+    rig.console(String("setblock 5 -60 2 minecraft:redstone_block"))
+    // Queue move BEFORE rig.tick() so it processes right after ServerLevel.tick() pushes player
+    // up to startY ~= -57.49 while lastGoodY is still -58.0:
+    rig.send(c, packet(ServerboundMovePlayerPos { x: 6.5, y: -57.49, z: 2.5, flags: 0u8 }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let y_after_b = parse_double_data(answer(mut rig, String("data get entity Faller Pos[1]")))
+    let fall_after_b = parse_double_data(answer(mut rig, String("data get entity Faller fall_distance")))
+    assert((y_after_b - (-57.49)).abs() < 0.01, "Case B: move to -57.49 should be accepted, got y={y_after_b}")
+    assert(fall_after_b == 0.0, "Case B: targetY <= startY with targetY > lastGoodY MUST reset fall_distance to 0, got {fall_after_b}")
+
+    stopped(mut rig)
+    println("ok 2 position_change movedUpwards uses lastGoodY")
+}
+
+struct MockShapeBlocks {
+    state_map: Map<(i32, i32, i32), u32>
+    shulker_prog: Map<(i32, i32, i32), f32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+}
+
+impl CollisionBlocks for MockShapeBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return self.state_map.get((x, y, z))
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.shulker_prog.get((x, y, z)) ?? 0.0f32
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+impl Rain for MockShapeBlocks {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for MockShapeBlocks {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return false
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Fix 3 (movement #3 & vehicles-leads #3): Live dynamic shapes (open Shulker Box lids and
+// `moving_piston`) in `world.dismount` and `Boat.ground_friction` (`boxes_at`).
+fn live_dynamic_shapes_dismount_and_boat_friction(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let ms = MovementStates.new(f)
+    let shulker_block = f.named_block(String("shulker_box"))!
+    let shulker_up = f.default_state(shulker_block)
+    let shulker_down = f.with_name(shulker_up, String("facing"), String("down"))!
+    let mp = f.default_state(f.named_block(String("moving_piston"))!)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let bed = f.default_state(f.named_block(String("red_bed"))!)
+    let border = (-1000.0, -1000.0, 1000.0, 1000.0)
+    let heights: List<f32> = [1.8f32, 1.5f32, 0.6f32]
+
+    // 3a. `shape_bottom_at` for open DOWN shulker box (`min_y = -0.5`) and `moving_piston`.
+    var sm = Map<(i32, i32, i32), u32>()
+    sm.insert((0, 12, 0), shulker_down)
+    sm.insert((1, 12, 0), mp)
+    var sp = Map<(i32, i32, i32), f32>()
+    sp.insert((0, 12, 0), 1.0f32)
+    var mv = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    mv.insert((1, 12, 0), [(stone, 0.0, -0.5, 0.0)])
+    let mb1 = MockShapeBlocks { state_map: sm, shulker_prog: sp, moving: mv }
+    let sdown_bot = ms.shape_bottom_at(f, mb1, shulker_down, 0, 12, 0)!
+    assert((sdown_bot - (-0.5)).abs() < 1.0e-6, "open DOWN shulker_box shape_bottom_at must be -0.5, got {sdown_bot}")
+    let mp_bot = ms.shape_bottom_at(f, mb1, mp, 1, 12, 0)!
+    assert((mp_bot - (-0.5)).abs() < 1.0e-6, "moving_piston(stone, dy=-0.5) shape_bottom_at must be -0.5, got {mp_bot}")
+    // `cart_top_pose` under open DOWN shulker box at y=12 (live bottom=11.5 vs static 12.0) from top=10.6:
+    // covered = ceil(0.6 + 1.5) = 3 reaches y=12; live ceiling 11.5 rejects standing & crouch and picks swim (2)!
+    let pose_shulker = cart_top_pose(f, ms, mb1, 0.5, 0.5, 10.6, heights)
+    assert(pose_shulker == some(2usize), "cart_top_pose under open DOWN shulker must pick swim (2), got {pose_shulker}")
+    // `cart_top_pose` under moving_piston(stone, dy=-0.5) at y=12 (live bottom=11.5 vs static none) from top=10.6:
+    // static none would allow standing (0), live ceiling 11.5 rejects standing & crouch and picks swim (2)!
+    let pose_mp = cart_top_pose(f, ms, mb1, 1.5, 0.5, 10.6, heights)
+    assert(pose_mp == some(2usize), "cart_top_pose under moving_piston ceiling must pick swim (2), got {pose_mp}")
+
+    // 3b. Open UP shulker box at (1, 9, 0) (`max_y = 1.5` -> block (1, 10, 0) has floor = 0.5):
+    // Animal, Minecart, Boat, and Bed dismount at (0, 10, 0) must land at y = 10.5 on the open lid!
+    var sm2 = Map<(i32, i32, i32), u32>()
+    sm2.insert((1, 9, 0), shulker_up)
+    // Surround all other offsets with solid walls so only (1, 10, 0) is open:
+    for dx in -2..3 {
+        for dz in -2..3 {
+            if dx == 0 and dz == 0 {
+                continue
+            }
+            if dx == 1 and dz == 0 {
+                continue
+            }
+            sm2.insert((dx, 10, dz), stone)
+            sm2.insert((dx, 11, dz), stone)
+        }
+    }
+    var sp2 = Map<(i32, i32, i32), f32>()
+    sp2.insert((1, 9, 0), 1.0f32)
+    let mb2 = MockShapeBlocks { state_map: sm2.copy(), shulker_prog: sp2.copy(), moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>() }
+    let an_spot = animal_dismount(f, ms, mb2, border, 0.5, 10.0, 0.5, 180.0f32, 0.6f32, heights, Mover.empty())
+    if let ((ax, ay, az), apose) = an_spot {
+        assert((ax - 1.5).abs() < 1.0e-5 and (ay - 10.5).abs() < 1.0e-5 and (az - 0.5).abs() < 1.0e-5 and apose == 0, "animal_dismount expected (1.5, 10.5, 0.5, 0), got ({ax}, {ay}, {az}, {apose})")
+    } else {
+        panic("animal_dismount must succeed on open UP shulker box lid at y=10.5")
+    }
+    let cart_spot = cart_dismount(f, ms, mb2, border, 0.5, 10.0, 0.5, NORTH, 0.6f32, heights, Mover.empty())
+    if let ((cx, cy, cz), cpose) = cart_spot {
+        assert((cx - 1.5).abs() < 1.0e-5 and (cy - 10.5).abs() < 1.0e-5 and (cz - 0.5).abs() < 1.0e-5 and cpose == 0, "cart_dismount expected (1.5, 10.5, 0.5, 0), got ({cx}, {cy}, {cz}, {cpose})")
+    } else {
+        panic("cart_dismount must succeed on open UP shulker box lid at y=10.5")
+    }
+    let boat_spot = boat_dismount(f, ms, mb2, border, 0.25, 0.5, 10.5625, 1.375f32, -90.0f32, 0.6f32, heights, Mover.empty())
+    if let ((bx, by, bz), bpose) = boat_spot {
+        assert(bx > 1.0 and bx < 2.0 and (by - 10.5).abs() < 1.0e-5 and (bz - 0.5).abs() < 1.0e-5 and bpose == 0, "boat_dismount expected on open shulker y=10.5, got ({bx}, {by}, {bz}, {bpose})")
+    } else {
+        panic("boat_dismount must succeed on open UP shulker box lid at y=10.5")
+    }
+    var sm_bed = sm2.copy()
+    sm_bed.insert((0, 10, 0), bed)
+    let mb_bed = MockShapeBlocks { state_map: sm_bed, shulker_prog: sp2, moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>() }
+    let bed_spot = stand_up_position(f, ms, mb_bed, border, 0, 10, 0, NORTH, 180.0f32, 0.6f32, 1.8f32, true)
+    if let (ux, uy, uz) = bed_spot {
+        assert((ux - 1.5).abs() < 1.0e-5 and (uy - 10.5).abs() < 1.0e-5 and (uz - 0.5).abs() < 1.0e-5, "bed stand_up_position expected (1.5, 10.5, 0.5), got ({ux}, {uy}, {uz})")
+    } else {
+        panic("bed stand_up_position must succeed on open UP shulker box lid at y=10.5")
+    }
+
+    // 3c. `moving_piston` floor in `animal_dismount` & `Boat.ground_friction` (`boxes_at`):
+    var sm3 = Map<(i32, i32, i32), u32>()
+    sm3.insert((1, 9, 0), mp)
+    for dx in -2..3 {
+        for dz in -2..3 {
+            if (dx == 0 and dz == 0) or (dx == 1 and dz == 0) {
+                continue
+            }
+            sm3.insert((dx, 10, dz), stone)
+            sm3.insert((dx, 11, dz), stone)
+        }
+    }
+    var mv3 = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    mv3.insert((1, 9, 0), [(stone, 0.0, 0.5, 0.0)])
+    let mb3 = MockShapeBlocks { state_map: sm3, shulker_prog: Map<(i32, i32, i32), f32>(), moving: mv3 }
+    let an_mp = animal_dismount(f, ms, mb3, border, 0.5, 10.0, 0.5, 180.0f32, 0.6f32, heights, Mover.empty())
+    if let ((ax, ay, az), _) = an_mp {
+        assert((ax - 1.5).abs() < 1.0e-5 and (ay - 10.5).abs() < 1.0e-5 and (az - 0.5).abs() < 1.0e-5, "animal_dismount on moving_piston expected (1.5, 10.5, 0.5), got ({ax}, {ay}, {az})")
+    } else {
+        panic("animal_dismount must succeed on moving_piston floor at y=10.5")
+    }
+    // Boat resting on `moving_piston` at (0, 9, 0) with stone moving at dy = 0.0 (top = 10.0):
+    var sm_boat = Map<(i32, i32, i32), u32>()
+    sm_boat.insert((0, 9, 0), mp)
+    var mv_boat = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    mv_boat.insert((0, 9, 0), [(stone, 0.0, 0.0, 0.0)])
+    let mb_boat = MockShapeBlocks { state_map: sm_boat, shulker_prog: Map<(i32, i32, i32), f32>(), moving: mv_boat }
+    let mp_boxes = ms.boxes_at(f, mb_boat, mp, 0, 9, 0, Mover.empty())
+    assert(mp_boxes.len() == 1 and (mp_boxes[0].max_y - 1.0).abs() < 1.0e-6, "boxes_at on moving_piston(stone) must return live box")
+    let lf = LivingFacts.new(f)
+    let bf = BodyFacts.new(f)
+    var boat = Boat.placed(1, 7i64, 0.5, 10.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    boat.body.vx = 1.0
+    var b_sounds = List<EntitySound>()
+    _ = boat.tick_status(f, ms, mb_boat)
+    boat.tick_rest(f, ms, bf, lf.damage, mb_boat, true, none, mut b_sounds)
+    // ON_LAND friction on moving_piston is 0.6 (vs IN_AIR drag 0.9):
+    assert((boat.body.vx - 0.6).abs() < 1.0e-5, "Boat resting on moving_piston must have ON_LAND friction 0.6 (not IN_AIR 0.9), got vx={boat.body.vx}")
+    println("ok 3 live dynamic shapes in dismount and Boat.ground_friction")
+}
+
+// Fix 4 (movement #4): Piston-pushed Shulker must NOT enter `Living.emit`, accumulate
+// `move_dist`, or emit `minecraft:step` game events.
+fn piston_pushed_shulker_no_step_event(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1477-shulkerstep"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("fill -4 -61 -4 12 -61 12 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 12 -54 12 minecraft:air"))
+    rig.console(String("tp Watcher 4.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Summon a Shulker at (2, -60, 0) and push it horizontally 3 times (3.0 blocks > 1/0.6 = 1.67)
+    // with a Sculk Sensor nearby (at (4, -60, 3)):
+    rig.console(String("summon minecraft:shulker 2.5 -60 0.5 \{NoAI:1b,Tags:[\"c1477_sh\"]\}"))
+    rig.console(String("setblock 4 -60 3 minecraft:sculk_sensor"))
+    rig.tick()
+    // Push 1: piston at (1, -60, 0) -> pushes Shulker to x=3:
+    rig.console(String("setblock 1 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 0 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    // Wait for sculk sensor cooldown (~45 ticks) before pushing again, then test final push where
+    // cumulative distance > 1.67 blocks (would trigger `minecraft:step` frequency 1 without fix!):
+    rig.console(String("fill 0 -60 0 2 -60 0 minecraft:air"))
+    // Re-place fresh sculk sensor right before Push 2 & Push 3 (at x=3 -> x=4 -> x=5):
+    rig.console(String("setblock 4 -60 3 minecraft:air"))
+    rig.console(String("setblock 2 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 1 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    rig.console(String("fill 1 -60 0 3 -60 0 minecraft:air"))
+    // Place sensor after Push 2, and subscribe to game_events, then do Push 3 (distance would
+    // cross next_step = 1 -> 2, emitting `minecraft:step` without the fix!):
+    rig.console(String("setblock 3 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 4 -60 3 minecraft:sculk_sensor"))
+    rig.tick()
+    rig.console(String("setblock 2 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    // Note: piston extend itself emits `block_activate` (frequency 11), NOT `step` (frequency 1).
+    // Check directly that the Shulker moved to x=5 and did NOT emit `step` (frequency != 1):
+    let sh_x = parse_double_data(answer(mut rig, String("data get entity @e[tag=c1477_sh,limit=1] Pos[0]")))
+    assert(sh_x > 4.5, "Shulker should have been pushed to x>=5, got {sh_x}")
+    let freq = parse_int_data(answer(mut rig, String("data get block 4 -60 3 last_vibration_frequency")))
+    assert(freq != 1, "piston-pushed Shulker must not emit minecraft:step (freq 1), got freq={freq}")
+
+    stopped(mut rig)
+    println("ok 4 piston-pushed Shulker emits no step game event")
+}
+
+// Fix 5 (vehicles-leads #1): Lava-destroyed minecart dismounts/spills/damages before
+// `ClientboundRemoveEntities` and burns after; water/lava-exploding TNT minecart explodes
+// before `ClientboundRemoveEntities`.
+fn lava_destroyed_and_wet_exploding_minecart_order(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1477-cartlava"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("op Rider"))
+    rig.console(String("gamemode creative Rider"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -54 10 minecraft:air"))
+    rig.console(String("tp Rider 2.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    subscribe_game_events(mut rig, c)
+    rig.tick()
+
+    // Case A: Ridden minecart destroyed by lava during `tick_end`.
+    // Build a 1x1 lava pit at (2, -60, 0), summon a minecart in it and mount Rider.
+    rig.console(String("setblock 1 -60 0 minecraft:stone"))
+    rig.console(String("setblock 3 -60 0 minecraft:stone"))
+    rig.console(String("setblock 2 -60 -1 minecraft:stone"))
+    rig.console(String("setblock 2 -60 1 minecraft:stone"))
+    rig.console(String("setblock 2 -60 0 minecraft:lava"))
+    rig.console(String("summon minecraft:minecart 2.5 -60 0.5 \{Tags:[\"c1477_lcart\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c1477_lcart,limit=1]"))
+    rig.accept_pending(c)
+    // Tick until lava destroys the minecart (each tick deals 4 -> +40 damage, second tick > 40 breaks it):
+    var broke_ok = false
+    for _ in 0..5 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if let rem = find_heard(rig.clients[c].heard, "remove_entities", 0) {
+            let pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("Case A: missing set_passengers before remove_entities: {rig.clients[c].heard.join(" ")}")
+            let pos = find_heard(rig.clients[c].heard, "player_position", pass + 1) ?? panic("Case A: missing player_position: {rig.clients[c].heard.join(" ")}")
+            let snd = find_heard(rig.clients[c].heard, "sound", rem + 1) ?? panic("Case A: missing burn sound after remove_entities: {rig.clients[c].heard.join(" ")}")
+            assert(pass < pos and pos < rem and rem < snd, "Case A: expected set_passengers < player_position < remove_entities < burn sound, got pass={pass} pos={pos} rem={rem} snd={snd}; heard={rig.clients[c].heard.join(" ")}")
+            broke_ok = true
+            break
+        }
+    }
+    assert(broke_ok, "Case A: minecart in lava should be destroyed")
+
+    // Case B: TNT minecart exploding via fuse==0 in water (water splash in tick_end + explode in tick_end).
+    rig.console(String("fill 0 -60 -2 12 -60 2 minecraft:air"))
+    rig.console(String("tp Rider 8.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("setblock 7 -60 0 minecraft:stone"))
+    rig.console(String("setblock 9 -60 0 minecraft:stone"))
+    rig.console(String("setblock 8 -60 -1 minecraft:stone"))
+    rig.console(String("setblock 8 -60 1 minecraft:stone"))
+    rig.console(String("setblock 8 -60 0 minecraft:water"))
+    // Summon primed TNT minecart with fuse: 0 above/in water so splash + fuse==0 explode happen in same tick_end:
+    rig.console(String("summon minecraft:tnt_minecart 8.5 -59.5 0.5 \{fuse:0,Tags:[\"c1477_wtnt\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let exp = find_heard(rig.clients[c].heard, "explode", 0) ?? panic("Case B: missing explode packet: {rig.clients[c].heard.join(" ")}")
+    let rem_b = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("Case B: missing remove_entities packet: {rig.clients[c].heard.join(" ")}")
+    assert(exp < rem_b, "Case B: TNT minecart in water must send explode before remove_entities, got exp={exp} rem={rem_b}; heard={rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 5 lava-destroyed and water-exploding minecart removal order")
+}
+
+// Fix 6 (vehicles-leads #2): Dying/void-removed ridden mount or riding mob drains Happy Ghast
+// `said`/`synced`, `ENTITY_DISMOUNT`, `ClientboundRemoveMobEffect`, `set_passengers`, and
+// `player_position` BEFORE `ClientboundRemoveEntities`.
+fn dying_ridden_mount_and_riding_mob_order(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1477-dyingmount"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Rider"))
+    rig.console(String("gamemode creative Rider"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 10 minecraft:air"))
+    rig.console(String("tp Rider 2.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    subscribe_game_events(mut rig, c)
+    rig.tick()
+
+    // Case A: Ridden harnessed Happy Ghast with active Speed effect dies at `deathTime == 20`.
+    rig.console(String("summon minecraft:happy_ghast 2.5 -60 0.5 \{NoAI:1b,Tags:[\"c1477_dhg\"],equipment:\{body:\{id:\"minecraft:white_harness\",count:1\}\}\}"))
+    rig.console(String("effect give @e[tag=c1477_dhg,limit=1] minecraft:speed 100 0"))
+    rig.console(String("ride Rider mount @e[tag=c1477_dhg,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("damage @e[tag=c1477_dhg,limit=1] 100 minecraft:generic"))
+    for _ in 0..19 {
+        rig.tick()
+    }
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h_a = rig.clients[c].heard.copy()
+    let sync_i = find_heard(h_a, "entity_position_sync", 0) ?? panic("Case A: missing entity_position_sync for dying Happy Ghast: {h_a.join(" ")}")
+    let snd_i = find_heard(h_a, "sound", sync_i + 1) ?? panic("Case A: missing goggles_up sound after entity_position_sync: {h_a.join(" ")}")
+    let pass_i = find_heard(h_a, "set_passengers", snd_i + 1) ?? panic("Case A: missing set_passengers: {h_a.join(" ")}")
+    let pos_i = find_heard(h_a, "player_position", pass_i + 1) ?? panic("Case A: missing player_position: {h_a.join(" ")}")
+    let rem_i = find_heard(h_a, "remove_entities", pos_i + 1) ?? panic("Case A: missing remove_entities after player_position: {h_a.join(" ")}")
+    assert(sync_i < snd_i and snd_i < pass_i and pass_i < pos_i and pos_i < rem_i, "Case A: wrong order: {h_a.join(" ")}")
+
+    // Case B: Ridden Horse dies at `deathTime == 20`.
+    rig.console(String("tp Rider 6.5 -60 4.5 180 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("summon minecraft:horse 6.5 -60 0.5 \{NoAI:1b,Tags:[\"c1477_dhs\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c1477_dhs,limit=1]"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("damage @e[tag=c1477_dhs,limit=1] 100 minecraft:generic"))
+    for _ in 0..19 {
+        rig.tick()
+    }
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h_b = rig.clients[c].heard.copy()
+    let pass_b = find_heard(h_b, "set_passengers", 0) ?? panic("Case B: missing set_passengers: {h_b.join(" ")}")
+    let pos_b = find_heard(h_b, "player_position", pass_b + 1) ?? panic("Case B: missing player_position: {h_b.join(" ")}")
+    let rem_b = find_heard(h_b, "remove_entities", pos_b + 1) ?? panic("Case B: missing remove_entities after player_position: {h_b.join(" ")}")
+    assert(pass_b < pos_b and pos_b < rem_b, "Case B: wrong order: {h_b.join(" ")}")
+
+    // Case C: Riding Pig inside a Boat dies at `deathTime == 20` -> `ENTITY_DISMOUNT` before `remove_entities`.
+    rig.console(String("tp Rider 10.5 -60 4.5 180 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.console(String("setblock 10 -60 3 minecraft:sculk_sensor"))
+    rig.tick()
+    rig.console(String("summon minecraft:oak_boat 10.5 -60 0.5 \{Tags:[\"c1477_rbt\"],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,Health:0.0f,DeathTime:19s,Tags:[\"c1477_rpig\"]\}]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let h_c = rig.clients[c].heard.copy()
+    let evt_c = find_heard(h_c, "debug/event", 0) ?? panic("Case C: missing ENTITY_DISMOUNT debug/event: {h_c.join(" ")}")
+    let rem_c = find_heard(h_c, "remove_entities", 0) ?? panic("Case C: missing remove_entities: {h_c.join(" ")}")
+    assert(evt_c < rem_c, "Case C: riding Pig ENTITY_DISMOUNT must come before remove_entities, got evt={evt_c} rem={rem_c}; heard={h_c.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 6 dying ridden mount and riding mob removal order")
+}
+
+// Fix 7 (vehicles-leads #4): `Minecart.tnt_explodes` synced on spawn/place/dispense, off-tick
+// hits, and piston pushes (both `false` and toggled `false -> true`).
+fn tnt_minecart_tnt_explodes_sync(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1477-tntsync"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 10 minecraft:air"))
+    rig.console(String("tp Tester 2.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Freshly summoned TNT minecart hit by a flaming arrow BEFORE its first tick with
+    // `tnt_explodes=false`: must NOT be discarded and must NOT emit `entity_event` (70) or `sound` (primed).
+    rig.console(String("summon minecraft:tnt_minecart 2.5 -60 0.5 \{Tags:[\"c1477_tnt_a\"]\}"))
+    rig.console(String("summon minecraft:arrow 2.5 -59.5 0.5 \{Fire:100s,Motion:[0.5d,0.0d,0.0d],Tags:[\"c1477_farr\"]\}"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("damage @e[tag=c1477_tnt_a,limit=1] 2 minecraft:arrow by @e[tag=c1477_farr,limit=1]"))
+    rig.clients[c].listening = false
+    let alive_a = answer(mut rig, String("execute if entity @e[tag=c1477_tnt_a]"))
+    assert(alive_a.contains("Test passed"), "Case A: fresh TNT minecart with tnt_explodes=false must survive burning arrow hit before first tick")
+    assert(count_heard(rig.clients[c].heard, "entity_event") == 0, "Case A: must not broadcast entity_event(70) when tnt_explodes=false: {rig.clients[c].heard.join(" ")}")
+    assert(count_heard(rig.clients[c].heard, "sound") == 0, "Case A: must not play entity.tnt.primed when tnt_explodes=false: {rig.clients[c].heard.join(" ")}")
+
+    // Case B: Freshly summoned TNT minecart pushed by a piston into fire BEFORE its first tick
+    // (`Entities.piston_effects`): must NOT emit `entity_event(70)` or `entity.tnt.primed`.
+    rig.console(String("setblock 5 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 7 -61 0 minecraft:netherrack"))
+    rig.console(String("setblock 7 -60 0 minecraft:fire"))
+    rig.tick()
+    rig.console(String("summon minecraft:tnt_minecart 6.5 -60 0.5 \{Tags:[\"c1477_tnt_b\"]\}"))
+    rig.console(String("setblock 4 -60 0 minecraft:redstone_block"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(count_heard(rig.clients[c].heard, "entity_event") == 0, "Case B: piston-pushed TNT minecart into fire with tnt_explodes=false must not emit event 70: {rig.clients[c].heard.join(" ")}")
+
+    // Case C: Toggle `tnt_explodes` from `false` -> `true` and immediately hit an existing cart
+    // (which last ticked with `tnt_explodes=false`) with fire damage BEFORE its next tick:
+    // MUST prime (broadcast `entity_event` 70 and set fuse >= 0)!
+    rig.console(String("summon minecraft:tnt_minecart 10.5 -60 0.5 \{Tags:[\"c1477_tnt_c\"]\}"))
+    rig.tick()
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console(String("damage @e[tag=c1477_tnt_c,limit=1] 1 minecraft:on_fire"))
+    rig.clients[c].listening = false
+    assert(count_heard(rig.clients[c].heard, "entity_event") > 0, "Case C: toggling tnt_explodes=true must immediately allow priming on off-tick fire hit: {rig.clients[c].heard.join(" ")}")
+    let fuse_c = parse_int_data(answer(mut rig, String("data get entity @e[tag=c1477_tnt_c,limit=1] fuse")))
+    assert(fuse_c >= 0, "Case C: expected primed fuse >= 0, got {fuse_c}")
+
+    stopped(mut rig)
+    println("ok 7 TNT minecart tnt_explodes sync on spawn, off-tick hits, and piston push")
+}

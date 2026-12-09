@@ -187,6 +187,9 @@ pub struct Minecart {
     /// dismount and `ClientboundRemoveEntities` order before `ENTITY_DIE`, vehicle drop, and lava
     /// burn sound (CAL-1463).
     pub removed_at: (usize, usize)? = none
+    /// Where the cart was when `onBelowWorld` discarded it, before `behavior.tick()` moved it, so
+    /// riders dismount and post `ENTITY_DISMOUNT` at the pre-move position (CAL-1482).
+    pub removed_pos: (f64, f64, f64, f32, bool)? = none
     /// The block it shows, as it was saved, `DisplayState`, and how far up, `DisplayOffset`.
     display: Tag? = none
     display_offset: i32? = none
@@ -232,6 +235,7 @@ pub struct Minecart {
     pub speed_factor: f32 = 1.0f32
     pub ignited: bool = false
     pub ignited_by: (i64, i64)? = none
+    pub ignited_cause: i32 = -1
     pub tnt_explodes: bool = true
     pub primed_now: bool = false
     pub blasts: List<Blast> = List<Blast>()
@@ -294,7 +298,7 @@ impl Minecart {
     /// `MinecartTNT.primeFuse`, by something where `sourced`, `by` the one of that UUID where
     /// someone: where the game rule `tnt_explodes` is on, its fuse 80, what primed it kept where
     /// nothing had, `primed_now` for its event 70 and `entity.tnt.primed` to be shown.
-    pub fn prime(mut self, sourced: bool, by: (i64, i64)?) {
+    pub fn prime(mut self, sourced: bool, by: (i64, i64)?, cause_id: i32) {
         if not self.tnt_explodes {
             return
         }
@@ -302,6 +306,7 @@ impl Minecart {
         if sourced and not self.ignited {
             self.ignited = true
             self.ignited_by = by
+            self.ignited_cause = cause_id
         }
         self.primed_now = true
     }
@@ -327,24 +332,33 @@ impl Minecart {
             let speed = speed_sqr.sqrt().min(5.0)
             let power = f32.nearest(f64(self.power_base) + f64(self.speed_factor) * self.body.random.next_double() * 1.5 * speed)
             let (x, y, z) = (self.body.x, self.body.y, self.body.z)
-            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water })
+            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water, cause_id: self.ignited_cause })
             self.body.removed = true
+            if self.removed_pos == none {
+                self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
+            }
         } else if self.fuse > -1 {
             self.body.removed = true
+            if self.removed_pos == none {
+                self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
+            }
         }
     }
 
     /// `MinecartTNT.hurtServer`'s first: a TNT minecart a burning arrow hits blows up at once,
     /// `explode`, by the arrow's speed squared `speed_sqr`, its blast caused by what shot the
     /// arrow, `owner` (CAL-417).
-    pub fn shot_burning(mut self, speed_sqr: f64, owner: (i64, i64)?) {
+    pub fn shot_burning(mut self, speed_sqr: f64, owner: (i64, i64)?, cause_id: i32) {
         if not self.is_tnt() {
             return
         }
         let was = self.ignited_by
+        let was_cause = self.ignited_cause
         self.ignited_by = owner
+        self.ignited_cause = cause_id
         self.explode(speed_sqr)
         self.ignited_by = was
+        self.ignited_cause = was_cause
     }
 
     // The fall it landed from this tick, `fell_on`, forgotten once its moves are done, a TNT
@@ -394,7 +408,7 @@ impl Minecart {
         }
         var passed: (f64, f32, bool)? = none
         if let (fell, on) = self.body.fell_on {
-            if not self.body.passengers.is_empty() {
+            if not self.body.removed and not self.body.passengers.is_empty() {
                 passed = fall_taken(f, m, fell, on)
             }
         }
@@ -643,7 +657,7 @@ impl Minecart {
     // `getSlowdownFactor`: 0.997 with a rider, else 0.96; 0.975 without one where it moves as
     // `NewMinecartBehavior` has it.
     fn slowdown(self) -> f64 {
-        if not self.body.passengers.is_empty() {
+        if not self.body.removed and not self.body.passengers.is_empty() {
             return 0.997
         }
         return if self.experimental { 0.975 } else { 0.96 }
@@ -674,13 +688,15 @@ impl Minecart {
             self.data.set(VEHICLE_DAMAGE, Value.Float(damage - 1.0f32))
         }
         // Gone, `onBelowWorld`'s `discard`, what a chest or hopper minecart holds spilled as any
-        // removal that destroys spills it, `AbstractMinecartContainer.remove` (CAL-749). The rest
-        // of vanilla's tick, which goes on, moves it where nothing's to meet or see.
+        // removal that destroys spills it, `AbstractMinecartContainer.remove` (CAL-749). Like
+        // vanilla `AbstractMinecart.tick`, the rest of the tick still runs (`behavior.tick()`
+        // applies gravity and `come_off_track` moves and applies 0.95 air drag before
+        // `MinecartTNT.tick` runs `fuse == 0`, CAL-1482).
         if self.body.y < f64(min_y - 64) {
             self.body.removed = true
             self.spill(sounds.len())
             self.removed_at = some((self.acted.len(), sounds.len()))
-            return out
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
         }
         self.body.compute_speed()
         if self.body.portal_cooldown > 0 {
@@ -818,7 +834,9 @@ impl Minecart {
             self.body.ignite_for(300)
             _ = self.body.set_frozen(0)
             self.data.set(TICKS_FROZEN, Value.Number(0))
-            if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len()) and not self.silent() {
+            let burned = self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+            self.show_primed(mut sounds)
+            if burned and not self.silent() {
                 let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
                 sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
             }
@@ -902,7 +920,8 @@ impl Minecart {
                 c.advance(i.step)
                 match touch_block(f, i, mut c, false, false, self.body.on_ground, self.body.y) {
                     Touched.Cactus => {
-                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false, drops, none, EventSource {}, none, sounds.len())
+                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                        self.show_primed(mut sounds)
                     },
                     Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
                     Touched.Plate(at) => {
@@ -982,10 +1001,13 @@ impl Minecart {
                     }
                 },
                 BlockEffect.InFire(amount) => {
-                    _ = self.hurt(types, types.id("in_fire"), amount, false, drops, none, EventSource {}, none, sounds.len())
+                    _ = self.hurt(types, types.id("in_fire"), amount, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                    self.show_primed(mut sounds)
                 },
                 BlockEffect.LavaHurt => {
-                    if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len()) and not self.silent() {
+                    let burned = self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                    self.show_primed(mut sounds)
+                    if burned and not self.silent() {
                         let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
                         sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
                     }
@@ -1068,7 +1090,7 @@ impl Minecart {
             }
             self.activated()
         } else if powered and self.is_tnt() and self.fuse < 0 {
-            self.prime(false, none)
+            self.prime(false, none, -1)
             self.show_primed(mut sounds)
         } else if self.is_hopper() {
             // `MinecartHopper.activateMinecart`.
@@ -1200,14 +1222,16 @@ impl Minecart {
         let pow = if across < 2.0 { across } else { 2.0 }
         self.body.vx = pow * xd / length
         self.body.vz = pow * zd / length
-        if let (ix, iy, iz) = intent {
-            let sq = ix * ix + iy * iy + iz * iz
-            if sq > 0.0 {
-                let own_dist = self.body.vx * self.body.vx + self.body.vz * self.body.vz
-                if own_dist < 0.01 {
-                    self.body.vx = self.body.vx + ix * 0.001
-                    self.body.vz = self.body.vz + iz * 0.001
-                    halt = false
+        if not self.body.removed {
+            if let (ix, iy, iz) = intent {
+                let sq = ix * ix + iy * iy + iz * iz
+                if sq > 0.0 {
+                    let own_dist = self.body.vx * self.body.vx + self.body.vz * self.body.vz
+                    if own_dist < 0.01 {
+                        self.body.vx = self.body.vx + ix * 0.001
+                        self.body.vz = self.body.vz + iz * 0.001
+                        halt = false
+                    }
                 }
             }
         }
@@ -1240,7 +1264,7 @@ impl Minecart {
         x = x0 + dxr * progress
         z = z0 + dzr * progress
         self.place(x, y, z)
-        let scale = if self.body.passengers.is_empty() { 1.0 } else { 0.75 }
+        let scale = if self.body.removed or self.body.passengers.is_empty() { 1.0 } else { 0.75 }
         let most = self.max_speed()
         let mx = clamp(scale * self.body.vx, -most, most)
         let mz = clamp(scale * self.body.vz, -most, most)
@@ -1348,7 +1372,7 @@ impl Minecart {
     /// `source.getEntity()`, whose UUID is `by`; and broken, its `ENTITY_DIE`, made by it, as
     /// `kill` has it, before its item (CAL-707). Whether it took it. Where a projectile dealt it,
     /// whether that was on fire, `fired`, `Damage.projectile_fire`.
-    pub fn hurt(mut self, types: DamageTypes, kind: i32, amount: f32, creative: bool, drops: bool, by: (i64, i64)?, made_by: EventSource, fired: bool?, heard: usize) -> bool {
+    pub fn hurt(mut self, types: DamageTypes, kind: i32, amount: f32, creative: bool, drops: bool, by: (i64, i64)?, made_by: EventSource, fired: bool?, heard: usize, cause_id: i32) -> bool {
         if self.body.removed {
             return true
         }
@@ -1377,7 +1401,7 @@ impl Minecart {
             let speed = self.body.vx * self.body.vx + self.body.vz * self.body.vz
             if ignites or speed >= f64(0.01f32) {
                 if self.fuse < 0 {
-                    self.prime(true, by)
+                    self.prime(true, by, cause_id)
                     self.fuse = self.body.random.next_int_below(20) + self.body.random.next_int_below(20)
                 }
                 return true
@@ -1389,10 +1413,12 @@ impl Minecart {
             self.body.removed = true
             self.spill(heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
         } else if damage > 40.0f32 or ignites {
             self.body.removed = true
             self.spill(heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
             let itself = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
             self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself)), heard)
             if drops {
@@ -1966,7 +1992,7 @@ impl Minecart {
                 nz = sz
             }
         }
-        if it.first {
+        if it.first and not self.body.removed {
             // `calculatePlayerInputSpeed`: a rider's push of a thousandth where it's all but
             // still.
             if let (ix, iy, iz) = intent {
@@ -2304,9 +2330,12 @@ fn default_offset(kind: String) -> i32 {
     return if kind == "minecraft:chest_minecart" { 8 } else if kind == "minecraft:hopper_minecart" { 1 } else { 6 }
 }
 
-// Whether the block at x, y, z conducts redstone, `isRedstoneConductor`.
+// Whether the block at x, y, z conducts redstone, `isRedstoneConductor` (CAL-1478).
 fn conductor<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> bool {
     let state = blocks.collision_state(x, y, z) ?? 0
+    if f.lidded(state) and blocks.shulker_progress(x, y, z) > 0.0f32 {
+        return false
+    }
     return f.redstone_conductor(state)
 }
 

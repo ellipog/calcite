@@ -1,35 +1,40 @@
-# Nightly builds of the Calcite server (CAL-230, CAL-475, CAL-1436). Once a day the newest commit
-# on main whose rig run passed is built in release for Windows, Linux and macOS (x86-64 and ARM64)
-# and published as the prerelease `nightly`, made again on that commit each time. The assets keep
-# their names, so their addresses always give the newest build; the site's download page links them
-# and reads `nightly.json` beside them. A day when that commit is already the nightly builds
-# nothing, unless the run is by hand with `force`. It's built with the Calx commit that rig run
-# tested it with, installed from Calx's release of that commit, or built from source where there's
-# none; the notes name both commits. No Mojang code goes in an archive: the server reads vanilla's
-# data from the game, or downloads it from Mojang, the first time it starts.
+# Nightly builds of the Calcite server (CAL-230, CAL-475, CAL-1436, CAL-1507). Once a day the
+# newest commit on main (published as `nightly`) or on a maintenance branch such as `26.3`
+# (published as `nightly-26.3`) whose rig run passed is built in release for Windows, Linux and
+# macOS (x86-64 and ARM64) and published as a prerelease made again on that commit each time. The
+# assets keep their names, so their addresses always give the newest build; the site's download
+# page links them and reads `nightly.json` beside them. A day when that commit is already the
+# nightly builds nothing, unless the run is by hand with `force`. It's built with the Calx commit
+# that rig run tested it with, installed from Calx's release of that commit, or built from source
+# where there's none; the notes name both commits. No Mojang code goes in an archive: the server
+# reads vanilla's data from the game, or downloads it from Mojang, the first time it starts.
 name: nightly
 
 on:
   # GitHub started each of the 20 scheduled runs from 2026-11-10 to 11-29 between 7 and 10.5
-  # hours after its 03:17 UTC, so the day's build starts when a rig run on main passes: the first
-  # after 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475).
+  # hours after its 03:17 UTC, so the day's build starts when a rig run passes: the first after
+  # 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475).
   workflow_run:
     workflows: [rig]
     types: [completed]
-    branches: [main]
+    branches: [main, '26.*']
   # For a day when no rig run passes after 03:00 UTC.
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
+      branch:
+        description: Branch to build (defaults to this ref, e.g. main or 26.3)
+        type: string
+        default: ""
       force:
         description: Publish even if the newest green commit is already the release's
         type: boolean
         default: false
       tag:
-        description: The prerelease to publish, nightly or nightly-something to try a change here
+        description: Release tag override (defaults to nightly on main, nightly-<branch> on 26.*)
         type: string
-        default: nightly
+        default: ""
 
 permissions:
   contents: write
@@ -37,7 +42,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: nightly
+  group: nightly-${{ inputs.branch || github.event.workflow_run.head_branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -46,6 +51,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.pick.outputs.build }}
+      branch: ${{ steps.pick.outputs.branch }}
+      minecraft: ${{ steps.pick.outputs.minecraft }}
       tag: ${{ steps.pick.outputs.tag }}
       sha: ${{ steps.pick.outputs.sha }}
       committed: ${{ steps.pick.outputs.committed }}
@@ -59,7 +66,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           FORCE: ${{ inputs.force }}
-          TAG: ${{ inputs.tag || 'nightly' }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+          WORKFLOW_RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           skip() {
@@ -67,6 +77,27 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           }
+          if [ "$EVENT" = "workflow_run" ]; then
+            BRANCH="$WORKFLOW_RUN_BRANCH"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            BRANCH="${INPUT_BRANCH:-$REF_NAME}"
+          else
+            BRANCH="${REF_NAME:-main}"
+          fi
+          if [ -z "$BRANCH" ]; then
+            echo "::error::Could not determine target branch."
+            exit 1
+          fi
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$BRANCH" = "main" ]; then
+            TAG="nightly"
+          elif [[ "$BRANCH" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            TAG="nightly-$BRANCH"
+          else
+            echo "::error::Branch $BRANCH has no default nightly tag; pass inputs.tag explicitly."
+            exit 1
+          fi
           # The release is deleted and made again, so only a nightly's.
           case "$TAG" in
             nightly | nightly-*) ;;
@@ -80,18 +111,18 @@ jobs:
               skip "The $TAG was made at $made, since 03:00 UTC."
             fi
           fi
-          latest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
+          latest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$BRANCH" --event push --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
           if [ -z "$latest" ]; then
-            skip "No commit on main has a passing rig run, so there's nothing to build."
+            skip "No commit on $BRANCH has a passing rig run, so there's nothing to build."
           fi
           run=${latest%% *}
           sha=${latest##* }
           # The release's tag is made on the commit built, which GitHub refused this workflow's
-          # token for 865b8b4, whose workflows weren't main's, as it guards workflow files, so a
-          # commit from before main's workflows last changed waits for a newer one to pass.
+          # token for 865b8b4, whose workflows weren't the branch's, as it guards workflow files,
+          # so a commit from before the branch's workflows last changed waits for a newer one.
           workflows() { gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
-          if [ "$(workflows "$sha")" != "$(workflows "$GITHUB_SHA")" ]; then
-            skip "${sha:0:7}, the newest commit with a passing rig run, has other workflows than main, so it waits for a newer one to pass."
+          if [ "$(workflows "$sha")" != "$(workflows "$BRANCH")" ]; then
+            skip "${sha:0:7}, the newest commit with a passing rig run, has other workflows than $BRANCH, so it waits for a newer one to pass."
           fi
           current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null) || current=""
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
@@ -144,10 +175,33 @@ jobs:
             fi
             echo "::notice::Calx ${calx:0:7} has no release with all 5 targets, so it's built from source."
           fi
+          minecraft=""
+          ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$sha" 2>/dev/null) || ids_src=""
+          if [ -n "$ids_src" ]; then
+            minecraft=$(awk '
+              /pub fn game_version[[:space:]]*\(/ { in_fn=1 }
+              in_fn && /return/ {
+                if (match($0, /"[^"]+"/)) {
+                  print substr($0, RSTART+1, RLENGTH-2)
+                  exit
+                }
+              }
+              in_fn && /\}/ { in_fn=0 }
+            ' <<< "$ids_src") || minecraft=""
+          fi
+          if [ -z "$minecraft" ]; then
+            minecraft=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$sha" 2>/dev/null | jq -r 'keys[0] // ""') || minecraft=""
+          fi
+          if [ -z "$minecraft" ]; then
+            echo "::error::Could not determine Minecraft version at $sha."
+            exit 1
+          fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
-          echo "Building ${sha:0:7}, committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG."
+          echo "Building ${sha:0:7} ($BRANCH, Minecraft $minecraft), committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG."
           {
             echo "build=true"
+            echo "branch=$BRANCH"
+            echo "minecraft=$minecraft"
             echo "tag=$TAG"
             echo "sha=$sha"
             echo "committed=$committed"
@@ -207,10 +261,10 @@ jobs:
         with:
           ref: ${{ needs.pick.outputs.sha }}
           path: calcite
-      # The archive's readme, from the commit this workflow runs from, which may be newer than the
-      # one built.
+      # The archive's readme, from the target branch, which may be newer than the commit built.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.pick.outputs.branch }}
           path: workflow
           sparse-checkout: .github/nightly
       # The objects and ThinLTO's machine code from the last nightly build on this target, so only
@@ -225,16 +279,38 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: nightly-objects-${{ matrix.target }}
+          BRANCH: ${{ needs.pick.outputs.branch }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main")][0].workflow_run.id // ""')
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "${run:+From run $run}${run:-None yet}"
+          find_objects() {
+            local artifact="$1"
+            local branch_filter="$2"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=20" \
+              | jq -r --arg b "$branch_filter" '[.artifacts[] | select((.expired | not) and (.workflow_run.head_branch == $b or .workflow_run.head_branch == "main"))][0].workflow_run.id // ""'
+          }
+          name="nightly-objects-$BRANCH-$TARGET"
+          run=$(find_objects "$name" "$BRANCH")
+          if [ -z "$run" ] && [ "$BRANCH" != "main" ]; then
+            name="nightly-objects-main-$TARGET"
+            run=$(find_objects "$name" "main")
+          fi
+          if [ -z "$run" ]; then
+            name="nightly-objects-$TARGET"
+            run=$(find_objects "$name" "main")
+          fi
+          if [ -z "$run" ]; then
+            name=""
+          fi
+          {
+            echo "run=$run"
+            echo "name=$name"
+          } >> "$GITHUB_OUTPUT"
+          echo "${run:+From run $run ($name)}${run:-None yet}"
       - uses: actions/download-artifact@v4
         if: steps.objects.outputs.run != ''
         with:
-          name: nightly-objects-${{ matrix.target }}
+          name: ${{ steps.objects.outputs.name }}
           path: calx-cache
           run-id: ${{ steps.objects.outputs.run }}
           github-token: ${{ github.token }}
@@ -446,7 +522,7 @@ jobs:
         id: objects-saved
         continue-on-error: true
         with:
-          name: nightly-objects-${{ matrix.target }}
+          name: nightly-objects-${{ needs.pick.outputs.branch }}-${{ matrix.target }}
           path: |
             calx-cache/obj
             calx-cache/lto
@@ -458,7 +534,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: nightly-objects-${{ matrix.target }}
+          NAME: nightly-objects-${{ needs.pick.outputs.branch }}-${{ matrix.target }}
           KEEP: ${{ steps.objects-saved.outputs.artifact-id }}
         run: |
           set -euo pipefail
@@ -471,6 +547,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ASSET: ${{ matrix.asset }}
+          BRANCH: ${{ needs.pick.outputs.branch }}
+          MINECRAFT: ${{ needs.pick.outputs.minecraft }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
           CALX_VERSION: ${{ needs.pick.outputs.calx_version }}
@@ -479,7 +557,14 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/out"
           cp calcite/LICENSE calcite/NOTICE "$out/calcite/"
-          sed -e "s/DATE/${COMMITTED%%T*}/" -e "s/COMMIT/$SHA/" -e "s/CALXVERSION/${CALX_VERSION:-built from source}/" -e "s/CALX/$CALX/" workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
+          sed \
+            -e "s|MINECRAFT|$MINECRAFT|g" \
+            -e "s|BRANCH|$BRANCH|g" \
+            -e "s|DATE|${COMMITTED%%T*}|g" \
+            -e "s|COMMIT|$SHA|g" \
+            -e "s|CALXVERSION|${CALX_VERSION:-built from source}|g" \
+            -e "s|CALX|$CALX|g" \
+            workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             (cd "$out" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$ASSET" calcite > /dev/null)
@@ -512,6 +597,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.pick.outputs.tag }}
+          BRANCH: ${{ needs.pick.outputs.branch }}
+          MINECRAFT: ${{ needs.pick.outputs.minecraft }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
           CALX_RELEASE: ${{ needs.pick.outputs.calx_release }}
@@ -533,6 +620,8 @@ jobs:
           # calx_release is Calx's release the compiler came from, or null where it was built from
           # source. glibc stays at top level for compatibility, with per-arch values beside it.
           jq -n \
+            --arg minecraft "$MINECRAFT" \
+            --arg branch "$BRANCH" \
             --arg commit "$SHA" \
             --arg committed "$COMMITTED" \
             --arg calx "$CALX" \
@@ -542,10 +631,14 @@ jobs:
             --arg glibc_x64 "$glibc_x64" \
             --arg glibc_arm64 "$glibc_arm64" \
             --argjson assets "$assets" \
-            '{commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, glibc_by_arch: {x64: $glibc_x64, arm64: $glibc_arm64}, assets: $assets}' > nightly.json
+            '{minecraft: $minecraft, branch: $branch, commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, glibc_by_arch: {x64: $glibc_x64, arm64: $glibc_arm64}, assets: $assets}' > nightly.json
           cat nightly.json
           short=${SHA:0:7}
-          title="Calcite nightly ${COMMITTED%%T*} ($short)"
+          if [ "$TAG" = "nightly" ]; then
+            title="Calcite nightly ${COMMITTED%%T*} ($short) · Minecraft $MINECRAFT"
+          else
+            title="Calcite $MINECRAFT nightly ${COMMITTED%%T*} ($short)"
+          fi
           calx_link="[\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX)"
           if [ -n "$CALX_RELEASE" ]; then
             calx_text="[$CALX_VERSION](https://github.com/ellipog/calx/releases/tag/$CALX_RELEASE) ($calx_link)"
@@ -553,7 +646,7 @@ jobs:
             calx_text="$calx_link, built from source as Calx has no release of it"
           fi
           cat > notes.md <<EOF
-          A development build of Calcite from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on main whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
+          A development build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on \`$BRANCH\` whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
 
           - **Windows** (x86-64): \`calcite-windows-x64.zip\`
           - **Windows** (ARM64): \`calcite-windows-arm64.zip\`

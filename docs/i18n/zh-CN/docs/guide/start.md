@@ -1,0 +1,153 @@
+---
+title: 快速开始
+description: 下载 Calcite 每夜构建或从源码构建，启动服务端并使用 Minecraft: Java Edition 加入。
+---
+
+# 快速开始
+
+Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自行构建——安装好 Calx 后只需一条命令即可完成构建。
+
+## 下载每夜构建 {#download-a-nightly}
+
+每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）版本。可在 [calcitemc.com/download](https://calcitemc.com/download) 或 GitHub 的 [`nightly` 发布页](https://github.com/ellipog/calcite/releases/tag/nightly)下载，发布页同时附带各构建对应的提交记录与校验和。压缩包下载地址固定不变：
+
+- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
+- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+
+每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、`LICENSE`、`NOTICE` 及简短说明。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
+
+你也可以在下载页[预先配置服务端](/zh/download#setup)。选择预设（如好友生存服或超平坦创造世界），按需调整配置项并列出允许加入的玩家，生成的压缩包会自动包含 `server.properties`、`whitelist.json`、`ops.json`、`calcite.properties` 和 `server-icon.png`，解压后的目录名即为你设定的服务器名称。整个打包过程均在浏览器本地完成。
+
+在 Linux 上运行该构建需要：
+
+- 不低于发布说明中所列版本的 glibc；
+- libcurl (`libcurl.so.4`) 及系统 CA 证书。Calcite 通过 libcurl 发起 HTTPS 请求，包括首次启动时下载原版数据以及正版验证模式下连接 Mojang 会话服务器。若缺少该库，首次启动会报错退出，提示 `"there's no HTTP client on this system for the request; on Linux, install libcurl"`。
+
+| 系统 | 安装命令 |
+| --- | --- |
+| Ubuntu 24.04 及更高版本、Debian 13 | `apt install libcurl4t64 ca-certificates` |
+| Ubuntu 22.04、Debian 12 | `apt install libcurl4 ca-certificates` |
+| Fedora、RHEL、Rocky、Alma | `dnf install libcurl ca-certificates` |
+| Arch | `pacman -S curl ca-certificates` |
+
+桌面系统及大多数服务器镜像默认已预装这两项。`ubuntu`、`debian` 等精简容器镜像默认不含它们，请参阅 [Docker](#docker)。
+
+在 macOS (Apple Silicon) 上，构建产物采用临时签名（ad hoc）。如果通过浏览器下载了压缩包，启动前需清除其隔离属性：
+
+```sh
+xattr -dr com.apple.quarantine calcite
+```
+
+## 构建所需环境 {#what-you-need-to-build-it}
+
+- Windows 或 Linux（x86-64 或 ARM64），或搭载 Apple Silicon 的 macOS。
+- [Calx](https://calxlang.com)，以及 LLVM 18 或更高版本的 clang 与 lld（Calx 安装程序会自带工具链；在 macOS 上还会使用 Apple Command Line Tools）。安装方法见[安装 Calx](https://calxlang.com/guide/install/)。
+- Git。
+- 用于加入游戏的 Minecraft: Java Edition 客户端。
+
+## 安装 Calx {#install-calx}
+
+在 Windows 的 PowerShell 中运行：
+
+```powershell
+irm https://calxlang.com/install.ps1 | iex
+```
+
+在 Linux 或 macOS 上运行：
+
+```sh
+curl -fsSL https://calxlang.com/install.sh | sh
+```
+
+## 构建 Calcite {#build-calcite}
+
+```sh
+git clone https://github.com/ellipog/calcite
+cd calcite
+calx build --release src/calcite.calx -o server/calcite
+```
+
+在 Windows 上请将输出文件命名为 `server/calcite.exe`。日常运行请务必使用 release 构建，debug 构建的运行速度会慢上数倍。
+
+## 启动服务端 {#start-it}
+
+与原版相同，Calcite 会在启动时的当前工作目录中读写所有文件：
+
+```sh
+cd server
+./calcite
+```
+
+首次启动时，服务端会生成包含全部原版默认项的 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
+
+- 生成包含 Calcite 专用配置项的 `calcite.properties`（见[配置](configuration.md)）；
+- 从 Minecraft 客户端 jar 读取原版数据：若本机已通过 Mojang 官方启动器、Prism Launcher 或 Modrinth App 安装了对应版本，则直接读取；否则仅从 Mojang 服务器下载 jar 中存放数据的 5.6 MB 部分，按固定哈希校验后缓存在 `cache/` 目录中；
+- 生成空的 `banned-players.json`、`banned-ips.json`、`ops.json` 和 `whitelist.json`；
+- 根据 `level-seed` 与 `level-type` 在 `world/`（或 `level-name` 指定的目录）中创建世界。
+
+就绪后，终端会显示如下状态卡片（此处为非首次启动的示例）：
+
+```text
+   calcite   Minecraft 26.3 · ready in 4.8 ms
+
+  ›  Address    localhost:25565
+  ›  Accounts   checked with Mojang
+  ›  World      Default, 10 chunks in view, 10 simulated
+  ›  Players    up to 20
+```
+
+若输出重定向至文件或管道（常见于面板托管环境），服务端会改为输出与原版完全一致的日志行（见[控制台](console.md)）。首次启动需要生成启动缓存 `cache/boot.bin`，耗时多出约 50 ms（如需下载数据则约为半秒）。此后的启动会直接读取该缓存，几毫秒内即可开始监听端口。
+
+## 允许玩家加入 {#let-players-in}
+
+与原版默认设置一致，白名单默认开启，且目前 Calcite 尚未提供修改白名单的命令。你可以通过以下任一方式开放访问：
+
+- 在 `server.properties` 中设置 `white-list=false` 关闭白名单；
+- 在下载页[预先配置服务端](/zh/download#setup)时填写玩家名，页面会自动向 Mojang 查询并生成 `whitelist.json`，以及将设为管理员的玩家写入 `ops.json`；或
+- 按原版格式手动将玩家添加到 `whitelist.json`：
+
+  ```json
+  [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
+  ```
+
+这些列表在服务端启动时读取，修改后需重启生效。管理员名单以同样方式写入 `ops.json` 并附带 `level` 权限等级；使用 `pregen` 命令需要 4 级权限或在控制台中执行。
+
+## 加入服务器 {#join}
+
+在 Minecraft 中打开“多人游戏”→“添加服务器”，输入 `localhost`（或另一台设备的服务器地址）。除非修改了 `server-port`，否则 Calcite 默认监听 25565 端口。
+
+如需关闭服务端，可在控制台输入 `stop` 或按下 Ctrl+C。`docker stop`、`systemctl stop` 与 `kill` 发送的 SIGTERM 信号，以及 SIGINT 和 SIGHUP 都会触发相同的优雅停机流程：保存世界与玩家数据后以退出码 0 退出。停机过程中再次收到信号不会打断保存，确保存盘完整完成。
+
+## Docker {#docker}
+
+精简镜像需要额外安装 libcurl 与 CA 证书。以下 `Dockerfile` 会在 `/data` 目录运行每夜构建，并根据 Docker 的 `TARGETARCH` 自动选择 `calcite-linux-x64.tar.gz` 或 `calcite-linux-arm64.tar.gz`，同一份文件可同时在 x86-64 与 ARM64 架构下构建：
+
+```dockerfile
+FROM ubuntu:26.04
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
+ && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+    | tar -xz -C /opt
+WORKDIR /data
+EXPOSE 25565
+CMD ["/opt/calcite/calcite"]
+```
+
+```sh
+docker build -t calcite .
+docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 60 calcite
+```
+
+与其他平台一样，首次启动会因未同意 EULA 而退出：在 `data/eula.txt` 中设置 `eula=true` 后重新启动容器即可。`docker stop` 发送 SIGTERM 后默认仅等待 10 秒就会强制杀死进程。大型世界的存盘时间可能超过 10 秒，因此建议通过 `--stop-timeout` 给予 1 分钟的宽限时间。
+
+## 接下来 {#next}
+
+- [配置](configuration.md)：可调整的配置项及说明。
+- [预生成区块](../pregen.md)：在玩家探索前提前生成世界区块。
+- [在代理后运行](proxies.md)：在 Velocity 代理后运行 Calcite。

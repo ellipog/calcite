@@ -1,0 +1,664 @@
+/// Unit tests for CAL-1467 (11 Round 34 normal-play gaps across combat and bosses, plus systemic
+/// `removed`-player loop sweep):
+///  1. `combat` #1 (`D2226` regression): `sweep_living` uses live `weapon_of(con)` (empty after
+///     lethal Guardian spikes dropped mainhand) for swept post-attack enchantments, while primary
+///     target `follow_looks` keeps `attack_weapon(con)`.
+///  2. `combat` #2: `swung` uses `attack_weapon(con)` so `attack_after` runs `minecraft:used`,
+///     Mace `reset_fall`, and `wear_taken` durability wear (including break at 1 durability) after
+///     lethal Guardian spikes.
+///  3. `combat` #3: `drop_all` tracks `spin_slot` drop entity (`spin_taken`/`spin_taken_drop`) and
+///     `attack_after` consumes it for Riptide spin offhand or non-selected-slot trident lethal
+///     retaliation instead of consuming `hand_taken`/`hand_drop`.
+///  4. `combat` #4: `unliving_post_attack` uses `attack_weapon(con)` so Wind Burst still runs when
+///     a falling Mace smash breaks an End Crystal and its explosion kills the player.
+///  5. `combat` #5: `smash_players` excludes `removed` players (dead > 20 ticks).
+///  6. `bosses` #1: `dragon_hears_crystal` resolves cross-dimension player shooters across loaded
+///     dimensions for `STRAFE_PLAYER` transition and lethal 10 HP head `player_explosion` credit.
+///  7. `bosses` #2: `fireball_hurts_by`, `wind_charge_hit`, and `mob_worn_on_mob_with` resolve
+///     cross-dimension mob owners for `WitherSkull` and `BreezeWindCharge` so victim-worn Thorns
+///     runs across portals (for both player and mob victims).
+///  8. `bosses` #3: `SculkShriekerBlockEntity` (direct and via `SculkSensor` relay) resolves
+///     in-flight vibration player sources after the player changes dimensions before arrival.
+///  9. `bosses` #4–#6 + systemic `removed`-player sweep: excludes `removed` players in
+///     `elder_fatigue`, `darken_around`/`darkens`, `trial_players`/`trial_candidate`, plus
+///     `pulse_near`/`lit_near` (Beacon), `conduit_pulse` (Conduit), `player_near_block` (Creaking
+///     Heart), and `explode` (`ClientboundExplode`).
+module test.cal_1467
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import java.uuid.{Uuid}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.digging.{RELEASE_USE_ITEM}
+import world.dragon_fight.{DragonFight}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    combat_1_sweep_living_uses_live_weapon(v, rsa)
+    combat_2_swung_uses_attack_weapon(v, rsa)
+    combat_3_riptide_spin_offhand_and_switched_slot(v, rsa)
+    combat_4_wind_burst_on_lethal_end_crystal(v, rsa)
+    combat_5_smash_players_excludes_removed(v, rsa)
+    bosses_1_dragon_hears_crystal_cross_dim(v, rsa)
+    bosses_2_cross_dim_wither_skull_and_wind_charge_thorns(v, rsa)
+    bosses_3_shrieker_in_flight_vibration_cross_dim(v, rsa)
+    bosses_4_5_6_and_sweep_removed_players(v, rsa)
+    println("ok")
+}
+
+fn parse_health(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn send_move(rig: mut Rig, a: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(a, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+// Combat #1 (D2226 regression): `sweep_living` uses live `weapon_of(con)`, not `attack_weapon(con)`,
+// while primary target `follow_looks` keeps `attack_weapon(con)`.
+fn combat_1_sweep_living_uses_live_weapon(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-c1"), String("Sweeper"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Sweeper"))
+    rig.console(String("tp Sweeper 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    // Ensure on_ground = true and stationary so sweep triggers.
+    send_move(mut rig, a, 0.5, -60.0, 0.5, 1u8)
+
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c1_g\"]\}"))
+    rig.console(String("summon minecraft:pig 1.2 -60 2.0 \{NoAI:1b,Health:20.0f,attributes:[\{id:\"minecraft:max_health\",base:20.0d\}],Tags:[\"c1_p\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() >= seen_before + 2, "guardian/pig not seen")
+    let guard_id = rig.clients[a].seen[seen_before]
+
+    rig.console(String("item replace entity Sweeper weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:fire_aspect\":2\}]"))
+    rig.console(String("damage Sweeper 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    send_move(mut rig, a, 0.5, -60.0, 0.5, 1u8)
+
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Sweeper Health")))
+    assert(hp_dead <= 0.0, "Combat #1: expected Guardian spikes to kill Sweeper, hp={hp_dead}")
+    let g_fire = parse_int(answer(mut rig, String("data get entity @e[tag=c1_g,limit=1] Fire")))
+    assert(g_fire > 0, "Combat #1: expected primary Guardian to still be ignited via attack_weapon: Fire={g_fire}")
+    let pig_hp = parse_health(answer(mut rig, String("data get entity @e[tag=c1_p,limit=1] Health")))
+    assert(pig_hp < 20.0, "Combat #1: expected swept Pig to take sweep damage: hp={pig_hp}")
+    let pig_fire = parse_int(answer(mut rig, String("data get entity @e[tag=c1_p,limit=1] Fire")))
+    assert(pig_fire <= 0, "Combat #1: expected swept Pig NOT to be ignited after mainhand dropped: Fire={pig_fire}")
+
+    stopped(mut rig)
+    println("ok 1 combat sweep_living live weapon")
+}
+
+// Combat #2: `swung` uses `attack_weapon(con)` so `attack_after` runs `minecraft:used`,
+// Mace `reset_fall`, and `wear_taken` (including break at 1 durability) after lethal spikes.
+fn combat_2_swung_uses_attack_weapon(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-c2"), String("Macer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Macer"))
+    rig.console(String("scoreboard objectives add u_mace minecraft.used:minecraft.mace"))
+    rig.console(String("scoreboard objectives add u_sword minecraft.used:minecraft.diamond_sword"))
+    rig.console(String("scoreboard objectives add b_sword minecraft.broken:minecraft.diamond_sword"))
+    rig.console(String("tp Macer 0.5 -57 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c2_g\"]\}"))
+    rig.tick()
+    let guard_id = rig.clients[a].seen[seen_before]
+
+    rig.console(String("item replace entity Macer weapon.mainhand with minecraft:mace"))
+    rig.console(String("damage Macer 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    // Fall > 1.5 blocks in air so `can_smash` is true.
+    send_move(mut rig, a, 0.5, -57.5, 0.5, 0u8)
+    send_move(mut rig, a, 0.5, -59.5, 0.5, 0u8)
+
+    rig.send(a, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Macer Health")))
+    assert(hp_dead <= 0.0, "Combat #2a: expected Guardian spikes to kill Macer, hp={hp_dead}")
+    let used_mace = answer(mut rig, String("scoreboard players get Macer u_mace"))
+    assert(used_mace.contains("has 1"), "Combat #2a: expected minecraft.used:mace == 1, got: {used_mace}")
+    let fall_after = parse_health(answer(mut rig, String("data get entity Macer fall_distance")))
+    assert(fall_after < 0.01, "Combat #2a: expected Mace postHurtEnemy reset_fall -> 0.0, got: {fall_after}")
+    let mace_dmg = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:mace\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(mace_dmg.contains(": 1"), "Combat #2a: expected dropped Mace to take 1 durability wear, got: {mace_dmg}")
+
+    // 2b: 1-durability diamond sword breaks on lethal Guardian spikes (ITEM_BROKEN + event 47).
+    let b = rig.join(String("Breaker"))
+    rig.console(String("gamemode survival Breaker"))
+    rig.console(String("tp Breaker 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(b)
+    rig.tick()
+    rig.console(String("item replace entity Breaker weapon.mainhand with minecraft:diamond_sword[minecraft:damage=1560]"))
+    rig.console(String("damage Breaker 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.send(b, packet(ServerboundAttack { entity_id: guard_id }, State.Play))
+    rig.tick()
+
+    let b_dead = parse_health(answer(mut rig, String("data get entity Breaker Health")))
+    assert(b_dead <= 0.0, "Combat #2b: expected Guardian spikes to kill Breaker, hp={b_dead}")
+    let used_sw = answer(mut rig, String("scoreboard players get Breaker u_sword"))
+    assert(used_sw.contains("has 1"), "Combat #2b: expected minecraft.used:diamond_sword == 1, got: {used_sw}")
+    let broken_sw = answer(mut rig, String("scoreboard players get Breaker b_sword"))
+    assert(broken_sw.contains("has 1"), "Combat #2b: expected minecraft.broken:diamond_sword == 1, got: {broken_sw}")
+
+    stopped(mut rig)
+    println("ok 2 combat swung uses attack_weapon")
+}
+
+// Combat #3: Riptide spin with trident in offhand or non-selected hotbar slot tracks `spin_slot`
+// drop entity in `drop_all` and consumes it in `attack_after` on lethal Guardian spikes.
+fn combat_3_riptide_spin_offhand_and_switched_slot(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-c3"), String("OffRip"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("fill -2 -60 -2 2 -59 10 minecraft:water"))
+    rig.console(String("scoreboard objectives add u_tri minecraft.used:minecraft.trident"))
+    rig.console(String("scoreboard objectives add u_sw minecraft.used:minecraft.diamond_sword"))
+
+    // 3a: Trident in offhand, diamond sword in mainhand.
+    rig.console(String("gamemode survival OffRip"))
+    rig.console(String("tp OffRip 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.5 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c3_g1\"]\}"))
+    rig.console(String("item replace entity OffRip weapon.mainhand with minecraft:diamond_sword"))
+    rig.console(String("item replace entity OffRip weapon.offhand with minecraft:trident[minecraft:enchantments=\{\"minecraft:riptide\":3\}]"))
+    rig.console(String("damage OffRip 19 minecraft:generic"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    // Ready offhand trident (hand = 1) for 12 ticks, release to launch spin, step into Guardian.
+    rig.send(a, packet(ServerboundUseItem { hand: 1, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(a, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+    rig.tick()
+    send_move(mut rig, a, 0.5, -60.0, 2.2, 0u8)
+
+    let hp1 = parse_health(answer(mut rig, String("data get entity OffRip Health")))
+    assert(hp1 <= 0.0, "Combat #3a: expected Guardian spikes to kill offhand Riptide OffRip, hp={hp1}")
+    let u_tri1 = answer(mut rig, String("scoreboard players get OffRip u_tri"))
+    let u_sw1 = answer(mut rig, String("scoreboard players get OffRip u_sw"))
+    assert(u_tri1.contains("has 2"), "Combat #3a: expected minecraft.used:trident == 2 (1 release + 1 attack), got: {u_tri1}")
+    assert(not u_sw1.contains("has 1"), "Combat #3a: expected minecraft.used:diamond_sword == 0, got: {u_sw1}")
+    let tri_dmg1 = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:trident\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(tri_dmg1.contains(": 2"), "Combat #3a: expected dropped offhand trident damage == 2 (1 release + 1 attack), got: {tri_dmg1}")
+    let sw_dmg1 = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_sword\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(not sw_dmg1.contains(": 1"), "Combat #3a: expected dropped mainhand sword to have no wear, got: {sw_dmg1}")
+
+    // 3b: Trident in hotbar.0, switch hotbar selection to slot 1 (holding diamond sword) during spin.
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("kill @e[tag=c3_g1]"))
+    rig.tick()
+    let b = rig.join(String("SwapRip"))
+    rig.console(String("gamemode survival SwapRip"))
+    rig.console(String("tp SwapRip 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(b)
+    rig.tick()
+    rig.console(String("summon minecraft:guardian 0.5 -60 2.5 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c3_g2\"]\}"))
+    rig.console(String("item replace entity SwapRip hotbar.0 with minecraft:trident[minecraft:enchantments=\{\"minecraft:riptide\":3\}]"))
+    rig.console(String("item replace entity SwapRip hotbar.1 with minecraft:diamond_sword"))
+    rig.console(String("damage SwapRip 19 minecraft:generic"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    rig.send(b, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick()
+    rig.send(b, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(b, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+    rig.send(b, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.tick()
+    send_move(mut rig, b, 0.5, -60.0, 2.2, 0u8)
+
+    let hp2 = parse_health(answer(mut rig, String("data get entity SwapRip Health")))
+    assert(hp2 <= 0.0, "Combat #3b: expected Guardian spikes to kill switched-slot Riptide SwapRip, hp={hp2}")
+    let u_tri2 = answer(mut rig, String("scoreboard players get SwapRip u_tri"))
+    let u_sw2 = answer(mut rig, String("scoreboard players get SwapRip u_sw"))
+    assert(u_tri2.contains("has 2"), "Combat #3b: expected minecraft.used:trident == 2 (1 release + 1 attack), got: {u_tri2}")
+    assert(not u_sw2.contains("has 1"), "Combat #3b: expected minecraft.used:diamond_sword == 0, got: {u_sw2}")
+    let tri_dmg2 = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:trident\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(tri_dmg2.contains(": 2"), "Combat #3b: expected dropped hotbar.0 trident damage == 2 (1 release + 1 attack), got: {tri_dmg2}")
+    let sw_dmg2 = answer(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_sword\"\}\},limit=1] Item.components.\"minecraft:damage\""))
+    assert(not sw_dmg2.contains(": 1"), "Combat #3b: expected dropped hotbar.1 sword to have no wear, got: {sw_dmg2}")
+
+    stopped(mut rig)
+    println("ok 3 combat riptide spin offhand and switched slot")
+}
+
+// Combat #4: `unliving_post_attack` uses `attack_weapon(con)` so Wind Burst still runs when a
+// falling Mace smash breaks an End Crystal and its explosion kills the attacker.
+fn combat_4_wind_burst_on_lethal_end_crystal(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-c4"), String("Buster"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Buster"))
+    rig.console(String("tp Buster 0.5 -57 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:end_crystal 0.5 -60 2.5"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before, "end_crystal not seen")
+    let crystal_id = rig.clients[a].seen[seen_before]
+
+    rig.console(String("item replace entity Buster weapon.mainhand with minecraft:mace[minecraft:enchantments=\{\"minecraft:wind_burst\":3\}]"))
+    rig.console(String("damage Buster 19 minecraft:generic"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    // Fall > 1.5 blocks in air (`fall_distance > 1.5`) so Wind Burst predicate passes.
+    send_move(mut rig, a, 0.5, -57.5, 0.5, 0u8)
+    send_move(mut rig, a, 0.5, -59.5, 0.5, 0u8)
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: crystal_id }, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let hp_dead = parse_health(answer(mut rig, String("data get entity Buster Health")))
+    assert(hp_dead <= 0.0, "Combat #4: expected End Crystal explosion to kill 1 HP Buster, hp={hp_dead}")
+    // 1 explode packet from the End Crystal + 1 explode packet from Wind Burst!
+    let blasts = count_heard(rig.clients[a].heard, "explode")
+    assert(blasts >= 2, "Combat #4: expected Wind Burst explosion after lethal End Crystal death (blasts >= 2), got: {blasts}")
+
+    stopped(mut rig)
+    println("ok 4 combat wind burst on lethal end crystal")
+}
+
+// Combat #5: `smash_players` excludes `removed` players (dead > 20 ticks).
+fn combat_5_smash_players_excludes_removed(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-c5"), String("Smasher"))
+    var rig = made
+    let b = rig.join(String("DeadPlayer"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival Smasher"))
+    rig.console(String("gamemode survival DeadPlayer"))
+    rig.console(String("tp Smasher 0.5 -57 0.5 0 0"))
+    rig.console(String("tp DeadPlayer 0.5 -60 3.0 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Kill DeadPlayer and wait 25 ticks so `removed = true` (> 20 death ticks).
+    rig.console(String("damage DeadPlayer 40 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:pig 0.5 -60 2.0 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"c5_p\"]\}"))
+    rig.tick()
+    let pig_id = rig.clients[a].seen[seen_before]
+
+    rig.console(String("item replace entity Smasher weapon.mainhand with minecraft:mace"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    send_move(mut rig, a, 0.5, -57.5, 0.5, 0u8)
+    send_move(mut rig, a, 0.5, -59.5, 0.5, 0u8)
+
+    rig.clients[b].heard = List<String>()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundAttack { entity_id: pig_id }, State.Play))
+    rig.tick()
+    rig.clients[b].listening = false
+
+    let motions = count_heard(rig.clients[b].heard, "set_entity_motion")
+    assert(motions == 0, "Combat #5: expected removed DeadPlayer NOT to receive set_entity_motion from Mace smash, got: {motions}")
+
+    stopped(mut rig)
+    println("ok 5 combat smash_players excludes removed")
+}
+
+// Bosses #1: `dragon_hears_crystal` resolves cross-dimension player shooter for `STRAFE_PLAYER`
+// transition and 10 HP head `player_explosion` credit.
+fn bosses_1_dragon_hears_crystal_cross_dim(v: Vanilla, rsa: RsaKey) {
+    var v1 = v.copy()
+    v1.world.dims[2].fight = some(DragonFight { scanning: false, killed: false, previously_killed: false, dragon: some(Uuid { most: (1i64 << 32) | 2i64, least: (3i64 << 32) | 4i64 }) })
+    let (made, a) = one_player(v1, rsa, String("cal1467-b1"), String("Archer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Archer"))
+    rig.console(String("scoreboard objectives add k_dragon minecraft.killed:minecraft.ender_dragon"))
+    rig.console(String("tp Archer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.console(String("execute in minecraft:the_end run forceload add 496 496 516 516"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 492 79 492 508 79 518 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_end run fill 492 80 492 508 92 518 minecraft:air"))
+
+    // 1a: HOLDING_PATTERN (phase 0) fight dragon transitions to STRAFE_PLAYER (phase 1) when an
+    // Overworld player's arrow destroys an End Crystal in The End.
+    rig.console(String("execute in minecraft:the_end run summon minecraft:ender_dragon 500.5 85 500.5 \{UUID:[I;1,2,3,4],NoAI:1b,DragonPhase:0,Tags:[\"b1_dr1\"]\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:end_crystal 500.5 80 512.5 \{Tags:[\"b1_c1\"]\}"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run summon minecraft:arrow 500.5 83.5 512.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b1_a1\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_a1,limit=1] Owner set from entity Archer UUID"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let c1_alive = answer(mut rig, String("execute in minecraft:the_end if entity @e[tag=b1_c1]"))
+    assert(not c1_alive.contains("Test passed"), "Bosses #1a: expected arrow to destroy End Crystal")
+    let phase = parse_int(answer(mut rig, String("data get entity @e[tag=b1_dr1,limit=1] DragonPhase")))
+    assert(phase == 1, "Bosses #1a: expected EnderDragon to transition HOLDING_PATTERN (0) -> STRAFE_PLAYER (1) for cross-dim player, got DragonPhase={phase}")
+
+    // 1b: Lethal 10 HP head explosion when crystal is dragon's nearestCrystal (sitting phase so
+    // handleKillingBlow does not clamp to 1.0 HP) credits kill to Overworld Archer.
+    rig.console(String("data merge entity @e[tag=b1_dr1,limit=1] \{Health:5.0f,DragonPhase:6\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:end_crystal 500.5 80 512.5 \{Tags:[\"b1_c2\"]\}"))
+    // Let checkCrystals (1 in 10 per tick) link nearestCrystal; keep health low after healing.
+    for _ in 0..120 {
+        rig.tick()
+    }
+    rig.console(String("data merge entity @e[tag=b1_dr1,limit=1] \{Health:5.0f\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:arrow 500.5 83.5 512.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b1_a2\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_a2,limit=1] Owner set from entity Archer UUID"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let dr2_out = answer(mut rig, String("data get entity @e[tag=b1_dr1,limit=1] Health"))
+    assert(dr2_out.contains("No entity was found") or parse_health(dr2_out) <= 0.0, "Bosses #1b: expected dragon healed by crystal to die from 10 HP crystal explosion, got: {dr2_out}")
+    let killed = answer(mut rig, String("scoreboard players get Archer k_dragon"))
+    assert(killed.contains("has 1"), "Bosses #1b: expected Overworld Archer to get ender_dragon kill credit, got: {killed}")
+
+    stopped(mut rig)
+    println("ok 6 bosses dragon_hears_crystal cross-dim")
+}
+
+// Bosses #2: Cross-dimension `WitherSkull` and `BreezeWindCharge` resolve mob owners across loaded
+// dimensions so victim-worn Thorns runs (for both player and mob victims).
+fn bosses_2_cross_dim_wither_skull_and_wind_charge_thorns(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-b2"), String("Thorny"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("forceload add 100 0"))
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 492 79 492 508 79 508 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_end run fill 492 80 492 508 88 508 minecraft:air"))
+    rig.console(String("gamemode survival Thorny"))
+    rig.console(String("execute in minecraft:the_end run tp Thorny 500.5 80 500.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Equip Thorns 7 chestplate (7 * 0.15 = 1.05 -> 100% deterministic proc) + Resistance II so player survives.
+    rig.console(String("effect give Thorny minecraft:resistance 600 1 true"))
+    rig.console(String("item replace entity Thorny armor.chest with minecraft:diamond_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":7\}]"))
+
+    // 2a: Overworld Wither's WitherSkull hits End player wearing Thorns -> Wither takes Thorns damage + chestplate wears.
+    rig.console(String("summon minecraft:wither 100.5 -60 0.5 \{NoAI:1b,Health:200.0f,Tags:[\"b2_w1\"]\}"))
+    rig.tick()
+    let w1_before = parse_health(answer(mut rig, String("data get entity @e[tag=b2_w1,limit=1] Health")))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:wither_skull 500.5 82.0 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_ws1\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_ws1,limit=1] Owner set from entity @e[tag=b2_w1,limit=1] UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let w1_after = parse_health(answer(mut rig, String("data get entity @e[tag=b2_w1,limit=1] Health")))
+    assert(w1_after < w1_before, "Bosses #2a: expected cross-dim Wither to take Thorns damage from End player: before={w1_before}, after={w1_after}")
+    let chest_dmg1 = parse_int(answer(mut rig, String("data get entity Thorny equipment.chest.components.\"minecraft:damage\"")))
+    assert(chest_dmg1 >= 2, "Bosses #2a: expected player Thorns chestplate to take >= 2 durability wear, got: {chest_dmg1}")
+
+    // 2b: Overworld Wither's WitherSkull hits End Vindicator (non-undead -> Thorns hurts Wither)
+    //     and End Zombie (`#wither_friends` -> Wither immune across dimensions) (`mob_worn_on_mob_with`).
+    rig.console(String("summon minecraft:wither 100.5 -60 4.5 \{NoAI:1b,Health:200.0f,Tags:[\"b2_w2\"]\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:vindicator 505.5 80 500.5 \{NoAI:1b,Health:40.0f,attributes:[\{id:\"minecraft:max_health\",base:40.0d\}],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\},Tags:[\"b2_v1\"]\}"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:zombie 505.5 80 504.5 \{NoAI:1b,Health:40.0f,attributes:[\{id:\"minecraft:max_health\",base:40.0d\}],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\},Tags:[\"b2_z1\"]\}"))
+    rig.tick()
+    let w2_before = parse_health(answer(mut rig, String("data get entity @e[tag=b2_w2,limit=1] Health")))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:wither_skull 505.5 82.0 504.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_ws2z\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_ws2z,limit=1] Owner set from entity @e[tag=b2_w2,limit=1] UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let w2_after_z = parse_health(answer(mut rig, String("data get entity @e[tag=b2_w2,limit=1] Health")))
+    assert(w2_after_z == w2_before, "Bosses #2b: expected cross-dim Wither to remain immune to #wither_friends Zombie Thorns: before={w2_before}, after={w2_after_z}")
+    rig.console(String("execute in minecraft:the_end run summon minecraft:wither_skull 505.5 82.0 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_ws2v\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_ws2v,limit=1] Owner set from entity @e[tag=b2_w2,limit=1] UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let w2_after = parse_health(answer(mut rig, String("data get entity @e[tag=b2_w2,limit=1] Health")))
+    assert(w2_after < w2_before, "Bosses #2b: expected cross-dim Wither to take Thorns damage from End Vindicator: before={w2_before}, after={w2_after}")
+
+    // 2c: Overworld Breeze's BreezeWindCharge hits End player AND End Zombie wearing Thorns.
+    // Re-position Thorny after WitherSkull explosion knockback, clear Wither effect, and summon fresh Zombie.
+    rig.console(String("effect clear Thorny minecraft:wither"))
+    rig.console(String("execute in minecraft:the_end run tp Thorny 500.5 80 500.5 0 0"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:zombie 505.5 80 505.5 \{NoAI:1b,Health:40.0f,attributes:[\{id:\"minecraft:max_health\",base:40.0d\}],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\},Tags:[\"b2_z2\"]\}"))
+    rig.console(String("summon minecraft:breeze 100.5 -60 8.5 \{NoAI:1b,Health:30.0f,Tags:[\"b2_br1\"]\}"))
+    rig.console(String("summon minecraft:breeze 100.5 -60 12.5 \{NoAI:1b,Health:30.0f,Tags:[\"b2_br2\"]\}"))
+    rig.tick()
+    rig.accept_pending(a)
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let br1_before = parse_health(answer(mut rig, String("data get entity @e[tag=b2_br1,limit=1] Health")))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:breeze_wind_charge 500.5 82.0 500.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_wc1\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_wc1,limit=1] Owner set from entity @e[tag=b2_br1,limit=1] UUID"))
+    let br2_before = parse_health(answer(mut rig, String("data get entity @e[tag=b2_br2,limit=1] Health")))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:breeze_wind_charge 505.5 82.0 505.5 \{Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_wc2\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_wc2,limit=1] Owner set from entity @e[tag=b2_br2,limit=1] UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let br1_after = parse_health(answer(mut rig, String("data get entity @e[tag=b2_br1,limit=1] Health")))
+    assert(br1_after < br1_before, "Bosses #2c: expected cross-dim Breeze to take Thorns damage from End player: before={br1_before}, after={br1_after}")
+    let br2_after = parse_health(answer(mut rig, String("data get entity @e[tag=b2_br2,limit=1] Health")))
+    assert(br2_after < br2_before, "Bosses #2c: expected cross-dim Breeze to take Thorns damage from End Zombie: before={br2_before}, after={br2_after}")
+
+    stopped(mut rig)
+    println("ok 7 bosses cross-dim wither skull and wind charge thorns")
+}
+
+// Bosses #3: `SculkShriekerBlockEntity` resolves in-flight vibration player sources after the
+// triggering player changes dimensions before arrival (both direct and via `SculkSensor` relay).
+fn bosses_3_shrieker_in_flight_vibration_cross_dim(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-b3"), String("Traveler"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("execute in minecraft:the_end run forceload add 500 500"))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 498 79 498 502 79 502 minecraft:obsidian"))
+    rig.console(String("execute in minecraft:the_end run fill 498 80 498 502 84 502 minecraft:air"))
+
+    // 3a: Vibration in flight directly into Sculk Shrieker: lever at (0,-60,0) right next to
+    // Sculk Sensor at (0,-60,1) relays `sculk_sensor_tendrils_clicking` to Sculk Shrieker at
+    // (0,-60,7) (6 ticks travel time). Wait 2 ticks so sensor relays to shrieker, then teleport
+    // Traveler to The End BEFORE the vibration arrives at the shrieker!
+    rig.console(String("gamemode survival Traveler"))
+    rig.console(String("setblock 0 -60 0 minecraft:stone_button[face=floor,powered=false]"))
+    rig.console(String("setblock 0 -60 1 minecraft:sculk_sensor"))
+    rig.console(String("setblock 0 -60 7 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("tp Traveler 0.5 -60 -1.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Press button -> sensor receives after 1 tick and relays 6-tick vibration to shrieker;
+    // teleport Traveler to The End at tick 2 while shrieker's vibration is in flight.
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.tick()
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run tp Traveler 500.5 80 500.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let shrieked1 = answer(mut rig, String("execute if block 0 -60 7 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(shrieked1.contains("Test passed"), "Bosses #3a: expected Overworld shrieker to shriek after player changed dim mid-flight: {shrieked1}")
+    let warn1 = parse_int(answer(mut rig, String("data get entity Traveler warden_spawn_tracker.warning_level")))
+    assert(warn1 == 1, "Bosses #3a: expected cross-dim Traveler warning_level == 1, got: {warn1}")
+
+    // 3b: Vibration in flight BEFORE reaching Sculk Sensor -> relayed to Sculk Shrieker while player is in The End!
+    rig.console(String("setblock 0 -60 7 minecraft:air"))
+    rig.console(String("setblock 0 -60 1 minecraft:air"))
+    rig.console(String("setblock 10 -60 0 minecraft:stone_button[face=floor,powered=false]"))
+    rig.console(String("setblock 10 -60 6 minecraft:sculk_sensor"))
+    rig.console(String("setblock 10 -60 11 minecraft:sculk_shrieker[can_summon=false]"))
+    rig.console(String("execute in minecraft:overworld run tp Traveler 10.5 -60 -1.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 10, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run tp Traveler 500.5 80 500.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let shrieked2 = answer(mut rig, String("execute if block 10 -60 11 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(shrieked2.contains("Test passed"), "Bosses #3b: expected Sculk Sensor -> Shrieker relay to shriek after player changed dim mid-flight: {shrieked2}")
+
+    stopped(mut rig)
+    println("ok 8 bosses shrieker in-flight vibration cross-dim")
+}
+
+// Bosses #4–#6 + systemic `removed`-player sweep: Elder Guardian fatigue, Warden darkness,
+// Trial Spawner / Vault detection, Beacon, Conduit, Creaking Heart, and `explode` all exclude
+// `removed` players (dead > 20 ticks).
+fn bosses_4_5_6_and_sweep_removed_players(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1467-b456"), String("Ghost"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Ghost"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp Ghost 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Kill Ghost and wait 25 ticks so `removed = true` (> 20 death ticks).
+    rig.console(String("damage Ghost 40 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+
+    // Place Trial Spawner + Vault right beside Ghost's death position, plus a Beacon pyramid + active Beacon,
+    // plus water & Conduit frame + Conduit, plus an Elder Guardian and a Warden.
+    rig.console(String("setblock 2 -60 0 minecraft:trial_spawner\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}],total_mobs:2.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20\}\}"))
+    rig.console(String("setblock -2 -60 0 minecraft:vault"))
+    // 3x3 iron block pyramid under beacon at (0, -61, 4).
+    rig.console(String("fill -1 -62 3 1 -62 5 minecraft:iron_block"))
+    rig.console(String("setblock 0 -61 4 minecraft:beacon\{primary_effect:\"minecraft:speed\"\}"))
+    // Water around Ghost so conduit's `in_water_or_rain` would hold if Ghost weren't removed, plus 16-block prismarine ring + conduit.
+    rig.console(String("setblock 0 -60 0 minecraft:water"))
+    rig.console(String("fill -4 -60 -5 -4 -56 -5 minecraft:prismarine"))
+    rig.console(String("fill -4 -60 -1 -4 -56 -1 minecraft:prismarine"))
+    rig.console(String("fill -4 -60 -5 -4 -60 -1 minecraft:prismarine"))
+    rig.console(String("fill -4 -56 -5 -4 -56 -1 minecraft:prismarine"))
+    rig.console(String("fill -5 -59 -4 -3 -57 -2 minecraft:water"))
+    rig.console(String("setblock -4 -58 -3 minecraft:conduit"))
+    // Summon Elder Guardian and Warden within range (NoAI on Warden won't call applyDarknessAround, so keep AI enabled inside stone box).
+    rig.console(String("fill 5 -60 5 9 -56 9 minecraft:stone"))
+    rig.console(String("fill 6 -59 6 8 -57 8 minecraft:air"))
+    rig.console(String("summon minecraft:warden 7.5 -59 7.5 \{Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:2000L\}\}\}\}"))
+    rig.console(String("summon minecraft:elder_guardian 0.5 -56 -6.5 \{NoGravity:1b\}"))
+
+    // Listen for ClientboundGameEvent(10) / ClientboundExplode on removed Ghost.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    // Trigger a nearby explosion (summon TNT with Fuse:1, far enough from beacon/blocks but well within 64-block explode packet range).
+    rig.console(String("summon minecraft:tnt 0.5 -58 14.5 \{Fuse:1s\}"))
+    // Tick 1220 ticks so Elder Guardian hits `(tickCount + id) % 1200 == 0`, Warden runs
+    // `applyDarknessAround` 10x, Beacon pulses 15x, Conduit pulses 30x, Trial Spawner & Vault tick 1220x.
+    rig.tick_n(1220)
+    rig.clients[a].listening = false
+
+    let eff_pkts = count_heard(rig.clients[a].heard, "update_mob_effect")
+    assert(eff_pkts == 0, "Bosses #4/#5/Sweep: removed Ghost must receive NO Mining Fatigue, Darkness, Speed, or Conduit Power (update_mob_effect), got: {eff_pkts}")
+    let elder_events = count_heard(rig.clients[a].heard, "game_event")
+    assert(elder_events == 0, "Bosses #4: removed Ghost must receive NO GUARDIAN_ELDER_EFFECT game_event, got: {elder_events}")
+    let explode_pkts = count_heard(rig.clients[a].heard, "explode")
+    assert(explode_pkts == 0, "Sweep (explode): removed Ghost must receive NO ClientboundExplode, got: {explode_pkts}")
+    let particle_pkts = count_heard(rig.clients[a].heard, "level_particles")
+    assert(particle_pkts == 0, "Sweep (sendParticles): removed Ghost must receive NO ClientboundLevelParticles, got: {particle_pkts}")
+    let ts_waiting = answer(mut rig, String("execute if block 2 -60 0 minecraft:trial_spawner[trial_spawner_state=waiting_for_players]"))
+    assert(ts_waiting.contains("Test passed"), "Bosses #6: Trial Spawner must stay waiting_for_players for removed Ghost: {ts_waiting}")
+    let v_inactive = answer(mut rig, String("execute if block -2 -60 0 minecraft:vault[vault_state=inactive]"))
+    assert(v_inactive.contains("Test passed"), "Bosses #6: Vault must stay inactive for removed Ghost: {v_inactive}")
+
+    stopped(mut rig)
+    println("ok 9 bosses 4-6 and removed-player sweep")
+}

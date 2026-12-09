@@ -1,0 +1,430 @@
+/// Unit tests for CAL-1497 (Round 40 normal-play fixes across `vehicles-leads` #1-#2 and
+/// `movement` #1-#2):
+/// 1. `vehicles-leads` #1 (`D2253` regression):
+///    When a ridden minecart or boat crosses an End/Nether portal (`moved_away == true`),
+///    `Entities.cart_pushes_removed` and `Entities.boat_pushes_removed` skip all departing
+///    portal passengers (players, iron golems, nested boat-in-minecart passengers, wide /
+///    `#cannot_be_pushed_onto_boats` boat passengers — recursively) while still pushing
+///    non-departing bystanders in `oldLevel` and preserving non-portal destruction pushes.
+/// 2. `vehicles-leads` #2 (`Minecart.move_along_track` `not self.body.removed` guard):
+///    After `handlePortal()` marks `self.body.removed = true`, `Minecart.move_along_track`
+///    skips applying the departed player's `intent` (`+ ix * 0.001`, `+ iz * 0.001`, `halt = false`),
+///    so an unpowered powered rail still halts/brakes the removed cart.
+/// 3. `movement` #1 (`Living.ai_start_as` 0.98 velocity decay when `not can_simulate_movement`):
+///    `Living.ai_start_as(immobile, can_simulate)` scales `vx`/`vy`/`vz` by `0.98` before the
+///    `0.003` clamp when `not can_simulate`, decaying a dying player-steered Horse's velocity
+///    during its 20-tick death animation without double-scaling or breaking alive `travelRidden`.
+/// 4. `movement` #2 (Split alive-only `steering_player` from alive-or-dying `client_steered`):
+///    `Entities.piston_push` (Slime Block bounce) and `Entities.shove` (piston / shulker-box lid /
+///    peeking shulker push) treat a dying player-steered living mount as client-authoritative
+///    (`canSimulateMovement() == false`, `isLocalInstanceAuthoritative() == false`), while
+///    `Entities.entity_known_speed` keeps alive-only semantics (`Entity.getKnownSpeed`).
+module test.cal_1497
+
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundPlayerInput}
+import protocol.state.{State}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.experience_orb.{Follower}
+import world.living.{LivingFacts}
+import world.mob.{HORSE, Mob}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    portal_vehicles_skip_departing_passengers(v, rsa)
+    minecart_move_along_track_removed_skips_intent(v, rsa)
+    dying_steered_mount_velocity_decay(v, rsa)
+    dying_steered_mount_piston_shove_and_known_speed(v, rsa)
+    println("ok")
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn parse_vec3_from_reply(reply: String) -> (f64, f64, f64) {
+    let lb = reply.find("[") ?? panic("no '[' in reply: {reply}")
+    let rb = reply.find("]") ?? panic("no ']' in reply: {reply}")
+    let inner = reply[lb + 1..rb]
+    let parts = inner.split(",")
+    assert(parts.len() == 3, "expected 3 values in: {reply}")
+    var vals = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") {
+            s = s[..s.len() - 1]
+        }
+        let n = f64.parse(s) ?? panic("bad float {s} in {reply}")
+        vals.push(n)
+    }
+    return (vals[0], vals[1], vals[2])
+}
+
+fn find_heard(heard: List<String>, needle: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == needle {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn item_tag(id: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(m)
+}
+
+// Fix 1 (vehicles-leads #1): Ridden minecarts and boats crossing a portal skip all departing
+// passengers (players, iron golems, nested boat-in-minecart passengers, wide boat passengers) in
+// `cart_pushes_removed` and `boat_pushes_removed`, while still pushing non-departing bystanders.
+fn portal_vehicles_skip_departing_passengers(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1497-portal-push"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Rider"))
+    rig.console(String("gamemode creative Rider"))
+    rig.console(String("fill -4 -61 -4 18 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 18 -54 10 minecraft:air"))
+    rig.console(String("tp Rider 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 1a. Fast player-ridden minecart crossing End portal next to a bystander minecart:
+    // Rider must NOT receive a spurious `set_entity_motion` push in the destination dimension,
+    // while the bystander minecart in Overworld MUST still be pushed by the old removed cart.
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:minecart 0.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1497_p\"]\}"))
+    rig.console(String("summon minecraft:minecart 1.52 -60.0 0.5 \{Motion:[0.0d,0.0d,0.0d],Tags:[\"c1497_bystander\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c1497_p,limit=1]"))
+    rig.accept_pending(c)
+    var rider_crossed = false
+    var spurious_motion = false
+    for _ in 0..4 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if let resp = find_heard(rig.clients[c].heard, "respawn", 0) {
+            rider_crossed = true
+            // Any `set_entity_motion` after `respawn` for the player would come from a spurious
+            // `player_pushes` drain after `Shown.Travel`.
+            if find_heard(rig.clients[c].heard, "set_entity_motion", resp + 1) != none {
+                spurious_motion = true
+            }
+            break
+        }
+    }
+    assert(rider_crossed, "1a: player-ridden minecart must cross End portal")
+    assert(not spurious_motion, "1a: departing player must NOT get spurious set_entity_motion after portal crossing: {rig.clients[c].heard.join(" ")}")
+    let p_mot = answer(mut rig, String("data get entity Rider Motion"))
+    let (pvx, _, pvz) = parse_vec3_from_reply(p_mot)
+    assert(pvx.abs() < 1.0e-9 and pvz.abs() < 1.0e-9, "1a: departing player must have 0 horizontal push velocity, got {p_mot}")
+    let bystander_mot = answer(mut rig, String("execute in minecraft:overworld run data get entity @e[tag=c1497_bystander,limit=1] Motion"))
+    let (bvx, _, _) = parse_vec3_from_reply(bystander_mot)
+    assert(bvx.abs() > 1.0e-5, "1a: non-departing bystander minecart in Overworld must still be pushed, got {bystander_mot}")
+
+    // Return Rider to Overworld and clean up End platform entities.
+    rig.console(String("ride Rider dismount"))
+    rig.console(String("execute in minecraft:the_end run kill @e[type=!minecraft:player]"))
+    rig.console(String("execute in minecraft:overworld run tp Rider 6.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 1b. Fast minecart carrying Iron Golem crossing End portal:
+    // Departing Iron Golem must arrive in the End with 0 horizontal velocity (not pushed by
+    // `cart_pushes_removed`).
+    rig.console(String("setblock 4 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:minecart 4.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1497_ig\"],Passengers:[\{id:\"minecraft:iron_golem\",NoAI:1b,Tags:[\"ig1497\"]\}]\}"))
+    rig.tick()
+    rig.tick()
+    let ig_mot = answer(mut rig, String("execute in minecraft:the_end run data get entity @e[tag=ig1497,limit=1] Motion"))
+    let (igvx, _, igvz) = parse_vec3_from_reply(ig_mot)
+    assert(igvx.abs() < 1.0e-9 and igvz.abs() < 1.0e-9, "1b: departing iron golem must NOT be pushed by cart_pushes_removed, got {ig_mot}")
+    rig.console(String("execute in minecraft:the_end run kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 1c. Fast minecart carrying Boat carrying Pig (recursive passenger!) crossing End portal:
+    // Both the Boat and its nested Pig passenger must arrive in the End unpushed on the portal
+    // crossing tick (tick 2).
+    rig.console(String("setblock 8 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:minecart 8.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1497_nest\"],Passengers:[\{id:\"minecraft:oak_boat\",Tags:[\"bt1497_nest\"],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,Tags:[\"pg1497_nest\"]\}]\}]\}"))
+    rig.tick()
+    rig.console(String("data modify entity @e[tag=pg1497_nest,limit=1] Motion set value [0.0d,0.0d,0.0d]"))
+    rig.tick()
+    let nest_pig_mot = answer(mut rig, String("execute in minecraft:the_end run data get entity @e[tag=pg1497_nest,limit=1] Motion"))
+    let (npvx, _, npvz) = parse_vec3_from_reply(nest_pig_mot)
+    // In `the_end` on the arrival tick, the live cart's `AbstractMinecart.push` via the nested
+    // pig's `pushEntities()` gives exactly `-0.05f32 / 4 = -0.012500000186264515` along Z; if
+    // Overworld's `cart_pushes_removed` had spuriously pushed the departing nested pig too, it
+    // would have added an extra `-0.025` (`-0.0375` total).
+    assert(npvx.abs() < 1.0e-9 and (npvz - (-0.012500000186264515)).abs() < 1.0e-9, "1c: nested boat-in-minecart pig must NOT get extra push from cart_pushes_removed, got {nest_pig_mot}")
+    rig.console(String("execute in minecraft:the_end run kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 1d. Boat carrying Iron Golem crossing End portal while moving/floating in water:
+    // `float_boat` moves the removed boat post-portal, but `boat_pushes_removed` must skip the
+    // departing wide/iron-golem passenger.
+    rig.console(String("setblock 12 -60 0 minecraft:end_portal"))
+    rig.console(String("setblock 13 -60 0 minecraft:water"))
+    rig.console(String("summon minecraft:oak_boat 12.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"bt1497_ig\"],Passengers:[\{id:\"minecraft:iron_golem\",NoAI:1b,Tags:[\"ig1497_bt\"]\}]\}"))
+    rig.tick()
+    rig.tick()
+    let bt_ig_mot = answer(mut rig, String("execute in minecraft:the_end run data get entity @e[tag=ig1497_bt,limit=1] Motion"))
+    let (bigvx, _, bigvz) = parse_vec3_from_reply(bt_ig_mot)
+    assert(bigvx.abs() < 1.0e-9 and bigvz.abs() < 1.0e-9, "1d: departing boat iron golem must NOT be pushed by boat_pushes_removed, got {bt_ig_mot}")
+
+    stopped(mut rig)
+    println("ok 1 portal-crossing vehicles skip departing passengers (including recursive) in post-removal pushes")
+}
+
+// Fix 2 (vehicles-leads #2): `Minecart.move_along_track` guards applying `intent` with
+// `not self.body.removed`, so a portal-removed minecart on an unpowered powered rail does not
+// apply the departed player's movement intent or clear `halt = false`.
+fn minecart_move_along_track_removed_skips_intent(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1497-cart-intent"), String("Driver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Driver"))
+    rig.console(String("gamemode creative Driver"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -54 10 minecraft:air"))
+    rig.console(String("tp Driver 0.5 -60 4.5 270 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case 2a (control — alive): player holding W (forward east, yaw=270 -> +X) in a slow minecart
+    // (`vx = 0.02 < 0.03`, `vx^2 < 0.01`) on an unpowered powered rail -> intent clears `halt` so
+    // the cart keeps moving east instead of halting to 0.
+    rig.console(String("setblock 0 -60 0 minecraft:powered_rail[shape=east_west,powered=false]"))
+    rig.console(String("setblock 1 -60 0 minecraft:powered_rail[shape=east_west,powered=false]"))
+    rig.console(String("summon minecraft:minecart 0.5 -59.9375 0.5 \{Motion:[0.02d,0.0d,0.0d],Tags:[\"c1497_alive\"]\}"))
+    rig.console(String("ride Driver mount @e[tag=c1497_alive,limit=1]"))
+    rig.accept_pending(c)
+    rig.send(c, packet(ServerboundPlayerInput { flags: 1u8 }, State.Play))
+    rig.tick()
+    let alive_mot = answer(mut rig, String("data get entity @e[tag=c1497_alive,limit=1] Motion"))
+    let (avx, _, _) = parse_vec3_from_reply(alive_mot)
+    assert(avx > 0.01, "2a: alive ridden cart with W held on unpowered powered rail must skip halt braking, got {alive_mot}")
+    rig.console(String("ride Driver dismount"))
+    rig.console(String("kill @e[tag=c1497_alive]"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case 2b (portal-removed): minecart at x = 0.40 on unpowered powered_rail at (0, -60, 4)
+    // overlapping end_portal at (-1, -60, 4) (`min_x = -0.09 < 0`), moving east (+0.02) while
+    // Driver holds W (yaw 270 -> +X). On tick 1 it stays alive, moves to x ~ 0.41575, and arms
+    // `portal_process`. On tick 2 `handlePortal()` marks `removed = true` before `move_along_track`:
+    //   - Fixed: skips `intent`, `halt` stops cart at x ~ 0.41575 (`max_x + 0.2 ~ 1.10575`).
+    //   - Buggy: applies `intent` (`halt = false`), moves to x ~ 0.43765 (`max_x + 0.2 ~ 1.12765`).
+    // Bystander cart at x = 1.605 (`min_x = 1.115`) is untouched iff the removed cart halted!
+    rig.console(String("setblock -1 -60 4 minecraft:end_portal"))
+    rig.console(String("setblock 0 -60 4 minecraft:powered_rail[shape=east_west,powered=false]"))
+    rig.console(String("summon minecraft:minecart 0.40 -59.9375 4.5 \{Motion:[0.02d,0.0d,0.0d],Tags:[\"c1497_rem\"]\}"))
+    rig.console(String("summon minecraft:minecart 1.605 -60.0 4.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"c1497_edge\"]\}"))
+    rig.console(String("ride Driver mount @e[tag=c1497_rem,limit=1]"))
+    rig.accept_pending(c)
+    rig.send(c, packet(ServerboundPlayerInput { flags: 1u8 }, State.Play))
+    var rem_crossed = false
+    for _ in 0..4 {
+        rig.tick()
+        let still = answer(mut rig, String("execute in minecraft:overworld positioned 0 -60 4 if entity @e[tag=c1497_rem,distance=..10]"))
+        if not still.contains("Test passed") {
+            rem_crossed = true
+            break
+        }
+    }
+    assert(rem_crossed, "2b: portal-overlapping minecart must cross End portal")
+    let edge_mot = answer(mut rig, String("execute in minecraft:overworld positioned 0 -60 4 run data get entity @e[tag=c1497_edge,distance=..10,limit=1] Motion"))
+    let (evx, _, _) = parse_vec3_from_reply(edge_mot)
+    assert(evx.abs() < 1.0e-9, "2b: portal-removed cart on unpowered powered rail must halt (skip intent) and NOT reach bystander at x=1.605, got {edge_mot}")
+
+    stopped(mut rig)
+    println("ok 2 Minecart.move_along_track skips intent when removed")
+}
+
+// Fix 3 (movement #1): `Living.ai_start_as` decays velocity by 0.98 before the 0.003 clamp when
+// `not can_simulate_movement`, matching Vanilla `LivingEntity.aiStep()` for a dying player-steered
+// Horse without double-scaling or breaking alive `travelRidden`.
+fn dying_steered_mount_velocity_decay(v: Vanilla, rsa: RsaKey) {
+    // 3a. Direct unit test of `Living.ai_start_as(immobile, can_simulate)`.
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var mob = Mob.made(lf, mf, HORSE, 1, 100, 10, 0.0, 0.0, 0.0)
+    mob.living.body.vx = 0.5
+    mob.living.body.vy = -0.25
+    mob.living.body.vz = 0.00305
+    let may_think = mob.living.ai_start_as(true, false)
+    assert(not may_think, "3a: immobile living must not think")
+    assert((mob.living.body.vx - 0.49).abs() < 1.0e-12, "3a: vx must scale by 0.98 -> 0.49, got {mob.living.body.vx}")
+    assert((mob.living.body.vy - (-0.245)).abs() < 1.0e-12, "3a: vy must scale by 0.98 -> -0.245, got {mob.living.body.vy}")
+    // 0.00305 * 0.98 = 0.002989 < 0.003 -> clamped to 0.0!
+    assert(mob.living.body.vz == 0.0, "3a: vz 0.00305 * 0.98 < 0.003 must clamp to 0.0, got {mob.living.body.vz}")
+
+    mob.living.body.vx = 0.5
+    let may_think_sim = mob.living.ai_start_as(false, true)
+    assert(may_think_sim, "3a: mobile simulatable living may think")
+    assert((mob.living.body.vx - 0.5).abs() < 1.0e-12, "3a: can_simulate=true must NOT scale vx by 0.98, got {mob.living.body.vx}")
+
+    // 3b. Full server test: dying saddled Horse ridden by player (saddle kept via drop_chances 0.0)
+    // decays Motion by exactly * 0.98 per tick (NOT undecayed and NOT double-scaled * 0.9604!).
+    let (made, c) = one_player(v, rsa, String("cal1497-dying-decay"), String("Jockey"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Jockey"))
+    rig.console(String("gamemode creative Jockey"))
+    rig.console(String("fill -4 -61 -4 8 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 8 -54 8 minecraft:air"))
+    rig.console(String("tp Jockey 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Alive saddled Horse control: `travelRidden` zeroes server-side Motion to (0, 0, 0).
+    rig.console(String("summon minecraft:horse 0.5 -60.0 0.5 \{UUID:[I;1,0,0,1],Tame:1b,NoAI:0b,Health:20.0f,Motion:[0.4d,0.0d,0.0d],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\},drop_chances:\{saddle:0.0f\},Tags:[\"h1497_live\"]\}"))
+    rig.console(String("ride Jockey mount 00000001-0000-0000-0000-000000000001"))
+    rig.accept_pending(c)
+    rig.tick()
+    let live_mot = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000001 Motion"))
+    let (lvx, lvy, lvz) = parse_vec3_from_reply(live_mot)
+    assert(lvx == 0.0 and lvy == 0.0 and lvz == 0.0, "3b: alive steered horse must still zero Motion in travelRidden, got {live_mot}")
+
+    // Kill the saddled Horse (generic damage, no knockback), then give it an explicit Motion and
+    // verify 3 ticks of exact `* 0.98` decay (0.5 -> 0.49 -> 0.4802 -> 0.470596).
+    rig.console(String("damage 00000001-0000-0000-0000-000000000001 100 minecraft:generic"))
+    rig.console(String("data modify entity 00000001-0000-0000-0000-000000000001 Motion set value [0.5d,0.0d,0.0d]"))
+    rig.tick()
+    let m1 = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000001 Motion"))
+    let (vx1, _, _) = parse_vec3_from_reply(m1)
+    assert((vx1 - 0.49).abs() < 1.0e-9, "3b: tick 1 dying steered horse vx must be 0.49, got {vx1} ({m1})")
+    rig.tick()
+    let m2 = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000001 Motion"))
+    let (vx2, _, _) = parse_vec3_from_reply(m2)
+    assert((vx2 - 0.4802).abs() < 1.0e-9, "3b: tick 2 dying steered horse vx must be 0.4802, got {vx2} ({m2})")
+    rig.tick()
+    let m3 = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000001 Motion"))
+    let (vx3, _, _) = parse_vec3_from_reply(m3)
+    assert((vx3 - 0.470596).abs() < 1.0e-9, "3b: tick 3 dying steered horse vx must be 0.470596, got {vx3} ({m3})")
+
+    stopped(mut rig)
+    println("ok 3 dying player-steered mount decays velocity by 0.98 without double-scaling")
+}
+
+// Fix 4 (movement #2): Split alive-only `steering_player` (for `entity_known_speed`) from
+// alive-or-dying `client_steered` (for `piston_push` Slime Block bounce and `shove`).
+fn dying_steered_mount_piston_shove_and_known_speed(v: Vanilla, rsa: RsaKey) {
+    // 4a. Unit test: `entity_known_speed` stays alive-only (`steering_player`) while a dying
+    // saddled Horse still has `player_controller != none`.
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    let pid = 900
+    let puuid = (111i64, 222i64)
+    var h = Mob.made(lf, mf, HORSE, 2, 20, 2, 0.5, 0.0, 0.5)
+    h.living.equipment[7] = some(item_tag("minecraft:saddle"))
+    h.living.body.known_dx = 0.125
+    es.add_mob(h)
+    assert(es.seat_player(pid, puuid, 20, true), "4a: player must mount horse")
+    let pf = Follower { id: pid, uuid: some(puuid), x: 0.5, y: 0.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, known_dx: 0.75, known_dy: 0.0, known_dz: 0.0 }
+    let live_known = es.entity_known_speed(20, [pf.copy()])!
+    let (lkx, _, _) = live_known
+    assert((lkx - 0.75).abs() < 1.0e-12, "4a: alive steered horse entity_known_speed must use player's 0.75, got {lkx}")
+
+    // Mark horse dying (`health = 0.0`, `removed = false`): `entity_known_speed` must fall back to
+    // horse's own `known_speed_of` (0.125), NOT the player's 0.75!
+    var hl = es.lend_mob(20)!
+    hl.living.set_health(lf, 0.0f32)
+    es.give_back_mob(hl)
+    let dead_known = es.entity_known_speed(20, [pf])!
+    let (dkx, _, _) = dead_known
+    assert((dkx - 0.125).abs() < 1.0e-12, "4a: dying steered horse entity_known_speed must fall back to horse's 0.125, got {dkx}")
+
+    // 4b. Full server test: Slime Block piston pushing a dying player-steered saddled Horse must
+    // NOT impart Slime Block +/-1.0 bounce velocity, whereas an unsaddled dying Horse MUST bounce.
+    let (made, c) = one_player(v, rsa, String("cal1497-dying-piston"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Rider"))
+    rig.console(String("gamemode creative Rider"))
+    rig.console(String("fill -4 -61 -4 12 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 12 -52 10 minecraft:air"))
+    rig.console(String("tp Rider 0.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Steered dying Horse pushed east by Slime Block piston (obsidian under slime block so it
+    // doesn't stick to the stone floor):
+    rig.console(String("setblock 1 -61 0 minecraft:obsidian"))
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 1 -60 0 minecraft:slime_block"))
+    rig.console(String("summon minecraft:horse 2.5 -60.0 0.5 \{UUID:[I;1,0,0,2],Tame:1b,Health:20.0f,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\},drop_chances:\{saddle:0.0f\},Tags:[\"h1497_slime\"]\}"))
+    rig.console(String("ride Rider mount 00000001-0000-0000-0000-000000000002"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("damage 00000001-0000-0000-0000-000000000002 100 minecraft:generic"))
+    rig.console(String("data modify entity 00000001-0000-0000-0000-000000000002 Motion set value [0.0d,0.0d,0.0d]"))
+    rig.console(String("setblock -1 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    let steered_pos = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000002 Pos"))
+    let (spx, _, _) = parse_vec3_from_reply(steered_pos)
+    assert(spx > 2.9, "4b: slime piston must have actually pushed steered horse east, got {steered_pos}")
+    let steered_mot = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000002 Motion"))
+    let (svx, _, _) = parse_vec3_from_reply(steered_mot)
+    assert(svx.abs() < 1.0e-9, "4b: dying player-steered horse must NOT get Slime Block bounce velocity, got {steered_mot}")
+
+    // 4c. Horizontal piston shove on an off-ground dying player-steered Horse must NOT run
+    // server-side `setOnGroundWithMovement` (when `movedVertically == false` and
+    // `isLocalInstanceAuthoritative() == false`), keeping `OnGround: 1b`.
+    rig.console(String("ride Rider dismount"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("setblock 0 -58 4 minecraft:piston[facing=east]"))
+    rig.console(String("summon minecraft:horse 1.5 -58.0 4.5 \{UUID:[I;1,0,0,3],Tame:1b,NoGravity:1b,Health:20.0f,OnGround:0b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\},drop_chances:\{saddle:0.0f\},Tags:[\"h1497_shove\"]\}"))
+    rig.console(String("ride Rider mount 00000001-0000-0000-0000-000000000003"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("damage 00000001-0000-0000-0000-000000000003 100 minecraft:generic"))
+    rig.console(String("data modify entity 00000001-0000-0000-0000-000000000003 OnGround set value 1b"))
+    rig.console(String("setblock -1 -58 4 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    let shoved_pos = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000003 Pos"))
+    let (shpx, _, _) = parse_vec3_from_reply(shoved_pos)
+    assert(shpx > 1.9, "4c: piston must have actually shoved steered horse east, got {shoved_pos}")
+    let shoved_og = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000003 OnGround"))
+    assert(shoved_og.contains("1b"), "4c: horizontal piston shove on dying steered horse must skip setOnGround (keeping OnGround:1b), got {shoved_og}")
+
+    // Contrast: unsaddled dying Horse pushed east by Slime Block piston MUST receive bounce velocity.
+    rig.console(String("ride Rider dismount"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("setblock 7 -61 0 minecraft:obsidian"))
+    rig.console(String("setblock 6 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 7 -60 0 minecraft:slime_block"))
+    rig.console(String("summon minecraft:horse 8.5 -60.0 0.5 \{UUID:[I;1,0,0,4],Tame:1b,Health:20.0f,Tags:[\"h1497_bare\"]\}"))
+    rig.console(String("damage 00000001-0000-0000-0000-000000000004 100 minecraft:generic"))
+    rig.console(String("data modify entity 00000001-0000-0000-0000-000000000004 Motion set value [0.0d,0.0d,0.0d]"))
+    rig.console(String("setblock 5 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    let bare_mot = answer(mut rig, String("data get entity 00000001-0000-0000-0000-000000000004 Motion"))
+    let (bvx, _, _) = parse_vec3_from_reply(bare_mot)
+    assert(bvx > 0.1, "4b contrast: unsaddled dying horse MUST get Slime Block bounce velocity, got {bare_mot}")
+
+    stopped(mut rig)
+    println("ok 4 dying player-steered mount skips Slime bounce and shove owned-side effects while keeping alive-only known_speed")
+}

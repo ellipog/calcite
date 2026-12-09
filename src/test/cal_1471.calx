@@ -1,0 +1,617 @@
+/// Unit tests for CAL-1471 (10 unique root-cause Round 35 normal-play fixes across combat,
+/// bosses, commands-advancements, and villagers):
+///  1. `combat` #1: `player_post_attack` uses `attack_weapon(con)` for primary-target player after
+///     lethal Guardian sweep (`keepInventory` false), while keeping live `weapon_of(con)` for swept
+///     players.
+///  2. `combat` #2: `post_attack_stand` uses `attack_weapon(con)` for primary-target ArmorStand
+///     after lethal Guardian sweep (`keepInventory` false), while keeping live `weapon_of(con)` for
+///     swept ArmorStands.
+///  3. `combat` #3: Riptide trident breaking in `attack_after` from a non-mainhand slot clears
+///     `OFF_HAND` matching `Player.itemAttackInteraction`, while breaking from mainhand preserves
+///     `OFF_HAND`.
+///  4. `bosses` #3: `EnderDragon` wing/head/neck strikes query each box live after earlier strikes
+///     and interleave mobs and players in chunk-section order.
+///  5. `commands-advancements` #1: `shown_boarded` returns `es` before calling
+///     `trigger_started_riding`, so `minecraft:husbandry/ride_a_boat_with_a_goat` grants when a
+///     goat boards a boat carrying a player.
+///  6. Root `removed`-player UUID & player-list fix (`bosses` #1–#2, `villagers` #1–#2,
+///     `commands-advancements` #2): excludes `con.player.removed` from `shown_shrieked`,
+///     `tick_place` `sources` / `shriek_heard`, `cured_by`, `bred_animals`, `thrown_picked_up`,
+///     `catalyst_cursors`, `player_killed`, `player_entity`, `shooter_in` (`target_hit`), and
+///     `level_players` (`PatrolSpawner` / `VillageSiege`).
+///  7. `villagers` #3: `WanderingTraderSpawner` `enough_space` evaluates live `moving_piston`
+///     collision via `collision_empty_at`.
+///  8. `villagers` #4: `EvokerAttackSpellGoal` (`fangs_at` / `MovementStates.shape_top_at`)
+///     evaluates live `moving_piston` and open `ShulkerBoxBlock` collision tops.
+module test.cal_1471
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.block_level.{MovingPiston}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.digging.{RELEASE_USE_ITEM}
+import world.movement.{MovementStates}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, Facts}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.survive.{collision_empty_at}
+import worldgen.terrain.{Filled}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    combat_1_player_post_attack_primary_vs_swept(v, rsa)
+    combat_2_stand_post_attack_primary_vs_swept(v, rsa)
+    combat_3_riptide_break_clears_offhand(v, rsa)
+    bosses_3_dragon_live_boxes_and_interleave(v, rsa)
+    commands_1_boat_with_a_goat_advancement(v, rsa)
+    removed_player_bosses_shrieker_1_and_2(v, rsa)
+    removed_player_villagers_and_advancements(v, rsa)
+    villagers_3_and_4_piston_and_evoker_fangs(v, rsa)
+    println("ok")
+}
+
+fn parse_health(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()]
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int in: {out}")
+}
+
+fn send_move(rig: mut Rig, a: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(a, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn make_test_region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 0, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 0, 63, AnyRandom.Legacy(LegacyRandom.new(1)))
+}
+
+// Combat #1: primary-target `player_post_attack` uses `attack_weapon(con)` after lethal Guardian
+// sweep (`keepInventory` false), while swept players use live `weapon_of(con)`.
+fn combat_1_player_post_attack_primary_vs_swept(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-c1"), String("Attacker"))
+    var rig = made
+    let b = rig.join(String("Victim"))
+    let c = rig.join(String("Bystander"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Attacker"))
+    rig.console(String("gamemode survival Victim"))
+    rig.console(String("gamemode survival Bystander"))
+    rig.console(String("tp Attacker 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Victim 0.5 -60 2.0 0 0"))
+    rig.console(String("tp Bystander 1.1 -60 2.0 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Guardian in sweep range of Victim; Guardian's spikes kill 1 HP Attacker during `sweep_attack`
+    // (before `sweep_players` runs on Bystander and before `player_follow_through` runs on Victim).
+    rig.console(String("summon minecraft:guardian -0.1 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c1_g\"]\}"))
+    rig.tick()
+
+    rig.console(String("item replace entity Attacker weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:fire_aspect\":2\}]"))
+    rig.console(String("damage Attacker 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    send_move(mut rig, a, 0.5, -60.0, 0.5, 1u8)
+
+    let victim_id = rig.clients[b].id
+    rig.send(a, packet(ServerboundAttack { entity_id: victim_id }, State.Play))
+    rig.tick()
+
+    let a_hp = parse_health(answer(mut rig, String("data get entity Attacker Health")))
+    assert(a_hp <= 0.0, "Combat #1: expected Guardian sweep retaliation to kill Attacker, hp={a_hp}")
+    let v_fire = parse_int(answer(mut rig, String("data get entity Victim Fire")))
+    assert(v_fire > 0, "Combat #1: expected primary Victim player to be ignited via attack_weapon: Fire={v_fire}")
+    let b_hp = parse_health(answer(mut rig, String("data get entity Bystander Health")))
+    assert(b_hp < 20.0, "Combat #1: expected swept Bystander player to take sweep damage: hp={b_hp}")
+    let b_fire = parse_int(answer(mut rig, String("data get entity Bystander Fire")))
+    assert(b_fire <= 0, "Combat #1: expected swept Bystander NOT to be ignited after mainhand dropped: Fire={b_fire}")
+
+    stopped(mut rig)
+    println("ok 1 combat player_post_attack primary vs swept")
+}
+
+// Combat #2: primary-target `post_attack_stand` uses `attack_weapon(con)` after lethal Guardian
+// sweep (`keepInventory` false), while swept ArmorStands use live `weapon_of(con)`.
+fn combat_2_stand_post_attack_primary_vs_swept(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-c2"), String("StandHit"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule keep_inventory false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival StandHit"))
+    rig.console(String("tp StandHit 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    send_move(mut rig, a, 0.5, -60.0, 0.5, 1u8)
+
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:armor_stand 0.5 -60 2.0 \{Tags:[\"c2_s1\"]\}"))
+    rig.console(String("summon minecraft:guardian -0.1 -60 2.0 \{NoAI:1b,Health:200.0f,attributes:[\{id:\"minecraft:max_health\",base:200.0d\}],Tags:[\"c2_g\"]\}"))
+    rig.console(String("summon minecraft:armor_stand 1.1 -60 2.0 \{Tags:[\"c2_s2\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() >= seen_before + 3, "stands/guardian not seen")
+    let stand_id = rig.clients[a].seen[seen_before]
+
+    rig.console(String("item replace entity StandHit weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:fire_aspect\":2\}]"))
+    rig.console(String("damage StandHit 19 minecraft:generic"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    send_move(mut rig, a, 0.5, -60.0, 0.5, 1u8)
+
+    rig.send(a, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    rig.tick()
+
+    let a_hp = parse_health(answer(mut rig, String("data get entity StandHit Health")))
+    assert(a_hp <= 0.0, "Combat #2: expected Guardian sweep retaliation to kill StandHit, hp={a_hp}")
+    let s1_fire = parse_int(answer(mut rig, String("data get entity @e[tag=c2_s1,limit=1] Fire")))
+    assert(s1_fire > 0, "Combat #2: expected primary ArmorStand to be ignited via attack_weapon: Fire={s1_fire}")
+    let s2_fire = parse_int(answer(mut rig, String("data get entity @e[tag=c2_s2,limit=1] Fire")))
+    assert(s2_fire <= 0, "Combat #2: expected swept ArmorStand after Guardian NOT to be ignited: Fire={s2_fire}")
+
+    stopped(mut rig)
+    println("ok 2 combat post_attack_stand primary vs swept")
+}
+
+// Combat #3: Riptide trident breaking in `attack_after` from a non-mainhand slot clears `OFF_HAND`
+// (matching `Player.itemAttackInteraction`), while breaking from mainhand preserves `OFF_HAND`.
+fn combat_3_riptide_break_clears_offhand(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-c3"), String("Riptider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("fill -2 -60 -2 2 -59 10 minecraft:water"))
+    rig.console(String("scoreboard objectives add b_trid minecraft.broken:minecraft.trident"))
+
+    // 3a: 2-durability trident (Damage:248 -> 249 on release -> breaks at 250 on hit) in hotbar.0,
+    // switched to hotbar.1 during spin while holding an apple in offhand -> offhand cleared!
+    rig.console(String("gamemode survival Riptider"))
+    rig.console(String("tp Riptider 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("summon minecraft:pig 0.5 -60 2.2 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"c3_p1\"]\}"))
+    rig.console(String("item replace entity Riptider hotbar.0 with minecraft:trident[minecraft:damage=248,minecraft:enchantments=\{\"minecraft:riptide\":3\}]"))
+    rig.console(String("item replace entity Riptider hotbar.1 with minecraft:stick"))
+    rig.console(String("item replace entity Riptider weapon.offhand with minecraft:apple"))
+    rig.send(a, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(a, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+    rig.send(a, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.tick()
+    send_move(mut rig, a, 0.5, -60.0, 2.0, 0u8)
+
+    let broken1 = answer(mut rig, String("scoreboard players get Riptider b_trid"))
+    assert(broken1.contains("has 1"), "Combat #3a: expected trident to break on Riptide impact, got: {broken1}")
+    let offhand1 = answer(mut rig, String("data get entity Riptider equipment.offhand"))
+    assert(not offhand1.contains("minecraft:apple"), "Combat #3a: expected OFF_HAND to be cleared when non-mainhand Riptide trident broke, got: {offhand1}")
+
+    // 3b: Same 2-durability trident kept in mainhand (hotbar.0 still selected) -> OFF_HAND kept!
+    let b = rig.join(String("MainRip"))
+    rig.console(String("kill @e[tag=c3_p1]"))
+    rig.console(String("gamemode survival MainRip"))
+    rig.console(String("tp MainRip 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(b)
+    rig.tick()
+    rig.console(String("summon minecraft:pig 0.5 -60 2.2 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"c3_p2\"]\}"))
+    rig.console(String("item replace entity MainRip hotbar.0 with minecraft:trident[minecraft:damage=248,minecraft:enchantments=\{\"minecraft:riptide\":3\}]"))
+    rig.console(String("item replace entity MainRip weapon.offhand with minecraft:apple"))
+    rig.send(b, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick()
+    rig.send(b, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    rig.send(b, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+    rig.tick()
+    send_move(mut rig, b, 0.5, -60.0, 2.0, 0u8)
+
+    let broken2 = answer(mut rig, String("scoreboard players get MainRip b_trid"))
+    assert(broken2.contains("has 1"), "Combat #3b: expected mainhand trident to break on Riptide impact, got: {broken2}")
+    let offhand2 = answer(mut rig, String("data get entity MainRip equipment.offhand"))
+    assert(offhand2.contains("minecraft:apple"), "Combat #3b: expected OFF_HAND to remain intact when mainhand Riptide trident broke, got: {offhand2}")
+
+    stopped(mut rig)
+    println("ok 3 combat riptide break clears offhand")
+}
+
+// Bosses #3: `EnderDragon` wing/head/neck strikes query each box live after earlier strikes and
+// interleave mobs and players in chunk-section order.
+fn bosses_3_dragon_live_boxes_and_interleave(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-b3"), String("DragonFoe"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival DragonFoe"))
+    rig.console(String("fill -12 -61 -12 12 -61 12 minecraft:obsidian"))
+    rig.console(String("tp DragonFoe -1.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // DragonFoe is in chunk section sx=-1 (-1.5) and Zombie is in sx=0 (+0.5); both are inside
+    // wing2's strike box (`x in [-10, +2]`). Tick the Zombie 4 ticks first so `tickCount > 2`
+    // (`getLastHurtByMobTimestamp() < entity.tickCount - 2` passes in `EnderDragon.knockBack`).
+    rig.console(String("summon minecraft:zombie 0.5 -60 0.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"b3_z\"]\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:ender_dragon 0.5 -58 0.5 \{DragonPhase:0,Rotation:[0.0f,0.0f],Health:200.0f,Tags:[\"b3_d\"]\}"))
+    rig.tick()
+
+    let p_hp = parse_health(answer(mut rig, String("data get entity DragonFoe Health")))
+    let z_hp = parse_health(answer(mut rig, String("data get entity @e[tag=b3_z,limit=1] Health")))
+    assert(p_hp < 20.0, "Bosses #3: expected DragonFoe in wing2 box to be struck, hp={p_hp}")
+    assert(z_hp < 100.0, "Bosses #3: expected Zombie in wing2 box to be struck, hp={z_hp}")
+
+    stopped(mut rig)
+    println("ok 4 bosses ender dragon live boxes and interleave")
+}
+
+// Commands-Advancements #1: `shown_boarded` returns `es` before calling `trigger_started_riding`,
+// so `looted` sees `vehicle_kind` and `vehicle_passengers` and grants
+// `minecraft:husbandry/ride_a_boat_with_a_goat` when a minecart picks up a boat carrying a player
+// and a goat (firing `Shown.Boarded` for indirect player riders).
+fn commands_1_boat_with_a_goat_advancement(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-ca1"), String("Boater"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Boater"))
+    rig.console(String("tp Boater 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 1.5 \{Tags:[\"ca1_boat\"]\}"))
+    rig.console(String("summon minecraft:goat 0.5 -60 1.5 \{NoAI:1b,Tags:[\"ca1_goat\"]\}"))
+    rig.tick()
+    rig.console(String("ride Boater mount @e[tag=ca1_boat,limit=1]"))
+    rig.console(String("ride @e[tag=ca1_goat,limit=1] mount @e[tag=ca1_boat,limit=1]"))
+    rig.tick()
+    // Revoke the advancement so we specifically verify `shown_boarded` re-grants it when the
+    // minecart picks up the oak_boat (indirect passenger trigger with `es` returned first).
+    rig.console(String("advancement revoke Boater only minecraft:husbandry/ride_a_boat_with_a_goat"))
+    rig.tick()
+    rig.console(String("setblock 0 -60 1 minecraft:rail"))
+    rig.console(String("summon minecraft:minecart 0.5 -60 1.5 \{Motion:[0.5d,0.0d,0.0d],Tags:[\"ca1_cart\"]\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+
+    let adv = answer(mut rig, String("advancement grant Boater only minecraft:husbandry/ride_a_boat_with_a_goat"))
+    assert(adv.contains("already have it"), "Commands #1: expected shown_boarded to grant minecraft:husbandry/ride_a_boat_with_a_goat, got: {adv}")
+
+    stopped(mut rig)
+    println("ok 5 commands-advancements boat with a goat")
+}
+
+// Bosses #1 and #2: removed player (> 20 ticks on death screen) is excluded from `shown_shrieked`
+// (item/projectile stepOn) and `tick_place` `sources` / `shriek_heard` (in-flight projectile
+// vibration relay).
+fn removed_player_bosses_shrieker_1_and_2(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-b12"), String("ShriekGhost"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival ShriekGhost"))
+    rig.console(String("forceload add -16 -16 16 32"))
+    rig.console(String("tp ShriekGhost 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Bosses #2 first: arrow lands next to calibrated sculk sensor while player is dying
+    // (`deathTime == 15 < 20`), then player becomes `removed == true` (`deathTime >= 20`) while the
+    // vibration is traveling to the shrieker! Place sensor & shrieker AFTER killing the player so
+    // the player's own `ENTITY_DIE` event at `deathTime == 0` doesn't trigger the sensor early.
+    rig.console(String("damage ShriekGhost 40 minecraft:generic"))
+    for _ in 0..15 {
+        rig.tick()
+    }
+    rig.console(String("setblock 0 -60 8 minecraft:calibrated_sculk_sensor"))
+    rig.console(String("setblock 0 -60 15 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:arrow 0.5 -59.2 7.5 \{HasBeenShot:1b,Motion:[0.0d,-1.0d,0.0d],Tags:[\"b2_arr\"]\}"))
+    rig.console(String("data modify entity @e[tag=b2_arr,limit=1] Owner set from entity ShriekGhost UUID"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let b2_shriek = answer(mut rig, String("execute if block 0 -60 15 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not b2_shriek.contains("Test passed"), "Bosses #2: shrieker must NOT shriek when projectile owner became removed mid-flight: {b2_shriek}")
+    let b2_warn = parse_int(answer(mut rig, String("data get entity ShriekGhost warden_spawn_tracker.warning_level")))
+    assert(b2_warn == 0, "Bosses #2: removed player warning_level must stay 0, got: {b2_warn}")
+
+    // Bosses #1: now ShriekGhost is already `removed == true`; drop an item owned by ShriekGhost
+    // directly onto a Sculk Shrieker (`SculkShriekerBlock.stepOn` -> `shown_shrieked`).
+    rig.console(String("setblock 6 -60 6 minecraft:sculk_shrieker[can_summon=true]"))
+    rig.console(String("summon minecraft:item 6.5 -59.0 6.5 \{Item:\{id:\"minecraft:stone\",count:1\},Tags:[\"b1_item\"]\}"))
+    rig.console(String("data modify entity @e[tag=b1_item,limit=1] Thrower set from entity ShriekGhost UUID"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let b1_shriek = answer(mut rig, String("execute if block 6 -60 6 minecraft:sculk_shrieker[shrieking=true]"))
+    assert(not b1_shriek.contains("Test passed"), "Bosses #1: shrieker stepOn must NOT shriek for removed Thrower: {b1_shriek}")
+    let b1_warn = parse_int(answer(mut rig, String("data get entity ShriekGhost warden_spawn_tracker.warning_level")))
+    assert(b1_warn == 0, "Bosses #1: removed player warning_level must stay 0, got: {b1_warn}")
+
+    stopped(mut rig)
+    println("ok 6 bosses 1-2 removed player shrieker")
+}
+
+// Root removed-player fix for Villagers #1–#2 and Commands-Advancements #2:
+// `cured_by`, `bred_animals`, `thrown_picked_up`, `catalyst_cursors`, `player_killed`,
+// `shooter_in` (`target_hit`), and `level_players` all exclude `con.player.removed`.
+fn removed_player_villagers_and_advancements(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1471-rem"), String("DeadHero"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival DeadHero"))
+    rig.console(String("forceload add -16 -16 32 32"))
+    rig.console(String("scoreboard objectives add s_bred minecraft.custom:minecraft.animals_bred"))
+    rig.console(String("scoreboard objectives add s_kills totalKillCount"))
+    rig.console(String("scoreboard objectives add s_target minecraft.custom:minecraft.target_hit"))
+    rig.console(String("tp DeadHero 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Kill DeadHero and tick 25 ticks so `removed = true`.
+    rig.console(String("damage DeadHero 40 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+
+    // Villagers #1: Zombie Villager curing with ConversionPlayer = DeadHero must skip advancement & gossip.
+    rig.console(String("summon minecraft:zombie_villager 4.5 -60 0.5 \{NoAI:1b,ConversionTime:2,Tags:[\"v1_zv\"]\}"))
+    rig.console(String("data modify entity @e[tag=v1_zv,limit=1] ConversionPlayer set from entity DeadHero UUID"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let cured_adv = answer(mut rig, String("advancement grant DeadHero only minecraft:story/cure_zombie_villager"))
+    assert(cured_adv.contains("Granted"), "Villagers #1: removed DeadHero must NOT be granted cure_zombie_villager: {cured_adv}")
+    let gossips = answer(mut rig, String("data get entity @e[type=minecraft:villager,limit=1] Gossips"))
+    assert(not gossips.contains("major_positive"), "Villagers #1: cured villager must NOT add major_positive gossip for removed player: {gossips}")
+
+    // Commands-Advancements #2a: Bred animals with LoveCause = DeadHero must skip stat & advancement.
+    rig.console(String("summon minecraft:cow 8.5 -60 0.5 \{InLove:600,Tags:[\"ca2_c1\"]\}"))
+    rig.console(String("summon minecraft:cow 8.8 -60 0.5 \{InLove:600,Tags:[\"ca2_c2\"]\}"))
+    rig.console(String("data modify entity @e[tag=ca2_c1,limit=1] LoveCause set from entity DeadHero UUID"))
+    rig.console(String("data modify entity @e[tag=ca2_c2,limit=1] LoveCause set from entity DeadHero UUID"))
+    for _ in 0..80 {
+        rig.tick()
+    }
+    let bred_adv = answer(mut rig, String("advancement grant DeadHero only minecraft:husbandry/breed_an_animal"))
+    assert(bred_adv.contains("Granted"), "Commands #2a: removed DeadHero must NOT get breed_an_animal: {bred_adv}")
+
+    // Commands-Advancements #2b: Piglin picking up gold thrown by DeadHero must skip distract_piglin.
+    rig.console(String("summon minecraft:piglin 14.5 -60 0.5 \{IsImmuneToZombification:1b,CanPickUpLoot:1b,Tags:[\"ca2_piglin\"]\}"))
+    rig.console(String("summon minecraft:item 14.5 -60 0.5 \{PickupDelay:0s,Item:\{id:\"minecraft:gold_ingot\",count:1\},Tags:[\"ca2_gold\"]\}"))
+    rig.console(String("data modify entity @e[tag=ca2_gold,limit=1] Thrower set from entity DeadHero UUID"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let piglin_adv = answer(mut rig, String("advancement grant DeadHero only minecraft:nether/distract_piglin"))
+    assert(piglin_adv.contains("Granted"), "Commands #2b: removed DeadHero must NOT get distract_piglin: {piglin_adv}")
+
+    // Commands-Advancements #2c: Mob dying near Sculk Catalyst with last_hurt_by_player = DeadHero
+    // must skip kill_mob_near_sculk_catalyst and totalKillCount.
+    rig.console(String("setblock 20 -60 0 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:pig 20.5 -60 1.5 \{NoAI:1b,Health:1.0f,Tags:[\"ca2_cat_pig\"]\}"))
+    rig.console(String("data modify entity @e[tag=ca2_cat_pig,limit=1] last_hurt_by_player set from entity DeadHero UUID"))
+    rig.console(String("data merge entity @e[tag=ca2_cat_pig,limit=1] \{last_hurt_by_player_memory_time:100\}"))
+    rig.console(String("damage @e[tag=ca2_cat_pig,limit=1] 5 minecraft:generic"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let cat_adv = answer(mut rig, String("advancement grant DeadHero only minecraft:adventure/kill_mob_near_sculk_catalyst"))
+    assert(cat_adv.contains("Granted"), "Commands #2c: removed DeadHero must NOT get kill_mob_near_sculk_catalyst: {cat_adv}")
+    let kills = answer(mut rig, String("scoreboard players get DeadHero s_kills"))
+    assert(not kills.contains("has 1"), "Commands #2c: removed DeadHero must NOT get totalKillCount: {kills}")
+
+    // Commands-Advancements #2d: Arrow owned by DeadHero hitting a Target block must skip target_hit.
+    rig.console(String("setblock 0 -60 10 minecraft:target"))
+    rig.console(String("summon minecraft:arrow 0.5 -59.5 9.0 \{Motion:[0.0d,0.0d,1.5d],Tags:[\"ca2_tarr\"]\}"))
+    rig.console(String("data modify entity @e[tag=ca2_tarr,limit=1] Owner set from entity DeadHero UUID"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let thit = answer(mut rig, String("scoreboard players get DeadHero s_target"))
+    assert(not thit.contains("has 1"), "Commands #2d: removed DeadHero must NOT get target_hit stat: {thit}")
+
+    // Villagers #2: with `spawn_mobs true` at midnight in a village while DeadHero is removed,
+    // `level_players` excludes removed players so no patrol or zombie siege spawns.
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[part=foot,facing=south]"))
+    rig.console(String("setblock 0 -60 3 minecraft:red_bed[part=head,facing=south]"))
+    rig.console(String("summon minecraft:villager 0.5 -60 2.5 \{NoAI:1b\}"))
+    rig.console(String("time set 18000"))
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.tick_n(40)
+    let zombies = answer(mut rig, String("execute if entity @e[type=minecraft:zombie]"))
+    assert(not zombies.contains("Test passed"), "Villagers #2: removed DeadHero must NOT trigger a zombie siege: {zombies}")
+
+    stopped(mut rig)
+    println("ok 7 removed player villagers and advancements")
+}
+
+struct MockShapeBlocks {
+    state_map: Map<(i32, i32, i32), u32>
+    shulker_prog: Map<(i32, i32, i32), f32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+}
+
+impl CollisionBlocks for MockShapeBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return self.state_map.get((x, y, z))
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.shulker_prog.get((x, y, z)) ?? 0.0f32
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+// Villagers #3 (`WanderingTraderSpawner` `enough_space` / `collision_empty_at` live `moving_piston`)
+// and Villagers #4 (`EvokerAttackSpellGoal` `fangs_at` / `shape_top_at` live `moving_piston` & open
+// `ShulkerBoxBlock`).
+fn villagers_3_and_4_piston_and_evoker_fangs(v: Vanilla, rsa: RsaKey) {
+    let f = facts_from_registries(v.registries.value)
+    let ms = MovementStates.new(f)
+    let shulker_up = f.default_state(f.named_block(String("shulker_box"))!)
+    let mp = f.default_state(f.named_block(String("moving_piston"))!)
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let air = f.default_state(f.named_block(String("air"))!)
+
+    // 4a: Unit test `MovementStates.shape_top_at` directly for open/closed shulker box and moving_piston.
+    var state_map = Map<(i32, i32, i32), u32>()
+    state_map.insert((0, 10, 0), shulker_up)
+    state_map.insert((1, 10, 0), shulker_up)
+    state_map.insert((2, 10, 0), mp)
+    state_map.insert((3, 10, 0), mp)
+    var shulker_prog = Map<(i32, i32, i32), f32>()
+    shulker_prog.insert((0, 10, 0), 1.0f32)
+    shulker_prog.insert((1, 10, 0), 0.0f32)
+    var moving = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    moving.insert((2, 10, 0), [(stone, 0.0, 0.5, 0.0)])
+    moving.insert((3, 10, 0), [(air, 0.0, 0.5, 0.0)])
+    let mock = MockShapeBlocks { state_map: state_map, shulker_prog: shulker_prog, moving: moving }
+    let open_top = ms.shape_top_at(f, mock, shulker_up, 0, 10, 0)!
+    assert((open_top - 1.5).abs() < 1.0e-6, "Villagers #4a: expected open UP shulker_box top == 1.5, got {open_top}")
+    let closed_top = ms.shape_top_at(f, mock, shulker_up, 1, 10, 0)!
+    assert((closed_top - 1.0).abs() < 1.0e-6, "Villagers #4a: expected closed shulker_box top == 1.0, got {closed_top}")
+    let mp_stone_top = ms.shape_top_at(f, mock, mp, 2, 10, 0)!
+    assert((mp_stone_top - 1.5).abs() < 1.0e-6, "Villagers #4a: expected moving_piston(stone, dy=0.5) top == 1.5, got {mp_stone_top}")
+    let mp_air_top = ms.shape_top_at(f, mock, mp, 3, 10, 0)
+    assert(mp_air_top == none, "Villagers #4a: expected moving_piston(air) top == none")
+
+    // 3: `collision_empty_at` (used by `WanderingTraderSpawner.enough_space`) with live `moving_piston`.
+    var r = make_test_region(f)
+    let m_stone = MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.0f32 }
+    _ = r.set_block(f, 8, 10, 8, mp, 2)
+    assert(collision_empty_at(f, r, mp, 8, 10, 8), "Villagers #3: moving_piston without block entity must be collision_empty")
+    r.moving_pistons.insert(BlockPos { x: 8, y: 10, z: 8 }.pack(), (some(moving_pieces(f, m_stone, -1)!), false))
+    assert(not collision_empty_at(f, r, mp, 8, 10, 8), "Villagers #3: moving_piston carrying stone must NOT be collision_empty")
+    let m_air = MovingPiston { moved: air, facing: EAST, extending: true, source: false, progress: 0.0f32 }
+    r.moving_pistons.insert(BlockPos { x: 8, y: 10, z: 8 }.pack(), (some(moving_pieces(f, m_air, -1)!), false))
+    assert(collision_empty_at(f, r, mp, 8, 10, 8), "Villagers #3: moving_piston carrying air must be collision_empty")
+
+    // 4b: Live `EvokerAttackSpellGoal` over an open UP-facing shulker box spawns fangs at Y = by + 1.5!
+    let (made, a) = one_player(v, rsa, String("cal1471-v4"), String("Evoked"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Evoked"))
+    rig.console(String("tp Evoked 2.5 -60 2.0 180 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    // Place an upward-facing shulker box at (2, -60, 0) over the flat stone floor at y=-61,
+    // open it so its lid reaches progress=1.0 (top = -60 + 1.5 = -58.5), and summon an Evoker
+    // targeting a Villager right on top of the open shulker box.
+    rig.console(String("setblock 2 -60 0 minecraft:shulker_box[facing=up]"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    // Tick 12 ticks so the shulker box lid finishes opening to progress=1.0.
+    for _ in 0..12 {
+        rig.tick()
+    }
+    assert(rig.clients[a].container != 0, "Villagers #4b: expected shulker_box menu to open")
+    // Keep Evoker on the z=0.5 line at x=6.25 so fang i=2 lands at (2.5, ?, 0.5) inside (2,-60,0).
+    rig.console(String("setblock 6 -60 -1 minecraft:glass"))
+    rig.console(String("setblock 6 -59 -1 minecraft:glass"))
+    rig.console(String("setblock 6 -60 1 minecraft:glass"))
+    rig.console(String("setblock 6 -59 1 minecraft:glass"))
+    rig.console(String("setblock 7 -60 0 minecraft:glass"))
+    rig.console(String("setblock 7 -59 0 minecraft:glass"))
+    rig.console(String("setblock 5 -60 0 minecraft:glass"))
+    rig.console(String("summon minecraft:villager 2.5 -58.5 0.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"v4_vil\"]\}"))
+    // 3 nearby Vexes suppress `EvokerSummonSpellGoal` so the Evoker casts `EvokerAttackSpellGoal` immediately;
+    // at x=6.25 (distance 3.75 > 3.0), fang i=2 lands at 6.25 - 1.25*3 = 2.5 (dead-center on (2,-60,0)).
+    rig.console(String("summon minecraft:vex 6.5 -57 0.5 \{NoAI:1b\}"))
+    rig.console(String("summon minecraft:vex 6.5 -57 1.5 \{NoAI:1b\}"))
+    rig.console(String("summon minecraft:vex 6.5 -57 -0.5 \{NoAI:1b\}"))
+    rig.console(String("summon minecraft:evoker 6.25 -60 0.5 \{PersistenceRequired:1b,Tags:[\"v4_ev\"]\}"))
+    var saw_open_fang = false
+    for _ in 0..120 {
+        rig.tick()
+        let check_f = answer(mut rig, String("execute if entity @e[type=minecraft:evoker_fangs,x=2.5,y=-59.0,z=0.5,distance=..1.1]"))
+        if check_f.contains("Test passed") {
+            let fy = parse_health(answer(mut rig, String("data get entity @e[type=minecraft:evoker_fangs,x=2.5,y=-59.0,z=0.5,distance=..1.1,sort=nearest,limit=1] Pos[1]")))
+            assert((fy - (-58.5)).abs() < 0.01, "Villagers #4b: expected fang on open UP shulker_box at Y=-58.5, got {fy}")
+            saw_open_fang = true
+            break
+        }
+    }
+    assert(saw_open_fang, "Villagers #4b: expected Evoker to spawn evoker_fangs atop open shulker_box at (2,-60,0)")
+
+    stopped(mut rig)
+    println("ok 8 villagers 3-4 moving_piston enough_space and evoker fangs shape_top_at")
+}

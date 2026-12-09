@@ -1,0 +1,560 @@
+/// Unit tests for CAL-1486 (Round 39 normal-play parity fixes in `bosses` #1-#2,
+/// `mining-placing` #1-#2, `blocks-growth` #1, `worldgen-spawning` #1, and `animals` #1):
+///  1. Horizontal offset (`Facts.offset`) in `CollisionStates.no_collision_but` /
+///     `no_collision_without_fluids` for `bamboo`, `pointed_dripstone`, and `sulfur_spike`
+///     (covering `TrialSpawner.spawnMob`, `ShulkerBoxBlock.canOpen`, and `HangingEntity.survives`).
+///  2. Entity `CollisionContext` (`EntityCollision` in `CollisionStates.no_collision_for`) for
+///     `ScaffoldingBlock` and `PowderSnowBlock` in `Warden.checkSpawnObstruction` (`summon_warden` /
+///     `spawn_room`) and `HangingEntity.survives` (preserving `CollisionContext.empty()` for
+///     `ShulkerBoxBlock.canOpen` and `TrialSpawner.spawnMob`).
+///  3. `RailBlock.updateState` in `live_neighbour_changed` (`src/worldgen/shapes.calx`) flipping
+///     3-way T-junction `minecraft:rail` synchronously on signal-source neighbor updates and
+///     cascading `flags = 3` shape updates (`Placing.ShapeInt` on adjacent dry coral).
+///  4. `FlyingPathNavigation.isStableDestination` (`stable_within` and `hover_tries` in
+///     `src/world/goals.calx`) delegating to `entity_can_stand_on` for `scaffolding`, open
+///     horizontal/upward `shulker_box`, live `moving_piston`, and `powder_snow`.
+module test.cal_1486
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClose, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.block_level.{MovingPiston}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, entity_can_stand_on}
+import world.goals.{Wander, hover_tries, land_tries}
+import world.paths.{PathStates, PathTypeCache}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{DOWN, EAST, Facts, NORTH, UP}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Placing, Region, RegionChunk}
+import worldgen.shapes.{set_live_block}
+import worldgen.survive.{Env}
+import worldgen.terrain.{Filled}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn liquids_for(f: Facts) -> List<bool> {
+    var out = List<bool>()
+    for s in 0..f.table.len() {
+        out.push(f.is_liquid(s))
+    }
+    return out
+}
+
+fn use_block(rig: mut Rig, c: usize, x: i32, y: i32, z: i32, dir: i32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: dir, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play))
+}
+
+fn close_container(rig: mut Rig, c: usize, cid: i32) {
+    rig.send(c, packet(ServerboundContainerClose { container_id: cid }, State.Play))
+}
+
+struct MockBlocks {
+    states: Map<(i32, i32, i32), u32>
+    progress: Map<(i32, i32, i32), f32>
+    moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>
+}
+
+impl MockBlocks {
+    fn new() -> MockBlocks {
+        return MockBlocks {
+            states: Map<(i32, i32, i32), u32>(),
+            progress: Map<(i32, i32, i32), f32>(),
+            moving: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>(),
+        }
+    }
+}
+
+impl CollisionBlocks for MockBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(self.states.get((x, y, z)) ?? AIR_STATE)
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.progress.get((x, y, z)) ?? 0.0f32
+    }
+
+    fn has_moving(self) -> bool {
+        return not self.moving.is_empty()
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if let v = self.moving.find((x, y, z)) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+fn make_test_region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    var r = Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+    r.journal = some(List<Placing>())
+    return r
+}
+
+fn shape_ints(r: Region) -> List<i32> {
+    var out = List<i32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ShapeInt(v) = step {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let f = facts_from_registries(v.registries.value)
+    fix1_horizontal_offset_unit(f)
+    fix1_horizontal_offset_end_to_end(v, rsa)
+    fix2_entity_context_unit(f)
+    fix2_entity_context_end_to_end(v, rsa)
+    fix3_live_rail_t_junction(f)
+    fix4_flying_is_stable_destination(f)
+    println("ok")
+}
+
+// Fix 1 (unit): `CollisionStates.no_collision_without_fluids` applies `Facts.offset` for
+// `bamboo`, `pointed_dripstone`, and `sulfur_spike`.
+fn fix1_horizontal_offset_unit(f: Facts) {
+    let cs = CollisionStates.new()
+    let liq = liquids_for(f)
+    let bamboo = named(f, "bamboo")
+    let drip = f.with_name(named(f, "pointed_dripstone"), String("thickness"), String("base"))!
+    let spike = f.with_name(named(f, "sulfur_spike"), String("thickness"), String("base"))!
+
+    // At (5, 64, -4), bamboo_dx = +0.1833... (> +0.09375) so collision X is [5.5896, 5.7771].
+    // Lid box for east-facing shulker at (4, 64, -4) spans X [5.0 + 1e-6, 5.5 - 1e-6]: clears!
+    // Lid box for west-facing shulker at (6, 64, -4) spans X [5.5 + 1e-6, 6.0 - 1e-6]: collides!
+    var mb = MockBlocks.new()
+    mb.states.insert((5, 64, -4), bamboo)
+    let east_lid = Aabb { min_x: 5.0 + 1.0e-6, min_y: 64.0 + 1.0e-6, min_z: -4.0 + 1.0e-6, max_x: 5.5 - 1.0e-6, max_y: 65.0 - 1.0e-6, max_z: -3.0 - 1.0e-6 }
+    let west_lid = Aabb { min_x: 5.5 + 1.0e-6, min_y: 64.0 + 1.0e-6, min_z: -4.0 + 1.0e-6, max_x: 6.0 - 1.0e-6, max_y: 65.0 - 1.0e-6, max_z: -3.0 - 1.0e-6 }
+    check(cs.no_collision_without_fluids(f, mb, east_lid, liq), "Fix 1: east shulker lid must clear positively-offset bamboo at (5,-4)")
+    check(not cs.no_collision_without_fluids(f, mb, west_lid, liq), "Fix 1: west shulker lid must hit positively-offset bamboo at (5,-4)")
+
+    // Fractional TrialSpawner spawn box [5.0, 5.55] clears bamboo at (5,-4) and hits at (0,-4) (dx=-0.25 -> [0.156, 0.344]).
+    let mob_clear = Aabb { min_x: 5.0, min_y: 64.0, min_z: -3.8, max_x: 5.55, max_y: 65.95, max_z: -3.2 }
+    check(cs.no_collision_without_fluids(f, mb, mob_clear, liq), "Fix 1: fractional spawn box must clear positively-offset bamboo")
+    mb.states.insert((0, 64, -4), bamboo)
+    let mob_hit = Aabb { min_x: 0.0, min_y: 64.0, min_z: -3.8, max_x: 0.55, max_y: 65.95, max_z: -3.2 }
+    check(not cs.no_collision_without_fluids(f, mb, mob_hit, liq), "Fix 1: fractional spawn box must hit negatively-offset bamboo at (0,-4)")
+
+    // At (8, 64, -6), drip_dz = +0.125 -> collision Z is [-5.75, -5.0]; north wall frame Z [-5.0625, -5.0] collides!
+    // At (9, 64, -6), drip_dz = -0.125 -> collision Z is [-6.0, -5.25]; north wall frame Z [-5.0625, -5.0] clears!
+    for (label, state) in [("pointed_dripstone", drip), ("sulfur_spike", spike)] {
+        var mb2 = MockBlocks.new()
+        mb2.states.insert((8, 64, -6), state)
+        mb2.states.insert((9, 64, -6), state)
+        let frame_hit = Aabb { min_x: 8.125, min_y: 64.125, min_z: -5.0625, max_x: 8.875, max_y: 64.875, max_z: -5.0 }
+        let frame_ok = Aabb { min_x: 9.125, min_y: 64.125, min_z: -5.0625, max_x: 9.875, max_y: 64.875, max_z: -5.0 }
+        check(not cs.no_collision_for(f, mb2, frame_hit, liq, EntityCollision { y: 64.5 }), "Fix 1: {label} offset toward north wall must block item_frame")
+        check(cs.no_collision_for(f, mb2, frame_ok, liq, EntityCollision { y: 64.5 }), "Fix 1: {label} offset away from north wall must allow item_frame")
+    }
+}
+
+// Fix 1 (end-to-end): ShulkerBoxBlock.canOpen next to offset bamboo, and ItemFrame placement
+// inside offset pointed_dripstone / sulfur_spike.
+fn fix1_horizontal_offset_end_to_end(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1486-fix1"), String("OffTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival OffTester"))
+    rig.console(String("setblock 5 -61 -4 minecraft:dirt"))
+    rig.console(String("setblock 5 -60 -4 minecraft:bamboo"))
+    rig.console(String("setblock 4 -60 -4 minecraft:shulker_box[facing=east]"))
+    rig.console(String("setblock 6 -60 -4 minecraft:shulker_box[facing=west]"))
+    rig.console(String("tp OffTester 5.5 -60 -2.0 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // East-facing shulker at (4,-60,-4) must open against bamboo at (5,-60,-4) (dx > +0.09375).
+    rig.clients[a].listening = true
+    rig.clients[a].heard.clear()
+    use_block(mut rig, a, 4, -60, -4, UP, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    check(rig.clients[a].heard.contains(String("open_screen")), "Fix 1 e2e: east shulker facing positively-offset bamboo must open")
+    close_container(mut rig, a, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // West-facing shulker at (6,-60,-4) must NOT open against bamboo at (5,-60,-4).
+    rig.clients[a].heard.clear()
+    use_block(mut rig, a, 6, -60, -4, UP, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    check(not rig.clients[a].heard.contains(String("open_screen")), "Fix 1 e2e: west shulker facing positively-offset bamboo must stay shut")
+
+    // ItemFrame inside pointed_dripstone[thickness=base] at (8,-60,-6) (dz=+0.125 -> blocked) vs (9,-60,-6) (dz=-0.125 -> allowed).
+    rig.console(String("gamemode creative OffTester"))
+    rig.console(String("setblock 8 -60 -5 minecraft:stone"))
+    rig.console(String("setblock 9 -60 -5 minecraft:stone"))
+    rig.console(String("setblock 8 -60 -6 minecraft:pointed_dripstone[thickness=base,vertical_direction=up]"))
+    rig.console(String("setblock 9 -60 -6 minecraft:pointed_dripstone[thickness=base,vertical_direction=up]"))
+    rig.console(String("item replace entity OffTester weapon.mainhand with minecraft:item_frame"))
+    rig.console(String("tp OffTester 8.5 -60 -7.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    use_block(mut rig, a, 8, -60, -5, NORTH, 3)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let blocked_hit = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame,x=8,y=-60,z=-6,dx=0.9,dy=0.9,dz=0.9]"))
+    check(not blocked_hit.contains("Test passed"), "Fix 1 e2e: north item_frame inside +dz dripstone must be blocked: {blocked_hit}")
+
+    use_block(mut rig, a, 9, -60, -5, NORTH, 4)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let allowed_hit = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame,x=9,y=-60,z=-6,dx=0.9,dy=0.9,dz=0.9]"))
+    check(allowed_hit.contains("Test passed"), "Fix 1 e2e: north item_frame inside -dz dripstone must succeed: {allowed_hit}")
+
+    stopped(mut rig)
+}
+
+// Fix 2 (unit): `CollisionStates.no_collision_for` evaluates `ScaffoldingBlock` and
+// `PowderSnowBlock` with `EntityCollision`, while `no_collision_without_fluids` keeps
+// `CollisionContext.empty()`.
+fn fix2_entity_context_unit(f: Facts) {
+    let cs = CollisionStates.new()
+    let liq = liquids_for(f)
+    let scaf_block = f.ids.scaffolding
+    let scaf_stable = f.with_bool(f.with_int(f.default_state(scaf_block), String("distance"), 0)!, String("bottom"), false)!
+    let scaf_unstable = f.with_bool(f.with_int(f.default_state(scaf_block), String("distance"), 1)!, String("bottom"), true)!
+    let powder = f.default_state(f.ids.powder_snow)
+
+    var mb = MockBlocks.new()
+    mb.states.insert((0, 65, 0), scaf_stable)
+    mb.states.insert((0, 66, 0), scaf_stable)
+    let warden_box = Aabb { min_x: 0.05, min_y: 64.0, min_z: 0.05, max_x: 0.95, max_y: 66.9, max_z: 0.95 }
+    // Empty context (`ShulkerBoxBlock`/`TrialSpawner`) still sees SHAPE_STABLE -> collides!
+    check(not cs.no_collision_without_fluids(f, mb, warden_box, liq), "Fix 2: empty context must collide with scaffolding")
+    // Warden at y=64.0 has y <= 65+1-1e-5 -> scaffolding at 65 & 66 is empty -> clears!
+    check(cs.no_collision_for(f, mb, warden_box, liq, EntityCollision { y: 64.0 }), "Fix 2: Warden context at y=64 must clear scaffolding at y=65..66")
+
+    // Unstable scaffolding at (0, 64, 0) collides with floor item_frame (y=64.03125 > 64.0-1e-5) via SHAPE_UNSTABLE_BOTTOM [0, 0.125],
+    // while empty context (SHAPE_STABLE corner posts) misses [0.125, 0.875]!
+    var mb_u = MockBlocks.new()
+    mb_u.states.insert((0, 64, 0), scaf_unstable)
+    let floor_frame = Aabb { min_x: 0.125, min_y: 64.0, min_z: 0.125, max_x: 0.875, max_y: 64.0625, max_z: 0.875 }
+    check(cs.no_collision_without_fluids(f, mb_u, floor_frame, liq), "Fix 2: empty context SHAPE_STABLE misses center floor frame")
+    check(not cs.no_collision_for(f, mb_u, floor_frame, liq, EntityCollision { y: 64.03125 }), "Fix 2: entity context SHAPE_UNSTABLE_BOTTOM must block floor frame")
+
+    // Ceiling item_frame (y=64.96875) inside stable scaffolding at (0, 64, 0) clears under entity context!
+    var mb_s = MockBlocks.new()
+    mb_s.states.insert((0, 64, 0), scaf_stable)
+    let ceil_frame = Aabb { min_x: 0.125, min_y: 64.9375, min_z: 0.125, max_x: 0.875, max_y: 65.0, max_z: 0.875 }
+    check(not cs.no_collision_without_fluids(f, mb_s, ceil_frame, liq), "Fix 2: empty context blocks ceiling frame in scaffolding")
+    check(cs.no_collision_for(f, mb_s, ceil_frame, liq, EntityCollision { y: 64.96875 }), "Fix 2: entity context must allow ceiling frame in stable scaffolding")
+
+    // Powder snow with fall > 2.5 collides; fall = 0 clears; walks_on_snow above clears when descending.
+    var mb_p = MockBlocks.new()
+    mb_p.states.insert((0, 64, 0), powder)
+    let in_snow = Aabb { min_x: 0.2, min_y: 64.0, min_z: 0.2, max_x: 0.8, max_y: 64.8, max_z: 0.8 }
+    check(cs.no_collision_for(f, mb_p, in_snow, liq, EntityCollision { y: 64.0 }), "Fix 2: powder snow at fall=0 clears")
+    check(not cs.no_collision_for(f, mb_p, in_snow, liq, EntityCollision { y: 64.0, fall: 3.0 }), "Fix 2: powder snow at fall>2.5 collides")
+    let top_snow = Aabb { min_x: 0.2, min_y: 64.999999, min_z: 0.2, max_x: 0.8, max_y: 66.0, max_z: 0.8 }
+    check(not cs.no_collision_for(f, mb_p, top_snow, liq, EntityCollision { y: 65.0, walks_on_snow: true }), "Fix 2: snow walker above powder snow collides")
+    check(cs.no_collision_for(f, mb_p, top_snow, liq, EntityCollision { y: 65.0, walks_on_snow: true, descending: true }), "Fix 2: descending snow walker clears powder snow")
+}
+
+// Fix 2 (end-to-end): HangingEntity (ceiling item_frame, painting, floor item_frame) in
+// scaffolding, plus SculkShrieker Warden summon into scaffolding at sy+1..sy+2.
+fn fix2_entity_context_end_to_end(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1486-fix2"), String("ScafTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative ScafTester"))
+
+    // 2a. Ceiling item_frame and painting inside supported scaffolding[distance=0,bottom=false].
+    rig.console(String("setblock 10 -61 0 minecraft:stone"))
+    rig.console(String("setblock 10 -60 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 10 -59 0 minecraft:stone"))
+    rig.console(String("setblock 10 -60 1 minecraft:stone"))
+    rig.console(String("tp ScafTester 10.5 -60 -2.0 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("item replace entity ScafTester weapon.mainhand with minecraft:item_frame"))
+    rig.tick()
+    use_block(mut rig, a, 10, -59, 0, DOWN, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let ceil_ok = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame,x=10,y=-60,z=0,dx=0.9,dy=0.9,dz=0.9]"))
+    check(ceil_ok.contains("Test passed"), "Fix 2 e2e: ceiling item_frame must place inside stable scaffolding: {ceil_ok}")
+
+    rig.console(String("item replace entity ScafTester weapon.mainhand with minecraft:painting[minecraft:painting/variant=\"minecraft:kebab\"]"))
+    rig.tick()
+    use_block(mut rig, a, 10, -60, 1, NORTH, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let paint_ok = answer(mut rig, String("execute if entity @e[type=minecraft:painting,x=10,y=-60,z=0,dx=0.9,dy=0.9,dz=0.9]"))
+    check(paint_ok.contains("Test passed"), "Fix 2 e2e: painting must place inside stable scaffolding: {paint_ok}")
+
+    // 2b. Floor item_frame on oak_slab[type=bottom] (isSolid=true, isFaceSturdy(UP)=false)
+    // inside overhanging scaffolding[distance=1,bottom=true] must be blocked by SHAPE_UNSTABLE_BOTTOM!
+    rig.console(String("setblock 11 -61 0 minecraft:stone"))
+    rig.console(String("setblock 11 -60 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 11 -59 0 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("setblock 12 -60 0 minecraft:oak_slab[type=bottom]"))
+    rig.console(String("setblock 12 -59 0 minecraft:scaffolding[distance=1,bottom=true]"))
+    rig.console(String("item replace entity ScafTester weapon.mainhand with minecraft:item_frame"))
+    rig.console(String("tp ScafTester 12.5 -60 -2.0 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    use_block(mut rig, a, 12, -60, 0, UP, 3)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let floor_blocked = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame,x=12,y=-59,z=0,dx=0.9,dy=0.9,dz=0.9]"))
+    check(not floor_blocked.contains("Test passed"), "Fix 2 e2e: floor item_frame inside unstable bottom scaffolding must be blocked: {floor_blocked}")
+
+    // 2c. Warden summon via SculkShrieker when every candidate column in the 11x11 area has
+    // scaffolding[distance=0,bottom=false] at sy+1 (-59) and sy+2 (-58) under a stone roof (-57..-54).
+    rig.console(String("gamemode survival ScafTester"))
+    rig.console(String("effect give ScafTester minecraft:resistance 1000 4 true"))
+    rig.console(String("fill -6 -57 -6 6 -54 6 minecraft:stone"))
+    rig.console(String("fill -6 -59 -6 6 -58 6 minecraft:scaffolding[distance=0,bottom=false]"))
+    rig.console(String("fill -6 -60 -6 6 -60 6 minecraft:air"))
+    rig.console(String("tp ScafTester 0.5 -53 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("setblock 0 -60 0 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:4\}"))
+    rig.tick()
+    rig.console(String("setblock 0 -60 0 minecraft:air destroy"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let warden_here = answer(mut rig, String("execute if entity @e[type=minecraft:warden]"))
+    check(warden_here.contains("Test passed"), "Fix 2 e2e: Warden must summon when scaffolding occupies sy+1..sy+2: {warden_here}")
+    stopped(mut rig)
+}
+
+// Fix 3 (unit): `RailBlock.updateState` in `live_neighbour_changed` flips a 3-way T-junction
+// `minecraft:rail` synchronously on signal-source updates and cascades `flags = 3` shape updates
+// (`Placing.ShapeInt` on adjacent dry coral).
+fn fix3_live_rail_t_junction(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let stem = named(f, "crimson_stem")
+    let coral = named(f, "tube_coral_block")
+    let rail_ns = f.with_name(named(f, "rail"), String("shape"), String("north_south"))!
+    let rail_ew = f.with_name(named(f, "rail"), String("shape"), String("east_west"))!
+    let rail_ne = f.with_name(named(f, "rail"), String("shape"), String("north_east"))!
+    let rs_block = named(f, "redstone_block")
+
+    // Case A: Replacing redstone_block (signal source!) at (8,10,8) beside 3-way T-junction rail
+    // at (9,10,8) (neighbors at north (9,10,7), south (9,10,9), east (10,10,8)) flips it from
+    // `north_east` (powered) to `south_east` (unpowered) and draws 1 ShapeInt on dry coral at (9,11,8).
+    {
+        var r = make_test_region(f)
+        for dx in 7..=11 {
+            for dz in 6..=10 {
+                _ = r.set_block(f, dx, 9, dz, stone, 2)
+            }
+        }
+        _ = r.set_block(f, 8, 10, 8, rs_block, 2)
+        _ = r.set_block(f, 9, 10, 8, rail_ne, 2)
+        _ = r.set_block(f, 9, 10, 7, rail_ns, 2)
+        _ = r.set_block(f, 9, 10, 9, rail_ns, 2)
+        _ = r.set_block(f, 10, 10, 8, rail_ew, 2)
+        _ = r.set_block(f, 9, 11, 8, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(301i64)
+        var exp = TapedRandom.new(301i64)
+        let want = exp.next_int_below(40)
+
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, stem, 3)!, "Fix 3A: set_live_block failed")
+        let shape = f.get_name(r.state(f, 9, 10, 8)!, "shape") ?? String()
+        check(shape == "south_east", "Fix 3A: T-junction rail must flip north_east -> south_east on unpower, got {shape}")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "Fix 3A: expected 1 ShapeInt={want}, got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "Fix 3A: rand diverged")
+    }
+
+    // Case B: Non-signal-source update (air -> crimson_stem at (8,10,8) even with repeater powering
+    // it from (7,10,8)): `old_block` is `air` (`isSignalSource() == false`), so `RailBlock.updateState`
+    // must NOT flip the T-junction rail!
+    {
+        let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+        let rail_se = f.with_name(named(f, "rail"), String("shape"), String("south_east"))!
+        var r = make_test_region(f)
+        for dx in 7..=11 {
+            for dz in 6..=10 {
+                _ = r.set_block(f, dx, 9, dz, stone, 2)
+            }
+        }
+        _ = r.set_block(f, 7, 10, 8, repeater, 2)
+        _ = r.set_block(f, 9, 10, 8, rail_se, 2)
+        _ = r.set_block(f, 9, 10, 7, rail_ns, 2)
+        _ = r.set_block(f, 9, 10, 9, rail_ns, 2)
+        _ = r.set_block(f, 10, 10, 8, rail_ew, 2)
+        _ = r.set_block(f, 9, 11, 8, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(302i64)
+        var exp = TapedRandom.new(302i64)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, stem, 19)!, "Fix 3B: set_live_block failed")
+        let shape = f.get_name(r.state(f, 9, 10, 8)!, "shape") ?? String()
+        check(shape == "south_east", "Fix 3B: non-signal-source update must NOT flip T-junction rail, got {shape}")
+        check(shape_ints(r).is_empty() and rand.next_double() == exp.next_double(), "Fix 3B: must draw 0 ShapeInts")
+    }
+
+    // Case C: Replacing armed (unpowered) tripwire -> TripWireBlock.affectNeighborsAfterRemoval
+    // trips the tripwire_hook (powered=false -> powered=true) and notifies adjacent 3-way
+    // T-junction rail with `source = tripwire_hook` (`isSignalSource() == true`), flipping it
+    // synchronously south_east -> north_east and drawing 1 ShapeInt on dry coral!
+    {
+        let hook_n = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("north"))!, String("attached"), true)!, String("powered"), false)!
+        let hook_s = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("south"))!, String("attached"), true)!, String("powered"), false)!
+        let wire = f.with_bool(named(f, "tripwire"), String("attached"), true)!
+        let rail_se = f.with_name(named(f, "rail"), String("shape"), String("south_east"))!
+        var r = make_test_region(f)
+        for dx in 7..=11 {
+            for dz in 5..=11 {
+                _ = r.set_block(f, dx, 9, dz, stone, 2)
+            }
+        }
+        _ = r.set_block(f, 8, 10, 9, stone, 2)
+        _ = r.set_block(f, 8, 10, 8, hook_n, 2)
+        _ = r.set_block(f, 8, 10, 7, wire, 2)
+        _ = r.set_block(f, 8, 10, 6, hook_s, 2)
+        _ = r.set_block(f, 8, 10, 5, stone, 2)
+        _ = r.set_block(f, 9, 10, 8, rail_se, 2)
+        _ = r.set_block(f, 9, 10, 7, rail_ns, 2)
+        _ = r.set_block(f, 9, 10, 9, rail_ns, 2)
+        _ = r.set_block(f, 10, 10, 8, rail_ew, 2)
+        _ = r.set_block(f, 9, 11, 8, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(303i64)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 7, stem, 3)!, "Fix 3C: set_live_block failed")
+        let shape = f.get_name(r.state(f, 9, 10, 8)!, "shape") ?? String()
+        check(shape == "north_east", "Fix 3C: tripwire_hook trip must flip T-junction rail south_east -> north_east, got {shape}")
+        let draws = shape_ints(r)
+        check(draws.len() == 1, "Fix 3C: expected 1 ShapeInt on dry coral beside flipped T-junction, got {draws.len()}")
+    }
+}
+
+// Fix 4 (unit): `FlyingPathNavigation.isStableDestination` (`stable_within` and `hover_tries`)
+// delegates to `entity_can_stand_on` for `scaffolding`, open horizontal/upward `shulker_box`,
+// live `moving_piston`, and `powder_snow`, while preserving `Bee` (`stands = false`).
+fn fix4_flying_is_stable_destination(f: Facts) {
+    let scaf = f.with_bool(f.with_int(f.default_state(f.ids.scaffolding), String("distance"), 0)!, String("bottom"), false)!
+    let shulker_e = f.with_name(named(f, "shulker_box"), String("facing"), String("east"))!
+    let shulker_u = f.with_name(named(f, "shulker_box"), String("facing"), String("up"))!
+    let powder = f.default_state(f.ids.powder_snow)
+    let stone = named(f, "stone")
+    let mp = f.default_state(f.ids.moving_piston)
+
+    var mb = MockBlocks.new()
+    mb.states.insert((0, 64, 0), scaf)
+    mb.states.insert((1, 64, 0), shulker_e)
+    mb.progress.insert((1, 64, 0), 0.5f32)
+    mb.states.insert((2, 64, 0), shulker_e)
+    mb.states.insert((3, 64, 0), shulker_u)
+    mb.progress.insert((3, 64, 0), 0.5f32)
+    mb.states.insert((4, 64, 0), mp)
+    let pieces = moving_pieces(f, MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 1.0f32 }, -1)!
+    mb.moving.insert((4, 64, 0), pieces)
+    mb.states.insert((5, 64, 0), mp)
+    mb.states.insert((6, 64, 0), powder)
+
+    // Direct `entity_can_stand_on` assertions:
+    check(not entity_can_stand_on(f, mb, scaf, 0, 64, 0, EntityCollision { y: 64.0 }), "Fix 4: scaffolding at mob.y=64 must NOT be standable")
+    check(entity_can_stand_on(f, mb, scaf, 0, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: scaffolding below mob.y=65 must be standable")
+    check(not entity_can_stand_on(f, mb, scaf, 0, 64, 0, EntityCollision { y: 65.0, descending: true }), "Fix 4: scaffolding while descending must NOT be standable")
+    check(not entity_can_stand_on(f, mb, shulker_e, 1, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: open horizontal shulker_box must NOT be standable")
+    check(entity_can_stand_on(f, mb, shulker_e, 2, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: closed horizontal shulker_box must be standable")
+    check(entity_can_stand_on(f, mb, shulker_u, 3, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: open upward shulker_box must be standable")
+    check(entity_can_stand_on(f, mb, mp, 4, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: full-top moving_piston must be standable")
+    check(not entity_can_stand_on(f, mb, mp, 5, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: empty moving_piston must NOT be standable")
+    check(not entity_can_stand_on(f, mb, powder, 6, 64, 0, EntityCollision { y: 65.0 }), "Fix 4: powder_snow barefoot must NOT be standable")
+    check(entity_can_stand_on(f, mb, powder, 6, 64, 0, EntityCollision { y: 65.0, walks_on_snow: true }), "Fix 4: powder_snow with walks_on_snow must be standable")
+    check(not entity_can_stand_on(f, mb, powder, 6, 64, 0, EntityCollision { y: 65.0, fall: 3.0, walks_on_snow: true }), "Fix 4: powder_snow with fall>2.5 must NOT be standable")
+
+    // Verify `hover_tries` (Parrot/Wither) and `land_tries` (`stable_within`, Allay/Parrot/HappyGhast)
+    // in a 3x3x3 field of scaffolding at y=64 with mob at y=64.0: ALL 10 candidates must be none!
+    let paths = PathStates.new(f)
+    var maluses = List<f32>()
+    for _ in 0..32 {
+        maluses.push(0.0f32)
+    }
+    var mb_scaf = MockBlocks.new()
+    for x in -10..=10 {
+        for z in -10..=10 {
+            mb_scaf.states.insert((x, 64, z), scaf)
+        }
+    }
+    var cache = PathTypeCache.new()
+    var r_hover = LegacyRandom.new(401i64)
+    let w_same = Wander { x: 0.5, y: 64.0, z: 0.5, min_y: 0, top_y: 128, flying: true, stands: true }
+    let hover_same = hover_tries(mut r_hover, f, paths, mb_scaf, mut cache, maluses, w_same, 4, 0, (1.0, 0.0), f64(1.5707964f32), 3, 1, true)
+    for c in hover_same {
+        check(c == none, "Fix 4: hover_tries at y=64 over scaffolding[y=64] must reject all candidates")
+    }
+    var r_land = LegacyRandom.new(402i64)
+    let land_same = land_tries(mut r_land, f, paths, mb_scaf, mut cache, maluses, w_same, 4, 0)
+    for c in land_same {
+        check(c == none, "Fix 4: land_tries at y=64 over scaffolding[y=64] must reject all candidates")
+    }
+
+    // Same field with mob at y=65.0 (`v=1` so y0=64 is sampled): MUST find stable destinations on scaffolding!
+    let w_above = Wander { x: 0.5, y: 65.0, z: 0.5, min_y: 0, top_y: 128, flying: true, stands: true }
+    var r_above = LegacyRandom.new(403i64)
+    var found_above = false
+    for c in land_tries(mut r_above, f, paths, mb_scaf, mut cache, maluses, w_above, 4, 1) {
+        if c != none {
+            found_above = true
+        }
+    }
+    check(found_above, "Fix 4: land_tries at y=65 over scaffolding[y=64] must accept candidates")
+
+    // Bee (`stands = false`): hover_tries at y=65 over scaffolding at y=64 still checks `!isAir(y0 - 1)`.
+    var r_bee = LegacyRandom.new(404i64)
+    var found_bee = false
+    for c in hover_tries(mut r_bee, f, paths, mb_scaf, mut cache, maluses, w_above, 4, 0, (1.0, 0.0), f64(1.5707964f32), 3, 1, false) {
+        if c != none {
+            found_bee = true
+        }
+    }
+    check(found_bee, "Fix 4: bee hover_tries (stands=false) over scaffolding[y=64] must still accept y0=65")
+}

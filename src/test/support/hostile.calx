@@ -285,6 +285,8 @@ pub struct Client {
     // Every play packet it's sent while `listening`, by name (CAL-1354).
     pub listening: bool = false
     pub heard: List<String> = List<String>()
+    // Pending server keep-alive ID to echo back so long-tick tests do not hit the 30s timeout.
+    pub keep_alive: i64? = none
 }
 
 // What a client's shown once the fuzz is past the door: menus and their contents, trades, sign
@@ -363,6 +365,10 @@ impl Client {
                 if e >= 0 and self.seen.len() < 256 {
                     self.seen.push(e)
                 }
+            } else if name == "keep_alive" {
+                if let ok(ka) = r.i64() {
+                    self.keep_alive = some(ka)
+                }
             }
         }
     }
@@ -406,6 +412,13 @@ impl Rig {
     fn read_clients(mut self) {
         for i in 0..self.clients.len() {
             self.clients[i].read_all()
+            if let ka = self.clients[i].keep_alive.take() {
+                if not self.clients[i].closed {
+                    var w = Writer.new()
+                    w.i64(ka)
+                    self.clients[i].send(self.net, named(String("keep_alive"), w))
+                }
+            }
             while let e = self.clients[i].events.pop() {
                 self.events.push(e)
             }
@@ -425,16 +438,18 @@ impl Rig {
         self.read_clients()
     }
 
-    /// Polls till nothing more comes for a few quiet polls and the server's threads have handed
-    /// back all they were asked for.
+    /// Polls till nothing more comes and the server's threads have handed back all they were
+    /// asked for. Drains with non-blocking polls whenever no async chunk/send workers are in
+    /// flight so Windows' 15.6ms timer granularity does not stall every tick/command.
     pub fn settle(mut self) {
         var quiet = 0
         loop {
+            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(2i64, mut events)
+            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
             if events.is_empty() {
                 quiet += 1
-                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                if (not busy and quiet >= 1) or quiet >= 2000 {
                     break
                 }
             } else {
@@ -445,10 +460,15 @@ impl Rig {
         self.read_clients()
     }
 
+    pub fn wait_step(mut self) {
+        var events = List<Event>()
+        self.net.poll(2i64, mut events)
+        self.handle_events(events)
+        self.read_clients()
+    }
+
     pub fn send(mut self, client: usize, p: own List<u8>) {
-        let net = self.net
-        self.clients[client].send(net, p)
-        self.settle()
+        self.send_fast(client, p)
     }
 
     /// Sends a packet and pumps ready loopback events without a multi-millisecond quiet wait
@@ -462,10 +482,15 @@ impl Rig {
         var got_any = false
         loop {
             var events = List<Event>()
-            let wait_ms = if got_any { 0i64 } else { 1i64 }
+            let wait_ms = if got_any { 0i64 } else { 0i64 }
             self.net.poll(wait_ms, mut events)
             if events.is_empty() {
-                break
+                if not got_any {
+                    self.net.poll(1i64, mut events)
+                }
+                if events.is_empty() {
+                    break
+                }
             }
             got_any = true
             self.handle_events(events)
@@ -662,9 +687,10 @@ pub fn stopped(rig: mut Rig) {
     rig.server.halt()
     var waits = 0
     while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
-        rig.settle()
+        rig.wait_step()
         waits += 1
     }
+    rig.settle()
 }
 
 /// The console's answer to `command`.

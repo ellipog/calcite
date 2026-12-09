@@ -2,30 +2,46 @@ import Link from 'next/link';
 import { AaenMark } from '@/components/aaen-mark';
 import { Mark } from '@/components/mark';
 import { Ground } from '@/components/site/ground';
-import { NAV, NOT_MOJANG, SITE } from '@/lib/site';
-
-const OUT = [
-	{ href: SITE.github, label: 'GitHub' },
-	{ href: SITE.calx, label: 'Calx, the language' },
-];
+import { LangSwitcher } from '@/components/site/lang-switcher';
+import { getClientDict } from '@/lib/i18n/client';
+import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
+import { SITE } from '@/lib/site';
 
 // The links, split as the pages' heads are, then the ground across the whole window, standing on
 // the bottom bar: a cut through a world, to bedrock, that can be mined (ground.tsx).
-export function SiteFooter() {
+export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
+	const d = getServerDict(locale);
+	const c = getClientDict(locale);
+	const nav = [
+		{ href: localePath(locale, '/docs'), label: c.nav.docs },
+		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
+		{ href: localePath(locale, '/plugins'), label: c.nav.plugins },
+		{ href: localePath(locale, '/download'), label: c.nav.download },
+	];
+	const out = [
+		{ href: SITE.github, label: 'GitHub' },
+		{ href: SITE.calx, label: d.footer.calxTheLanguage },
+	];
 	return (
 		<footer className="mt-24 rule-t md:mt-32">
 			<div className="wrap grid grid-cols-1 gap-10 py-14 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:gap-x-10">
 				<div className="flex items-start gap-5">
-					<Link href="/" aria-label="calcite, home" className="shrink-0">
+					<Link href={localePath(locale, '/')} aria-label={c.nav.homeAria} className="shrink-0">
 						<Mark size={40} />
 					</Link>
-					<p className="max-w-[34ch] text-[15px] leading-normal">A Minecraft: Java Edition server written from scratch in Calx.</p>
+					<div className="grid gap-3">
+						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>
+						<div className="-my-2">
+							<LangSwitcher variant="row" />
+						</div>
+					</div>
 				</div>
 				<div className="grid grid-cols-2 gap-10">
-					<nav aria-label="The site">
-						<p className="label mb-3">The site</p>
+					<nav aria-label={d.footer.theSite}>
+						<p className="label mb-3">{d.footer.theSite}</p>
 						<ul className="grid gap-2 text-[15px]">
-							{NAV.map((n) => (
+							{nav.map((n) => (
 								<li key={n.href}>
 									<Link href={n.href} className="link">
 										{n.label}
@@ -34,10 +50,10 @@ export function SiteFooter() {
 							))}
 						</ul>
 					</nav>
-					<nav aria-label="Elsewhere">
-						<p className="label mb-3">Elsewhere</p>
+					<nav aria-label={d.footer.elsewhere}>
+						<p className="label mb-3">{d.footer.elsewhere}</p>
 						<ul className="grid gap-2 text-[15px]">
-							{OUT.map((n) => (
+							{out.map((n) => (
 								<li key={n.href}>
 									<a href={n.href} className="link">
 										{n.label}
@@ -53,10 +69,10 @@ export function SiteFooter() {
 				<div className="wrap flex flex-wrap items-center justify-between gap-x-8 gap-y-2 py-6 font-mono text-xs leading-[1.6]">
 					<a href={SITE.studio} className="inline-flex items-center gap-2">
 						<AaenMark size={16} />
-						<span className="link">An Aaen Studios project</span>
+						<span className="link">{d.footer.aaenCredit}</span>
 					</a>
-					<p>Open source under the MIT License. Calcite contains no Mojang code or assets.</p>
-					<p>{NOT_MOJANG}</p>
+					<p>{d.footer.licenseLine}</p>
+					<p>{d.site.notMojang}</p>
 				</div>
 			</div>
 		</footer>

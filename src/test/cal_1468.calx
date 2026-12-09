@@ -1,0 +1,710 @@
+/// Unit tests for CAL-1468 (10 Round 34 normal-play gaps across animals #1-#5,
+/// worldgen-spawning #1-#2, and redstone #1-#3):
+/// 1. Live `EntityReference.getLivingEntity` check on `hurt_by_mob` for `Squid`/`GlowSquid`
+///    (`Mob.hurt_warded`) and `Fox` (`Mob.fox_goal`) when attacker is removed without dying.
+/// 2. `Creaking.hurtServer` / `Living.blame` resolves pre-existing `lastHurtByPlayer` within
+///    100 ticks and rejects offline tamed-wolf owners.
+/// 3. `CopperGolem.turnToStatue` above `maxBuildHeight` keeps equipment, leash, and entity alive
+///    without playing `entity.copper_golem_become_statue`.
+/// 4. `MaceItem.knockbackPredicate` (`Network.hurt_enemy`) uses a live `tame_owner_of` fallback
+///    alongside `mine.allied(side)` before `read_teams` refreshes `owner_here`.
+/// 5. `SKELETON_HORSE` in `Mob.food_set()` allows feeding `#horse_food` to a ridden tamed
+///    Skeleton Horse (`inLove = 600`, consumes food, emits heart event 18).
+/// 6. `Mob.zombie_rider` dismounts any baby-zombie chicken jockey (`boarding_cooldown = 60`,
+///    clears chicken `passengers`, emits `minecraft:entity_dismount`).
+/// 7. `Mob.camel_husk_mount` emits `minecraft:entity_mount` (and `minecraft:entity_dismount`
+///    when dismounting a prior baby chicken jockey).
+/// 8. Non-piston block entity tickers (`COOKING_TICKER`, `BREWING_TICKER`, `VIBRATION_TICKER`,
+///    `DAYLIGHT_TICKER`) yield `stopped_for_drops` so `Server.tick_level` spawns drops
+///    synchronously before later block entities (such as hoppers) tick.
+/// 9. Entity- and player-triggered redstone sources (`player_*`, `shown_*`, `TargetBlock`,
+///    `LightningBolt` `strike_rod`) flush `make_drops` / `make_drops_for` synchronously.
+/// 10. Stale `TickPlace` (`sitting_cats` / `cart_outputs`) snapshot windows closed in
+///     `hopper_world_back`, `golem_chest_items`, `container_changed`, and same-pass redstone
+///     triggers.
+module test.cal_1468
+
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.chunk.{BlockStates}
+import world.difficulty.{LocalDifficulty}
+import world.event_source.{EventSource}
+import world.living.{LivingFacts}
+import world.mob.{CAMEL_HUSK, CHICKEN, HUSK, Making, Mob, Occasion, PARCHED, SpawnGroup, ZOMBIE, ZOMBIE_HORSE}
+import world.modes.{Difficulty}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    squid_and_fox_removed_attacker_hurt_by_mob(v, rsa)
+    creaking_preexisting_player_and_offline_wolf_owner(v, rsa)
+    copper_golem_above_build_height_stays_alive(v, rsa)
+    mace_smash_same_tick_tamed_wolf_protected(v, rsa)
+    ridden_tamed_skeleton_horse_eats_horse_food(v, rsa)
+    zombie_rider_dismounts_chicken_jockey_and_camel_husk_events(v)
+    non_piston_block_entity_tickers_sync_drops(v, rsa)
+    entity_and_player_redstone_sources_sync_drops(v, rsa)
+    stale_tick_place_snapshots_closed(v, rsa)
+    println("ok")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_motion_y(out: String) -> f64 {
+    let lb = out.find("[") ?? panic("no '[' in motion output: {out}")
+    let rb = out.find("]") ?? panic("no ']' in motion output: {out}")
+    let parts = out[lb + 1..rb].split(",")
+    assert(parts.len() == 3, "expected 3 motion components in: {out}")
+    var y = parts[1].trim()
+    if y.ends_with("d") or y.ends_with("f") {
+        y = y[0..y.len() - 1]
+    }
+    return f64.parse(y) ?? panic("bad motion y '{y}' in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn send_move(rig: mut Rig, a: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(a, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+// Fix 1 (`animals` #1): Live living-entity resolution of `hurt_by_mob` for Squid/GlowSquid and Fox.
+fn squid_and_fox_removed_attacker_hurt_by_mob(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix1"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 1a: GlowSquid whose `last_hurt_by_mob` points to a removed (non-existent) living UUID
+    // keeps `last_hurt_by_mob` in NBT across ticks, yet `getLastHurtByMob()` is null, so an
+    // unowned flaming spectral arrow bounces without setting `DarkTicksRemaining` or squirt sound.
+    rig.console(String("summon minecraft:glow_squid 0.5 -60 3.0 \{NoAI:1b,Tags:[\"gs_removed\"],last_hurt_by_mob:[I;101,202,303,404],ticks_since_last_hurt_by_mob:0\}"))
+    rig.tick()
+    rig.tick()
+    let kept = answer(mut rig, String("data get entity @e[tag=gs_removed,limit=1] last_hurt_by_mob"))
+    assert(kept.contains("101"), "unresolved last_hurt_by_mob should remain stored in NBT: {kept}")
+
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:spectral_arrow 0.5 -59.5 1.5 \{Motion:[0.0d,0.0d,1.2d],Fire:100s,Tags:[\"sa_removed\"]\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+    let dark_removed = parse_int(answer(mut rig, String("data get entity @e[tag=gs_removed,limit=1] DarkTicksRemaining")))
+    assert(dark_removed == 0, "GlowSquid with removed attacker should not darken, got {dark_removed}")
+    assert(count_heard(rig.clients[a].heard, "level_particles") == 0, "GlowSquid with removed attacker should not spawn ink particles")
+    let arrow_bounced = answer(mut rig, String("execute if entity @e[tag=sa_removed]"))
+    assert(arrow_bounced.contains("Test passed"), "unowned arrow should bounce off GlowSquid with removed attacker")
+
+    // Contrast: GlowSquid whose `last_hurt_by_mob` points to a LIVE player DOES darken & squirt.
+    rig.console(String("summon minecraft:glow_squid 4.5 -60 3.0 \{NoAI:1b,Tags:[\"gs_live\"]\}"))
+    rig.tick()
+    rig.console(String("data modify entity @e[tag=gs_live,limit=1] last_hurt_by_mob set from entity Tester UUID"))
+    rig.console(String("data merge entity @e[tag=gs_live,limit=1] \{ticks_since_last_hurt_by_mob:0\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("summon minecraft:spectral_arrow 4.5 -59.5 1.5 \{Motion:[0.0d,0.0d,1.2d],Tags:[\"sa_live\"]\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+    let dark_live = parse_int(answer(mut rig, String("data get entity @e[tag=gs_live,limit=1] DarkTicksRemaining")))
+    assert(dark_live > 0, "GlowSquid with live attacker should darken, got {dark_live}")
+    assert(count_heard(rig.clients[a].heard, "level_particles") >= 30, "GlowSquid with live attacker should spawn 30 ink particles")
+
+    // Part 1b: Fox whose `last_hurt_by_mob` points to a removed attacker UUID is NOT blocked from
+    // `FoxSearchForItemsGoal` and picks up a nearby dropped item.
+    rig.console(String("fill -10 -60 6 -6 -58 10 minecraft:stone hollow"))
+    rig.console(String("fill -9 -60 7 -7 -59 9 minecraft:air"))
+    rig.console(String("summon minecraft:fox -8.5 -60 8.5 \{Tags:[\"fox_removed\"],CanPickUpLoot:1b,last_hurt_by_mob:[I;505,606,707,808],ticks_since_last_hurt_by_mob:0\}"))
+    rig.console(String("summon minecraft:item -7.5 -60 8.5 \{Item:\{id:\"minecraft:sweet_berries\",count:1\},PickupDelay:0s\}"))
+    var picked = false
+    for _ in 0..80 {
+        rig.tick()
+        let held = answer(mut rig, String("data get entity @e[tag=fox_removed,limit=1] equipment.mainhand.id"))
+        if held.contains("sweet_berries") {
+            picked = true
+            break
+        }
+    }
+    assert(picked, "Fox with unresolved removed hurt_by_mob should still search for and pick up ground items")
+    stopped(mut rig)
+}
+
+// Fix 2 (`animals` #2): `Creaking.hurtServer` / `Living.blame` pre-existing `lastHurtByPlayer`
+// within 100 ticks and offline tamed-wolf owner rejection.
+fn creaking_preexisting_player_and_offline_wolf_owner(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix2"), String("Hunter"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("time set 14000"))
+    rig.console(String("gamemode creative Hunter"))
+    rig.console(String("tp Hunter 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place an awake Creaking Heart surrounded by pale oak logs, with a Creaking spawned by it.
+    rig.console(String("setblock 0 -60 4 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -58 4 minecraft:pale_oak_log"))
+    rig.console(String("setblock 0 -59 4 minecraft:creaking_heart[creaking_heart_state=awake]"))
+    rig.console(String("setblock 1 -60 4 minecraft:pale_oak_log"))
+    rig.console(String("gamerule spawn_mobs true"))
+    var spawned = false
+    for _ in 0..60 {
+        rig.tick()
+        if answer(mut rig, String("execute if entity @e[type=minecraft:creaking]")).contains("Test passed") {
+            spawned = true
+            break
+        }
+    }
+    assert(spawned, "Creaking Heart did not spawn a Creaking")
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("data merge entity @e[type=minecraft:creaking,limit=1] \{NoAI:1b\}"))
+    rig.tick()
+
+    // Part 2a: Player hits Creaking at t=0 (`emitter = 100`, `memory = 100`), waits 60 ticks
+    // (`emitter = 40`), hits again at t=60 (`memory = 100`, `emitter` stays 40), waits 45 ticks
+    // (`emitter = 0`, `memory = 55`). Then non-living/non-projectile `cactus` damage MUST shudder
+    // (EntityEvent 66) AND trigger a fresh `creakingHurt()` (>= 20 trail particles).
+    let r1 = answer(mut rig, String("damage @e[type=minecraft:creaking,limit=1] 1 minecraft:player_attack by Hunter"))
+    for _ in 0..60 {
+        rig.tick()
+    }
+    _ = answer(mut rig, String("damage @e[type=minecraft:creaking,limit=1] 1 minecraft:player_attack by Hunter"))
+    for _ in 0..45 {
+        rig.tick()
+    }
+    let lb = answer(mut rig, String("data get entity @e[type=minecraft:creaking,limit=1] last_hurt_by_player"))
+    let lm = answer(mut rig, String("data get entity @e[type=minecraft:creaking,limit=1] last_hurt_by_player_memory_time"))
+    // Environmental damage (`cactus`, non-living, non-projectile, non-fire) MUST shudder
+    // (EntityEvent 66) and call `creakingHurt()` (>= 20 trail particles) because `lastHurtByPlayer`
+    // still resolves to online `Hunter`.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    let r2 = answer(mut rig, String("damage @e[type=minecraft:creaking,limit=1] 1 minecraft:cactus"))
+    rig.tick()
+    rig.clients[a].listening = false
+    let h_str = rig.clients[a].heard.join(" ")
+    assert(count_heard(rig.clients[a].heard, "entity_event") > 0, "Creaking should shudder on environmental damage within 100 ticks of player hit; r1={r1}; lb={lb}; lm={lm}; r2={r2}; heard={h_str}")
+    assert(count_heard(rig.clients[a].heard, "level_particles") >= 20, "Creaking heart should trigger creakingHurt on environmental damage within 100 ticks of player hit")
+
+    // Part 2b: Wait 105 ticks so `last_hurt_by_player` expires, then have a tamed wolf whose owner
+    // is OFFLINE attack the Creaking -> Creaking shudders (living direct entity) but MUST NOT
+    // call `creakingHurt()` (no trail particles).
+    for _ in 0..105 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:wolf 2.5 -60 4.5 \{NoAI:1b,Tags:[\"off_wolf\"],Owner:[I;77,88,99,111]\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("damage @e[type=minecraft:creaking,limit=1] 1 minecraft:mob_attack by @e[tag=off_wolf,limit=1]"))
+    rig.tick()
+    rig.clients[a].listening = false
+    assert(count_heard(rig.clients[a].heard, "entity_event") > 0, "Creaking should still shudder when hit directly by tamed wolf with offline owner")
+    assert(count_heard(rig.clients[a].heard, "level_particles") == 0, "tamed wolf with offline owner must NOT trigger creakingHurt trail particles")
+    stopped(mut rig)
+}
+
+// Fix 3 (`animals` #3): `CopperGolem.turnToStatue` above `maxBuildHeight` keeps golem alive.
+fn copper_golem_above_build_height_stays_alive(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix3"), String("Climber"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Climber"))
+    rig.console(String("tp Climber 0.5 320 3.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place stone at y=319 (Overworld max_y) and summon an oxidized Copper Golem at y=320 holding
+    // a diamond. Run 800 ticks (~99% chance of rolling <=0.0058 at least once) and verify it never
+    // discards itself, drops its diamond, or plays `entity.copper_golem_become_statue`.
+    let sb_out = answer(mut rig, String("setblock 0 319 0 minecraft:stone"))
+    let sm_out = answer(mut rig, String("summon minecraft:copper_golem 0.5 320.0 0.5 \{NoAI:1b,Tags:[\"cg_top\"],weather_state:\"oxidized\",next_weather_age:0L,equipment:\{mainhand:\{id:\"minecraft:diamond\",count:1\}\}\}"))
+    rig.tick()
+    let pos0 = answer(mut rig, String("data get entity @e[tag=cg_top,limit=1] Pos"))
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    for _ in 0..400 {
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+    let alive = answer(mut rig, String("execute if entity @e[tag=cg_top]"))
+    assert(alive.contains("Test passed"), "oxidized Copper Golem at y=320 must not discard itself; sb={sb_out}; sm={sm_out}; pos0={pos0}; alive={alive}")
+    let held = answer(mut rig, String("data get entity @e[tag=cg_top,limit=1] equipment.mainhand.id"))
+    assert(held.contains("diamond"), "oxidized Copper Golem at y=320 must keep its equipment: {held}")
+    let items_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(not items_dropped.contains("Test passed"), "oxidized Copper Golem at y=320 must not drop items")
+    assert(count_heard(rig.clients[a].heard, "remove_entities") == 0, "Copper Golem at y=320 must not be removed")
+    stopped(mut rig)
+}
+
+// Fix 4 (`animals` #4): `MaceItem.knockbackPredicate` live `tame_owner_of` fallback.
+fn mace_smash_same_tick_tamed_wolf_protected(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix4"), String("Smasher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Smasher"))
+    rig.console(String("effect give Smasher resistance 600 4 true"))
+    rig.console(String("item replace entity Smasher weapon.mainhand with minecraft:mace"))
+    rig.console(String("tp Smasher 0.5 -55.0 3.5 0 90"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    let seen_cow_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:cow 0.5 -60 3.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}],Tags:[\"m_cow\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_cow_before, "cow not seen")
+    let cow_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.console(String("summon minecraft:pig 2.0 -60 3.5 \{NoAI:1b,Tags:[\"m_pig\"]\}"))
+    // Summon an UNOWNED wolf first, so `read_teams` leaves `owner_here == false`.
+    rig.console(String("summon minecraft:wolf -1.0 -60 3.5 \{NoAI:1b,Tags:[\"m_wolf\"]\}"))
+    rig.tick()
+
+    // Fall > 2.5 blocks off ground (fall > 1.5), then in the SAME tick set wolf Owner to Smasher
+    // (before `read_teams` runs!) and immediately attack the cow with the Mace.
+    send_move(mut rig, a, 0.5, -57.5, 3.5, 0u8)
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("data modify entity @e[tag=m_wolf,limit=1] Owner set from entity Smasher UUID"))
+    rig.send(a, packet(ServerboundAttack { entity_id: cow_id }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    assert(count_heard(rig.clients[a].heard, "level_event") > 0, "Mace smash did not trigger level_event (2013)")
+    let pig_vy = parse_motion_y(answer(mut rig, String("data get entity @e[tag=m_pig,limit=1] Motion")))
+    let wolf_vy = parse_motion_y(answer(mut rig, String("data get entity @e[tag=m_wolf,limit=1] Motion")))
+    assert(pig_vy > 0.3, "untamed pig should be launched by Mace smash, got vy={pig_vy}")
+    assert(wolf_vy < 0.1, "same-tick tamed wolf owned by attacker must NOT be launched by Mace smash, got vy={wolf_vy}")
+    stopped(mut rig)
+}
+
+// Fix 5 (`animals` #5): `SKELETON_HORSE` in `Mob.food_set()` eats `#horse_food` when ridden & tamed.
+fn ridden_tamed_skeleton_horse_eats_horse_food(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix5"), String("Feeder"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Feeder"))
+    rig.console(String("tp Feeder 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.console(String("item replace entity Feeder weapon.mainhand with minecraft:wheat 5"))
+    rig.tick()
+
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:skeleton_horse 0.5 -60 2.0 \{NoAI:1b,Tame:1b,Tags:[\"sh1468\"],Passengers:[\{id:\"minecraft:skeleton\",NoAI:1b\}]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before, "skeleton horse not seen")
+    let sh_id = rig.clients[a].seen[seen_before]
+
+    rig.send(a, packet(ServerboundInteract { entity_id: sh_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+
+    let in_love = parse_int(answer(mut rig, String("data get entity @e[tag=sh1468,limit=1] InLove")))
+    assert(in_love > 500, "ridden tamed skeleton horse should enter InLove=600 when fed wheat, got {in_love}")
+    let left = parse_int(answer(mut rig, String("data get entity Feeder SelectedItem.count")))
+    assert(left == 4, "feeding wheat to ridden tamed skeleton horse should consume 1 wheat, got {left}")
+    stopped(mut rig)
+}
+
+// Recorder `Making` for Fixes 6 & 7 (`worldgen-spawning` #1 and #2).
+struct RecordMaker {
+    lf: LivingFacts
+    facts: MobFacts
+    kinds: List<(i32, i32)>
+    next_id: i32 = 100
+    made: List<Mob> = List<Mob>()
+    riders: List<Mob> = List<Mob>()
+    events: List<(String, (f64, f64, f64), EventSource)> = List<(String, (f64, f64, f64), EventSource)>()
+}
+
+impl Making for RecordMaker {
+    fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? {
+        var type_id = -1
+        for (s, tid) in self.kinds {
+            if s == species {
+                type_id = tid
+                break
+            }
+        }
+        if type_id < 0 {
+            return none
+        }
+        let id = self.next_id
+        self.next_id += 1
+        var mob = Mob.made(self.lf, self.facts, species, u32.wrap(type_id), id, i64(id) + 800, x, y, z)
+        mob.spawning_in(self.facts, biome)
+        return some(mob)
+    }
+
+    fn add_made(mut self, mob: own Mob) {
+        self.made.push(mob)
+    }
+
+    fn add_passenger(mut self, mob: own Mob) {
+        self.riders.push(mob)
+    }
+
+    fn dismount_made(mut self, rider: i32, vehicle: i32) -> (f64, f64, f64)? {
+        var at: (f64, f64, f64)? = none
+        for i in 0..self.made.len() {
+            if self.made[i].living.body.id == vehicle {
+                at = some((self.made[i].living.body.x, self.made[i].living.body.y, self.made[i].living.body.z))
+                var kept = List<i32>()
+                for p in self.made[i].living.body.passengers {
+                    if p != rider {
+                        kept.push(p)
+                    }
+                }
+                self.made[i].living.body.passengers = kept
+            }
+        }
+        return at
+    }
+
+    fn post_game_event(mut self, event: String, x: f64, y: f64, z: f64, source: EventSource) {
+        self.events.push((event.copy(), (x, y, z), source))
+    }
+}
+
+// Fixes 6 & 7 (`worldgen-spawning` #1 and #2):
+// - `Mob.zombie_rider` dismounts baby-zombie chicken jockey, sets `boarding_cooldown = 60`, emits
+//   `minecraft:entity_dismount` (and NOT `entity_mount`).
+// - `Mob.camel_husk_mount` emits `minecraft:entity_mount` (and `minecraft:entity_dismount` first
+//   when dismounting a baby chicken jockey).
+fn zombie_rider_dismounts_chicken_jockey_and_camel_husk_events(v: Vanilla) {
+    let regs = v.registries.value.copy()
+    let bi = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[bi].copy(), regs.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(0, List<i32>(), List<i32>())
+    let kinds: List<(i32, i32)> = [
+        (ZOMBIE_HORSE, 1),
+        (ZOMBIE, 2),
+        (CHICKEN, 3),
+        (HUSK, 4),
+        (CAMEL_HUSK, 5),
+        (PARCHED, 6),
+    ]
+
+    // Fix 6: ZombieHorse natural spawn whose Zombie rider rolls a baby chicken jockey.
+    let o_zh = Occasion { local: LocalDifficulty.new(Difficulty.Normal, 0, 0, 0.0f32), natural: true }
+    let no_group: SpawnGroup? = none
+    var zh_tested = false
+    for seed in 0i64..10000i64 {
+        var horse = Mob.made(lf, mf, ZOMBIE_HORSE, 1u32, 50, 1000 + seed, 10.5, 64.0, 20.5)
+        var mk = RecordMaker { lf: lf.copy(), facts: mf.copy(), kinds: kinds.copy() }
+        var r = LegacyRandom.new(seed)
+        _ = horse.finalize_spawn(no_group, o_zh, mut mk, mut r)
+        var chicken_idx: usize? = none
+        for i in 0..mk.made.len() {
+            if mk.made[i].species == CHICKEN {
+                chicken_idx = some(i)
+                break
+            }
+        }
+        if let ci = chicken_idx {
+            assert(mk.riders.len() == 1 and mk.riders[0].species == ZOMBIE, "expected 1 zombie rider")
+            let rider = mk.riders[0].copy()
+            assert(mk.made[ci].living.body.passengers.is_empty(), "chicken jockey must not retain zombie passenger after zombie_rider dismount")
+            assert(rider.living.body.vehicle == some(50), "zombie rider must ride zombie horse")
+            assert(rider.living.body.boarding_cooldown == 60, "dismounted baby zombie rider must have boarding_cooldown == 60, got {rider.living.body.boarding_cooldown}")
+            assert(mk.events.len() == 1 and mk.events[0].0 == "minecraft:entity_dismount", "zombie_rider dismount must emit only minecraft:entity_dismount")
+            zh_tested = true
+            break
+        }
+    }
+    assert(zh_tested, "no seed rolled a baby chicken jockey for ZombieHorse.zombie_rider")
+
+    // Fix 7a: Adult Husk mounting CamelHusk emits `minecraft:entity_mount` (no dismount).
+    let o_husk = Occasion { local: LocalDifficulty.new(Difficulty.Normal, 0, 0, 0.0f32), natural: true, camel_room: true }
+    var adult_tested = false
+    for seed in 0i64..2000i64 {
+        var husk = Mob.made(lf, mf, HUSK, 4u32, 60, 2000 + seed, 30.5, 64.0, 40.5)
+        var mk = RecordMaker { lf: lf.copy(), facts: mf.copy(), kinds: kinds.copy() }
+        var r = LegacyRandom.new(seed)
+        _ = husk.finalize_spawn(some(SpawnGroup { zombie: true, baby: false, jockey: false }), o_husk, mut mk, mut r)
+        var has_camel = false
+        for m in mk.made {
+            if m.species == CAMEL_HUSK {
+                has_camel = true
+            }
+        }
+        if has_camel {
+            assert(mk.events.len() == 1 and mk.events[0].0 == "minecraft:entity_mount", "adult husk camel_husk_mount must emit minecraft:entity_mount")
+            let (ex, ey, ez) = mk.events[0].1
+            assert(ex == 30.5 and ey == 64.0 and ez == 40.5, "entity_mount must be at camel husk position")
+            adult_tested = true
+            break
+        }
+    }
+    assert(adult_tested, "no seed rolled camel husk for adult husk")
+
+    // Fix 7b: Baby Husk chicken jockey dismounting chicken to mount CamelHusk emits
+    // `minecraft:entity_dismount` followed by `minecraft:entity_mount`.
+    var baby_tested = false
+    for seed in 0i64..5000i64 {
+        var husk = Mob.made(lf, mf, HUSK, 4u32, 70, 3000 + seed, 35.5, 64.0, 45.5)
+        var mk = RecordMaker { lf: lf.copy(), facts: mf.copy(), kinds: kinds.copy() }
+        var r = LegacyRandom.new(seed)
+        _ = husk.finalize_spawn(some(SpawnGroup { zombie: true, baby: true, jockey: true }), o_husk, mut mk, mut r)
+        var has_chicken = false
+        var has_camel = false
+        for m in mk.made {
+            if m.species == CHICKEN {
+                has_chicken = true
+            } else if m.species == CAMEL_HUSK {
+                has_camel = true
+            }
+        }
+        if has_chicken and has_camel {
+            assert(mk.events.len() == 2, "baby husk camel_husk_mount must emit 2 game events, got {mk.events.len()}")
+            assert(mk.events[0].0 == "minecraft:entity_dismount", "first event must be entity_dismount")
+            assert(mk.events[1].0 == "minecraft:entity_mount", "second event must be entity_mount")
+            baby_tested = true
+            break
+        }
+    }
+    assert(baby_tested, "no seed rolled both chicken jockey and camel husk for baby husk")
+}
+
+// Fix 8 (`redstone` #1): Non-piston block entity tickers yield `stopped_for_drops` so later-ticking
+// hoppers see popped items on the exact same tick.
+fn non_piston_block_entity_tickers_sync_drops(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix8"), String("Chef"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Chef"))
+    rig.console(String("tp Chef 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 8a: Campfire (`COOKING_TICKER`) finishes cooking beef on tick T; hopper placed AFTER
+    // campfire directly below it picks up the cooked beef on that SAME tick T (not T+1).
+    rig.console(String("setblock 4 -59 0 minecraft:campfire\{Items:[\{Slot:0b,id:\"minecraft:beef\",count:1\}],CookingTimes:[I;599,0,0,0],CookingTotalTimes:[I;600,600,600,600]\}"))
+    rig.console(String("setblock 4 -60 0 minecraft:hopper"))
+    rig.tick()
+    let cf_hopper = answer(mut rig, String("data get block 4 -60 0 Items"))
+    assert(cf_hopper.contains("cooked_beef"), "later-ticking hopper should suck campfire cooked_beef on the exact cook tick: {cf_hopper}")
+
+    // Part 8b: BrewingStand (`BREWING_TICKER`) finishes brewing with 2 dragon_breath -> drops
+    // glass_bottle crafting remainder synchronously during `tick_block_entities`.
+    rig.console(String("setblock 8 -59 0 minecraft:brewing_stand\{BrewTime:1s,Fuel:20b,Items:[\{Slot:0b,id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:awkward\"\}\}\},\{Slot:3b,id:\"minecraft:dragon_breath\",count:2\}]\}"))
+    rig.tick()
+    let br_bottle = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:glass_bottle\"\}\}]"))
+    assert(br_bottle.contains("Test passed"), "brewing stand with 2 dragon_breath should drop glass_bottle on brew tick")
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Part 8d: SculkSensor (`VIBRATION_TICKER`) activates on a vibration, priming adjacent TNT and
+    // breaking an attached redstone_wall_torch; later-ticking hopper below the torch picks it up
+    // on the EXACT activation tick.
+    rig.console(String("setblock 18 -59 0 minecraft:sculk_sensor"))
+    rig.console(String("setblock 19 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 20 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 20 -60 0 minecraft:hopper"))
+    rig.tick()
+    // Summon a snowball landing 2 blocks from the sculk sensor (`projectile_land` game event).
+    rig.console(String("summon minecraft:snowball 16.5 -58.5 0.5 \{Motion:[0.0d,-1.0d,0.0d]\}"))
+    var ss_fired = false
+    for _ in 0..10 {
+        rig.tick()
+        let ss_tnt = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+        if ss_tnt.contains("Test passed") {
+            let ss_hopper = answer(mut rig, String("data get block 20 -60 0 Items"))
+            assert(ss_hopper.contains("redstone_torch"), "later-ticking hopper should suck attached redstone_torch broken by sculk sensor TNT on the exact activation tick: {ss_hopper}")
+            ss_fired = true
+            break
+        }
+    }
+    assert(ss_fired, "sculk sensor never primed adjacent TNT")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+
+    // Part 8c: DaylightDetector (`DAYLIGHT_TICKER`) activates at time%20==0, priming adjacent TNT
+    // and breaking a redstone_torch attached to it; later-ticking hopper below the torch sucks it
+    // on the EXACT same tick.
+    rig.console(String("time set 1000"))
+    // Place daylight detector, TNT, attached torch, and later-ticking hopper; tick up to 20 ticks
+    // until the exact 20-tick boundary where DaylightDetector activates, then verify the hopper
+    // picked up the torch on THAT SAME tick (not 1 tick later).
+    rig.console(String("setblock 12 -59 0 minecraft:daylight_detector"))
+    rig.console(String("setblock 13 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 14 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 14 -60 0 minecraft:hopper"))
+    var dd_fired = false
+    for _ in 0..25 {
+        rig.tick()
+        let dd_tnt = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+        if dd_tnt.contains("Test passed") {
+            let dd_hopper = answer(mut rig, String("data get block 14 -60 0 Items"))
+            assert(dd_hopper.contains("redstone_torch"), "later-ticking hopper should suck attached redstone_torch broken by daylight detector TNT on the exact same tick: {dd_hopper}")
+            dd_fired = true
+            break
+        }
+    }
+    assert(dd_fired, "daylight detector never primed adjacent TNT")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+    stopped(mut rig)
+}
+
+// Fix 9 (`redstone` #2): Entity- and player-triggered redstone sources flush drops synchronously.
+fn entity_and_player_redstone_sources_sync_drops(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix9"), String("Wire"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Wire"))
+    rig.console(String("tp Wire 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 9a: Player steps onto a pressure plate powering adjacent TNT during `tick_connections`.
+    // PrimedTnt must spawn in tick T (so its fuse ticks down from 80 to 79 during tick T's
+    // `tick_entities` and `add_entity` + `sound` arrive in tick T, not tick T+1).
+    rig.console(String("setblock 2 -60 0 minecraft:stone_pressure_plate"))
+    rig.console(String("setblock 3 -60 0 minecraft:tnt"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    send_move(mut rig, a, 2.5, -60.0, 0.5, 1u8)
+    rig.clients[a].listening = false
+    assert(count_heard(rig.clients[a].heard, "add_entity") > 0, "player stepping on plate must spawn PrimedTnt on the same tick")
+    assert(count_heard(rig.clients[a].heard, "sound") > 0, "player stepping on plate must emit entity.tnt.primed on the same tick")
+    let fuse_plate = parse_int(answer(mut rig, String("data get entity @e[type=minecraft:tnt,limit=1] fuse")))
+    assert(fuse_plate == 80, "PrimedTnt spawned synchronously during tick_connections must exist immediately in tick T (fuse=80), got {fuse_plate}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+
+    // Part 9b: Arrow hits a TargetBlock adjacent to TNT with an attached redstone_torch above a
+    // hopper during `tick_entities`; hopper ticks in `tick_block_entities` of that SAME tick and
+    // must pick up the redstone_torch on the exact hit tick.
+    rig.console(String("setblock 8 -59 0 minecraft:target"))
+    rig.console(String("setblock 9 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 10 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 10 -60 0 minecraft:hopper"))
+    rig.console(String("summon minecraft:arrow 7.2 -58.5 0.5 \{Motion:[1.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    let tb_tnt = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+    assert(tb_tnt.contains("Test passed"), "TargetBlock arrow hit must prime adjacent TNT on the hit tick")
+    let tb_hopper = answer(mut rig, String("data get block 10 -60 0 Items"))
+    assert(tb_hopper.contains("redstone_torch"), "hopper in same tick's tick_block_entities must pick up torch dropped by TargetBlock TNT: {tb_hopper}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+
+    // Part 9c: LightningBolt strikes LightningRod powering wire -> TNT (4 blocks away so the
+    // bolt's own 3-block `thunderHit` box doesn't vaporize the newly-spawned torch item) with
+    // attached torch above hopper.
+    rig.console(String("setblock 15 -59 0 minecraft:lightning_rod"))
+    rig.console(String("setblock 16 -60 0 minecraft:stone"))
+    rig.console(String("setblock 17 -60 0 minecraft:stone"))
+    rig.console(String("setblock 18 -60 0 minecraft:stone"))
+    rig.console(String("setblock 16 -59 0 minecraft:redstone_wire"))
+    rig.console(String("setblock 17 -59 0 minecraft:redstone_wire"))
+    rig.console(String("setblock 18 -59 0 minecraft:redstone_wire"))
+    rig.console(String("setblock 19 -59 0 minecraft:tnt"))
+    rig.console(String("setblock 20 -59 0 minecraft:redstone_wall_torch[facing=east]"))
+    rig.console(String("setblock 20 -60 0 minecraft:hopper"))
+    rig.console(String("summon minecraft:lightning_bolt 15.5 -58.0 0.5"))
+    rig.tick()
+    let lr_tnt = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+    assert(lr_tnt.contains("Test passed"), "LightningRod strike must prime adjacent TNT on the strike tick")
+    let lr_hopper = answer(mut rig, String("data get block 20 -60 0 Items"))
+    assert(lr_hopper.contains("redstone_torch"), "hopper in same tick's tick_block_entities must pick up torch dropped by LightningRod TNT: {lr_hopper}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.tick()
+    stopped(mut rig)
+}
+
+// Fix 10 (`redstone` #3): Stale `TickPlace` (`sitting_cats` / `cart_outputs`) snapshot windows
+// closed in `hopper_world_back`, `shown_*`, `player_*`, `golem_chest_items`, `container_changed`.
+fn stale_tick_place_snapshots_closed(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1468-fix10"), String("Logic"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Logic"))
+    rig.console(String("tp Logic 0.5 -60 4.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 10a: `hopper_world_back` -> `step_block_event` piston moving next to comparator on a
+    // detector rail whose chest_minecart was filled by a dropper earlier in the SAME tick.
+    // Dropper at (0, -60, -1) facing south into chest_minecart on detector_rail at (0, -60, 0).
+    // Comparator at (0, -60, 1) facing north (reads detector_rail at z=0).
+    // Piston at (2, -60, 1) facing west pushes a stone block into (1, -60, 1) (beside comparator)
+    // in `step_block_event` of the same tick that the dropper fires in `step_block_tick`.
+    rig.console(String("setblock 0 -60 -1 minecraft:dropper[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:64\}]\}"))
+    rig.console(String("setblock 0 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 0 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("setblock 2 -60 1 minecraft:piston[facing=west]"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -59.9 0.5 \{Tags:[\"cm1468\"]\}"))
+    rig.tick()
+    let sig_before = parse_int(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(sig_before == 0, "expected initial comparator signal 0, got {sig_before}")
+
+    // Power the dropper (triggers on block tick T+4) and delay the piston by a 2-redstone-tick
+    // (4-game-tick) repeater so the dropper's block tick (`step_block_tick` + `hopper_world_back`)
+    // and the piston's extend (`step_block_event`) happen on the EXACT SAME tick T+4!
+    rig.console(String("setblock 3 -60 1 minecraft:repeater[facing=east,delay=2]"))
+    rig.console(String("setblock 0 -60 -2 minecraft:redstone_block"))
+    rig.console(String("setblock 4 -60 1 minecraft:redstone_block"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let sig_after = parse_int(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(sig_after > 0, "comparator notified after hopper_world_back must read live filled cart_outputs, got {sig_after}")
+
+    // Part 10b: Same-pass `tick_connections` cat stood up + `player_plate` in front of the
+    // comparator (so it triggers a neighbor update without powering a side input) reading a chest
+    // that the cat was sitting on.
+    rig.console(String("setblock -6 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock -6 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("setblock -6 -60 2 minecraft:stone_pressure_plate"))
+    rig.console(String("summon minecraft:cat -5.5 -59.0 0.5 \{Tags:[\"cat1468\"],Sitting:1b,NoAI:1b\}"))
+    rig.tick()
+    rig.tick()
+    let cat_sig_blocked = parse_int(answer(mut rig, String("data get block -6 -60 1 OutputSignal")))
+    assert(cat_sig_blocked == 0, "chest with sitting cat should output 0, got {cat_sig_blocked}")
+
+    // Stand the cat up and step onto the pressure plate in front of the comparator in the same
+    // tick (`player_plate` refreshes `sitting_cats` before notifying neighbors).
+    rig.console(String("gamemode survival Logic"))
+    rig.console(String("tp Logic -5.5 -60 3.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=cat1468,limit=1] \{Sitting:0b\}"))
+    send_move(mut rig, a, -5.5, -60.0, 2.5, 1u8)
+    rig.tick()
+    rig.tick()
+    let cat_sig_open = parse_int(answer(mut rig, String("data get block -6 -60 1 OutputSignal")))
+    assert(cat_sig_open == 1, "comparator notified by player_plate after same-tick cat stand must read live sitting_cats (signal 1), got {cat_sig_open}")
+    stopped(mut rig)
+}

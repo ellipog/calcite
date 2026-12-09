@@ -11,8 +11,10 @@
 // is on. It's drawn once it's near the view, and again only when something changes.
 
 import { useEffect, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
 import { clear, cracks, drawSlab, H, mineTime, Slab, Step, type View } from '@/lib/brand/slab';
+import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
 const CELL = 2, S = 8, DEEP = 4, STAGES = 10, SEED = 23;
@@ -30,6 +32,7 @@ const same = (a: Target | null, b: Target | null) => a === b || (!!a && !!b && a
 export function Ground({ className }: { className?: string }) {
 	const box = useRef<HTMLDivElement>(null), cv = useRef<HTMLCanvasElement>(null);
 	const [mined, setMined] = useState(0);
+	const { dict, intl } = useLocale();
 
 	useEffect(() => {
 		const el = box.current, c = cv.current;
@@ -207,12 +210,12 @@ export function Ground({ className }: { className?: string }) {
 			<canvas
 				ref={cv}
 				role="img"
-				aria-label="The ground under the page: grass and trees, dirt, stone, deepslate and bedrock, with caves and ores. Hold the pointer on a block to mine it."
+				aria-label={dict.ground.label}
 				className="block h-[clamp(160px,14vw,240px)] w-full cursor-crosshair touch-pan-y select-none"
 				onContextMenu={(e) => e.preventDefault()}
 			/>
 			<p className="wrap pointer-events-none absolute inset-x-0 top-0 flex justify-end font-mono text-xs leading-none tabular-nums" aria-live="polite">
-				{mined === 0 ? 'hold on a block to mine it' : `${mined.toLocaleString('en-US')} block${mined === 1 ? '' : 's'} mined`}
+				{mined === 0 ? dict.ground.holdToMine : t(mined === 1 ? dict.ground.minedOne : dict.ground.minedMany, { n: mined.toLocaleString(intl) })}
 			</p>
 		</div>
 	);
