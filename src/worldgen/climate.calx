@@ -89,6 +89,8 @@ pub struct Tree {
     // True when every bound in the tree has `|v| < 500_000_000`, so squared distances for
     // in-range targets can never wrap negative and `distance == root_distance` is globally optimal.
     safe_zero: bool = false
+    // True when dims 0..6 are in `[-13000, 13000]` and offset^2 <= 1e8, enabling exact 8-wide u32 AVX2.
+    safe_u32: bool = false
     // Bounding box of the root node (the union of every leaf), for computing the global distance floor.
     root_lo: [i64; 7] = [0; 7]
     root_hi: [i64; 7] = [0; 7]
@@ -133,6 +135,7 @@ impl Tree {
         tree.maxs.reserve(n * 14)
         var leaves = List<i32>()
         var safe = true
+        var safe32 = true
         for i in 0..n {
             let seven: usize = 7
             for d in 0..seven {
@@ -140,6 +143,15 @@ impl Tree {
                 let hi = points[i].maxs[d]
                 if lo <= -500000000 or lo >= 500000000 or hi <= -500000000 or hi >= 500000000 {
                     safe = false
+                }
+                if d < 6usize {
+                    if lo < -13000 or hi > 13000 {
+                        safe32 = false
+                    }
+                } else {
+                    if offset_away(lo, hi) > 10000 {
+                        safe32 = false
+                    }
                 }
                 tree.mins.push(lo)
                 tree.maxs.push(hi)
@@ -149,6 +161,7 @@ impl Tree {
             leaves.push(i32.wrap(i))
         }
         tree.safe_zero = safe
+        tree.safe_u32 = safe and safe32
         if safe {
             tree.leaf_bounds.reserve(n * 16)
             let seven: usize = 7
@@ -198,6 +211,15 @@ impl Tree {
                 }
             }
             if safe {
+                for j in 0..WIDE {
+                    var part: i32 = 0
+                    if j < k {
+                        let c = usize.wrap(tree.kids[first + j]) * 7 + 6
+                        let a = offset_away(tree.mins[c], tree.maxs[c])
+                        part = i32.wrap(a * a)
+                    }
+                    tree.boxes32.push(part)
+                }
                 let six: usize = 6
                 for d in 0..six {
                     for j in 0..WIDE {
@@ -487,6 +509,7 @@ impl Tree {
             return self.root
         }
         let safe = self.safe_zero and target_safe_zero(t)
+        let u32_ok = safe and self.safe_u32 and target_safe_u32(t)
         // Vanilla works out how far the leaf found so far is at each node it searches; it's
         // the nearest found, so it's carried down instead (D250).
         var least = if last < 0 {
@@ -500,9 +523,57 @@ impl Tree {
         if safe and least == floor_dist {
             return last
         }
-        let found = self.search_in(usize.wrap(self.root), t, last, mut least, safe, floor_dist)
+        let found = if u32_ok {
+            self.search_in_u32(usize.wrap(self.root), t, last, mut least, floor_dist)
+        } else {
+            self.search_in(usize.wrap(self.root), t, last, mut least, safe, floor_dist)
+        }
         last = found
         return found
+    }
+
+    // Exact 8-wide u32 AVX2 (`vpmulld`) search when every bound & target dim is within [-13000, 13000]
+    // and offset^2 <= 1e8 (sum <= 4.156e9 < u32.MAX, zero overflow possible).
+    fn search_in_u32(self, node: usize, t: Target, candidate: i32, least: mut i64, floor_dist: i64) -> i32 {
+        var away: [u32; 20] = [0u32; 20]
+        unsafe {
+            let p32 = self.boxes32.as_ptr().add(usize(self.boxes32_at.as_ptr().add(node).read()))
+            for j in 0..WIDE {
+                away[j] = u32.wrap(p32.add(j).read())
+            }
+            let six: usize = 6
+            for d in 0..six {
+                let v = i32.wrap(t.values[d])
+                let lo = p32.add((1 + d * 2) * WIDE)
+                let hi = lo.add(WIDE)
+                for j in 0..WIDE {
+                    let a = u32.wrap((v - hi.add(j).read()).max(lo.add(j).read() - v).max(0))
+                    away[j] = away[j] + a * a
+                }
+            }
+            var closest = candidate
+            let start = usize.wrap(self.first.as_ptr().add(node).read())
+            let k = usize.wrap(self.count.as_ptr().add(node).read())
+            let kp = self.kids.as_ptr().add(start)
+            let cp = self.count.as_ptr()
+            for j in 0..k {
+                let d = i64(away[j])
+                if least > d {
+                    let child = kp.add(j).read()
+                    let c = usize.wrap(child)
+                    if cp.add(c).read() == 0 {
+                        least = d
+                        closest = child
+                    } else {
+                        closest = self.search_in_u32(c, t, closest, mut least, floor_dist)
+                    }
+                    if least == floor_dist {
+                        break
+                    }
+                }
+            }
+            return closest
+        }
     }
 
     // `Node.search` of the node `node`, which has children, with `candidate` the leaf found so
@@ -524,7 +595,7 @@ impl Tree {
                 let six: usize = 6
                 for d in 0..six {
                     let v = i32.wrap(t.values[d])
-                    let lo = p32.add(d * WIDE * 2)
+                    let lo = p32.add((1 + d * 2) * WIDE)
                     let hi = lo.add(WIDE)
                     for j in 0..WIDE {
                         let a = (v - hi.add(j).read()).max(lo.add(j).read() - v).max(0)
@@ -606,6 +677,20 @@ fn target_safe_zero(t: Target) -> bool {
     for d in 0..seven {
         let v = t.values[d]
         if v <= -500000000 or v >= 500000000 {
+            return false
+        }
+    }
+    return true
+}
+
+fn target_safe_u32(t: Target) -> bool {
+    if t.values[6] != 0 {
+        return false
+    }
+    let six: usize = 6
+    for d in 0..six {
+        let v = t.values[d]
+        if v < -13000 or v > 13000 {
             return false
         }
     }
