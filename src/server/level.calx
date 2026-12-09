@@ -96,7 +96,7 @@ import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{tick_fluid}
 import world.brewing.{BrewingState, brewing_tick, loaded_ingredient}
 import world.furnace.{campfire_tick, furnace_tick}
-import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick, replace_container_slot, set_container_slot}
+import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.post_process.{post_process}
@@ -1604,6 +1604,10 @@ pub struct Level {
     /// Whether `resume_block_entities` last stopped for synchronous drops from a finishing piston
     /// move (`PistonMovingBlockEntity.tick`, CAL-1463).
     pub stopped_for_drops: bool = false
+    /// Pending second phase (`suckInItems`) of a `HOPPER_TICKER` that yielded between `ejectItems`
+    /// and `suckInItems` so synchronous drops/events from `ejectItems` flush into `hopper_world`
+    /// first (`HopperBlockEntity.tryMoveItems`, CAL-1475).
+    pub hopper_resume: (i32, i32, i32, u32, bool)? = none
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -6778,6 +6782,7 @@ impl Level {
         self.ticker_at = 0
         self.tickers_kept.clear()
         self.tickers_run = runs
+        self.hopper_resume = none
     }
 
     // Whether a shrieker heard a vibration or an entity's listener heard a game event, for the
@@ -6866,6 +6871,24 @@ impl Level {
         var kept = self.tickers_kept.copy()
         self.tickers_kept.clear()
         var i = self.ticker_at
+        if let (hx, hy, hz, hstate, hejected) = self.hopper_resume.take() {
+            let hp = BlockPos { x: hx, y: hy, z: hz }.pack()
+            push_context_values("block_entity", [hp])
+            self.ticker_framed = true
+            let had = self.dropped.len()
+            let hoppers = self.hoppers.take() ?? Hoppers()
+            match hopper_tick_suck(f, mut self, hstate, hx, hy, hz, hejected, hoppers) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+            self.hoppers = some(hoppers)
+            if self.dropped.len() > had or self.hearing_waits() {
+                self.stopped_for_drops = self.dropped.len() > had
+                self.ticker_at = i
+                self.tickers_kept = kept
+                return some((hx, hy, hz))
+            }
+        }
         while i < self.tickers.len() {
             let t = self.tickers[i]
             i += 1
@@ -6925,16 +6948,32 @@ impl Level {
             }
             if ticker == HOPPER_TICKER {
                 let had = self.dropped.len()
-                // `HopperBlockEntity.pushItemsTick` (CAL-277), apart as it needs the world's items
-                // and keeps when each hopper ticked.
+                let heard_before = self.events.len()
+                // `HopperBlockEntity.pushItemsTick` (CAL-277, CAL-1475): run `ejectItems` first
+                // and yield before `suckInItems` whenever `ejectItems` produced drops, events, or
+                // pending hearings so newly dropped items enter `hopper_world` and events/spawns
+                // precede any sucked-item removal.
                 var hoppers = self.hoppers.take() ?? Hoppers()
-                match hopper_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, mut hoppers) {
-                    ok => {},
+                var ejected: bool? = none
+                match hopper_tick_eject(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, mut hoppers) {
+                    ok(v) => ejected = v,
                     err(thrown) => self.report(thrown.message),
                 }
+                if let e = ejected {
+                    if self.dropped.len() > had or self.hearing_waits() or self.events.len() > heard_before {
+                        self.hoppers = some(hoppers)
+                        self.hopper_resume = some((t.pos.x, t.pos.y, t.pos.z, state, e))
+                        self.stopped_for_drops = self.dropped.len() > had or self.events.len() > heard_before
+                        self.ticker_at = i
+                        self.tickers_kept = kept
+                        return some((t.pos.x, t.pos.y, t.pos.z))
+                    }
+                    match hopper_tick_suck(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, e, hoppers) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
                 self.hoppers = some(hoppers)
-                // Synchronously flush drops (e.g. disc into jukebox priming TNT) and entity /
-                // shrieker game-event listeners before later block entities tick (CAL-1472).
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
@@ -14314,6 +14353,28 @@ impl SpawnLevel for Level {
         return o.status != SHULKER_CLOSED
     }
 
+    // `ShulkerBoxBlockEntity.getProgress(1.0F)` at the block (CAL-1475).
+    fn spawn_lid_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let o = self.container_openers.get(BlockPos { x: x, y: y, z: z }.pack()) else return 0.0f32
+        return o.progress_old + 1.0f32 * (o.progress - o.progress_old)
+    }
+
+    // A moving piston's live full-cube collision shape (CAL-1475).
+    fn spawn_moving_whole(self, x: i32, y: i32, z: i32) -> bool {
+        return self.motion_whole(x, y, z)
+    }
+
+    // A moving piston's live collision-shape pieces (CAL-1475).
+    fn spawn_moving_pieces(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        let m = self.motions.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        let shared = self.env.copy() else return none
+        let Env { facts: f, .. } = shared.value
+        return match moving_pieces(f, m, -1) {
+            ok(pieces) => some(pieces),
+            err(_) => none,
+        }
+    }
+
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
@@ -16185,6 +16246,19 @@ impl BlockLevel for Level {
                 }
             }
             self.cart_output_on = some((at, kept))
+        }
+        if let hw = self.hopper_world.take() {
+            var kept = hw
+            for i in 0..kept.boxes.len() {
+                if kept.boxes[i].id == id {
+                    kept.boxes[i].slots = slots.copy()
+                    kept.boxes[i].loot = false
+                    kept.boxes[i].loot_table = none
+                    kept.boxes[i].unpacked = true
+                    kept.boxes[i].changed = true
+                }
+            }
+            self.hopper_world = some(kept)
         }
         self.carts_unpacked.push((id, slots))
     }

@@ -1,0 +1,721 @@
+/// Unit tests for CAL-1475 (Round 36 normal-play gaps across `redstone` #1-#3, `mining-placing` #1,
+/// `villagers` #1-#5, and `worldgen-spawning` #1-#2):
+/// 1. `redstone` #1: `HOPPER_TICKER` splits `eject` and `suck` whenever `eject` queues drops,
+///    events, or hearings so newly dropped attached-block items enter `hopper_world` before `suck`,
+///    and `make_drops` + events precede `hopper_world_back`'s `ClientboundRemoveEntities`.
+/// 2. `redstone` #2 & `mining-placing` #1: `Level.unpack_cart_loot` propagates unpacked cart loot
+///    into `hopper_world`; `make_drops_for`, `refresh_entity_place*`, `hopper_world_back`,
+///    `shown_*`, `container_changed`, `block_entity_set_changed`, `heart_tick`, and `use_item`
+///    drain `carts_unpacked` before rebuilding `place.cart_outputs` or applying `hopper_world_back`.
+/// 3. `redstone` #3: `refind(d)` unconditionally refreshes `place.cart_outputs` (and `carts` /
+///    `sitting_cats`) so a dispenser spawning a `chest_minecart` onto a powered detector rail on
+///    the same tick a dropper fills it and notifies an unscheduled comparator is read live.
+/// 4. `villagers` #1 & #2: `Mob.raider_takes_banner` updates `self.raid_view` (and `Entities`
+///    updates `self.raids`) so a second ominous banner on the same tick does not re-enter the
+///    leader-banner branch; `Mob.raid_step` populates `self.raid_view` (with live `alive_leaders`
+///    and `banner_near`) on the join tick so raid goals and banner pickup see the raid immediately.
+/// 5. `villagers` #3: `TraderLlama.doPlayerRide` checks the live leash holder in `Entities` rather
+///    than stale/empty `self.prey`, preventing mounting a newly spawned trader llama before its
+///    first entity tick.
+/// 6. `worldgen-spawning` #1-#2 & `villagers` #4-#5: `Natural` (`empty_spawn_block`,
+///    `empty_spawn_block_dry`, `spawn_category_for_position`, `position_ok`,
+///    `on_top_of_collider_from`, `on_top_of_collider`, `golem_room`) evaluates live open shulker
+///    box lids and live `moving_piston` collision shapes.
+module test.cal_1475
+
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import random.source.{RandomSource}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, check_before, load_vanilla_data, one_player, packet, stopped}
+import world.attributes.{Wearing}
+import world.block_level.{MovingPiston}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.effects.{ActiveEffect}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.entity_facts.{MONSTER}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.item_entity.{ItemEntity}
+import world.living.{LivingFacts, Shown, Warding}
+import world.loot.{LootParams}
+import world.mob.{CREAKING, IRON_GOLEM, OMINOUS_LAYERS, PILLAGER, WARDEN, Making, Mob, MobLight, ominous_banner}
+import world.movement.{MovementStates}
+import world.natural.{MobMaker, MobSettings, Mobs, Natural, SpawnLevel, SpawnPlace, SpawnState, Spawner, StartAt, spawn_creaking, spawn_for_chunk, spawn_position_ok, summon_golem, summon_warden}
+import world.navigation.{NavLevel, SentBlock}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import world.raids.{RaidView}
+import world.spawners.{SpawnerPlayer}
+import world.variants.{MobFacts, SpawnAt}
+import worldgen.facts.{EAST, Facts}
+import worldgen.providers.{IntProvider}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn entity_type_id(registries: Registries, name: str) -> i32 {
+    let ei = registries.find_builtin(String("entity_type"))!
+    return registries.builtin[ei].id(Identifier { namespace: "minecraft", path: String(name) })!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    hopper_eject_before_suck_and_packet_order(v, rsa)
+    carts_unpacked_make_drops_for_and_hopper_world(v, rsa)
+    refind_refreshes_cart_outputs_for_unscheduled_comparator(v, rsa)
+    raider_raid_view_on_banner_pickup_and_raid_join(v)
+    trader_llama_live_leash_holder_blocks_mount(v, rsa)
+    natural_live_dynamic_shapes(v)
+    println("ok")
+}
+
+// Fix 1 (`redstone` #1): Hopper intra-tick `eject`-before-`suck` and `make_drops`-before-`hopper_world_back`.
+fn hopper_eject_before_suck_and_packet_order(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1475-fix1"), String("Red1"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Red1"))
+    rig.console(String("tp Red1 4.5 -58 4.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 1a: Hopper H at (0,-59,0) facing east holds music_disc_13, facing Jukebox at (1,-59,0).
+    // TNT at (1,-58,0) directly above the jukebox has a redstone_wall_torch[facing=west] attached
+    // at (0,-58,0) inside H's SUCK_AABB [y+0.6875, y+2.0]. On the single tick H ejects the disc
+    // into the jukebox, TNT primes and breaks the wall torch -> H MUST suck the dropped
+    // redstone_torch on THAT SAME tick (even though the playing jukebox disables H afterwards).
+    rig.console(String("setblock 0 -59 0 minecraft:hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:music_disc_13\",count:1\}]\}"))
+    rig.console(String("setblock 1 -59 0 minecraft:jukebox"))
+    rig.console(String("setblock 1 -58 0 minecraft:tnt"))
+    rig.console(String("setblock 0 -58 0 minecraft:wall_torch[facing=west]"))
+    rig.tick()
+    let tnt_a = answer(mut rig, String("execute if entity @e[type=minecraft:tnt]"))
+    assert(tnt_a.contains("Test passed"), "Fix 1a: jukebox must prime TNT on hopper eject tick")
+    let h_items = answer(mut rig, String("data get block 0 -59 0 Items"))
+    assert(h_items.contains("minecraft:torch"), "Fix 1a: same hopper must suck attached torch dropped by its own eject on the same tick: {h_items}")
+    rig.console(String("kill @e[type=minecraft:tnt]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Part 1b: Packet ordering when a hopper both ejects a disc (priming TNT) and sucks an
+    // existing ItemEntity on the same tick: `add_entity` (PrimedTnt) and `sound`
+    // (`entity.tnt.primed`) must arrive BEFORE `remove_entities` (for the sucked stone item).
+    rig.console(String("setblock 8 -59 0 minecraft:hopper[facing=east]\{TransferCooldown:2,Items:[\{Slot:0b,id:\"minecraft:music_disc_13\",count:1\}]\}"))
+    rig.console(String("setblock 9 -59 0 minecraft:jukebox"))
+    rig.console(String("setblock 10 -59 0 minecraft:tnt"))
+    rig.console(String("summon minecraft:item 8.5 -58.2 0.5 \{Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.tick()
+    rig.clients[a].listening = false
+    check_before(rig.clients[a].heard, "add_entity", "remove_entities")
+    check_before(rig.clients[a].heard, "sound", "remove_entities")
+    let h2_items = answer(mut rig, String("data get block 8 -59 0 Items"))
+    assert(h2_items.contains("stone"), "Fix 1b: hopper should have sucked stone item: {h2_items}")
+    stopped(mut rig)
+    println("ok hopper_eject_before_suck_and_packet_order")
+}
+
+// Fix 2 (`redstone` #2 & `mining-placing` #1): `carts_unpacked` draining in `make_drops_for` and
+// propagation into `hopper_world` during block-tick comparator -> dropper.
+fn carts_unpacked_make_drops_for_and_hopper_world(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1475-fix2"), String("Cart1"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Cart1"))
+    rig.console(String("tp Cart1 0.5 -59 3.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 2a (`make_drops_for`): Powered detector rail at (0,-60,0) with an unlooted mineshaft
+    // chest_minecart, comparator at (0,-60,1) facing north (reading (0,-60,0)). Place a stone
+    // block at (1,-60,1) via ServerboundUseItemOn to trigger comparator `neighborChanged`, then
+    // place a second block at (-1,-60,1) in the SAME tick (triggering `refresh_entity_place(d)`).
+    // `make_drops_for` must have drained `carts_unpacked` after packet 1 so packet 2 never sees
+    // the cart still carrying `LootTable`.
+    rig.console(String("setblock 0 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -59.9 0.5 \{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:12345L,Tags:[\"cart1475a\"]\}"))
+    rig.console(String("item replace entity Cart1 weapon.mainhand with minecraft:stone 64"))
+    rig.tick()
+    // Place comparator after the cart is settled so no rail press unpacks it yet.
+    rig.console(String("setblock 0 -60 1 minecraft:comparator[facing=north,powered=false]"))
+    rig.tick()
+    let has_loot_before = answer(mut rig, String("data get entity @e[tag=cart1475a,limit=1] LootTable"))
+    assert(has_loot_before.contains("abandoned_mineshaft"), "Fix 2a: cart should start with LootTable: {has_loot_before}")
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -61, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -1, y: -61, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let loot_after = answer(mut rig, String("data get entity @e[tag=cart1475a,limit=1] LootTable"))
+    assert(not loot_after.contains("abandoned_mineshaft"), "Fix 2a: make_drops_for must drain carts_unpacked onto live cart: {loot_after}")
+    let items_after = answer(mut rig, String("data get entity @e[tag=cart1475a,limit=1] Items"))
+    assert(items_after.contains("id:"), "Fix 2a: live cart must hold unpacked loot items: {items_after}")
+    rig.console(String("kill @e[tag=cart1475a]"))
+    rig.tick()
+
+    // Part 2b (block-tick loop comparator -> dropper sharing `hopper_world`):
+    // Schedule a comparator tick (delay 2) reading an unlooted chest_minecart on a powered
+    // detector rail AND a dropper tick (delay 4) pointing at that same cart so both run on the
+    // SAME tick (comparator runs before dropper). Dropper must see the already-unpacked slots in
+    // `hopper_world` instead of unpacking a second time, and insert its diamond alongside the loot.
+    rig.console(String("setblock 10 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 10 -60 1 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("setblock 11 -60 0 minecraft:dropper[facing=west]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("summon minecraft:chest_minecart 10.5 -59.9 0.5 \{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:54321L,Tags:[\"cart1475b\"]\}"))
+    rig.tick()
+    // Tick T+0: power dropper (4-tick delay -> ticks at T+4)
+    rig.console(String("setblock 12 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("setblock 9 -60 1 minecraft:stone"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let loot_b = answer(mut rig, String("data get entity @e[tag=cart1475b,limit=1] LootTable"))
+    assert(not loot_b.contains("abandoned_mineshaft"), "Fix 2b: cart LootTable must be cleared: {loot_b}")
+    let items_b = answer(mut rig, String("data get entity @e[tag=cart1475b,limit=1] Items"))
+    assert(items_b.contains("minecraft:diamond"), "Fix 2b: dropper must insert diamond into unpacked cart: {items_b}")
+    stopped(mut rig)
+    println("ok carts_unpacked_make_drops_for_and_hopper_world")
+}
+
+// Fix 3 (`redstone` #3): `refind(d)` refreshes `place.cart_outputs` so a dispenser spawning a
+// `chest_minecart` onto a powered detector rail on the same tick a dropper fills it and a
+// redstone lamp turns off notifying an unscheduled comparator makes the comparator turn on.
+fn refind_refreshes_cart_outputs_for_unscheduled_comparator(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1475-fix3"), String("Refind1"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Refind1"))
+    rig.console(String("tp Refind1 2.5 -60 5.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Layout (all resting on flat grass floor at y=-61):
+    //   (0,-60,0): Dispenser[facing=east] holding chest_minecart
+    //   (1,-60,0): DetectorRail[powered=true]
+    //   (2,-60,0): Dropper[facing=west] holding 1 diamond
+    //   (1,-60,1): Comparator[facing=north,powered=false] reading (1,-60,0), NOT scheduled
+    //   (2,-60,1): RedstoneLamp[lit=true] (unpowered) — scheduled with 4-tick delay to turn off
+    //              and emit a neighborChanged to (1,-60,1) on the exact same tick AFTER dispenser
+    //              and dropper run!
+    rig.console(String("setblock 1 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 1 -60 1 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("setblock 0 -60 0 minecraft:dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:chest_minecart\",count:1\}]\}"))
+    rig.console(String("setblock 2 -60 0 minecraft:dropper[facing=west]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock 2 -60 1 minecraft:redstone_lamp[lit=true]"))
+    rig.console(String("setblock 3 -60 1 minecraft:redstone_block"))
+    rig.tick()
+    // Schedule all 3 in order on the same tick (all have 4-tick delay):
+    // 1. Power dispenser -> schedules at T+4
+    rig.console(String("setblock -1 -60 0 minecraft:redstone_block"))
+    // 2. Power dropper -> schedules at T+4
+    rig.console(String("setblock 3 -60 0 minecraft:redstone_block"))
+    // 3. Unpower redstone lamp -> schedules at T+4 (after dispenser & dropper)
+    rig.console(String("setblock 3 -60 1 minecraft:air"))
+    // Advance 4 ticks so dispenser, dropper, and lamp all fire in the same tick's block-tick loop,
+    // then 2 more ticks so the comparator (scheduled during lamp's neighborChanged) switches on.
+    for _ in 0..7 {
+        rig.tick()
+    }
+    let cart_has = answer(mut rig, String("data get entity @e[type=minecraft:chest_minecart,limit=1] Items"))
+    assert(cart_has.contains("minecraft:diamond"), "Fix 3: dropper must have filled spawned chest_minecart: {cart_has}")
+    let cmp_on = answer(mut rig, String("execute if block 1 -60 1 minecraft:comparator[powered=true]"))
+    assert(cmp_on.contains("Test passed"), "Fix 3: unscheduled comparator must see newly dispensed & filled cart via refind(): {cmp_on}")
+    stopped(mut rig)
+    println("ok refind_refreshes_cart_outputs_for_unscheduled_comparator")
+}
+
+// Minimal `Wearing` and `CollisionBlocks` / `EntityTicking` / `MobLight` / `NavLevel` / `Rain` /
+// `Warding` / `Gateways` stubs for direct `Entities` raider tests.
+struct FlatWorld {
+    stone: u32
+}
+
+impl CollisionBlocks for FlatWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= 0 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for FlatWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for FlatWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 0.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return false }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for FlatWorld {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for FlatWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for FlatWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for FlatWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+struct NoWear {}
+
+impl StackSizes for NoWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+// Fix 4 (`villagers` #1 & #2): Raider `raid_view` freshness on banner pickup and raid join.
+fn raider_raid_view_on_banner_pickup_and_raid_join(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    let w = FlatWorld { stone: f.default_state(f.block_named(String("minecraft:stone"))!) }
+    let pillager_kind = u32.wrap(entity_type_id(v.registries.value, "pillager"))
+
+    // Part 4a (`villagers` #1): A raider with `can_pick_up_loot` in an active leaderless wave
+    // standing on TWO ominous banners must equip the first banner as leader, update `raid_view`
+    // immediately, and NOT re-enter `raider_takes_banner` for the second banner on the same tick.
+    var store = Entities.new()
+    store.difficulty = 2
+    store.ominous_layers = OMINOUS_LAYERS
+    store.raids = [RaidView { id: 1, active: true, over: false, loss: false, center: (0, 1, 0), groups_spawned: 1 }]
+    var raider = Mob.made(lf, mf, PILLAGER, pillager_kind, 10, 100, 0.5, 1.0, 0.5)
+    raider.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    raider.living.body.on_ground = true
+    raider.can_pick_up_loot = true
+    var xbow = JavaHashMap<String, Tag>()
+    xbow.insert(String("id"), Tag.Str(String("minecraft:crossbow")))
+    xbow.insert(String("count"), Tag.Int(1))
+    raider.living.equipment[0] = some(Tag.Compound(xbow))
+    raider.raid = some(1)
+    raider.wave = 1
+    raider.ominous_layers = OMINOUS_LAYERS
+    store.add_mob(raider)
+    var b1 = ItemEntity.new(11, 110, 0.5, 1.0, 0.5, ominous_banner(OMINOUS_LAYERS))
+    b1.pickup_delay = 0
+    store.add(b1)
+    var b2 = ItemEntity.new(12, 120, 0.5, 1.0, 0.5, ominous_banner(OMINOUS_LAYERS))
+    b2.pickup_delay = 0
+    store.add(b2)
+    store.begin_tick()
+    var sounds = List<EntitySound>()
+    var leader_events = 0
+    var spilled_items = 0
+    while store.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut sounds) {
+        for s in store.take_shown() {
+            match s {
+                Shown.RaidLeader(_) => leader_events += 1,
+                Shown.Spilled(_) => spilled_items += 1,
+                _ => {},
+            }
+        }
+    }
+    for s in store.take_shown() {
+        match s {
+            Shown.RaidLeader(_) => leader_events += 1,
+            Shown.Spilled(_) => spilled_items += 1,
+            _ => {},
+        }
+    }
+    store.end_tick()
+    assert(leader_events == 1, "Fix 4a: raider must emit RaidLeader exactly once when 2 banners are present, got {leader_events}")
+    assert(spilled_items == 0, "Fix 4a: raider must NOT drop its first banner on the second banner, got {spilled_items} spills")
+    assert(store.is_item(12) or store.is_item(11), "Fix 4a: one of the two ominous banners must remain on the ground")
+    assert(not (store.is_item(11) and store.is_item(12)), "Fix 4a: one ominous banner must have been picked up")
+
+    // Part 4b (`villagers` #2): A wandering raider (`raid == none`, `can_join_raid == true`) on a
+    // `game_time % 20 == 0` tick next to an active raid joins the raid in `Mob.raid_step` and must
+    // populate `self.raid_view` immediately so `ObtainRaidLeaderBannerGoal` / `raider_pick_up`
+    // sees `hasActiveRaid() == true` and equips a nearby ominous banner ON THAT EXACT JOIN TICK.
+    var store2 = Entities.new()
+    store2.difficulty = 2
+    store2.game_time = 20
+    store2.ominous_layers = OMINOUS_LAYERS
+    store2.raids = [RaidView { id: 2, active: true, over: false, loss: false, center: (0, 1, 0), groups_spawned: 1 }]
+    var wanderer = Mob.made(lf, mf, PILLAGER, pillager_kind, 21, 210, 0.5, 1.0, 0.5)
+    wanderer.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    wanderer.living.body.on_ground = true
+    wanderer.can_join_raid = true
+    wanderer.raid = none
+    wanderer.ominous_layers = OMINOUS_LAYERS
+    store2.add_mob(wanderer)
+    var b3 = ItemEntity.new(22, 220, 0.5, 1.0, 0.5, ominous_banner(OMINOUS_LAYERS))
+    b3.pickup_delay = 0
+    store2.add(b3)
+    store2.begin_tick()
+    var sounds2 = List<EntitySound>()
+    var joined = false
+    var became_leader = false
+    while store2.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut sounds2) {
+        for s in store2.take_shown() {
+            match s {
+                Shown.RaidJoin(_) => joined = true,
+                Shown.RaidLeader(_) => became_leader = true,
+                _ => {},
+            }
+        }
+    }
+    for s in store2.take_shown() {
+        match s {
+            Shown.RaidJoin(_) => joined = true,
+            Shown.RaidLeader(_) => became_leader = true,
+            _ => {},
+        }
+    }
+    store2.end_tick()
+    assert(joined, "Fix 4b: wandering raider must join active raid on game_time % 20 == 0")
+    assert(became_leader, "Fix 4b: raider must see its raid_view and pick up the leader banner on the exact join tick")
+    assert(not store2.is_item(22), "Fix 4b: ominous banner must be picked up on the join tick")
+    println("ok raider_raid_view_on_banner_pickup_and_raid_join")
+}
+
+// Fix 5 (`villagers` #3): `TraderLlama.doPlayerRide` checks the live leash holder instead of
+// stale/empty `self.prey`, blocking mounts on a newly spawned/leashed trader llama before its
+// first entity tick.
+fn trader_llama_live_leash_holder_blocks_mount(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1475-fix5"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("tp Rider 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon a WanderingTrader at x=5.5 and a TraderLlama leashed to it at x=1.5 with
+    // `follow_range: 1.0` so `self.prey` never includes the WanderingTrader (4 blocks away, well
+    // within leash distance 12). After 1 tick `tickLeash` resolves `leash.holder` while
+    // `self.prey` remains empty of the trader. Both empty-hand interact (`mob.interact` ->
+    // `player_ride`) and held-item non-equippable interact (`done.equip_or_ride` -> `player_ride`)
+    // must check the live leash holder and refuse to mount the player!
+    rig.clients[a].seen = List<i32>()
+    rig.console(String("summon minecraft:wandering_trader 5.5 -60 0.5 \{NoAI:1b,DespawnDelay:48000,Tags:[\"wt1475\"],UUID:[I;101,102,103,104]\}"))
+    rig.console(String("summon minecraft:trader_llama 1.5 -60 0.5 \{NoAI:1b,DespawnDelay:48000,Tags:[\"tl1475\"],attributes:[\{id:\"minecraft:follow_range\",base:1.0d\}],leash:\{UUID:[I;101,102,103,104]\}\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() >= 2, "Fix 5: expected add_entity for wandering_trader and trader_llama, got {rig.clients[a].seen.len()}")
+    let llama_id = rig.clients[a].seen[1]
+    let leashed_ok = answer(mut rig, String("data get entity @e[tag=tl1475,limit=1] leash"))
+    assert(leashed_ok.contains("UUID"), "Fix 5: trader_llama should be leashed to wandering_trader: {leashed_ok}")
+
+    // 1. Empty-hand click on leashed TraderLlama -> must NOT mount.
+    rig.send(a, packet(ServerboundInteract { entity_id: llama_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let passengers_empty = answer(mut rig, String("data get entity @e[tag=tl1475,limit=1] Passengers"))
+    assert(not passengers_empty.contains("Rider"), "Fix 5: empty-hand click must NOT mount leashed trader_llama: {passengers_empty}")
+
+    // 2. Non-equippable held-item click (`equip_or_ride` -> `mob.player_ride()`) -> must NOT mount.
+    rig.console(String("item replace entity Rider weapon.mainhand with minecraft:stick 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: llama_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let passengers_stick = answer(mut rig, String("data get entity @e[tag=tl1475,limit=1] Passengers"))
+    assert(not passengers_stick.contains("Rider"), "Fix 5: held-item click must NOT mount leashed trader_llama: {passengers_stick}")
+
+    // Contrast: cut the leash and interact again -> player DOES mount the trader_llama.
+    rig.console(String("data remove entity @e[tag=tl1475,limit=1] leash"))
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: llama_id, hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let riding = answer(mut rig, String("data get entity Rider RootVehicle"))
+    assert(riding.contains("Attach"), "Fix 5 contrast: player should mount unleashed trader_llama: {riding}")
+    stopped(mut rig)
+    println("ok trader_llama_live_leash_holder_blocks_mount")
+}
+
+// Mock `SpawnLevel` + `CollisionBlocks` for direct dynamic-shape unit testing in `world.natural`.
+struct DynamicSpawnMock {
+    states: Map<(i32, i32, i32), u32> = Map<(i32, i32, i32), u32>()
+    lid_open: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
+    lid_prog: Map<(i32, i32, i32), f32> = Map<(i32, i32, i32), f32>()
+    mov_whole: Map<(i32, i32, i32), bool> = Map<(i32, i32, i32), bool>()
+    mov_pieces: Map<(i32, i32, i32), List<(u32, f64, f64, f64)>> = Map<(i32, i32, i32), List<(u32, f64, f64, f64)>>()
+    air: u32 = 0
+}
+
+impl SpawnLevel for DynamicSpawnMock {
+    fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
+        return self.states.get((x, y, z)) ?? self.air
+    }
+    fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
+        return self.states.get((x, y, z)) ?? self.air
+    }
+    fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
+        _ = (kind, x, z)
+        return 10
+    }
+    fn biome(mut self, x: i32, y: i32, z: i32) -> i32 { _ = (x, y, z); return 0 }
+    fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 { _ = (qx, qy, qz); return 0 }
+    fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32 { _ = (sky, x, y, z); return 0 }
+    fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? { _ = (chunk_x, chunk_z); return some(0) }
+    fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> { _ = (x, y, z); return List<StartAt>() }
+    fn spawn_lid_open(self, x: i32, y: i32, z: i32) -> bool { return self.lid_open.get((x, y, z)) ?? false }
+    fn spawn_lid_progress(self, x: i32, y: i32, z: i32) -> f32 { return self.lid_prog.get((x, y, z)) ?? 0.0f32 }
+    fn spawn_moving_whole(self, x: i32, y: i32, z: i32) -> bool { return self.mov_whole.get((x, y, z)) ?? false }
+    fn spawn_moving_pieces(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        if let p = self.mov_pieces.find((x, y, z)) {
+            return some(p.copy())
+        }
+        return none
+    }
+}
+
+impl CollisionBlocks for DynamicSpawnMock {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(self.states.get((x, y, z)) ?? self.air)
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? { return none }
+}
+
+struct SpawnMockMaker {
+    added: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    lf: LivingFacts
+    mf: MobFacts
+    species: i32
+    next_id: i32 = 1
+}
+
+impl MobMaker for SpawnMockMaker {
+    fn make(mut self, type_id: i32, x: f64, y: f64, z: f64) -> Mob? {
+        self.next_id += 1
+        return some(Mob.made(self.lf, self.mf, self.species, u32.wrap(type_id), self.next_id, i64(self.next_id), x, y, z))
+    }
+    fn spawning_at(self, mob: mut Mob, at: SpawnAt) { _ = (mob.species, at.biome) }
+    fn reads_structures(self, mob: Mob) -> bool { _ = mob.species; return false }
+    fn unobstructed(self, b: Aabb) -> bool { _ = b.min_x; return true }
+    fn no_entity_collision(self, b: Aabb) -> bool { _ = b.min_x; return true }
+    fn add(mut self, mob: own Mob) {
+        self.added.push((i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor())))
+    }
+}
+
+impl Making for SpawnMockMaker {
+    fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? { _ = (species, x, y, z, biome); return none }
+    fn add_made(mut self, mob: own Mob) { _ = mob.species }
+    fn add_passenger(mut self, mob: own Mob) { _ = mob.species }
+    fn add_effect(mut self, mob: mut Mob, e: ActiveEffect) { _ = (mob.species, e.duration()) }
+}
+
+// Fix 6 (`worldgen-spawning` #1-#2 & `villagers` #4-#5): Live dynamic shapes in `Natural`.
+fn natural_live_dynamic_shapes(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let nat = Natural.new(f.copy())!
+    let zombie = entity_type_id(v.registries.value, "zombie")
+    let squid = entity_type_id(v.registries.value, "squid")
+    let golem = entity_type_id(v.registries.value, "iron_golem")
+    let warden = entity_type_id(v.registries.value, "warden")
+    let creaking = entity_type_id(v.registries.value, "creaking")
+
+    let air = f.ids.air_state
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let water = f.default_state(f.block_named(String("minecraft:water"))!)
+    let mp = f.default_state(f.block_named(String("minecraft:moving_piston"))!)
+    let shulker_up = f.default_state(f.block_named(String("minecraft:shulker_box"))!)
+    let shulker_north = f.with_name(shulker_up, "facing", "north")!
+    let place = SpawnPlace {
+        min_y: -64, sea_level: 63, seed: 1, peaceful: false, thundering: false, sky_darken: 0,
+        min_x: -29999984.0, max_x: 29999984.0, min_z: -29999984.0, max_z: 29999984.0,
+        respawn: none, players: [SpawnerPlayer { spectator: false, x: 30.0, z: 30.0 }],
+        light_test: IntProvider.Constant(0), block_light_limit: 0, slime_chances: [],
+    }
+
+    var lvl = DynamicSpawnMock { air: air }
+    // 6a: `empty_spawn_block` with open vs closed shulker box and full vs partial moving_piston.
+    lvl.states.insert((0, 5, 0), shulker_up)
+    lvl.lid_prog.insert((0, 5, 0), 0.0f32)
+    assert(not nat.empty_spawn_block(lvl, 0, 5, 0, zombie), "Fix 6a: closed shulker box must NOT be empty_spawn_block")
+    lvl.lid_prog.insert((0, 5, 0), 0.5f32)
+    assert(nat.empty_spawn_block(lvl, 0, 5, 0, zombie), "Fix 6a: open shulker box (progress > 0) MUST be empty_spawn_block")
+
+    lvl.states.insert((1, 5, 0), mp)
+    lvl.mov_whole.insert((1, 5, 0), false)
+    assert(nat.empty_spawn_block(lvl, 1, 5, 0, zombie), "Fix 6a: partial moving_piston MUST be empty_spawn_block")
+    lvl.mov_whole.insert((1, 5, 0), true)
+    assert(not nat.empty_spawn_block(lvl, 1, 5, 0, zombie), "Fix 6a: full-cube moving_piston (progress == 1.0) must NOT be empty_spawn_block")
+
+    // 6b: `position_ok` (`IN_WATER`) beneath closed vs open shulker box.
+    lvl.states.insert((2, 4, 0), water)
+    lvl.states.insert((2, 5, 0), shulker_up)
+    lvl.lid_prog.insert((2, 5, 0), 0.0f32)
+    assert(not spawn_position_ok(nat, place, lvl, squid, 2, 4, 0), "Fix 6b: IN_WATER under closed shulker box must fail")
+    lvl.lid_prog.insert((2, 5, 0), 0.5f32)
+    assert(spawn_position_ok(nat, place, lvl, squid, 2, 4, 0), "Fix 6b: IN_WATER under open shulker box (progress > 0) must succeed")
+
+    // 6c: `spawn_category_for_position` redstone_conductor_at on closed vs open shulker box.
+    // Fill every block in chunk (0,0) with closed shulker boxes -> 0 RNG draws inside pack loop;
+    // open every shulker box -> enters pack loop and draws RNG!
+    var chunk_lvl = DynamicSpawnMock { air: air }
+    for cx in 0..16 {
+        for cz in 0..16 {
+            for cy in -64..11 {
+                chunk_lvl.states.insert((cx, cy, cz), shulker_up)
+            }
+        }
+    }
+    let mob_list = Mobs {
+        by_biome: [MobSettings { lists: [some([Spawner { type_id: zombie, count: IntProvider.Constant(1), weight: 10 }]), none, none, none, none, none, none, none] }],
+        attributes: [Tag.End],
+        reduced_water: [false],
+        surface_slimes: [false],
+    }
+    var r_closed = LegacyRandom.new(777)
+    var st_closed = SpawnState.new(1, place.players.copy())
+    var mk_closed = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: 0 }
+    spawn_for_chunk(nat, mob_list, place, mut chunk_lvl, mut mk_closed, mut st_closed, 0, 0, [MONSTER], mut r_closed)!
+    let draw_closed = r_closed.next_int()
+
+    for cx in 0..16 {
+        for cz in 0..16 {
+            for cy in -64..11 {
+                chunk_lvl.lid_prog.insert((cx, cy, cz), 0.5f32)
+            }
+        }
+    }
+    var r_open = LegacyRandom.new(777)
+    var st_open = SpawnState.new(1, place.players.copy())
+    var mk_open = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: 0 }
+    spawn_for_chunk(nat, mob_list, place, mut chunk_lvl, mut mk_open, mut st_open, 0, 0, [MONSTER], mut r_open)!
+    let draw_open = r_open.next_int()
+    assert(draw_open != draw_closed, "Fix 6c: open shulker box must not abort spawn_category_for_position early")
+
+    // 6d: `on_top_of_collider` (Warden) and `on_top_of_collider_from` (Creaking) with:
+    //   - horizontally-facing open shulker box (progress > 0): top face NOT full -> scans past it!
+    //   - moving_piston carrying stone in `above`: NOT collision-empty -> scans past it!
+    //   - moving_piston carrying stone at full-top progress: full UP face -> accepted as floor!
+    let full_stone = MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 1.0f32 }
+    let full_pieces = moving_pieces(f, full_stone, -1)!
+    let mid_stone = MovingPiston { moved: stone, facing: EAST, extending: true, source: false, progress: 0.5f32 }
+    let mid_pieces = moving_pieces(f, mid_stone, -1)!
+
+    // Warden column around (5, 8, 5): y=8 is horizontally-facing open shulker box, y=3 is stone
+    // floor (leaving >=3 blocks headroom for the 2.9-tall Warden below y=8).
+    var w_lvl = DynamicSpawnMock { air: air }
+    for dx in -5..=5 {
+        for dz in -5..=5 {
+            w_lvl.states.insert((5 + dx, 8, 5 + dz), shulker_north)
+            w_lvl.lid_open.insert((5 + dx, 8, 5 + dz), true)
+            w_lvl.lid_prog.insert((5 + dx, 8, 5 + dz), 0.5f32)
+            w_lvl.states.insert((5 + dx, 3, 5 + dz), stone)
+        }
+    }
+    var w_maker = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: WARDEN }
+    var w_rand = LegacyRandom.new(123)
+    let (_, warden_ok) = summon_warden(nat, place, w_lvl, mut w_maker, warden, 5, 8, 5, mut w_rand)
+    assert(warden_ok, "Fix 6d: warden should spawn on stone below open horizontal shulker")
+    assert(w_maker.added[0].1 == 4, "Fix 6d: warden must scan past open horizontal shulker at y=8 and land at y=4, got y={w_maker.added[0].1}")
+
+    // Creaking column around (5, 8, 5): y=9 is moving_piston(stone, progress=0.5) blocking above y=8
+    // stone, and y=3 is moving_piston(stone, progress=1.0) with full UP face (leaving headroom for
+    // the 2.7-tall Creaking below y=8).
+    var c_lvl = DynamicSpawnMock { air: air }
+    for dx in -16..=16 {
+        for dz in -16..=16 {
+            c_lvl.states.insert((5 + dx, 9, 5 + dz), mp)
+            c_lvl.mov_pieces.insert((5 + dx, 9, 5 + dz), mid_pieces.copy())
+            c_lvl.states.insert((5 + dx, 8, 5 + dz), stone)
+            c_lvl.states.insert((5 + dx, 3, 5 + dz), mp)
+            c_lvl.mov_pieces.insert((5 + dx, 3, 5 + dz), full_pieces.copy())
+            c_lvl.mov_whole.insert((5 + dx, 3, 5 + dz), true)
+        }
+    }
+    var c_maker = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: CREAKING }
+    var c_rand = LegacyRandom.new(456)
+    let creaking_made = spawn_creaking(nat, place, c_lvl, mut c_maker, creaking, 5, 8, 5, mut c_rand)
+    assert(creaking_made != none, "Fix 6d: creaking should spawn on full-top moving_piston at y=3")
+    let cy = i32.saturate(creaking_made!.living.body.y.floor())
+    assert(cy == 4, "Fix 6d: creaking must reject stone below non-empty moving_piston (y=9) and accept full-top moving_piston at y=3 (landing y=4), got y={cy}")
+
+    // 6e: `golem_room` (`IronGolem.checkSpawnObstruction`):
+    //   - moving_piston carrying full-top stone at y=5 -> ACCEPTED as floor (lands at y=6)!
+    //   - horizontally-facing open shulker box at y=5 -> REJECTED as floor!
+    var g_lvl = DynamicSpawnMock { air: air }
+    for dx in -8..=8 {
+        for dz in -8..=8 {
+            g_lvl.states.insert((5 + dx, 5, 5 + dz), mp)
+            g_lvl.mov_pieces.insert((5 + dx, 5, 5 + dz), full_pieces.copy())
+            g_lvl.mov_whole.insert((5 + dx, 5, 5 + dz), true)
+        }
+    }
+    var g_maker = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: IRON_GOLEM }
+    var g_rand = LegacyRandom.new(789)
+    assert(summon_golem(nat, place, g_lvl, mut g_maker, golem, 5, 6, 5, mut g_rand), "Fix 6e: iron golem must accept full-top moving_piston as floor")
+    assert(g_maker.added[0].1 == 6, "Fix 6e: iron golem must land on moving_piston at y=6, got y={g_maker.added[0].1}")
+
+    var g_lvl2 = DynamicSpawnMock { air: air }
+    for dx in -8..=8 {
+        for dz in -8..=8 {
+            g_lvl2.states.insert((5 + dx, 5, 5 + dz), shulker_north)
+            g_lvl2.lid_open.insert((5 + dx, 5, 5 + dz), true)
+            g_lvl2.lid_prog.insert((5 + dx, 5, 5 + dz), 0.5f32)
+        }
+    }
+    var g_maker2 = SpawnMockMaker { lf: LivingFacts.new(f), mf: MobFacts.vanilla(1, [0], [0]), species: IRON_GOLEM }
+    var g_rand2 = LegacyRandom.new(789)
+    assert(not summon_golem(nat, place, g_lvl2, mut g_maker2, golem, 5, 6, 5, mut g_rand2), "Fix 6e: iron golem must reject horizontally-facing open shulker box as floor")
+    println("ok natural_live_dynamic_shapes")
+}

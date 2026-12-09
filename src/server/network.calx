@@ -9307,6 +9307,9 @@ impl Network {
                     self.make_drops(d)
                 } else if self.levels[d].stopped_for_drops {
                     self.make_drops(d)
+                    if self.levels[d].hopper_resume != none {
+                        self.send_level_events(d)
+                    }
                 }
                 // A shrieker that heard a vibration shrieks in its own tick, and what the
                 // entities' listeners heard as it ticked is told them, before the next block
@@ -9715,11 +9718,14 @@ impl Network {
     fn hopper_world_back(mut self, d: usize) {
         let w = self.levels[d].hopper_world.take() else return
         var es = self.take_entities(d)
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            es.list.cart_unpacked(cart, slots)
+        }
         let gone = es.list.hopper_world_back(w)
         for id in gone {
             es = self.gone_now(es, d, id)
         }
-        self.refresh_entity_place_from(d, es.list)
+        self.refresh_entity_place_from(d, mut es.list)
         self.put_entities(d, es)
     }
 
@@ -13458,6 +13464,7 @@ impl Network {
     // either; only a shrieker's answer, 90 ahead, comes before them with what it summons
     // (CAL-1399).
     fn refind(mut self, d: usize) {
+        self.refresh_entity_place(d)
         let ahead = self.levels[d].finders_ahead()
         if ahead.dispensers {
             let (blockers, wearers, shearables) = self.dispenser_reach(d)
@@ -13465,29 +13472,17 @@ impl Network {
             self.levels[d].place.wearers = wearers
             self.levels[d].place.shearables = shearables
         }
-        if not (ahead.touchers or ahead.arrows or ahead.carts or ahead.cats) or d >= self.entities.len() {
+        if not (ahead.touchers or ahead.arrows) or d >= self.entities.len() {
             return
         }
         var touchers: List<(Aabb, bool)>? = none
         var arrows: List<(f64, f64, f64)>? = none
-        var carts: List<Aabb>? = none
-        var cats: List<Aabb>? = none
-        var outputs: List<CartOutput>? = none
         if let es = self.entities[d] {
             if ahead.touchers {
                 touchers = some(es.list.touchers())
             }
             if ahead.arrows {
                 arrows = some(es.list.arrow_places())
-            }
-            if ahead.carts {
-                carts = some(es.list.cart_boxes())
-                if let shared = self.levels[d].shared_env() {
-                    outputs = some(es.list.cart_outputs(shared.value.facts))
-                }
-            }
-            if ahead.cats {
-                cats = some(es.list.sitting_cats())
             }
         }
         if let found = touchers {
@@ -13496,20 +13491,14 @@ impl Network {
         if let found = arrows {
             self.levels[d].place.arrows = found
         }
-        if let found = carts {
-            self.levels[d].place.carts = found
-        }
-        if let found = cats {
-            self.levels[d].place.sitting_cats = found
-        }
-        if let found = outputs {
-            self.levels[d].place.cart_outputs = found
-        }
     }
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from a live
-    // `Entities` list (used both when entities are in place and when lent out, CAL-1468).
-    fn refresh_entity_place_from(mut self, d: usize, list: Entities) {
+    // `Entities` list (used both when entities are in place and when lent out, CAL-1468, CAL-1475).
+    fn refresh_entity_place_from(mut self, d: usize, list: mut Entities) {
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            list.cart_unpacked(cart, slots)
+        }
         self.levels[d].place.sitting_cats = list.sitting_cats()
         self.levels[d].place.carts = list.cart_boxes()
         if let shared = self.levels[d].shared_env() {
@@ -13519,8 +13508,9 @@ impl Network {
 
     // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from live
     // entities so comparator reads of chests/detector rails, chest blocking, and detector rail
-    // checks never see stale start-of-tick snapshots (CAL-1463).
+    // checks never see stale start-of-tick snapshots (CAL-1463, CAL-1475).
     fn refresh_entity_place(mut self, d: usize) {
+        self.give_carts_loot(d)
         if d >= self.entities.len() {
             return
         }
@@ -21677,6 +21667,7 @@ impl Network {
             }
         }
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
     }
 
     // The slots `held` of the container `o` is of written back, as a stack changed in place in
@@ -22565,6 +22556,7 @@ impl Network {
     // others do.
     fn make_drops_for(mut self, con: mut Connection) {
         for d in 0..self.levels.len() {
+            self.give_carts_loot(d)
             let (drops, before) = self.levels[d].take_dropped_heard()
             if drops.is_empty() {
                 continue
@@ -27396,12 +27388,12 @@ impl Network {
         // press it (D701).
         let (x, y, z) = at
         let players = self.plate_players(d, at, none)
-        self.refresh_entity_place_from(d, es.list)
+        var out = es
+        self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), by)
         self.maps_release(d, lent_maps)
-        var out = es
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
         }
@@ -27419,12 +27411,12 @@ impl Network {
     fn shown_tripwire(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32)) -> LevelEntities {
         let (x, y, z) = shown
         // Tripwire gone through, pressed by what went in (D702).
-        self.refresh_entity_place_from(d, es.list)
+        var out = es
+        self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].trip(x, y, z)
         self.maps_release(d, lent_maps)
-        var out = es
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
         }
@@ -27461,18 +27453,18 @@ impl Network {
     fn shown_rail(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), bool)) -> LevelEntities {
         let ((x, y, z), carts) = shown
         // A detector rail gone into, pressed by the minecarts on it then (D704, CAL-315).
-        self.refresh_entity_place_from(d, es.list)
+        var all = es
+        self.refresh_entity_place_from(d, mut all.list)
         self.send_level_events(d)
         // What a comparator reads of it, by the minecarts on it now (CAL-386).
         var output = List<CartOutput>()
         if let shared = self.levels[d].shared_env() {
-            output = es.list.cart_output(shared.value.facts, (x, y, z))
+            output = all.list.cart_output(shared.value.facts, (x, y, z))
         }
         let lent_maps = self.maps_acquire(d)
         self.levels[d].rail_by(x, y, z, carts, output)
         self.maps_release(d, lent_maps)
         // What a comparator's read of it made of a minecart's loot given it (CAL-789).
-        var all = es
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
         }
@@ -27492,7 +27484,7 @@ impl Network {
         var out = es
         if let bounds = self.levels[d].button_arrow_bounds(x, y, z) {
             if let by = out.list.first_arrow_in(bounds) {
-                self.refresh_entity_place_from(d, out.list)
+                self.refresh_entity_place_from(d, mut out.list)
                 self.send_level_events(d)
                 let lent_maps = self.maps_acquire(d)
                 self.levels[d].press_by_arrow(x, y, z, by)
@@ -27520,17 +27512,18 @@ impl Network {
         // back, the item gone where it's all taken in.
         self.send_level_events(d)
         var all = es
-        self.refresh_entity_place_from(d, all.list)
+        self.refresh_entity_place_from(d, mut all.list)
         let w = all.list.hopper_world()
         let lent_maps = self.maps_acquire(d)
         var gone = List<i32>()
         var moved = false
-        if let back = self.levels[d].hopper_inside(x, y, z, id, w) {
-            gone = all.list.hopper_world_back(back)
-            moved = true
-        }
+        let back_opt = self.levels[d].hopper_inside(x, y, z, id, w)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
+        }
+        if let back = back_opt {
+            gone = all.list.hopper_world_back(back)
+            moved = true
         }
         self.put_entities(d, all)
         self.maps_release(d, lent_maps)
@@ -27546,7 +27539,7 @@ impl Network {
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
-            self.refresh_entity_place_from(d, all.list)
+            self.refresh_entity_place_from(d, mut all.list)
         }
         self.send_level_events(d)
         return all
@@ -27568,19 +27561,22 @@ impl Network {
             return all
         }
         let was = all.list.cart_put_at(id, at)
-        self.refresh_entity_place_from(d, all.list)
+        self.refresh_entity_place_from(d, mut all.list)
         let w = all.list.hopper_world()
         // The world's maps lent for the container's loot to come, made as it's read,
         // `unpackLootTable(null)`, and taken back with the level's entities in (CAL-911).
         let watery = self.watery_biomes()
         self.maps_to(d, watery)
         let (pulled, found, took) = self.levels[d].cart_pulls(x, y, z, id, w)
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            all.list.cart_unpacked(cart, slots)
+        }
         if let back = pulled {
             let gone = all.list.hopper_world_back(back)
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
-            self.refresh_entity_place_from(d, all.list)
+            self.refresh_entity_place_from(d, mut all.list)
         }
         self.put_entities(d, all)
         self.maps_back(d)
@@ -27929,14 +27925,14 @@ impl Network {
         let (pos, open) = shown
         // A copper golem's `startOpen` or `stopOpen` of the chest at a place, its game event
         // made by it (CAL-317).
-        self.refresh_entity_place_from(d, es.list)
+        var out = es
+        self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
-        let by = es.list.event_source(id)
+        let by = out.list.event_source(id)
         let (x, y, z) = pos
         let lent_maps = self.maps_acquire(d)
         self.levels[d].golem_opens(x, y, z, open, by)
         self.maps_release(d, lent_maps)
-        var out = es
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
         }
@@ -27974,11 +27970,15 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_chest_items(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), List<(i32, i32, i32)>, List<Tag?>)) -> LevelEntities {
         let (pos, parts, items) = shown
-        self.refresh_entity_place_from(d, es.list)
+        var out = es
+        self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         self.golem_chest_items(d, pos, parts.copy(), items.copy())
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            out.list.cart_unpacked(cart, slots)
+        }
         self.send_level_events(d)
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.Opened`, in a function of its own, so its locals aren't in a debug
@@ -32727,6 +32727,7 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
     }
 
     // `TrialSpawner.tickServer` of the trial spawner at x, y, z of the level `d` (CAL-458), in its
@@ -34185,6 +34186,7 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.give_carts_loot(d)
             h = self.levels[d].take_heart(x, y, z, false)
         }
         if h.emitter > 0 {
@@ -38418,9 +38420,9 @@ impl Network {
         let block = f.block(s.state)
         let (x, y, z) = (s.x, s.y, s.z)
         if f.is_a(block, String("TargetBlock")) {
-            self.refresh_entity_place_from(d, all.list)
-            let strength = self.target_struck(d, f, s)
             var out = all
+            self.refresh_entity_place_from(d, mut out.list)
+            let strength = self.target_struck(d, f, s)
             for (cart, slots) in self.levels[d].take_carts_unpacked() {
                 out.list.cart_unpacked(cart, slots)
             }
@@ -51923,7 +51925,7 @@ impl Network {
             let x = mth_floor(due.x)
             let y = mth_floor(due.y - 1.0E-6)
             let z = mth_floor(due.z)
-            self.refresh_entity_place_from(d, all.list)
+            self.refresh_entity_place_from(d, mut all.list)
             self.levels[d].strike_rod(x, y, z)
             for (cart, slots) in self.levels[d].take_carts_unpacked() {
                 all.list.cart_unpacked(cart, slots)
@@ -72919,6 +72921,14 @@ impl Network {
         // (CAL-1385, CAL-1433).
         if tag_name == none and hatched == none and hatch_missing == none and leash_done == none and sheared_off == none and mob.offers_asked(item.copy()) {
             self.make_offers(d, mut mob)
+        }
+        mob.leashed_trader = false
+        if mob.species == TRADER_LLAMA {
+            if let h = mob.leash_holder() {
+                if not h.player and h.knot == none and es.list.is_wandering_trader(h.id) {
+                    mob.leashed_trader = true
+                }
+            }
         }
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         // A copper golem's waxing's level event, before its sound (CAL-317).
@@ -96778,6 +96788,7 @@ impl Network {
             self.use_held(mut con, hand)
         }
         let d = con.player.dim
+        self.give_carts_loot(d)
         self.send_level_events_with(d, mut con)
         if self.use_swung_self {
             self.use_swung_self = false

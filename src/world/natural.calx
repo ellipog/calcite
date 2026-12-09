@@ -518,6 +518,24 @@ pub interface SpawnLevel {
         _ = x + y + z
         return false
     }
+    /// `ShulkerBoxBlockEntity.getProgress(1.0F)` at the block, 0 where closed or absent
+    /// (`ShulkerBoxBlock.getShape`, CAL-1475).
+    fn spawn_lid_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = x + y + z
+        return 0.0f32
+    }
+    /// Whether the `moving_piston` at the block currently has a full-cube collision shape
+    /// (`PistonMovingBlockEntity.getCollisionShape`, CAL-1475).
+    fn spawn_moving_whole(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+    /// Live collision-shape pieces of the `moving_piston` at the block, or `none` when absent
+    /// (`PistonMovingBlockEntity.getCollisionShape`, CAL-1475).
+    fn spawn_moving_pieces(self, x: i32, y: i32, z: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = x + y + z
+        return none
+    }
 }
 
 /// What natural spawning makes its mobs with (CAL-156).
@@ -870,10 +888,61 @@ impl Natural {
         }
     }
 
+    // Live `BlockState.isCollisionShapeFullBlock(level, pos)` aware of open shulker box lids and
+    // live `moving_piston` shapes (CAL-1475).
+    fn collision_full_at<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if self.facts.lidded(state) and level.spawn_lid_progress(x, y, z) > 0.0f32 {
+            return false
+        }
+        if self.facts.block(state) == self.facts.ids.moving_piston {
+            return level.spawn_moving_whole(x, y, z)
+        }
+        return self.facts.collision_full_block(state)
+    }
+
+    // Live `BlockState.isRedstoneConductor(level, pos)` aware of open shulker box lids
+    // (`moving_piston` uses `Blocks::never`, CAL-1475).
+    fn redstone_conductor_at<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if self.facts.lidded(state) and level.spawn_lid_progress(x, y, z) > 0.0f32 {
+            return false
+        }
+        return self.facts.redstone_conductor(state)
+    }
+
+    // Live `Block.isFaceFull(state.getCollisionShape(level, pos), Direction.UP)` aware of open
+    // shulker box lids and live `moving_piston` shapes (CAL-1475).
+    fn collision_top_full_at<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if self.facts.lidded(state) and level.spawn_lid_progress(x, y, z) > 0.0f32 {
+            return self.facts.open_shulker_collision_face_full(state, UP)
+        }
+        if self.facts.block(state) == self.facts.ids.moving_piston {
+            let pieces = level.spawn_moving_pieces(x, y, z) else return false
+            return self.facts.pieces_face_full(pieces, UP)
+        }
+        return self.facts.flags(state) & COLLISION_TOP_FULL != 0
+    }
+
+    // Live `state.getCollisionShape(level, pos).isEmpty()` aware of live `moving_piston` shapes
+    // (CAL-1475).
+    fn collision_empty_at<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32) -> bool {
+        if self.facts.block(state) == self.facts.ids.moving_piston {
+            let pieces = level.spawn_moving_pieces(x, y, z) else return true
+            for (pstate, _, _, _) in pieces {
+                if not self.collisions.shapeless(pstate, self.liquid) {
+                    return false
+                }
+            }
+            return true
+        }
+        return self.collisions.shapeless(state, self.liquid)
+    }
+
     // `NaturalSpawner.isValidEmptySpawnBlock` of the state with its fluid taken as none,
-    // `Fluids.EMPTY`'s, as `IronGolem.checkSpawnObstruction` asks of its own block (CAL-201).
-    fn empty_spawn_block_dry(self, state: u32, type_id: i32) -> bool {
-        if self.facts.collision_full_block(state) or self.spawn_facts[usize(state)] & SIGNAL_SOURCE != 0 {
+    // `Fluids.EMPTY`'s, as `IronGolem.checkSpawnObstruction` asks of its own block (CAL-201,
+    // CAL-1475).
+    fn empty_spawn_block_dry<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32, type_id: i32) -> bool {
+        let state = level.spawn_state(x, y, z)
+        if self.collision_full_at(level, state, x, y, z) or self.spawn_facts[usize(state)] & SIGNAL_SOURCE != 0 {
             return false
         }
         if self.facts.in_set(state, self.prevent_inside) {
@@ -944,9 +1013,10 @@ impl Natural {
         return self.facts.is(state, self.wither_rose) or self.facts.is(state, self.sweet_berry_bush) or self.facts.is(state, self.cactus) or self.facts.is(state, self.powder_snow)
     }
 
-    // `NaturalSpawner.isValidEmptySpawnBlock`.
-    pub fn empty_spawn_block(self, state: u32, type_id: i32) -> bool {
-        if self.facts.collision_full_block(state) {
+    // `NaturalSpawner.isValidEmptySpawnBlock` (CAL-1475).
+    pub fn empty_spawn_block<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32, type_id: i32) -> bool {
+        let state = level.spawn_state(x, y, z)
+        if self.collision_full_at(level, state, x, y, z) {
             return false
         }
         if self.spawn_facts[usize(state)] & SIGNAL_SOURCE != 0 {
@@ -1408,9 +1478,10 @@ fn on_top_of_collider_from<L: SpawnLevel>(n: Natural, level: L, x: i32, top: i32
     var above = level.spawn_state(x, top, z)
     var y = top
     for _ in 0..tries {
+        let above_y = y
         y -= 1
         let state = level.spawn_state(x, y, z)
-        if n.collisions.shapeless(above, n.liquid) and not (no_leaves and n.facts.in_set(state, n.leaves)) and n.facts.flags(state) & COLLISION_TOP_FULL != 0 {
+        if n.collision_empty_at(level, above, x, above_y, z) and not (no_leaves and n.facts.in_set(state, n.leaves)) and n.collision_top_full_at(level, state, x, y, z) {
             return some(y + 1)
         }
         above = state
@@ -1422,17 +1493,7 @@ fn on_top_of_collider_from<L: SpawnLevel>(n: Natural, level: L, x: i32, top: i32
 // the block above the first, going down from just under `top` 13 blocks, whose collision's top is
 // full, `isFaceFull`, with one above it with no collision; none where there's none.
 fn on_top_of_collider<L: SpawnLevel>(n: Natural, level: L, x: i32, top: i32, z: i32) -> i32? {
-    var above = level.spawn_state(x, top, z)
-    var y = top
-    for _ in 0..13 {
-        y -= 1
-        let state = level.spawn_state(x, y, z)
-        if n.collisions.shapeless(above, n.liquid) and n.facts.flags(state) & COLLISION_TOP_FULL != 0 {
-            return some(y + 1)
-        }
-        above = state
-    }
-    return none
+    return on_top_of_collider_from(n, level, x, top, z, 13, false)
 }
 
 // `moveToPossibleSpawnPosition` by `LEGACY_IRON_GOLEM` down the column x, z from `top`: the block
@@ -1459,15 +1520,15 @@ fn ground_for_golem<L: SpawnLevel>(n: Natural, level: L, x: i32, top: i32, z: i3
 fn golem_room<L: SpawnLevel, M: MobMaker>(n: Natural, level: L, maker: M, golem: Mob, type_id: i32, x: i32, y: i32, z: i32) -> bool {
     let below = level.spawn_state(x, y - 1, z)
     let scaffolding = n.facts.block_named(String("minecraft:scaffolding")) == some(n.facts.block(below))
-    if not scaffolding and n.facts.flags(below) & COLLISION_TOP_FULL == 0 {
+    if not scaffolding and not n.collision_top_full_at(level, below, x, y - 1, z) {
         return false
     }
     for i in 1..3 {
-        if not n.empty_spawn_block(level.spawn_state(x, y + i, z), type_id) {
+        if not n.empty_spawn_block(level, x, y + i, z, type_id) {
             return false
         }
     }
-    return n.empty_spawn_block_dry(level.spawn_state(x, y, z), type_id) and maker.unobstructed(golem.living.body.bounding_box())
+    return n.empty_spawn_block_dry(level, x, y, z, type_id) and maker.unobstructed(golem.living.body.bounding_box())
 }
 
 // For each state of `facts`, whether it's one of `LEGACY_IRON_GOLEM`'s blocks, which a summoned
@@ -1584,7 +1645,7 @@ fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
 // there. At each step whose place passes, its mob is made, turned, checked and finalized with
 // the pack's group, and added; at the fourth from the place, that's all.
 fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, x: i32, y: i32, z: i32, r: mut T) ! Thrown {
-    if n.facts.redstone_conductor(level.chunk_state(x, y, z)) {
+    if n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
         return
     }
     var cluster = 0
@@ -1843,7 +1904,7 @@ pub fn spawn_phantoms<L: SpawnLevel, M: MobMaker + Making, T: RandomSource>(n: N
         let y = by + 20 + r.next_int_below(15)
         let x = bx + (-10 + r.next_int_below(21))
         let z = bz + (-10 + r.next_int_below(21))
-        if not n.empty_spawn_block(level.spawn_state(x, y, z), phantom_type) {
+        if not n.empty_spawn_block(level, x, y, z, phantom_type) {
             continue
         }
         var group: SpawnGroup? = none
@@ -1887,7 +1948,7 @@ pub fn spawn_patrol<L: SpawnLevel, M: MobMaker + Making, T: RandomSource>(n: Nat
 
 // `PatrolSpawner.spawnPatrolMember` at the block x, y, z (CAL-167).
 fn patrol_member<L: SpawnLevel, M: MobMaker + Making, T: RandomSource>(n: Natural, place: SpawnPlace, level: L, maker: mut M, pillager: i32, x: i32, y: i32, z: i32, leader: bool, r: mut T) -> bool {
-    if not n.empty_spawn_block(level.spawn_state(x, y, z), pillager) {
+    if not n.empty_spawn_block(level, x, y, z, pillager) {
         return false
     }
     if level.light(false, x, y, z) > 8 {
@@ -2357,7 +2418,7 @@ fn position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: 
         return false
     }
     if placement == IN_WATER {
-        return n.fluid_in(level.spawn_state(x, y, z), "minecraft:water") and not n.facts.redstone_conductor(level.spawn_state(x, y + 1, z))
+        return n.fluid_in(level.spawn_state(x, y, z), "minecraft:water") and not n.redstone_conductor_at(level, level.spawn_state(x, y + 1, z), x, y + 1, z)
     }
     if placement == IN_LAVA {
         return n.fluid_in(level.spawn_state(x, y, z), "minecraft:lava")
@@ -2366,7 +2427,7 @@ fn position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: 
     if not n.valid_spawn_at(level, x, y - 1, z, t) {
         return false
     }
-    return n.empty_spawn_block(level.spawn_state(x, y, z), type_id) and n.empty_spawn_block(level.spawn_state(x, y + 1, z), type_id)
+    return n.empty_spawn_block(level, x, y, z, type_id) and n.empty_spawn_block(level, x, y + 1, z, type_id)
 }
 
 /// `SpawnPlacements.isSpawnPositionOk` of the type `type_id` at the block x, y, z, as
