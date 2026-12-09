@@ -1,0 +1,67 @@
+---
+title: 配置
+description: 与原版一致的 server.properties、Calcite 专用的 calcite.properties、服务器图标以及访问控制列表。
+---
+
+# 配置
+
+Calcite 服务端目录结构与原版服务端一致，且按原版方式解析原版配置文件，因此可以直接迁入现有原版服务端目录而无需修改。Calcite 自身的专用配置存放在独立的 `calcite.properties` 文件中。
+
+## server.properties {#serverproperties}
+
+原版配置文件，按原版规则解析：优先按 UTF-8 读取，非合法 UTF-8 时回退至 ISO-8859-1，遵循 Java 的转义、续行与注释规则。缺失或解析失败的配置项会使用默认值。
+
+服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版默认配置项的文件，除换行符外与原版服务端 jar 生成的结果逐字节一致。原版不读取的自定义键会被原样保留。
+
+Calcite 目前实际读取的配置项如下：
+
+| 配置项 | 说明 |
+| --- | --- |
+| `server-ip`, `server-port` | 监听地址与端口，默认端口为 25565 |
+| `online-mode` | 通过 Mojang 验证玩家账号，默认开启 |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | 服务器列表中展示的状态信息 |
+| `white-list` | 仅允许 `whitelist.json` 中的玩家与管理员加入，默认开启 |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | 世界目录名以及新世界的生成参数 |
+| `gamemode`, `difficulty`, `hardcore` | 支持名称（如 `creative`）或原版数字编号 |
+| `view-distance`, `simulation-distance` | 玩家的视距与世界模拟距离（单位：区块） |
+| `network-compression-threshold`, `rate-limit` | 超过阈值的网络包会被压缩；每秒发包数超过 `rate-limit` 的玩家会被踢出 |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | 与原版一致的签名聊天、代理检测与跨服转移设置 |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | 限制玩家短时间内连续发送聊天消息与命令的速率 |
+| `log-ips` | 设为 `false` 时日志中的所有地址均记录为 `IP hidden` |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | 向玩家推送的资源包配置 |
+| `enable-code-of-conduct` | 玩家加入前按其客户端语言展示 `codeofconduct/` 目录下的 `.txt` 行为准则并要求确认 |
+| `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
+| `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
+| `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
+| `max-tick-time` | 单个游戏刻耗时超过该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告；设为 `-1` 可关闭 |
+
+其余原版配置项会按原版格式回写，并随着对应功能在 Calcite 中实装而逐步生效。
+
+## calcite.properties {#calciteproperties}
+
+Calcite 专用配置文件，格式与解析规则与 `server.properties` 相同。若文件不存在，服务端会自动生成一份，所有项均设为默认值并附带注释说明：
+
+<!-- calcite.properties -->
+
+导致服务端无法启动的错误配置（例如启用了转发但未提供密钥）会记录为 `Failed to start the minecraft server: ...`。
+
+## 服务器图标 {#the-server-icon}
+
+放置在 `server.properties` 同级的 `server-icon.png` 会作为图标显示在服务器列表中。与原版校验规则一致，图片必须为 64 × 64 像素的 PNG 格式。
+
+## 访问控制列表 {#who-may-join}
+
+Calcite 启动时会按原版格式读取以下名单文件；若文件不存在，则创建空文件：
+
+| 文件 | 内容 |
+| --- | --- |
+| `whitelist.json` | 开启 `white-list=true` 时允许加入的玩家（按 UUID 与名称） |
+| `ops.json` | 管理员列表，包含权限等级 `level` 以及是否可无视人数上限加入的 `bypassesPlayerLimit` |
+| `banned-players.json` | 封禁玩家列表，包含封禁原因及到期时间（如有） |
+| `banned-ips.json` | 封禁 IP 地址列表 |
+
+被拒玩家的提示文案与原版一致：告知已被封禁及原因与期限、不在白名单中或服务器已满。`ban`、`pardon`、`whitelist`、`op` 和 `deop` 命令会像原版一样更新并保存这些文件。手动修改名单文件后需重启服务端才会重新加载（白名单也可通过 `whitelist reload` 重新加载）。
+
+## 登录频率限制 {#tries-to-log-in}
+
+原版不对单个地址的登录尝试频率设限。在公开服务器上，可以在 `calcite.properties` 中设置 `login-throttle=4000`，拒绝距离上次尝试不足 4 秒的同一地址登录请求，并提示玩家稍候重试。

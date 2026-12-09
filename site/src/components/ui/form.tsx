@@ -92,23 +92,26 @@ export function Fieldset({ legend, children, className }: { legend: ReactNode; c
 // it works without script and with arrow keys; FocusRing draws round the visible part. Given
 // `value`, it shows that and leaves the choosing to `onChange`. Disabled, it can't be changed or
 // pointed at, and nothing else changes: no dots behind its words.
-export function Segmented({ label, name, options, defaultValue, value, disabled, onChange, className }: { label: string; name: string; options: string[]; defaultValue?: string; value?: string; disabled?: boolean; onChange?: (v: string) => void; className?: string }) {
+export type SegmentedOption = string | { value: string; label: string };
+
+export function Segmented({ label, name, options, defaultValue, value, disabled, onChange, className }: { label: string; name: string; options: SegmentedOption[]; defaultValue?: string; value?: string; disabled?: boolean; onChange?: (v: string) => void; className?: string }) {
 	const id = `seg-${name}`;
+	const norm = options.map((o) => (typeof o === 'string' ? { value: o, label: o } : o));
 	return (
 		<div className={cn('grid max-w-[340px] gap-1.5', disabled && '[&_label]:pointer-events-none', className)} aria-disabled={disabled || undefined}>
 			<span className="label" id={id}>
 				{label}
 			</span>
 			<div role="radiogroup" aria-labelledby={id} className="inline-flex max-w-full justify-self-start overflow-x-auto rule [scrollbar-width:none]">
-				{options.map((o, i) => (
-					<label key={o} className="relative cursor-pointer">
+				{norm.map((o, i) => (
+					<label key={o.value} className="relative cursor-pointer">
 						<input
 							type="radio"
 							name={name}
-							value={o}
-							{...(value !== undefined ? { checked: o === value } : { defaultChecked: o === (defaultValue ?? options[0]) })}
-								disabled={disabled}
-							onChange={() => onChange?.(o)}
+							value={o.value}
+							{...(value !== undefined ? { checked: o.value === value } : { defaultChecked: o.value === (defaultValue ?? norm[0]?.value) })}
+							disabled={disabled}
+							onChange={() => onChange?.(o.value)}
 							data-ring="next"
 							className="peer absolute m-0 size-px opacity-0"
 						/>
@@ -119,7 +122,7 @@ export function Segmented({ label, name, options, defaultValue, value, disabled,
 								i > 0 && 'rule-l',
 							)}
 						>
-							{o}
+							{o.label}
 						</span>
 					</label>
 				))}

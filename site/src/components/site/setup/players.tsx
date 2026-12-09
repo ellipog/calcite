@@ -5,66 +5,66 @@
 // makes each player's UUID from their name, and so does this.
 
 import { useEffect, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Field } from '@/components/ui/form';
 import { cn } from '@/lib/cn';
+import { t } from '@/lib/i18n/client-en';
 import { idOn, offlineId, VALID_NAME, type Player, type Setup } from '@/lib/setup/settings';
 import { Face } from './parts';
 
 type Found = { name: string; id: string; skin: string | null };
-type Look = { state: 'idle' } | { state: 'looking'; name: string } | { state: 'found'; player: Found } | { state: 'none' | 'error'; message: string };
+type Look = { state: 'idle' } | { state: 'looking'; name: string } | { state: 'found'; player: Found } | { state: 'none' | 'error'; status: number };
 /** A lookup's answer, for the name it was for. */
 type Answer = { name: string; look: Look };
 
-async function lookUp(name: string, signal?: AbortSignal): Promise<Found | { error: string; status: number }> {
+async function lookUp(name: string, signal?: AbortSignal): Promise<Found | { status: number }> {
 	const r = await fetch(`/api/player/${encodeURIComponent(name)}`, { signal });
 	const j = await r.json();
-	return r.ok ? (j as Found) : { error: j.error ?? `The lookup said ${r.status}`, status: r.status };
+	return r.ok ? (j as Found) : { status: r.status };
 }
 
 export function Players({ s, set }: { s: Setup; set: (f: (s: Setup) => Setup) => void }) {
 	const [query, setQuery] = useState('');
 	const [answer, setAnswer] = useState<Answer | null>(null);
+	const { dict } = useLocale();
+	const acText = dict.setup.access;
 	const q = query.trim();
 	const listed = s.players.some((p) => p.name.toLowerCase() === q.toLowerCase());
 	const lookable = s.onlineMode && VALID_NAME.test(q);
-	const look: Look = !q || !s.onlineMode ? { state: 'idle' } : !lookable ? { state: 'error', message: 'A name is 1 to 16 letters, digits or _.' } : answer?.name === q ? answer.look : { state: 'looking', name: q };
+	const look: Look = !q || !s.onlineMode ? { state: 'idle' } : !lookable ? { state: 'error', status: 400 } : answer?.name === q ? answer.look : { state: 'looking', name: q };
 
-	// look the name up a moment after typing stops; a newer name cancels the older lookup
 	useEffect(() => {
 		if (!lookable) return;
 		const ac = new AbortController();
-		const t = setTimeout(async () => {
+		const timer = setTimeout(async () => {
 			let next: Look;
 			try {
 				const r = await lookUp(q, ac.signal);
-				next = 'error' in r ? { state: r.status === 404 ? 'none' : 'error', message: r.error } : { state: 'found', player: r };
+				next = 'status' in r ? { state: r.status === 404 ? 'none' : 'error', status: r.status } : { state: 'found', player: r };
 			} catch {
 				if (ac.signal.aborted) return;
-				next = { state: 'error', message: 'The lookup didn’t answer.' };
+				next = { state: 'error', status: 0 };
 			}
 			setAnswer({ name: q, look: next });
 		}, 350);
 		return () => {
-			clearTimeout(t);
+			clearTimeout(timer);
 			ac.abort();
 		};
 	}, [q, lookable]);
 
-	// Players added in offline mode are looked up once online mode is on, and those from a link,
-	// which carries no skins, for their faces: one at a time, each once. A UUID from the link stays,
-	// even if the name has since gone to another account.
 	const pending = s.onlineMode ? s.players.find((p) => !p.missing && !p.failed && (p.id === null || p.skin === undefined)) : undefined;
 	useEffect(() => {
 		if (!pending) return;
 		let live = true;
-		const settle = (r: Found | { error: string; status: number }) => (p: Player): Player => {
-			if ('error' in r) return p.id ? { ...p, skin: null } : { ...p, missing: r.status === 404, failed: r.status !== 404 };
+		const settle = (r: Found | { status: number }) => (p: Player): Player => {
+			if ('status' in r) return p.id ? { ...p, skin: null } : { ...p, missing: r.status === 404, failed: r.status !== 404 };
 			const same = !p.id || p.id === r.id;
 			return { ...p, name: same ? r.name : p.name, id: p.id ?? r.id, skin: same ? r.skin : null, missing: false };
 		};
 		lookUp(pending.name)
-			.catch(() => ({ error: 'The lookup didn’t answer.', status: 0 }))
+			.catch(() => ({ status: 0 }))
 			.then((r) => {
 				if (live) set((x) => ({ ...x, players: x.players.map((p) => (p.name === pending.name ? settle(r)(p) : p)) }));
 			});
@@ -83,13 +83,21 @@ export function Players({ s, set }: { s: Setup; set: (f: (s: Setup) => Setup) =>
 		setQuery('');
 	};
 
+	const statusMessage = (status: number) => {
+		if (status === 400) return acText.invalidName;
+		if (status === 404) return acText.lookupNoAccount;
+		if (status === 429) return acText.lookupRateLimit;
+		if (status === 0 || status === 502) return acText.lookupFailed;
+		return t(acText.lookupStatus, { status });
+	};
+
 	const result = (() => {
 		if (!q) return null;
-		if (listed) return <span>{q} is listed already.</span>;
-		if (!s.onlineMode) return VALID_NAME.test(q) ? <span>Offline UUID {offlineId(q)}</span> : <span>A name is 1 to 16 letters, digits or _.</span>;
+		if (listed) return <span>{t(acText.alreadyListed, { q })}</span>;
+		if (!s.onlineMode) return VALID_NAME.test(q) ? <span>{t(acText.offlineUuid, { uuid: offlineId(q) })}</span> : <span>{acText.invalidName}</span>;
 		switch (look.state) {
 			case 'looking':
-				return <span>Looking up {look.name}…</span>;
+				return <span>{t(acText.lookingUp, { name: look.name })}</span>;
 			case 'found':
 				return (
 					<span className="flex items-center gap-2.5">
@@ -100,7 +108,7 @@ export function Players({ s, set }: { s: Setup; set: (f: (s: Setup) => Setup) =>
 				);
 			case 'none':
 			case 'error':
-				return <span>{look.message}</span>;
+				return <span>{statusMessage(look.status)}</span>;
 			default:
 				return null;
 		}
@@ -116,9 +124,9 @@ export function Players({ s, set }: { s: Setup; set: (f: (s: Setup) => Setup) =>
 					add();
 				}}
 			>
-				<Field label="Add a player" placeholder="their Minecraft name" value={query} maxLength={16} autoComplete="off" onChange={(e) => setQuery(e.target.value)} className="min-w-0 flex-[1_1_220px]" />
+				<Field label={acText.addPlayer} placeholder={acText.playerPlaceholder} value={query} maxLength={16} autoComplete="off" onChange={(e) => setQuery(e.target.value)} className="min-w-0 flex-[1_1_220px]" />
 				<Button type="submit" variant="secondary" disabled={!canAdd}>
-					add
+					{acText.add}
 				</Button>
 			</form>
 			<div className="min-h-6 font-mono text-xs leading-6 text-deep" aria-live="polite">
@@ -133,13 +141,13 @@ export function Players({ s, set }: { s: Setup; set: (f: (s: Setup) => Setup) =>
 								<Face skin={s.onlineMode ? p.skin : null} size={32} />
 								<div className="grid min-w-0 flex-[1_1_200px]">
 									<b className="font-medium text-ink">{p.name}</b>
-									<span className={cn('truncate font-mono text-xs', id ? 'text-soft' : 'text-ink')}>{id ?? (p.missing ? 'No account has this name, so it’s left out' : p.failed ? 'Couldn’t be looked up, so it’s left out' : 'looking up…')}</span>
+									<span className={cn('truncate font-mono text-xs', id ? 'text-soft' : 'text-ink')}>{id ?? (p.missing ? acText.playerMissing : p.failed ? acText.playerFailed : acText.playerLooking)}</span>
 								</div>
 								<Checkbox checked={p.op} onChange={(e) => set((x) => ({ ...x, players: x.players.map((o) => (o.name === p.name ? { ...o, op: e.target.checked } : o)) }))}>
-									op
+									{acText.op}
 								</Checkbox>
 								<Button variant="secondary" size="sm" onClick={() => set((x) => ({ ...x, players: x.players.filter((o) => o.name !== p.name) }))}>
-									remove
+									{acText.remove}
 								</Button>
 							</li>
 						);

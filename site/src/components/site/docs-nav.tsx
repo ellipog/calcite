@@ -5,6 +5,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
 
 export interface NavGroup {
@@ -12,11 +13,11 @@ export interface NavGroup {
 	pages: { href: string; title: string }[];
 }
 
-function List({ groups, path }: { groups: NavGroup[]; path: string }) {
+function List({ groups, path, docsRoot, overview }: { groups: NavGroup[]; path: string; docsRoot: string; overview: string }) {
 	return (
 		<div className="grid gap-7">
-			<Link href="/docs" aria-current={path === '/docs' ? 'page' : undefined} className={cn('text-[15px]', path === '/docs' ? 'font-semibold' : 'hover:underline hover:decoration-2 hover:underline-offset-4')}>
-				Overview
+			<Link href={docsRoot} aria-current={path === docsRoot ? 'page' : undefined} className={cn('text-[15px]', path === docsRoot ? 'font-semibold' : 'hover:underline hover:decoration-2 hover:underline-offset-4')}>
+				{overview}
 			</Link>
 			{groups.map((g) => (
 				<div key={g.name}>
@@ -42,18 +43,20 @@ function List({ groups, path }: { groups: NavGroup[]; path: string }) {
 
 export function DocsNav({ groups }: { groups: NavGroup[] }) {
 	const path = usePathname();
-	const here = groups.flatMap((g) => g.pages).find((p) => p.href === path)?.title ?? 'Overview';
+	const { dict, href } = useLocale();
+	const docsRoot = href('/docs');
+	const here = groups.flatMap((g) => g.pages).find((p) => p.href === path)?.title ?? dict.docsNav.overview;
 	return (
 		<>
-			<nav aria-label="Docs" className="sticky top-24 max-h-[calc(100svh-7rem)] overflow-y-auto pb-10 max-lg:hidden">
-				<List groups={groups} path={path} />
+			<nav aria-label={dict.docsNav.docsAria} className="sticky top-24 max-h-[calc(100svh-7rem)] overflow-y-auto pb-10 max-lg:hidden">
+				<List groups={groups} path={path} docsRoot={docsRoot} overview={dict.docsNav.overview} />
 			</nav>
 			<details key={path} className="d-details rule-b lg:hidden">
 				<summary className="py-3.5 font-mono text-[13px] leading-none">
-					Docs · <span className="font-medium">{here}</span>
+					{dict.docsNav.docsPrefix} · <span className="font-medium">{here}</span>
 				</summary>
 				<div className="pt-2 pb-6 pl-5">
-					<List groups={groups} path={path} />
+					<List groups={groups} path={path} docsRoot={docsRoot} overview={dict.docsNav.overview} />
 				</div>
 			</details>
 		</>

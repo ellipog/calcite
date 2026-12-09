@@ -5,6 +5,7 @@
 // in their colours; everything round them is the one ink.
 
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/form';
 import { cn } from '@/lib/cn';
@@ -66,6 +67,7 @@ function Bars() {
 /** The server as a player's server list shows it once it's running: its icon, the name they save
  *  it as, the MOTD's two lines, the count of players and the bars. */
 export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
+	const { dict } = useLocale();
 	// obfuscated text changes a few times a second, as the game's does
 	const moving = /[&§]k/i.test(s.motd.join(''));
 	const [tick, setTick] = useState(0);
@@ -75,7 +77,7 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 		return () => clearInterval(id);
 	}, [moving]);
 	return (
-		<div className="flex gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label="How the server list will show it">
+		<div className="flex gap-3 bg-ink p-2 font-mono text-[14px] leading-[18px] text-paper" aria-label={dict.setup.preview.serverListAria}>
 			{icon ? (
 				// eslint-disable-next-line @next/next/no-img-element -- a blob URL, made in the browser
 				<img src={icon} width={64} height={64} alt="" className="size-16 flex-none [image-rendering:pixelated]" />
@@ -84,7 +86,7 @@ export function ServerRow({ s, icon }: { s: Setup; icon: string | null }) {
 			)}
 			<div className="min-w-0 flex-1">
 				<div className="flex items-start justify-between gap-3">
-					<span className="truncate">{s.name || 'Minecraft Server'}</span>
+					<span className="truncate">{s.name || dict.setup.preview.defaultServerName}</span>
 					<span className="flex flex-none items-end gap-2 whitespace-nowrap">
 						0/{s.maxPlayers}
 						<Bars />
@@ -120,14 +122,16 @@ export async function toIcon(file: Blob, fit: Fit = 'fill'): Promise<Blob> {
 export function IconPicker({ icon, fit, onFit, onImage, onError }: { icon: string | null; fit: Fit; onFit: (f: Fit) => void; onImage: (image: Blob | null) => void; onError: (message: string) => void }) {
 	const input = useRef<HTMLInputElement>(null);
 	const [over, setOver] = useState(false);
+	const { dict } = useLocale();
+	const ic = dict.setup.icon;
 	const take = (f: File | undefined) => {
 		if (!f) return;
-		if (!f.type.startsWith('image/')) return onError('That isn’t an image');
+		if (!f.type.startsWith('image/')) return onError(ic.notAnImage);
 		onImage(f);
 	};
 	return (
 		<div className="grid max-w-[460px] gap-1.5">
-			<span className="label">Icon</span>
+			<span className="label">{ic.label}</span>
 			<div
 				className={cn('flex items-center gap-4 p-3', over ? 'border border-ink' : 'rule')}
 				onDragOver={(e) => {
@@ -143,19 +147,19 @@ export function IconPicker({ icon, fit, onFit, onImage, onError }: { icon: strin
 			>
 				{icon ? (
 					// eslint-disable-next-line @next/next/no-img-element -- a blob URL, made in the browser
-					<img src={icon} width={64} height={64} alt="The server's icon" className="size-16 flex-none [image-rendering:pixelated]" />
+					<img src={icon} width={64} height={64} alt={ic.alt} className="size-16 flex-none [image-rendering:pixelated]" />
 				) : (
 					<span aria-hidden className="size-16 flex-none rule tint-12" />
 				)}
 				<div className="grid min-w-0 gap-2">
-					<p className="text-sm leading-snug">{icon ? 'Scaled to 64 × 64 for you, as server-icon.png.' : 'Drop any image here, or choose one. It’s scaled to the 64 × 64 the server list wants for you.'}</p>
+					<p className="text-sm leading-snug">{icon ? ic.scaledText : ic.dropText}</p>
 					<div className="flex flex-wrap gap-2">
 						<Button variant="secondary" size="sm" onClick={() => input.current?.click()}>
-							{icon ? 'change' : 'choose an image'}
+							{icon ? ic.change : ic.choose}
 						</Button>
 						{icon && (
 							<Button variant="secondary" size="sm" onClick={() => onImage(null)}>
-								remove
+								{ic.remove}
 							</Button>
 						)}
 					</div>
@@ -172,8 +176,20 @@ export function IconPicker({ icon, fit, onFit, onImage, onError }: { icon: strin
 					}}
 				/>
 			</div>
-			{icon && <Segmented label="Not square?" name="icon-fit" options={['fill', 'fit']} value={fit} onChange={(v) => onFit(v as Fit)} className="mt-2" />}
-			{icon && <p className="font-mono text-xs leading-normal">{fit === 'fill' ? 'Fill: the middle square of it, edge to edge.' : 'Fit: all of it, with clear space beside it.'}</p>}
+			{icon && (
+				<Segmented
+					label={ic.notSquare}
+					name="icon-fit"
+					options={[
+						{ value: 'fill', label: ic.fitFill },
+						{ value: 'fit', label: ic.fitFit },
+					]}
+					value={fit}
+					onChange={(v) => onFit(v as Fit)}
+					className="mt-2"
+				/>
+			)}
+			{icon && <p className="font-mono text-xs leading-normal">{fit === 'fill' ? ic.fitFillHelp : ic.fitFitHelp}</p>}
 		</div>
 	);
 }

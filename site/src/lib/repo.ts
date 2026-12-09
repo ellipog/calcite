@@ -3,17 +3,32 @@
 // sample plugins. Server components only: it reads files.
 
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { defaultCalciteProperties } from '@/lib/calx-text';
+import { DEFAULT_LOCALE, DOCS_DIR, type Locale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
+import { slugify } from '@/lib/markdown';
 
 /** The repo, one up from site/. The build checks out the whole repo, so it's there as it builds. */
 export const ROOT = join(process.cwd(), '..');
 export const read = (path: string) => readFileSync(join(ROOT, path), 'utf8').replace(/\r\n/g, '\n');
 
+/** Path of a localized doc under docs/i18n/<dir>/<path>, falling back to the canonical English file. */
+export function localizedPath(path: string, locale: Locale = DEFAULT_LOCALE): string {
+	if (locale === 'en') return path;
+	const candidate = posix.join('docs/i18n', DOCS_DIR[locale], path);
+	return existsSync(join(ROOT, candidate)) ? candidate : path;
+}
+
+export const readLocalized = (path: string, locale: Locale = DEFAULT_LOCALE) => read(localizedPath(path, locale));
+
 export interface Doc {
 	slug: string;
+	/** Canonical repo path (used for link resolution and git metadata). */
 	path: string;
+	/** Actual source file path in the repo (localized when translated). */
+	sourcePath: string;
 	group: string;
 	title: string;
 	description: string;
@@ -34,14 +49,15 @@ export function frontMatter(text: string): { meta: Record<string, string>; body:
 
 // A page without front matter, such as docs/pregen.md, takes its title from its heading and its
 // description from its first paragraph.
-function doc(slug: string, path: string, group: string): Doc {
-	const { meta, body } = frontMatter(read(path));
+function doc(slug: string, path: string, group: string, locale: Locale = DEFAULT_LOCALE): Doc {
+	const sourcePath = localizedPath(path, locale);
+	const { meta, body } = frontMatter(read(sourcePath));
 	const h1 = /^# (.+)$/m.exec(body)?.[1] ?? slug;
-	if (meta.description) return { slug, path, group, title: meta.title ?? h1, description: meta.description, body };
+	if (meta.description) return { slug, path, sourcePath, group, title: meta.title ?? h1, description: meta.description, body };
 	// the first paragraph becomes the page's lead, so the body goes on from after it
 	const rest = body.replace(/^# .+$/m, '').trim(), cut = rest.indexOf('\n\n');
 	const first = (cut < 0 ? rest : rest.slice(0, cut)).replace(/[`*]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\s+/g, ' ');
-	return { slug, path, group, title: meta.title ?? h1, description: first, body: `# ${h1}\n\n${cut < 0 ? '' : rest.slice(cut + 2)}` };
+	return { slug, path, sourcePath, group, title: meta.title ?? h1, description: first, body: `# ${h1}\n\n${cut < 0 ? '' : rest.slice(cut + 2)}` };
 }
 
 // When a file last changed, from git, as an ISO date. Nothing in a shallow clone, where a file
@@ -65,19 +81,20 @@ export function changed(path: string): string | undefined {
 export const GUIDE = 'docs/guide/README.md';
 
 /** The guide's pages, in the order its README lists them, then the host API sketch. */
-export function docs(): Doc[] {
+export function docs(locale: Locale = DEFAULT_LOCALE): Doc[] {
 	const index = read(GUIDE);
 	const list = index.slice(index.indexOf('## Pages'));
 	const pages = [...list.matchAll(/^\d+\. \[[^\]]+\]\(([^)]+)\)$/gm)].map((m) => posix.join('docs/guide', m[1]));
 	const slug = (p: string) => posix.basename(p, '.md');
+	const g = getServerDict(locale).docPage.groups;
 	return [
-		...pages.map((p) => doc(slug(p), p, 'Running a server')),
-		doc('host-api', 'plugins/api/HOST_API.md', phases().phases.find((p) => p.n === 7)?.state === 'done' ? 'Plugins' : 'Plugins, in design'),
+		...pages.map((p) => doc(slug(p), p, g.running, locale)),
+		doc('host-api', 'plugins/api/HOST_API.md', phases().phases.find((p) => p.n === 7)?.state === 'done' ? g.pluginsDone : g.pluginsDesign, locale),
 	];
 }
 
-export function guideIndex(): Doc {
-	return doc('', GUIDE, '');
+export function guideIndex(locale: Locale = DEFAULT_LOCALE): Doc {
+	return doc('', GUIDE, '', locale);
 }
 
 export interface Difference {
@@ -186,11 +203,22 @@ export function phases(): { phases: Phase[]; passed: number } {
 }
 
 /** A section of a Markdown file: from its heading to the next heading as high or higher, without
- *  the heading itself. */
-export function section(md: string, heading: string): string {
-	const lines = md.split('\n'), at = lines.findIndex((l) => l.trim() === heading);
-	if (at < 0) throw new Error(`no "${heading}" heading to show on the site`);
-	const level = /^#+/.exec(heading)![0].length, out: string[] = [];
+ *  the heading itself. Matches either an exact heading line or an explicit `{#id}` / slugified id. */
+export function section(md: string, headingOrId: string): string {
+	const lines = md.split('\n');
+	const isId = headingOrId.startsWith('#') && !headingOrId.startsWith('##') && !headingOrId.includes(' ');
+	const wantId = isId ? headingOrId.slice(1) : null;
+	const at = lines.findIndex((l) => {
+		const trimmed = l.trim();
+		if (!wantId) return trimmed === headingOrId;
+		const h = /^(#+) (.+)$/.exec(trimmed);
+		if (!h) return false;
+		const idMatch = /\s+\{#([a-z0-9-]+)\}\s*$/i.exec(h[2].trim());
+		const id = idMatch ? idMatch[1] : slugify(h[2].trim());
+		return id === wantId;
+	});
+	if (at < 0) throw new Error(`no "${headingOrId}" heading to show on the site`);
+	const level = /^#+/.exec(lines[at].trim())![0].length, out: string[] = [];
 	let fenced = false;
 	for (const l of lines.slice(at + 1)) {
 		if (l.startsWith('```')) fenced = !fenced;
@@ -210,8 +238,8 @@ export interface Sample {
 }
 
 /** The five sample plugins, from plugins/samples/README.md's table, with their code. */
-export function samples(): Sample[] {
-	const index = read('plugins/samples/README.md');
+export function samples(locale: Locale = DEFAULT_LOCALE): Sample[] {
+	const index = readLocalized('plugins/samples/README.md', locale);
 	return [...index.matchAll(/^\| ([^|]+) \| ([^|]+) \| \[`([^`]+)`\]\(([^)]+)\) \|$/gm)].map((m) => {
 		const path = posix.join('plugins/samples', m[4]);
 		return { id: posix.basename(m[4], '.calx'), name: m[1].trim(), stresses: m[2].trim(), path, code: read(path) };

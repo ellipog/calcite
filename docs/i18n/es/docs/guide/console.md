@@ -1,0 +1,59 @@
+---
+title: La consola
+description: La consola de Calcite, sus dos estilos, el panel de estado, los comandos que acepta y sus archivos de registro.
+---
+
+# La consola
+
+La consola de Calcite funciona igual que la de vanilla, de modo que los paneles de alojamiento y los wrappers que leen las líneas de vanilla también leen las de Calcite. En una terminal puede usar el aspecto propio de Calcite.
+
+## Dos estilos {#two-styles}
+
+`console-style` en `calcite.properties` elige uno:
+
+- **`auto`**, el valor predeterminado: el aspecto propio de Calcite en una terminal, y las líneas exactas de vanilla en un archivo o un pipe, que es como Pterodactyl, AMP, Crafty y otros wrappers ejecutan un servidor y leen líneas como `Done (...)! For help`.
+- **`calcite`** o **`vanilla`**: siempre ese estilo.
+
+`logs/latest.log` siempre contiene las líneas de vanilla.
+
+El aspecto de Calcite empieza con la tarjeta cuando el servidor está listo, en lugar de las líneas de vanilla desde `Starting minecraft server version` hasta `Done`. Después, cada línea muestra la hora, una marca de lo que ocurrió y el texto: `→` para un jugador que entra, `←` para uno que sale o es rechazado, `▲` para una advertencia y `×` para un error. Las líneas que no aportan nada nuevo a quien administra el servidor, como `Loading properties`, se omiten. `NO_COLOR` desactiva los colores y mantiene el diseño.
+
+## El panel de estado {#the-dashboard}
+
+`console-dashboard=bottom` o `top` fija una barra en ese borde de la terminal, que se redibuja una vez por segundo mientras el registro avanza:
+
+```text
+            ›  stop
+    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 players · 441 chunks · up 12m 4s
+```
+
+- **TPS** son los ticks por segundo de los últimos 100 ticks, y **MSPT** la media de milisegundos que tardaron. TPS pasa a ámbar por debajo de 19.5 y a rojo por debajo de 15; MSPT pasa a ámbar por encima de 40 y a rojo por encima de 50.
+- **CPU** es la fracción de todos los procesadores usada por el proceso durante el último segundo, y **RAM** la memoria que ocupa sobre el máximo disponible: la memoria de la máquina o el límite del contenedor.
+- **Players**, los **chunks** dentro de su distancia de visión y el tiempo que lleva en línea (**up**).
+
+Los comandos se escriben junto a la barra, después de `›`, con las teclas habituales de una shell: flechas, Inicio y Fin, Ctrl+Izquierda y Ctrl+Derecha por palabras, arriba y abajo para los comandos escritos antes. Ctrl+C detiene el servidor, y un segundo Ctrl+C lo termina de inmediato.
+
+La barra se dibuja solo en una terminal que informa su tamaño y acepta entrada en modo raw, nunca en un archivo, una tubería o un panel de alojamiento, que reciben el registro plano.
+
+## Comandos {#commands}
+
+La consola acepta lo mismo que una consola vanilla, entre ticks, así que el `stop` de un panel de alojamiento funciona. Todos los comandos de un servidor dedicado vanilla funcionan, leídos del propio árbol de comandos de vanilla, con sus argumentos, errores, respuestas y resultados, tanto para la consola como para los jugadores según su nivel de permisos. Lo que no reconoce devuelve la respuesta de vanilla.
+
+Dónde difiere Calcite:
+
+- **`locate`** encuentra la estructura, el bioma o el punto de interés más cercano en cualquier lugar, y en la dimensión que lo tiene, mientras que vanilla se detiene en el primero que encuentra ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). Una búsqueda larga responde cuando termina sin frenar el tick.
+- **`jfr`** falla como en una JVM sin Flight Recorder, porque Calcite no es una JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` y `debug` registran lo que Calcite soporta.
+- **`test`** ejecuta pruebas de funciones. Las pruebas basadas en bloques fallan como pruebas que Calcite todavía no ejecuta ([CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)).
+
+Los comandos propios de Calcite vienen además de los de vanilla:
+
+| Comando | Qué hace |
+| --- | --- |
+| `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Abreviaturas de `gamemode creative`, `survival`, `adventure` y `spectator` |
+| `pregen ...` | Genera un área por adelantado ([Pregenerar chunks](../pregen.md)) |
+| `calcite flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
+| `calcite dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
+
+## Registros {#logs}
+
+Cada línea va a la consola y a `logs/latest.log`, con el formato de Mojang, `[12:04:31] [Server thread/INFO]: ...`, y el archivo rota igual que en vanilla: al arrancar y en la primera línea de cada día, hacia `logs/<day>-<N>.log.gz`, hasta siete por día. El archivo se escribe, rota y comprime fuera del hilo del servidor, de modo que un disco lento nunca retrasa un tick.
