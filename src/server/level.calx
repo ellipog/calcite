@@ -789,6 +789,7 @@ pub struct Finders {
     pub touchers: bool = false
     pub arrows: bool = false
     pub carts: bool = false
+    pub cats: bool = false
 }
 
 /// What `take_full_changes` tells the entities of a chunk, `onFullChunkStatusChange` (CAL-148):
@@ -1594,6 +1595,9 @@ pub struct Level {
     pushed_motion: (BlockPos, u64, MovingPiston)? = none
     /// Whether `resume_block_entities` last stopped for a push (CAL-1108).
     pub stopped_for_push: bool = false
+    /// Whether `resume_block_entities` last stopped for synchronous drops from a finishing piston
+    /// move (`PistonMovingBlockEntity.tick`, CAL-1463).
+    pub stopped_for_drops: bool = false
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -3964,6 +3968,9 @@ impl Level {
                 out.arrows = true
             } else if kind == "DetectorRailBlock" {
                 out.carts = true
+            } else if kind == "ComparatorBlock" {
+                out.carts = true
+                out.cats = true
             }
         }
         return out
@@ -6239,14 +6246,34 @@ impl Level {
     }
 
     // The minecarts a comparator reads on the detector rail at x, y, z: those its server found on
-    // the rail an entity went into, where it's that one, else the place's (CAL-386).
+    // the rail an entity went into, where it's that one, else the place's (CAL-386). While hoppers
+    // are lent `hopper_world`, reflect any live slot changes or loot-table unpacks directly
+    // (CAL-1463).
     fn carts_read_at(self, x: i32, y: i32, z: i32) -> List<CartOutput> {
         if let (at, carts) = self.cart_output_on {
             if at == (x, y, z) {
                 return carts.copy()
             }
         }
-        return self.place.cart_outputs.copy()
+        var out = self.place.cart_outputs.copy()
+        if let hw = self.hopper_world {
+            if let shared = self.env.copy() {
+                for b in hw.boxes {
+                    if not b.changed and not b.unpacked {
+                        continue
+                    }
+                    for i in 0..out.len() {
+                        if out[i].id == b.id {
+                            out[i].n = slots_signal(shared.value.facts, b.slots)
+                            if b.unpacked {
+                                out[i].loot = none
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     // Every minecart a comparator may read on a detector rail now: those an entity's going into
@@ -6725,7 +6752,7 @@ impl Level {
         while let at = self.resume_block_entities() {
             let (x, y, z) = at
             let ticker = self.ticker_kind_at(x, y, z)
-            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push {
+            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push and not self.stopped_for_drops {
                 self.spawners_ticked.push(at)
             }
         }
@@ -6819,6 +6846,7 @@ impl Level {
 
     fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
         self.stopped_for_push = false
+        self.stopped_for_drops = false
         self.pushes_moved()
         let some_env = self.env.copy()
         let shared = some_env else {
@@ -6948,6 +6976,7 @@ impl Level {
                 }
                 continue
             }
+            let had = self.dropped.len()
             let m = self.motions.get(p) else continue
             match tick_moving(shared.value, mut self, t.pos.x, t.pos.y, t.pos.z, m) {
                 ok(next) => {
@@ -6970,6 +6999,15 @@ impl Level {
             }
             if self.pushes.len() > pushed_before {
                 self.stopped_for_push = true
+                self.ticker_at = i
+                self.tickers_kept = kept
+                return some((t.pos.x, t.pos.y, t.pos.z))
+            }
+            // A finishing moving piston (`progress_o >= 1.0`) spawns dropped items synchronously
+            // before later block entities (such as hoppers) tick (`PistonMovingBlockEntity.tick`,
+            // CAL-1463).
+            if self.dropped.len() > had or self.hearing_waits() {
+                self.stopped_for_drops = self.dropped.len() > had
                 self.ticker_at = i
                 self.tickers_kept = kept
                 return some((t.pos.x, t.pos.y, t.pos.z))
@@ -7050,7 +7088,9 @@ impl Level {
 
     /// The item frame `id` gone (CAL-354).
     pub fn drop_frame(mut self, id: i32) {
-        _ = self.frames.remove(id)
+        if not self.frames.is_empty() {
+            _ = self.frames.remove(id)
+        }
     }
 
     /// The bells whose block entities ticked since it was last asked, in their order (CAL-394).

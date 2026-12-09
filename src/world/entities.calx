@@ -526,6 +526,10 @@ pub struct Entities {
     /// the sounds of the tick going on had been played as each went.
     pub gone: List<i32> = List<i32>()
     pub gone_after: List<usize> = List<usize>()
+    /// How many `shown` entries had been queued when each entity in `gone` was removed, so `shown`
+    /// items emitted after `Entity.setRemoved` at the same sound index (such as `ENTITY_DIE` and
+    /// vehicle drops) run after `ClientboundRemoveEntities` (CAL-1463).
+    pub gone_shown: List<usize> = List<usize>()
     /// The fishing hooks gone since they were last taken, each as it went, `take_hooks_gone`,
     /// none unloaded with its chunk (CAL-1363).
     pub hooks_gone: List<ThrownItem> = List<ThrownItem>()
@@ -3750,6 +3754,7 @@ impl Entities {
         }
         self.gone.push(id)
         self.gone_after.push(self.heard)
+        self.gone_shown.push(self.shown.len())
     }
 
     // The item `id` gone emptied (CAL-200), kept 40 ticks, those kept longer forgotten.
@@ -3917,6 +3922,7 @@ impl Entities {
         }
         self.gone.clear()
         self.gone_after.clear()
+        self.gone_shown.clear()
         return out
     }
 
@@ -5156,11 +5162,45 @@ impl Entities {
     fn eject_from_cart(mut self, id: i32, ejected: List<(i32, f64, f64, f64, f32, bool)>, heard: usize) {
         self.heard = heard
         for (rider, x, y, z, yaw, flipped) in ejected {
+            let player = self.riding_player(rider) != none
             self.ejected_at = some((x, y, z, yaw, flipped))
             self.got_off(rider, id)
-            self.leave(rider, false)
+            // The cart was still alive when `activateMinecart` ejected its riders, even if
+            // lava/cactus/fire destroyed it later in the same tick (`present = true`, CAL-1463).
+            self.leave_with(rider, false, true)
             self.ejected_at = none
+            // Flush each ejected player synchronously (`Minecart.activateMinecart` ->
+            // `ejectPassengers` -> `ServerPlayer.removeVehicle`) before same-tick splash/burn
+            // sounds, events, pushes, and `ClientboundRemoveEntities` (CAL-1463).
+            if player {
+                self.shown.push(Shown.PlayersOff)
+                self.shown_by.push(id)
+                self.shown_after.push(heard)
+            }
         }
+    }
+
+    // Dismounts every passenger of a vehicle destroyed in its own tick (`Entity.setRemoved` ->
+    // `getPassengers().forEach(Entity::stopRiding)` first-to-last), flushing riding players and
+    // mob `ENTITY_DISMOUNT` events at `heard` before `ClientboundRemoveEntities` (CAL-1463).
+    fn dismount_removed_vehicle<B: CollisionBlocks>(mut self, id: i32, heard: usize, f: Facts, m: MovementStates, blocks: B) {
+        let riders = self.passengers_of(id)
+        if riders.is_empty() {
+            return
+        }
+        self.heard = heard
+        for r in riders {
+            if self.riding_player(r) != none {
+                self.leave(r, true)
+                self.shown.push(Shown.PlayersOff)
+                self.shown_by.push(id)
+                self.shown_after.push(heard)
+            } else {
+                self.got_off(r, id)
+                self.leave(r, true)
+            }
+        }
+        self.seat_off(f, m, blocks)
     }
 
     // `ejectPassengers` of `id`, as `eject` but each rider's `ENTITY_DISMOUNT` kept as it gets
@@ -10233,7 +10273,9 @@ impl Entities {
         let id = b.body.id
         let bb = b.body.bounding_box()
         let near = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y + f64(0.01f32), min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y - f64(0.01f32), max_z: bb.max_z + f64(0.2f32) }
-        self.keep_acted(id, bb, b.acted, b.acted_after)
+        let removed_at = b.removed_at.take()
+        let b_acted = b.acted.copy()
+        let b_acted_after = b.acted_after.copy()
         b.acted.clear()
         b.acted_after.clear()
         let bubbled = b.bubbled.take()
@@ -10241,6 +10283,25 @@ impl Entities {
         let removed = b.body.removed
         let riders = not b.body.passengers.is_empty()
         self.all[i] = some(Entity.Boat(b))
+        if removed {
+            let (rem_act, rem_sound) = removed_at ?? (b_acted.len(), sounds.len())
+            let (early, early_after) = slice_acted(b_acted, b_acted_after, 0, rem_act)
+            let (late, late_after) = slice_acted(b_acted, b_acted_after, rem_act, b_acted.len())
+            self.keep_acted(id, bb, early, early_after)
+            self.dismount_removed_vehicle(id, rem_sound, f, m, blocks)
+            self.heard = rem_sound
+            self.remove(id)
+            self.keep_acted(id, bb, late, late_after)
+            if let (ev, bubbled_after) = bubbled {
+                self.shown.push(Shown.Event(ev))
+                self.shown_by.push(id)
+                self.shown_after.push(bubbled_after)
+            }
+            self.heard = sounds.len()
+            self.boat_ejected.clear()
+            return
+        }
+        self.keep_acted(id, bb, b_acted, b_acted_after)
         self.heard = sounds.len()
         if let (ev, bubbled_after) = bubbled {
             // A column dragging it down lets its riders go before its event, put where they get
@@ -10273,12 +10334,8 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(bubbled_after)
         }
-        if removed {
-            self.remove(id)
-        } else {
-            self.move_section(id, key)
-            self.boat_pushes(id, near, steered, lf, f, blocks, players)
-        }
+        self.move_section(id, key)
+        self.boat_pushes(id, near, steered, lf, f, blocks, players)
         self.boat_ejected.clear()
     }
 
@@ -10293,7 +10350,7 @@ impl Entities {
         c.max_cart_speed = self.max_cart_speed
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
         let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // The rest of the minecart's tick at `i` after its command block's command ran, which its
@@ -10303,7 +10360,7 @@ impl Entities {
         var c = cart
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
         let ticked = c.tick_on(f, m, t, lf.damage, blocks, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // What the minecart `c` meets as it moves, found as it's to move: what it collides with, as a
@@ -10333,7 +10390,7 @@ impl Entities {
     // once its level's run it, the next `tick_next`, `cart_on` (CAL-1306); else what it took in,
     // what it landed on, its blasts, what it did, its riders let go, its pushes and the rest of
     // its own, as `tick_cart` has it.
-    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
         c.body.others.clear()
         c.near.clear()
@@ -10366,31 +10423,29 @@ impl Entities {
         }
         let id = c.body.id
         let bb = c.body.bounding_box()
+        var ejected_at = c.ejected_at_act.take()
+        var removed_at = c.removed_at.take()
         // A fall's blast set off where it came among what its move did, before its `HIT_GROUND`,
         // `MinecartTNT.causeFallDamage` in `fallOn` (CAL-1208).
         if let (acts, heard) = c.blast_before.take() {
-            var early = List<Acted>()
-            var early_after = List<usize>()
-            var late = List<Acted>()
-            var late_after = List<usize>()
-            for k in 0..c.acted.len() {
-                if k < acts {
-                    early.push(c.acted[k].copy())
-                    early_after.push(c.acted_after[k])
-                } else {
-                    late.push(c.acted[k].copy())
-                    late_after.push(c.acted_after[k])
-                }
-            }
+            let (early, early_after) = slice_acted(c.acted, c.acted_after, 0, acts)
+            let (late, late_after) = slice_acted(c.acted, c.acted_after, acts, c.acted.len())
             self.keep_acted_as(id, bb, true, early, early_after)
             self.keep_blasts(id, mut c, heard)
             c.acted = late
             c.acted_after = late_after
+            if let (ea, esnd) = ejected_at {
+                ejected_at = some((if ea >= acts { ea - acts } else { 0 }, esnd))
+            }
+            if let (ra, rsnd) = removed_at {
+                removed_at = some((if ra >= acts { ra - acts } else { 0 }, rsnd))
+            }
         }
-        self.keep_acted_as(id, bb, true, c.acted, c.acted_after)
-        self.keep_blasts(id, mut c, sounds.len())
+        let c_acted = c.acted.copy()
+        let c_acted_after = c.acted_after.copy()
         c.acted.clear()
         c.acted_after.clear()
+        self.keep_blasts(id, mut c, sounds.len())
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
         // The riders an activator rail let go of, off it since it fired (CAL-1329).
@@ -10399,31 +10454,56 @@ impl Entities {
         let blew = self.keeps_blast(id)
         // Broken in its move, it goes on with the rest of its tick all the same, its fluids and
         // lava, which hurts what's removed as it would, heard again (CAL-386).
+        var early_end_acted = List<Acted>()
+        var early_end_after = List<usize>()
+        var early_end_bb = bb
         if removed {
             c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
             // Its splash's `SPLASH` kept as it's made (CAL-1126).
-            self.keep_acted_as(id, c.body.bounding_box(), true, c.acted, c.acted_after)
+            early_end_acted = c.acted.copy()
+            early_end_after = c.acted_after.copy()
+            early_end_bb = c.body.bounding_box()
             c.acted.clear()
             c.acted_after.clear()
         }
         self.all[i] = some(Entity.Cart(c))
-        self.heard = sounds.len()
-        if removed {
-            if not blew {
-                self.remove(id)
-            }
-            return
-        }
-        self.move_section(id, key)
         // Those it threw off are where they get off in vanilla before it pushes, `dismountTo`,
-        // out of its reach, so its push and its taking in leave them be (CAL-1333).
+        // out of its reach, so its push and its taking in leave them be (CAL-1333). Drain
+        // activator-rail ejections before any post-activate destruction or early return (CAL-1463).
         var thrown = List<i32>()
         for (rider, _, _, _, _, _) in ejected {
             thrown.push(rider)
         }
+        var act_pos = 0usize
         if ticked.eject and not ejected.is_empty() {
-            self.eject_from_cart(id, ejected, sounds.len())
+            let (ea, esnd) = ejected_at ?? (c_acted.len(), sounds.len())
+            let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, ea)
+            self.keep_acted_as(id, bb, true, pre, pre_after)
+            act_pos = ea
+            self.eject_from_cart(id, ejected, esnd)
+            self.seat_off(f, m, blocks)
         }
+        if removed {
+            if not blew {
+                let (ra, rsnd) = removed_at ?? (c_acted.len(), sounds.len())
+                let split = if ra < act_pos { act_pos } else { ra }
+                let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, split)
+                self.keep_acted_as(id, bb, true, pre, pre_after)
+                act_pos = split
+                self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                self.heard = rsnd
+                self.remove(id)
+            }
+            let (post, post_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
+            self.keep_acted_as(id, bb, true, post, post_after)
+            self.keep_acted_as(id, early_end_bb, true, early_end_acted, early_end_after)
+            self.heard = sounds.len()
+            return
+        }
+        let (rest, rest_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
+        self.keep_acted_as(id, bb, true, rest, rest_after)
+        self.heard = sounds.len()
+        self.move_section(id, key)
         self.thrown_off = thrown
         if ticked.push and self.carts_experimental {
             self.cart_pushes_new(id, lf, f, blocks, codecs, players)
@@ -10434,15 +10514,29 @@ impl Entities {
         var back = self.lend_cart(id) else return
         back.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
         let bb2 = back.body.bounding_box()
-        self.keep_acted(id, bb2, back.acted, back.acted_after)
+        let end_removed_at = back.removed_at.take()
+        let end_acted = back.acted.copy()
+        let end_acted_after = back.acted_after.copy()
         back.acted.clear()
         back.acted_after.clear()
         self.keep_blasts(id, mut back, sounds.len())
         let gone = back.body.removed
         self.give_back_cart(back)
-        self.heard = sounds.len()
         if gone and not self.keeps_blast(id) {
+            let (ra, rsnd) = end_removed_at ?? (end_acted.len(), sounds.len())
+            let (pre, pre_after) = slice_acted(end_acted, end_acted_after, 0, ra)
+            let (post, post_after) = slice_acted(end_acted, end_acted_after, ra, end_acted.len())
+            self.keep_acted(id, bb2, pre, pre_after)
+            self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+            self.heard = rsnd
             self.remove(id)
+            self.keep_acted(id, bb2, post, post_after)
+            self.heard = sounds.len()
+            return
+        }
+        self.keep_acted(id, bb2, end_acted, end_acted_after)
+        self.heard = sounds.len()
+        if gone {
             return
         }
         self.hopper_cart_takes(id, f, blocks, codecs)
@@ -20631,4 +20725,18 @@ fn follower_meets(players: List<Follower>, id: i32, b: Aabb) -> bool {
         }
     }
     return false
+}
+
+// Slices `acted` and `after` over `[from, to)`, clamped to the lists' length (CAL-1463).
+fn slice_acted(acted: List<Acted>, after: List<usize>, from: usize, to: usize) -> (List<Acted>, List<usize>) {
+    var out = List<Acted>()
+    var out_after = List<usize>()
+    let end = if to < acted.len() { to } else { acted.len() }
+    var k = from
+    while k < end {
+        out.push(acted[k].copy())
+        out_after.push(after[k])
+        k += 1
+    }
+    return (out, out_after)
 }

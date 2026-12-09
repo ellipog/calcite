@@ -1,0 +1,544 @@
+/// Unit tests for CAL-1463 (Round 33 normal-play gaps across redstone #1-#4 and
+/// vehicles-leads #1-#4):
+/// 1. `ItemFrame` comparator cache (`Level.frames`) cleared on chunk unload and entity removal so
+///    reloaded item frames do not leave stale IDs that permanently zero comparator output.
+/// 2. `Mob.dispenser_swallow` synchronously runs `sulfur_sync_body` (`SulfurCube.equipItem` ->
+///    `collectEquipmentChanges`) when replacing a held block so same-tick flint & steel dispensers
+///    and `primeWhenOnPoweredPosition` immediately see the updated explosion archetype.
+/// 3. Finishing `MovingPiston` (`progress_o >= 1.0`) spawns dropped items synchronously during
+///    `tick_block_entities` so a later-ticking hopper picks them up on the same tick.
+/// 4. `TickPlace` snapshots (`sitting_cats`, `carts`, `cart_outputs`) stay fresh across
+///    `tick_block_entities` and `tick_connections` (including live `hopper_world` cart edits).
+/// 5. Boats and rafts take cactus damage in `Boat.blocks_act` (`CactusBlock.entityInside`) and
+///    break on tick 3.
+/// 6. Same-tick activator-rail ejection + cart destruction drains `eject_from_cart` before early
+///    return in `Entities.cart_ticked` so players and mobs are cleanly dismounted.
+/// 7. Activator-rail player ejection flushes `Shown.PlayersOff` synchronously before same-tick
+///    splash/burn sounds, events, pushes, and `ClientboundRemoveEntities`.
+/// 8. Tick-time vehicle destruction (cactus, fire, lava, void) orders riding-player dismount,
+///    `ClientboundRemoveEntities`, `ENTITY_DIE`, vehicle drop, and lava `entity.generic.burn`
+///    matching Vanilla 26.3.
+module test.cal_1463
+
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    item_frame_chunk_unload_reload_comparator(v, rsa)
+    sulfur_cube_dispenser_swallow_sync(v, rsa)
+    finishing_piston_synchronous_drop_for_hopper(v, rsa)
+    refresh_stale_tick_place_cats_and_carts(v, rsa)
+    boat_takes_cactus_damage(v, rsa)
+    activator_rail_eject_and_same_tick_cart_break(v, rsa)
+    activator_rail_player_eject_sync_flush(v, rsa)
+    tick_time_vehicle_destruction_ordering(v, rsa)
+    println("ok")
+}
+
+fn find_heard(heard: List<String>, name: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+fn parse_int_data(out: String) -> i32 {
+    let colon = out.find(": ") ?? panic("no ': ' in data output: {out}")
+    var tail = out[colon + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+// Fix 1: `ItemFrame` comparator cache cleared on chunk unload and entity removal.
+fn item_frame_chunk_unload_reload_comparator(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-frame"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 40.5 -60 40.5 0 0"))
+    rig.accept_pending(c)
+    for _ in 0..5 {
+        rig.tick()
+    }
+    // Place a wall at (40, -60, 42), an item_frame on its south face at (40, -60, 43) facing south
+    // (Facing:3b) with a diamond rotated to 3 (analog signal = 4), and a comparator at (40, -60, 41)
+    // facing south (back = south -> wall at z=42 -> reads frame at z=43 facing south).
+    rig.console(String("setblock 40 -60 42 minecraft:stone"))
+    rig.console(String("setblock 40 -60 43 minecraft:air"))
+    rig.console(String("summon minecraft:item_frame 40.5 -59.5 43.5 \{Facing:3b,Item:\{id:\"minecraft:diamond\",count:1\},ItemRotation:3b\}"))
+    rig.console(String("setblock 40 -60 41 minecraft:comparator[facing=south]"))
+    rig.console(String("setblock 40 -60 40 minecraft:redstone_wire"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sig1 = parse_int_data(answer(mut rig, String("data get block 40 -60 41 OutputSignal")))
+    assert(sig1 == 4, "expected initial comparator OutputSignal 4 from item frame, got {sig1}")
+
+    // Walk far away so chunk (2, 2) unloads its entities, then tick until unloaded.
+    rig.console(String("tp Watcher 400.5 -60 400.5 0 0"))
+    rig.accept_pending(c)
+    var unloaded = false
+    for _ in 0..80 {
+        rig.tick()
+        let present = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame]"))
+        if not present.contains("Test passed") {
+            unloaded = true
+            break
+        }
+    }
+    assert(unloaded, "item frame chunk failed to unload after moving player away")
+
+    // Walk back so the chunk reloads the item frame with a new entity ID.
+    rig.console(String("tp Watcher 40.5 -60 40.5 0 0"))
+    rig.accept_pending(c)
+    var reloaded = false
+    for _ in 0..40 {
+        rig.tick()
+        let present = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame]"))
+        if present.contains("Test passed") {
+            reloaded = true
+            break
+        }
+    }
+    assert(reloaded, "item frame chunk failed to reload after moving player back")
+
+    // Trigger a comparator refresh by rotating the item frame (3 -> 4, expected signal 5) and
+    // nudging the comparator via an adjacent block update.
+    rig.console(String("data merge entity @e[type=minecraft:item_frame,limit=1] \{ItemRotation:4b\}"))
+    rig.tick()
+    rig.console(String("setblock 41 -60 41 minecraft:stone"))
+    rig.console(String("setblock 41 -60 41 minecraft:air"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sig2 = parse_int_data(answer(mut rig, String("data get block 40 -60 41 OutputSignal")))
+    assert(sig2 == 5, "expected comparator OutputSignal 5 after chunk unload/reload (no stale frame leak), got {sig2}")
+
+    // Also verify `/kill` (`gone_now`) immediately clears `Level.frames`.
+    rig.console(String("kill @e[type=minecraft:item_frame]"))
+    rig.console(String("setblock 41 -60 41 minecraft:stone"))
+    rig.console(String("setblock 41 -60 41 minecraft:air"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let sig3 = parse_int_data(answer(mut rig, String("data get block 40 -60 41 OutputSignal")))
+    assert(sig3 == 0, "expected comparator OutputSignal 0 after killing item frame, got {sig3}")
+
+    stopped(mut rig)
+    println("ok item frame chunk unload reload comparator")
+}
+
+// Fix 2: `Mob.dispenser_swallow` synchronously updates sulfur cube archetype properties.
+fn sulfur_cube_dispenser_swallow_sync(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-sulfur"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Cube holding stone stands on a powered block at (0, -60, 0); dispenser swaps stone -> TNT.
+    // On that exact tick, `primeWhenOnPoweredPosition` in `Mob.tick_start` must see the new TNT
+    // explosion archetype and prime immediately (`fuse == 120`).
+    rig.console(String("setblock 0 -61 0 minecraft:redstone_block"))
+    rig.console(String("setblock -1 -60 0 minecraft:dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:tnt\",count:1\}]\}"))
+    rig.console(String("summon minecraft:sulfur_cube 0.5 -60 0.5 \{Tags:[\"c1\"],NoAI:0b,equipment:\{body:\{id:\"minecraft:stone\",count:1\}\}\}"))
+    rig.tick()
+    rig.console(String("setblock -2 -60 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let fuse_a = parse_int_data(answer(mut rig, String("data get entity @e[tag=c1,limit=1] fuse")))
+    assert(fuse_a == 120, "Case A: stone->TNT swap on powered block should prime on same tick (fuse=120), got {fuse_a}")
+    rig.console(String("kill @e[tag=c1]"))
+    rig.tick()
+
+    // Case B: Two dispensers fire in the same tick on a cube holding stone at (10, -60, 0):
+    // dispenser 1 (west) swaps stone -> TNT, dispenser 2 (east) fires flint_and_steel.
+    // Dispenser 2 must see `lights == true` and prime the cube instead of placing fire.
+    rig.console(String("setblock 9 -60 0 minecraft:dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:tnt\",count:1\}]\}"))
+    rig.console(String("setblock 11 -60 0 minecraft:dispenser[facing=west]\{Items:[\{Slot:0b,id:\"minecraft:flint_and_steel\",count:1\}]\}"))
+    rig.console(String("summon minecraft:sulfur_cube 10.5 -60 0.5 \{Tags:[\"c2\"],equipment:\{body:\{id:\"minecraft:stone\",count:1\}\}\}"))
+    rig.tick()
+    rig.console(String("setblock 8 -60 0 minecraft:redstone_block"))
+    rig.console(String("setblock 12 -60 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let fuse_b = parse_int_data(answer(mut rig, String("data get entity @e[tag=c2,limit=1] fuse")))
+    let fire_b = answer(mut rig, String("execute if block 10 -60 0 minecraft:fire"))
+    assert(fuse_b == 119 and not fire_b.contains("Test passed"), "Case B: same-tick stone->TNT + flint_and_steel should prime cube (fuse=119, no fire), got fuse={fuse_b} fire={fire_b}")
+    rig.console(String("kill @e[tag=c2]"))
+    rig.tick()
+
+    // Case C: Cube holding TNT at (20, -60, 0); dispenser 1 swaps TNT -> stone and dispenser 2
+    // fires flint_and_steel in the same tick. Cube must NOT prime (`fuse == -1`, `Invulnerable == 0b`).
+    rig.console(String("setblock 19 -60 0 minecraft:dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.console(String("setblock 21 -60 0 minecraft:dispenser[facing=west]\{Items:[\{Slot:0b,id:\"minecraft:flint_and_steel\",count:1\}]\}"))
+    rig.console(String("summon minecraft:sulfur_cube 20.5 -60 0.5 \{Tags:[\"c3\"],equipment:\{body:\{id:\"minecraft:tnt\",count:1\}\}\}"))
+    rig.tick()
+    rig.console(String("setblock 18 -60 0 minecraft:redstone_block"))
+    rig.console(String("setblock 22 -60 0 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let fuse_c = parse_int_data(answer(mut rig, String("data get entity @e[tag=c3,limit=1] fuse")))
+    let invul_c = parse_int_data(answer(mut rig, String("data get entity @e[tag=c3,limit=1] Invulnerable")))
+    assert(fuse_c == -1 and invul_c == 0, "Case C: same-tick TNT->stone + flint_and_steel must NOT prime cube, got fuse={fuse_c} Invulnerable={invul_c}")
+
+    stopped(mut rig)
+    println("ok sulfur cube dispenser swallow sync")
+}
+
+// Fix 3: Finishing `MovingPiston` spawns dropped items synchronously before later hoppers tick.
+fn finishing_piston_synchronous_drop_for_hopper(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-piston"), String("Builder"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Builder"))
+    rig.console(String("tp Builder 2.5 -58 5.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Setup: piston at (0, -59, 0) facing east pushes `rail[shape=ascending_north]` from (1, -59, 0)
+    // (supported by stone at (1, -60, 0) and (1, -59, -1)) onto (2, -59, 0) where (2, -59, -1) is
+    // air. After the piston starts moving (creating the MovingPiston ticker first), place a hopper
+    // at (2, -60, 0) so the hopper's ticker comes AFTER the MovingPiston ticker.
+    rig.console(String("fill -1 -60 -2 4 -60 2 minecraft:stone"))
+    rig.console(String("fill -1 -59 -2 4 -57 2 minecraft:air"))
+    rig.console(String("setblock 1 -59 -1 minecraft:stone"))
+    rig.console(String("setblock 1 -59 0 minecraft:rail[shape=ascending_north]"))
+    rig.console(String("setblock 0 -59 0 minecraft:piston[facing=east]"))
+    rig.tick()
+
+    // Power piston: block event creates MovingPiston at (2, -59, 0) on this tick.
+    rig.console(String("setblock -1 -59 0 minecraft:redstone_block"))
+    rig.tick()
+    // Now place the hopper at (2, -60, 0) so its ticker is appended AFTER MovingPiston's ticker.
+    rig.console(String("setblock 2 -60 0 minecraft:hopper[facing=down]"))
+    // MovingPiston progresses: 0->0.5 (tick 1), 0.5->1.0 (tick 2), finishes & breaks rail on tick 3.
+    // On the exact tick the rail breaks (no longer moving_piston), the hopper must already contain
+    // the dropped rail item (NOT 1 tick later!).
+    var checked = false
+    for t in 0..6 {
+        rig.tick()
+        let moving = answer(mut rig, String("execute if block 2 -59 0 minecraft:moving_piston"))
+        if not moving.contains("Test passed") {
+            let items = answer(mut rig, String("data get block 2 -60 0 Items"))
+            assert(items.contains("minecraft:rail"), "tick {t}: hopper after finishing piston must pick up dropped rail on same tick, got: {items}")
+            checked = true
+            break
+        }
+    }
+    assert(checked, "finishing piston never completed its move")
+
+    stopped(mut rig)
+    println("ok finishing piston synchronous drop for hopper")
+}
+
+// Fix 4: Stale `TickPlace` snapshots (`sitting_cats`, `carts`, `cart_outputs`) refreshed.
+fn refresh_stale_tick_place_cats_and_carts(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-place"), String("Tinker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tinker"))
+    rig.console(String("tp Tinker 2.5 -60 3.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Cat sitting on chest blocks comparator; stand cat up and have a hopper push an item
+    // into the chest during `tick_block_entities` -> comparator immediately sees cat is gone and
+    // outputs signal 1 (and same-tick comparator toggle in `tick_connections` sees live cat state).
+    rig.console(String("setblock 0 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock 0 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("summon minecraft:cat 0.5 -59.0 0.5 \{Tags:[\"sitter\"],Sitting:1b,NoAI:1b\}"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let blocked_sig = parse_int_data(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(blocked_sig == 0, "Case A: sitting cat should block chest comparator (0), got {blocked_sig}")
+
+    // Stand the cat up (via Sitting:0b) and immediately right-click the comparator in the same tick
+    // (`use_item_on` during `tick_connections`) without waiting another tick for `tick_place`.
+    rig.console(String("data merge entity @e[tag=sitter,limit=1] \{Sitting:0b\}"))
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let unblocked_sig = parse_int_data(answer(mut rig, String("data get block 0 -60 1 OutputSignal")))
+    assert(unblocked_sig == 1, "Case A: standing cat up + same-tick comparator toggle should output 1, got {unblocked_sig}")
+    rig.console(String("kill @e[tag=sitter]"))
+    rig.tick()
+
+    // Case B: Hopper minecart on a powered detector_rail sucks a diamond during `tick_entities`;
+    // player toggles comparator during `tick_connections` of that exact same tick -> comparator
+    // must see live `cart_outputs` (signal 1, not stale start-of-tick 0).
+    rig.console(String("setblock 4 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 4 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("summon minecraft:hopper_minecart 4.5 -59.9 0.5 \{Tags:[\"dc\"]\}"))
+    rig.tick()
+    rig.tick()
+    let empty_sig = parse_int_data(answer(mut rig, String("data get block 4 -60 1 OutputSignal")))
+    assert(empty_sig == 0, "Case B: empty hopper minecart should output 0, got {empty_sig}")
+
+    // Drop a diamond right above the hopper minecart so it sucks it during `tick_entities` of Tick 1;
+    // then send `UseItemOn` to toggle the comparator — it executes in `run_scheduled` at the start
+    // of Tick 2 (BEFORE Tick 2's `tick_place` runs!) and must read live `cart_outputs` (signal 1,
+    // not Tick 1's stale start-of-tick 0).
+    rig.console(String("summon minecraft:item 4.5 -59.5 0.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.tick()
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 4, y: -60, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.tick()
+    let filled_sig = parse_int_data(answer(mut rig, String("data get block 4 -60 1 OutputSignal")))
+    assert(filled_sig == 1, "Case B: hopper minecart sucking item + comparator toggle before next tick_place should output 1 immediately, got {filled_sig}")
+
+    // Case C: Minecart rolls onto (8, -60, 0) during `tick_entities` and player places a
+    // `detector_rail` at (8, -60, 0) during `tick_connections` of the same tick -> detector rail
+    // immediately reads live `carts` and becomes `powered=true`.
+    rig.console(String("tp Tinker 8.5 -60 2.5 180 0"))
+    rig.accept_pending(c)
+    rig.console(String("item replace entity Tinker hotbar.0 with minecraft:detector_rail 1"))
+    rig.tick()
+    rig.console(String("summon minecraft:minecart 7.2 -60.0 0.5 \{Tags:[\"mover\"],Motion:[0.5d,0.0d,0.0d]\}"))
+    rig.tick()
+    // Now minecart has moved into x in [7.5..8.5] during `tick_entities`? Give it 1 more tick so it
+    // enters (8, -60, 0) during `tick_entities`, while placing the detector_rail in `tick_connections`
+    // of that same tick!
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 8, y: -61, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 3 }, State.Play))
+    rig.tick()
+    let rail_powered = answer(mut rig, String("execute if block 8 -60 0 minecraft:detector_rail[powered=true]"))
+    assert(rail_powered.contains("Test passed"), "Case C: detector rail placed under minecart that moved in same tick must power immediately: {rail_powered}")
+
+    stopped(mut rig)
+    println("ok refresh stale tick place cats and carts")
+}
+
+// Fix 5: Boats and rafts take cactus damage and break on tick 3.
+fn boat_takes_cactus_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-cactus"), String("Sailor"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Sailor"))
+    rig.console(String("tp Sailor 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.console(String("setblock 0 -61 0 minecraft:sand"))
+    rig.console(String("setblock 0 -60 0 minecraft:cactus"))
+    rig.tick()
+
+    // Test oak_boat: 2x applyEffectsFromBlocks = 20 dmg/tick; decays 1/tick ->
+    // tick 1: 20, tick 2: 39, tick 3: 58 (> 40 -> breaks!).
+    rig.console(String("summon minecraft:oak_boat 1.15 -60.0 0.5 \{Tags:[\"cb\"]\}"))
+    rig.tick()
+    assert(answer(mut rig, String("execute if entity @e[tag=cb]")).contains("Test passed"), "oak_boat should survive cactus tick 1")
+    rig.tick()
+    assert(answer(mut rig, String("execute if entity @e[tag=cb]")).contains("Test passed"), "oak_boat should survive cactus tick 2")
+    rig.tick()
+    assert(not answer(mut rig, String("execute if entity @e[tag=cb]")).contains("Test passed"), "oak_boat should break on cactus tick 3")
+    let boat_item = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:oak_boat\"\}\}]"))
+    assert(boat_item.contains("Test passed"), "broken oak_boat should drop oak_boat item: {boat_item}")
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Test bamboo_raft as well.
+    rig.console(String("summon minecraft:bamboo_raft 1.15 -60.0 0.5 \{Tags:[\"cr\"]\}"))
+    rig.tick()
+    rig.tick()
+    assert(answer(mut rig, String("execute if entity @e[tag=cr]")).contains("Test passed"), "bamboo_raft should survive cactus tick 2")
+    rig.tick()
+    assert(not answer(mut rig, String("execute if entity @e[tag=cr]")).contains("Test passed"), "bamboo_raft should break on cactus tick 3")
+    let raft_item = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:bamboo_raft\"\}\}]"))
+    assert(raft_item.contains("Test passed"), "broken bamboo_raft should drop bamboo_raft item: {raft_item}")
+
+    stopped(mut rig)
+    println("ok boat takes cactus damage")
+}
+
+// Fix 6: Same-tick activator-rail ejection + cart destruction cleanly dismounts players and mobs.
+fn activator_rail_eject_and_same_tick_cart_break(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-ejectbreak"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("tp Rider 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Powered activator rail at (0, -60, 0), contained lava right next to it at (1, -60, 0) (over a
+    // pit at (1, -61, 0) so lava flows down, never breaking the rail).
+    // Cart at x=0.65 intersects both the activator rail and lava (half-width=0.49 -> max_x=1.14).
+    // On tick 1: `move_along_track` lavaHurt deals 40.0 dmg (survives), `activateMinecart` ejects
+    // the rider, then `old_rest` lavaHurt deals +40.0 = 80.0 > 40 -> destroyed on the EXACT same tick!
+    rig.console(String("setblock 1 -61 0 minecraft:air"))
+    rig.console(String("setblock 2 -60 0 minecraft:stone"))
+    rig.console(String("setblock 1 -60 -1 minecraft:stone"))
+    rig.console(String("setblock 1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 1 -60 0 minecraft:lava"))
+    rig.console(String("setblock 0 -61 0 minecraft:redstone_block"))
+    rig.console(String("setblock 0 -60 0 minecraft:activator_rail[powered=true,shape=east_west]"))
+    rig.tick()
+
+    // Case A: Player riding cart.
+    rig.console(String("summon minecraft:minecart 0.65 -59.9 0.5 \{Tags:[\"ec1\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=ec1,limit=1]"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let ec1_alive = answer(mut rig, String("execute if entity @e[tag=ec1]"))
+    assert(not ec1_alive.contains("Test passed"), "Case A: cart should break on same tick as activator rail + lava")
+    let a_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("Case A: missing set_passengers on same-tick eject+break: {rig.clients[c].heard.join(" ")}")
+    let a_pos = find_heard(rig.clients[c].heard, "player_position", 0) ?? panic("Case A: missing player_position on same-tick eject+break: {rig.clients[c].heard.join(" ")}")
+    let a_rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("Case A: missing remove_entities on same-tick eject+break: {rig.clients[c].heard.join(" ")}")
+    assert(a_pass < a_rem and a_pos < a_rem, "Case A: dismount ({a_pass}, {a_pos}) must precede remove_entities ({a_rem}): {rig.clients[c].heard.join(" ")}")
+    rig.accept_pending(c)
+    // Verify Rider dismounted via `getDismountLocationForPassenger` (`present = true`) onto the
+    // safe block north of the rail (z = -0.5), NOT left at the cart's lava-adjacent position.
+    let rider_pos = answer(mut rig, String("data get entity Rider Pos"))
+    assert(rider_pos.contains("-0.5d"), "Case A: ejected rider should dismount to safe north spot (z=-0.5), got: {rider_pos}")
+    // Verify player is NOT stuck riding the removed cart: mounting a fresh boat succeeds.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 4.5 \{Tags:[\"check_boat\"]\}"))
+    let mount_out = answer(mut rig, String("ride Rider mount @e[tag=check_boat,limit=1]"))
+    assert(mount_out.contains("started riding"), "Case A: player stuck riding removed cart: {mount_out}")
+    rig.console(String("ride Rider dismount"))
+    rig.console(String("kill @e[tag=check_boat]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.tick()
+
+    // Case B: Mob (pig) riding cart.
+    rig.console(String("summon minecraft:minecart 0.65 -59.9 0.5 \{Tags:[\"ec2\"]\}"))
+    rig.console(String("summon minecraft:pig 0.65 -59.9 0.5 \{Tags:[\"epig\"],NoAI:1b\}"))
+    rig.console(String("ride @e[tag=epig,limit=1] mount @e[tag=ec2,limit=1]"))
+    rig.tick()
+    assert(not answer(mut rig, String("execute if entity @e[tag=ec2]")).contains("Test passed"), "Case B: cart should break on same tick as activator rail + cactus")
+    // Verify pig is NOT stuck with `rb.vehicle` pointing to the removed cart: mounting a fresh boat succeeds.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 3.0 \{Tags:[\"pig_boat\"]\}"))
+    let pig_mount = answer(mut rig, String("ride @e[tag=epig,limit=1] mount @e[tag=pig_boat,limit=1]"))
+    assert(pig_mount.contains("started riding"), "Case B: pig stuck riding removed cart: {pig_mount}")
+
+    stopped(mut rig)
+    println("ok activator rail eject and same tick cart break")
+}
+
+// Fix 7: Activator-rail player ejection flushes synchronously before same-tick splash sound.
+fn activator_rail_player_eject_sync_flush(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-ejectsync"), String("Surfer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Surfer"))
+    rig.console(String("tp Surfer 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Build a containment rim around (0, -60, 0) and place a waterlogged powered activator rail.
+    rig.console(String("setblock 0 -61 0 minecraft:redstone_block"))
+    rig.console(String("setblock -1 -60 0 minecraft:stone"))
+    rig.console(String("setblock 1 -60 0 minecraft:stone"))
+    rig.console(String("setblock 0 -60 -1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 0 minecraft:activator_rail[powered=true,waterlogged=true,shape=east_west]"))
+    rig.tick()
+
+    // Summon a cart just above the waterlogged powered activator rail with downward motion so on
+    // its tick `activateMinecart` ejects Surfer BEFORE `updateFluidInteraction` plays splash!
+    rig.console(String("summon minecraft:minecart 0.5 -59.95 0.5 \{Tags:[\"wc\"],Motion:[0.0d,-0.4d,0.0d]\}"))
+    rig.console(String("ride Surfer mount @e[tag=wc,limit=1]"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let p_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("missing set_passengers: {rig.clients[c].heard.join(" ")}")
+    let p_pos = find_heard(rig.clients[c].heard, "player_position", 0) ?? panic("missing player_position: {rig.clients[c].heard.join(" ")}")
+    let p_snd = find_heard(rig.clients[c].heard, "sound", 0) ?? panic("missing splash sound: {rig.clients[c].heard.join(" ")}")
+    assert(p_pass < p_snd and p_pos < p_snd, "activator-rail player dismount ({p_pass}, {p_pos}) must precede splash sound ({p_snd}): {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok activator rail player eject sync flush")
+}
+
+// Fix 8: Tick-time vehicle destruction ordering (lava, cactus, void).
+fn tick_time_vehicle_destruction_ordering(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1463-destroy"), String("Pilot"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Pilot"))
+    rig.console(String("tp Pilot 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case A: Minecart with riding player destroyed in lava ->
+    // `set_passengers` < `player_position` < `remove_entities` < `add_entity` (cart drop) < `sound` (burn).
+    rig.console(String("fill -1 -60 -1 1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 0 minecraft:lava"))
+    rig.tick()
+    rig.console(String("summon minecraft:minecart 0.5 -60.0 0.5 \{Tags:[\"lc\"]\}"))
+    rig.console(String("ride Pilot mount @e[tag=lc,limit=1]"))
+    rig.console(String("damage @e[tag=lc,limit=1] 3.5 minecraft:generic"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let a_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("lava cart: missing set_passengers: {rig.clients[c].heard.join(" ")}")
+    let a_pos = find_heard(rig.clients[c].heard, "player_position", 0) ?? panic("lava cart: missing player_position: {rig.clients[c].heard.join(" ")}")
+    let a_rem = find_heard(rig.clients[c].heard, "remove_entities", 0) ?? panic("lava cart: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+    let a_drop = find_heard(rig.clients[c].heard, "add_entity", a_rem + 1) ?? panic("lava cart: missing drop add_entity after remove: {rig.clients[c].heard.join(" ")}")
+    let a_burn = find_heard(rig.clients[c].heard, "sound", a_drop + 1) ?? panic("lava cart: missing burn sound after drop: {rig.clients[c].heard.join(" ")}")
+    assert(a_pass < a_pos and a_pos < a_rem and a_rem < a_drop and a_drop < a_burn, "lava cart order mismatch: pass={a_pass} pos={a_pos} rem={a_rem} drop={a_drop} burn={a_burn}; heard={rig.clients[c].heard.join(" ")}")
+    rig.accept_pending(c)
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("tp Pilot 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.console(String("effect clear Pilot"))
+    rig.tick()
+
+    // Case B: Chest boat with riding player destroyed in lava ->
+    // `add_entity` (spilled chest item) < `set_passengers` < `player_position` < `remove_entities` < `add_entity` (boat drop) < `sound` (burn).
+    rig.console(String("summon minecraft:oak_chest_boat 0.5 -60.0 0.5 \{Tags:[\"lb\"],Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.console(String("ride Pilot mount @e[tag=lb,limit=1]"))
+    rig.console(String("damage @e[tag=lb,limit=1] 3.5 minecraft:generic"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let b_spill = find_heard(rig.clients[c].heard, "add_entity", 0) ?? panic("lava chest boat: missing spill add_entity: {rig.clients[c].heard.join(" ")}")
+    let b_pass = find_heard(rig.clients[c].heard, "set_passengers", b_spill + 1) ?? panic("lava chest boat: missing set_passengers after spill: {rig.clients[c].heard.join(" ")}")
+    let b_pos = find_heard(rig.clients[c].heard, "player_position", b_pass + 1) ?? panic("lava chest boat: missing player_position after pass: {rig.clients[c].heard.join(" ")}")
+    let b_rem = find_heard(rig.clients[c].heard, "remove_entities", b_pos + 1) ?? panic("lava chest boat: missing remove_entities after pos: {rig.clients[c].heard.join(" ")}")
+    let b_drop = find_heard(rig.clients[c].heard, "add_entity", b_rem + 1) ?? panic("lava chest boat: missing boat drop add_entity after remove: {rig.clients[c].heard.join(" ")}")
+    let b_burn = find_heard(rig.clients[c].heard, "sound", b_drop + 1) ?? panic("lava chest boat: missing burn sound after drop: {rig.clients[c].heard.join(" ")}")
+    assert(b_spill < b_pass and b_pass < b_pos and b_pos < b_rem and b_rem < b_drop and b_drop < b_burn, "lava chest boat order mismatch: spill={b_spill} pass={b_pass} pos={b_pos} rem={b_rem} drop={b_drop} burn={b_burn}; heard={rig.clients[c].heard.join(" ")}")
+    rig.accept_pending(c)
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("tp Pilot 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Case C: Boat with riding player destroyed in void (`y < min_y - 64`) ->
+    // `set_passengers` < `player_position` < `remove_entities`.
+    rig.console(String("summon minecraft:oak_boat 0.5 -130.0 4.5 \{Tags:[\"vb\"]\}"))
+    rig.console(String("ride Pilot mount @e[tag=vb,limit=1]"))
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.tick()
+    rig.clients[c].listening = false
+    let c_pass = find_heard(rig.clients[c].heard, "set_passengers", 0) ?? panic("void boat: missing set_passengers: {rig.clients[c].heard.join(" ")}")
+    let c_pos = find_heard(rig.clients[c].heard, "player_position", c_pass + 1) ?? panic("void boat: missing player_position: {rig.clients[c].heard.join(" ")}")
+    let c_rem = find_heard(rig.clients[c].heard, "remove_entities", c_pos + 1) ?? panic("void boat: missing remove_entities: {rig.clients[c].heard.join(" ")}")
+    assert(c_pass < c_pos and c_pos < c_rem, "void boat order mismatch: pass={c_pass} pos={c_pos} rem={c_rem}; heard={rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok tick time vehicle destruction ordering")
+}
