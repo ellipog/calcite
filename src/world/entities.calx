@@ -3534,6 +3534,16 @@ impl Entities {
         if warden {
             self.warden_ids.push(id)
         }
+        // Keep `collider_ids` and `any_boats` live immediately on insertion so mid-tick spawned or
+        // loaded Boats, Shulkers, and Happy Ghasts participate in collision/teleport checks before
+        // the next `begin_tick` (CAL-1482).
+        let (track_collider, has_hard) = collider_flags(e)
+        if track_collider and not self.collider_ids.contains(id) {
+            self.collider_ids.push(id)
+        }
+        if has_hard {
+            self.any_boats = true
+        }
         let place = self.all.len()
         self.at.insert(id, place)
         self.all.push(some(e))
@@ -3711,6 +3721,15 @@ impl Entities {
                 }
             }
             self.warden_ids = others
+        }
+        if self.collider_ids.contains(id) {
+            var kept_colliders = List<i32>()
+            for c in self.collider_ids {
+                if c != id {
+                    kept_colliders.push(c)
+                }
+            }
+            self.collider_ids = kept_colliders
         }
         if let (_, rides, carries, _, _) = self.riding_at(i) {
             // Its own `ENTITY_DISMOUNT` where it's destroyed, `shouldDestroy`, and that of each
@@ -5203,8 +5222,13 @@ impl Entities {
         if self.riding_player(rider) != none {
             return
         }
-        let b = self.riding_body(vehicle) else return
-        self.shown.push(Shown.GameEvent((String("minecraft:entity_dismount"), (b.x, b.y, b.z), none, self.event_source(rider), false)))
+        let at = if let (ex, ey, ez, _, _) = self.ejected_at {
+            (ex, ey, ez)
+        } else {
+            let b = self.riding_body(vehicle) else return
+            (b.x, b.y, b.z)
+        }
+        self.shown.push(Shown.GameEvent((String("minecraft:entity_dismount"), at, none, self.event_source(rider), false)))
         self.shown_by.push(rider)
         self.shown_after.push(self.heard)
     }
@@ -9220,19 +9244,11 @@ impl Entities {
         // which may come to be as the tick goes (CAL-488).
         for one in self.all {
             let e = one else continue
-            let ghast = match e {
-                Entity.Mob(m) => m.species == HAPPY_GHAST,
-                _ => false,
-            }
-            let shulker = match e {
-                Entity.Mob(m) => m.species == SHULKER,
-                Entity.Boat(_) => true,
-                _ => false,
-            }
-            if ghast or shulker {
+            let (track_collider, has_hard) = collider_flags(e)
+            if track_collider {
                 self.collider_ids.push(id_of(e))
             }
-            if ghast or hard_box(e) {
+            if has_hard {
                 self.any_boats = true
             }
         }
@@ -9240,9 +9256,9 @@ impl Entities {
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
     /// a random teleport's `noCollision(aabb)` meets, `noEntityCollision` (CAL-1107): the boats,
-    /// living shulkers and grown happy ghasts on their still timeout here as they are now, of
-    /// those here as the tick began, but `except`, which is lent out, and those in a section that
-    /// isn't accessible, which `getEntities` doesn't go through, `hidden` (CAL-1135).
+    /// living shulkers and grown happy ghasts on their still timeout currently present (including
+    /// any added since `begin_tick`, CAL-1482), except `except`, which is lent out, and those in a
+    /// section that isn't accessible, which `getEntities` doesn't go through, `hidden` (CAL-1135).
     pub fn teleport_colliders(self, except: i32) -> List<Aabb> {
         var out = List<Aabb>()
         for id in self.collider_ids {
@@ -10617,6 +10633,7 @@ impl Entities {
         let bb = c.body.bounding_box()
         var ejected_at = c.ejected_at_act.take()
         var removed_at = c.removed_at.take()
+        let removed_pos = c.removed_pos.take()
         // A fall's blast set off where it came among what its move did, before its `HIT_GROUND`,
         // `MinecartTNT.causeFallDamage` in `fallOn` (CAL-1208).
         if let (acts, heard) = c.blast_before.take() {
@@ -10691,7 +10708,9 @@ impl Entities {
                 self.keep_acted_as(id, bb, true, pre, pre_after)
                 act_pos = split
                 if not moved_away {
+                    self.ejected_at = removed_pos
                     self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                    self.ejected_at = none
                 }
                 self.heard = rsnd
                 self.remove(id)
@@ -17851,7 +17870,12 @@ impl Entities {
         let e = self.all[self.at[id]] else return List<Aabb>()
         let reach = dx.abs() + dy.abs() + dz.abs() + 0.5
         let b = body_of(e)
-        let area = b.bounding_box().inflate(reach, reach, reach)
+        let step = if b.step > 0.0f32 { f64(b.step) } else { 0.0 }
+        let inflated = b.bounding_box().inflate(reach, reach, reach)
+        // Expand upward by `b.step` to match Vanilla `Entity.collide`'s
+        // `aabb.expandTowards(movement).expandTowards(0.0, this.maxUpStep(), 0.0)` so high-step
+        // mobs (`step > 0.5`) cannot step up into Boats, Shulkers, or Happy Ghasts (CAL-1482).
+        let area = Aabb { min_x: inflated.min_x, min_y: inflated.min_y, min_z: inflated.min_z, max_x: inflated.max_x, max_y: inflated.max_y + step, max_z: inflated.max_z }
         return match e {
             Entity.Boat(_) => self.boat_others(lf, f, blocks, b, area, players),
             Entity.Cart(_) => self.boat_others(lf, f, blocks, b, area, players),
@@ -19981,6 +20005,22 @@ fn uuid_of_entity(e: Entity) -> (i64, i64) {
 fn shulker_spot(at: (f64, f64, f64)) -> (f64, f64, f64) {
     let (x, y, z) = at
     return (x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5)
+}
+
+// Whether `e` belongs in `collider_ids` (Boats, Shulkers, Happy Ghasts) and whether it enables the
+// `any_boats` fast-path (`HappyGhast` may become solid mid-tick; Boats and living Shulkers satisfy
+// `hard_box`, CAL-1482).
+fn collider_flags(e: Entity) -> (bool, bool) {
+    let ghast = match e {
+        Entity.Mob(m) => m.species == HAPPY_GHAST,
+        _ => false,
+    }
+    let shulker_or_boat = match e {
+        Entity.Mob(m) => m.species == SHULKER,
+        Entity.Boat(_) => true,
+        _ => false,
+    }
+    return (ghast or shulker_or_boat, ghast or hard_box(e))
 }
 
 // Whether `e` is collided with as a block is, `canBeCollidedWith`: a boat, or a living shulker
