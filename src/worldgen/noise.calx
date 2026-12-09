@@ -704,25 +704,172 @@ impl Lattice {
             nruns += 1
             r_iy = end
         }
+        var x_fx: [i32; 8] = [0; 8]
         var x_rx: [f32; 8] = [0.0f32; 8]
         var x_ax: [f32; 8] = [0.0f32; 8]
         var x_p0: [i32; 8] = [0; 8]
         var x_p1: [i32; 8] = [0; 8]
         for ix in 0..nx {
             let bx_f = f64(v.block_x(i32.wrap(ix)))
-            let x = wrap(if point_scale { (bx_f * xz_scale) * freq } else { bx_f * xz_eff }) + self.x
+            let ox = if point_scale { (bx_f * xz_scale) * freq } else { bx_f * xz_eff }
+            let x = (if ox >= -HALF_ROUND_OFF and ox < HALF_ROUND_OFF { ox } else { wrap(ox) }) + self.x
             let fx = floor(x)
             let rx = f32.nearest(x - f64(fx))
+            x_fx[ix] = fx
             x_rx[ix] = rx
             x_ax[ix] = smoothstep(rx)
             x_p0[ix] = self.permute(fx)
             x_p1[ix] = self.permute(fx + 1)
         }
+        var index: usize = 0
+        // Ultra-fast single-Y-cell path (`nruns == 1`): skips the 64-float `d00..d11` table and
+        // `xy00_s` array, and reuses the 8 gradient corners across consecutive identical `(fx, fz)`.
+        if nruns == 1usize and ny > 0usize {
+            let fy = cells[0]
+            var xy00_1: [i32; 8] = [0; 8]
+            var xy01_1: [i32; 8] = [0; 8]
+            var xy10_1: [i32; 8] = [0; 8]
+            var xy11_1: [i32; 8] = [0; 8]
+            for ix in 0..nx {
+                if ix > 0usize and x_fx[ix] == x_fx[ix - 1usize] {
+                    xy00_1[ix] = xy00_1[ix - 1usize]
+                    xy01_1[ix] = xy01_1[ix - 1usize]
+                    xy10_1[ix] = xy10_1[ix - 1usize]
+                    xy11_1[ix] = xy11_1[ix - 1usize]
+                } else {
+                    let x0 = x_p0[ix]
+                    let x1 = x_p1[ix]
+                    xy00_1[ix] = self.permute(x0 + fy)
+                    xy01_1[ix] = self.permute(x0 + fy + 1)
+                    xy10_1[ix] = self.permute(x1 + fy)
+                    xy11_1[ix] = self.permute(x1 + fy + 1)
+                }
+            }
+            unsafe {
+                let bp_base = buffer.as_mut_ptr()
+                let mp_base = mask.as_ptr()
+                let fp = fractions.as_ptr()
+                let sp = steps.as_ptr()
+                var have_cell = false
+                var last_fx = 0
+                var last_fz = 0
+                var gx000 = 0.0f32; var gy000 = 0.0f32; var gz000 = 0.0f32
+                var gx100 = 0.0f32; var gy100 = 0.0f32; var gz100 = 0.0f32
+                var gx010 = 0.0f32; var gy010 = 0.0f32; var gz010 = 0.0f32
+                var gx110 = 0.0f32; var gy110 = 0.0f32; var gz110 = 0.0f32
+                var gx001 = 0.0f32; var gy001 = 0.0f32; var gz001 = 0.0f32
+                var gx101 = 0.0f32; var gy101 = 0.0f32; var gz101 = 0.0f32
+                var gx011 = 0.0f32; var gy011 = 0.0f32; var gz011 = 0.0f32
+                var gx111 = 0.0f32; var gy111 = 0.0f32; var gz111 = 0.0f32
+                for iz in 0..v.size_z {
+                    let bz_f = f64(v.block_z(iz))
+                    let oz = if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }
+                    let z = (if oz >= -HALF_ROUND_OFF and oz < HALF_ROUND_OFF { oz } else { wrap(oz) }) + self.z
+                    let fz = floor(z)
+                    let rz = f32.nearest(z - f64(fz))
+                    let rz1 = rz - 1.0f32
+                    let az = smoothstep(rz)
+                    for ix in 0..nx {
+                        if masked {
+                            var wanted = false
+                            for k in 0..ny {
+                                if mp_base.add(index + k).read() != 0u8 {
+                                    wanted = true
+                                    break
+                                }
+                            }
+                            if not wanted {
+                                index += ny
+                                continue
+                            }
+                        }
+                        let fx = x_fx[ix]
+                        if not have_cell or fx != last_fx or fz != last_fz {
+                            have_cell = true
+                            last_fx = fx
+                            last_fz = fz
+                            let g000 = self.grad(xy00_1[ix] + fz)
+                            let g100 = self.grad(xy10_1[ix] + fz)
+                            let g010 = self.grad(xy01_1[ix] + fz)
+                            let g110 = self.grad(xy11_1[ix] + fz)
+                            let g001 = self.grad(xy00_1[ix] + fz + 1)
+                            let g101 = self.grad(xy10_1[ix] + fz + 1)
+                            let g011 = self.grad(xy01_1[ix] + fz + 1)
+                            let g111 = self.grad(xy11_1[ix] + fz + 1)
+                            gx000 = GRAD_X[g000]; gy000 = GRAD_Y[g000]; gz000 = GRAD_Z[g000]
+                            gx100 = GRAD_X[g100]; gy100 = GRAD_Y[g100]; gz100 = GRAD_Z[g100]
+                            gx010 = GRAD_X[g010]; gy010 = GRAD_Y[g010]; gz010 = GRAD_Z[g010]
+                            gx110 = GRAD_X[g110]; gy110 = GRAD_Y[g110]; gz110 = GRAD_Z[g110]
+                            gx001 = GRAD_X[g001]; gy001 = GRAD_Y[g001]; gz001 = GRAD_Z[g001]
+                            gx101 = GRAD_X[g101]; gy101 = GRAD_Y[g101]; gz101 = GRAD_Z[g101]
+                            gx011 = GRAD_X[g011]; gy011 = GRAD_Y[g011]; gz011 = GRAD_Z[g011]
+                            gx111 = GRAD_X[g111]; gy111 = GRAD_Y[g111]; gz111 = GRAD_Z[g111]
+                        }
+                        let rx = x_rx[ix]
+                        let rx1 = rx - 1.0f32
+                        let ax = x_ax[ix]
+                        let d000 = gx000 * rx + gz000 * rz
+                        let d100 = gx100 * rx1 + gz100 * rz
+                        let d010 = gx010 * rx + gz010 * rz
+                        let d110 = gx110 * rx1 + gz110 * rz
+                        let d001 = gx001 * rx + gz001 * rz1
+                        let d101 = gx101 * rx1 + gz101 * rz1
+                        let d011 = gx011 * rx + gz011 * rz1
+                        let d111 = gx111 * rx1 + gz111 * rz1
+                        let bp = bp_base.add(index)
+                        var k: usize = 0
+                        while k + 8usize <= ny {
+                            for j in 0..8usize {
+                                let idx = k + j
+                                let ry = fp.add(idx).read()
+                                let ry1 = ry - 1.0f32
+                                let value = lerp3(
+                                    ax, sp.add(idx).read(), az,
+                                    d000 + gy000 * ry, d100 + gy100 * ry, d010 + gy010 * ry1, d110 + gy110 * ry1,
+                                    d001 + gy001 * ry, d101 + gy101 * ry, d011 + gy011 * ry1, d111 + gy111 * ry1,
+                                )
+                                let q = bp.add(idx)
+                                q.write(q.read() + amplitude * value)
+                            }
+                            k += 8usize
+                        }
+                        while k + 4usize <= ny {
+                            for j in 0..4usize {
+                                let idx = k + j
+                                let ry = fp.add(idx).read()
+                                let ry1 = ry - 1.0f32
+                                let value = lerp3(
+                                    ax, sp.add(idx).read(), az,
+                                    d000 + gy000 * ry, d100 + gy100 * ry, d010 + gy010 * ry1, d110 + gy110 * ry1,
+                                    d001 + gy001 * ry, d101 + gy101 * ry, d011 + gy011 * ry1, d111 + gy111 * ry1,
+                                )
+                                let q = bp.add(idx)
+                                q.write(q.read() + amplitude * value)
+                            }
+                            k += 4usize
+                        }
+                        while k < ny {
+                            let ry = fp.add(k).read()
+                            let ry1 = ry - 1.0f32
+                            let value = lerp3(
+                                ax, sp.add(k).read(), az,
+                                d000 + gy000 * ry, d100 + gy100 * ry, d010 + gy010 * ry1, d110 + gy110 * ry1,
+                                d001 + gy001 * ry, d101 + gy101 * ry, d011 + gy011 * ry1, d111 + gy111 * ry1,
+                            )
+                            let q = bp.add(k)
+                            q.write(q.read() + amplitude * value)
+                            k += 1usize
+                        }
+                        index += ny
+                    }
+                }
+            }
+            return
+        }
         var d00: [f32; 16] = [0.0f32; 16]
         var d10: [f32; 16] = [0.0f32; 16]
         var d01: [f32; 16] = [0.0f32; 16]
         var d11: [f32; 16] = [0.0f32; 16]
-        var index: usize = 0
         // Ultra-compact path for low-frequency octaves (`nruns <= 4`): 128-byte XY table vs 2 KiB.
         if nruns <= 4 and not (nruns == ny or (not masked and nruns * 4 >= ny and ny >= 8)) {
             var xy00_s: [u8; 32] = [0u8; 32]
