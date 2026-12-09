@@ -22,7 +22,7 @@ import world.beacon.{loaded_beacon}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
 import world.vault.{loaded_vault}
 import world.blocks.{STATE_COUNT}
-import world.chunk.{AIR_STATE, Chunk}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
 import world.pos.{ChunkPos}
 import world.states.{StateCodec}
 
@@ -1373,6 +1373,170 @@ impl ChunkData {
         self.block_ticks = List<SavedTick>()
         self.fluid_ticks = List<SavedTick>()
         return rest
+    }
+
+    /// Fast zero-unpack proto parser for valid this-version full chunks (`proto_of`):
+    /// skips `biomes`, heightmaps, ticks, entities, and skips `PalettedContainer.unpack` +
+    /// `BitStorage.values` + `Section.from` for every section whose palette has no POI blocks.
+    /// Returns `none` on any unexpected/old/relocated/corrupt field so the caller falls back
+    /// to full `ChunkData.parse` with identical logging.
+    pub fn parse_proto_fast(format: ChunkFormat, table: BlockStates, min_section: i32, sections: i32, expected: ChunkPos, root: JavaHashMap<String, Tag>) -> (Tag, Chunk, List<bool>)? {
+        if not root.contains("Status") or not is_string(root["Status"]) {
+            return none
+        }
+        if root.contains("UpgradeData") or root.contains("blending_data") {
+            return none
+        }
+        if int_or(root, "xPos", 0) != expected.x or int_or(root, "zPos", 0) != expected.z {
+            return none
+        }
+        let status = match format.statuses.decode(root["Status"]) {
+            ok(s) => s,
+            err(_) => return none,
+        }
+        if not format.is_full(status) {
+            return none
+        }
+        let structures = if root.contains("structures") {
+            match root["structures"] {
+                Tag.Compound(_) => root["structures"].copy(),
+                _ => return none,
+            }
+        } else {
+            Tag.Compound(JavaHashMap<String, Tag>())
+        }
+        if not root.contains("sections") {
+            return none
+        }
+        let count = usize.wrap(sections)
+        var listed: List<bool> = [false; count]
+        var placed = List<Section?>()
+        for _ in 0..count {
+            placed.push(none)
+        }
+        let empty_sec = Section.new(table, format.plains)
+        let b_strat = format.biome_strategy()
+        match root["sections"] {
+            Tag.List(sec_items) => {
+                for item in sec_items {
+                    let Tag.Compound(sec_map) = item else return none
+                    if sec_map.contains("BlockLight") {
+                        match sec_map["BlockLight"] {
+                            Tag.ByteArray(b) => {
+                                if b.len() != 2048 {
+                                    return none
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if sec_map.contains("SkyLight") {
+                        match sec_map["SkyLight"] {
+                            Tag.ByteArray(b) => {
+                                if b.len() != 2048 {
+                                    return none
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    let sy = i32(byte_or(sec_map, "Y", 0))
+                    let i = sy - min_section
+                    if i < 0 or usize.wrap(i) >= count {
+                        continue
+                    }
+                    let iu = usize.wrap(i)
+                    listed[iu] = true
+                    if placed[iu] != none {
+                        continue
+                    }
+                    if sec_map.contains("biomes") {
+                        match sec_map["biomes"] {
+                            Tag.Compound(bm) => {
+                                if not bm.contains("palette") {
+                                    return none
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if not sec_map.contains("block_states") {
+                        placed[iu] = some(empty_sec.copy())
+                        continue
+                    }
+                    match sec_map["block_states"] {
+                        Tag.Compound(bs_map) => {
+                            if not bs_map.contains("palette") {
+                                return none
+                            }
+                            var pal_len: usize = 0
+                            var has_poi = false
+                            match bs_map["palette"] {
+                                Tag.List(pal_items) => {
+                                    pal_len = pal_items.len()
+                                    if pal_len == 0usize {
+                                        return none
+                                    }
+                                    has_poi = pal_len > 256usize
+                                    if not has_poi {
+                                        for pe in pal_items {
+                                            match format.states.decode(pe) {
+                                                ok(st) => {
+                                                    if table.is_poi(st) {
+                                                        has_poi = true
+                                                        break
+                                                    }
+                                                },
+                                                err(_) => return none,
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => return none,
+                            }
+                            if not has_poi {
+                                if pal_len > 1usize {
+                                    let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
+                                    let per_long = usize.wrap(64 / bits)
+                                    let expected_longs = (4096usize + per_long - 1usize) / per_long
+                                    if not bs_map.contains("data") {
+                                        return none
+                                    }
+                                    match bs_map["data"] {
+                                        Tag.LongArray(ls) => {
+                                            if ls.len() != expected_longs {
+                                                return none
+                                            }
+                                        },
+                                        _ => return none,
+                                    }
+                                }
+                                placed[iu] = some(empty_sec.copy())
+                            } else {
+                                var ignored_lines = List<Entry>()
+                                var broken: ChunkError? = none
+                                let blocks = match read_container(format, true, bs_map.copy(), expected, sy, mut ignored_lines, mut broken) {
+                                    ok(c) => c,
+                                    err(_) => return none,
+                                }
+                                if broken != none or not ignored_lines.is_empty() {
+                                    return none
+                                }
+                                placed[iu] = some(Section.from(table, blocks, PalettedContainer.new(format.plains, b_strat)))
+                            }
+                        },
+                        _ => placed[iu] = some(empty_sec.copy()),
+                    }
+                }
+            },
+            _ => return none,
+        }
+        var out_secs = List<Section>()
+        out_secs.reserve(count)
+        for i in 0..count {
+            out_secs.push(placed[i].take() ?? empty_sec.copy())
+        }
+        return some((structures, Chunk.of(min_section * 16, out_secs), listed))
     }
 
     /// The chunk `root` holds, as vanilla's `parse` reads it for a world of `sections` sections
