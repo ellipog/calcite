@@ -319,9 +319,18 @@ pub interface Making {
         return false
     }
     /// `stopRiding` of `rider` off the mount `vehicle` it boarded earlier in the same finalizing,
-    /// as a baby husk dismounts its chicken jockey before boarding a camel husk (CAL-1419).
-    fn dismount_made(mut self, rider: i32, vehicle: i32) {
+    /// as a baby husk or zombie horse's rider dismounts its chicken jockey before boarding its
+    /// mount (CAL-1419, CAL-1468). Returns `vehicle`'s position if known.
+    fn dismount_made(mut self, rider: i32, vehicle: i32) -> (f64, f64, f64)? {
         _ = rider + vehicle
+        return none
+    }
+    /// `level.gameEvent(source, event, pos)` emitted synchronously during `finalizeSpawn`
+    /// (`GameEvent.ENTITY_MOUNT` / `GameEvent.ENTITY_DISMOUNT`, CAL-1468).
+    fn post_game_event(mut self, event: String, x: f64, y: f64, z: f64, source: EventSource) {
+        _ = event
+        _ = x + y + z
+        _ = source
     }
 }
 
@@ -1987,6 +1996,8 @@ pub struct Mob {
     /// that eats chorus fruit may teleport (CAL-487), or any mob a consumed item or a totem
     /// teleports (CAL-495), as its level says before it ticks, none for no top.
     pub logical_top: i32? = none
+    /// Its level's top block Y (`getMaxY`), above which `setBlockAndUpdate` fails (CAL-1468).
+    pub max_y: i32 = 319
     // Whether a stop of its sleep is to get it up as its brain's tick goes on (CAL-160).
     wake_due: bool = false
     // The random `InsideBrownianWalk` shuffles the blocks around it with, which vanilla's draws
@@ -8350,14 +8361,18 @@ impl Mob {
         var mount = maker.make_kind(CAMEL_HUSK, x, y, z, self.spawn_biome) else return
         _ = mount.finalize_spawn(none, o, mut maker, mut r)
         // `this.startRiding(camelHusk, true, true)` calls `stopRiding()` on any chicken jockey
-        // already mounted in `Zombie.finalizeSpawn` before boarding the camel husk (CAL-1419).
+        // already mounted in `Zombie.finalizeSpawn` before boarding the camel husk (CAL-1419) and
+        // emits `ENTITY_DISMOUNT` / `ENTITY_MOUNT` (CAL-1468).
+        let by = EventSource { id: self.living.body.id, uuid: some(self.living.body.uuid), living: true }
         if let old = self.living.body.vehicle {
-            maker.dismount_made(self.living.body.id, old)
+            let at = maker.dismount_made(self.living.body.id, old) ?? (x, y, z)
             self.living.body.vehicle = none
             self.living.body.riding_with.clear()
             self.living.body.boarding_cooldown = 60
+            maker.post_game_event(String("minecraft:entity_dismount"), at.0, at.1, at.2, by)
         }
         board(mut self, mut mount)
+        maker.post_game_event(String("minecraft:entity_mount"), mount.living.body.x, mount.living.body.y, mount.living.body.z, by)
         // Added with the husk alone riding it, `addFreshEntity`, before the parched boards it, so
         // its pairing then sends that (CAL-1296).
         mount.living.body.paired_riders = some(mount.living.body.passengers.copy())
@@ -8384,6 +8399,16 @@ impl Mob {
         maker.snapped(mut zombie)
         _ = zombie.finalize_spawn(none, o, mut maker, mut r)
         zombie.living.equipment[0] = some(stack_of(String("minecraft:iron_spear")))
+        // `zombie.startRiding(this, false, false)` calls `stopRiding()` on any baby chicken jockey
+        // already mounted in `Zombie.finalizeSpawn` before boarding the zombie horse (CAL-1468).
+        if let old = zombie.living.body.vehicle {
+            let at = maker.dismount_made(zombie.living.body.id, old) ?? (zombie.living.body.x, zombie.living.body.y, zombie.living.body.z)
+            zombie.living.body.vehicle = none
+            zombie.living.body.riding_with.clear()
+            zombie.living.body.boarding_cooldown = 60
+            let by = EventSource { id: zombie.living.body.id, uuid: some(zombie.living.body.uuid), living: true }
+            maker.post_game_event(String("minecraft:entity_dismount"), at.0, at.1, at.2, by)
+        }
         board(mut zombie, mut self)
         maker.add_passenger(zombie)
     }
@@ -10354,7 +10379,7 @@ impl Mob {
             }
             self.update_anger(players, true)
         } else if self.species == COPPER_GOLEM {
-            self.copper_weathering(f, blocks, mut sounds)
+            self.copper_weathering(f, blocks, min_y, mut sounds)
         } else if self.species == ARMADILLO {
             // `Armadillo.tick`'s, after the rest: scared, its head kept to its body,
             // `clampHeadRotationToBody`; and its ticks in its state counted (CAL-160).
@@ -11504,7 +11529,7 @@ impl Mob {
     // else, at or past it and not oxidized, weathered one more, and the next as far again past
     // the last, or 0 where it's oxidized now; and, oxidized as it was, a statue where it stands in
     // air and a draw's no more than 0.0058, `canTurnToStatue`, `turn_to_statue`.
-    fn copper_weathering<B: CollisionBlocks>(mut self, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
+    fn copper_weathering<B: CollisionBlocks>(mut self, f: Facts, blocks: B, min_y: i32, sounds: mut List<EntitySound>) {
         if self.next_weather_age == -2 {
             return
         }
@@ -11528,7 +11553,7 @@ impl Mob {
                 let (x, y, z) = self.block_position()
                 if f.is_air(state_at(blocks, x, y, z)) and random.next_float() <= 0.0058f32 {
                     self.level_random = some(random)
-                    self.turn_to_statue(mut sounds)
+                    self.turn_to_statue(min_y, mut sounds)
                     return
                 }
             }
@@ -11538,10 +11563,10 @@ impl Mob {
 
     // `CopperGolem.turnToStatue` (CAL-427): an oxidized statue at its block, in a pose drawn from
     // its own random, facing the way it's turned, `Direction.fromYRot`, its custom name kept,
-    // `Statue`; what it'd always drop dropped where it is, `dropPreservedEquipment`; it gone,
-    // `discard`; `become_statue` heard; and its leash dropped, or let go where its level doesn't
-    // drop what entities do.
-    fn turn_to_statue(mut self, sounds: mut List<EntitySound>) {
+    // `Statue`; only when `setBlockAndUpdate` succeeds in build bounds (`CopperGolem.java:301`,
+    // CAL-1468) does it drop preserved equipment, discard itself, play `become_statue`, and
+    // drop/remove its leash.
+    fn turn_to_statue(mut self, min_y: i32, sounds: mut List<EntitySound>) {
         let poses: List<str> = ["standing", "sitting", "running", "star"]
         let pose = String(poses[usize.wrap(self.living.body.random.next_int_below(4))])
         let ways: List<str> = ["south", "west", "north", "east"]
@@ -11549,6 +11574,10 @@ impl Mob {
         let facing = String(ways[usize.wrap(way)])
         let name = if self.living.body.extras.contains("CustomName") { some(self.living.body.extras["CustomName"].copy()) } else { none }
         let at = self.block_position()
+        let (x, y, z) = at
+        if y < min_y or y > self.max_y or x < -30_000_000 or x >= 30_000_000 or z < -30_000_000 or z >= 30_000_000 {
+            return
+        }
         self.living.show(Shown.Statue((at, pose, facing, name)), sounds.len())
         for held in self.preserved_drops() {
             // Each slot's emptied first, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP`, then
@@ -29581,7 +29610,7 @@ impl Mob {
         }
         if kind == FOX_ITEMS {
             if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-                if self.living.equipment[0] != none or self.target_in(players) != none or self.living.hurt_by_mob != none or not self.fox_can_move() {
+                if self.living.equipment[0] != none or self.target_in(players) != none or self.living.has_hurt_by_mob() or not self.fox_can_move() {
                     return false
                 }
                 if self.living.body.random.next_int_below(reduced_tick_delay(10)) != 0 {
@@ -29597,7 +29626,7 @@ impl Mob {
         }
         // `PerchAndSearchGoal`.
         if call == GOAL_CAN_USE {
-            return self.living.hurt_by_mob == none and self.living.body.random.next_float() < 0.02f32 and not self.fox_flag(FOX_SLEEPING) and self.target_in(players) == none and self.navigation.is_done() and not self.fox_alertable(players) and not self.fox_flag(FOX_POUNCING) and not self.fox_flag(FOX_CROUCHING)
+            return not self.living.has_hurt_by_mob() and self.living.body.random.next_float() < 0.02f32 and not self.fox_flag(FOX_SLEEPING) and self.target_in(players) == none and self.navigation.is_done() and not self.fox_alertable(players) and not self.fox_flag(FOX_POUNCING) and not self.fox_flag(FOX_CROUCHING)
         }
         if call == GOAL_CONTINUE {
             return self.fox.perch_left > 0
@@ -36321,7 +36350,7 @@ impl Mob {
         // `AbstractHorse.isFood`, `#horse_food`, and `Llama.isFood`, `#llama_food`, as an
         // animal's use reads them where the horse's own feeding passes it on, ridden or a baby
         // while the player holds a golden dandelion (CAL-1204).
-        if s == HORSE or s == DONKEY or s == MULE {
+        if s == HORSE or s == DONKEY or s == MULE or s == SKELETON_HORSE {
             return TEMPT_HORSE_FOOD
         }
         if llama_kind(s) {
@@ -38423,7 +38452,7 @@ impl Mob {
             // otherwise `Squid.hurtServer` returns `false` even when `super.hurtServer` hurt it
             // (CAL-1462).
             var h = self.hurt_as_living(lf, types, d, amount, now, ward, blocks, mut sounds, mut missing)
-            if h.hurt and self.living.hurt_by_mob != none {
+            if h.hurt and self.living.has_hurt_by_mob() {
                 if h.dies and self.living.hurt_by_player_memory > 0 and self.experience_drops() and self.mob_drops and not d.converts and not self.xp_consumed {
                     // Its death in `super.hurtServer` draws the experience it gives from its
                     // random, `getBaseExperienceReward`, before its ink does (CAL-530).

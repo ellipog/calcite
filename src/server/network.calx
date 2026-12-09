@@ -1904,6 +1904,10 @@ struct MobMaking {
     // finalized with that chicken, for the level to seat it in as it's added (D709).
     chickens: List<FreeChicken> = List<FreeChicken>()
     boarded: List<(i32, i32)> = List<(i32, i32)>()
+    boarded_pos: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
+    // Game events emitted synchronously during `finalizeSpawn` (`ENTITY_MOUNT` /
+    // `ENTITY_DISMOUNT`, CAL-1468).
+    events: List<(String, (f64, f64, f64), EventSource)> = List<(String, (f64, f64, f64), EventSource)>()
     // The level's dimension, which a mob's in as it's made, as a piglin brute's home is (CAL-200).
     dimension: String = String()
     // The moon's brightness in the level, `getMoonBrightness`, which a mob made with no more
@@ -2085,18 +2089,22 @@ impl Making for MobMaking {
         }
         let f = first else return false
         let vehicle = self.chickens[f].id
+        let pos = self.chickens[f].pos
         _ = self.chickens.remove(f)
         let id = rider.living.body.id
         rider.living.data.set(POSE_ID, Value.Number(STANDING))
         rider.living.body.vehicle = some(vehicle)
         rider.living.body.riding_with = [id]
         self.boarded.push((id, vehicle))
+        self.boarded_pos.push((vehicle, pos))
         return true
     }
 
-    fn dismount_made(mut self, rider: i32, vehicle: i32) {
+    fn dismount_made(mut self, rider: i32, vehicle: i32) -> (f64, f64, f64)? {
+        var at: (f64, f64, f64)? = none
         for i in 0..self.made.len() {
             if self.made[i].living.body.id == vehicle {
+                at = some((self.made[i].living.body.x, self.made[i].living.body.y, self.made[i].living.body.z))
                 var kept = List<i32>()
                 for p in self.made[i].living.body.passengers {
                     if p != rider {
@@ -2110,8 +2118,19 @@ impl Making for MobMaking {
             let (r, v) = self.boarded[i]
             if r == rider and v == vehicle {
                 self.boarded[i] = (-1, v)
+                for (bv, bp) in self.boarded_pos {
+                    if bv == v {
+                        at = some(bp)
+                        break
+                    }
+                }
             }
         }
+        return at
+    }
+
+    fn post_game_event(mut self, event: String, x: f64, y: f64, z: f64, source: EventSource) {
+        self.events.push((event.copy(), (x, y, z), source))
     }
 }
 
@@ -9690,6 +9709,7 @@ impl Network {
         for id in gone {
             es = self.gone_now(es, d, id)
         }
+        self.refresh_entity_place_from(d, es.list)
         self.put_entities(d, es)
     }
 
@@ -13242,15 +13262,27 @@ impl Network {
     // The chickens in the level `d` that the baby zombies `maker` finalized rode taking them, as
     // `startRiding` has them before they're added (D709).
     fn seat_boarded(mut self, d: usize, maker: mut MobMaking) {
-        if maker.boarded.is_empty() {
-            return
+        if not maker.boarded.is_empty() {
+            var es = self.take_entities(d)
+            for (rider, vehicle) in maker.boarded {
+                es.list.seat_made(rider, vehicle)
+            }
+            self.put_entities(d, es)
+            maker.boarded.clear()
+            maker.boarded_pos.clear()
         }
-        var es = self.take_entities(d)
-        for (rider, vehicle) in maker.boarded {
-            es.list.seat_made(rider, vehicle)
+        if not maker.events.is_empty() {
+            let posted = maker.events.copy()
+            maker.events.clear()
+            if let f = self.block_facts(d) {
+                for (event, (ex, ey, ez), by) in posted {
+                    match post(f, mut self.levels[d], event.copy(), ex, ey, ez, by, none) {
+                        ok => {},
+                        err(thrown) => self.levels[d].unimplemented(thrown.message),
+                    }
+                }
+            }
         }
-        self.put_entities(d, es)
-        maker.boarded.clear()
     }
 
     // Whether the farm animals' facts are made, from the world's registries the first time
@@ -13439,6 +13471,16 @@ impl Network {
         }
         if let found = outputs {
             self.levels[d].place.cart_outputs = found
+        }
+    }
+
+    // Refreshes `sitting_cats`, `carts`, and `cart_outputs` in `self.levels[d].place` from a live
+    // `Entities` list (used both when entities are in place and when lent out, CAL-1468).
+    fn refresh_entity_place_from(mut self, d: usize, list: Entities) {
+        self.levels[d].place.sitting_cats = list.sitting_cats()
+        self.levels[d].place.carts = list.cart_boxes()
+        if let shared = self.levels[d].shared_env() {
+            self.levels[d].place.cart_outputs = list.cart_outputs(shared.value.facts)
         }
     }
 
@@ -17315,10 +17357,13 @@ impl Network {
             }
         }
         let by = found else return
+        self.refresh_entity_place(d)
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].press_by_arrow(x, y, z, by)
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
+        self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
     }
 
@@ -17333,10 +17378,13 @@ impl Network {
         let mover: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
         let players = self.plate_players(d, at, mover)
         let (all, living) = counted
+        self.refresh_entity_place(d)
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), event_source_of(con))
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
+        self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
     }
 
@@ -17347,10 +17395,13 @@ impl Network {
             return
         }
         let (x, y, z) = at
+        self.refresh_entity_place(d)
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].trip(x, y, z)
         self.maps_release(d, lent_maps)
+        self.give_carts_loot(d)
+        self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
     }
 
@@ -17379,11 +17430,13 @@ impl Network {
                 }
             }
         }
+        self.refresh_entity_place(d)
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].rail_by(x, y, z, carts, output)
         self.maps_release(d, lent_maps)
         self.give_carts_loot(d)
+        self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
     }
 
@@ -21524,6 +21577,7 @@ impl Network {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
+        self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         for p in o.parts {
             let state = self.block_at(d, f, p.x, p.y, p.z) ?? f.ids.air_state
@@ -24349,13 +24403,56 @@ impl Network {
             for slot in 0..self.connections.len() {
                 let c = self.connections[slot] else continue
                 let p = c.profile else continue
-                if p.id.most == who.0 and p.id.least == who.1 and c.player.dim != d and in_world(c) {
+                if p.id.most == who.0 and p.id.least == who.1 and c.player.dim != d and in_world(c) and not c.player.removed {
                     out.push((who, c.player.entity_data.float(HEALTH) > 0.0f32))
                     break
                 }
             }
         }
         return out
+    }
+
+    // Whether `who` resolves to a non-removed living entity (player, mob, or armor stand) in any
+    // loaded dimension (`EntityReference.getLivingEntity`, CAL-1468). `list` is the lent entities
+    // of dimension `d`, `(own_uuid, own_removed)` is a mob lent out of `list`, and `con_uuid` is
+    // an online non-removed player lent out of `self.connections`.
+    fn living_uuid_live(self, d: usize, list: Entities, who: (i64, i64), own_uuid: (i64, i64), own_removed: bool, con_uuid: (i64, i64)?) -> bool {
+        if who == own_uuid {
+            return not own_removed
+        }
+        if con_uuid == some(who) {
+            return true
+        }
+        if list.living_alive(who) != none {
+            return true
+        }
+        for o in 0..self.entities.len() {
+            if o == d {
+                continue
+            }
+            if let other = self.entities[o] {
+                if other.list.living_alive(who) != none {
+                    return true
+                }
+            }
+        }
+        return self.player_uuid_online(who, con_uuid)
+    }
+
+    // Whether `who` resolves to an online (non-removed) player in any dimension
+    // (`EntityReference.getPlayer`, CAL-1468).
+    fn player_uuid_online(self, who: (i64, i64), con_uuid: (i64, i64)?) -> bool {
+        if con_uuid == some(who) {
+            return true
+        }
+        for slot in 0..self.connections.len() {
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            if p.id.most == who.0 and p.id.least == who.1 and in_world(c) and not c.player.removed {
+                return true
+            }
+        }
+        return false
     }
 
     // Starts the tick of the level `d`'s items (CAL-148).
@@ -24394,6 +24491,14 @@ impl Network {
         }
         es.list.read_teams(if self.world.scoreboard.team_of.is_empty() { List<((i64, i64), i32)>() } else { self.world.scoreboard.uuid_teams() }, rules, here)
         es.list.elsewhere = self.hurters_elsewhere(d, es.list.hurters_missing())
+        es.list.online_players.clear()
+        for slot in 0..self.connections.len() {
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            if in_world(c) and not c.player.removed {
+                es.list.online_players.push((p.id.most, p.id.least))
+            }
+        }
         es.list.peaceful = self.world.settings.difficulty == Difficulty.Peaceful
         es.list.cramming = self.world.cramming
         es.list.mob_drops = self.world.mob_drops
@@ -27018,12 +27123,22 @@ impl Network {
         // press it (D701).
         let (x, y, z) = at
         let players = self.plate_players(d, at, none)
+        self.refresh_entity_place_from(d, es.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), by)
         self.maps_release(d, lent_maps)
+        var out = es
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            out.list.cart_unpacked(cart, slots)
+        }
+        if self.levels[d].has_drops() {
+            self.put_entities(d, out)
+            self.make_drops(d)
+            out = self.take_entities(d)
+        }
         self.send_level_events(d)
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.Tripwire`, in a function of its own, so its locals aren't in a debug
@@ -27031,12 +27146,22 @@ impl Network {
     fn shown_tripwire(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32)) -> LevelEntities {
         let (x, y, z) = shown
         // Tripwire gone through, pressed by what went in (D702).
+        self.refresh_entity_place_from(d, es.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].trip(x, y, z)
         self.maps_release(d, lent_maps)
+        var out = es
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            out.list.cart_unpacked(cart, slots)
+        }
+        if self.levels[d].has_drops() {
+            self.put_entities(d, out)
+            self.make_drops(d)
+            out = self.take_entities(d)
+        }
         self.send_level_events(d)
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.Dripleaf`, in a function of its own, so its locals aren't in a debug
@@ -27057,6 +27182,7 @@ impl Network {
     fn shown_rail(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), bool)) -> LevelEntities {
         let ((x, y, z), carts) = shown
         // A detector rail gone into, pressed by the minecarts on it then (D704, CAL-315).
+        self.refresh_entity_place_from(d, es.list)
         self.send_level_events(d)
         // What a comparator reads of it, by the minecarts on it now (CAL-386).
         var output = List<CartOutput>()
@@ -27071,6 +27197,11 @@ impl Network {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
         }
+        if self.levels[d].has_drops() {
+            self.put_entities(d, all)
+            self.make_drops(d)
+            all = self.take_entities(d)
+        }
         self.send_level_events(d)
         return all
     }
@@ -27079,16 +27210,26 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_pressed(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32)) -> LevelEntities {
         let (x, y, z) = shown
+        var out = es
         if let bounds = self.levels[d].button_arrow_bounds(x, y, z) {
-            if let by = es.list.first_arrow_in(bounds) {
+            if let by = out.list.first_arrow_in(bounds) {
+                self.refresh_entity_place_from(d, out.list)
                 self.send_level_events(d)
                 let lent_maps = self.maps_acquire(d)
                 self.levels[d].press_by_arrow(x, y, z, by)
                 self.maps_release(d, lent_maps)
+                for (cart, slots) in self.levels[d].take_carts_unpacked() {
+                    out.list.cart_unpacked(cart, slots)
+                }
+                if self.levels[d].has_drops() {
+                    self.put_entities(d, out)
+                    self.make_drops(d)
+                    out = self.take_entities(d)
+                }
                 self.send_level_events(d)
             }
         }
-        return es
+        return out
     }
 
     // `show_one`'s `Shown.Hopper`, in a function of its own, so its locals aren't in a debug
@@ -27107,6 +27248,7 @@ impl Network {
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
+            self.refresh_entity_place_from(d, all.list)
         }
         self.put_entities(d, all)
         self.maps_release(d, lent_maps)
@@ -27142,6 +27284,7 @@ impl Network {
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
+            self.refresh_entity_place_from(d, all.list)
         }
         self.put_entities(d, all)
         self.maps_back(d)
@@ -27515,6 +27658,7 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_chest_items(mut self, es: own LevelEntities, d: usize, shown: ((i32, i32, i32), List<(i32, i32, i32)>, List<Tag?>)) -> LevelEntities {
         let (pos, parts, items) = shown
+        self.refresh_entity_place_from(d, es.list)
         self.send_level_events(d)
         self.golem_chest_items(d, pos, parts.copy(), items.copy())
         self.send_level_events(d)
@@ -37867,15 +38011,26 @@ impl Network {
         let block = f.block(s.state)
         let (x, y, z) = (s.x, s.y, s.z)
         if f.is_a(block, String("TargetBlock")) {
+            self.refresh_entity_place_from(d, all.list)
             let strength = self.target_struck(d, f, s)
-            if let by = self.shooter_of(d, all.list, s.owner) {
+            var out = all
+            for (cart, slots) in self.levels[d].take_carts_unpacked() {
+                out.list.cart_unpacked(cart, slots)
+            }
+            if self.levels[d].has_drops() {
+                self.put_entities(d, out)
+                self.make_drops(d)
+                self.send_level_events(d)
+                out = self.take_entities(d)
+            }
+            if let by = self.shooter_of(d, out.list, s.owner) {
                 if let slot = by.slot {
-                    self.put_entities(d, all)
+                    self.put_entities(d, out)
                     self.target_hit(slot, d, id, s, strength)
                     return self.take_entities(d)
                 }
             }
-            return all
+            return out
         }
         if f.is_a(block, String("BellBlock")) {
             // `BellBlock.onHit` from the side it's met on: `attemptToRing` by the player who owns
@@ -38499,11 +38654,25 @@ impl Network {
         let shown_before = mob.living.shown.len()
         // A creaking's heart asked as it's hurt, `Creaking.hurtServer` (CAL-951).
         self.protect_creaking(d, mut mob)
+        // Resolve live `EntityReference` checks for `hurt_by_mob`, `hurt_by_player`, and
+        // `tamed_by` before `Mob.hurt` (CAL-1468).
+        mob.living.hurt_by_mob_live = match mob.living.hurt_by_mob {
+            some(who) => self.living_uuid_live(d, all.list, who, mob.living.body.uuid, mob.living.body.removed, none),
+            none => false,
+        }
+        mob.living.hurt_by_player_live = match mob.living.hurt_by_player {
+            some(who) => self.player_uuid_online(who, none),
+            none => false,
+        }
+        var dmg = source
+        if let owner = dmg.tamed_by {
+            dmg.tamed_by_live = self.player_uuid_online(owner, none)
+        }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
-            some(p) => mob.hurt_part(lf, lf.damage, source, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
-            none => mob.hurt(lf, lf.damage, source, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
+            some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
+            none => mob.hurt(lf, lf.damage, dmg, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
         }
         self.give_back_mob_random(d, mut mob, lent_random)
         mob.trade_pays = false
@@ -51271,7 +51440,17 @@ impl Network {
             let x = mth_floor(due.x)
             let y = mth_floor(due.y - 1.0E-6)
             let z = mth_floor(due.z)
+            self.refresh_entity_place_from(d, all.list)
             self.levels[d].strike_rod(x, y, z)
+            for (cart, slots) in self.levels[d].take_carts_unpacked() {
+                all.list.cart_unpacked(cart, slots)
+            }
+            if self.levels[d].has_drops() {
+                self.put_entities(d, all)
+                self.make_drops(d)
+                self.send_level_events(d)
+                all = self.take_entities(d)
+            }
             self.levels[d].scrape_copper(x, y, z)
             if let shared = self.levels[d].shared_env() {
                 let by = if due.fell { EventSource { id: due.id, uuid: some(due.uuid) } } else { all.list.event_source(due.id) }
@@ -68167,6 +68346,21 @@ impl Network {
                     continue
                 }
             }
+            // Live `TamableAnimal.considersEntityAsAlly` fallback before `read_teams` refreshes
+            // `owner_here` (newly-dismounted parrots, newborn/just-tamed pets, dimension change,
+            // CAL-1468).
+            if let u = es.list.tame_owner_of(id) {
+                if mine.uuid == some(u) {
+                    continue
+                }
+                if let s = self.slot_of_uuid(d, u) {
+                    if let oc = self.connections[s] {
+                        if self.allied(con, oc) {
+                            continue
+                        }
+                    }
+                }
+            }
             if es.list.is_stand(id) {
                 var a = es.list.lend_stand(id) ?? panic("an armor stand a smash pushed went missing")
                 if not a.marker() {
@@ -70130,11 +70324,33 @@ impl Network {
         let shown_before = mob.living.shown.len()
         // A creaking's heart asked as it's hurt, `Creaking.hurtServer` (CAL-951).
         self.protect_creaking(d, mut mob)
+        // Resolve live `EntityReference` checks for `hurt_by_mob`, `hurt_by_player`, and
+        // `tamed_by` before `Mob.hurt` (CAL-1468).
+        let con_uuid: (i64, i64)? = if in_world(con) and not con.player.removed {
+            match con.profile {
+                some(p) => some((p.id.most, p.id.least)),
+                none => none,
+            }
+        } else {
+            none
+        }
+        mob.living.hurt_by_mob_live = match mob.living.hurt_by_mob {
+            some(who) => self.living_uuid_live(d, es.list, who, mob.living.body.uuid, mob.living.body.removed, con_uuid),
+            none => false,
+        }
+        mob.living.hurt_by_player_live = match mob.living.hurt_by_player {
+            some(who) => self.player_uuid_online(who, con_uuid),
+            none => false,
+        }
+        var dmg = source
+        if let owner = dmg.tamed_by {
+            dmg.tamed_by_live = self.player_uuid_online(owner, con_uuid)
+        }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
-            some(p) => mob.hurt_part(lf, lf.damage, source, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
-            none => mob.hurt(lf, lf.damage, source, amount, now, ward, self.levels[d], mut sounds, mut missing),
+            some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
+            none => mob.hurt(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
         }
         self.give_back_mob_random(d, mut mob, lent_random)
         let id = mob.living.body.id
