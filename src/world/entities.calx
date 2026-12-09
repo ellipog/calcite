@@ -312,6 +312,11 @@ pub struct Unseat {
     // Active effect IDs on a living vehicle at dismount time, so `ClientboundRemoveMobEffect`
     // still sends when the mount is removed before `player_off` runs (CAL-1477).
     pub effect_ids: List<i32> = List<i32>()
+    // Per-rider `removePassenger` sounds (e.g. `entity.happy_ghast.goggles_up` on the last rider)
+    // and Happy Ghast `ClientboundEntityPositionSync` packets produced by this player's dismount,
+    // so multi-rider dismounts interleave them per rider in Vanilla order (CAL-1481).
+    pub said: List<EntitySound> = List<EntitySound>()
+    pub synced: List<GhastSync> = List<GhastSync>()
 }
 
 /// A chicken a baby zombie being finalized may ride (D709), as `getEntitiesOfClass` finds it:
@@ -5232,7 +5237,10 @@ impl Entities {
 
     // Dismounts every passenger of a vehicle destroyed in its own tick (`Entity.setRemoved` ->
     // `getPassengers().forEach(Entity::stopRiding)` first-to-last), flushing riding players and
-    // mob `ENTITY_DISMOUNT` events at `heard` before `ClientboundRemoveEntities` (CAL-1463).
+    // mob `ENTITY_DISMOUNT` events at `heard` before `ClientboundRemoveEntities` (CAL-1463,
+    // CAL-1481). Each player's `Unseat` carries only its own `removePassenger` `said`/`synced`
+    // and is flushed via `Shown.PlayerOff(r)` so multi-player Happy Ghast dismounts interleave
+    // per rider in exact Vanilla order.
     fn dismount_removed_vehicle<B: CollisionBlocks>(mut self, id: i32, heard: usize, f: Facts, m: MovementStates, blocks: B) {
         let riders = self.passengers_of(id)
         if riders.is_empty() {
@@ -5241,8 +5249,11 @@ impl Entities {
         self.heard = heard
         for r in riders {
             if self.riding_player(r) != none {
+                let said_from = self.said.len()
+                let synced_from = self.synced.len()
                 self.leave(r, true)
-                self.shown.push(Shown.PlayersOff)
+                self.attach_unseat_effects(said_from, synced_from)
+                self.shown.push(Shown.PlayerOff(r))
                 self.shown_by.push(id)
                 self.shown_after.push(heard)
             } else {
@@ -5251,6 +5262,30 @@ impl Entities {
             }
         }
         self.seat_off(f, m, blocks)
+    }
+
+    // Moves the `said` and `synced` entries produced by the most recent player `leave` call onto
+    // that player's `Unseat` record, rebasing `GhastSync.heard_before` relative to `said_from`
+    // (CAL-1481).
+    fn attach_unseat_effects(mut self, said_from: usize, synced_from: usize) {
+        if self.players_off.is_empty() {
+            return
+        }
+        let last = self.players_off.len() - 1
+        if self.said.len() > said_from {
+            for k in said_from..self.said.len() {
+                self.players_off[last].said.push(self.said[k].copy())
+            }
+            self.said.truncate(said_from)
+        }
+        if self.synced.len() > synced_from {
+            for k in synced_from..self.synced.len() {
+                var s = self.synced[k]
+                s.heard_before = if s.heard_before >= said_from { s.heard_before - said_from } else { 0 }
+                self.players_off[last].synced.push(s)
+            }
+            self.synced.truncate(synced_from)
+        }
     }
 
     // `ejectPassengers` of `id`, as `eject` but each rider's `ENTITY_DISMOUNT` kept as it gets
@@ -6425,6 +6460,22 @@ impl Entities {
         return out
     }
 
+    /// The queued dismounts of the player `rider` from `vehicle`, leaving other riders' and
+    /// vehicles' dismounts queued (CAL-1481).
+    pub fn take_player_off_vehicle(mut self, vehicle: i32, rider: i32) -> List<Unseat> {
+        var out = List<Unseat>()
+        var kept = List<Unseat>()
+        for off in self.players_off {
+            if off.vehicle == vehicle and off.rider == rider {
+                out.push(off.copy())
+            } else {
+                kept.push(off.copy())
+            }
+        }
+        self.players_off = kept
+        return out
+    }
+
     /// The queued dismounts of the player `rider`, leaving other players' dismounts queued
     /// (CAL-1473).
     pub fn take_player_off(mut self, rider: i32) -> List<Unseat> {
@@ -6548,7 +6599,13 @@ impl Entities {
         let riders = self.passengers_of(id)
         if gone {
             for r in riders {
+                let player = self.riding_player(r) != none
+                let said_from = self.said.len()
+                let synced_from = self.synced.len()
                 self.leave(r, true)
+                if player {
+                    self.attach_unseat_effects(said_from, synced_from)
+                }
             }
             return
         }
@@ -10589,18 +10646,25 @@ impl Entities {
         c.ejected.clear()
         let blew = self.keeps_blast(id)
         // Broken in its move, it goes on with the rest of its tick all the same, its fluids and
-        // lava, which hurts what's removed as it would, heard again (CAL-386).
+        // lava, which hurts what's removed as it would, heard again (CAL-386), and its TNT
+        // `tick_end` explosions (`fuse == 0` or `horizontalCollision && speedSqr >= 0.01`,
+        // `MinecartTNT.tick`, CAL-1481).
+        let cart_uuid = c.body.uuid
+        let heard_before_end = sounds.len()
         var early_end_acted = List<Acted>()
         var early_end_after = List<usize>()
+        var early_end_blasts = List<Blast>()
         var early_end_bb = bb
         if removed {
             c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
             // Its splash's `SPLASH` kept as it's made (CAL-1126).
             early_end_acted = c.acted.copy()
             early_end_after = c.acted_after.copy()
+            early_end_blasts = c.blasts.copy()
             early_end_bb = c.body.bounding_box()
             c.acted.clear()
             c.acted_after.clear()
+            c.blasts.clear()
         }
         self.all[i] = some(Entity.Cart(c))
         // Those it threw off are where they get off in vanilla before it pushes, `dismountTo`,
@@ -10612,7 +10676,7 @@ impl Entities {
         }
         var act_pos = 0usize
         if ticked.eject and not ejected.is_empty() {
-            let (ea, esnd) = ejected_at ?? (c_acted.len(), sounds.len())
+            let (ea, esnd) = ejected_at ?? (c_acted.len(), heard_before_end)
             let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, ea)
             self.keep_acted_as(id, bb, true, pre, pre_after)
             act_pos = ea
@@ -10621,7 +10685,7 @@ impl Entities {
         }
         if removed {
             if not blew {
-                let (ra, rsnd) = removed_at ?? (c_acted.len(), sounds.len())
+                let (ra, rsnd) = removed_at ?? (c_acted.len(), heard_before_end)
                 let split = if ra < act_pos { act_pos } else { ra }
                 let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, split)
                 self.keep_acted_as(id, bb, true, pre, pre_after)
@@ -10635,6 +10699,13 @@ impl Entities {
             let (post, post_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
             self.keep_acted_as(id, bb, true, post, post_after)
             self.keep_acted_as(id, early_end_bb, true, early_end_acted, early_end_after)
+            for b in early_end_blasts {
+                var blast = b.copy()
+                blast.source_uuid = some(cart_uuid)
+                self.shown.push(Shown.Blew(blast))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+            }
             self.heard = sounds.len()
             return
         }
@@ -10659,6 +10730,7 @@ impl Entities {
         back.acted_after.clear()
         let end_blasts = back.blasts.copy()
         back.blasts.clear()
+        let back_uuid = back.body.uuid
         let end_key = section_key(back.body.x, back.body.y, back.body.z)
         let gone = back.body.removed
         let end_moved_away = back.body.moved_away
@@ -10684,7 +10756,9 @@ impl Entities {
         }
         self.keep_acted_as(id, bb2, true, end_acted, end_acted_after)
         for b in end_blasts {
-            self.shown.push(Shown.Blew(b.copy()))
+            var blast = b.copy()
+            blast.source_uuid = some(back_uuid)
+            self.shown.push(Shown.Blew(blast))
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
         }
@@ -10963,7 +11037,9 @@ impl Entities {
     // tick's sounds (CAL-315).
     fn keep_blasts(mut self, id: i32, c: mut Minecart, heard: usize) {
         for b in c.blasts {
-            self.shown.push(Shown.Blew(b.copy()))
+            var blast = b.copy()
+            blast.source_uuid = some(c.body.uuid)
+            self.shown.push(Shown.Blew(blast))
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }

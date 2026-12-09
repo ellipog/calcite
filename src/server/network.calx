@@ -23949,14 +23949,39 @@ impl Network {
         }
     }
 
-    // `ServerPlayer.removeVehicle` of a player off what they rode as `off` has it (CAL-179): with
-    // `ENTITY_DISMOUNT` where it was, made by them, unless they're removed (CAL-275); its effects
-    // gone for them, `ClientboundRemoveMobEffectPacket`, and what rides it now,
-    // `ClientboundSetPassengersPacket`.
+    // The single player `rider` who got off `vehicle` in level `d` (`Shown.PlayerOff`, CAL-1481).
+    fn player_got_off_vehicle(mut self, d: usize, vehicle: i32, rider: i32) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        var es = self.take_entities(d)
+        let offs = es.list.take_player_off_vehicle(vehicle, rider)
+        self.put_entities(d, es)
+        for off in offs {
+            let slot = self.slot_of_entity(off.rider) else continue
+            var con = self.connections[slot].take() else continue
+            self.player_off(d, mut con, off.copy())
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // `ServerPlayer.removeVehicle` of a player off what they rode as `off` has it (CAL-179):
+    // first any per-rider `removePassenger` sync/sound carried on `off` (`HappyGhast` position
+    // sync / `goggles_up`, CAL-1481); then `ENTITY_DISMOUNT` where it was, made by them, unless
+    // they're removed (CAL-275); its effects gone for them, `ClientboundRemoveMobEffectPacket`,
+    // and what rides it now, `ClientboundSetPassengersPacket`.
     fn player_vehicle_gone(mut self, d: usize, con: mut Connection, off: own Unseat) {
+        if not off.said.is_empty() or not off.synced.is_empty() {
+            let heard = not off.said.is_empty()
+            self.play_said_with(d, off.said.copy(), off.synced.copy(), mut con)
+            if heard {
+                self.send_level_events_with(d, mut con)
+            }
+        }
         con.player.vehicle = none
         if not con.player.removed {
             self.post_by_player_at(mut con, "minecraft:entity_dismount", (off.x, off.y, off.z))
+            self.send_level_events_with(d, mut con)
         }
         let es = self.take_entities(d)
         let effects = es.list.effects_on(off.vehicle)
@@ -25463,6 +25488,7 @@ impl Network {
                 // (CAL-179).
                 Shown.ThrewPlayer => attacked = true,
                 Shown.PlayersOff => attacked = true,
+                Shown.PlayerOff(_) => attacked = true,
                 // A glider a rocket boosted, whose motion the next to tick reads (CAL-214).
                 Shown.Boosted(_) => attacked = true,
                 // A parrot on a player's shoulder, which the next parrot to tick sees taken
@@ -26150,6 +26176,25 @@ impl Network {
                     }
                 }
                 self.players_got_off_vehicle(d, id)
+                return self.take_entities(d)
+            },
+            Shown.PlayerOff(rider) => {
+                // One player dismounted during `Entity.setRemoved` (CAL-1481): flush any earlier
+                // non-player `said`/`synced` while the vehicle is still tracked, then drain only
+                // `rider`'s `Unseat` (playing its own `said`/`synced` inside `player_vehicle_gone`).
+                self.send_level_events(d)
+                var kept = es
+                let said = kept.list.take_said()
+                let synced = kept.list.take_synced()
+                self.put_entities(d, kept)
+                if not said.is_empty() or not synced.is_empty() {
+                    let heard = not said.is_empty()
+                    self.play_said(d, said, synced)
+                    if heard {
+                        self.send_level_events(d)
+                    }
+                }
+                self.player_got_off_vehicle(d, id, rider)
                 return self.take_entities(d)
             },
             Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
@@ -31937,6 +31982,7 @@ impl Network {
             let blasts = cart.blasts.copy()
             cart.blasts.clear()
             let gone = cart.body.removed
+            cart.body.removed = false
             all.list.give_back_cart(cart)
             if gone {
                 self.put_entities(d, all)
@@ -41166,6 +41212,7 @@ impl Network {
                     for (by, at) in dismounts {
                         if by.id == r {
                             self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                            self.send_level_events(d)
                         }
                     }
                 }
@@ -41230,7 +41277,10 @@ impl Network {
     fn explode(mut self, d: usize, e: Explosion, source: Damage, look: BlastLook, silent: bool) {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let by = self.source_in(d, e.source ?? -1)
+        var by = self.source_in(d, e.source ?? -1)
+        if by.uuid == none {
+            by.uuid = e.source_uuid
+        }
         match post(f, mut self.levels[d], String("minecraft:explode"), e.x, e.y, e.z, by, none) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -41620,6 +41670,7 @@ impl Network {
             if cart.primed_now {
                 self.cart_primed_in(d, all, mut cart)
             }
+            cart.body.removed = false
             all.list.give_back_cart(cart)
             if gone {
                 self.put_entities(d, all)
@@ -42347,7 +42398,7 @@ impl Network {
             calculator = Calculator.Rails
         }
         let interaction = self.world.explosions.interaction(Cause.Tnt, self.world.mob_griefing)
-        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet }
+        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet, source_uuid: b.source_uuid }
         let kind = if b.cart { "minecraft:tnt_minecart" } else { "minecraft:tnt" }
         self.explode_gone(d, e, source, plain_look(), b.silent, gone_looted(String(kind), some(b.at), b.name.copy()))
     }
@@ -69721,8 +69772,11 @@ impl Network {
         self.broken(d, before)
         self.make_drops_for(mut con)
         var es = self.take_entities(d)
-        // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
-        es.list.give_back_cart(c.copy())
+        // Put back without premature `self.remove(id)` so `passengers_of(id)` preserves rider
+        // order before `remove(id)` unseats them (`Entity.setRemoved`, CAL-1481).
+        var back = c.copy()
+        back.body.removed = false
+        es.list.give_back_cart(back)
         let riders = es.list.passengers_of(id)
         es.list.remove(id)
         let dismounts = es.list.take_dismounts()
@@ -69786,6 +69840,7 @@ impl Network {
                 for (by, at) in dismounts {
                     if by.id == r {
                         self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                        self.send_level_events_with(d, mut con)
                     }
                 }
             }
@@ -70101,8 +70156,11 @@ impl Network {
         if knot != 0 {
             es = self.knot_left_with(es, d, knot, mut con)
         }
-        // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
-        es.list.give_back_boat(b.copy())
+        // Put back without premature `self.remove(id)` so `passengers_of(id)` preserves rider
+        // order before `remove(id)` unseats them (`Entity.setRemoved`, CAL-1481).
+        var back = b.copy()
+        back.body.removed = false
+        es.list.give_back_boat(back)
         let riders = es.list.passengers_of(id)
         es.list.remove(id)
         let dismounts = es.list.take_dismounts()
@@ -70167,6 +70225,7 @@ impl Network {
                 for (by, at) in dismounts {
                     if by.id == r {
                         self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                        self.send_level_events_with(d, mut con)
                     }
                 }
             }
@@ -87627,6 +87686,7 @@ impl Network {
                         let blasts = cart.blasts.copy()
                         cart.blasts.clear()
                         let gone = cart.body.removed
+                        cart.body.removed = false
                         all.list.give_back_cart(cart)
                         if gone {
                             for b in blasts {
