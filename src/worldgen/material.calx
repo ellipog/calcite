@@ -586,10 +586,25 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
                 }
                 dv = ctx.take_f32(usize.wrap(sz))
                 try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
-                for vi in 0..dv.len() {
-                    if dv[vi] > 0.0f32 {
-                        any_pos = true
-                        break
+                let dlen = dv.len()
+                unsafe {
+                    let dp = dv.as_ptr()
+                    var vi: usize = 0
+                    while vi + 4 <= dlen {
+                        if dp.add(vi).read() > 0.0f32 or dp.add(vi + 1).read() > 0.0f32 or dp.add(vi + 2).read() > 0.0f32 or dp.add(vi + 3).read() > 0.0f32 {
+                            any_pos = true
+                            break
+                        }
+                        vi += 4
+                    }
+                    if not any_pos {
+                        while vi < dlen {
+                            if dp.add(vi).read() > 0.0f32 {
+                                any_pos = true
+                                break
+                            }
+                            vi += 1
+                        }
                     }
                 }
                 if not any_pos {
@@ -1517,7 +1532,7 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
     var pruned = false
     let all_in_narrowed = level_min >= c.narrowed.min_y and max_block_y < c.narrowed.min_y + c.narrowed.size_y
     // Batch-evaluate the 16x16 2D surface-depth noise once for the whole chunk.
-    var depth_noise: List<f32> = [0.0f32; 256]
+    var depth_noise = ctx.take_f32(256usize)
     mat.surface.eval_grid_16x16_2d(cx << 4, cz << 4, mut depth_noise)
     let f_top = level_min + f.height
     for x in 0..16 {
@@ -1624,14 +1639,32 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
                 let all = col.spans()
                 let leftover = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
                 col.put_spans(leftover)
-                for r in 0..col.top.len() {
+                let col_xz = usize.wrap((z << 4) | x)
+                let w_low = f.write_low
+                let w_high = f.write_high
+                var hm_cut = (f.ocean_floor[column] - 1).min(f.world_surface[column] - 1)
+                let nruns_col = col.top.len()
+                for r in 0..nruns_col {
                     var at_y = col.top[r]
-                    while at_y >= col.bottom[r] {
+                    let bot_y = col.bottom[r]
+                    while at_y >= bot_y {
                         let at = usize.wrap(at_y - level_min)
                         let state = col.made[at]
                         if state != NONE {
-                            set_block(mut f, states, x, z, at_y, state)
                             col.made[at] = NONE
+                            if at_y >= w_low and at_y <= w_high {
+                                if at_y < hm_cut and at_y >= level_min and at_y < f_top {
+                                    unsafe {
+                                        f.states.as_mut_ptr().add((at << 8) | col_xz).write(u16.wrap(state))
+                                        if (states.entries_ptr().add(usize(state)).read() & FLUID) != 0 {
+                                            mark(mut f, x, z, at_y)
+                                        }
+                                    }
+                                } else {
+                                    set_block(mut f, states, x, z, at_y, state)
+                                    hm_cut = (f.ocean_floor[column] - 1).min(f.world_surface[column] - 1)
+                                }
+                            }
                         }
                         at_y -= 1
                     }
@@ -1643,6 +1676,7 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
             }
         }
     }
+    ctx.put_f32(depth_noise)
     if cur.preliminary_filled {
         ctx.put_f32(cur.preliminary)
     }
@@ -1726,9 +1760,44 @@ pub fn top_material<B: BlockBiomes>(f: Filled, functions: mut Functions, mat: Ma
 /// Whether the section `s` of the chunk has a block that isn't air: `hasOnlyAir`, negated.
 fn filled_section(f: Filled, states: BlockStates, s: i32) -> bool {
     let start = usize.wrap(s) * 4096
-    for i in start..start + 4096 {
-        if not states.is_air(u32(f.states[i])) {
-            return true
+    let end = start + 4096
+    if end > f.states.len() {
+        for i in start..f.states.len() {
+            if not states.is_air(u32(f.states[i])) {
+                return true
+            }
+        }
+        return false
+    }
+    unsafe {
+        let sp = f.states.as_ptr().add(start)
+        let ep = states.entries_ptr()
+        let air_is_zero = (ep.read() & AIR) != 0
+        var i: usize = 0
+        if air_is_zero {
+            while i < 4096usize {
+                let b0 = sp.add(i).read()
+                let b1 = sp.add(i + 1).read()
+                let b2 = sp.add(i + 2).read()
+                let b3 = sp.add(i + 3).read()
+                if (b0 | b1 | b2 | b3) != 0u16 {
+                    if (ep.add(usize(b0)).read() & AIR) == 0 or (ep.add(usize(b1)).read() & AIR) == 0 or (ep.add(usize(b2)).read() & AIR) == 0 or (ep.add(usize(b3)).read() & AIR) == 0 {
+                        return true
+                    }
+                }
+                i += 4
+            }
+        } else {
+            while i < 4096usize {
+                let b0 = sp.add(i).read()
+                let b1 = sp.add(i + 1).read()
+                let b2 = sp.add(i + 2).read()
+                let b3 = sp.add(i + 3).read()
+                if (ep.add(usize(b0)).read() & AIR) == 0 or (ep.add(usize(b1)).read() & AIR) == 0 or (ep.add(usize(b2)).read() & AIR) == 0 or (ep.add(usize(b3)).read() & AIR) == 0 {
+                    return true
+                }
+                i += 4
+            }
         }
     }
     return false
