@@ -174,7 +174,7 @@ import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, OOZING, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
-import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
+import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
@@ -8129,7 +8129,7 @@ impl Network {
         }
         var kept = List<Uuid>()
         for u in self.levels[d].debug_views.subscribed[sync] {
-            if self.slot_of_uuid(d, (u.most, u.least)) != none {
+            if self.connected_slot_of_uuid(d, (u.most, u.least)) != none {
                 kept.push(u)
             }
         }
@@ -8321,7 +8321,7 @@ impl Network {
     // track the chunk at `pos`, `isChunkTracked` (CAL-505).
     fn debug_to_chunk(mut self, d: usize, sync: usize, pos: ChunkPos, packet: List<u8>) {
         for u in self.levels[d].debug_views.subscribed[sync].copy() {
-            let slot = self.slot_of_uuid(d, (u.most, u.least)) else continue
+            let slot = self.connected_slot_of_uuid(d, (u.most, u.least)) else continue
             var con = self.connections[slot].take() else continue
             if self.chunk_tracked(con, pos) {
                 self.send_bytes(mut con, packet.copy())
@@ -9390,7 +9390,7 @@ impl Network {
             return true
         }
         let u = v.source else return false
-        if let slot = self.slot_of_uuid(d, u) {
+        if let slot = self.connected_slot_of_uuid(d, u) {
             let c = self.connections[slot] else return false
             if c.player.mode == GameType.Creative or c.player.mode == GameType.Spectator or not player_alive(c) {
                 return true
@@ -9407,7 +9407,7 @@ impl Network {
         // `Warden.VibrationUser.canReceiveVibration` (`Warden.java:602`): reject any vibration
         // whose `sourceEntity` is a `LivingEntity` in another dimension (`canTargetEntity`
         // requires `this.level() == entity.level()`) (CAL-1462).
-        if self.slot_of_uuid_anywhere(u) != none {
+        if self.connected_slot_of_uuid_anywhere(u) != none {
             return true
         }
         for k in 0..self.entities.len() {
@@ -12713,22 +12713,14 @@ impl Network {
     }
 
     // `WanderingTraderSpawner.hasEnoughSpace` at the block x, y, z of the level `d` (CAL-319):
-    // each block from it to 1 east, 2 up and 1 south with no collision shape.
-    fn enough_space(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32) -> bool {
-        if self.liquids.len() == 0 {
-            for s in 0..f.table.len() {
-                self.liquids.push(f.is_liquid(s))
-            }
-        }
-        if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
-        }
-        let states = self.collisions else return true
+    // each block from it to 1 east, 2 up and 1 south with no collision shape, evaluating live
+    // moving-piston collision via `collision_empty_at` (CAL-1471).
+    fn enough_space(self, d: usize, f: Facts, x: i32, y: i32, z: i32) -> bool {
         for bx in x..=x + 1 {
             for by in y..=y + 2 {
                 for bz in z..=z + 1 {
                     let state = self.levels[d].collision_state(bx, by, bz) else continue
-                    if not states.shapeless(state, self.liquids) {
+                    if not collision_empty_at(f, self.levels[d], state, bx, by, bz) {
                         return false
                     }
                 }
@@ -13624,7 +13616,9 @@ impl Network {
         var sources = List<EventSource>()
         for s in self.level_slots(d) {
             if let c = self.connections[s] {
-                sources.push(event_source_of(c))
+                if not c.player.removed {
+                    sources.push(event_source_of(c))
+                }
             }
         }
         for slot in 0..self.connections.len() {
@@ -14105,7 +14099,7 @@ impl Network {
         for slot in 0..self.connections.len() {
             if self.playing(slot) {
                 if let c = self.connections[slot] {
-                    if c.player.dim == d {
+                    if c.player.dim == d and not c.player.removed {
                         order.push((c.player.entered, slot))
                     }
                 }
@@ -14128,7 +14122,7 @@ impl Network {
         for slot in 0..self.connections.len() {
             if self.playing(slot) {
                 if let c = self.connections[slot] {
-                    if c.player.dim == d {
+                    if c.player.dim == d and not c.player.removed {
                         order.push((c.player.entered, slot))
                     }
                 }
@@ -17575,7 +17569,7 @@ impl Network {
             }
             var con = self.connections[slot].take() else continue
             let found = match con.profile {
-                some(p) => p.id.most == most and p.id.least == least,
+                some(p) => not con.player.removed and p.id.most == most and p.id.least == least,
                 none => false,
             }
             if found {
@@ -24380,8 +24374,8 @@ impl Network {
         return self.weapon_name(self.main_hand_stack(es, id))
     }
 
-    // The slot of the player of the UUID `who` playing in any level, `getPlayerInAnyDimension`
-    // (CAL-701).
+    // The slot of the non-removed player of the UUID `who` playing in any level,
+    // `EntityReference.getEntity` / `getPlayerInAnyDimension` (CAL-701, CAL-1471).
     fn playing_slot_of(self, who: (i64, i64)) -> usize? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
@@ -24389,6 +24383,9 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
             let p = c.profile else continue
             if p.id.most == most and p.id.least == least {
                 return some(slot)
@@ -24397,9 +24394,50 @@ impl Network {
         return none
     }
 
-    // The slot of the player of the UUID `who` in the level `d`, where they're there and playing
-    // (CAL-179).
+    // The slot of the non-removed player of the UUID `who` in the level `d`, where they're there
+    // and playing, `ServerLevel.getEntity` / `EntityGetter.getPlayerByUUID` (CAL-179, CAL-1471).
     fn slot_of_uuid(self, d: usize, who: (i64, i64)) -> usize? {
+        let (most, least) = who
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
+            let p = c.profile else continue
+            if p.id.most == most and p.id.least == least and c.player.dim == d {
+                return some(slot)
+            }
+        }
+        return none
+    }
+
+    // The slot of the non-removed player of the UUID `who` in any level, where they're playing,
+    // `EntityReference.getEntity` / `getPlayerInAnyDimension` (CAL-953, CAL-1471).
+    fn slot_of_uuid_anywhere(self, who: (i64, i64)) -> usize? {
+        let (most, least) = who
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
+            let p = c.profile else continue
+            if p.id.most == most and p.id.least == least {
+                return some(slot)
+            }
+        }
+        return none
+    }
+
+    // The slot of any connected player of the UUID `who` in the level `d`, including one removed
+    // on the death screen or in End credits (for debug subscriptions and warden vibration
+    // rejection, CAL-1471).
+    fn connected_slot_of_uuid(self, d: usize, who: (i64, i64)) -> usize? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -24414,9 +24452,9 @@ impl Network {
         return none
     }
 
-    // The slot of the player of the UUID `who` in any level, where they're playing,
-    // `getPlayerInAnyDimension` (CAL-953).
-    fn slot_of_uuid_anywhere(self, who: (i64, i64)) -> usize? {
+    // The slot of any connected player of the UUID `who` in any level, including one removed
+    // on the death screen or in End credits (CAL-1471).
+    fn connected_slot_of_uuid_anywhere(self, who: (i64, i64)) -> usize? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -26523,12 +26561,34 @@ impl Network {
     }
 
     // `show_one`'s `Shown.Beaten`, in a function of its own, so its locals aren't in a debug
-    // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_beaten(mut self, es: own LevelEntities, d: usize, id: i32, beats: List<Beat>) -> LevelEntities {
+    // build's frame of `show_one`, which every shown effect goes through (CAL-1375). Queries each
+    // strike box (`wing1`, `wing2`, `head`, `neck`) live after earlier strikes and interleaves
+    // mobs, armor stands and players in chunk-section order (`NO_CREATIVE_OR_SPECTATOR`), matching
+    // `EnderDragon.aiStep` (CAL-1471).
+    fn shown_beaten(mut self, es: own LevelEntities, d: usize, id: i32, strikes: List<DragonStrike>) -> LevelEntities {
         self.send_level_events(d)
         var all = es
-        for b in beats {
-            all = self.dragon_beat(all, d, id, b)
+        for s in strikes {
+            let area = s.area
+            var beats = List<Beat>()
+            for target in all.list.find_living_and_players(area, id) {
+                if all.list.is_player(target) {
+                    let slot = self.player_slot(d, target) else continue
+                    let c = self.connections[slot] else continue
+                    if c.player.removed or c.player.mode == GameType.Spectator or c.player.mode == GameType.Creative or not in_world(c) {
+                        continue
+                    }
+                    let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+                    if pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                        beats.push(Beat { player: target, from: s.from, sitting: s.sitting })
+                    }
+                    continue
+                }
+                beats.push(Beat { player: target, from: s.from, sitting: s.sitting, living: true })
+            }
+            for b in beats {
+                all = self.dragon_beat(all, d, id, b)
+            }
         }
         return all
     }
@@ -27055,10 +27115,11 @@ impl Network {
         let seen = mob.loot_entity()
         kept.list.give_back_mob(mob)
         let slot = self.slot_of_uuid(d, owner) else return kept
-        var con = self.connections[slot].take() else return kept
+        self.put_entities(d, kept)
+        var con = self.connections[slot].take() else return self.take_entities(d)
         self.tamed_for(mut con, seen)
         self.connections[slot] = some(con)
-        return kept
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Shouldered`, in a function of its own, so its locals aren't in a debug
@@ -28749,11 +28810,15 @@ impl Network {
         if all.list.start_riding(id, v, false) {
             let vehicle = all.list.vehicle_of(id) ?? v
             let by = all.list.event_source(id)
+            let riders = all.list.indirect_player_riders(vehicle)
             if let p = all.list.place(vehicle) {
                 self.post_by_entity(d, "minecraft:entity_mount", p, by)
             }
-            // And the players riding it given `started_riding` (CAL-1106).
-            self.trigger_started_riding(all.list.indirect_player_riders(vehicle))
+            // And the players riding it given `started_riding` (CAL-1106), with `es` back so
+            // `looted` resolves `vehicle_kind` and `vehicle_passengers` (CAL-1471).
+            self.put_entities(d, all)
+            self.trigger_started_riding(riders)
+            return self.take_entities(d)
         }
         return all
     }
@@ -28769,8 +28834,9 @@ impl Network {
         let by = all.list.event_source(id)
         let riders = all.list.indirect_player_riders(v)
         self.post_by_entity(d, "minecraft:entity_mount", at, by)
+        self.put_entities(d, all)
         self.trigger_started_riding(riders)
-        return all
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Dismount`, in a function of its own, so its locals aren't in a debug
@@ -38641,7 +38707,7 @@ impl Network {
         for slot in self.level_slots(d) {
             if let c = self.connections[slot] {
                 if let p = c.profile {
-                    if owner_slot == none and p.id.most == most and p.id.least == least and in_world(c) {
+                    if owner_slot == none and p.id.most == most and p.id.least == least and in_world(c) and not c.player.removed {
                         owner_slot = some(slot)
                     }
                 }
@@ -43202,7 +43268,7 @@ impl Network {
             }
             var con = self.connections[slot].take() else continue
             let found = match con.profile {
-                some(p) => p.id.most == most and p.id.least == least and con.player.dim == d,
+                some(p) => not con.player.removed and p.id.most == most and p.id.least == least and con.player.dim == d,
                 none => false,
             }
             if found {
@@ -43652,8 +43718,10 @@ impl Network {
             }
             var con = self.connections[slot].take() else continue
             var found = false
-            if let p = con.profile {
-                found = p.id.most == most and p.id.least == least
+            if not con.player.removed {
+                if let p = con.profile {
+                    found = p.id.most == most and p.id.least == least
+                }
             }
             if found {
                 self.killed_by_player(mut con, victim.copy(), victim_name.copy(), victim_shown.copy(), blow.copy())
@@ -55577,7 +55645,7 @@ impl Network {
             if thrower == none {
                 thrower = self.entity_anywhere(t)
             }
-            let threw_it = if let p = con.profile { p.id.most == t.0 and p.id.least == t.1 } else { false }
+            let threw_it = if let p = con.profile { not con.player.removed and p.id.most == t.0 and p.id.least == t.1 } else { false }
             if threw_it {
                 if let picker = self.looted(con) {
                     self.thrown_picked_up_by(mut con, d, e_stack.copy(), picker)
@@ -67195,7 +67263,8 @@ impl Network {
             return
         }
         self.hurt_enemy(mut con, d, body.copy())
-        self.player_post_attack(mut con, t, d)
+        let w = attack_weapon(con)
+        self.player_post_attack(mut con, t, d, w)
         self.connections[slot] = some(con)
         self.run_bursts(d)
         var after = self.connections[slot].take() else return
@@ -67213,14 +67282,12 @@ impl Network {
     // mob's are, `post_attack`. An `explode` or `run_function`, about whichever it's done to, goes
     // off where the iteration comes to it, the attacker back among the others, `stab_bursts`
     // (CAL-547).
-    fn player_post_attack(mut self, con: mut Connection, t: usize, d: usize) {
+    fn player_post_attack(mut self, con: mut Connection, t: usize, d: usize, held: Tag?) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
         let view = self.player_view(t, false) else return
         let worn = view.equipment.copy()
-        // The attack's weapon, `getWeaponItem`, a spear's in the hand its stab's from (CAL-214).
-        let held = weapon_of(con)
         let enchanted = match self.items {
             some(items) => match held.copy() {
                 some(h) => not items.enchantments(h).is_empty(),
@@ -67534,7 +67601,7 @@ impl Network {
             }
             if damageable and not self.spin_wear(mut con, amount) {
                 // Worn as last seen, `spin_wear_away` (CAL-1013).
-                self.spin_wear_away(mut con, amount)
+                _ = self.spin_wear_away(mut con, amount)
                 missing.push(String("An enchantment's change_item_damage of a spinning trident on the item or container slot it went to"))
             }
             return
@@ -67588,18 +67655,18 @@ impl Network {
     // vanilla's is the same stack: the item's stack changed with nothing sent, as `wear_taken`
     // changes a death drop's; the slot's written back with no `setChanged`, `container_kept`
     // (CAL-1023).
-    fn spin_wear_away(mut self, con: mut Connection, amount: i32) {
+    fn spin_wear_away(mut self, con: mut Connection, amount: i32) -> bool {
         let d = con.player.dim
         if self.spin_left_slot(mut con) {
-            return
+            return false
         }
         if let live = self.spin_target_stack(con) {
             if stack_item(some(live.copy())) == stack_item(con.player.spin_item.copy()) {
                 con.player.spin_item = some(live)
             }
         }
-        let stack = con.player.spin_item.copy() else return
-        let taken = self.items.take() else return
+        let stack = con.player.spin_item.copy() else return false
+        let taken = self.items.take() else return false
         let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
         let now = match taken.component(stack, String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
@@ -67611,11 +67678,11 @@ impl Network {
         }
         self.items = some(taken)
         if change == 0 {
-            return
+            return false
         }
         let damage = now + change
         self.durability_changed(mut con, stack.copy(), most - damage, now - damage)
-        let items = self.items.take() else return
+        let items = self.items.take() else return false
         let damaged = with_damage(stack, damage, items)
         if broken(damaged, items) {
             con.player.spin_slot = SPIN_GONE
@@ -67628,11 +67695,12 @@ impl Network {
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
             self.items = some(items)
             self.spin_target_set(mut con, d, none, emptied(damaged))
-            return
+            return true
         }
         con.player.spin_item = some(damaged.copy())
         self.items = some(items)
         self.spin_target_set(mut con, d, some(damaged.copy()), damaged)
+        return false
     }
 
     // Whether a riptide spin's trident put in a container's slot has gone from it since (CAL-1055):
@@ -67785,7 +67853,8 @@ impl Network {
             self.grants_due_slots()
             if hurt {
                 var again = self.connections[slot].take() else return
-                self.player_post_attack(mut again, p, d)
+                let w = weapon_of(again)
+                self.player_post_attack(mut again, p, d, w)
                 self.connections[slot] = some(again)
                 self.run_bursts(d)
             }
@@ -68296,9 +68365,9 @@ impl Network {
     // the player, as their hit does, `hurt_stand`; what it wears, by itself, `self_hurt_stand`
     // (CAL-598); either may break it, after which it's gone. Whether it's still there to give
     // back.
-    fn post_attack_stand(mut self, con: mut Connection, d: usize, stand: mut ArmorStand, was_gone: bool) -> bool {
+    fn post_attack_stand(mut self, con: mut Connection, d: usize, stand: mut ArmorStand, was_gone: bool, weapon: Tag?) -> bool {
         let it = self.stand_brief(d, stand)
-        var at = PostCursor { weapon: weapon_of(con) }
+        var at = PostCursor { weapon: weapon.copy() }
         var here = true
         var gone = was_gone
         while here and not at.done {
@@ -68813,13 +68882,14 @@ impl Network {
         con.player.hurt_mob_stamp = con.player.own_ticks
         self.hurt_enemy(mut con, d, a.living.body.copy())
         if s.enchanted or s.armored {
+            let w = attack_weapon(con)
             if gone {
-                _ = self.post_attack_stand(mut con, d, mut a, true)
+                _ = self.post_attack_stand(mut con, d, mut a, true, w)
             } else {
                 var es = self.take_entities(d)
                 var again = es.list.lend_stand(id) ?? panic("an armor stand attacked went missing")
                 self.put_entities(d, es)
-                let here = self.post_attack_stand(mut con, d, mut again, false)
+                let here = self.post_attack_stand(mut con, d, mut again, false, w)
                 es = self.take_entities(d)
                 if here {
                     es.list.give_back_stand(again)
@@ -71438,7 +71508,8 @@ impl Network {
                 if let lf = self.living_facts {
                     a.living.knockback(lf, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
                 }
-                if not self.post_attack_stand(mut con, d, mut a, gone) {
+                let w = weapon_of(con)
+                if not self.post_attack_stand(mut con, d, mut a, gone, w) {
                     return
                 }
             }
@@ -71664,8 +71735,18 @@ impl Network {
                 // (CAL-214, CAL-676, CAL-680).
                 // One that's gone out of the inventory and cursor is worn where it went, the item
                 // its drop made or the container slot it was put in (CAL-1013, CAL-1023).
-                if not self.spin_wear(mut con, n) {
-                    self.spin_wear_away(mut con, n)
+                let spin_at = con.player.spin_slot
+                let had_spin = spin_at != SPIN_GONE and spin_at != SPIN_AWAY and live_stack(con, spin_at) != none
+                let (broke_spin, is_main_hand) = if self.spin_wear(mut con, n) {
+                    (had_spin and live_stack(con, spin_at) == none, spin_at == usize.wrap(36 + con.player.selected))
+                } else {
+                    (self.spin_wear_away(mut con, n), false)
+                }
+                // `Player.itemAttackInteraction`: when `attackingItemStack` becomes empty after
+                // `postHurtEnemy` and is not `getMainHandItem()`, Vanilla clears `OFF_HAND`
+                // (CAL-1471).
+                if broke_spin and not is_main_hand {
+                    set_live_stack(mut con, 45, none)
                 }
             } else {
                 self.damage_held(mut con, n)
@@ -99106,7 +99187,7 @@ impl Network {
         if out == some(u) {
             return true
         }
-        let slot = self.slot_of_uuid_anywhere(u) else return false
+        let slot = self.connected_slot_of_uuid_anywhere(u) else return false
         let held = self.connections[slot].take() else return false
         var c = held
         c.player.fishing = none
@@ -101851,13 +101932,14 @@ impl Network {
         con.player.hurt_mob_stamp = con.player.own_ticks
         self.hurt_enemy(mut con, d, a.living.body.copy())
         if (enchanted or armored) and st.hurt {
+            let w = attack_weapon(con)
             if gone {
-                _ = self.post_attack_stand(mut con, d, mut a, true)
+                _ = self.post_attack_stand(mut con, d, mut a, true, w)
             } else {
                 es = self.take_entities(d)
                 var again = es.list.lend_stand(s.target) ?? panic("an armor stand stabbed went missing")
                 self.put_entities(d, es)
-                let here = self.post_attack_stand(mut con, d, mut again, false)
+                let here = self.post_attack_stand(mut con, d, mut again, false, w)
                 es = self.take_entities(d)
                 if here {
                     es.list.give_back_stand(again)
@@ -102926,7 +103008,8 @@ impl Network {
         // What the spear's enchantments and what they wear do after a hurt,
         // `doPostAttackEffectsWithItemSource`, and their explosions.
         if hurt {
-            self.player_post_attack(mut con, t, d)
+            let w = attack_weapon(con)
+            self.player_post_attack(mut con, t, d, w)
             self.stab_bursts(mut con, d)
         }
         self.attack_after(mut con, d, st, dealt, at)
@@ -104033,7 +104116,14 @@ impl Network {
         let credited = match con.player.hurt_by_player {
             some(who) => self.player_entity(con, who),
             none => match con.player.hurt_by_mob {
-                some((by, _)) => some(by),
+                some((by, _)) => if let slot = self.slot_of_entity(by) {
+                    match self.connections[slot] {
+                        some(c) => if c.player.removed { none } else { some(by) },
+                        none => none,
+                    }
+                } else {
+                    some(by)
+                },
                 none => none,
             },
         }
@@ -104113,9 +104203,11 @@ impl Network {
     // where that player isn't playing (CAL-1396).
     fn player_entity(self, con: Connection, who: (i64, i64)) -> i32? {
         let (most, least) = who
-        if let p = con.profile {
-            if p.id.most == most and p.id.least == least {
-                return some(con.player.entity_id)
+        if not con.player.removed {
+            if let p = con.profile {
+                if p.id.most == most and p.id.least == least {
+                    return some(con.player.entity_id)
+                }
             }
         }
         for slot in 0..self.connections.len() {
@@ -104123,6 +104215,9 @@ impl Network {
                 continue
             }
             if let other = self.connections[slot] {
+                if other.player.removed {
+                    continue
+                }
                 if let p = other.profile {
                     if p.id.most == most and p.id.least == least {
                         return some(other.player.entity_id)
@@ -107335,6 +107430,9 @@ fn lit_tnt(d: Dropped) -> bool {
 // Whether the player of `con` is the one of the entity ID `id`, where it's not -1, or the UUID
 // `who` (CAL-275).
 fn player_is(con: Connection, who: (i64, i64)?, id: i32) -> bool {
+    if con.player.removed {
+        return false
+    }
     if id >= 0 and con.player.entity_id == id {
         return true
     }
