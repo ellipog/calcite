@@ -150,6 +150,105 @@ impl PredAccess for Region {
     }
 }
 
+fn region_state(r: Region, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+    var c: usize = 0
+    if r.chunk_reach == 1 {
+        let dx = u32.wrap((x >> 4) - r.cx + 1)
+        let dz = u32.wrap((z >> 4) - r.cz + 1)
+        if dx >= 3u32 or dz >= 3u32 {
+            return try r.state(facts, x, y, z)
+        }
+        c = usize(dz * 3u32 + dx)
+    } else {
+        return try r.state(facts, x, y, z)
+    }
+    let ry = y - r.min_y
+    if u32.wrap(ry) >= u32.wrap(r.height) {
+        return facts.ids.void_air_state
+    }
+    let section = usize.wrap(ry >> 4)
+    let empty = if section < 64usize {
+        (r.chunks[c].non_air_mask & (1u64 << u64(section))) == 0u64
+    } else {
+        r.chunks[c].non_air[section] == 0
+    }
+    if empty {
+        return facts.ids.air_state
+    }
+    let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+    return unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+}
+
+/// Fast concrete `Region` predicate evaluator avoiding cross-module `BlockAccess.state` calls.
+pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let Env { facts: facts, .. } = e
+    match p {
+        Pred.Blocks { dx, dy, dz, set } => return facts.in_set(try region_state(r, facts, x + dx, y + dy, z + dz), set),
+        Pred.Fluids { dx, dy, dz, mask } => {
+            let s = try region_state(r, facts, x + dx, y + dy, z + dz)
+            return mask & (1u32 << facts.fluid(s)) != 0
+        },
+        Pred.Replaceable { dx, dy, dz } => return facts.replaceable(try region_state(r, facts, x + dx, y + dy, z + dz)),
+        Pred.Solid { dx, dy, dz } => return facts.is_solid(try region_state(r, facts, x + dx, y + dy, z + dz)),
+        Pred.Biomes(ids) => {
+            let b = try r.pred_biome(x, y, z)
+            for id in ids {
+                if id == b {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.Sturdy { dx, dy, dz, direction } => {
+            return try sturdy_at(e, r, x + dx, y + dy, z + dz, direction)
+        },
+        Pred.Survives { dx, dy, dz, state } => return try can_survive(e, r, state, x + dx, y + dy, z + dz),
+        Pred.InsideWorld { dy, .. } => return u32.wrap(y + dy - r.min_y) < u32.wrap(r.height),
+        Pred.AnyOf(preds) => {
+            for q in preds {
+                if try test_region(e, r, q, x, y, z) {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.AllOf(preds) => {
+            for q in preds {
+                if not try test_region(e, r, q, x, y, z) {
+                    return false
+                }
+            }
+            return true
+        },
+        Pred.Not(q) => return not try test_region(e, r, q.value, x, y, z),
+        Pred.True => return true,
+        Pred.Unobstructed => return true,
+        Pred.HeightRange { min, max } => {
+            let lo = e.ctx.resolve(min)
+            let hi = e.ctx.resolve(max)
+            return y >= lo and y <= hi
+        },
+        Pred.Volume { min_x, min_y, min_z, max_x, max_y, max_z, of } => {
+            var ox = min_x
+            while ox <= max_x {
+                var oz = min_z
+                while oz <= max_z {
+                    var oy = min_y
+                    while oy <= max_y {
+                        if not try test_region(e, r, of.value, x + ox, y + oy, z + oz) {
+                            return false
+                        }
+                        oy += 1
+                    }
+                    oz += 1
+                }
+                ox += 1
+            }
+            return true
+        },
+    }
+}
+
 pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: facts, .. } = e
     match p {

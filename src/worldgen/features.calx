@@ -28,7 +28,7 @@ import worldgen.multiface.{multiface_state, shuffle, spread_from_face}
 import worldgen.nether.{Delta, HugeFungus, NeighborSpread, ReplaceBlobs, SteppedColumns, place_delta, place_huge_fungus, place_neighbor_spread, place_replace_blobs, place_stepped_columns, read_delta, read_huge_fungus, read_neighbor_spread, read_replace_blobs, read_stepped_columns}
 import worldgen.noise.{Noise}
 import worldgen.overworld.{Spike, place_bamboo, place_iceberg, place_spike, read_bamboo, read_iceberg, read_spike}
-import worldgen.predicates.{Pred, Readers, Rule, list_of, read_block, read_blocks, read_direction, read_pred, read_rule, read_state, test, test_rule}
+import worldgen.predicates.{Pred, Readers, Rule, list_of, read_block, read_blocks, read_direction, read_pred, read_rule, read_state, test_region, test_rule}
 import worldgen.providers.{HeightProvider, IntProvider, int_provider_field, next_below, read_height}
 import worldgen.region.{Region}
 import worldgen.state_providers.{Providers, get_state, optional_state, pick}
@@ -1550,42 +1550,186 @@ pub fn place_placed<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: usiz
     if n == 0 {
         return try place_feature(g, mut r, mut rand, feature, x, y, z)
     }
+    let Env { facts: f, .. } = g.env
     var placed_any = false
     let pos_base = r.place_pos.len()
-    r.place_pos.push((x, y, z))
-    r.place_idx.push(0)
-    while r.place_pos.len() > pos_base {
-        let (px, py, pz) = r.place_pos.pop() ?? (0, 0, 0)
-        let mi = r.place_idx.pop() ?? 0
-        var out_mod = r.place_mod.take() ?? List<(i32, i32, i32)>()
-        let mod_base = out_mod.len()
-        try modify(g, mut r, mut rand, g.catalog.placed[p].placement[mi], p, top, px, py, pz, mut out_mod)
-        let mod_end = out_mod.len()
-        if mi + 1 < n {
-            var i = mod_end
-            while i > mod_base {
-                i -= 1
-                r.place_pos.push(out_mod[i])
-                r.place_idx.push(mi + 1)
+    var px = x
+    var py = y
+    var pz = z
+    var mi: usize = 0
+    var have_cur = true
+    loop {
+        if not have_cur {
+            if r.place_pos.len() <= pos_base {
+                break
             }
-            out_mod.truncate(mod_base)
-            r.place_mod = some(out_mod)
-        } else {
-            // Put `out_mod` back into `r.place_mod` before `place_feature` (which may call
-            // `place_placed` recursively and append above `mod_end`).
-            r.place_mod = some(out_mod)
-            for i in mod_base..mod_end {
-                let (mx, my, mz) = match r.place_mod {
-                    some(m) => m[i],
-                    none => (0, 0, 0),
+            let (sx, sy, sz) = r.place_pos.pop() ?? (0, 0, 0)
+            px = sx
+            py = sy
+            pz = sz
+            mi = r.place_idx.pop() ?? 0
+            have_cur = true
+        }
+        // Fast inline chain for 1-to-0 / 1-to-1 / Count modifiers keeping `(px, py, pz, mi)` in registers.
+        var advance = false
+        var drop_cur = false
+        match g.catalog.placed[p].placement[mi] {
+            Modifier.InSquare => {
+                px = rand.next_int_below(16) + px
+                pz = rand.next_int_below(16) + pz
+                advance = true
+            },
+            Modifier.Biome => {
+                if not top {
+                    fail Thrown { exception: "IllegalStateException", message: "Tried to biome check an unregistered feature, or a feature that should not restrict the biome" }
                 }
-                if try place_feature(g, mut r, mut rand, feature, mx, my, mz) {
+                let b = try r.biome(px, py, pz)
+                if g.decoration.has_in_biome(b, p) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Filter(pred) => {
+                if try test_region(g.env, r, pred, px, py, pz) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Rarity(chance) => {
+                if rand.next_float() < 1.0f32 / f32.nearest(chance) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.RandomChance(chance) => {
+                if rand.next_float() < chance {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.HeightRange(h) => {
+                py = try h.sample(mut rand, g.env.ctx)
+                advance = true
+            },
+            Modifier.Heightmap(kind) => {
+                let h = try r.get_height(f, kind, px, pz)
+                if h > r.min_y {
+                    py = h
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Offset { x: ox, y: oy, z: oz } => {
+                let dx = try ox.sample(mut rand)
+                let dy = try oy.sample(mut rand)
+                let dz = try oz.sample(mut rand)
+                px += dx
+                py += dy
+                pz += dz
+                advance = true
+            },
+            Modifier.SurfaceRelativeThreshold { heightmap, min, max } => {
+                let surface = i64(try r.get_height(f, heightmap, px, pz))
+                if surface + i64(min) <= i64(py) and i64(py) <= surface + i64(max) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.SurfaceWaterDepth(max) => {
+                let ocean = try r.get_height(f, OCEAN_FLOOR, px, pz)
+                let surface = try r.get_height(f, WORLD_SURFACE, px, pz)
+                if surface - ocean <= max {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Count(count) => {
+                let cnt = try count.sample(mut rand)
+                if cnt <= 0 {
+                    drop_cur = true
+                } else if cnt == 1 {
+                    advance = true
+                } else if mi + 1 < n {
+                    for _ in 1..cnt {
+                        r.place_pos.push((px, py, pz))
+                        r.place_idx.push(mi + 1)
+                    }
+                    advance = true
+                } else {
+                    for _ in 0..cnt {
+                        if try place_feature(g, mut r, mut rand, feature, px, py, pz) {
+                            placed_any = true
+                        }
+                    }
+                    drop_cur = true
+                }
+            },
+            _ => {
+                var out_mod = r.place_mod.take() ?? List<(i32, i32, i32)>()
+                let mod_base = out_mod.len()
+                try modify(g, mut r, mut rand, g.catalog.placed[p].placement[mi], p, top, px, py, pz, mut out_mod)
+                let mod_end = out_mod.len()
+                if mod_end == mod_base {
+                    r.place_mod = some(out_mod)
+                    drop_cur = true
+                } else if mod_end == mod_base + 1 {
+                    let (nx, ny, nz) = out_mod[mod_base]
+                    out_mod.truncate(mod_base)
+                    r.place_mod = some(out_mod)
+                    px = nx
+                    py = ny
+                    pz = nz
+                    advance = true
+                } else if mi + 1 < n {
+                    var i = mod_end
+                    while i > mod_base + 1 {
+                        i -= 1
+                        r.place_pos.push(out_mod[i])
+                        r.place_idx.push(mi + 1)
+                    }
+                    let (nx, ny, nz) = out_mod[mod_base]
+                    out_mod.truncate(mod_base)
+                    r.place_mod = some(out_mod)
+                    px = nx
+                    py = ny
+                    pz = nz
+                    advance = true
+                } else {
+                    r.place_mod = some(out_mod)
+                    for i in mod_base..mod_end {
+                        let (mx, my, mz) = match r.place_mod {
+                            some(m) => m[i],
+                            none => (0, 0, 0),
+                        }
+                        if try place_feature(g, mut r, mut rand, feature, mx, my, mz) {
+                            placed_any = true
+                        }
+                    }
+                    var back = r.place_mod.take() ?? List<(i32, i32, i32)>()
+                    back.truncate(mod_base)
+                    r.place_mod = some(back)
+                    drop_cur = true
+                }
+            },
+        }
+        if drop_cur {
+            have_cur = false
+        } else if advance {
+            if mi + 1 < n {
+                mi += 1
+            } else {
+                if try place_feature(g, mut r, mut rand, feature, px, py, pz) {
                     placed_any = true
                 }
+                have_cur = false
             }
-            var back = r.place_mod.take() ?? List<(i32, i32, i32)>()
-            back.truncate(mod_base)
-            r.place_mod = some(back)
         }
     }
     return placed_any
@@ -1605,7 +1749,7 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
             }
         },
         Modifier.Filter(pred) => {
-            if try test(g.env, r, pred, x, y, z) {
+            if try test_region(g.env, r, pred, x, y, z) {
                 out.push((x, y, z))
             }
         },
@@ -1725,11 +1869,11 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
                 }
             }
             var py = y
-            if not try test(g.env, r, allowed, x, py, z) {
+            if not try test_region(g.env, r, allowed, x, py, z) {
                 return
             }
             for _ in 0..max_steps {
-                if try test(g.env, r, target, x, py, z) {
+                if try test_region(g.env, r, target, x, py, z) {
                     out.push((x, py, z))
                     return
                 }
@@ -1737,11 +1881,11 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
                 if r.outside(py) {
                     return
                 }
-                if not try test(g.env, r, allowed, x, py, z) {
+                if not try test_region(g.env, r, allowed, x, py, z) {
                     break
                 }
             }
-            if try test(g.env, r, target, x, py, z) {
+            if try test_region(g.env, r, target, x, py, z) {
                 out.push((x, py, z))
             }
         },
@@ -3491,7 +3635,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                     if yy < 4 and not f.is_solid(here) and here != fluid {
                         return false
                     }
-                    if not try test(g.env, r, can_place, ox + xx, oy + yy, oz + zz) {
+                    if not try test_region(g.env, r, can_place, ox + xx, oy + yy, oz + zz) {
                         return false
                     }
                 }
@@ -3505,7 +3649,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                     let px = ox + xx
                     let py = oy + yy
                     let pz = oz + zz
-                    if try test(g.env, r, air_or_fluid, px, py, pz) {
+                    if try test_region(g.env, r, air_or_fluid, px, py, pz) {
                         let air = yy >= 4
                         _ = r.set_block(f, px, py, pz, if air { f.ids.cave_air_state } else { fluid }, 2)
                         if air {
@@ -3526,7 +3670,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                         let px = ox + xx
                         let py = oy + yy
                         let pz = oz + zz
-                        if f.is_solid(try r.state(f, px, py, pz)) and try test(g.env, r, barrier_ok, px, py, pz) {
+                        if f.is_solid(try r.state(f, px, py, pz)) and try test_region(g.env, r, barrier_ok, px, py, pz) {
                             _ = r.set_block(f, px, py, pz, barrier, 2)
                             try mark_above(f, mut r, px, py, pz)
                         }
@@ -3541,7 +3685,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                 let px = ox + xx
                 let py = oy + 4
                 let pz = oz + zz
-                if try should_freeze(g, r, try r.biome(px, py, pz), px, py, pz) and try test(g.env, r, air_or_fluid, px, py, pz) {
+                if try should_freeze(g, r, try r.biome(px, py, pz), px, py, pz) and try test_region(g.env, r, air_or_fluid, px, py, pz) {
                     _ = r.set_block(f, px, py, pz, f.default_state(f.ids.ice), 2)
                 }
             }
@@ -3580,7 +3724,7 @@ fn disk_column<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, provider: us
     var above = false
     var y = top
     while y > bottom {
-        if try test(g.env, r, target, x, y, z) {
+        if try test_region(g.env, r, target, x, y, z) {
             if let s = try optional_state(g.env, g.catalog.providers, r, mut rand, provider, x, y, z) {
                 _ = r.set_block(f, x, y, z, s, 2)
                 if not above {
@@ -3954,7 +4098,7 @@ fn place_block_column<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, heigh
     var ny = y + step_y(d)
     var nz = z + step_z(d)
     for i in 0..total {
-        if not try test(g.env, r, allowed, nx, ny, nz) {
+        if not try test_region(g.env, r, allowed, nx, ny, nz) {
             // `truncate`.
             var remove = total - i
             let count = i32.wrap(layer_heights.len())
@@ -4184,7 +4328,7 @@ fn place_block_blob<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, state: 
     var ox = x
     var oy = y
     var oz = z
-    while oy > r.min_y + 3 and not try test(g.env, r, can_place_on, ox, oy - 1, oz) {
+    while oy > r.min_y + 3 and not try test_region(g.env, r, can_place_on, ox, oy - 1, oz) {
         oy -= 1
     }
     if oy <= r.min_y + 3 {
@@ -4234,7 +4378,7 @@ fn place_huge_mushroom<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, red:
     if y < r.min_y + 1 or y + height + 1 > r.min_y + r.height - 1 {
         return false
     }
-    if not try test(g.env, r, can_place_on, x, y - 1, z) {
+    if not try test_region(g.env, r, can_place_on, x, y - 1, z) {
         return false
     }
     let leaves = f.tag_or_empty("minecraft:leaves")
@@ -4479,7 +4623,7 @@ fn roots_dirt_and_tree<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, s: R
         if try r.get_height(f, WORLD_SURFACE, x, z) < wy {
             return false
         }
-        if try test(g.env, r, s.allowed, x, wy, z) and try roots_space(f, r, s, x, wy, z) {
+        if try test_region(g.env, r, s.allowed, x, wy, z) and try roots_space(f, r, s, x, wy, z) {
             let below = try r.state(f, x, wy - 1, z)
             if f.is_lava(below) or not f.is_solid(below) {
                 return false
@@ -4531,7 +4675,7 @@ fn roots_space(f: Facts, r: Region, s: Roots, x: i32, y: i32, z: i32) -> bool ! 
 fn place_pillar<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, block: usize, can_replace: Pred, direction: i32, chance: f32, cap: usize?, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
     var py = y
-    while try test(g.env, r, can_replace, x, py, z) and rand.next_float() < chance and not r.outside(py) {
+    while try test_region(g.env, r, can_replace, x, py, z) and rand.next_float() < chance and not r.outside(py) {
         let st = try get_state(g.env, g.catalog.providers, r, mut rand, block, x, py, z)
         _ = r.set_block(f, x, py, z, st, 2)
         py += step_y(direction)
@@ -4594,7 +4738,7 @@ fn place_patchy_square<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, bloc
             if try next_below(mut rand, bound) < bound - probability {
                 var by = y
                 var drop = max
-                while try test(g.env, r, through, x + dx, by - 1, z + dz) {
+                while try test_region(g.env, r, through, x + dx, by - 1, z + dz) {
                     by -= 1
                     drop -= 1
                     if drop <= 0 {
