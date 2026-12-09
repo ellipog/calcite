@@ -1095,7 +1095,7 @@ fn unmade(col: Runs, s: Span, rest: mut List<Span>) {
 /// for the blocks that reach it, each at most once where it's asked again, as vanilla's are pure
 /// functions of the block and its column; one that holds over a stretch from a height up or down
 /// is worked out once for the span (D240).
-fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat: Materials, p: Program, biomes: mut B, cur: mut Cursor, col: mut Runs, ctx: mut Context, i: usize, spans: own List<Span>) -> List<Span> ! Thrown {
+fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat: Materials, p: Program, biomes: mut B, cur: mut Cursor, col: mut Runs, ctx: mut Context, i: usize, spans: mut List<Span>) ! Thrown {
     match tree[i] {
         Rule.Block(state) => {
             let base = col.base
@@ -1110,9 +1110,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     }
                 }
             }
-            var empty = spans
-            empty.clear()
-            return empty
+            spans.clear()
         },
         Rule.Bands => {
             var rest = col.take_spans()
@@ -1124,27 +1122,28 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                 }
                 unmade(col, s, mut rest)
             }
-            col.put_spans(spans)
-            return rest
+            spans.clear()
+            for s in rest {
+                spans.push(s)
+            }
+            col.put_spans(rest)
         },
         Rule.Sequence(list) => {
-            var rest = spans
             for r in list {
-                rest = try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, r, rest)
-                if rest.is_empty() {
+                try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, r, mut spans)
+                if spans.is_empty() {
                     break
                 }
             }
-            return rest
         },
         Rule.If { condition, then_run } => {
             // A condition the same at every block of the column passes the spans on whole.
             if spans.is_empty() {
-                return spans
+                return
             }
             let all = try uniform(rules, mut biomes, mut cur, condition)
             if all == NONE_HOLD {
-                return spans
+                return
             }
             if let Rule.Block(state) = tree[then_run] {
                 if all == ALL_HOLD {
@@ -1160,9 +1159,8 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                             }
                         }
                     }
-                    var empty = spans
-                    empty.clear()
-                    return empty
+                    spans.clear()
+                    return
                 }
                 // Fused Gradient + Rule.Block fast path (bedrock & deepslate on every column):
                 // writes directly into `col.made` without allocating `holding` or touching `col.holds`.
@@ -1195,8 +1193,12 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                             unmade(col, Span { run: s.run, top: high, bottom: low }, mut failing)
                         }
                     }
-                    col.put_spans(spans)
-                    return failing
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
                 }
                 // Fused StoneDepth + Rule.Block fast path (grass/dirt/sand/gravel/sandstone):
                 // writes directly into `col.made` without `holding` list or `split` overhead.
@@ -1219,7 +1221,6 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                             let r = usize(s.run)
                             if ceiling {
                                 let cut = bp.add(r).read() + most
-                                // `[s.bottom .. cut - 1]` holds; `[cut .. s.top]` fails.
                                 let hold_top = s.top.min(cut - 1)
                                 if hold_top >= s.bottom {
                                     var idx = usize.wrap(s.bottom - base)
@@ -1235,7 +1236,6 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                                 }
                             } else {
                                 let cut = tp.add(r).read() + ap.add(r).read() - most
-                                // `[cut .. s.top]` holds; `[s.bottom .. cut - 1]` fails.
                                 let hold_bot = s.bottom.max(cut)
                                 if s.top >= hold_bot {
                                     var idx = usize.wrap(hold_bot - base)
@@ -1252,13 +1252,48 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                             }
                         }
                     }
-                    col.put_spans(spans)
-                    return failing
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
+                }
+                // Fused YAbove + Rule.Block fast path when `not add`.
+                if let Condition.YAbove { anchor, multiplier, add } = rules.conditions[condition] {
+                    if not add {
+                        let level = mat.gen.resolve(anchor) + cur.depth * multiplier
+                        let base = col.base
+                        var failing = col.take_spans()
+                        unsafe {
+                            let mp = col.made.as_mut_ptr()
+                            for s in spans {
+                                let hold_bot = s.bottom.max(level)
+                                if s.top >= hold_bot {
+                                    var idx = usize.wrap(hold_bot - base)
+                                    let end = usize.wrap(s.top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_top = s.top.min(level - 1)
+                                if fail_top >= s.bottom {
+                                    failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                                }
+                            }
+                        }
+                        spans.clear()
+                        for s in failing {
+                            spans.push(s)
+                        }
+                        col.put_spans(failing)
+                        return
+                    }
                 }
                 var holding = col.take_spans()
                 var failing = col.take_spans()
                 try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
-                col.put_spans(spans)
                 if not holding.is_empty() {
                     let base = col.base
                     unsafe {
@@ -1274,25 +1309,39 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     }
                 }
                 col.put_spans(holding)
-                return failing
+                spans.clear()
+                for s in failing {
+                    spans.push(s)
+                }
+                col.put_spans(failing)
+                return
             }
             if all == ALL_HOLD {
-                return try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, spans)
+                try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, mut spans)
+                return
             }
             var holding = col.take_spans()
             var failing = col.take_spans()
             try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
-            col.put_spans(spans)
             if holding.is_empty() {
                 col.put_spans(holding)
-                return failing
+                spans.clear()
+                for s in failing {
+                    spans.push(s)
+                }
+                col.put_spans(failing)
+                return
             }
-            let rest = try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, holding)
-            for s in rest {
-                failing.push(s)
+            try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, mut holding)
+            spans.clear()
+            for s in failing {
+                spans.push(s)
             }
-            col.put_spans(rest)
-            return failing
+            for s in holding {
+                spans.push(s)
+            }
+            col.put_spans(failing)
+            col.put_spans(holding)
         },
         Rule.Ore(k) => {
             // Where no block of the chunk's narrowed volume has a positive vein density, no block
@@ -1310,7 +1359,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     }
                 }
                 if all_in {
-                    return spans
+                    return
                 }
             }
             let first = if flat { nv.index(rx, 0, rz) } else { 0 }
@@ -1350,8 +1399,11 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     rest.push(s)
                 }
             }
-            col.put_spans(spans)
-            return rest
+            spans.clear()
+            for s in rest {
+                spans.push(s)
+            }
+            col.put_spans(rest)
         },
     }
 }
@@ -1900,9 +1952,9 @@ pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, ma
                 pruned = true
             }
             if root != NOTHING and not col.top.is_empty() {
-                let all = col.spans()
-                let leftover = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
-                col.put_spans(leftover)
+                var all = col.spans()
+                try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
+                col.put_spans(all)
                 let col_xz = usize.wrap((z << 4) | x)
                 let w_low = f.write_low
                 let w_high = f.write_high
@@ -2067,8 +2119,8 @@ pub fn top_material<B: BlockBiomes>(f: Filled, functions: mut Functions, mat: Ma
     cur.update_xz(mat, x, z, gx, gz)
     var col = Runs.new(y, 1)
     col.add(y, y, 1, if under_fluid { y + 1 } else { i32.MIN })
-    let all = col.spans()
-    _ = try apply_spans(rules, rules.rules, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, rules.root, all)
+    var all = col.spans()
+    try apply_spans(rules, rules.rules, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, rules.root, mut all)
     return col.made[0]
 }
 
