@@ -5711,15 +5711,17 @@ impl Entities {
                     off.cart = true
                     off.flipped = c.flipped
                     off.cart_new = c.experimental
-                    // Let go by an activator rail: where it was then, as it was turned, its box
-                    // there (CAL-1329).
-                    if let (ex, ey, ez, eyaw, eflipped) = self.ejected_at {
-                        off.x = ex
-                        off.y = ey
-                        off.z = ez
-                        off.top = ey + (off.top - off.bottom)
-                        off.bottom = ey
-                        off.yaw = eyaw
+                }
+                // Let go by an activator rail or a vehicle destroyed mid-tick: where it was then,
+                // as it was turned, its box there (CAL-1329, CAL-1482, CAL-1488).
+                if let (ex, ey, ez, eyaw, eflipped) = self.ejected_at {
+                    off.x = ex
+                    off.y = ey
+                    off.z = ez
+                    off.top = ey + (off.top - off.bottom)
+                    off.bottom = ey
+                    off.yaw = eyaw
+                    if off.cart {
                         off.flipped = eflipped
                     }
                 }
@@ -10478,6 +10480,7 @@ impl Entities {
         let bb = b.body.bounding_box()
         let near = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y + f64(0.01f32), min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y - f64(0.01f32), max_z: bb.max_z + f64(0.2f32) }
         let removed_at = b.removed_at.take()
+        let removed_pos = b.removed_pos.take()
         let b_acted = b.acted.copy()
         let b_acted_after = b.acted_after.copy()
         b.acted.clear()
@@ -10487,14 +10490,18 @@ impl Entities {
         let removed = b.body.removed
         let moved_away = b.body.moved_away
         let riders = not b.body.passengers.is_empty()
+        let b_body_after = b.body.copy()
         self.all[i] = some(Entity.Boat(b))
         if removed {
+            let mine_team = self.thing_team(id)
             let (rem_act, rem_sound) = removed_at ?? (b_acted.len(), sounds.len())
             let (early, early_after) = slice_acted(b_acted, b_acted_after, 0, rem_act)
             let (late, late_after) = slice_acted(b_acted, b_acted_after, rem_act, b_acted.len())
             self.keep_acted(id, bb, early, early_after)
             if not moved_away {
+                self.ejected_at = removed_pos
                 self.dismount_removed_vehicle(id, rem_sound, f, m, blocks)
+                self.ejected_at = none
             }
             self.heard = rem_sound
             self.remove(id)
@@ -10505,6 +10512,7 @@ impl Entities {
                 self.shown_after.push(bubbled_after)
             }
             self.heard = sounds.len()
+            self.boat_pushes_removed(id, b_body_after, near, mine_team, lf, f, m, blocks, players)
             self.boat_ejected.clear()
             return
         }
@@ -10668,21 +10676,6 @@ impl Entities {
         // `MinecartTNT.tick`, CAL-1481).
         let cart_uuid = c.body.uuid
         let heard_before_end = sounds.len()
-        var early_end_acted = List<Acted>()
-        var early_end_after = List<usize>()
-        var early_end_blasts = List<Blast>()
-        var early_end_bb = bb
-        if removed {
-            c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
-            // Its splash's `SPLASH` kept as it's made (CAL-1126).
-            early_end_acted = c.acted.copy()
-            early_end_after = c.acted_after.copy()
-            early_end_blasts = c.blasts.copy()
-            early_end_bb = c.body.bounding_box()
-            c.acted.clear()
-            c.acted_after.clear()
-            c.blasts.clear()
-        }
         self.all[i] = some(Entity.Cart(c))
         // Those it threw off are where they get off in vanilla before it pushes, `dismountTo`,
         // out of its reach, so its push and its taking in leave them be (CAL-1333). Drain
@@ -10701,6 +10694,7 @@ impl Entities {
             self.seat_off(f, m, blocks)
         }
         if removed {
+            let mine_team = self.thing_team(id)
             if not blew {
                 let (ra, rsnd) = removed_at ?? (c_acted.len(), heard_before_end)
                 let split = if ra < act_pos { act_pos } else { ra }
@@ -10712,18 +10706,53 @@ impl Entities {
                     self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
                     self.ejected_at = none
                 }
+            }
+            var c_after: Minecart? = none
+            if self.at.contains(id) {
+                let slot = self.at[id]
+                if let Entity.Cart(snap) = self.all[slot] {
+                    var copy_c = snap.copy()
+                    copy_c.body.passengers.clear()
+                    c_after = some(copy_c)
+                }
+            }
+            if not blew {
+                let (_, rsnd) = removed_at ?? (c_acted.len(), heard_before_end)
                 self.heard = rsnd
                 self.remove(id)
             }
             let (post, post_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
             self.keep_acted_as(id, bb, true, post, post_after)
-            self.keep_acted_as(id, early_end_bb, true, early_end_acted, early_end_after)
-            for b in early_end_blasts {
-                var blast = b.copy()
-                blast.source_uuid = some(cart_uuid)
-                self.shown.push(Shown.Blew(blast))
-                self.shown_by.push(id)
-                self.shown_after.push(sounds.len())
+            // Broken in its move, it still runs `OldMinecartBehavior.pushAndPickupEntities`
+            // (CAL-1488) and then `tick_end`: its fluids and lava, which hurts what's removed as
+            // it would, heard again (CAL-386), and its TNT `tick_end` explosions (`fuse == 0` or
+            // `horizontalCollision && speedSqr >= 0.01`, `MinecartTNT.tick`, CAL-1481).
+            if let held_c = c_after {
+                var after_c = held_c
+                if ticked.push and not self.carts_experimental {
+                    self.thrown_off = thrown
+                    self.cart_pushes_removed(mut after_c, mine_team, lf, f, m, blocks, players)
+                    self.thrown_off.clear()
+                }
+                after_c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
+                let early_end_acted = after_c.acted.copy()
+                let early_end_after = after_c.acted_after.copy()
+                let early_end_blasts = after_c.blasts.copy()
+                let early_end_bb = after_c.body.bounding_box()
+                after_c.acted.clear()
+                after_c.acted_after.clear()
+                after_c.blasts.clear()
+                if blew and self.at.contains(id) {
+                    self.all[self.at[id]] = some(Entity.Cart(after_c))
+                }
+                self.keep_acted_as(id, early_end_bb, true, early_end_acted, early_end_after)
+                for b in early_end_blasts {
+                    var blast = b.copy()
+                    blast.source_uuid = some(cart_uuid)
+                    self.shown.push(Shown.Blew(blast))
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                }
             }
             self.heard = sounds.len()
             return
@@ -10743,6 +10772,7 @@ impl Entities {
         back.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
         let bb2 = back.body.bounding_box()
         let end_removed_at = back.removed_at.take()
+        let end_removed_pos = back.removed_pos.take()
         let end_acted = back.acted.copy()
         let end_acted_after = back.acted_after.copy()
         back.acted.clear()
@@ -10765,7 +10795,9 @@ impl Entities {
             let (post, post_after) = slice_acted(end_acted, end_acted_after, ra, end_acted.len())
             self.keep_acted_as(id, bb2, true, pre, pre_after)
             if not end_moved_away {
+                self.ejected_at = end_removed_pos
                 self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                self.ejected_at = none
             }
             self.heard = rsnd
             self.remove(id)
@@ -11125,6 +11157,184 @@ impl Entities {
             let ob = self.body_at(other) else continue
             self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
         }
+    }
+
+    // Effective pushable bounds and (x, z) of `p` during a removed vehicle `vehicle`'s
+    // post-removal push pass: if `p` was just dismounted by `dismount_removed_vehicle` from
+    // `vehicle`, resolves their `dismountVehicle` landing spot (`off_spot`) so post-removal
+    // `push` checks use their post-dismount position rather than their pre-dismount seat (CAL-1488).
+    fn player_push_after_dismount<B: CollisionBlocks>(self, vehicle: i32, p: Follower, f: Facts, m: MovementStates, blocks: B) -> (Aabb, f64, f64)? {
+        let pb = p.pushable else return none
+        for off in self.players_off {
+            if off.vehicle == vehicle and off.rider == p.id and off.gone {
+                let heights: List<f32> = [p.height]
+                let mover = Mover { y: p.y, fall: 0.0, descending: p.discrete, walks_on_snow: false }
+                let ((px, py, pz), _) = self.off_spot(f, m, blocks, off, (p.x, p.y, p.z), p.width, heights, (p.width, p.height), mover)
+                let hw = f64(p.width) / 2.0
+                let box_now = Aabb { min_x: px - hw, min_y: py, min_z: pz - hw, max_x: px + hw, max_y: py + f64(p.height), max_z: pz + hw }
+                return some((box_now, px, pz))
+            }
+        }
+        return some((pb, p.x, p.z))
+    }
+
+    // `OldMinecartBehavior.pushAndPickupEntities` for a minecart `c` removed earlier in its own
+    // tick (CAL-1488): Vanilla does not guard `pushAndPickupEntities` with `!isRemoved()`, so
+    // overlapping pushable minecarts (both branches) and overlapping players, iron golems, and
+    // passengers when rideable with `horizontalDistanceSqr >= 0.01` still get pushed.
+    fn cart_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, c: mut Minecart, mine: i32?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
+        let id = c.body.id
+        let bb = c.body.bounding_box()
+        let hit = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y, min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y, max_z: bb.max_z + f64(0.2f32) }
+        if c.rideable() and c.body.vx * c.body.vx + c.body.vz * c.body.vz >= 0.01 {
+            for other in self.found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
+                if self.players_in.contains(other) {
+                    for p in players {
+                        if p.id != other {
+                            continue
+                        }
+                        if not self.team_lets_push(mine, p.side.team) {
+                            continue
+                        }
+                        let (pb, px, pz) = self.player_push_after_dismount(id, p, f, m, blocks) else continue
+                        if pb.intersects(hit.min_x, hit.min_y, hit.min_z, hit.max_x, hit.max_y, hit.max_z) {
+                            self.pushed_off_removed_cart(other, mut c, px, pz, lf, f, blocks)
+                        }
+                    }
+                    continue
+                }
+                let pushable = if self.is_boat(other) or self.is_cart(other) { self.team_lets_push(mine, self.thing_team(other)) } else { self.mob_pushable(other, mine, lf, f, blocks) }
+                if not pushable {
+                    continue
+                }
+                let golem = self.is_mob(other) and self.mob(other).species == IRON_GOLEM
+                if not golem and not self.is_cart(other) and self.vehicle_of(other) == none {
+                    continue
+                }
+                let ob = self.body_at(other) else continue
+                self.pushed_off_removed_cart(other, mut c, ob.x, ob.z, lf, f, blocks)
+            }
+            return
+        }
+        for other in self.found(hit, id, CARTS) {
+            let ob = self.body_at(other) else continue
+            self.pushed_off_removed_cart(other, mut c, ob.x, ob.z, lf, f, blocks)
+        }
+    }
+
+    // `other.push(c)` for a minecart `c` removed earlier in its own tick (CAL-1488).
+    fn pushed_off_removed_cart<B: CollisionBlocks + EntityTicking>(mut self, other: i32, c: mut Minecart, ox: f64, oz: f64, lf: LivingFacts, f: Facts, blocks: B) {
+        if self.is_cart(other) {
+            self.cart_pushes_removed_cart(other, mut c)
+            return
+        }
+        if self.is_boat(other) {
+            let ob = self.body_at(other) else return
+            if not (c.body.bounding_box().min_y <= ob.bounding_box().min_y) {
+                return
+            }
+        }
+        if c.body.no_physics {
+            return
+        }
+        let player = self.players_in.contains(other)
+        if not player {
+            let ob = self.body_at(other) else return
+            if ob.no_physics {
+                return
+            }
+        }
+        let q = push_between(ox, oz, c.body.x, c.body.z) else return
+        let (xa, za) = q
+        if player {
+            self.player_pushes.push((other, -xa, -za))
+        } else if self.is_boat(other) {
+            var o = self.lend_boat(other) else return
+            if o.body.passengers.is_empty() {
+                o.body.push(-xa, 0.0, -za)
+            }
+            self.give_back_boat(o)
+        } else {
+            var o = self.lend_mob(other) else return
+            if o.sleeping() {
+                self.give_back_mob(o)
+                return
+            }
+            let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
+            if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
+                o.living.body.push(-xa, 0.0, -za)
+            }
+            self.give_back_mob(o)
+        }
+        if c.body.passengers.is_empty() {
+            c.body.push(xa, 0.0, za)
+        }
+    }
+
+    // `AbstractMinecart.push` of the removed minecart `c` by the live minecart `me` (CAL-1488).
+    fn cart_pushes_removed_cart(mut self, me: i32, c: mut Minecart) {
+        let a = self.body_at(me) else return
+        if a.no_physics or c.body.no_physics or a.passengers.contains(c.body.id) {
+            return
+        }
+        var xa = c.body.x - a.x
+        var za = c.body.z - a.z
+        var dd = xa * xa + za * za
+        if not (dd >= f64(1.0e-4f32)) {
+            return
+        }
+        dd = dd.sqrt()
+        xa = xa / dd
+        za = za / dd
+        var pow = 1.0 / dd
+        if pow > 1.0 {
+            pow = 1.0
+        }
+        xa = xa * pow * f64(0.1f32) * 0.5
+        za = za * pow * f64(0.1f32) * 0.5
+        let (xo, zo) = if self.carts_experimental { (a.vx, a.vz) } else { (c.body.x - a.x, c.body.z - a.z) }
+        let len = (xo * xo + zo * zo).sqrt()
+        let (dx, dz) = if len < f64(1.0e-5f32) { (0.0, 0.0) } else { (xo / len, zo / len) }
+        let yaw = a.y_rot * 0.017453292f32
+        let (fx, fz) = (f64(table_cos(f64(yaw))), f64(table_sin(f64(yaw))))
+        let flen = (fx * fx + fz * fz).sqrt()
+        let (nx, nz) = if flen < f64(1.0e-5f32) { (0.0, 0.0) } else { (fx / flen, fz / flen) }
+        let dot = (dx * nx + dz * nz).abs()
+        if dot < f64(0.8f32) and not self.carts_experimental {
+            return
+        }
+        let furnace_me = self.cart_furnace(me)
+        let furnace_other = c.is_furnace()
+        if furnace_other and not furnace_me {
+            var ca = self.lend_cart(me) else return
+            ca.body.vx = ca.body.vx * 0.2
+            ca.body.vz = ca.body.vz * 0.2
+            ca.body.push(c.body.vx - xa, 0.0, c.body.vz - za)
+            self.give_back_cart(ca)
+            c.body.vx = c.body.vx * 0.95
+            c.body.vz = c.body.vz * 0.95
+            return
+        }
+        if furnace_me and not furnace_other {
+            c.body.vx = c.body.vx * 0.2
+            c.body.vz = c.body.vz * 0.2
+            c.body.push(a.vx + xa, 0.0, a.vz + za)
+            var ca = self.lend_cart(me) else return
+            ca.body.vx = ca.body.vx * 0.95
+            ca.body.vz = ca.body.vz * 0.95
+            self.give_back_cart(ca)
+            return
+        }
+        let xdd = (c.body.vx + a.vx) / 2.0
+        let zdd = (c.body.vz + a.vz) / 2.0
+        var ca = self.lend_cart(me) else return
+        ca.body.vx = ca.body.vx * 0.2
+        ca.body.vz = ca.body.vz * 0.2
+        ca.body.push(xdd - xa, 0.0, zdd - za)
+        self.give_back_cart(ca)
+        c.body.vx = c.body.vx * 0.2
+        c.body.vz = c.body.vz * 0.2
+        c.body.push(xdd + xa, 0.0, zdd + za)
     }
 
     // `NewMinecartBehavior.pushAndPickupEntities` of the minecart `id` (CAL-315), after its tick
@@ -11689,6 +11899,104 @@ impl Entities {
             self.give_back_boat(o)
         } else if self.is_cart(other) {
             // A minecart's, `Entity.push`, where nothing rides it (CAL-749).
+            var o = self.lend_cart(other) else return
+            if o.body.passengers.is_empty() {
+                o.body.push(xa, 0.0, za)
+            }
+            self.give_back_cart(o)
+        } else {
+            var o = self.lend_mob(other) else return
+            let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
+            if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
+                o.living.body.push(xa, 0.0, za)
+            }
+            self.give_back_mob(o)
+        }
+    }
+
+    // `AbstractBoat.tick`'s end push loop for a boat `id` removed earlier in its own tick
+    // (`on_fire`, below-world, cactus, fire, or lava, CAL-1488): Vanilla runs the loop even when
+    // `isRemoved()`, pushing overlapping boats, minecarts, players (including a just-dismounted
+    // player), `#cannot_be_pushed_onto_boats` mobs, wide mobs, and riding mobs.
+    fn boat_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, id: i32, me: Body, near: Aabb, mine: i32?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
+        for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
+            if self.players_in.contains(other) {
+                if self.boat_ejected.contains(other) {
+                    continue
+                }
+                for p in players {
+                    if p.id != other {
+                        continue
+                    }
+                    if not self.team_lets_push(mine, p.side.team) {
+                        continue
+                    }
+                    let (pb, px, pz) = self.player_push_after_dismount(id, p, f, m, blocks) else continue
+                    if pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+                        self.boat_push_removed(me, other, pb.min_y, px, pz, lf, f, blocks)
+                    }
+                }
+                continue
+            }
+            if self.is_boat(other) {
+                if not self.team_lets_push(mine, self.thing_team(other)) {
+                    continue
+                }
+                let ob = self.body_at(other) else continue
+                if ob.bounding_box().min_y < me.bounding_box().max_y {
+                    self.boat_push_removed(me, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                }
+                continue
+            }
+            if self.is_cart(other) {
+                if not self.team_lets_push(mine, self.thing_team(other)) {
+                    continue
+                }
+                let ob = self.body_at(other) else continue
+                self.boat_push_removed(me, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                continue
+            }
+            if not self.mob_pushable(other, mine, lf, f, blocks) {
+                continue
+            }
+            let mob = self.lend_mob(other) else continue
+            let (my, mx, mz) = (mob.living.body.bounding_box().min_y, mob.living.body.x, mob.living.body.z)
+            let fits = mob.living.body.vehicle == none and mob.living.body.width < 1.375f32 and not kept_off_boats(mob.species)
+            self.give_back_mob(mob)
+            if fits {
+                continue
+            }
+            self.boat_push_removed(me, other, my, mx, mz, lf, f, blocks)
+        }
+    }
+
+    // `AbstractBoat.push` of `other` by a removed boat `me` (CAL-1488).
+    fn boat_push_removed<B: CollisionBlocks + EntityTicking>(mut self, me: Body, other: i32, min_y: f64, ox: f64, oz: f64, lf: LivingFacts, f: Facts, blocks: B) {
+        let boat = self.is_boat(other)
+        if not boat and not (min_y <= me.bounding_box().min_y) {
+            return
+        }
+        if me.no_physics {
+            return
+        }
+        let player = self.players_in.contains(other)
+        if not player {
+            let ob = self.body_at(other) else return
+            if ob.no_physics {
+                return
+            }
+        }
+        let q = push_between(me.x, me.z, ox, oz) else return
+        let (xa, za) = q
+        if player {
+            self.player_pushes.push((other, xa, za))
+        } else if boat {
+            var o = self.lend_boat(other) else return
+            if o.body.passengers.is_empty() {
+                o.body.push(xa, 0.0, za)
+            }
+            self.give_back_boat(o)
+        } else if self.is_cart(other) {
             var o = self.lend_cart(other) else return
             if o.body.passengers.is_empty() {
                 o.body.push(xa, 0.0, za)
@@ -12848,15 +13156,15 @@ impl Entities {
     }
 
     /// `FishingHook.pullEntity` of the entity `id` of the level by x, y, z, `setDeltaMovement`,
-    /// where it's moved here, `canSimulateMovement`, which a boat a player steers, its first
-    /// rider, isn't (CAL-214, CAL-418). A player, not among these, is pulled by their own,
-    /// `hook_pulls` (CAL-1369).
-    pub fn pull_entity(mut self, id: i32, x: f64, y: f64, z: f64) {
+    /// where it's moved here, `canSimulateMovement`, which a boat or living mount a player steers
+    /// isn't (CAL-214, CAL-418, CAL-1488), and a shulker (`body.still`) keeps zero velocity. A
+    /// player, not among these, is pulled by their own, `hook_pulls` (CAL-1369).
+    pub fn pull_entity(mut self, id: i32, x: f64, y: f64, z: f64, steers_pigs: bool, steers_striders: bool) {
         if not self.at.contains(id) {
             return
         }
         let riders = self.passengers_of(id)
-        let steered = not riders.is_empty() and self.players_in.contains(riders[0])
+        let steered = not riders.is_empty() and (self.players_in.contains(riders[0]) or self.riding_player(riders[0]) != none)
         let i = self.at[id]
         let e = self.all[i].take() else return
         self.all[i] = some(match e {
@@ -12876,9 +13184,12 @@ impl Entities {
             },
             Entity.Mob(o) => {
                 var a = o
-                a.living.body.vx = a.living.body.vx + x
-                a.living.body.vy = a.living.body.vy + y
-                a.living.body.vz = a.living.body.vz + z
+                let mob_steered = steered and a.player_steers(riders[0], steers_pigs, steers_striders)
+                if not a.living.body.still and not mob_steered {
+                    a.living.body.vx = a.living.body.vx + x
+                    a.living.body.vy = a.living.body.vy + y
+                    a.living.body.vz = a.living.body.vz + z
+                }
                 Entity.Mob(a)
             },
             Entity.Fireball(b) => {
@@ -17577,8 +17888,9 @@ impl Entities {
                 }
                 var body = had
                 // Bounced only where the server moves it, `canSimulateMovement`: not a vehicle a
-                // player steers, whose client does (CAL-1407).
-                if p.bounce and body.owned and self.steering_player(id, players) == none {
+                // player steers, whose client does (CAL-1407), and not a shulker (`body.still`),
+                // whose `setDeltaMovement` is a no-op (CAL-1488).
+                if p.bounce and body.owned and not body.still and self.steering_player(id, players) == none {
                     let (sx, sy, sz) = (step_x(p.movement), step_y(p.movement), step_z(p.movement))
                     if p.movement == EAST or p.movement == WEST {
                         body.vx = f64(sx)

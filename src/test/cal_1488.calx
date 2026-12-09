@@ -1,0 +1,415 @@
+/// Unit tests for CAL-1488 (Round 39 normal-play fixes across vehicles-leads #1-#3,
+/// movement #1-#2, and items-inventory #1):
+/// 1. `Minecart.hurt` recording `self.removed_pos` (`vehicles-leads` #1):
+///    When a ridden minecart breaks on a cactus/fire/lava during `OldMinecartBehavior.moveAlongTrack`,
+///    `Minecart.hurt` captures the pre-snap `(x, y, z, y_rot, flipped)` in `self.removed_pos`, so
+///    riders dismount and emit `ENTITY_DISMOUNT` at `ry` (flat rail) or `ry + 1.0` (ascending rail)
+///    rather than the post-snap `ny`.
+/// 2. `Entities.cart_ticked` running `cart_pushes` when removed (`vehicles-leads` #2):
+///    `OldMinecartBehavior.tick` calls `pushAndPickupEntities` even when `isRemoved()` is true, so
+///    a minecart breaking on a cactus/lava during its tick still pushes overlapping minecarts,
+///    players, iron golems, and riding mobs.
+/// 3. Post-removal `Boat.tick_rest` movement (`on_fire`) and `Entities.boat_on` `boat_pushes`
+///    (`vehicles-leads` #3):
+///    After `base_tick` (`on_fire` / below-world) or `blocks_act` (cactus / fire / lava) removes a
+///    boat, it still runs `float_boat`/`move_boat`/`tick_bubble_column` (for `base_tick` removal)
+///    and the entity push loop (`boat_pushes_removed`), while preserving pre-move rider dismount
+///    coordinates (`removed_pos`).
+/// 4. Shulker (`body.still`) velocity immutability (`movement` #1):
+///    `Shulker.setDeltaMovement` is a no-op, so `Entities.piston_push` (Slime Block bounce),
+///    `Body.bubble_column`, and `Entities.pull_entity` leave Shulker velocity at `(0, 0, 0)` and
+///    do not cause bogus Slime/Shelf Mushroom bounce events.
+/// 5. `Entities.pull_entity` skipping pull velocity on player-steered `Entity.Mob` mounts
+///    (`movement` #2, `items-inventory` #1):
+///    Matches Vanilla `FishingHook.pullEntity` -> `entity.canSimulateMovement()` across saddled
+///    equines, nautiluses, harnessed Happy Ghasts (off vs on still timeout), stick-steered Pigs
+///    and Striders, Boats, and Minecarts.
+module test.cal_1488
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.boat.{Boat}
+import world.body.{Body}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.living.{LivingFacts}
+import world.minecart.{Minecart}
+import world.mob.{HAPPY_GHAST, HORSE, Mob, NAUTILUS, PIG, SHULKER, STRIDER}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    minecart_hurt_removed_pos_on_rails(v, rsa)
+    removed_minecart_runs_cart_pushes(v, rsa)
+    removed_boat_post_removal_move_and_pushes(v, rsa)
+    shulker_velocity_immutable(v, rsa)
+    pull_entity_skips_player_steered_mounts(v)
+    println("ok")
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn parse_vec3_from_reply(reply: String) -> (f64, f64, f64) {
+    let lb = reply.find("[") ?? panic("no '[' in reply: {reply}")
+    let rb = reply.find("]") ?? panic("no ']' in reply: {reply}")
+    let inner = reply[lb + 1..rb]
+    let parts = inner.split(",")
+    assert(parts.len() == 3, "expected 3 values in: {reply}")
+    var vals = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") {
+            s = s[..s.len() - 1]
+        }
+        let n = f64.parse(s) ?? panic("bad float {s} in {reply}")
+        vals.push(n)
+    }
+    return (vals[0], vals[1], vals[2])
+}
+
+fn item_tag(id: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(m)
+}
+
+// Fix 1 (vehicles-leads #1): `Minecart.hurt` captures `self.removed_pos` so ridden minecarts
+// broken on cactus during `move_along_track` dismount riders at pre-snap `ry` (flat rail) or
+// `ry + 1.0` (ascending rail) instead of post-snap `ny`.
+fn minecart_hurt_removed_pos_on_rails(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1488-cart-pos"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -50 10 minecraft:air"))
+    rig.console(String("tp Watch 0.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 1a. Flat rail at (0, -60, 0) into cactus at (1, -60, 0) on sand: player `Watch` rides the
+    // pre-damaged cart (player's seated Y is `cart.y - 0.35 = -60.2875`), so when it breaks
+    // during `move_along_track`, `Math.max(player.y, cart.y)` dismounts `Watch` at pre-snap
+    // `y = -60.0` (NOT post-snap `-59.9375`).
+    rig.console(String("setblock 1 -61 0 minecraft:sand"))
+    rig.console(String("setblock 1 -60 0 minecraft:cactus"))
+    rig.console(String("setblock 0 -60 0 minecraft:rail[shape=east_west]"))
+    rig.console(String("summon minecraft:minecart 0.5 -59.9375 0.5 \{Motion:[0.3d,0.0d,0.0d],Tags:[\"c1488_flat\"]\}"))
+    rig.console(String("ride Watch mount @e[tag=c1488_flat,limit=1]"))
+    rig.console(String("damage @e[tag=c1488_flat,limit=1] 3.5 minecraft:generic"))
+    rig.tick()
+    let gone_flat = answer(mut rig, String("execute if entity @e[tag=c1488_flat]"))
+    assert(gone_flat.contains("Test failed"), "flat rail cart should break on cactus: {gone_flat}")
+    let flat_pos = answer(mut rig, String("data get entity Watch Pos"))
+    let (_, fy, _) = parse_vec3_from_reply(flat_pos)
+    assert((fy - (-60.0)).abs() < 1.0e-6, "flat rail cactus break must dismount player at pre-snap y=-60.0, got {fy} ({flat_pos})")
+    rig.console(String("tp Watch 0.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 1b. Ascending east rail at (0, -60, 4) with cactus at (1, -59, 4) on sand at (1, -60, 4):
+    // pre-damaged cart breaks during `move_along_track` at pre-snap y = ry + 1.0 = -59.0.
+    rig.console(String("setblock 1 -60 4 minecraft:sand"))
+    rig.console(String("setblock 1 -59 4 minecraft:cactus"))
+    rig.console(String("setblock 0 -60 4 minecraft:rail[shape=ascending_east]"))
+    rig.console(String("summon minecraft:minecart 0.5 -59.5 4.5 \{Motion:[0.3d,0.0d,0.0d],Tags:[\"c1488_asc\"],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,NoGravity:1b,Invulnerable:1b,Tags:[\"p1488_asc\"]\}]\}"))
+    rig.console(String("damage @e[tag=c1488_asc,limit=1] 3.5 minecraft:generic"))
+    rig.tick()
+    let gone_asc = answer(mut rig, String("execute if entity @e[tag=c1488_asc]"))
+    assert(gone_asc.contains("Test failed"), "ascending rail cart should break on cactus: {gone_asc}")
+    let asc_pos = answer(mut rig, String("data get entity @e[tag=p1488_asc,limit=1] Pos"))
+    let (_, ay, _) = parse_vec3_from_reply(asc_pos)
+    assert((ay - (-59.0)).abs() < 1.0e-6, "ascending rail cactus break must dismount rider at pre-snap y=-59.0, got {ay} ({asc_pos})")
+
+    stopped(mut rig)
+    println("ok 1 Minecart.hurt removed_pos on flat and ascending rails")
+}
+
+// Fix 2 (vehicles-leads #2): `Entities.cart_ticked` runs `cart_pushes` even when the minecart was
+// removed earlier in the same tick, pushing overlapping minecarts and iron golems.
+fn removed_minecart_runs_cart_pushes(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1488-cart-push"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -50 10 minecraft:air"))
+    rig.console(String("tp Watch 2.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Cart A (moving east into cactus at x=5) breaks during tick while overlapping Cart B behind it
+    // on the same rail and an Iron Golem beside it -> both Cart B and Iron Golem get pushed.
+    rig.console(String("setblock 5 -61 0 minecraft:sand"))
+    rig.console(String("setblock 5 -60 0 minecraft:cactus"))
+    rig.console(String("setblock 3 -60 0 minecraft:rail[shape=east_west]"))
+    rig.console(String("setblock 4 -60 0 minecraft:rail[shape=east_west]"))
+    rig.console(String("summon minecraft:minecart 4.4 -59.9375 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1488_a\"]\}"))
+    rig.console(String("damage @e[tag=c1488_a,limit=1] 3.5 minecraft:generic"))
+    rig.console(String("summon minecraft:minecart 3.8 -59.9375 0.5 \{Motion:[0.0d,0.0d,0.0d],Tags:[\"c1488_b\"]\}"))
+    rig.console(String("summon minecraft:iron_golem 4.4 -60.0 1.2 \{NoAI:1b,Tags:[\"g1488_c\"]\}"))
+    rig.tick()
+
+    let gone_a = answer(mut rig, String("execute if entity @e[tag=c1488_a]"))
+    assert(gone_a.contains("Test failed"), "cart A must be broken on cactus: {gone_a}")
+    let mot_b = answer(mut rig, String("data get entity @e[tag=c1488_b,limit=1] Motion"))
+    let (bvx, _, _) = parse_vec3_from_reply(mot_b)
+    assert(bvx.abs() > 1.0e-5, "adjacent minecart B must be pushed by removed cart A, got {mot_b}")
+    let mot_g = answer(mut rig, String("data get entity @e[tag=g1488_c,limit=1] Motion"))
+    let (_, _, gvz) = parse_vec3_from_reply(mot_g)
+    assert(gvz > 1.0e-5, "adjacent iron golem must be pushed +Z by removed fast cart A, got {mot_g}")
+
+    stopped(mut rig)
+    println("ok 2 removed minecart runs post-removal cart_pushes")
+}
+
+// Fix 3 (vehicles-leads #3): Post-removal `Boat.tick_rest` (`on_fire` death runs `float_boat` and
+// `move_boat`) and `Entities.boat_on` (`boat_pushes_removed` pushes overlapping boats, minecarts,
+// and wide/non-boardable mobs), while riders dismount at pre-move `removed_pos`.
+fn removed_boat_post_removal_move_and_pushes(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1488-boat-rem"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 14 -61 14 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -50 14 minecraft:air"))
+    rig.console(String("tp Watch 2.5 -58 10.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 3a. Boat A with Fire:20s + 35 damage dies in `base_tick` (`on_fire`), still runs
+    // `float_boat` + `move_boat` eastward (+X) so it reaches and pushes Boat B ahead of it.
+    // Initially centers are 1.65 blocks apart (> 1.375 + 0.2 = 1.575, so no overlap before moving!),
+    // and after `float_boat` (landFriction=0.6) + `move_boat` (+0.24 X) distance becomes ~1.41 (< 1.575).
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 0.5 \{Fire:20s,Motion:[0.4d,0.0d,0.0d],Tags:[\"b1488_a\"]\}"))
+    rig.console(String("damage @e[tag=b1488_a,limit=1] 3.5 minecraft:generic"))
+    rig.console(String("summon minecraft:oak_boat 2.15 -60.0 0.5 \{Motion:[0.0d,0.0d,0.0d],Tags:[\"b1488_b\"]\}"))
+    rig.tick()
+
+    let gone_ba = answer(mut rig, String("execute if entity @e[tag=b1488_a]"))
+    assert(gone_ba.contains("Test failed"), "boat A must die from on_fire: {gone_ba}")
+    let mot_bb = answer(mut rig, String("data get entity @e[tag=b1488_b,limit=1] Motion"))
+    let (bbx, _, _) = parse_vec3_from_reply(mot_bb)
+    assert(bbx > 1.0e-5, "boat B must be pushed +X after boat A moves post-on_fire death, got {mot_bb}")
+
+    // 3b. Boat C breaks on cactus in `blocks_act` and pushes overlapping minecart M and Iron Golem G.
+    rig.console(String("setblock 7 -61 0 minecraft:sand"))
+    rig.console(String("setblock 7 -60 0 minecraft:cactus"))
+    rig.console(String("summon minecraft:oak_boat 6.35 -60.0 0.5 \{Tags:[\"b1488_c\"]\}"))
+    rig.console(String("damage @e[tag=b1488_c,limit=1] 3.5 minecraft:generic"))
+    rig.console(String("summon minecraft:minecart 5.3 -60.0 0.5 \{Tags:[\"m1488_c\"]\}"))
+    rig.console(String("summon minecraft:iron_golem 6.35 -60.0 1.6 \{NoAI:1b,Tags:[\"g1488_b\"]\}"))
+    rig.tick()
+
+    let gone_bc = answer(mut rig, String("execute if entity @e[tag=b1488_c]"))
+    assert(gone_bc.contains("Test failed"), "boat C must break on cactus: {gone_bc}")
+    let mot_mc = answer(mut rig, String("data get entity @e[tag=m1488_c,limit=1] Motion"))
+    let (mcx, _, _) = parse_vec3_from_reply(mot_mc)
+    assert(mcx < -1.0e-5, "minecart M must be pushed -X by cactus-broken boat C, got {mot_mc}")
+    let mot_gb = answer(mut rig, String("data get entity @e[tag=g1488_b,limit=1] Motion"))
+    let (_, _, gbz) = parse_vec3_from_reply(mot_gb)
+    assert(gbz > 1.0e-5, "iron golem G must be pushed +Z by cactus-broken boat C, got {mot_gb}")
+
+    // 3c. Ridden boat D dies of `on_fire` in `base_tick` while moving: Pig dismounts at pre-move
+    // `removed_pos` x = 0.5 (not post-move x = 0.74).
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 5.5 \{Fire:20s,Motion:[0.4d,0.0d,0.0d],Tags:[\"b1488_d\"],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,NoGravity:1b,Invulnerable:1b,Tags:[\"p1488_d\"]\}]\}"))
+    rig.console(String("damage @e[tag=b1488_d,limit=1] 3.5 minecraft:generic"))
+    rig.tick()
+    let pd_pos = answer(mut rig, String("data get entity @e[tag=p1488_d,limit=1] Pos"))
+    let (pdx, _, _) = parse_vec3_from_reply(pd_pos)
+    assert((pdx - 0.5).abs() < 1.0e-6, "on_fire-killed boat rider must dismount at pre-move x=0.5, got {pdx} ({pd_pos})")
+
+    stopped(mut rig)
+    println("ok 3 removed boat post-removal movement, pushes, and pre-move dismount")
+}
+
+// Fix 4 (movement #1): Shulker (`body.still == true`) keeps zero velocity across Slime Block
+// piston push, bubble columns, and fishing hook pull.
+fn shulker_velocity_immutable(v: Vanilla, rsa: RsaKey) {
+    // 4a. Direct `Body.bubble_column` check: `still == true` keeps `vy == 0.0`, while resetting
+    // fall distance when `not above`.
+    var sb = Body.made(10, 77, 0.5, 0.0, 0.5, 1.0f32, 1.0f32, 0.5f32, 0.08)
+    sb.still = true
+    sb.fall = 5.0
+    sb.bubble_column(false, true)
+    assert(sb.vy == 0.0, "still body above upward bubble column must keep vy=0, got {sb.vy}")
+    assert(sb.fall == 5.0, "above bubble column must not reset fall")
+    sb.bubble_column(true, true)
+    assert(sb.vy == 0.0, "still body above downward bubble column must keep vy=0, got {sb.vy}")
+    sb.bubble_column(false, false)
+    assert(sb.vy == 0.0, "still body inside upward bubble column must keep vy=0, got {sb.vy}")
+    assert(sb.fall == 0.0, "inside bubble column must still reset fall distance")
+    sb.fall = 3.0
+    sb.bubble_column(true, false)
+    assert(sb.vy == 0.0, "still body inside downward bubble column must keep vy=0, got {sb.vy}")
+    assert(sb.fall == 0.0, "inside downward bubble column must still reset fall distance")
+
+    // 4b. Full server: downward Slime Block piston push onto Shulker resting on Slime Block,
+    // plus Shulker in upward bubble column -> Motion stays [0.0, 0.0, 0.0] in both cases.
+    let (made, c) = one_player(v, rsa, String("cal1488-shulker"), String("Watch"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Watch"))
+    rig.console(String("gamemode creative Watch"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -50 10 minecraft:air"))
+    rig.console(String("tp Watch 2.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Downward slime-block piston push on a Shulker sitting on a slime block.
+    rig.console(String("setblock 0 -61 0 minecraft:slime_block"))
+    rig.console(String("setblock 0 -58 0 minecraft:piston[facing=down]"))
+    rig.console(String("setblock 0 -59 0 minecraft:slime_block"))
+    rig.console(String("summon minecraft:shulker 0.5 -60.0 0.5 \{NoAI:1b,Tags:[\"sh1488_piston\"]\}"))
+    rig.console(String("setblock 0 -57 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    let mot_p = answer(mut rig, String("data get entity @e[tag=sh1488_piston,limit=1] Motion"))
+    let (pvx, pvy, pvz) = parse_vec3_from_reply(mot_p)
+    assert(pvx == 0.0 and pvy == 0.0 and pvz == 0.0, "slime piston push must leave shulker Motion at 0, got {mot_p}")
+
+    // Shulker inside a soul-sand bubble column.
+    rig.console(String("setblock 4 -61 0 minecraft:soul_sand"))
+    rig.console(String("setblock 3 -60 0 minecraft:glass"))
+    rig.console(String("setblock 5 -60 0 minecraft:glass"))
+    rig.console(String("setblock 4 -60 -1 minecraft:glass"))
+    rig.console(String("setblock 4 -60 1 minecraft:glass"))
+    rig.console(String("setblock 4 -60 0 minecraft:bubble_column[drag=false]"))
+    rig.console(String("summon minecraft:shulker 4.5 -60.0 0.5 \{NoAI:1b,Tags:[\"sh1488_bub\"]\}"))
+    rig.tick()
+    rig.tick()
+    let mot_b = answer(mut rig, String("data get entity @e[tag=sh1488_bub,limit=1] Motion"))
+    let (bvx, bvy, bvz) = parse_vec3_from_reply(mot_b)
+    assert(bvx == 0.0 and bvy == 0.0 and bvz == 0.0, "bubble column must leave shulker Motion at 0, got {mot_b}")
+
+    stopped(mut rig)
+    println("ok 4 Shulker velocity immutable across piston, bubble column, and pull")
+}
+
+// Fix 4c + Fix 5 (movement #2, items-inventory #1): `Entities.pull_entity` leaves Shulkers still
+// and skips pull velocity on player-steered `Entity.Mob` mounts (saddled equine/nautilus,
+// stick-steered pig/strider, harnessed Happy Ghast off still timeout) and Boats, while still
+// pulling unsteered mounts and player-ridden Minecarts.
+fn pull_entity_skips_player_steered_mounts(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    var es = Entities.new()
+    let pid = 900
+    let puuid = (101i64, 202i64)
+
+    // 4c. Shulker is never pulled by fishing hook.
+    let sh = Mob.made(lf, mf, SHULKER, 1, 10, 1, 0.5, 0.0, 0.5)
+    es.add_mob(sh)
+    es.pull_entity(10, 0.5, 0.2, -0.3, false, false)
+    let sh_b = es.mob(10).living.body
+    assert(sh_b.vx == 0.0 and sh_b.vy == 0.0 and sh_b.vz == 0.0, "shulker must not be pulled by fishing hook")
+
+    // 5a. Saddled Horse ridden by player -> NOT pulled; unsaddled Horse ridden by player -> pulled.
+    var horse_saddled = Mob.made(lf, mf, HORSE, 2, 11, 2, 2.5, 0.0, 0.5)
+    horse_saddled.living.equipment[7] = some(item_tag("minecraft:saddle"))
+    es.add_mob(horse_saddled)
+    assert(es.seat_player(pid, puuid, 11, true), "player must mount saddled horse")
+    es.pull_entity(11, 0.4, 0.2, 0.1, false, false)
+    let hs_b = es.mob(11).living.body
+    assert(hs_b.vx == 0.0 and hs_b.vy == 0.0 and hs_b.vz == 0.0, "player-steered saddled horse must not be pulled")
+    es.unseat_player(pid)
+
+    let horse_bare = Mob.made(lf, mf, HORSE, 2, 12, 3, 2.5, 0.0, 0.5)
+    es.add_mob(horse_bare)
+    assert(es.seat_player(pid, puuid, 12, true), "player must mount bare horse")
+    es.pull_entity(12, 0.4, 0.2, 0.1, false, false)
+    let hb_b = es.mob(12).living.body
+    assert((hb_b.vx - 0.4).abs() < 1.0e-12 and (hb_b.vy - 0.2).abs() < 1.0e-12, "unsaddled horse must be pulled")
+    es.unseat_player(pid)
+
+    // 5b. Saddled Pig ridden by player: skipped with carrot-on-a-stick, pulled without.
+    var pig = Mob.made(lf, mf, PIG, 3, 13, 4, 4.5, 0.0, 0.5)
+    pig.living.equipment[7] = some(item_tag("minecraft:saddle"))
+    es.add_mob(pig)
+    assert(es.seat_player(pid, puuid, 13, true), "player must mount saddled pig")
+    es.pull_entity(13, 0.3, 0.1, 0.0, true, false)
+    let p_steered = es.mob(13).living.body
+    assert(p_steered.vx == 0.0 and p_steered.vy == 0.0, "stick-steered pig must not be pulled")
+    es.pull_entity(13, 0.3, 0.1, 0.0, false, false)
+    let p_free = es.mob(13).living.body
+    assert((p_free.vx - 0.3).abs() < 1.0e-12, "saddled pig without carrot-on-a-stick must be pulled")
+    es.unseat_player(pid)
+
+    // 5c. Saddled Strider ridden by player: skipped with warped-fungus-on-a-stick, pulled without.
+    var strider = Mob.made(lf, mf, STRIDER, 4, 14, 5, 6.5, 0.0, 0.5)
+    strider.living.equipment[7] = some(item_tag("minecraft:saddle"))
+    es.add_mob(strider)
+    assert(es.seat_player(pid, puuid, 14, true), "player must mount saddled strider")
+    es.pull_entity(14, 0.3, 0.1, 0.0, false, true)
+    let s_steered = es.mob(14).living.body
+    assert(s_steered.vx == 0.0 and s_steered.vy == 0.0, "stick-steered strider must not be pulled")
+    es.pull_entity(14, 0.3, 0.1, 0.0, false, false)
+    let s_free = es.mob(14).living.body
+    assert((s_free.vx - 0.3).abs() < 1.0e-12, "saddled strider without warped-fungus-on-a-stick must be pulled")
+    es.unseat_player(pid)
+
+    // 5d. Harnessed Happy Ghast ridden by player: skipped off still_timeout, pulled on still_timeout.
+    var ghast = Mob.made(lf, mf, HAPPY_GHAST, 5, 15, 6, 8.5, 0.0, 0.5)
+    ghast.living.equipment[6] = some(item_tag("minecraft:blue_harness"))
+    ghast.still_timeout = 0
+    es.add_mob(ghast)
+    assert(es.seat_player(pid, puuid, 15, true), "player must mount harnessed happy ghast")
+    es.pull_entity(15, 0.3, 0.1, 0.0, false, false)
+    let g_steered = es.mob(15).living.body
+    assert(g_steered.vx == 0.0 and g_steered.vy == 0.0, "harnessed happy ghast off still_timeout must not be pulled")
+    var g_lent = es.lend_mob(15)!
+    g_lent.still_timeout = 10
+    es.give_back_mob(g_lent)
+    es.pull_entity(15, 0.3, 0.1, 0.0, false, false)
+    let g_still = es.mob(15).living.body
+    assert((g_still.vx - 0.3).abs() < 1.0e-12, "harnessed happy ghast on still_timeout must be pulled")
+    es.unseat_player(pid)
+
+    // 5e. Tamed saddled Nautilus ridden by player -> NOT pulled; untamed saddled Nautilus -> pulled.
+    var naut = Mob.made(lf, mf, NAUTILUS, 6, 16, 7, 10.5, 0.0, 0.5)
+    naut.nautilus_born_tame(puuid)
+    naut.living.equipment[7] = some(item_tag("minecraft:saddle"))
+    es.add_mob(naut)
+    assert(es.seat_player(pid, puuid, 16, true), "player must mount saddled nautilus")
+    es.pull_entity(16, 0.3, 0.1, 0.0, false, false)
+    let n_b = es.mob(16).living.body
+    assert(n_b.vx == 0.0 and n_b.vy == 0.0, "player-steered tamed saddled nautilus must not be pulled")
+    es.unseat_player(pid)
+
+    // 5f. Player-ridden Minecart -> STILL pulled (`AbstractMinecart` has no controlling passenger);
+    // player-ridden Boat -> NOT pulled.
+    let cart = Minecart.placed(17, 8, 12.5, 0.0, 0.5, String("minecraft:minecart"))
+    es.add_cart(cart)
+    assert(es.seat_player(pid, puuid, 17, true), "player must mount minecart")
+    es.pull_entity(17, 0.3, 0.1, 0.0, false, false)
+    let c_lent = es.lend_cart(17)!
+    assert((c_lent.body.vx - 0.3).abs() < 1.0e-12, "player-ridden minecart must still be pulled")
+    es.give_back_cart(c_lent)
+    es.unseat_player(pid)
+
+    let boat = Boat.placed(18, 9, 14.5, 0.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    es.add_boat(boat)
+    assert(es.seat_player(pid, puuid, 18, true), "player must mount boat")
+    es.pull_entity(18, 0.3, 0.1, 0.0, false, false)
+    let b_lent = es.lend_boat(18)!
+    assert(b_lent.body.vx == 0.0 and b_lent.body.vy == 0.0, "player-steered boat must not be pulled")
+    es.give_back_boat(b_lent)
+    es.unseat_player(pid)
+
+    println("ok 5 Entities.pull_entity respects canSimulateMovement for all mounts")
+}
