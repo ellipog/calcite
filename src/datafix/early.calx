@@ -9,10 +9,9 @@ module datafix.early
 import datafix.legacy_tables.{block_entity_ids_keys, block_entity_ids_values, entity_ids_keys, entity_ids_values, item_ids, potions_values, spawn_egg_entities_values}
 import datafix.names.{name_read_items}
 import datafix.text.{rewrite_lenient}
-import datafix.util.{bool_or, int_or, stream_of, string_at}
+import datafix.util.{bool_or, int_or, namespaced, stream_of, string_at}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import std.crypto.{random_bytes}
 
 // `datafix.fixes`' `UNREAD`, the mark on an entity its schema didn't read.
 const UNREAD_MARK: str = "calcite:unread"
@@ -97,8 +96,7 @@ pub fn early_entity(k: i32, id: String, c: mut JavaHashMap<String, Tag>) -> Stri
             c.insert(String("Health"), Tag.Float(health))
         }
     } else if k == 1100 and id == "EntityHorse" {
-        // `EntityHorseSaddleFix`: a saddle where it says it has one and holds none; `Saddle`
-        // stays, as the fix throws away its removal.
+        // `EntityHorseSaddleFix`: a saddle where it says it has one and holds none, removing `Saddle`.
         var holds = false
         if c.contains("SaddleItem") {
             if let Tag.Compound(_) = c["SaddleItem"] {
@@ -110,6 +108,7 @@ pub fn early_entity(k: i32, id: String, c: mut JavaHashMap<String, Tag>) -> Stri
             saddle.insert(String("id"), Tag.Str(String("minecraft:saddle")))
             saddle.insert(String("Count"), Tag.Byte(1))
             saddle.insert(String("Damage"), Tag.Short(0))
+            _ = c.remove("Saddle")
             c.insert(String("SaddleItem"), Tag.Compound(saddle))
         }
     } else if k == 1110 and (id == "Painting" or id == "ItemFrame") {
@@ -238,18 +237,16 @@ fn facing(c: mut JavaHashMap<String, Tag>, frame: bool) -> String? {
     return none
 }
 
-// `EntityZombieVillagerTypeFix`: a villager zombie's `ZombieType` from its profession, or a
-// random one, as vanilla picks it, where it has neither.
+// `EntityZombieVillagerTypeFix`: a villager zombie's `ZombieType` from its profession (`0..=4`),
+// or `0` (`-1 + 1`) outside that range (deterministic since 26.4).
 fn zombie_villager_type(c: mut JavaHashMap<String, Tag>) {
     if not bool_or(c, "IsVillager", false) {
         return
     }
     if not c.contains("ZombieType") {
-        var t = int_or(c, "VillagerProfession", -1)
-        if t < 0 or t >= 6 {
-            t = i32(random_bytes(1)[0] % 6)
-        }
-        c.insert(String("ZombieType"), Tag.Int(t))
+        let raw = int_or(c, "VillagerProfession", 0)
+        let profession = if raw >= 0 and raw <= 4 { raw } else { -1 }
+        c.insert(String("ZombieType"), Tag.Int(profession + 1))
     }
     _ = c.remove("IsVillager")
 }
@@ -362,11 +359,14 @@ pub fn early_item(k: i32, c: mut JavaHashMap<String, Tag>, warned: mut List<Stri
             }
         }
     } else if k == 8040 and id == "minecraft:banner" {
-        // `ItemBannerColorFix`: its damage from its block entity's `Base`, which stays, as the
-        // fix throws away its removal.
+        // `ItemBannerColorFix`: its damage from its block entity's `Base`, removing `Base`
+        // unless `tag.display` is the pick-block marker `{Lore:["(+NBT"]}`.
         if let be = item_block_entity(c) {
             if is_number(be, "Base") {
                 c.insert(String("Damage"), Tag.Short(i16.wrap(int_or(be, "Base", 0) & 15)))
+                if not is_banner_pick_marker(c) {
+                    remove_block_entity_field(mut c, "Base")
+                }
             }
         }
     } else if k == 8060 and (id == "minecraft:potion" or id == "minecraft:splash_potion" or id == "minecraft:lingering_potion" or id == "minecraft:tipped_arrow") {
@@ -382,15 +382,6 @@ pub fn early_item(k: i32, c: mut JavaHashMap<String, Tag>, warned: mut List<Stri
             tc.insert(String("Potion"), Tag.Str(String("minecraft:water")))
         }
         c.insert(String("tag"), Tag.Compound(tc))
-    } else if k == 8130 and id == "minecraft:shulker_box" {
-        // `ItemShulkerBoxColorFix` would name it for its block entity's color, but it reads the
-        // color with `get(DSL.remainderFinder())` on the block entity, whose type is a tagged
-        // choice by its ID. The optic DataFixerUpper finds through that can't be read as a lens,
-        // so `TypedOptic.apply` throws, whatever the color, wherever the block entity's schema
-        // reads it: a shulker box's from 808's (CAL-726).
-        if item_block_entity(c) != none {
-            return some(String("java.lang.IllegalArgumentException: Couldn't upcast"))
-        }
     } else if k == 11250 and id == "minecraft:bed" {
         // `BedItemColorFix`: a red bed where its damage is 0.
         if int_or(c, "Damage", 0) == 0 {
@@ -398,6 +389,68 @@ pub fn early_item(k: i32, c: mut JavaHashMap<String, Tag>, warned: mut List<Stri
         }
     }
     return none
+}
+
+/// `ItemShulkerBoxColorFix` (813): runs before `BlockEntityShulkerBoxColorFix` so it reads and
+/// removes `Color` on a `minecraft:shulker_box` `BlockEntityTag` and recolors the item ID.
+pub fn shulker_box_color(c: mut JavaHashMap<String, Tag>) -> String? {
+    let id = string_at(c, "id") ?? String()
+    if id != "minecraft:shulker_box" {
+        return none
+    }
+    let be = item_block_entity(c) else return none
+    if namespaced(string_at(be, "id") ?? String()) != "minecraft:shulker_box" {
+        return none
+    }
+    if not be.contains("Color") {
+        return none
+    }
+    let color = int_or(be, "Color", 0)
+    let idx = color % 16
+    if idx < 0 {
+        return some("java.lang.ArrayIndexOutOfBoundsException: Index {idx} out of bounds for length 16")
+    }
+    let names: List<str> = [
+        "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "silver", "cyan", "purple", "blue", "brown", "green", "red", "black",
+    ]
+    remove_block_entity_field(mut c, "Color")
+    c.insert(String("id"), Tag.Str("minecraft:{names[usize.wrap(idx)]}_shulker_box"))
+    return none
+}
+
+fn is_banner_pick_marker(c: JavaHashMap<String, Tag>) -> bool {
+    if not c.contains("tag") {
+        return false
+    }
+    let Tag.Compound(tag) = c["tag"] else return false
+    if not tag.contains("display") {
+        return false
+    }
+    let Tag.Compound(disp) = tag["display"] else return false
+    if disp.len() != 1 or not disp.contains("Lore") {
+        return false
+    }
+    let Tag.List(lore) = disp["Lore"] else return false
+    if lore.len() != 1 {
+        return false
+    }
+    return match lore[0] {
+        Tag.Str(s) => s == "(+NBT",
+        _ => false,
+    }
+}
+
+fn remove_block_entity_field(c: mut JavaHashMap<String, Tag>, field: str) {
+    if let Tag.Compound(tg) = c.remove("tag") ?? Tag.End {
+        var tc = tg
+        if let Tag.Compound(bm) = tc.remove("BlockEntityTag") ?? Tag.End {
+            var bc = bm
+            _ = bc.remove(field)
+            tc.insert(String("BlockEntityTag"), Tag.Compound(bc))
+        }
+        c.insert(String("tag"), Tag.Compound(tc))
+    }
 }
 
 /// The block entity of an item's tag, if it's in the type: a compound with a string ID that

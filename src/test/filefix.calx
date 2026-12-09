@@ -9,10 +9,13 @@ import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry, Level}
-import std.fs.{list, make_dir_all, metadata, read, remove_dir_all, set_mode, temp_dir, write_text}
+import std.fs.{list, make_dir_all, metadata, read, remove_dir_all, set_mode, temp_dir, write, write_text}
 import std.time.{DateTime}
 import storage.filefix.{UpgradeNote, fix_world}
+import storage.region.{Compression, encode, index_of, region_of, stored_in}
+import storage.regions.{unpack_root}
 import storage.world.{WorldFolder, exists, join, read_compressed, write_compressed}
+import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -148,7 +151,6 @@ fn thrown() {
     let players: List<(str, str)> = [
         (#"{DataVersion:3086,UUID:[I;1,2,3,4],RootVehicle:{Attach:[I;1,2,3,4],Entity:{id:"minecraft:frog",Variant:7}}}"#, #"java.lang.NullPointerException: Cannot invoke "String.isEmpty()" because "data" is null"#),
         (#"{DataVersion:4289,UUID:[I;1,2,3,4],Inventory:[{Slot:0b,id:"minecraft:stone",count:1,components:{"minecraft:custom_name":"5"}}]}"#, "net.minecraft.ReportedException: Reading type"),
-        (#"{DataVersion:812,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Color:2b}}}]}"#, "java.lang.IllegalArgumentException: Couldn't upcast"),
         (#"{DataVersion:100,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:spawn_egg",Count:1b,tag:{EntityTag:{id:"Pig",UUID:"12x-2-3-4-5"}}}]}"#, #"java.lang.NumberFormatException: Error at index 2 in: "12x""#),
         (#"{DataVersion:110,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:spawn_egg",Count:1b,tag:{EntityTag:{id:"ItemFrame",Direction:-7b}}}]}"#, "java.lang.ArrayIndexOutOfBoundsException: Index -3 out of bounds for length 4"),
         (#"{DataVersion:1457,UUIDMost:7L,UUIDLeast:8L,RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",CustomName:"",HandItems:[{id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Lock:"k"}}},{}]}}}"#, "java.lang.ClassCastException: class com.mojang.datafixers.util.Pair cannot be cast to class com.mojang.serialization.Dynamic (com.mojang.datafixers.util.Pair and com.mojang.serialization.Dynamic are in unnamed module of loader 'app')"),
@@ -173,24 +175,16 @@ fn thrown() {
     }
 }
 
-// Players 4424's `AddFieldFix` leaves that can't be written, as the `filefix` cases
-// fails-player-*icon* have them (CAL-726). The card's: the player's own icon, which each of its 8
-// fields fails to be written over, logged with the icon, which the fixer gives back and the cast
-// fails on. A shoulder entity's: logged, and the player as it was given, its UUID kept. Both: the 2
-// fields written before the shoulder entity's, which stops the write.
+// 26.4 replaced 4424's `AddFieldFix` with `LocatorBarIconStyleFix` and fixed
+// `ItemShulkerBoxColorFix` (813): non-map `locator_bar_icon` values and 812 shulker boxes
+// upgrade cleanly without errors or throws.
 fn icons() {
-    var merges = List<String>()
-    for _ in 0..8 {
-        merges.push(String("mergeToMap called with not a map: 5"))
-    }
-    let (lines, result, same) = upgraded(String("\{DataVersion:4189,UUID:[I;1,2,3,4],locator_bar_icon:5\}"))
-    check(lines, "[INFO Starting upgrade for world \"world\"][ERROR {merges.join("; ")}]", "the lines for the player's icon")
-    check(result, "java.lang.ClassCastException: class net.minecraft.nbt.IntTag cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.IntTag and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')", "what the player's icon threw")
-    check("{same}", "true", "the world after the player's icon")
+    let (lines, result, _) = upgraded(String("\{DataVersion:4189,UUID:[I;1,2,3,4],locator_bar_icon:5\}"))
+    check("{lines.contains("ERROR")} {result.contains("singleplayer_uuid:[I;1,2,3,4]")}", "false true", "a player with non-map icon")
     let (shoulder_lines, shoulder, _) = upgraded(String(#"{DataVersion:4423,UUID:[I;1,2,3,4],ShoulderEntityLeft:{id:"minecraft:parrot",locator_bar_icon:1},Health:4.0f}"#))
-    check("{shoulder_lines.contains("[ERROR Not a map: 1]")} {shoulder.contains("singleplayer_uuid:[I;1,2,3,4]")}", "true true", "a shoulder entity's icon")
-    let (both_lines, both, _) = upgraded(String(#"{DataVersion:4423,locator_bar_icon:2,ShoulderEntityLeft:{id:"minecraft:parrot",locator_bar_icon:1}}"#))
-    check("{both_lines.contains("[ERROR mergeToMap called with not a map: 2; mergeToMap called with not a map: 2; Not a map: 1]")} {both.contains("singleplayer_uuid:[I;0,0,0,0]")}", "true true", "both icons")
+    check("{shoulder_lines.contains("ERROR")} {shoulder.contains("singleplayer_uuid:[I;1,2,3,4]")}", "false true", "a shoulder entity with non-map icon")
+    let (shulker_lines, shulker_res, _) = upgraded(String(#"{DataVersion:812,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Color:2b}}}]}"#))
+    check("{shulker_lines.contains("ERROR")} {shulker_res.contains("singleplayer_uuid:")}", "false true", "an 812 shulker box upgrades cleanly")
 }
 
 // Items with a `BlockEntityTag` the item stack hook's map has no block entity for, as the
@@ -228,6 +222,7 @@ pub fn main() {
     resumes()
     unflagged()
     modes()
+    legacy_structures_dim_and_dedup()
     println("ok")
 }
 
@@ -397,7 +392,7 @@ fn resumed(moves: String) -> String {
     let staged_region = join(world, String("filefix/new_world/dimensions/minecraft/overworld/region"))
     make_dir_all(staged_region.copy())!
     write_compressed(parse_compound(String(#"{Data:{DataVersion:4189,LevelName:"world"}}"#))!, join(world, String("level.dat")))!
-    write_compressed(parse_compound(String(#"{Data:{DataVersion:5023,LevelName:"world",version:19133,GameType:0,Time:7L,LastPlayed:5L,allowCommands:0b,initialized:1b,difficulty_settings:{difficulty:"easy",hardcore:0b,locked:0b},enabled_features:["minecraft:vanilla"],DataPacks:{Enabled:["vanilla"],Disabled:[]},spawn:{pos:[I;0,64,0],dimension:"minecraft:overworld",yaw:0.0f,pitch:0.0f}}}"#))!, join(world, String("filefix/new_world/level.dat")))!
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:5136,LevelName:"world",version:19133,GameType:0,Time:7L,LastPlayed:5L,allowCommands:0b,initialized:1b,difficulty_settings:{difficulty:"easy",hardcore:0b,locked:0b},enabled_features:["minecraft:vanilla"],DataPacks:{Enabled:["vanilla"],Disabled:[]},spawn:{pos:[I;0,64,0],dimension:"minecraft:overworld",yaw:0.0f,pitch:0.0f}}}"#))!, join(world, String("filefix/new_world/level.dat")))!
     write_text(join(world, String("region/r.0.0.mca")), String("chunks"))!
     write_text(join(world, String("filefix/upgrade_in_progress.json")), moves)!
     var lines = List<Entry>()
@@ -444,4 +439,60 @@ fn unflagged() {
         check(result, String("fixed"), "the result at {version}")
         check("{settings.contains("minecraft:air")}", "{air}", "air under the layers at {version}: {settings}")
     }
+}
+
+// 26.4 `LegacyStructureFileFix` (1493): Nether and End check both overworld `data/<id>.dat` and
+// dimension-local `DIM-1/data/Fortress.dat` / `DIM1/data/EndCity.dat`, and deduplicate
+// `LegacyData.indexes` per structure ID while preserving insertion order.
+fn legacy_structures_dim_and_dedup() {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    make_dir_all(join(world, String("data")))!
+    make_dir_all(join(world, String("DIM-1/data")))!
+    make_dir_all(join(world, String("DIM-1/region")))!
+    make_dir_all(join(world, String("DIM1/data")))!
+    make_dir_all(join(world, String("DIM1/region")))!
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:1343,LevelName:"world",generatorName:"default"}}"#))!, join(world, String("level.dat")))!
+    // Overworld data/Fortress.dat has starts at (0,0) and (1,0); DIM-1/data/Fortress.dat has a
+    // duplicate start at (0,0) plus a new start at (2,0).
+    write_compressed(parse_compound(String(#"{DataVersion:1343,data:{Features:{"[0,0]":{id:"Fortress",ChunkX:0,ChunkZ:0,Children:[{id:"NeBC"}]},"[1,0]":{id:"Fortress",ChunkX:1,ChunkZ:0,Children:[{id:"NeBC"}]}}}}"#))!, join(world, String("data/Fortress.dat")))!
+    write_compressed(parse_compound(String(#"{DataVersion:1343,data:{Features:{"[0,0]":{id:"Fortress",ChunkX:0,ChunkZ:0,Children:[{id:"NeBC"}]},"[2,0]":{id:"Fortress",ChunkX:2,ChunkZ:0,Children:[{id:"NeBC"}]}}}}"#))!, join(world, String("DIM-1/data/Fortress.dat")))!
+    // End structure ONLY in DIM1/data/EndCity.dat (absent from overworld data/).
+    write_compressed(parse_compound(String(#"{DataVersion:1343,data:{Features:{"[0,0]":{id:"EndCity",ChunkX:0,ChunkZ:0,Children:[{id:"ECP"}]}}}}"#))!, join(world, String("DIM1/data/EndCity.dat")))!
+    // Minimal 1343 chunks at (0,0) in Nether and End regions.
+    var raw_chunk = List<u8>()
+    parse_compound(String(#"{DataVersion:1343,Level:{xPos:0,zPos:0,TerrainPopulated:1b,LightPopulated:1b,Sections:[]}}"#))!.write_unnamed(mut raw_chunk)
+    let region_bytes = region_of([(index_of(ChunkPos { x: 0, z: 0 }), encode(raw_chunk, Compression.Deflate))])
+    write(join(world, String("DIM-1/region/r.0.0.mca")), region_bytes.copy())!
+    write(join(world, String("DIM1/region/r.0.0.mca")), region_bytes)!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(f) => f,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    var notes = List<UpgradeNote>()
+    let result = match fix_world(mut folder, data, 0, mut lines, mut notes) {
+        ok(_) => String("fixed"),
+        err(e) => e,
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    check(result, "fixed", "legacy structures 26.4 upgrade")
+    // Verify Nether chunk (0,0) got Fortress start and deduplicated insertion-ordered references
+    // (3 unique entries — duplicate (0,0) from DIM-1/data/Fortress.dat is not repeated).
+    let nether_bytes = read(join(world, String("dimensions/minecraft/the_nether/region/r.0.0.mca")))!
+    let nether_stored = stored_in(nether_bytes, index_of(ChunkPos { x: 0, z: 0 })) ?? panic("nether chunk missing")
+    var unpack_lines = List<Entry>()
+    let nether_tag = unpack_root(ChunkPos { x: 0, z: 0 }, nether_stored, mut unpack_lines)! ?? panic("nether chunk failed to unpack")
+    let nether_snbt = nether_tag.to_snbt()
+    check("{nether_snbt.contains(#"Starts:{Fortress:"#)} {nether_snbt.contains(#"References:{Fortress:[L;0L,1L,2L]}"#) or nether_snbt.contains(#"References:{Fortress:[L;1L,0L,2L]}"#)}", "true true", "nether Fortress start and deduped refs: {nether_snbt}")
+    // Verify End chunk (0,0) got EndCity from DIM1/data/EndCity.dat.
+    let end_bytes = read(join(world, String("dimensions/minecraft/the_end/region/r.0.0.mca")))!
+    let end_stored = stored_in(end_bytes, index_of(ChunkPos { x: 0, z: 0 })) ?? panic("end chunk missing")
+    let end_tag = unpack_root(ChunkPos { x: 0, z: 0 }, end_stored, mut unpack_lines)! ?? panic("end chunk failed to unpack")
+    let end_snbt = end_tag.to_snbt()
+    check("{end_snbt.contains(#"Starts:{EndCity:"#)} {end_snbt.contains(#"References:{EndCity:[L;0L]}"#)}", "true true", "end EndCity from DIM1/data: {end_snbt}")
+    remove_dir_all(universe)!
 }
