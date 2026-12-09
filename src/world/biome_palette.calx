@@ -1,0 +1,703 @@
+/// Per-block 16 × 16 × 16 biome container matching Vanilla 26.4's `Strategy.createForBiomes(IdMap)`:
+/// `axis_bits = 4` (4,096 entries, index `(((y << 4) | z) << 4) | x`), `min_bits = 1`, `max_bits = 8`
+/// (`0` = single-value, `1..4` = linear palette, `5..8` = hashmap palette, `>8` = global registry IDs).
+///
+/// Reuses `std.palette.{BitStorage, Error, Packed}` so disk NBT (`pack`/`unpack`) and network wire
+/// (`write`/`read`) match Vanilla 26.4 byte-for-byte. 4 × 4 × 4 ProtoChunk `noise_biomes` continue
+/// to use `std.palette.PalettedContainer` with `Strategy.biomes`.
+module world.biome_palette
+
+import std.palette.{BitStorage, Error, Packed}
+
+/// Number of biome entries in one 16 × 16 × 16 section.
+pub const BIOME_ENTRIES: usize = 4096
+/// Bits per section axis (`1 << 4 = 16`).
+pub const BIOME_AXIS_BITS: i32 = 4
+/// Minimum indexed palette bit width for 16 × 16 × 16 biomes.
+pub const BIOME_MIN_BITS: i32 = 1
+/// Maximum indexed palette bit width before switching to global registry IDs.
+pub const BIOME_MAX_BITS: i32 = 8
+
+// The fewest bits that distinguish `n` values: `Mth.ceillog2`.
+fn ceil_log2(n: usize) -> i32 {
+    var bits = 0
+    while (1u64 << bits) < u64(n) {
+        bits += 1
+    }
+    return bits
+}
+
+/// Index of `(x, y, z)` in a 16 × 16 × 16 biome container (`y`, then `z`, then `x`).
+/// Panics unless each coordinate is in `0..16`.
+@track_caller
+pub fn biome_index(x: i32, y: i32, z: i32) -> usize {
+    if x < 0 or x >= 16 or y < 0 or y >= 16 or z < 0 or z >= 16 {
+        panic("({x}, {y}, {z}) is outside a 16x16x16 biome container")
+    }
+    return usize.wrap((((y << 4) | z) << 4) | x)
+}
+
+// Packs `values` at `bits` bits each (1..=32) into `SimpleBitStorage` longs.
+fn packed_longs(bits: i32, values: List<u32>) -> List<i64> {
+    let per_long = usize.wrap(64 / bits)
+    let n = values.len()
+    var out = List<i64>()
+    out.reserve((n + per_long - 1) / per_long)
+    var i: usize = 0
+    while i < n {
+        let end = (i + per_long).min(n)
+        var w: i64 = 0
+        var shift = 0
+        for j in i..end {
+            w |= i64(values[j]) << shift
+            shift += bits
+        }
+        out.push(w)
+        i = end
+    }
+    return out
+}
+
+// Palette entries in insertion order; linear search for <= 4 bits (<= 16 entries) and open-addressing
+// hash table for 5..=8 bits (17..=256 entries).
+struct BiomePalette {
+    entries: List<u32>
+    slots: List<u16>
+    shift: i32
+}
+
+impl BiomePalette {
+    fn new(bits: i32) -> BiomePalette {
+        if bits <= 4 {
+            return BiomePalette { entries: [], slots: [], shift: 0 }
+        }
+        return BiomePalette { entries: [], slots: [0u16; usize.wrap(1 << (bits + 1))], shift: 31 - bits }
+    }
+
+    fn find(self, v: u32) -> u32? {
+        if self.slots.len() == 0 {
+            for j in 0usize..self.entries.len() {
+                if self.entries[j] == v {
+                    return some(u32.wrap(j))
+                }
+            }
+            return none
+        }
+        let mask = self.slots.len() - 1
+        var h = usize((v * 0x9E3779B9) >> self.shift)
+        loop {
+            let e = self.slots[h]
+            if e == 0 {
+                return none
+            }
+            if self.entries[usize(e) - 1] == v {
+                return some(u32(e) - 1)
+            }
+            h = (h + 1) & mask
+        }
+    }
+
+    fn add(mut self, v: u32) -> u32 {
+        let j = self.entries.len()
+        self.entries.push(v)
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            var h = usize((v * 0x9E3779B9) >> self.shift)
+            while self.slots[h] != 0 {
+                h = (h + 1) & mask
+            }
+            self.slots[h] = u16.wrap(j) + 1
+        }
+        return u32.wrap(j)
+    }
+
+    fn find_or_add(mut self, v: u32) -> u32 {
+        if let j = self.find(v) {
+            return j
+        }
+        return self.add(v)
+    }
+}
+
+struct BiomeConfig {
+    global: bool
+    memory: i32
+    stored: i32
+}
+
+/// A 16 × 16 × 16 per-block biome paletted container (`Strategy.createForBiomes`).
+pub struct BiomeContainer {
+    registry: u32
+    global_bits: u8
+    global: bool
+    palette: BiomePalette
+    storage: BitStorage
+}
+
+impl BiomeContainer {
+    /// A 16 × 16 × 16 container filled with `value` from a biome registry of `registry` entries.
+    /// Panics if `registry` is 0 or `value >= registry`.
+    @track_caller
+    pub fn new(value: u32, registry: u32) -> BiomeContainer {
+        if registry == 0 {
+            panic("a biome registry needs at least one value")
+        }
+        if value >= registry {
+            panic("{value} is past the end of a biome registry of {registry}")
+        }
+        var palette = BiomePalette.new(0)
+        _ = palette.add(value)
+        return BiomeContainer {
+            registry: registry,
+            global_bits: u8.wrap(ceil_log2(usize(registry))),
+            global: false,
+            palette: palette,
+            storage: BitStorage.new(0, BIOME_ENTRIES),
+        }
+    }
+
+    /// Builds a 16 × 16 × 16 container from 4,096 biome IDs in index order, matching `new(first,
+    /// registry)` followed by `set_at(i, values[i])` in palette order and bit width, in two fast
+    /// passes. Panics unless `values.len() == 4096` and every value is `< registry`.
+    @track_caller
+    pub fn from_values(first: u32, registry: u32, values: List<u32>) -> BiomeContainer {
+        if values.len() != BIOME_ENTRIES {
+            panic("{values.len()} values aren't the {BIOME_ENTRIES} a biome container holds")
+        }
+        var c = BiomeContainer.new(first, registry)
+        var bits = 0
+        var last = first
+        var i: usize = 0
+        while i < BIOME_ENTRIES and not c.global {
+            let v = values[i]
+            if v != last {
+                if v >= registry {
+                    panic("{v} is past the end of a biome registry of {registry}")
+                }
+                last = v
+                if c.palette.find(v) == none {
+                    if u64(c.palette.entries.len()) >= (1u64 << bits) {
+                        bits = c.relist(values, i, first, bits + 1)
+                    }
+                    if not c.global {
+                        _ = c.palette.add(v)
+                    }
+                }
+            }
+            i += 1
+        }
+        if bits == 0 {
+            return c
+        }
+        if c.global {
+            while i < BIOME_ENTRIES {
+                if values[i] >= registry {
+                    panic("{values[i]} is past the end of a biome registry of {registry}")
+                }
+                i += 1
+            }
+            c.storage = BitStorage.from_longs(bits, BIOME_ENTRIES, packed_longs(bits, values))!
+            return c
+        }
+        let per = usize.wrap(64 / bits)
+        var data = List<i64>()
+        data.reserve((BIOME_ENTRIES + per - 1) / per)
+        var w: i64 = 0
+        var shift = 0
+        var put: usize = 0
+        var id: u32 = 0
+        last = first
+        if let j = c.palette.find(first) {
+            id = j
+        }
+        for v in values {
+            if v != last {
+                last = v
+                if let j = c.palette.find(v) {
+                    id = j
+                }
+            }
+            w |= i64(id) << shift
+            shift += bits
+            put += 1
+            if put == per {
+                data.push(w)
+                w = 0
+                shift = 0
+                put = 0
+            }
+        }
+        if put > 0 {
+            data.push(w)
+        }
+        c.storage = BitStorage.from_longs(bits, BIOME_ENTRIES, data)!
+        return c
+    }
+
+    /// A single-valued container with the same registry size and this container's first palette entry
+    /// (or 0 when global), matching Vanilla's `PalettedContainer.recreate`.
+    pub fn recreate(self) -> BiomeContainer {
+        let first = if self.global { 0u32 } else { self.palette.entries[0] }
+        return BiomeContainer.new(first, self.registry)
+    }
+
+    /// Resets every entry in the container to `value` as a 0-bit single-value container.
+    @track_caller
+    pub fn fill(mut self, value: u32) {
+        if value >= self.registry {
+            panic("{value} is past the end of a biome registry of {self.registry}")
+        }
+        var palette = BiomePalette.new(0)
+        _ = palette.add(value)
+        self.global = false
+        self.palette = palette
+        self.storage = BitStorage.new(0, BIOME_ENTRIES)
+    }
+
+    /// Sets every entry in `[x0..=x1, y0..=y1, z0..=z1]` to `value`. Fast-paths full-section fills.
+    @track_caller
+    pub fn fill_region(mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, value: u32) {
+        if x0 == 0 and y0 == 0 and z0 == 0 and x1 == 15 and y1 == 15 and z1 == 15 {
+            self.fill(value)
+            return
+        }
+        if value >= self.registry {
+            panic("{value} is past the end of a biome registry of {self.registry}")
+        }
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    self.set(x, y, z, value)
+                }
+            }
+        }
+    }
+
+    /// Distinct biome IDs present in this container (equivalent to Vanilla's `getAll` /
+    /// `collectBiomesInPalette`).
+    pub fn collect_palette(self) -> List<u32> {
+        if not self.global and self.storage.bits() == 0 {
+            return [self.palette.entries[0]]
+        }
+        var seen = Set<u32>()
+        var out = List<u32>()
+        let values = self.storage.values()
+        if self.global {
+            for v in values {
+                if not seen.contains(v) {
+                    seen.insert(v)
+                    out.push(v)
+                }
+            }
+            return out
+        }
+        var used: List<bool> = [false; self.palette.entries.len()]
+        for idx in values {
+            let u = usize(idx)
+            if not used[u] {
+                used[u] = true
+                let v = self.palette.entries[u]
+                if not seen.contains(v) {
+                    seen.insert(v)
+                    out.push(v)
+                }
+            }
+        }
+        return out
+    }
+
+    /// The biome ID at `(x, y, z)`, each in `0..16`.
+    @track_caller
+    pub fn get(self, x: i32, y: i32, z: i32) -> u32 {
+        return self.get_at(biome_index(x, y, z))
+    }
+
+    /// The biome ID at linear index `i` (`0..4096`).
+    @track_caller
+    pub fn get_at(self, i: usize) -> u32 {
+        let id = self.storage.get(i)
+        if self.global {
+            return id
+        }
+        return self.palette.entries[usize(id)]
+    }
+
+    /// Sets the biome ID at `(x, y, z)`, each in `0..16`.
+    @track_caller
+    pub fn set(mut self, x: i32, y: i32, z: i32, value: u32) {
+        self.set_at(biome_index(x, y, z), value)
+    }
+
+    /// Sets the biome ID at linear index `i` (`0..4096`).
+    @track_caller
+    pub fn set_at(mut self, i: usize, value: u32) {
+        self.check(i, value)
+        let id = self.id_for(value)
+        self.storage.set(i, id)
+    }
+
+    /// Sets the biome ID at `(x, y, z)` and returns its previous value.
+    @track_caller
+    pub fn get_and_set(mut self, x: i32, y: i32, z: i32, value: u32) -> u32 {
+        return self.get_and_set_at(biome_index(x, y, z), value)
+    }
+
+    /// Sets the biome ID at linear index `i` and returns its previous value.
+    @track_caller
+    pub fn get_and_set_at(mut self, i: usize, value: u32) -> u32 {
+        self.check(i, value)
+        let id = self.id_for(value)
+        let old = self.storage.get_and_set(i, id)
+        return self.value_for(old)
+    }
+
+    /// Current bit width in memory/wire: `0`, `1..=8`, or `ceil_log2(registry)` when global.
+    pub fn bits(self) -> i32 {
+        return self.storage.bits()
+    }
+
+    /// Number of entries in the biome registry.
+    pub fn registry_size(self) -> u32 {
+        return self.registry
+    }
+
+    /// Encodes the container onto `out` in Vanilla 26.4 network format (`PalettedContainer.write`):
+    /// 1-byte bit width, palette (`SingleValue` = 1 VarInt, `Linear`/`HashMap` = count VarInt +
+    /// entry VarInts, `Global` = nothing), then packed longs big-endian (no length prefix).
+    pub fn write(self, out: mut List<u8>) {
+        let bits = self.storage.bits()
+        out.push(u8.wrap(bits))
+        if not self.global {
+            if bits == 0 {
+                write_varint(mut out, self.palette.entries[0])
+            } else {
+                write_varint(mut out, u32.wrap(self.palette.entries.len()))
+                for v in self.palette.entries {
+                    write_varint(mut out, v)
+                }
+            }
+        }
+        let longs = self.storage.longs()
+        let start = out.len()
+        let bytes = longs.len() * 8
+        out.reserve(bytes)
+        unsafe {
+            let to = out.as_mut_ptr().add(start)
+            var k: usize = 0
+            for w in longs {
+                to.add(k).write(u8.wrap(w >>> 56))
+                to.add(k + 1).write(u8.wrap(w >>> 48))
+                to.add(k + 2).write(u8.wrap(w >>> 40))
+                to.add(k + 3).write(u8.wrap(w >>> 32))
+                to.add(k + 4).write(u8.wrap(w >>> 24))
+                to.add(k + 5).write(u8.wrap(w >>> 16))
+                to.add(k + 6).write(u8.wrap(w >>> 8))
+                to.add(k + 7).write(u8.wrap(w))
+                k += 8
+            }
+            out.set_len(start + bytes)
+        }
+    }
+
+    /// Decodes a container from `data` starting at `pos` in Vanilla 26.4 network format
+    /// (`PalettedContainer.read`), advancing `pos` past the container bytes.
+    @track_caller
+    pub fn read(registry: u32, data: List<u8>, pos: mut usize) -> BiomeContainer ! String {
+        if registry == 0 {
+            panic("a biome registry needs at least one value")
+        }
+        if pos >= data.len() {
+            fail String("unexpected end of biome container")
+        }
+        let raw_bits = i32(data[pos])
+        pos += 1
+        let global_bits = ceil_log2(usize(registry))
+        let config = config_for(global_bits, raw_bits)
+        if config.memory == 0 {
+            let v = try read_varint(data, mut pos)
+            if v >= registry {
+                fail "biome id {v} out of range for registry of {registry}"
+            }
+            return BiomeContainer.new(v, registry)
+        }
+        var palette = BiomePalette.new(if config.global { 0 } else { config.memory })
+        if not config.global {
+            let count = usize(try read_varint(data, mut pos))
+            if count == 0 {
+                fail String("empty biome palette")
+            }
+            for _ in 0usize..count {
+                let v = try read_varint(data, mut pos)
+                if v >= registry {
+                    fail "biome id {v} out of range for registry of {registry}"
+                }
+                _ = palette.add(v)
+            }
+        }
+        let per_long = usize.wrap(64 / config.memory)
+        let long_count = (BIOME_ENTRIES + per_long - 1) / per_long
+        if pos + long_count * 8 > data.len() {
+            fail String("truncated biome container longs")
+        }
+        var longs = List<i64>()
+        longs.reserve(long_count)
+        for _ in 0usize..long_count {
+            let w = (i64(data[pos]) << 56) |
+                (i64(data[pos + 1]) << 48) |
+                (i64(data[pos + 2]) << 40) |
+                (i64(data[pos + 3]) << 32) |
+                (i64(data[pos + 4]) << 24) |
+                (i64(data[pos + 5]) << 16) |
+                (i64(data[pos + 6]) << 8) |
+                i64(data[pos + 7])
+            longs.push(w)
+            pos += 8
+        }
+        let storage = match BitStorage.from_longs(config.memory, BIOME_ENTRIES, longs) {
+            ok(s) => s,
+            err(_) => fail String("invalid biome storage length"),
+        }
+        let vals = storage.values()
+        if config.global {
+            for i in 0usize..BIOME_ENTRIES {
+                if vals[i] >= registry {
+                    fail "global biome id {vals[i]} out of range at {i}"
+                }
+            }
+        } else {
+            let count = palette.entries.len()
+            for i in 0usize..BIOME_ENTRIES {
+                if usize(vals[i]) >= count {
+                    fail "biome palette index {vals[i]} out of range at {i}"
+                }
+            }
+        }
+        return BiomeContainer {
+            registry: registry,
+            global_bits: u8.wrap(global_bits),
+            global: config.global,
+            palette: palette,
+            storage: storage,
+        }
+    }
+
+    /// Packs the container for disk NBT (`PalettedContainer.pack`), matching `std.palette.Packed`.
+    pub fn pack(self) -> Packed {
+        if not self.global and self.storage.bits() == 0 {
+            return Packed { palette: [self.palette.entries[0]], data: none }
+        }
+        if self.global {
+            var palette = BiomePalette.new(ceil_log2(BIOME_ENTRIES))
+            var values = self.storage.values()
+            var last: i64 = -1
+            var id: u32 = 0
+            for i in 0usize..BIOME_ENTRIES {
+                let old = values[i]
+                if i64(old) != last {
+                    last = i64(old)
+                    id = palette.find_or_add(old)
+                }
+                values[i] = id
+            }
+            let stored = config_for(i32(self.global_bits), ceil_log2(palette.entries.len())).stored
+            if stored == 0 {
+                return Packed { palette: palette.entries, data: none }
+            }
+            return Packed { palette: palette.entries, data: some(packed_longs(stored, values)) }
+        }
+        let entries = self.palette.entries.len()
+        var palette = BiomePalette.new(self.storage.bits())
+        var remap: List<u32> = [u32.MAX; entries]
+        var values = self.storage.values()
+        for i in 0usize..BIOME_ENTRIES {
+            let old = usize(values[i])
+            if remap[old] == u32.MAX {
+                remap[old] = palette.find_or_add(self.palette.entries[old])
+            }
+            values[i] = remap[old]
+        }
+        let stored = config_for(i32(self.global_bits), ceil_log2(palette.entries.len())).stored
+        if stored == 0 {
+            return Packed { palette: palette.entries, data: none }
+        }
+        return Packed { palette: palette.entries, data: some(packed_longs(stored, values)) }
+    }
+
+    /// Unpacks a container from disk NBT (`PalettedContainer.unpack`).
+    @track_caller
+    pub fn unpack(registry: u32, packed: own Packed) -> BiomeContainer ! Error {
+        if registry == 0 {
+            panic("a biome registry needs at least one value")
+        }
+        var p = packed
+        let count = p.palette.len()
+        if count == 0 {
+            fail Error.Empty
+        }
+        for j in 0usize..count {
+            if p.palette[j] >= registry {
+                panic("the biome palette's entry {p.palette[j]} is past the end of a registry of {registry}")
+            }
+        }
+        let global_bits = ceil_log2(usize(registry))
+        let config = config_for(global_bits, ceil_log2(count))
+        if config.memory == 0 {
+            return BiomeContainer.new(p.palette[0], registry)
+        }
+        let data = p.data.take() else fail Error.MissingData
+        let stored = try BitStorage.from_longs(config.stored, BIOME_ENTRIES, data)
+        let values = stored.values()
+        for i in 0usize..BIOME_ENTRIES {
+            if usize(values[i]) >= count {
+                fail Error.Index { at: i, index: values[i] }
+            }
+        }
+        if not config.global {
+            var palette = BiomePalette.new(config.memory)
+            for v in p.palette {
+                _ = palette.add(v)
+            }
+            return BiomeContainer {
+                registry: registry,
+                global_bits: u8.wrap(global_bits),
+                global: false,
+                palette: palette,
+                storage: stored,
+            }
+        }
+        var mapped = List<u32>()
+        mapped.reserve(BIOME_ENTRIES)
+        for i in 0usize..BIOME_ENTRIES {
+            mapped.push(p.palette[usize(values[i])])
+        }
+        let storage = BitStorage.from_longs(config.memory, BIOME_ENTRIES, packed_longs(config.memory, mapped))!
+        return BiomeContainer {
+            registry: registry,
+            global_bits: u8.wrap(global_bits),
+            global: true,
+            palette: BiomePalette.new(0),
+            storage: storage,
+        }
+    }
+
+    @track_caller
+    fn check(self, i: usize, value: u32) {
+        if i >= BIOME_ENTRIES {
+            panic("index {i} is out of bounds for {BIOME_ENTRIES} values")
+        }
+        if value >= self.registry {
+            panic("{value} is past the end of a biome registry of {self.registry}")
+        }
+    }
+
+    fn value_for(self, id: u32) -> u32 {
+        if self.global {
+            return id
+        }
+        return self.palette.entries[usize(id)]
+    }
+
+    fn id_for(mut self, value: u32) -> u32 {
+        if self.global {
+            return value
+        }
+        if let j = self.palette.find(value) {
+            return j
+        }
+        let bits = self.storage.bits()
+        if u64(self.palette.entries.len()) < (1u64 << bits) {
+            return self.palette.add(value)
+        }
+        self.resize(bits + 1)
+        if self.global {
+            return value
+        }
+        return self.palette.add(value)
+    }
+
+    fn resize(mut self, bits: i32) {
+        let config = config_for(i32(self.global_bits), bits)
+        var palette = BiomePalette.new(if config.global { 0 } else { config.memory })
+        var storage = BitStorage.new(config.memory, BIOME_ENTRIES)
+        if not self.global and self.palette.entries.len() == 1 {
+            let v = self.palette.entries[0]
+            storage.fill(if config.global { v } else { palette.add(v) })
+        } else {
+            let values = self.storage.values()
+            var last: i64 = -1
+            var id: u32 = 0
+            for i in 0usize..BIOME_ENTRIES {
+                let old = values[i]
+                if i64(old) != last {
+                    last = i64(old)
+                    let v = self.value_for(old)
+                    id = if config.global { v } else { palette.find_or_add(v) }
+                }
+                storage.set(i, id)
+            }
+        }
+        self.global = config.global
+        self.palette = palette
+        self.storage = storage
+    }
+
+    fn relist(mut self, values: List<u32>, i: usize, first: u32, bits: i32) -> i32 {
+        let config = config_for(i32(self.global_bits), bits)
+        if config.global {
+            self.global = true
+            self.palette = BiomePalette.new(0)
+            return config.memory
+        }
+        var palette = BiomePalette.new(config.memory)
+        var last: i64 = -1
+        for j in 0usize..i {
+            let v = values[j]
+            if i64(v) != last {
+                last = i64(v)
+                _ = palette.find_or_add(v)
+            }
+        }
+        _ = palette.find_or_add(first)
+        self.palette = palette
+        return config.memory
+    }
+}
+
+fn config_for(global_bits: i32, bits: i32) -> BiomeConfig {
+    if bits == 0 {
+        return BiomeConfig { global: false, memory: 0, stored: 0 }
+    }
+    if bits <= BIOME_MAX_BITS {
+        return BiomeConfig { global: false, memory: bits, stored: bits }
+    }
+    return BiomeConfig { global: true, memory: global_bits, stored: bits }
+}
+
+fn write_varint(out: mut List<u8>, v: u32) {
+    var x = v
+    while x >= 0x80 {
+        out.push(u8.wrap(x) | 0x80)
+        x = x >> 7
+    }
+    out.push(u8.wrap(x))
+}
+
+fn read_varint(data: List<u8>, pos: mut usize) -> u32 ! String {
+    var result: u32 = 0
+    var shift = 0
+    loop {
+        if pos >= data.len() {
+            fail String("truncated varint in biome container")
+        }
+        let b = data[pos]
+        pos += 1
+        result |= u32(b & 0x7f) << shift
+        if (b & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+        if shift >= 35 {
+            fail String("varint too big in biome container")
+        }
+    }
+}

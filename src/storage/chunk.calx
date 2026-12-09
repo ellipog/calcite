@@ -1,4 +1,4 @@
-/// Chunks as vanilla 26.3 saves them in region files: the NBT of `SerializableChunkData`, read
+/// Chunks as vanilla 26.4 saves them in region files: the NBT of `SerializableChunkData`, read
 /// as its `parse` reads it and written as its `write` writes it, so a chunk read and saved again
 /// comes out as vanilla's would.
 ///
@@ -19,6 +19,7 @@ import registry.registries.{Registries}
 import server.log.{Entry}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import world.beacon.{loaded_beacon}
+import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
 import world.vault.{loaded_vault}
 import world.blocks.{STATE_COUNT}
@@ -144,6 +145,7 @@ pub struct ChunkFormat {
     empty_fluid: u32
     empty_status: u32
     starts_status: u32
+    noise_status: u32
     biomes_status: u32
     full_status: u32
     terrain_status: u32
@@ -174,6 +176,7 @@ impl ChunkFormat {
         let empty_fluid = try fluids.parse("minecraft:empty")
         let empty_status = try statuses.parse("minecraft:empty")
         let starts_status = try statuses.parse("minecraft:structure_starts")
+        let noise_biomes_status = try statuses.parse("minecraft:noise_biomes")
         let biomes_status = try statuses.parse("minecraft:biomes")
         let full_status = try statuses.parse("minecraft:full")
         let terrain_status = try statuses.parse("minecraft:terrain")
@@ -196,6 +199,7 @@ impl ChunkFormat {
             empty_fluid: empty_fluid,
             empty_status: empty_status,
             starts_status: starts_status,
+            noise_status: noise_biomes_status,
             biomes_status: biomes_status,
             full_status: full_status,
             terrain_status: terrain_status,
@@ -223,10 +227,24 @@ impl ChunkFormat {
         return self.starts_status
     }
 
-    /// Whether a chunk saved at `status` has its biomes, `minecraft:biomes` or a status after it,
-    /// as an old chunk's data blends only then, `getOrUpdateBlendingData` (CAL-502).
+    /// Whether a chunk saved at `status` has its noise biomes, `minecraft:noise_biomes` or after.
+    pub fn has_noise_biomes(self, status: u32) -> bool {
+        return status >= self.noise_status
+    }
+
+    /// `minecraft:noise_biomes`.
+    pub fn noise_biomes_status(self) -> u32 {
+        return self.noise_status
+    }
+
+    /// Whether a chunk saved at `status` has its per-block biomes, `minecraft:biomes` or after.
     pub fn has_biomes(self, status: u32) -> bool {
         return status >= self.biomes_status
+    }
+
+    /// Whether a chunk saved at `status` is at `minecraft:initialize_light` or after.
+    pub fn has_init_light(self, status: u32) -> bool {
+        return status >= self.init_status
     }
 
     /// Whether a chunk saved at `status` is full, `minecraft:full`, as its generation leaves it.
@@ -281,7 +299,7 @@ impl ChunkFormat {
         return if decorated { self.features_status } else { self.terrain_status }
     }
 
-    fn biome_strategy(self) -> Strategy {
+    fn noise_biome_strategy(self) -> Strategy {
         return Strategy.biomes(self.biomes.len())
     }
 }
@@ -1138,14 +1156,50 @@ pub struct Blending {
     pub heights: List<f32>?
 }
 
-/// A chunk from before the world grew down that's still being generated below zero, vanilla's
-/// `BelowZeroRetrogen`.
+/// Generalized chunk retrogeneration, vanilla 26.4's `RetroGen` (replacing `BelowZeroRetrogen`).
 pub struct Retrogen {
     /// The status the chunk is generated to, never `minecraft:empty`.
     pub target_status: u32
+    /// Statuses to rerun on the way back to `target_status`, never containing `minecraft:empty`.
+    pub statuses_to_rerun: List<u32> = List<u32>()
+    /// Whether this chunk originated from below-zero retrogeneration (defaults to `false`).
+    pub has_below_zero_retrogen: bool = false
     /// The columns whose bedrock is missing, a bit each, as `BitSet.toLongArray` gives them:
     /// with no zero words at the end.
-    pub missing_bedrock: List<i64>
+    pub missing_bedrock: List<i64> = List<i64>()
+}
+
+impl Retrogen {
+    /// `RetroGen.keepsLight`: whether this retrogen chunk keeps its saved light engine/data
+    /// (`target_status >= INITIALIZE_LIGHT && !statuses_to_rerun.contains(INITIALIZE_LIGHT)`).
+    pub fn keeps_light(self, format: ChunkFormat) -> bool {
+        if not format.has_init_light(self.target_status) {
+            return false
+        }
+        let init = format.init_light_status()
+        for s in self.statuses_to_rerun {
+            if s == init {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// `RetroGen.getNextStatus`: advances `status` past statuses not in `statuses_to_rerun` up to
+    /// `target_status`.
+    pub fn next_status(self, status: u32) -> u32 {
+        var cur = status
+        while cur < self.target_status {
+            let next = cur + 1
+            for r in self.statuses_to_rerun {
+                if r == next {
+                    return cur
+                }
+            }
+            cur = next
+        }
+        return self.target_status
+    }
 }
 
 /// What's left of a chunk's upgrade from before 1.13, vanilla's `UpgradeData`.
@@ -1176,16 +1230,19 @@ impl Upgrade {
 pub struct SectionData {
     /// Its height in sections.
     pub y: i32
-    /// Its block states and biomes, or `none` for a section outside the world, which keeps only
-    /// its light.
+    /// Its block states and 16 × 16 × 16 per-block biomes, or `none` for a section outside the
+    /// world, which keeps only its light.
     pub blocks: PalettedContainer?
-    pub biomes: PalettedContainer?
+    pub biomes: BiomeContainer?
+    /// Optional 4 × 4 × 4 ProtoChunk `noise_biomes` (present between `NOISE_BIOMES` and `FEATURES`).
+    pub noise_biomes: PalettedContainer? = none
     /// Its light, 2,048 bytes of 4 bits each, if it's saved.
     pub block_light: List<i8>?
     pub sky_light: List<i8>?
     // What vanilla throws when it writes the biomes, for biomes with a value past their palette's
     // end, which are plains here.
     broken: ChunkError?
+    noise_broken: ChunkError? = none
 }
 
 /// A chunk as a save holds it, vanilla's `SerializableChunkData`.
@@ -1227,7 +1284,7 @@ impl ChunkData {
         let min_section = chunk.min_y() >> 4
         var sections = List<SectionData>()
         for i in 0..chunk.section_count() {
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(chunk.section_blocks(i)), biomes: some(chunk.section_biomes(i)), block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(chunk.section_blocks(i)), biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), block_light: none, sky_light: none, broken: none })
         }
         let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
@@ -1318,21 +1375,33 @@ impl ChunkData {
         return rest
     }
 
+    /// Whether the chunk keeps its light engine / light data on load (`SerializableChunkData.read`):
+    /// `status >= INITIALIZE_LIGHT || (retrogen != none && retrogen.keeps_light(format))`.
+    pub fn keeps_light(self, format: ChunkFormat) -> bool {
+        if format.has_init_light(self.status) {
+            return true
+        }
+        if let r = self.retrogen {
+            return r.keeps_light(format)
+        }
+        return false
+    }
+
     /// The chunk `root` holds, as vanilla's `parse` reads it for a world of `sections` sections
-    /// from `min_section` up, with what it logs added to `lines`: `none` if there's no `Status`
+    /// from `min_section` up, with what it logs added to `lines`: `none` if there's no `status`
     /// string, and what vanilla throws if it can't be read.
     pub fn parse(format: ChunkFormat, min_section: i32, sections: i32, root: own JavaHashMap<String, Tag>, lines: mut List<Entry>) -> ChunkData? ! ChunkError {
         var tags = root
-        if not tags.contains("Status") or not is_string(tags["Status"]) {
+        if not tags.contains("status") or not is_string(tags["status"]) {
             return none
         }
         let pos = ChunkPos { x: int_or(tags, "xPos", 0), z: int_or(tags, "zPos", 0) }
         let last_update = long_or(tags, "LastUpdate", 0)
         let inhabited_time = long_or(tags, "InhabitedTime", 0)
         var status = format.empty_status
-        match format.statuses.decode(tags["Status"]) {
+        match format.statuses.decode(tags["status"]) {
             ok(s) => status = s,
-            err(message) => lines.push(Entry.error(field_error("Status", tags["Status"], message))),
+            err(message) => lines.push(Entry.error(field_error("status", tags["status"], message))),
         }
         var upgrade: Upgrade? = none
         if tags.contains("UpgradeData") {
@@ -1350,10 +1419,10 @@ impl ChunkData {
             }
         }
         var retrogen: Retrogen? = none
-        if tags.contains("below_zero_retrogen") {
-            match read_retrogen(format, tags["below_zero_retrogen"]) {
+        if tags.contains("retrogen") {
+            match read_retrogen(format, tags["retrogen"]) {
                 ok(r) => retrogen = some(r),
-                err(message) => lines.push(Entry.error(field_error("below_zero_retrogen", tags["below_zero_retrogen"], message))),
+                err(message) => lines.push(Entry.error(field_error("retrogen", tags["retrogen"], message))),
             }
         }
         var heightmaps = List<List<i64>?>()
@@ -1456,11 +1525,15 @@ impl ChunkData {
                     fail e
                 }
             }
+            if me.sections[i].noise_biomes != none {
+                if let e = me.sections[i].noise_broken.take() {
+                    fail e
+                }
+            }
         }
         out.push(10)
         out.push(0)
         out.push(0)
-        put_entry(mut out, "Status", format.statuses.encode(me.status))
         put_int_entry(mut out, "zPos", me.pos.z)
         put_entry(mut out, "block_entities", Tag.List(me.block_entities))
         put_int_entry(mut out, "yPos", me.min_section)
@@ -1495,6 +1568,9 @@ impl ChunkData {
             if not saves_something(me.sections[i]) {
                 continue
             }
+            if let nb = me.sections[i].noise_biomes.take() {
+                put_container_cached(mut out, format, false, "noise_biomes", nb.pack(), mut cache)
+            }
             if let blocks = me.sections[i].blocks.take() {
                 put_container_cached(mut out, format, true, "block_states", blocks.pack(), mut cache)
             }
@@ -1512,6 +1588,9 @@ impl ChunkData {
         }
         if me.light_correct {
             put_byte_entry(mut out, "isLightOn", 1)
+        }
+        if let r = me.retrogen {
+            put_entry(mut out, "retrogen", retrogen_tag(format, r))
         }
         if me.status != format.full_status {
             put_entry(mut out, "entities", Tag.List(me.entities))
@@ -1535,10 +1614,8 @@ impl ChunkData {
             }
         }
         put_int_entry(mut out, "DataVersion", DATA_VERSION)
-        if let r = me.retrogen {
-            put_entry(mut out, "below_zero_retrogen", retrogen_tag(format, r))
-        }
         put_tick_list(mut out, "fluid_ticks", me.fluid_ticks, format.fluids)
+        put_entry(mut out, "status", format.statuses.encode(me.status))
         put_end(mut out)
     }
 
@@ -1551,12 +1628,12 @@ impl ChunkData {
         root.insert("zPos", Tag.Int(me.pos.z))
         root.insert("LastUpdate", Tag.Long(me.last_update))
         root.insert("InhabitedTime", Tag.Long(me.inhabited_time))
-        root.insert("Status", format.statuses.encode(me.status))
+        root.insert("status", format.statuses.encode(me.status))
         if let b = me.blending {
             root.insert("blending_data", blending_tag(b))
         }
         if let r = me.retrogen {
-            root.insert("below_zero_retrogen", retrogen_tag(format, r))
+            root.insert("retrogen", retrogen_tag(format, r))
         }
         if let u = me.upgrade {
             if not u.is_empty() {
@@ -1574,6 +1651,12 @@ impl ChunkData {
                     fail e
                 }
                 fields.insert("biomes", container_tag(format, false, biomes.pack()))
+            }
+            if let nb = me.sections[i].noise_biomes {
+                if let e = me.sections[i].noise_broken.take() {
+                    fail e
+                }
+                fields.insert("noise_biomes", container_tag(format, false, nb.pack()))
             }
             if let bytes = me.sections[i].block_light.take() {
                 fields.insert("BlockLight", Tag.ByteArray(bytes))
@@ -1626,8 +1709,10 @@ fn read_section(format: ChunkFormat, min_section: i32, sections: i32, fields: ow
     var tags = fields
     let y = i32(byte_or(tags, "Y", 0))
     var blocks: PalettedContainer? = none
-    var biomes: PalettedContainer? = none
+    var biomes: BiomeContainer? = none
+    var noise_biomes: PalettedContainer? = none
     var broken: ChunkError? = none
+    var noise_broken: ChunkError? = none
     if y >= min_section and y < min_section + sections {
         var blocks_broken: ChunkError? = none
         let block_values = match tags.remove("block_states") {
@@ -1635,8 +1720,14 @@ fn read_section(format: ChunkFormat, min_section: i32, sections: i32, fields: ow
             _ => PalettedContainer.new(AIR_STATE, block_strategy()),
         }
         let biome_values = match tags.remove("biomes") {
-            some(Tag.Compound(container)) => try read_container(format, false, container, pos, y, mut lines, mut broken),
-            _ => PalettedContainer.new(format.plains, format.biome_strategy()),
+            some(Tag.Compound(container)) => try read_biome_container(format, container, pos, y, mut lines, mut broken),
+            _ => BiomeContainer.new(format.plains, format.biomes.len()),
+        }
+        if let nb_tag = tags.remove("noise_biomes") {
+            match nb_tag {
+                Tag.Compound(container) => noise_biomes = some(try read_container(format, false, container, pos, y, mut lines, mut noise_broken)),
+                _ => {},
+            }
         }
         // Vanilla counts the blocks once it has both, which is when it meets a value past the
         // palette's end.
@@ -1648,7 +1739,7 @@ fn read_section(format: ChunkFormat, min_section: i32, sections: i32, fields: ow
     }
     let block_light = try light(tags.remove("BlockLight"))
     let sky_light = try light(tags.remove("SkyLight"))
-    return SectionData { y: y, blocks: blocks, biomes: biomes, block_light: block_light, sky_light: sky_light, broken: broken }
+    return SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: broken, noise_broken: noise_broken }
 }
 
 // Light as vanilla's `DataLayer` takes it: a byte array of 2,048 bytes, and nothing for anything
@@ -1665,14 +1756,87 @@ fn light(taken: own Tag?) -> List<i8>? ! ChunkError {
     }
 }
 
-// A section's block states, or its biomes for `blocks` false, from their compound `fields`, as
-// the codecs of vanilla's `PalettedContainerFactory` read them and `parse` logs and throws what
-// they fail with. An entry that isn't a block or a biome becomes air or plains, logged. What
-// vanilla throws only when it reads the values, for a palette that's empty or that a value is
-// past the end of, goes in `broken`, with a container of air or plains in its place.
+// A section's 16 × 16 × 16 per-block biomes (`Strategy.createForBiomes`), read from its NBT
+// compound with the exact same error/logging semantics as `read_container`.
+fn read_biome_container(format: ChunkFormat, fields: own JavaHashMap<String, Tag>, pos: ChunkPos, y: i32, lines: mut List<Entry>, broken: mut ChunkError?) -> BiomeContainer ! ChunkError {
+    var tags = fields
+    let registry = format.biomes.len()
+    if not tags.contains("palette") {
+        let message = "No key palette in MapLike[{Tag.Compound(tags).to_snbt()}]"
+        fail unreadable(pos, y, message, mut lines)
+    }
+    var data: List<i64>? = none
+    if let d = tags.remove("data") {
+        data = longs_of(d)
+    }
+    var entries = List<u32>()
+    var errors = List<String>()
+    match tags["palette"] {
+        Tag.List(items) => {
+            for item in items {
+                entry(format, false, item, mut entries, mut errors)
+            }
+        },
+        Tag.ByteArray(values) => {
+            for v in values {
+                entry(format, false, Tag.Byte(v), mut entries, mut errors)
+            }
+        },
+        Tag.IntArray(values) => {
+            for v in values {
+                entry(format, false, Tag.Int(v), mut entries, mut errors)
+            }
+        },
+        Tag.LongArray(values) => {
+            for v in values {
+                entry(format, false, Tag.Long(v), mut entries, mut errors)
+            }
+        },
+        _ => {
+            let message = "Not a list: {tags["palette"].to_snbt()}"
+            fail unreadable(pos, y, message, mut lines)
+        },
+    }
+    let count = entries.len()
+    let bits = ceil_log2(count)
+    let global = bits > 8
+    match BiomeContainer.unpack(registry, Packed { palette: entries, data: data }) {
+        ok(container) => {
+            if not errors.is_empty() {
+                lines.push(Entry.error(recoverable(pos, y, newest_first(errors))))
+            }
+            return container
+        },
+        err(Error.Empty) => {
+            broken = some(ChunkError { exception: "IllegalStateException", message: "Missing Palette entry for id 0." })
+            return BiomeContainer.new(format.plains, registry)
+        },
+        err(Error.Index { index, .. }) => {
+            if global {
+                fail missing_entry(index)
+            }
+            if not errors.is_empty() {
+                lines.push(Entry.error(recoverable(pos, y, newest_first(errors))))
+            }
+            broken = some(missing_entry(index))
+            return BiomeContainer.new(format.plains, registry)
+        },
+        err(Error.MissingData) => {
+            let message = with_errors(errors, "Missing values for non-zero storage")
+            fail unreadable(pos, y, message, mut lines)
+        },
+        err(Error.Length { got, expected }) => {
+            let message = with_errors(errors, "Failed to read PalettedContainer: Invalid length given for storage, got: {got} but expected: {expected}")
+            fail unreadable(pos, y, message, mut lines)
+        },
+    }
+}
+
+// A section's block states, or its 4 × 4 × 4 ProtoChunk noise biomes for `blocks` false, from
+// their compound `fields`, as the codecs of vanilla's `PalettedContainerFactory` read them.
 fn read_container(format: ChunkFormat, blocks: bool, fields: own JavaHashMap<String, Tag>, pos: ChunkPos, y: i32, lines: mut List<Entry>, broken: mut ChunkError?) -> PalettedContainer ! ChunkError {
     var tags = fields
-    let strategy = if blocks { block_strategy() } else { format.biome_strategy() }
+    let strategy = if blocks { block_strategy() } else { format.noise_biome_strategy() }
     let fallback = if blocks { AIR_STATE } else { format.plains }
     if not tags.contains("palette") {
         let message = "No key palette in MapLike[{Tag.Compound(tags).to_snbt()}]"
@@ -1820,7 +1984,7 @@ fn recoverable(pos: ChunkPos, y: i32, message: String) -> String {
 // A container written as its codec writes it: the palette, then the data if there's any.
 // Whether `write` makes a compound of the section: whether it has anything but its height.
 fn saves_something(s: SectionData) -> bool {
-    return s.blocks != none or s.biomes != none or s.block_light != none or s.sky_light != none
+    return s.blocks != none or s.biomes != none or s.noise_biomes != none or s.block_light != none or s.sky_light != none
 }
 
 fn append_bytes(out: mut List<u8>, src: List<u8>, off: usize, n: usize) {
@@ -2127,7 +2291,7 @@ fn blending_tag(blending: Blending) -> Tag {
     return Tag.Compound(fields)
 }
 
-// Below-zero retrogen as `BelowZeroRetrogen.CODEC` reads it, or why it can't be.
+// Generalized retrogen as `RetroGen.CODEC` reads it, or why it can't be.
 fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
     match tag {
         Tag.Compound(fields) => {
@@ -2137,6 +2301,29 @@ fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
             let status = try format.statuses.decode(fields["target_status"])
             if status == format.empty_status {
                 fail "target_status cannot be empty"
+            }
+            if not fields.contains("statuses_to_rerun") {
+                fail no_key("statuses_to_rerun", tag)
+            }
+            var rerun = List<u32>()
+            match fields["statuses_to_rerun"] {
+                Tag.List(items) => {
+                    for item in items {
+                        let s = try format.statuses.decode(item)
+                        if s == format.empty_status {
+                            fail "target_status cannot be empty"
+                        }
+                        rerun.push(s)
+                    }
+                },
+                _ => fail "Not a list: {fields["statuses_to_rerun"].to_snbt()}",
+            }
+            var has_below_zero = false
+            if fields.contains("has_below_zero_retrogen") {
+                match fields["has_below_zero_retrogen"] {
+                    Tag.Byte(b) => has_below_zero = b != 0,
+                    _ => fail "Not a boolean: {fields["has_below_zero_retrogen"].to_snbt()}",
+                }
             }
             // Missing bedrock that isn't a list of numbers is left out, as if it weren't there.
             var bedrock = List<i64>()
@@ -2148,7 +2335,7 @@ fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
             while bedrock.len() > 0 and bedrock[bedrock.len() - 1] == 0 {
                 _ = bedrock.pop()
             }
-            return Retrogen { target_status: status, missing_bedrock: bedrock }
+            return Retrogen { target_status: status, statuses_to_rerun: rerun, has_below_zero_retrogen: has_below_zero, missing_bedrock: bedrock }
         },
         _ => fail "Not a map: {tag.to_snbt()}",
     }
@@ -2157,6 +2344,14 @@ fn read_retrogen(format: ChunkFormat, tag: Tag) -> Retrogen ! String {
 fn retrogen_tag(format: ChunkFormat, retrogen: Retrogen) -> Tag {
     var fields = JavaHashMap<String, Tag>()
     fields.insert("target_status", format.statuses.encode(retrogen.target_status))
+    var rerun = List<Tag>()
+    for s in retrogen.statuses_to_rerun {
+        rerun.push(format.statuses.encode(s))
+    }
+    fields.insert("statuses_to_rerun", Tag.List(rerun))
+    if retrogen.has_below_zero_retrogen {
+        fields.insert("has_below_zero_retrogen", Tag.Byte(1))
+    }
     if not retrogen.missing_bedrock.is_empty() {
         fields.insert("missing_bedrock", Tag.LongArray(retrogen.missing_bedrock.copy()))
     }

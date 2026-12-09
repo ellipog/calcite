@@ -1,0 +1,235 @@
+/// Unit tests for 16 × 16 × 16 `BiomeContainer` (`Strategy.createForBiomes`: axis_bits=4,
+/// min_bits=1, max_bits=8), wire & NBT round-trips across every bit-width tier (0-bit single,
+/// 1..4-bit linear, 5..8-bit hashmap, >8-bit global), and 1 × 1 × 1 per-block `Chunk.fill_biomes`.
+module test.biome_palette
+
+import std.palette.{Error, Packed, PalettedContainer, Strategy}
+import world.biome_palette.{BIOME_ENTRIES, BiomeContainer, biome_index}
+import world.chunk.{BlockStates, Chunk, Section}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn check_eq_i32(got: i32, want: i32, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_eq_usize(got: usize, want: usize, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_eq_u32(got: u32, want: u32, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn expected_longs(bits: i32) -> usize {
+    if bits == 0 {
+        return 0
+    }
+    let per = usize.wrap(64 / bits)
+    return (BIOME_ENTRIES + per - 1) / per
+}
+
+fn verify_roundtrips(c: BiomeContainer, registry: u32, want_bits: i32, want_disk_bits: i32, want_distinct: usize, label: str) {
+    check_eq_i32(c.bits(), want_bits, "{label} bits")
+    let distinct = c.collect_palette()
+    check_eq_usize(distinct.len(), want_distinct, "{label} collect_palette len")
+
+    // Wire round-trip.
+    var wire = List<u8>()
+    c.write(mut wire)
+    check_eq_i32(i32(wire[0]), want_bits, "{label} wire header bits")
+    var pos: usize = 0
+    let from_wire = match BiomeContainer.read(registry, wire, mut pos) {
+        ok(v) => v,
+        err(e) => panic("{label} wire read failed: {e}"),
+    }
+    check_eq_usize(pos, wire.len(), "{label} wire consumed all bytes")
+    check_eq_i32(from_wire.bits(), want_bits, "{label} wire decoded bits")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(from_wire.get_at(i), c.get_at(i), "{label} wire value mismatch")
+    }
+
+    // NBT pack/unpack round-trip.
+    let packed = c.pack()
+    check_eq_usize(packed.palette.len(), want_distinct, "{label} packed palette len")
+    if want_disk_bits == 0 {
+        check(packed.data == none, "{label} 0-bit pack must omit data")
+    } else {
+        let longs = packed.data else panic("{label} non-zero pack missing data")
+        check_eq_usize(longs.len(), expected_longs(want_disk_bits), "{label} packed longs len")
+    }
+    let from_nbt = match BiomeContainer.unpack(registry, packed) {
+        ok(v) => v,
+        err(_) => panic("{label} unpack failed"),
+    }
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(from_nbt.get_at(i), c.get_at(i), "{label} nbt value mismatch")
+    }
+}
+
+fn test_all_tiers() {
+    // 0-bit single-value (1 distinct biome).
+    let c0 = BiomeContainer.new(7, 67)
+    verify_roundtrips(c0, 67, 0, 0, 1, "0-bit single")
+    var w0 = List<u8>()
+    c0.write(mut w0)
+    // Byte 0 (bits=0), VarInt 7 (0x07), 0 longs -> 2 bytes total.
+    check_eq_usize(w0.len(), 2, "0-bit wire length")
+    check(w0[0] == 0u8 and w0[1] == 7u8, "0-bit wire bytes")
+
+    // 1-bit linear (2 distinct biomes -> 64 longs, NOT promoted to 4 bits like block states!).
+    var c1 = BiomeContainer.new(0, 67)
+    c1.set(15, 15, 15, 1)
+    verify_roundtrips(c1, 67, 1, 1, 2, "1-bit linear")
+
+    // 2-bit linear (4 distinct biomes -> 128 longs).
+    var c2 = BiomeContainer.new(0, 67)
+    for k in 1u32..4 {
+        c2.set_at(usize(k), k)
+    }
+    verify_roundtrips(c2, 67, 2, 2, 4, "2-bit linear")
+
+    // 3-bit linear (8 distinct biomes -> 196 longs).
+    var c3 = BiomeContainer.new(0, 67)
+    for k in 1u32..8 {
+        c3.set_at(usize(k), k)
+    }
+    verify_roundtrips(c3, 67, 3, 3, 8, "3-bit linear")
+
+    // 4-bit linear (16 distinct biomes -> 256 longs).
+    var c4 = BiomeContainer.new(0, 67)
+    for k in 1u32..16 {
+        c4.set_at(usize(k), k)
+    }
+    verify_roundtrips(c4, 67, 4, 4, 16, "4-bit linear")
+
+    // 5-bit hashmap (17 distinct biomes -> 342 longs).
+    var c5 = BiomeContainer.new(0, 67)
+    for k in 1u32..17 {
+        c5.set_at(usize(k), k)
+    }
+    verify_roundtrips(c5, 67, 5, 5, 17, "5-bit hashmap")
+
+    // 6-bit hashmap (33 distinct biomes -> 410 longs).
+    var c6 = BiomeContainer.new(0, 67)
+    for k in 1u32..33 {
+        c6.set_at(usize(k), k)
+    }
+    verify_roundtrips(c6, 67, 6, 6, 33, "6-bit hashmap")
+
+    // 7-bit hashmap (65 distinct biomes -> 456 longs).
+    var c7 = BiomeContainer.new(0, 128)
+    for k in 1u32..65 {
+        c7.set_at(usize(k), k)
+    }
+    verify_roundtrips(c7, 128, 7, 7, 65, "7-bit hashmap")
+
+    // 8-bit hashmap (200 distinct biomes -> 512 longs).
+    var c8 = BiomeContainer.new(0, 300)
+    for k in 1u32..200 {
+        c8.set_at(usize(k), k)
+    }
+    verify_roundtrips(c8, 300, 8, 8, 200, "8-bit hashmap")
+
+    // >8-bit global (260 distinct biomes in 300-entry registry -> 9-bit global, 586 longs).
+    var c9 = BiomeContainer.new(0, 300)
+    for k in 1u32..260 {
+        c9.set_at(usize(k), k)
+    }
+    verify_roundtrips(c9, 300, 9, 9, 260, "9-bit global")
+    var w9 = List<u8>()
+    c9.write(mut w9)
+    // Global wire format: 1 header byte (9) + 586 * 8 = 4689 bytes (NO palette!).
+    check_eq_usize(w9.len(), 1 + expected_longs(9) * 8, "9-bit global wire length has no palette")
+}
+
+fn test_from_values_and_helpers() {
+    // Compare `from_values` against sequential `set_at` byte-for-byte on wire.
+    var values = List<u32>()
+    var seq = BiomeContainer.new(3, 67)
+    for i in 0usize..BIOME_ENTRIES {
+        let v = u32.wrap((i * 7 + 3) % 20)
+        values.push(v)
+        seq.set_at(i, v)
+    }
+    let fast = BiomeContainer.from_values(3, 67, values)
+    var w_seq = List<u8>()
+    var w_fast = List<u8>()
+    seq.write(mut w_seq)
+    fast.write(mut w_fast)
+    check(w_seq == w_fast, "from_values must match sequential set_at wire bytes")
+
+    // `fill_region` and `fill`.
+    var c = BiomeContainer.new(0, 67)
+    c.fill_region(2, 3, 4, 5, 6, 7, 11)
+    check_eq_u32(c.get(2, 3, 4), 11, "fill_region min corner")
+    check_eq_u32(c.get(5, 6, 7), 11, "fill_region max corner")
+    check_eq_u32(c.get(1, 3, 4), 0, "fill_region outside x")
+    check_eq_u32(c.get(2, 2, 4), 0, "fill_region outside y")
+    check_eq_u32(c.get(2, 3, 8), 0, "fill_region outside z")
+    c.fill_region(0, 0, 0, 15, 15, 15, 42)
+    check_eq_i32(c.bits(), 0, "full fill_region collapses to 0-bit")
+    check_eq_u32(c.get(8, 8, 8), 42, "full fill_region value")
+
+    // `biome_index` ordering: y then z then x.
+    check_eq_usize(biome_index(3, 5, 7), usize.wrap((((5 << 4) | 7) << 4) | 3), "biome_index layout")
+
+    // Error handling on unpack.
+    match BiomeContainer.unpack(67, Packed { palette: [], data: none }) {
+        err(Error.Empty) => {},
+        _ => panic("empty palette must fail with Error.Empty"),
+    }
+    match BiomeContainer.unpack(67, Packed { palette: [0, 1], data: none }) {
+        err(Error.MissingData) => {},
+        _ => panic("2-entry palette with no data must fail with Error.MissingData"),
+    }
+    match BiomeContainer.unpack(67, Packed { palette: [0, 1], data: some([0i64; 10]) }) {
+        err(Error.Length { got: 10, expected: 64 }) => {},
+        _ => panic("wrong long count must fail with Error.Length"),
+    }
+}
+
+fn test_chunk_per_block_fillbiome_and_noise_biomes() {
+    let table = BlockStates.new([1], [1], 67)
+    var chunk = Chunk.new(table, -64, 4, 0)
+    // Fill an exact 1x1x1-aligned box (1, -63, 2) .. (3, -61, 4) — NOT aligned to 4x4x4 quarts!
+    let takes: List<bool> = [true; 67]
+    let changed = chunk.fill_biomes(0, 0, (1, -63, 2), (3, -61, 4), 5, takes)
+    check_eq_i32(changed, 3 * 3 * 3, "fill_biomes exact 1x1x1 block count")
+    check_eq_u32(chunk.biome_at(1, -63, 2), 5, "inside min corner")
+    check_eq_u32(chunk.biome_at(3, -61, 4), 5, "inside max corner")
+    check_eq_u32(chunk.biome_at(0, -63, 2), 0, "adjacent block outside x must stay 0")
+    check_eq_u32(chunk.biome_at(1, -64, 2), 0, "adjacent block outside y must stay 0")
+    check_eq_u32(chunk.biome_at(1, -63, 1), 0, "adjacent block outside z must stay 0")
+
+    // Verify height clamping on `biome_at`.
+    check_eq_u32(chunk.biome_at(1, -999, 2), chunk.biome_at(1, -64, 2), "clamped below min_y")
+    check_eq_u32(chunk.biome_at(1, 999, 2), chunk.biome_at(1, -1, 2), "clamped above max_y")
+
+    // Verify optional 4x4x4 ProtoChunk `noise_biomes` on `Section`.
+    var sec = Section.new(table, 0)
+    check(sec.noise_biomes() == none, "new section has no noise_biomes")
+    var nb = PalettedContainer.new(2, Strategy.biomes(67))
+    nb.set(1, 2, 3, 9)
+    sec.set_noise_biomes(some(nb))
+    let got_nb = sec.noise_biomes() else panic("noise_biomes must be stored")
+    check_eq_u32(got_nb.get(0, 0, 0), 2, "noise_biomes default")
+    check_eq_u32(got_nb.get(1, 2, 3), 9, "noise_biomes entry")
+}
+
+fn main() {
+    test_all_tiers()
+    test_from_values_and_helpers()
+    test_chunk_per_block_fillbiome_and_noise_biomes()
+    print("biome_palette tests passed")
+}

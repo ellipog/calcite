@@ -17,6 +17,7 @@ module worldgen.blending
 import random.any.{AnyRandom}
 import std.palette.{PalettedContainer}
 import storage.chunk.{Blending, ChunkData, ChunkFormat}
+import world.biome_palette.{BiomeContainer}
 import world.chunk.{AIR_STATE, BlockStates, WORLD_SURFACE_WG}
 import worldgen.noise.{Stack}
 import worldgen.normal.{parity}
@@ -131,12 +132,15 @@ pub fn old_chunk_of(format: ChunkFormat, table: BlockStates, data: ChunkData, mi
     let blending = data.blending else return none
     let world_min = min_section * 16
     let world_height = sections * 16
-    // Each section's blocks and biomes, the first saved at a height kept.
+    // Each section's blocks, 16x16x16 biomes, and optional 4x4x4 noise_biomes, the first saved at
+    // a height kept.
     var blocks: List<PalettedContainer?> = []
-    var biomes: List<PalettedContainer?> = []
+    var biomes: List<BiomeContainer?> = []
+    var noise_biomes: List<PalettedContainer?> = []
     for _ in 0..sections {
         blocks.push(none)
         biomes.push(none)
+        noise_biomes.push(none)
     }
     var placed: List<bool> = [false; usize.wrap(sections)]
     for s in data.sections {
@@ -150,6 +154,7 @@ pub fn old_chunk_of(format: ChunkFormat, table: BlockStates, data: ChunkData, mi
         placed[usize.wrap(i)] = true
         blocks[usize.wrap(i)] = s.blocks.copy()
         biomes[usize.wrap(i)] = s.biomes.copy()
+        noise_biomes[usize.wrap(i)] = s.noise_biomes.copy()
     }
     let min_y = blending.min_section * 16
     let max_y = blending.max_section * 16 - 1
@@ -167,7 +172,7 @@ pub fn old_chunk_of(format: ChunkFormat, table: BlockStates, data: ChunkData, mi
         columns.push(column)
         var bs = List<i32>()
         for q in 0..quarts {
-            bs.push(i32.wrap(biome_in(format, biomes, world_min, world_height, bx >> 2, min_quart + q, bz >> 2)))
+            bs.push(i32.wrap(biome_in(format, noise_biomes, biomes, world_min, world_height, bx >> 2, min_quart + q, bz >> 2)))
         }
         biome_columns.push(bs)
     }
@@ -224,8 +229,8 @@ pub fn old_chunk_of(format: ChunkFormat, table: BlockStates, data: ChunkData, mi
     }
     return some(OldChunk {
         blending: blending.copy(),
-        biomes_done: format.has_biomes(data.status),
-        blends: format.has_biomes(highest),
+        biomes_done: format.has_noise_biomes(data.status),
+        blends: format.has_noise_biomes(highest),
         surface: surface,
         columns: columns,
         biome_columns: biome_columns,
@@ -234,13 +239,15 @@ pub fn old_chunk_of(format: ChunkFormat, table: BlockStates, data: ChunkData, mi
 }
 
 /// The biomes `data` saved, a section at a time from the bottom, `x`, then `y`, then `z`, as the
-/// generator keeps a chunk's, for a world of `sections` sections from `min_section`: the first
-/// section saved at a height kept, and `minecraft:plains` in one not saved, as a fresh section
-/// holds.
+/// generator keeps a chunk's 4 × 4 × 4 quart grid, for a world of `sections` sections from
+/// `min_section`: reads ProtoChunk `noise_biomes` when present, else samples `biomes` at
+/// `(qx * 4 + 2, qy * 4 + 2, qz * 4 + 2)`, and `minecraft:plains` in one not saved.
 pub fn chunk_biomes(format: ChunkFormat, data: ChunkData, min_section: i32, sections: i32) -> List<i32> {
-    var biomes: List<PalettedContainer?> = []
+    var biomes: List<BiomeContainer?> = []
+    var noise_biomes: List<PalettedContainer?> = []
     for _ in 0..sections {
         biomes.push(none)
+        noise_biomes.push(none)
     }
     var placed: List<bool> = [false; usize.wrap(sections)]
     for s in data.sections {
@@ -253,16 +260,22 @@ pub fn chunk_biomes(format: ChunkFormat, data: ChunkData, min_section: i32, sect
         }
         placed[usize.wrap(i)] = true
         biomes[usize.wrap(i)] = s.biomes.copy()
+        noise_biomes[usize.wrap(i)] = s.noise_biomes.copy()
     }
     var out = List<i32>()
     for s in 0..sections {
+        let su = usize.wrap(s)
         for x in 0..4 {
             for y in 0..4 {
                 for z in 0..4 {
-                    out.push(i32.wrap(match biomes[usize.wrap(s)] {
-                        some(b) => b.get(x, y, z),
-                        none => format.plains,
-                    }))
+                    let v = match noise_biomes[su] {
+                        some(nb) => nb.get(x, y, z),
+                        none => match biomes[su] {
+                            some(b) => b.get(x * 4 + 2, y * 4 + 2, z * 4 + 2),
+                            none => format.plains,
+                        },
+                    }
+                    out.push(i32.wrap(v))
                 }
             }
         }
@@ -283,14 +296,18 @@ fn state_in(blocks: List<PalettedContainer?>, world_min: i32, world_height: i32,
     }
 }
 
-// `ChunkAccess.getNoiseBiome`: the biome at the quart, its height clamped to the world's.
-fn biome_in(format: ChunkFormat, biomes: List<PalettedContainer?>, world_min: i32, world_height: i32, qx: i32, qy: i32, qz: i32) -> u32 {
+// `BlendingData.getBiomeColumn`: reads `noise_biomes` if present, else samples `biomes` at
+// `(qx * 4 + 2, qy * 4 + 2, qz * 4 + 2)`, clamped to the world height.
+fn biome_in(format: ChunkFormat, noise_biomes: List<PalettedContainer?>, biomes: List<BiomeContainer?>, world_min: i32, world_height: i32, qx: i32, qy: i32, qz: i32) -> u32 {
     let min_q = world_min >> 2
     let max_q = min_q + (world_height >> 2) - 1
     let q = if qy < min_q { min_q } else { qy.min(max_q) }
-    let s = ((q << 2) - world_min) >> 4
-    return match biomes[usize.wrap(s)] {
-        some(b) => b.get(qx & 3, q & 3, qz & 3),
+    let s = usize.wrap(((q << 2) - world_min) >> 4)
+    if let nb = noise_biomes[s] {
+        return nb.get(qx & 3, q & 3, qz & 3)
+    }
+    return match biomes[s] {
+        some(b) => b.get((qx & 3) * 4 + 2, (q & 3) * 4 + 2, (qz & 3) * 4 + 2),
         none => format.plains,
     }
 }

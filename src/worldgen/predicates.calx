@@ -10,7 +10,7 @@ import random.source.{RandomSource}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import worldgen.codec.{field, float_field, int_field, int_of, map_of, no_key, type_of}
-import worldgen.facts.{BlockSet, Facts, direction_named}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, direction_named}
 import worldgen.interval.{Thrown}
 import worldgen.providers.{Anchor, anchor_field}
 import worldgen.access.{BlockAccess}
@@ -22,7 +22,7 @@ pub enum Pred {
     /// `matching_blocks`, `matching_block_tag`, `matching_fluids`, `replaceable` and `solid`:
     /// the block at the offset.
     Blocks { dx: i32, dy: i32, dz: i32, set: BlockSet }
-    Fluids { dx: i32, dy: i32, dz: i32, mask: u32 }
+    Fluids { dx: i32, dy: i32, dz: i32, mask: u32, has_state: bool, bad_state: bool, source: bool?, min_level: i32?, max_level: i32? }
     Replaceable { dx: i32, dy: i32, dz: i32 }
     Solid { dx: i32, dy: i32, dz: i32 }
     Biomes(List<i32>)
@@ -62,7 +62,72 @@ pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
     if kind == "minecraft:matching_fluids" {
         let (dx, dy, dz) = try offset(m, "offset")
         let v = field(m, "fluids") else fail no_key("fluids", m)
-        return Pred.Fluids { dx: dx, dy: dy, dz: dz, mask: try read_fluids(rd.fluids, v) }
+        var has_state = false
+        var bad_state = false
+        var source: bool? = none
+        var min_level: i32? = none
+        var max_level: i32? = none
+        if let sv = field(m, "state") {
+            let props = try map_of(sv)
+            if not props.is_empty() {
+                has_state = true
+                for prop in props {
+                    if prop.key == "source" {
+                        if let text = as_string(prop.value) {
+                            if text == "true" {
+                                source = some(true)
+                            } else if text == "false" {
+                                source = some(false)
+                            } else {
+                                bad_state = true
+                            }
+                        } else {
+                            bad_state = true
+                        }
+                    } else if prop.key == "level" {
+                        if let text = as_string(prop.value) {
+                            if let lvl = i32.parse(text) {
+                                min_level = some(lvl)
+                                max_level = some(lvl)
+                            } else {
+                                bad_state = true
+                            }
+                        } else {
+                            match map_of(prop.value) {
+                                ok(rm) => {
+                                    if let lo_v = field(rm, "min") {
+                                        if let lo_s = as_string(lo_v) {
+                                            if let lo = i32.parse(lo_s) {
+                                                min_level = some(lo)
+                                            } else {
+                                                bad_state = true
+                                            }
+                                        } else {
+                                            bad_state = true
+                                        }
+                                    }
+                                    if let hi_v = field(rm, "max") {
+                                        if let hi_s = as_string(hi_v) {
+                                            if let hi = i32.parse(hi_s) {
+                                                max_level = some(hi)
+                                            } else {
+                                                bad_state = true
+                                            }
+                                        } else {
+                                            bad_state = true
+                                        }
+                                    }
+                                },
+                                err(_) => bad_state = true,
+                            }
+                        }
+                    } else {
+                        bad_state = true
+                    }
+                }
+            }
+        }
+        return Pred.Fluids { dx: dx, dy: dy, dz: dz, mask: try read_fluids(rd.fluids, v), has_state: has_state, bad_state: bad_state, source: source, min_level: min_level, max_level: max_level }
     }
     if kind == "minecraft:matching_biomes" {
         let v = field(m, "biomes") else fail no_key("biomes", m)
@@ -154,9 +219,34 @@ pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, 
     let Env { facts: facts, .. } = e
     match p {
         Pred.Blocks { dx, dy, dz, set } => return facts.in_set(try r.state(facts, x + dx, y + dy, z + dz), set),
-        Pred.Fluids { dx, dy, dz, mask } => {
+        Pred.Fluids { dx, dy, dz, mask, has_state, bad_state, source, min_level, max_level } => {
             let s = try r.state(facts, x + dx, y + dy, z + dz)
-            return mask & (1u32 << facts.fluid(s)) != 0
+            let fl = facts.fluid(s)
+            if mask & (1u32 << fl) == 0 {
+                return false
+            }
+            if bad_state {
+                return false
+            }
+            if has_state and fl == EMPTY_FLUID {
+                return false
+            }
+            if let want_src = source {
+                if facts.is_source(s) != want_src {
+                    return false
+                }
+            }
+            if let lo = min_level {
+                if facts.fluid_amount(s) < lo {
+                    return false
+                }
+            }
+            if let hi = max_level {
+                if facts.fluid_amount(s) > hi {
+                    return false
+                }
+            }
+            return true
         },
         Pred.Replaceable { dx, dy, dz } => return facts.replaceable(try r.state(facts, x + dx, y + dy, z + dz)),
         Pred.Solid { dx, dy, dz } => return facts.is_solid(try r.state(facts, x + dx, y + dy, z + dz)),

@@ -9,32 +9,36 @@
 module world.flowing
 
 import random.source.{RandomSource}
-import world.block_level.{BlockLevel, LAVA_FIZZ}
+import world.block_level.{BlockLevel, LAVA_FIZZ, destroy_block}
 import world.event_source.{EventSource}
 import world.game_events.{post}
 import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, WEST, opposite, step_x, step_z}
+import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, WEST, opposite, step_x, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.survive.{Env}
 
 /// A fluid state: its fluid, by its ID in the fluid registry, `EMPTY_FLUID` for none; its
-/// amount, 8 for a source and 0 for none; and whether it's falling.
+/// amount, 8 for a source and 0 for none; and whether it's a source (`SOURCE` property).
 pub struct Liquid {
     pub fluid: u32
     pub amount: i32
-    pub falling: bool
+    pub source: bool
 }
 
-/// The fluid state the block `state` holds, `getFluidState`: flowing level 8 and
-/// `WaterloggedTransparentBlock` (`Fluids.WATER.getSource(true)`) are falling (CAL-1438).
+/// The fluid state the block `state` holds, `getFluidState`.
 pub fn liquid_of(f: Facts, state: u32) -> Liquid {
-    return Liquid { fluid: f.fluid(state), amount: f.fluid_amount(state), falling: f.fluid_falling(state) }
+    return Liquid { fluid: f.fluid(state), amount: f.fluid_amount(state), source: f.is_source(state) }
 }
 
 /// `FluidState.isSource`.
 pub fn is_source(l: Liquid) -> bool {
-    return l.fluid == WATER_FLUID or l.fluid == LAVA_FLUID
+    return l.source
+}
+
+/// `FluidState.isFalling`: `!source && amount == 8`.
+pub fn is_falling(l: Liquid) -> bool {
+    return not l.source and l.amount == 8
 }
 
 /// `FluidState.createLegacyBlock`: air for none, else water's or lava's block with the level
@@ -43,22 +47,20 @@ pub fn legacy(f: Facts, l: Liquid) -> u32 ! Thrown {
     if l.fluid == EMPTY_FLUID {
         return f.ids.air_state
     }
-    let base = if l.fluid == LAVA_FLUID or l.fluid == FLOWING_LAVA { f.ids.lava_state } else { f.ids.water_state }
-    if is_source(l) {
+    let base = if l.fluid == LAVA_FLUID { f.ids.lava_state } else { f.ids.water_state }
+    if l.source {
         return base
     }
-    let level = 8 - l.amount.min(8) + if l.falling { 8 } else { 0 }
+    let level = 8 - l.amount.min(8) + if is_falling(l) { 8 } else { 0 }
     return try f.with_int(base, String("level"), level)
 }
 
-// The fluid whose tick runs, `this` in `FlowingFluid`: water or lava, its source and flowing
-// fluids, and what `WaterFluid` and `LavaFluid` say of it in this level: how much less it is a
-// block on, how far it looks for a way down, its tick delay, and whether two sources make a third.
+// The fluid whose tick runs, `this` in `FlowingFluid`: water or lava, and what `WaterFluid` and
+// `LavaFluid` say of it in this level: how much less it is a block on, how far it looks for a
+// way down, its tick delay, and whether two sources make a third.
 struct Flow {
     fluid: u32
     lava: bool
-    source: u32
-    flowing: u32
     drop_off: i32
     slope: i32
     delay: i32
@@ -66,14 +68,12 @@ struct Flow {
 }
 
 fn flow_of<L: BlockLevel>(level: L, fluid: u32) -> Flow {
-    let lava = fluid == LAVA_FLUID or fluid == FLOWING_LAVA
+    let lava = fluid == LAVA_FLUID
     let fast = lava and level.is_fast_lava()
     let slow = lava and not fast
     return Flow {
         fluid: fluid,
         lava: lava,
-        source: if lava { LAVA_FLUID } else { WATER_FLUID },
-        flowing: if lava { FLOWING_LAVA } else { FLOWING_WATER },
         drop_off: if slow { 2 } else { 1 },
         slope: if slow { 2 } else { 4 },
         delay: if lava { if fast { 10 } else { 30 } } else { 5 },
@@ -81,14 +81,14 @@ fn flow_of<L: BlockLevel>(level: L, fluid: u32) -> Flow {
     }
 }
 
-// `isSame`: the fluid is this one, flowing or not.
+// `FluidState.is(this)`: the fluid is this one.
 fn same(w: Flow, fluid: u32) -> bool {
-    return fluid == w.source or fluid == w.flowing
+    return fluid == w.fluid
 }
 
 // `isSourceBlockOfThisType`.
 fn source_of_this(w: Flow, l: Liquid) -> bool {
-    return same(w, l.fluid) and is_source(l)
+    return l.fluid == w.fluid and l.source
 }
 
 // `Direction.Plane.HORIZONTAL`, its `i`th: north, east, south, west.
@@ -113,28 +113,28 @@ pub fn tick_fluid<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut
     let w = flow_of(level, fluid)
     var now = state
     var fluid_now = here
-    if not is_source(here) {
+    if not here.source {
         let new = try new_liquid(f, w, level, x, y, z, state)
         let delay = try spread_delay(f, w, mut level, x, y, z, here, new)
         if new.fluid == EMPTY_FLUID {
             fluid_now = new
             now = f.ids.air_state
             _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
-        } else if new.fluid != here.fluid or new.amount != here.amount or new.falling != here.falling {
+        } else if new.fluid != here.fluid or new.amount != here.amount or new.source != here.source {
             fluid_now = new
             now = try legacy(f, new)
             _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
             level.schedule_fluid_in(new.fluid, x, y, z, delay)
         }
     }
-    try spread(f, w, mut level, x, y, z, now, fluid_now)
+    try spread(e, w, mut level, x, y, z, now, fluid_now)
 }
 
 // `getSpreadDelay`: the tick delay, and for lava rising, four times it three times in four, drawn
 // from the level's random, unless either is falling or the same lava's above it, which makes
 // both a whole block high.
 fn spread_delay<L: BlockAccess + RandomSource>(f: Facts, w: Flow, level: mut L, x: i32, y: i32, z: i32, old: Liquid, new: Liquid) -> i32 ! Thrown {
-    if not w.lava or old.fluid == EMPTY_FLUID or new.fluid == EMPTY_FLUID or old.falling or new.falling {
+    if not w.lava or old.fluid == EMPTY_FLUID or new.fluid == EMPTY_FLUID or is_falling(old) or is_falling(new) {
         return w.delay
     }
     let above = liquid_of(f, try level.state(f, x, y + 1, z))
@@ -155,7 +155,7 @@ fn new_liquid<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i3
         let there = try level.state(f, x + step_x(d), y, z + step_z(d))
         let l = liquid_of(f, there)
         if same(w, l.fluid) and f.passes_wall(d, x, y, z, state, there) {
-            if is_source(l) {
+            if l.source {
                 sources += 1
             }
             most = most.max(l.amount)
@@ -164,24 +164,25 @@ fn new_liquid<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i3
     if sources >= 2 and w.converts {
         let below = try level.state(f, x, y - 1, z)
         if f.is_solid(below) or source_of_this(w, liquid_of(f, below)) {
-            return Liquid { fluid: w.source, amount: 8, falling: false }
+            return Liquid { fluid: w.fluid, amount: 8, source: true }
         }
     }
     let above = try level.state(f, x, y + 1, z)
     let up = liquid_of(f, above)
     if up.fluid != EMPTY_FLUID and same(w, up.fluid) and f.passes_wall(UP, x, y, z, state, above) {
-        return Liquid { fluid: w.flowing, amount: 8, falling: true }
+        return Liquid { fluid: w.fluid, amount: 8, source: false }
     }
     let amount = most - w.drop_off
     if amount <= 0 {
-        return Liquid { fluid: EMPTY_FLUID, amount: 0, falling: false }
+        return Liquid { fluid: EMPTY_FLUID, amount: 0, source: false }
     }
-    return Liquid { fluid: w.flowing, amount: amount, falling: false }
+    return Liquid { fluid: w.fluid, amount: amount, source: false }
 }
 
 // `spread`: down if it can, and then to the sides too where three sources of its own are beside
 // it; else to the sides if it's a source or isn't over a hole.
-fn spread<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, here: Liquid) ! Thrown {
+fn spread<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, here: Liquid) ! Thrown {
+    let Env { facts: f, .. } = e
     if here.fluid == EMPTY_FLUID {
         return
     }
@@ -189,23 +190,24 @@ fn spread<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow, level: 
     let under = liquid_of(f, below)
     if can_maybe_pass(f, w, x, y, z, state, DOWN, below, under) {
         let new = try new_liquid(f, w, level, x, y - 1, z, below)
-        if try replaced_with(f, level, under, x, y - 1, z, new.fluid, DOWN) and holds_this(f, below, new.fluid) {
-            try spread_to(f, w, mut level, x, y - 1, z, below, DOWN, new)
+        if try replaced_with(f, level, under, x, y - 1, z, new, DOWN) and holds_this(f, below, new) {
+            try spread_to(e, w, mut level, x, y - 1, z, below, DOWN, new)
             if try source_neighbours(f, w, level, x, y, z) >= 3 {
-                try spread_to_sides(f, w, mut level, x, y, z, here, state)
+                try spread_to_sides(e, w, mut level, x, y, z, here, state)
             }
             return
         }
     }
-    if is_source(here) or not water_hole(f, w, x, y, z, state, below) {
-        try spread_to_sides(f, w, mut level, x, y, z, here, state)
+    if here.source or not water_hole(f, w, x, y, z, state, below) {
+        try spread_to_sides(e, w, mut level, x, y, z, here, state)
     }
 }
 
 // `spreadToSides`: the fluid less its drop off, or 7 if it's falling, to each side `getSpread`
 // picks, in `Direction` order, unless that leaves none.
-fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow, level: mut L, x: i32, y: i32, z: i32, here: Liquid, state: u32) ! Thrown {
-    let amount = if here.falling { 7 } else { here.amount - w.drop_off }
+fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, here: Liquid, state: u32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let amount = if is_falling(here) { 7 } else { here.amount - w.drop_off }
     if amount <= 0 {
         return
     }
@@ -217,7 +219,7 @@ fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow
             let nx = x + step_x(d)
             let nz = z + step_z(d)
             let there = try level.state(f, nx, y, nz)
-            try spread_to(f, w, mut level, nx, y, nz, there, d, liquids[slot])
+            try spread_to(e, w, mut level, nx, y, nz, there, d, liquids[slot])
         }
     }
 }
@@ -227,7 +229,7 @@ fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow
 fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, state: u32) -> (List<bool>, List<Liquid>) ! Thrown {
     var best = 1000
     var picked: List<bool> = [false, false, false, false]
-    let dry = Liquid { fluid: EMPTY_FLUID, amount: 0, falling: false }
+    let dry = Liquid { fluid: EMPTY_FLUID, amount: 0, source: false }
     var liquids: List<Liquid> = [dry, dry, dry, dry]
     for i in 0..4 {
         let d = horizontal(i)
@@ -239,7 +241,7 @@ fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i
             continue
         }
         let new = try new_liquid(f, w, level, nx, y, nz, there)
-        if not holds_this(f, there, new.fluid) {
+        if not holds_this(f, there, new) {
             continue
         }
         let distance = if try is_hole(f, w, level, nx, y, nz, there) { 0 } else { try slope_distance(f, w, level, nx, y, nz, 1, opposite(d), there) }
@@ -249,7 +251,7 @@ fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i
             }
         }
         if distance <= best {
-            if try replaced_with(f, level, l, nx, y, nz, new.fluid, d) {
+            if try replaced_with(f, level, l, nx, y, nz, new, d) {
                 picked[usize.wrap(d - NORTH)] = true
                 liquids[usize.wrap(d - NORTH)] = new
             }
@@ -263,6 +265,7 @@ fn spread_ways<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i
 // is, not going back toward `from`, within the slope find distance, or 1000.
 fn slope_distance<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, depth: i32, from: i32, state: u32) -> i32 ! Thrown {
     var best = 1000
+    let falling = Liquid { fluid: w.fluid, amount: 8, source: false }
     for i in 0..4 {
         let d = horizontal(i)
         if d == from {
@@ -272,7 +275,7 @@ fn slope_distance<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z
         let nz = z + step_z(d)
         let there = try level.state(f, nx, y, nz)
         let l = liquid_of(f, there)
-        if not (can_maybe_pass(f, w, x, y, z, state, d, there, l) and holds_this(f, there, w.flowing)) {
+        if not (can_maybe_pass(f, w, x, y, z, state, d, there, l) and holds_this(f, there, falling)) {
             continue
         }
         if try is_hole(f, w, level, nx, y, nz, there) {
@@ -303,7 +306,7 @@ fn water_hole(f: Facts, w: Flow, x: i32, y: i32, z: i32, state: u32, below: u32)
     if same(w, f.fluid(below)) {
         return true
     }
-    return f.holds_fluid(below) and holds_this(f, below, w.flowing)
+    return f.holds_fluid(below) and holds_this(f, below, Liquid { fluid: w.fluid, amount: 8, source: false })
 }
 
 // `canMaybePassThrough`: the fluid at `x`, `y`, `z`, in `state`, can reach the block toward `d`,
@@ -312,9 +315,9 @@ fn can_maybe_pass(f: Facts, w: Flow, x: i32, y: i32, z: i32, state: u32, d: i32,
     return not source_of_this(w, l) and f.holds_fluid(there) and f.passes_wall(d, x, y, z, state, there)
 }
 
-// `canHoldSpecificFluid`: a block that holds liquid takes `fluid` if its `canPlaceLiquid` says
+// `canHoldSpecificFluid`: a block that holds liquid takes `new` if its `canPlaceLiquid` says
 // so, with no one placing it; any other block takes any.
-fn holds_this(f: Facts, state: u32, fluid: u32) -> bool {
+fn holds_this(f: Facts, state: u32, new: Liquid) -> bool {
     let block = f.block(state)
     if f.fixed_container(block) {
         // Kelp and seagrass: their `canPlaceLiquid` says no.
@@ -328,7 +331,7 @@ fn holds_this(f: Facts, state: u32, fluid: u32) -> bool {
     if f.is_a(block, String("BarrierBlock")) or double_slab(f, block, state) {
         return false
     }
-    return fluid == WATER_FLUID
+    return new.fluid == WATER_FLUID and new.source
 }
 
 fn double_slab(f: Facts, block: u32, state: u32) -> bool {
@@ -339,22 +342,22 @@ fn double_slab(f: Facts, block: u32, state: u32) -> bool {
     return kind == "double"
 }
 
-// `FluidState.canBeReplacedWith`: whether the fluid `l` at `x`, `y`, `z` gives way to `fluid`
+// `FluidState.canBeReplacedWith`: whether the fluid `l` at `x`, `y`, `z` gives way to `other`
 // flowing toward `d`: none always; water only to something not water from above; lava to water
 // if it's at least four high, or its own's above it.
-fn replaced_with<L: BlockAccess>(f: Facts, level: L, l: Liquid, x: i32, y: i32, z: i32, fluid: u32, d: i32) -> bool ! Thrown {
+fn replaced_with<L: BlockAccess>(f: Facts, level: L, l: Liquid, x: i32, y: i32, z: i32, other: Liquid, d: i32) -> bool ! Thrown {
     if l.fluid == EMPTY_FLUID {
         return true
     }
-    let water = f.fluid_type_in(fluid, String("minecraft:water"))
-    if l.fluid == WATER_FLUID or l.fluid == FLOWING_WATER {
+    let water = f.fluid_type_in(other.fluid, String("minecraft:water"))
+    if l.fluid == WATER_FLUID {
         return d == DOWN and not water
     }
     if not water {
         return false
     }
     let above = f.fluid(try level.state(f, x, y + 1, z))
-    return above == LAVA_FLUID or above == FLOWING_LAVA or l.amount >= 4
+    return above == LAVA_FLUID or l.amount >= 4
 }
 
 // `sourceNeighborCount`: how many sources of its own are beside `x`, `y`, `z`.
@@ -371,9 +374,11 @@ fn source_neighbours<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32
 
 // `spreadTo`: the fluid `new` put in the block at `x`, `y`, `z`, `state`, flowing toward `d`:
 // lava flowing down onto water's block makes stone with a fizz; a block that holds liquid takes it
-// as it does; anything else is washed away and replaced by the fluid's block.
-fn spread_to<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, d: i32, new: Liquid) ! Thrown {
-    if w.lava and d == DOWN and f.fluid_type_in(w.fluid, String("minecraft:lava")) and f.fluid_in(state, String("minecraft:water")) {
+// as it does; anything else is destroyed with its drops (after lava fizzes) and replaced by the
+// fluid's block.
+fn spread_to<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, d: i32, new: Liquid) ! Thrown {
+    let Env { facts: f, .. } = e
+    if w.lava and d == DOWN and f.fluid_in(state, String("minecraft:water")) {
         if f.is_a(f.block(state), String("LiquidBlock")) {
             _ = level.set_block_limited(x, y, z, f.default_state(f.ids.stone), UPDATE_ALL, UPDATE_LIMIT)
         }
@@ -386,13 +391,10 @@ fn spread_to<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, w: Flow, leve
         return
     }
     if not f.is_air(state) {
-        // `beforeDestroyingBlock`: lava fizzes; water drops what the block drops.
         if w.lava {
             level.level_event(LAVA_FIZZ, x, y, z, 0)
-        } else {
-            let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
-            level.drop_resources(f, state, x, y, z, be, none, none)
         }
+        _ = try destroy_block(e, mut level, x, y, z, true, none, UPDATE_LIMIT)
     }
     _ = level.set_block_limited(x, y, z, try legacy(f, new), UPDATE_ALL, UPDATE_LIMIT)
 }
@@ -407,7 +409,7 @@ pub fn place_liquid<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
     if f.fixed_container(block) or double_slab(f, block, state) {
         return
     }
-    if f.get_bool(state, String("waterlogged")) or new.fluid != WATER_FLUID {
+    if f.get_bool(state, String("waterlogged")) or new.fluid != WATER_FLUID or not new.source {
         return
     }
     let wet = try f.with_bool(state, String("waterlogged"), true)

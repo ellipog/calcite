@@ -5,6 +5,7 @@ module world.chunk
 
 import protocol.play.{ChunkData, Heightmap as SentHeightmap}
 import std.palette.{BitStorage, PalettedContainer, Strategy}
+import world.biome_palette.{BiomeContainer}
 import world.block_facts.{poi_states}
 import world.block_flags.{AIR, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
 import world.blocks.{first_states}
@@ -38,7 +39,7 @@ pub struct BlockStates {
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
     firsts: List<u32>
-    biome_count: u32
+    biomes: u32
 }
 
 impl BlockStates {
@@ -78,7 +79,7 @@ impl BlockStates {
         let firsts = first_states()
         mark(mut flags, firsts, motion, heightmap_bit(OCEAN_FLOOR_WG) | heightmap_bit(OCEAN_FLOOR) | heightmap_bit(MOTION_BLOCKING))
         mark(mut flags, firsts, motion_no_leaves, heightmap_bit(MOTION_BLOCKING_NO_LEAVES))
-        return BlockStates { entries: flags, firsts: firsts, biome_count: biomes }
+        return BlockStates { entries: flags, firsts: firsts, biomes: biomes }
     }
 
     /// How many block states there are.
@@ -172,13 +173,18 @@ impl BlockStates {
         return u32.wrap(low)
     }
 
-    /// How a section holds its block states and its biomes.
+    /// How a section holds its block states and its 4 × 4 × 4 ProtoChunk noise biomes, and how
+    /// many biomes the registry has (for 16 × 16 × 16 `BiomeContainer`).
     pub fn block_strategy(self) -> Strategy {
         return Strategy.block_states(self.len())
     }
 
-    pub fn biome_strategy(self) -> Strategy {
-        return Strategy.biomes(self.biome_count)
+    pub fn noise_biome_strategy(self) -> Strategy {
+        return Strategy.biomes(self.biomes)
+    }
+
+    pub fn biome_count(self) -> u32 {
+        return self.biomes
     }
 }
 
@@ -211,15 +217,16 @@ fn mark(flags: mut List<u32>, firsts: List<u32>, blocks: List<i32>, bits: u32) {
     }
 }
 
-/// 16 × 16 × 16 blocks of a chunk, as vanilla's `LevelChunkSection`: their states and the
-/// biomes of each 4 × 4 × 4, in paletted containers, and how many blocks aren't air, how many
-/// of those take random ticks, how many hold a fluid and how many of those take random ticks.
-/// It counts the blocks that give light too, which vanilla doesn't, so light needn't look for
-/// them in a section with none, and the points of interest, so a chunk's needn't be looked for
-/// in a section with none as it loads (CAL-160).
+/// 16 × 16 × 16 blocks of a chunk, as vanilla's `LevelChunkSection`: their states and per-block
+/// 16 × 16 × 16 biomes in paletted containers (plus optional 4 × 4 × 4 `noise_biomes` on
+/// ProtoChunks), and how many blocks aren't air, how many of those take random ticks, how many
+/// hold a fluid and how many of those take random ticks. It counts the blocks that give light too,
+/// which vanilla doesn't, so light needn't look for them in a section with none, and the points of
+/// interest, so a chunk's needn't be looked for in a section with none as it loads (CAL-160).
 pub struct Section {
     block_container: PalettedContainer
-    biome_container: PalettedContainer
+    biome_container: BiomeContainer
+    noise_biome_container: PalettedContainer? = none
     non_empty_count: i32
     ticking_count: i32
     fluid_count: i32
@@ -231,18 +238,18 @@ pub struct Section {
 impl Section {
     /// A section of air, with `biome` everywhere.
     pub fn new(table: BlockStates, biome: u32) -> Section {
-        return Section { block_container: PalettedContainer.new(AIR_STATE, table.block_strategy()), biome_container: PalettedContainer.new(biome, table.biome_strategy()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
+        return Section { block_container: PalettedContainer.new(AIR_STATE, table.block_strategy()), biome_container: BiomeContainer.new(biome, table.biome_count()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
     }
 
     /// A section of the given containers, counted as `recalcBlockCounts` counts them.
-    pub fn from(table: BlockStates, states: own PalettedContainer, biomes: own PalettedContainer) -> Section {
+    pub fn from(table: BlockStates, states: own PalettedContainer, biomes: own BiomeContainer) -> Section {
         var s = Section { block_container: states, biome_container: biomes, non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
         s.recount(table)
         return s
     }
 
     /// A section of the given containers with precomputed counts.
-    pub fn from_counted(states: own PalettedContainer, biomes: own PalettedContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
+    pub fn from_counted(states: own PalettedContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
         return Section { block_container: states, biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi }
     }
 
@@ -298,7 +305,7 @@ impl Section {
         }
     }
 
-    /// The biome at `x`, `y`, `z`, in quarters of the section, each from 0 to 3.
+    /// The biome at `(x, y, z)`, each from 0 to 15.
     @track_caller
     pub fn biome(self, x: i32, y: i32, z: i32) -> u32 {
         return self.biome_container.get(x, y, z)
@@ -307,6 +314,15 @@ impl Section {
     @track_caller
     pub fn set_biome(mut self, x: i32, y: i32, z: i32, biome: u32) {
         self.biome_container.set(x, y, z, biome)
+    }
+
+    /// Optional 4 × 4 × 4 ProtoChunk noise biomes for this section.
+    pub fn noise_biomes(self) -> PalettedContainer? {
+        return self.noise_biome_container.copy()
+    }
+
+    pub fn set_noise_biomes(mut self, nb: own PalettedContainer?) {
+        self.noise_biome_container = nb
     }
 
     /// Whether every block is air, cave air or void air: `hasOnlyAir`.
@@ -365,7 +381,7 @@ impl Section {
         return self.block_container.copy()
     }
 
-    pub fn biomes(self) -> PalettedContainer {
+    pub fn biomes(self) -> BiomeContainer {
         return self.biome_container.copy()
     }
 
@@ -503,45 +519,67 @@ impl Chunk {
         return o
     }
 
-    /// Each section's biomes set again as `FillBiomeCommand` sets them (CAL-165), through
-    /// `fillBiomesFromNoise`: the section's made again, `recreate`, and each of its quarts set, x,
-    /// then y, then z fastest, to `biome` where the quart's corner in blocks, in the chunk `cx`,
-    /// `cz`, is inside the box from `min` to `max` and `takes` has its old one, else to the old one
-    /// again. How many quarts it set to `biome` that weren't.
+    /// Each section's 16 × 16 × 16 biomes set again as `FillBiomeCommand` sets them (CAL-165),
+    /// through `BiomeResolver.fillSection`: for each block `(x, y, z)` in `(y, z, x)` order,
+    /// replaced with `biome` if inside `[min..=max]` and `takes` allows its previous biome.
+    /// Returns how many blocks changed to a different biome.
     pub fn fill_biomes(mut self, cx: i32, cz: i32, min: (i32, i32, i32), max: (i32, i32, i32), biome: u32, takes: List<bool>) -> i32 {
         let (x0, y0, z0) = min
         let (x1, y1, z1) = max
         var changed = 0
         for i in 0usize..self.place.len() {
-            let o = self.owned(i)
-            var fresh = self.mine[o].biome_container.recreate()
             let base = self.bottom + i32.wrap(i) * 16
-            for qx in 0..4 {
-                for qy in 0..4 {
-                    for qz in 0..4 {
-                        let was = self.mine[o].biome_container.get(qx, qy, qz)
-                        let bx = cx * 16 + qx * 4
-                        let by = base + qy * 4
-                        let bz = cz * 16 + qz * 4
+            if base + 15 < y0 or base > y1 {
+                continue
+            }
+            let o = self.owned(i)
+            let old = self.mine[o].biome_container.copy()
+            let first = old.recreate().get_at(0)
+            var values = List<u32>()
+            values.reserve(4096)
+            for ly in 0..16 {
+                let by = base + ly
+                for lz in 0..16 {
+                    let bz = cz * 16 + lz
+                    for lx in 0..16 {
+                        let bx = cx * 16 + lx
+                        let was = old.get(lx, ly, lz)
                         let inside = bx >= x0 and bx <= x1 and by >= y0 and by <= y1 and bz >= z0 and bz <= z1
                         if inside and usize(was) < takes.len() and takes[usize(was)] {
                             if was != biome {
                                 changed += 1
                             }
-                            fresh.set(qx, qy, qz, biome)
+                            values.push(biome)
                         } else {
-                            fresh.set(qx, qy, qz, was)
+                            values.push(was)
                         }
                     }
                 }
             }
-            self.mine[o].biome_container = fresh
+            self.mine[o].biome_container = BiomeContainer.from_values(first, old.registry_size(), values)
         }
         return changed
     }
 
-    /// The biome of the quart `qx`, `qy`, `qz`, `x` and `z` in quarts of the chunk from 0 to 3,
-    /// as `ChunkAccess.getNoiseBiome` gives it: its height clamped to the chunk's (D317).
+    /// The biome at block `(x, y, z)` (`x` and `z` in `0..15`, `y` clamped to the chunk's height),
+    /// matching Vanilla 26.4 `ChunkAccess.getBiome`.
+    pub fn biome_at(self, x: i32, y: i32, z: i32) -> u32 {
+        let high = self.bottom + i32.wrap(self.place.len()) * 16 - 1
+        let cy = if y < self.bottom { self.bottom } else if y > high { high } else { y }
+        let section = usize.wrap((cy - self.bottom) >> 4)
+        let p = self.place[section]
+        if p != SHARED {
+            return self.mine[usize(p)].biome(x & 15, cy & 15, z & 15)
+        }
+        return match self.kept[section] {
+            some(s) => s.value.biome(x & 15, cy & 15, z & 15),
+            none => panic("section {section} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// The noise biome of the quart `(qx, qy, qz)` (`qx` and `qz` in `0..3`, `qy` clamped):
+    /// reads ProtoChunk `noise_biomes` if present, otherwise samples the 16 × 16 × 16 biome at
+    /// `(qx * 4 + 2, (qy & 3) * 4 + 2, qz * 4 + 2)` matching Vanilla 26.4 `BlendingData`.
     pub fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> u32 {
         let low = self.bottom >> 2
         let high = low + i32.wrap(self.place.len()) * 4 - 1
@@ -549,10 +587,19 @@ impl Chunk {
         let section = usize.wrap((y >> 2) - (self.bottom >> 4))
         let p = self.place[section]
         if p != SHARED {
-            return self.mine[usize(p)].biome(qx, y & 3, qz)
+            if let nb = self.mine[usize(p)].noise_biome_container {
+                return nb.get(qx & 3, y & 3, qz & 3)
+            }
+            return self.mine[usize(p)].biome((qx & 3) * 4 + 2, (y & 3) * 4 + 2, (qz & 3) * 4 + 2)
         }
         return match self.kept[section] {
-            some(s) => s.value.biome(qx, y & 3, qz),
+            some(s) => {
+                if let nb = s.value.noise_biome_container {
+                    nb.get(qx & 3, y & 3, qz & 3)
+                } else {
+                    s.value.biome((qx & 3) * 4 + 2, (y & 3) * 4 + 2, (qz & 3) * 4 + 2)
+                }
+            },
             none => panic("section {section} is neither a chunk's own nor shared"),
         }
     }
@@ -608,16 +655,29 @@ impl Chunk {
         }
     }
 
-    /// The biomes of the section at `index`, from the bottom, as `section(index).biomes()`
+    /// The 16 × 16 × 16 biomes of the section at `index`, from the bottom, as `section(index).biomes()`
     /// gives them, without copying its block states too.
     @track_caller
-    pub fn section_biomes(self, index: usize) -> PalettedContainer {
+    pub fn section_biomes(self, index: usize) -> BiomeContainer {
         let p = self.place[index]
         if p != SHARED {
             return self.mine[usize(p)].biomes()
         }
         return match self.kept[index] {
             some(s) => s.value.biomes(),
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Optional 4 × 4 × 4 ProtoChunk noise biomes of the section at `index`.
+    @track_caller
+    pub fn section_noise_biomes(self, index: usize) -> PalettedContainer? {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].noise_biomes()
+        }
+        return match self.kept[index] {
+            some(s) => s.value.noise_biomes(),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
     }
