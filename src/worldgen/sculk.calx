@@ -8,9 +8,9 @@ import random.source.{RandomSource}
 import worldgen.codec.{int_range_field}
 import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, FULL, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
-import worldgen.multiface.{all_shuffled, shuffle, spread_all}
+import worldgen.multiface.{all_shuffled_arr, spread_all}
 import worldgen.region.{Region}
-import worldgen.survive.{attaches_state, direction_property}
+import worldgen.survive.{attaches_state}
 
 /// `SculkSpreader.createWorldGenSpreader`'s numbers.
 const GROWTH_SPAWN_COST: i32 = 50
@@ -71,8 +71,10 @@ pub fn place_sculk_patch<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, 
         return false
     }
     let total = p.spread + p.growth
+    var cursors = List<Cursor>()
+    cursors.reserve(MAX_CURSORS)
     for round in 0..total {
-        var cursors = List<Cursor>()
+        cursors.clear()
         for _ in 0..p.charges {
             // `addCursors`: the charge in cursors of at most 1000, while there's room.
             var charge = p.amount
@@ -87,18 +89,23 @@ pub fn place_sculk_patch<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, 
         let spread_veins = round < p.spread
         for _ in 0..p.attempts {
             // `updateCursors`: each cursor near enough updated, those left with charge kept.
-            var kept = List<Cursor>()
-            for c in cursors {
-                var cursor = c
+            var write_i: usize = 0
+            let n_cur = cursors.len()
+            for ci in 0..n_cur {
+                var cursor = cursors[ci]
                 let far = (cursor.x - x).abs().max((cursor.y - y).abs()).max((cursor.z - z).abs()) > 1024
                 if not far {
                     try update(f, mut r, mut rand, mut cursor, x, y, z, spread_veins)
                     if cursor.charge > 0 {
-                        kept.push(cursor)
+                        cursors[write_i] = cursor
+                        write_i += 1
                     }
                 }
             }
-            cursors = kept
+            cursors.truncate(write_i)
+            if write_i == 0 {
+                break
+            }
         }
     }
     return true
@@ -166,16 +173,7 @@ fn update<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: mut Cursor, 
 
 // `MultifaceBlock.availableFaces`: the faces a multiface state has, none for another block.
 fn available_faces(f: Facts, state: u32) -> i32 {
-    if not f.is_a(f.block(state), "MultifaceBlock") {
-        return 0
-    }
-    var mask = 0
-    for d in 0..6 {
-        if f.get_bool(state, direction_property(d)) {
-            mask |= 1 << d
-        }
-    }
-    return mask
+    return f.multiface_available_faces(state)
 }
 
 // `SculkBehaviour.attemptSpreadVein`.
@@ -203,7 +201,7 @@ fn regrow(f: Facts, r: mut Region, existing: u32, x: i32, y: i32, z: i32, faces:
     for d in 0..6 {
         if faces & (1 << d) != 0 {
             if attaches_state(f, try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), d) {
-                s = try f.with_bool(s, direction_property(d), true)
+                s = f.multiface_set_dir(s, d, true)
                 any = true
             }
         }
@@ -212,7 +210,7 @@ fn regrow(f: Facts, r: mut Region, existing: u32, x: i32, y: i32, z: i32, faces:
         return false
     }
     if f.fluid(existing) != EMPTY_FLUID {
-        s = try f.with_bool(s, "waterlogged", true)
+        s = f.multiface_set_wl(s, true)
     }
     _ = r.set_block(f, x, y, z, s, 3)
     return true
@@ -263,16 +261,12 @@ fn use_charge<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, kind: i32, 
 
 // `SculkBlock.getRandomGrowthState`.
 fn growth_state<T: RandomSource>(f: Facts, r: Region, rand: mut T, x: i32, y: i32, z: i32) -> u32 ! Thrown {
-    var s = 0u32
-    if rand.next_int_below(11) == 0 {
-        s = try f.with_bool(f.default_state(try f.named_block("sculk_shrieker")), "can_summon", true)
-    } else {
-        s = f.default_state(try f.named_block("sculk_sensor"))
+    let shrieker = rand.next_int_below(11) == 0
+    let wet = f.fluid(try r.state(f, x, y, z)) != EMPTY_FLUID
+    if shrieker {
+        return if wet { f.ids.sculk_shrieker_summon_wl } else { f.ids.sculk_shrieker_summon }
     }
-    if f.has(s, "waterlogged") and f.fluid(try r.state(f, x, y, z)) != EMPTY_FLUID {
-        s = try f.with_bool(s, "waterlogged", true)
-    }
-    return s
+    return if wet { f.ids.sculk_sensor_wl } else { f.ids.sculk_sensor_state }
 }
 
 // `SculkBlock.canPlaceGrowth`: air or source water above, and at most two inhibitors near.
@@ -281,12 +275,11 @@ fn can_place_growth(f: Facts, r: Region, x: i32, y: i32, z: i32) -> bool ! Throw
     if not f.is_air(above) and not (f.is(above, f.ids.water) and f.fluid(above) == WATER_FLUID) {
         return false
     }
-    let inhibitors = f.tag("minecraft:sculk_growth_inhibitors")
     var count = 0
     for bz in z - 4..z + 5 {
         for by in y..y + 3 {
             for bx in x - 4..x + 5 {
-                if f.in_set(try r.state(f, bx, by, bz), inhibitors) {
+                if f.in_sculk_growth_inhibitors(try r.state(f, bx, by, bz)) {
                     count += 1
                     if count > 2 {
                         return false
@@ -303,13 +296,14 @@ fn can_place_growth(f: Facts, r: Region, x: i32, y: i32, z: i32) -> bool ! Throw
 // beside it discharged.
 fn place_sculk<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let state = try r.state(f, x, y, z)
-    let replaceable = f.tag("minecraft:sculk_replaceable_world_gen")
-    for support in all_shuffled(mut rand) {
-        if f.get_bool(state, direction_property(support)) {
+    let dirs = all_shuffled_arr(mut rand)
+    for di in 0..6usize {
+        let support = dirs[di]
+        if f.multiface_get_dir(state, support) {
             let sx = x + step_x(support)
             let sy = y + step_y(support)
             let sz = z + step_z(support)
-            if f.in_set(try r.state(f, sx, sy, sz), replaceable) {
+            if f.in_sculk_replaceable_wg(try r.state(f, sx, sy, sz)) {
                 let sculk = f.default_state(f.ids.sculk)
                 _ = r.set_block(f, sx, sy, sz, sculk, 3)
                 _ = try spread_all(f, mut r, f.ids.sculk_vein, sculk, sx, sy, sz, false, true)
@@ -339,18 +333,11 @@ fn on_discharged(f: Facts, r: mut Region, kind: i32, state: u32, x: i32, y: i32,
     }
     var s = state
     for d in 0..6 {
-        let name = direction_property(d)
-        if f.get_bool(s, name) and f.is(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), f.ids.sculk) {
-            s = try f.with_bool(s, name, false)
+        if f.multiface_get_dir(s, d) and f.is(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), f.ids.sculk) {
+            s = f.multiface_set_dir(s, d, false)
         }
     }
-    var any = false
-    for d in 0..6 {
-        if f.get_bool(s, direction_property(d)) {
-            any = true
-        }
-    }
-    if not any {
+    if f.multiface_available_faces(s) == 0 {
         s = if f.fluid(try r.state(f, x, y, z)) == EMPTY_FLUID { f.ids.air_state } else { f.ids.water_state }
     }
     _ = r.set_block(f, x, y, z, s, 3)
@@ -358,39 +345,30 @@ fn on_discharged(f: Facts, r: mut Region, kind: i32, state: u32, x: i32, y: i32,
 
 // `ChargeCursor.NON_CORNER_NEIGHBOURS`: the offsets within one, x fastest, then y, then z, but
 // the corners and the center.
-fn non_corner() -> List<i32> {
-    var out = List<i32>()
-    for dz in -1..2 {
-        for dy in -1..2 {
-            for dx in -1..2 {
-                if (dx == 0 or dy == 0 or dz == 0) and not (dx == 0 and dy == 0 and dz == 0) {
-                    out.push(dx)
-                    out.push(dy)
-                    out.push(dz)
-                }
-            }
-        }
-    }
-    return out
-}
+const NON_CORNER_DX: [i32; 18] = [0, -1, 0, 1, 0, -1, 0, 1, -1, 1, -1, 0, 1, 0, -1, 0, 1, 0]
+const NON_CORNER_DY: [i32; 18] = [-1, 0, 0, 0, 1, -1, -1, -1, 0, 0, 1, 1, 1, -1, 0, 0, 0, 1]
+const NON_CORNER_DZ: [i32; 18] = [-1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
 
 // `getValidMovementPos`: the neighbours in shuffled order; the last sculk or vein the cursor can
 // reach unobstructed, or the first vein with sculk-replaceable blocks behind it.
 fn movement_pos<T: RandomSource>(f: Facts, r: Region, rand: mut T, x: i32, y: i32, z: i32, ox: i32, oz: i32) -> (i32, i32, i32)? ! Thrown {
-    let offsets = non_corner()
-    var order = List<i32>()
-    for i in 0..18 {
-        order.push(i)
+    var order: [i32; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    var si: usize = 18
+    while si > 1 {
+        let j = usize.wrap(rand.next_int_below(i32.wrap(si)))
+        let tmp = order[si - 1]
+        order[si - 1] = order[j]
+        order[j] = tmp
+        si -= 1
     }
-    shuffle(mut order, mut rand)
     var px = x
     var py = y
     var pz = z
-    for i in order {
-        let k = usize.wrap(i * 3)
-        let nx = x + offsets[k]
-        let ny = y + offsets[k + 1]
-        let nz = z + offsets[k + 2]
+    for oi in 0..18usize {
+        let k = usize.wrap(order[oi])
+        let nx = x + NON_CORNER_DX[k]
+        let ny = y + NON_CORNER_DY[k]
+        let nz = z + NON_CORNER_DZ[k]
         // `canMoveToPos`: within 12 of the origin across.
         let ddx = ox - nx
         let ddz = oz - nz
@@ -442,9 +420,9 @@ fn substrate_access(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32) -> 
     if not f.is(state, f.ids.sculk_vein) {
         return false
     }
-    let replaceable = f.tag("minecraft:sculk_replaceable")
+    let mask = f.multiface_available_faces(state)
     for d in 0..6 {
-        if f.get_bool(state, direction_property(d)) and f.in_set(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), replaceable) {
+        if (mask & (1 << d)) != 0 and f.in_sculk_replaceable(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d))) {
             return true
         }
     }

@@ -7,7 +7,7 @@ import random.source.{RandomSource}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.facts.{EMPTY_FLUID, FULL, Facts, WATER_FLUID, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
-import worldgen.survive.{attaches_at, direction_property, sturdy_face}
+import worldgen.survive.{attaches_at, sturdy_face}
 
 /// `Util.shuffle`: from the end, each element swapped with one at `nextInt` of its index and
 /// one.
@@ -27,14 +27,27 @@ pub fn all_shuffled<T: RandomSource>(rand: mut T) -> List<i32> {
     return ds
 }
 
+/// Zero-allocation stack version of `all_shuffled`.
+pub fn all_shuffled_arr<T: RandomSource>(rand: mut T) -> [i32; 6] {
+    var ds: [i32; 6] = [0, 1, 2, 3, 4, 5]
+    var i: usize = 6
+    while i > 1 {
+        let j = usize.wrap(rand.next_int_below(i32.wrap(i)))
+        let tmp = ds[i - 1]
+        ds[i - 1] = ds[j]
+        ds[j] = tmp
+        i -= 1
+    }
+    return ds
+}
+
 /// `MultifaceBlock.isValidStateForPlacement`: the block has the face, `old` isn't the block with
 /// it already, and the neighbour that way can be attached to.
 pub fn multiface_valid<R: BlockAccess>(f: Facts, r: R, block: u32, old: u32, x: i32, y: i32, z: i32, d: i32) -> bool ! Thrown {
-    let name = direction_property(d)
-    if not f.has(f.default_state(block), name) {
+    if not f.multiface_has_dir(block, d) {
         return false
     }
-    if f.is(old, block) and f.get_bool(old, name) {
+    if f.is(old, block) and f.multiface_get_dir(old, d) {
         return false
     }
     let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
@@ -51,9 +64,9 @@ pub fn multiface_state<R: BlockAccess>(f: Facts, r: R, block: u32, old: u32, x: 
     if f.is(old, block) {
         s = old
     } else if f.fluid(old) == WATER_FLUID {
-        s = f.try_bool(s, "waterlogged", true)
+        s = f.multiface_set_wl(s, true)
     }
-    return some(f.try_bool(s, direction_property(d), true))
+    return some(f.multiface_set_dir(s, d, true))
 }
 
 // `MultifaceSpreader`'s `canSpreadInto` of the block's config: the state there may be replaced,
@@ -61,7 +74,7 @@ pub fn multiface_state<R: BlockAccess>(f: Facts, r: R, block: u32, old: u32, x: 
 fn can_spread_into<R: BlockAccess>(f: Facts, r: R, block: u32, sx: i32, sy: i32, sz: i32, x: i32, y: i32, z: i32, face: i32) -> bool ! Thrown {
     let existing = try r.state(f, x, y, z)
     var replaceable = f.is_air(existing) or f.is(existing, block) or (f.is(existing, f.ids.water) and f.is_source(existing))
-    if f.is_a(block, "SculkVeinBlock") {
+    if f.is_sculk_vein_block(block) {
         // `SculkVeinSpreaderConfig.stateCanBeReplaced`.
         let against = try r.state(f, x + step_x(face), y + step_y(face), z + step_z(face))
         let ab = f.block(against)
@@ -81,7 +94,7 @@ fn can_spread_into<R: BlockAccess>(f: Facts, r: R, block: u32, sx: i32, sy: i32,
         if fluid != EMPTY_FLUID and fluid != WATER_FLUID {
             return false
         }
-        if f.in_tag(existing, "minecraft:fire") {
+        if f.in_fire(existing) {
             return false
         }
         replaceable = f.replaceable(existing) or replaceable
@@ -98,10 +111,10 @@ fn face_axis(d: i32) -> i32 {
 // Whether the state can be spread from its face `from`: the sculk vein's spreader spreads from
 // any block but a vein, and others from a face the state has.
 fn can_spread_from(f: Facts, block: u32, state: u32, from: i32) -> bool {
-    if f.is_a(block, "SculkVeinBlock") and not f.is(state, f.ids.sculk_vein) {
+    if f.is_sculk_vein_block(block) and not f.is(state, f.ids.sculk_vein) {
         return true
     }
-    return f.get_bool(state, direction_property(from))
+    return f.multiface_get_dir(state, from)
 }
 
 /// `MultifaceSpreader.getSpreadFromFaceTowardDirection`: the first of the spread types, or only
@@ -112,8 +125,8 @@ pub fn spread_pos<R: BlockAccess>(f: Facts, r: R, block: u32, state: u32, x: i32
         return none
     }
     // `isOtherBlockValidAsSource`, or the face and not the one toward `d`.
-    let other = f.is_a(block, "SculkVeinBlock") and not f.is(state, f.ids.sculk_vein)
-    if not other and not (f.get_bool(state, direction_property(from)) and not f.get_bool(state, direction_property(d))) {
+    let other = f.is_sculk_vein_block(block) and not f.is(state, f.ids.sculk_vein)
+    if not other and not (f.multiface_get_dir(state, from) and not f.multiface_get_dir(state, d)) {
         return none
     }
     var px = x
@@ -173,12 +186,15 @@ pub fn can_spread_any<R: BlockAccess>(f: Facts, r: R, block: u32, state: u32, x:
 /// spread from toward the first of the six shuffled again that it can be, as `spread_from_face`
 /// spreads. Whether it was.
 pub fn spread_from_random_face<R: BlockAccess + FeatureAccess + RandomSource>(f: Facts, r: mut R, block: u32, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    for from in all_shuffled(mut r) {
+    let froms = all_shuffled_arr(mut r)
+    for fi in 0..6usize {
+        let from = froms[fi]
         if not can_spread_from(f, block, state, from) {
             continue
         }
-        for d in all_shuffled(mut r) {
-            if try spread_toward(f, mut r, block, state, x, y, z, from, d, false, false) {
+        let ds = all_shuffled_arr(mut r)
+        for di in 0..6usize {
+            if try spread_toward(f, mut r, block, state, x, y, z, from, ds[di], false, false) {
                 return true
             }
         }
@@ -189,8 +205,9 @@ pub fn spread_from_random_face<R: BlockAccess + FeatureAccess + RandomSource>(f:
 /// `MultifaceSpreader.spreadFromFaceTowardRandomDirection`: the six directions shuffled, and the
 /// state spread from its face `from` toward the first that it can be. Whether it was.
 pub fn spread_from_face<R: BlockAccess + FeatureAccess, T: RandomSource>(f: Facts, r: mut R, rand: mut T, block: u32, state: u32, x: i32, y: i32, z: i32, from: i32, post_process: bool) -> bool ! Thrown {
-    for d in all_shuffled(mut rand) {
-        if try spread_toward(f, mut r, block, state, x, y, z, from, d, false, post_process) {
+    let ds = all_shuffled_arr(mut rand)
+    for di in 0..6usize {
+        if try spread_toward(f, mut r, block, state, x, y, z, from, ds[di], false, post_process) {
             return true
         }
     }

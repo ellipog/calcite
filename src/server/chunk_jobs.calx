@@ -955,7 +955,7 @@ fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> Starts
 // Which chunks a region's file has is asked first, once a region, so one it hasn't isn't read.
 struct IoSaved {
     to_io: Sender<Ask>
-    context: ChunkContext
+    context: Shared<ChunkContext>
     regions: Map<i64, List<u64>> = Map<i64, List<u64>>()
 }
 
@@ -982,7 +982,7 @@ impl SavedSource for IoSaved {
         var reply = Receiver<Scanned>()
         self.to_io.send(Ask.Starts(pos, reply.sender()))
         let got = reply.wait() else return StartsScan {}
-        return starts_scan(self.context, pos, got)
+        return starts_scan(self.context.value, pos, got)
     }
 }
 
@@ -2669,7 +2669,7 @@ struct SampleAsk {
 // here, and encoded for its region file.
 struct GenWorker {
     worker: Shared<Worker>
-    context: ChunkContext
+    context: Shared<ChunkContext>
     tasks: Receiver<GenGiven>
     out: Sender<GenIn>
     // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
@@ -2791,9 +2791,9 @@ impl Task for GenWorker {
                         // never saved (CAL-1046).
                         let kind = job.kind()
                         let again = job.retry_copy()
-                        let (kept, result) = match isolate_owned(GenRun { worker: w, job: job, test: context.contain_test, attempt: 0 }, run_job) {
+                        let (kept, result) = match isolate_owned(GenRun { worker: w, job: job, test: context.value.contain_test, attempt: 0 }, run_job) {
                             ok(back) => back,
-                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.contain_test, mut budget, mut out),
+                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.value.contain_test, mut budget, mut out),
                         }
                         w = kept
                         let finished = match result {
@@ -2803,7 +2803,7 @@ impl Task for GenWorker {
                         if finished {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
-                                    var saved = generated(chunk, rest, light, context.sections)
+                                    var saved = generated(chunk, rest, light, context.value.sections)
                                     saved.spawn_due = w.mob_generation and not saved.upgrading
                                     saved.legacy = w.legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
@@ -3039,8 +3039,8 @@ struct GenState {
     init_asks: Map<i64, bool> = Map<i64, bool>()
     init_held: Map<i64, bool> = Map<i64, bool>()
     init_saved: Map<i64, bool> = Map<i64, bool>()
-    context: ChunkContext? = none
-    light: LightStates? = none
+    context: Shared<ChunkContext>? = none
+    light: Shared<LightStates>? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
     // The chunks this run's generator parked as its thread settled (D683), which it carries on
     // from as from memory: their references aren't read back from those saves, as a park isn't a
@@ -3109,7 +3109,8 @@ impl Task for GenThread {
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(context.copy()) }
+        let shared_ctx = Shared(context)
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
         match setup_data(setup, mut s.lines) {
             ok(zip) => {
                 // One worker is made, and each thread gets a copy: reading vanilla's data on
@@ -3147,7 +3148,7 @@ impl Task for GenThread {
                         let tasks = Receiver<GenGiven>()
                         s.to_tasks = some(tasks.sender())
                         for _ in 0..s.workers {
-                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: context.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
+                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: shared_ctx.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
                         }
                     },
                     err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
@@ -4004,12 +4005,12 @@ impl GenOut {
         while let p = sched.take_snapshot() {
             let context = s.context.copy() else return any
             if s.light == none {
-                s.light = some(LightStates.new())
+                s.light = some(Shared(LightStates.new()))
             }
             let light = s.light.copy() else return any
             let pos = ChunkPos { x: p.x, z: p.z }
             let key = chunk_key(p.x, p.z)
-            let saved = decorated_saved(context, light, p)
+            let saved = decorated_saved(context.value, light.value, p)
             any = true
             if s.asked.contains(key) {
                 var waiting = List<GenWork>()
@@ -4017,7 +4018,7 @@ impl GenOut {
                 let works = s.asked.remove(key) ?? List<GenWork>()
                 for w in works {
                     if w.init {
-                        let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.copy())
+                        let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.value)
                         self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
                         handed = true
                     } else {
@@ -4118,8 +4119,8 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     if let context = s.context {
         for p in held {
             let (x, z) = (p.x, p.z)
-            var data = parked_data(context.format, context.table, p.copy())
-            data.status = context.format.init_light_status()
+            var data = parked_data(context.value.format, context.value.table, p.copy())
+            data.status = context.value.format.init_light_status()
             fresh.peeked(x, z, Saved.Decorated(data))
             fresh.want_decorated(x, z, false)
         }
