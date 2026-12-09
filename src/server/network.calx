@@ -1489,13 +1489,21 @@ fn text_of_tag(m: JavaHashMap<String, Tag>, key: str) -> String {
     }
 }
 
-// Puts `stack` in the equipment slot `slot`, `setItemSlot`.
+// Puts `stack` in the equipment slot `slot`, `setItemSlot` (CAL-1466: keeps/clears bundle picks).
 fn set_worn(con: mut Connection, slot: usize, stack: own Tag) {
     if slot == 0 {
         let held = usize.wrap(con.player.selected)
-        if held < con.player.inventory.items.len() {
-            con.player.inventory.items[held] = some(stack)
+        if held < 9 {
+            set_slot_keeping_pick(mut con, held + 36, some(stack))
         }
+        return
+    }
+    if slot == 1 {
+        set_slot_keeping_pick(mut con, 45, some(stack))
+        return
+    }
+    if slot >= 2 and slot <= 5 {
+        set_slot_keeping_pick(mut con, 5 + 5 - slot, some(stack))
         return
     }
     if slot < con.player.inventory.equipment.len() {
@@ -10473,8 +10481,9 @@ impl Network {
     // meeting no block.
     fn gas_reaches(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, at: (f64, f64, f64)) -> bool {
         let (ex, ey, ez) = at
-        let state = self.levels[d].collision_state(mth_floor(ex), mth_floor(ey), mth_floor(ez)) ?? 0
-        if not geyser_state_passable(f, state) {
+        let (bx, by, bz) = (mth_floor(ex), mth_floor(ey), mth_floor(ez))
+        let state = self.levels[d].collision_state(bx, by, bz) ?? 0
+        if not geyser_state_passable(f, self.levels[d], state, bx, by, bz) {
             return false
         }
         let (dx, dy, dz) = (ex - (f64(x) + 0.5), ey - (f64(y) + 0.5), ez - (f64(z) + 0.5))
@@ -44221,7 +44230,7 @@ impl Network {
             return
         }
         let (kind, duration) = self.interact_animation(con, hand)
-        let held = held_in(con, hand)
+        let held = held_marked(con, hand)
         let item = stack_item(held.copy())
         let infinite = con.player.abilities.instabuild
         var sounds = List<EntitySound>()
@@ -53096,7 +53105,7 @@ impl Network {
             self.put_entities(d, all)
             return
         }
-        let held = held_in(con, hand)
+        let held = held_marked(con, hand)
         var sounds = List<EntitySound>()
         if h.item == none {
             let stack = held.copy() else {
@@ -59173,7 +59182,7 @@ impl Network {
         // `Lectern` where the lectern's middle is, turned nowhere, with the gamemasters'
         // permission, so `@s` finds no one (CAL-642), `resolved_book`, the player among the others
         // meanwhile (CAL-495); the lectern's use marks it resolved where it isn't.
-        var placing = held.copy()
+        var placing = held_marked(con, hand)
         if p.use_item_class(f.block(state)) == "LecternBlock" and not f.get_bool(state, "has_book") {
             if let s = held.copy() {
                 if let Tag.Compound(content) = self.stack_component(s.copy(), String("minecraft:written_book_content")) ?? Tag.End {
@@ -59461,7 +59470,7 @@ impl Network {
                 },
                 Handed.Changed(s) => set_held(mut con, hand, some(s.copy())),
                 Handed.Added(s, server_only) => {
-                    if let rest = add_item(mut con.player.inventory, s, items, who) {
+                    if let rest = add_item_keeping_pick(mut con.player.inventory, s, items, who) {
                         overflow.push((rest, server_only))
                     }
                 },
@@ -59473,7 +59482,7 @@ impl Network {
                         set_held(mut con, hand, taken.copy())
                     }
                 },
-                Handed.Slot(slot, stack) => con.player.inventory.set_menu_slot(usize.wrap(36 + slot), stack.copy()),
+                Handed.Slot(slot, stack) => set_slot_keeping_pick(mut con, usize.wrap(36 + slot), stack.copy()),
                 Handed.Swing => self.server_swing = true,
                 Handed.Quiet => self.quiet_use = true,
                 Handed.Open(o) => {
@@ -62069,6 +62078,10 @@ impl Network {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
+        // Flush synchronous neighbor drops and events from `setBlock` before `PLACED_BLOCK` and
+        // `hurtAndBreak` (`EntityEvent(47/48)`) (CAL-1466).
+        self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         if charge {
             if not con.player.abilities.instabuild {
                 set_held(mut con, hand, shrunk(held.copy(), 1))
@@ -62275,7 +62288,13 @@ impl Network {
         self.levels[d].play_sound_from(con.player.entity_id, x, y, z, String(sound), 1.0f32, 1.0f32)
         self.send_level_events_with(d, mut con)
         if f.is_a(f.block(state), "BrushableBlock") and self.levels[d].block_entity_tag(x, y, z) != none {
-            if self.brush_block(mut con, d, f, held.copy(), state, x, y, z, hit.face) {
+            self.sequences_to(d)
+            let done = self.brush_block(mut con, d, f, held.copy(), state, x, y, z, hit.face)
+            // Flush synchronous neighbor drops and events from `setBlockAndUpdate` during
+            // `brush` / `brushingCompleted` on the same tick and before `hurtAndBreak` (CAL-1466).
+            self.make_drops_for(mut con)
+            self.send_level_events_with(d, mut con)
+            if done {
                 // The slot of the hand it's used in, as `onUseTick` finds it by identity, not one
                 // the same in the off hand (CAL-1289).
                 let hand = usize.wrap(used_hand(con))
@@ -62432,6 +62451,9 @@ impl Network {
         _ = self.levels[d].set_block_limited(x, y, z, grown, 3, UPDATE_LIMIT)
         self.maps_release(d, lent_maps)
         self.post_change(d, f, x, y, z, source, grown)
+        // Flush synchronous neighbor drops and events before `hurtAndBreak` (CAL-1466).
+        self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
         self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
@@ -63666,6 +63688,10 @@ impl Network {
             }
             self.placed_by(d, shared.value, p, placed, c)
             self.maps_release(d, lent_maps)
+            // Flush synchronous drops and events from `placeBlock` / `setPlacedBy` before
+            // `ClientboundOpenSignEditor` and `PLACED_BLOCK` advancement chat (CAL-1466).
+            self.make_drops_for(mut con)
+            self.send_level_events_with(d, mut con)
             // `SignBlock.setPlacedBy` (CAL-443): a sign not waxed whose front holds only plain text
             // opened for the player to edit, `openTextEdit`.
             if p.placed_by_class(f.block(placed)) == "SignBlock" {
@@ -64358,8 +64384,9 @@ impl Network {
                     spin_to(mut con, at, some(held))
                 }
             }
+            let stack_pick = kept_pick(some(stack.copy()))
             con.player.inventory.set_slot(sel, sel, some(stack.copy()))
-            con.player.inventory.pick_bundle_item(sel_menu, -1)
+            con.player.inventory.pick_bundle_item(sel_menu, stack_pick)
         }
         let held = con.player.selected
         self.send(mut con, ClientboundSetHeldSlot { slot: held }, State.Play)
@@ -64868,6 +64895,7 @@ impl Network {
             con.player.digging.start = con.player.digging.ticks
             var progress = 1.0f32
             if not f.is_air(state) {
+                self.refresh_entity_place(d)
                 self.hit_block(mut con, f, state, x, y, z)
                 progress = self.dig_progress(mut con, f, state)
             }
@@ -65485,12 +65513,11 @@ impl Network {
         if instabuild {
             return true
         }
-        // A shrieking shrieker's warden called as it's removed, `removeBlock`'s
-        // `preRemoveSideEffects`, before the tool's worn, `mineBlock`, so its tries' draws come
-        // first (CAL-1070).
-        if self.levels[d].warden_due() {
-            self.make_drops_for(mut con)
-        }
+        // Flush `playerWillDestroy`, `removeBlock` (`preRemoveSideEffects`, neighbor drops,
+        // unstable TNT, double plants, warden, LevelEvent 2001/1009), and `destroy` before
+        // `mineBlock` wears/breaks the tool (`EntityEvent(47)`) (CAL-1070, CAL-1466).
+        self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         self.mine_block(mut con, f, adjusted)
         if changed and correct {
             // `playerDestroy`: the block counted, `BLOCK_MINED` of the block as it was (CAL-164),
@@ -65553,6 +65580,10 @@ impl Network {
                 self.anger_nearby_bees(d, x, y, z, con)
             }
             if nest {
+                // Flush Silk Touch beehive drop and break events before `BEE_NEST_DESTROYED`
+                // broadcasts advancement chat (CAL-1466).
+                self.make_drops_for(mut con)
+                self.send_level_events_with(d, mut con)
                 self.bee_nest_trigger(mut con, f, adjusted, held.copy(), left)
             }
         }
@@ -72122,7 +72153,7 @@ impl Network {
         }
         mob.interacted()
         let (kind, duration) = self.interact_animation(con, hand)
-        let held = held_in(con, hand)
+        let held = held_marked(con, hand)
         let lf = self.living_facts.take() else {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
@@ -72695,7 +72726,7 @@ impl Network {
         if let given = done.added.take() {
             if let items = self.items.take() {
                 let giving = clicker(con)
-                _ = add_item(mut con.player.inventory, given, items, giving)
+                _ = add_item_keeping_pick(mut con.player.inventory, given, items, giving)
                 self.items = some(items)
             }
         }
@@ -79426,6 +79457,12 @@ impl Network {
             return none
         }
         if let c = self.connections[p] {
+            if id == 499 {
+                return match c.player.container {
+                    some(open) => open.menu.carried_marked(),
+                    none => c.player.menu.carried_marked(),
+                }
+            }
             let stack = slot_stack_of(c, id) else return none
             var pick = -1
             if id >= 0 and id < 36 {
@@ -79434,6 +79471,8 @@ impl Network {
                 pick = c.player.inventory.item_pick(usize.wrap(c.player.selected))
             } else if id > 98 and id <= 105 {
                 pick = c.player.inventory.equipment_pick(usize.wrap(id - 98))
+            } else if id >= 500 and id < 504 {
+                pick = c.player.inventory.bundle_pick(usize.wrap(id - 499))
             }
             return some(if pick >= 0 { bundle_marked(stack, pick) } else { stack })
         }
@@ -87482,6 +87521,7 @@ impl Network {
                     // A slot left empty is set so, `setItem`, which tells the menu at once,
                     // `slotsChanged`, its result sent before the rest.
                     let now_empty = left == none
+                    con.player.inventory.forget_pick(i + 1)
                     con.player.inventory.crafting[i] = left
                     if now_empty {
                         var fx = List<Effect>()
@@ -87504,10 +87544,10 @@ impl Network {
             if taken > 0 and not counting {
                 if let lent = con.player.container.take() {
                     var open = lent
-                    open.menu.carried = left
+                    open.menu.set_carried_marked(left)
                     con.player.container = some(open)
                 } else {
-                    con.player.menu.carried = left
+                    con.player.menu.set_carried_marked(left)
                 }
             }
             count += taken
@@ -96236,6 +96276,7 @@ impl Network {
         self.use_swung_self = false
         // A demo that's over uses nothing, `DemoMode.useItem` (CAL-507).
         if not self.demo_over(mut con) {
+            self.refresh_entity_place(con.player.dim)
             self.use_held(mut con, hand)
         }
         let d = con.player.dim
@@ -96489,7 +96530,10 @@ impl Network {
         let slot: usize = if worn == "head" { 5 } else if worn == "chest" { 6 } else if worn == "legs" { 7 } else if worn == "feet" { 8 } else if worn == "offhand" { 45 } else if worn == "mainhand" { usize.wrap(36 + con.player.selected) } else if unmenued >= 0 { 0 } else {
             return
         }
-        let on = if unmenued >= 0 { con.player.inventory.slot(unmenued, con.player.selected) } else { con.player.inventory.menu_slot(slot) }
+        let hand_slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
+        let hand_pick = con.player.inventory.bundle_pick(hand_slot)
+        let held_m = if hand_pick >= 0 { bundle_marked(held.copy(), hand_pick) } else { held.copy() }
+        let on = if unmenued >= 0 { con.player.inventory.slot(unmenued, con.player.selected) } else { menu_slot_marked(con.player.inventory, slot) }
         let creative = con.player.mode == GameType.Creative
         if let was = on.copy() {
             if same_components(some(was.copy()), some(held.copy())) {
@@ -96506,13 +96550,13 @@ impl Network {
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         if count_of(held.copy()) <= 1 {
             if unmenued >= 0 {
-                con.player.inventory.set_slot(unmenued, con.player.selected, some(held.copy()))
+                con.player.inventory.set_slot(unmenued, con.player.selected, some(held_m.copy()))
             } else {
-                con.player.inventory.set_menu_slot(slot, some(held.copy()))
+                set_slot_keeping_pick(mut con, slot, some(held_m.copy()))
             }
             self.equip_sound(mut con, worn, on.copy(), some(held.copy()))
             self.send_level_events_with(d, mut con)
-            let to_hand = if on != none { on } else if creative { some(held.copy()) } else { none }
+            let to_hand = if on != none { on } else if creative { some(held_m.copy()) } else { none }
             set_held(mut con, hand, to_hand.copy())
             // `ItemStack.use`'s, its remainder where nothing came to their hand (CAL-495).
             self.after_use(mut con, hand, held.copy())
@@ -96523,9 +96567,9 @@ impl Network {
             return
         }
         if unmenued >= 0 {
-            con.player.inventory.set_slot(unmenued, con.player.selected, with_count(held.copy(), 1))
+            con.player.inventory.set_slot(unmenued, con.player.selected, with_count(held_m.copy(), 1))
         } else {
-            con.player.inventory.set_menu_slot(slot, with_count(held.copy(), 1))
+            set_slot_keeping_pick(mut con, slot, with_count(held_m.copy(), 1))
         }
         self.equip_sound(mut con, worn, on.copy(), with_count(held.copy(), 1))
         self.send_level_events_with(d, mut con)
@@ -96536,7 +96580,7 @@ impl Network {
             var left: Tag? = none
             if let items = self.items {
                 let who = Clicker { infinite: con.player.abilities.instabuild, creative: creative, selected: con.player.selected, levels: con.player.status.xp_level }
-                left = add_item(mut con.player.inventory, was, items, who)
+                left = add_item_keeping_pick(mut con.player.inventory, was, items, who)
             }
             if let rest = left {
                 self.drop_item(mut con, rest, false, false)
@@ -104948,6 +104992,9 @@ impl Network {
                 stacks.push(s)
             }
         }
+        for n in 5usize..46 {
+            con.player.inventory.forget_pick(n)
+        }
         let d = con.player.dim
         for n in 0..stacks.len() {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
@@ -105131,7 +105178,7 @@ impl Network {
             self.drop_item(mut con, c, false, true)
         }
         for n in 1usize..5 {
-            if let stack = con.player.inventory.menu_slot(n) {
+            if let stack = menu_slot_marked(con.player.inventory, n) {
                 con.player.inventory.set_menu_slot(n, none)
                 self.drop_item(mut con, stack, false, true)
             }
@@ -105822,17 +105869,17 @@ impl Network {
         // `PlayerList.remove` saves them first (CAL-148). Then its `stopOpen`, its closing heard
         // at once, as `playSound` broadcasts it, before the tab lists are told (CAL-1354).
         var drops = List<Tag>()
-        if let c = con.player.menu.carried {
-            drops.push(c.copy())
+        if let c = con.player.menu.take_carried_marked() {
+            drops.push(c)
         }
         for n in 1usize..5 {
-            if let stack = con.player.inventory.menu_slot(n) {
-                drops.push(stack.copy())
+            if let stack = menu_slot_marked(con.player.inventory, n) {
+                drops.push(stack)
             }
         }
         if let open = con.player.container {
-            if let c = open.menu.carried {
-                drops.push(c.copy())
+            if let c = open.menu.carried_marked() {
+                drops.push(c)
             }
             let (first, last) = menu_removed_range(open.opening.kind, open.held.len())
             for n in first..last {
@@ -108816,15 +108863,15 @@ fn set_live_stack(con: mut Connection, slot: usize, stack: own Tag?) {
     if slot == SPIN_CURSOR {
         if let open = con.player.container.take() {
             var now = open
-            now.menu.carried = stack
+            now.menu.set_carried_marked(stack)
             con.player.container = some(now)
         } else {
-            con.player.menu.carried = stack
+            con.player.menu.set_carried_marked(stack)
         }
         return
     }
     if slot < MENU_SLOTS {
-        con.player.inventory.set_menu_slot(slot, stack)
+        set_slot_keeping_pick(mut con, slot, stack)
     }
 }
 
@@ -108834,6 +108881,43 @@ fn held_in(con: Connection, hand: i32) -> Tag? {
         return con.player.inventory.selected(con.player.selected)
     }
     return con.player.inventory.menu_slot(45)
+}
+
+// The stack in inventory menu slot `n`, marked with its `BundleContents.selectedItem` if any (CAL-1466).
+fn menu_slot_marked(inv: Inventory, n: usize) -> Tag? {
+    let s = inv.menu_slot(n) else return none
+    let pick = inv.bundle_pick(n)
+    return some(if pick >= 0 { bundle_marked(s, pick) } else { s })
+}
+
+// What the player's hand `hand` holds, marked with its `BundleContents.selectedItem` if any (CAL-1466).
+fn held_marked(con: Connection, hand: i32) -> Tag? {
+    let slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
+    return menu_slot_marked(con.player.inventory, slot)
+}
+
+// Sets inventory menu slot `slot` to `stack`, normalizing any `PICKED` mark into `picks` (CAL-1466).
+fn set_slot_keeping_pick(con: mut Connection, slot: usize, stack: Tag?) {
+    let pick = kept_pick(stack.copy())
+    con.player.inventory.set_menu_slot(slot, stack.copy())
+    if pick >= 0 {
+        con.player.inventory.pick_bundle_item(slot, pick)
+    }
+}
+
+// `add_item` normalizing any `PICKED` mark transferred into `inv` into `inv.picks` (CAL-1466).
+fn add_item_keeping_pick(inv: mut Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> Tag? {
+    let pick = kept_pick(some(stack.copy()))
+    let rest = add_item(mut inv, stack, items, who)
+    if pick >= 0 and rest == none {
+        for n in 9usize..46 {
+            let p = kept_pick(inv.menu_slot(n))
+            if p >= 0 {
+                inv.pick_bundle_item(n, p)
+            }
+        }
+    }
+    return rest
 }
 
 // A hurt as a criterion's damage predicate reads it (CAL-164): what caused it and what dealt it,
@@ -108912,11 +108996,11 @@ fn gone_looted(kind: own String, at: (f64, f64, f64)?, name: own Tag?) -> LootEn
     return LootEntity { kind: kind, living: false, at: at, name_known: true, custom_name: name, fall_flying: some(false), sneaking: some(false), sprinting: some(false), swimming: some(false), effects: some(List<(String, i32, i32, bool, bool)>()), target: some(List<LootEntity>()) }
 }
 
-// The player's hotbar, its 9 slots (CAL-143).
+// The player's hotbar, its 9 slots, marked with bundle selections (CAL-143, CAL-1466).
 fn hotbar_of(con: Connection) -> List<Tag?> {
     var out = List<Tag?>()
     for i in 0..9 {
-        out.push(con.player.inventory.selected(i))
+        out.push(menu_slot_marked(con.player.inventory, usize.wrap(36 + i)))
     }
     return out
 }
@@ -109014,7 +109098,7 @@ fn hand_moving(con: mut Connection) {
 
 fn set_held(con: mut Connection, hand: i32, stack: Tag?) {
     let slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
-    con.player.inventory.set_menu_slot(slot, stack.copy())
+    set_slot_keeping_pick(mut con, slot, stack)
 }
 
 // `ItemStack.consume(1, player)` of the stack in the player's hand `hand` as it is now, which

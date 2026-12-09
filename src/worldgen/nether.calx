@@ -7,22 +7,23 @@ import json.tree.{Member}
 import pack.data.{Data}
 import random.source.{RandomSource}
 import worldgen.codec.{bool_of, field, no_key}
-import worldgen.facts.{BlockSet, Facts, UP, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.predicates.{Pred, Readers, read_blocks, read_pred, read_state, test}
 import worldgen.providers.{IntProvider, int_provider_field, next_in}
 import worldgen.region.{Region}
+import worldgen.shapes.{update_shape}
 import worldgen.state_providers.{Providers, get_state}
 import worldgen.survive.{Env}
 
 /// A `huge_fungus`.
 pub struct HugeFungus {
-    base: u32
-    stem: u32
-    hat: u32
-    decor: u32
-    replaceable: Pred
-    planted: bool
+    pub base: u32
+    pub stem: u32
+    pub hat: u32
+    pub decor: u32
+    pub replaceable: Pred
+    pub planted: bool
 }
 
 /// A `random_neighbor_spread`.
@@ -164,7 +165,7 @@ pub fn place_huge_fungus<T: RandomSource>(e: Env, gen_depth: i32, r: mut Region,
                 let pz = z + dz
                 if try fungus_replaceable(e, r, h, px, py, pz, true) {
                     if h.planted {
-                        try destroy(f, mut r, mut rand, px, py, pz)
+                        try destroy(e, mut r, mut rand, px, py, pz)
                         _ = r.set_block(f, px, py, pz, h.stem, 3)
                     } else if corner {
                         if rand.next_float() < 0.1f32 {
@@ -201,7 +202,7 @@ pub fn place_huge_fungus<T: RandomSource>(e: Env, gen_depth: i32, r: mut Region,
                 let pz = z + dz
                 if try fungus_replaceable(e, r, h, px, py, pz, false) {
                     if h.planted and not f.is_air(try r.state(f, px, py - 1, pz)) {
-                        try destroy(f, mut r, mut rand, px, py, pz)
+                        try destroy(e, mut r, mut rand, px, py, pz)
                     }
                     if bottom {
                         if not inside {
@@ -242,9 +243,54 @@ fn fungus_replaceable(e: Env, r: Region, h: HugeFungus, x: i32, y: i32, z: i32, 
 // `destroyBlock(pos, true)`, as the region has it break a block (CAL-706): in the running level,
 // as bone meal places it, broken as `Level.destroyBlock` breaks it, with its drops, whose
 // `popResource` draws come from `rand`, the level's random the worker was lent, between the
-// fungus's own, as vanilla's do (CAL-754).
-fn destroy<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, x: i32, y: i32, z: i32) ! Thrown {
-    _ = try r.destroy_block(f, x, y, z, mut rand)
+// fungus's own, as vanilla's do (CAL-754), and synchronously cascading `updateNeighbourShapes`
+// dependent breaks (such as stacked carpets or double plants) into the region snapshot (CAL-1466).
+fn destroy<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let broke = try r.destroy_block(f, x, y, z, mut rand)
+    if broke and r.in_level() {
+        let after = try r.state(f, x, y, z)
+        let prev = r.suppress_ticks
+        r.suppress_ticks = true
+        var failed: Thrown? = none
+        match cascade_destroy_shapes(e, mut r, mut rand, x, y, z, after, 511) {
+            ok => {},
+            err(thrown) => failed = some(thrown),
+        }
+        r.suppress_ticks = prev
+        if let thrown = failed {
+            fail thrown
+        }
+    }
+}
+
+// Simulates `Level.setBlock(..., 3)` -> `updateNeighbourShapes` (`UPDATE_SHAPE_ORDER`) ->
+// `Block.updateOrDestroy` on a runtime `Region` after a planted `destroy_block` so dependent
+// blocks break synchronously with planned `popResource` RNG draws and leave `AIR` before later
+// `HugeFungusFeature` iterations inspect them (CAL-1466).
+fn cascade_destroy_shapes<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, state: u32, limit: i32) ! Thrown {
+    if limit <= 0 {
+        return
+    }
+    let Env { facts: f, .. } = e
+    let order: List<i32> = [WEST, EAST, NORTH, SOUTH, DOWN, UP]
+    for d in order {
+        let nx = x + step_x(d)
+        let ny = y + step_y(d)
+        let nz = z + step_z(d)
+        let nb = try r.state(f, nx, ny, nz)
+        let made = try update_shape(e, mut r, nb, nx, ny, nz, opposite(d), state)
+        if made == nb {
+            continue
+        }
+        if f.is_air(made) {
+            if let legacy = try r.cascade_destroy(f, nx, ny, nz, mut rand) {
+                try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, legacy, limit - 1)
+            }
+        } else if r.put_silent(f, nx, ny, nz, made, 1) {
+            try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, made, limit - 1)
+        }
+    }
 }
 
 // `placeHatBlock`.

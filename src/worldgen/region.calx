@@ -114,6 +114,13 @@ pub enum Placing {
     /// (CAL-706): where, the block that was there, and the doubles `popResource` drew from the
     /// placing's random for the stacks it drops, three a stack (CAL-754).
     Destroy(i32, i32, i32, u32, List<f64>)
+    /// A dependent block broken synchronously by `updateNeighbourShapes` during a planted
+    /// `Destroy` (CAL-1466): where, its state, and its planned `popResource` draws. Not replayed
+    /// directly because the parent `Destroy` triggers it live on `Level`, consuming these draws.
+    CascadeDestroy(i32, i32, i32, u32, List<f64>)
+    /// Deferred `StructureTemplate.updateShapeAtEdge` for a runtime `TreeFeature` (CAL-1466),
+    /// run live on `Level` after all `flags = 19` placements so `neighborChanged` states are seen.
+    EdgeShape(i32, i32, i32, i32, i32, i32, List<bool>, i32)
     /// The six around a block told the block it's now changed, `updateNeighborsAt`, as a
     /// template placed in the running level tells them (CAL-772).
     Neighbours(i32, i32, i32, u32)
@@ -907,6 +914,9 @@ pub struct Region {
     pub random: AnyRandom
     /// Lent `Level.random` while a runtime placement runs `update_edges` (`ServerLevel.getRandom`, CAL-1461).
     pub level_random: TapedRandom? = none
+    /// Suppresses journaling `BlockTick`/`FluidTick` while simulating synchronous `destroy_block`
+    /// shape cascades on a runtime region, since `Level.destroy_block` schedules them live (CAL-1466).
+    pub suppress_ticks: bool = false
     /// What makes the mobs its structures' pieces spawn (CAL-87), or none, where they're kept as
     /// their types, positions and rotations alone.
     pub mobs: dyn StructureMobs? = none
@@ -1262,6 +1272,50 @@ impl Region {
         self.note(Placing.Destroy(x, y, z, here, drawn))
         self.put_block(facts, c, x, y, z, facts.legacy_block(here), 3)
         return true
+    }
+
+    /// Dependent block broken synchronously by `updateNeighbourShapes` during a runtime
+    /// `destroy_block` (CAL-1466): draws from `rand` per `drop_plan`, notes `CascadeDestroy`, and
+    /// updates the region snapshot to its legacy fluid block. Returns the legacy state if broken.
+    pub fn cascade_destroy<T: RandomSource>(mut self, facts: Facts, x: i32, y: i32, z: i32, rand: mut T) -> u32? ! Thrown {
+        let here = try self.state(facts, x, y, z)
+        if facts.is_air(here) or self.journal == none {
+            return none
+        }
+        if self.below_zero_only and (y < -64 or y >= 0) {
+            return none
+        }
+        let c = self.chunk_at(x, z) else return none
+        let stacks = if self.destroyed < self.drop_plan.len() { self.drop_plan[self.destroyed] } else { 0 }
+        self.destroyed += 1
+        var drawn = List<f64>()
+        for _ in 0..stacks * 3 {
+            drawn.push(rand.next_double())
+        }
+        let legacy = facts.legacy_block(here)
+        self.note(Placing.CascadeDestroy(x, y, z, here, drawn))
+        self.put_block(facts, c, x, y, z, legacy, 3)
+        return some(legacy)
+    }
+
+    /// Updates a block in the region snapshot without journaling a `Placing.Set`, for live shape
+    /// cascades that `Level.destroy_block` will apply on replay (CAL-1466).
+    pub fn put_silent(mut self, facts: Facts, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        if self.below_zero_only and (y < -64 or y >= 0) {
+            return false
+        }
+        let c = self.chunk_at(x, z) else return false
+        if self.chunks[c].imposter {
+            return false
+        }
+        self.put_block(facts, c, x, y, z, state, flags)
+        return true
+    }
+
+    /// Journals `StructureTemplate.updateShapeAtEdge` to run live on `Level` after preceding
+    /// placements (CAL-1466).
+    pub fn update_edges_later(mut self, min_x: i32, min_y: i32, min_z: i32, xs: i32, ys: i32, zs: i32, full: own List<bool>, flags: i32) {
+        self.note(Placing.EdgeShape(min_x, min_y, min_z, xs, ys, zs, full, flags))
     }
 
     /// `updateNeighborsAt(pos, block)`: placed in the running level, noted for the level to tell
@@ -2019,7 +2073,9 @@ impl BlockAccess for Region {
     fn schedule_block(mut self, block: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
         self.sub_ticks += 1
         let c = self.chunk_at(x, z) else return
-        self.note(Placing.BlockTick(block, x, y, z, delay, priority))
+        if not self.suppress_ticks {
+            self.note(Placing.BlockTick(block, x, y, z, delay, priority))
+        }
         // An imposter's ticks are `BlackholeTickAccess` (CAL-1185).
         if self.chunks[c].imposter {
             return
@@ -2036,7 +2092,9 @@ impl BlockAccess for Region {
     fn schedule_fluid(mut self, fluid: u32, x: i32, y: i32, z: i32) {
         self.sub_ticks += 1
         let c = self.chunk_at(x, z) else return
-        self.note(Placing.FluidTick(fluid, x, y, z))
+        if not self.suppress_ticks {
+            self.note(Placing.FluidTick(fluid, x, y, z))
+        }
         if self.chunks[c].imposter {
             return
         }
