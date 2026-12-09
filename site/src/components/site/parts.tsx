@@ -3,10 +3,6 @@
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/cn';
 
-export function Kicker({ children, className }: { children: ReactNode; className?: string }) {
-	return <p className={cn('label mb-4 flex items-center gap-3 leading-none after:h-px after:w-10 after:bg-(image:--u50) after:bg-size-[8px_1px]', className)}>{children}</p>;
-}
-
 // The split every wide head uses, the hero's included: the title on the left, what it says on the
 // right, so the lead lines up down the page. Anything beside a table or a chart under such a head
 // uses the same columns (SPLIT_XL), so its text starts on the lead's line.
@@ -14,15 +10,14 @@ const SPLIT = 'lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:items-end lg:gap-
 export const SPLIT_XL = 'grid grid-cols-1 gap-y-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] xl:gap-x-10';
 
 /**
- * A section's head: a heavy title, a lead, and a mono kicker over it where one helps. A split head
- * spans the frame, with the title on the left and the lead and `more` link on the right; otherwise
- * it stacks, for a head in a column of its own.
+ * A section's head: a heavy title and a lead. A split head spans the frame, with the title on the
+ * left and the lead and `more` link on the right; otherwise it stacks, for a head in a column of
+ * its own.
  */
-export function SectionHead({ kicker, title, lead, more, split, className, id }: { kicker?: ReactNode; title: ReactNode; lead?: ReactNode; more?: ReactNode; split?: boolean; className?: string; id?: string }) {
+export function SectionHead({ title, lead, more, split, className, id }: { title: ReactNode; lead?: ReactNode; more?: ReactNode; split?: boolean; className?: string; id?: string }) {
 	return (
 		<header className={cn('mb-10', split ? cn('grid gap-y-5 lg:mb-14', SPLIT) : 'max-w-[760px]', className)}>
 			<div>
-				{kicker && <Kicker>{kicker}</Kicker>}
 				<h2 id={id} className={cn('scroll-mt-24 font-display leading-[0.95] font-extrabold tracking-title text-balance', split ? 'text-[clamp(34px,4.4vw,76px)]' : 'text-[clamp(34px,5vw,56px)]')}>
 					{title}
 				</h2>
@@ -50,12 +45,11 @@ export function Band({ children, className, id }: { children: ReactNode; classNa
  * A page's own head, under the bar: the title on the left and the lead on the right, on a wide
  * screen. A bare head is for a page that's already in the frame, in a column beside a list.
  */
-export function PageHead({ kicker, title, lead, bare, children }: { kicker?: ReactNode; title: ReactNode; lead?: ReactNode; bare?: boolean; children?: ReactNode }) {
+export function PageHead({ title, lead, bare, children }: { title: ReactNode; lead?: ReactNode; bare?: boolean; children?: ReactNode }) {
 	return (
 		<section className={cn('pt-16 pb-12 md:pt-24', !bare && 'wrap')}>
 			<div className={cn('grid gap-y-7', SPLIT)}>
 				<div>
-					{kicker && <Kicker>{kicker}</Kicker>}
 					<h1 className="max-w-[16ch] font-display text-[clamp(48px,7vw,136px)] leading-[0.88] font-extrabold tracking-display text-balance">{title}</h1>
 				</div>
 				{lead && <div className="max-w-[60ch] text-lg leading-normal md:text-xl">{lead}</div>}

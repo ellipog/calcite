@@ -1,0 +1,473 @@
+module tools.nightly_changelog
+
+// Generates a categorized changelog between two commits for nightly and maintenance releases
+// (CAL-1511): Markdown for GitHub Release notes and structured JSON for `nightly.json`.
+//
+//     calx tools/nightly_changelog.calx [--base SHA] [--base-tag TAG] [--head SHA]
+//         [--prev-calx SHA] [--calx SHA] [--calx-version VER]
+//         [--repo OWNER/NAME] [--dir PATH] [--max-commits N]
+//         [--json-out PATH] [--markdown-out PATH]
+
+import std.cli.{cli}
+import std.fs.{make_dir_all, write_text}
+import std.json.{Json}
+import std.path
+import std.process.{Command}
+import std.regex.{Regex}
+import tools.pyjson.{compact}
+import tools.repo.{die, root}
+
+struct CommitEntry {
+    sha: String
+    title: String
+    category: String
+    pr: i64?
+    task: String?
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.python(pattern) {
+        ok(re) => re,
+        err(e) => die("nightly_changelog: {pattern}: {e}"),
+    }
+}
+
+fn run_git(dir: String, args: List<String>) -> (i32, String) {
+    let out = match Command.new("git").args(args).dir(dir).output() {
+        ok(o) => o,
+        err(e) => die("nightly_changelog: git failed: {e}"),
+    }
+    let code = out.status.code ?? -1
+    let text = String.from_utf8(out.stdout) ?? String("")
+    return (code, text)
+}
+
+fn is_ancestor(dir: String, base: String, head: String) -> bool {
+    if base.is_empty() {
+        return false
+    }
+    let (code, _) = run_git(dir, [String("merge-base"), String("--is-ancestor"), base.copy(), head.copy()])
+    return code == 0
+}
+
+fn resolve_sha(dir: String, rev: String) -> String {
+    let (code, out) = run_git(dir, [String("rev-parse"), String("--verify"), rev.copy()])
+    if code != 0 {
+        return rev.copy()
+    }
+    return out.trim()
+}
+
+fn strip_internal_prefixes(subject: String) -> (String, i64?, String?) {
+    var s = subject.trim()
+    var pr: i64? = none
+    var task: String? = none
+
+    var pr_re = regex(#"\s*\(#(\d+)\)\s*$"#)
+    if let m = pr_re.captures(s.copy()) {
+        if let raw_pr = m.get(1) {
+            pr = i64.parse(raw_pr)
+        }
+        s = pr_re.replace(s, String("")).trim()
+    }
+
+    var task_trail_re = regex(#"\s*\((CAL-\d+(?:\s*(?:\.\.|,|/)\s*CAL-\d+)*)\)\s*$"#)
+    if let m = task_trail_re.captures(s.copy()) {
+        if let raw_task = m.get(1) {
+            var first_re = regex(#"CAL-\d+"#)
+            if let fm = first_re.captures(raw_task) {
+                task = fm.get(0)
+            }
+        }
+        s = task_trail_re.replace(s, String("")).trim()
+    }
+
+    var decision_re = regex(#"^D\d+:\s+"#)
+    s = decision_re.replace(s, String("")).trim()
+
+    var task_lead_re = regex(#"^(CAL-\d+):\s+"#)
+    if let m = task_lead_re.captures(s.copy()) {
+        if task == none {
+            task = m.get(1)
+        }
+        s = task_lead_re.replace(s, String("")).trim()
+    }
+
+    if task == none {
+        var any_task_re = regex(#"\b(CAL-\d+)\b"#)
+        if let m = any_task_re.captures(s.copy()) {
+            task = m.get(1)
+        }
+    }
+
+    return (s, pr, task)
+}
+
+fn touches_server_code(files: List<String>) -> bool {
+    for f in files {
+        if f.starts_with("src/") and not f.starts_with("src/test/") and f != "src/README.md" {
+            return true
+        }
+    }
+    return false
+}
+
+fn starts_any(s: String, prefixes: List<str>) -> bool {
+    for p in prefixes {
+        if s.starts_with(p) {
+            return true
+        }
+    }
+    return false
+}
+
+fn contains_any(s: String, needles: List<str>) -> bool {
+    for n in needles {
+        if s.contains(n) {
+            return true
+        }
+    }
+    return false
+}
+
+fn classify_commit(title: String, files: List<String>) -> String {
+    if not touches_server_code(files) {
+        return String("other")
+    }
+    let low = title.to_lower_root()
+    if starts_any(low.copy(), ["optimize", "speed up", "cut ", "reduce ", "improve warm boot"]) {
+        return String("performance")
+    }
+    if contains_any(low.copy(), ["optimiz", "throughput", "write amplification", "flight ram", "resident", "bottleneck", "warm boot", "hot restart"]) {
+        return String("performance")
+    }
+    if starts_any(low, ["implement ", "add ", "upgrade ", "support ", "introduce ", "enable ", "port "]) {
+        return String("feature")
+    }
+    return String("fix")
+}
+
+fn parse_git_log(raw: String) -> List<CommitEntry> {
+    var entries: List<CommitEntry> = []
+    var cur_sha = String("")
+    var cur_subj = String("")
+    var cur_files: List<String> = []
+    let marker = "@@CALCITE_COMMIT@@"
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with(marker) {
+            if not cur_sha.is_empty() {
+                let (title, pr, task) = strip_internal_prefixes(cur_subj.copy())
+                let cat = classify_commit(title.copy(), cur_files)
+                entries.push(CommitEntry { sha: cur_sha, title: title, category: cat, pr: pr, task: task })
+            }
+            let body = trimmed[marker.len()..].copy()
+            if let at = body.find("\t") {
+                cur_sha = body[..at].trim()
+                cur_subj = body[at + 1..].trim()
+            } else {
+                cur_sha = String("")
+                cur_subj = String("")
+            }
+            cur_files = []
+        } else if not trimmed.is_empty() and not cur_sha.is_empty() {
+            cur_files.push(trimmed)
+        }
+    }
+    if not cur_sha.is_empty() {
+        let (title, pr, task) = strip_internal_prefixes(cur_subj)
+        let cat = classify_commit(title.copy(), cur_files)
+        entries.push(CommitEntry { sha: cur_sha, title: title, category: cat, pr: pr, task: task })
+    }
+    return entries
+}
+
+fn collect_commits(dir: String, base: String, head: String, max_commits: i64) -> (List<CommitEntry>, bool) {
+    let has_base = is_ancestor(dir.copy(), base.copy(), head.copy())
+    let limit = if max_commits > 0 { max_commits } else { 100 }
+    var args: List<String> = [
+        String("log"),
+        String("--first-parent"),
+        String("--no-merges"),
+        "--max-count={limit}",
+        String("--format=@@CALCITE_COMMIT@@%H%x09%s"),
+        String("--name-only"),
+    ]
+    if has_base {
+        args.push("{base}..{head}")
+    } else {
+        args.push(head.copy())
+    }
+    let (code, text) = run_git(dir, args)
+    if code != 0 {
+        return ([], has_base)
+    }
+    return (parse_git_log(text), has_base)
+}
+
+fn short_sha(sha: String) -> String {
+    if sha.len() <= 7 {
+        return sha.copy()
+    }
+    return sha[..7].copy()
+}
+
+fn format_bullet(e: CommitEntry, repo: String) -> String {
+    let sh = short_sha(e.sha.copy())
+    var refs: List<String> = []
+    if let pr = e.pr {
+        refs.push("[#{pr}](https://github.com/{repo}/pull/{pr})")
+    }
+    refs.push("[`{sh}`](https://github.com/{repo}/commit/{e.sha})")
+    return "- {e.title} ({refs.join(", ")})"
+}
+
+fn render_markdown(
+    entries: List<CommitEntry>,
+    repo: String,
+    base: String,
+    base_tag: String,
+    head: String,
+    has_base: bool,
+    prev_calx: String,
+    calx: String,
+    calx_version: String,
+) -> String {
+    var lines: List<String> = []
+
+    if has_base and not base_tag.is_empty() {
+        lines.push("### Changes since [`{base_tag}`](https://github.com/{repo}/releases/tag/{base_tag})")
+    } else if has_base and not base.is_empty() {
+        lines.push("### Changes since `{short_sha(base.copy())}`")
+    } else {
+        lines.push(String("### Recent changes"))
+    }
+    lines.push(String(""))
+
+    var meta: List<String> = []
+    let count = entries.len()
+    let noun = if count == 1 { "commit" } else { "commits" }
+    if has_base and not base.is_empty() and base != head {
+        meta.push("[{count} {noun}](https://github.com/{repo}/compare/{short_sha(base.copy())}...{short_sha(head.copy())})")
+    } else if count > 0 {
+        meta.push("{count} {noun}")
+    }
+
+    if not prev_calx.is_empty() and not calx.is_empty() and prev_calx != calx {
+        let p_short = short_sha(prev_calx.copy())
+        let c_short = short_sha(calx.copy())
+        let label = if not calx_version.is_empty() { "Calx {calx_version} (`{p_short}` → `{c_short}`)" } else { "Calx `{p_short}` → `{c_short}`" }
+        meta.push("[{label}](https://github.com/ellipog/calx/compare/{p_short}...{c_short})")
+    }
+
+    if not meta.is_empty() {
+        lines.push(meta.join(" · "))
+        lines.push(String(""))
+    }
+
+    if entries.is_empty() {
+        if has_base and base == head {
+            lines.push(String("No repository commits since the previous build (rebuilt with updated toolchain or manual trigger)."))
+        } else {
+            lines.push(String("No changes recorded."))
+        }
+        return "{lines.join("\n")}\n"
+    }
+
+    var perf: List<String> = []
+    var feat: List<String> = []
+    var fix: List<String> = []
+    var other: List<String> = []
+
+    for e in entries {
+        let line = format_bullet(e.copy(), repo.copy())
+        if e.category == "performance" {
+            perf.push(line)
+        } else if e.category == "feature" {
+            feat.push(line)
+        } else if e.category == "fix" {
+            fix.push(line)
+        } else {
+            other.push(line)
+        }
+    }
+
+    if not perf.is_empty() {
+        lines.push(String("#### Performance"))
+        for l in perf {
+            lines.push(l.copy())
+        }
+        lines.push(String(""))
+    }
+    if not feat.is_empty() {
+        lines.push(String("#### Features & updates"))
+        for l in feat {
+            lines.push(l.copy())
+        }
+        lines.push(String(""))
+    }
+    if not fix.is_empty() {
+        lines.push(String("#### Fixes & parity"))
+        for l in fix {
+            lines.push(l.copy())
+        }
+        lines.push(String(""))
+    }
+    if not other.is_empty() {
+        if perf.is_empty() and feat.is_empty() and fix.is_empty() {
+            lines.push(String("#### Tests, tooling & docs"))
+            for l in other {
+                lines.push(l.copy())
+            }
+            lines.push(String(""))
+        } else {
+            lines.push(String("<details>"))
+            lines.push("<summary>Tests, tooling & docs ({other.len()})</summary>")
+            lines.push(String(""))
+            for l in other {
+                lines.push(l.copy())
+            }
+            lines.push(String(""))
+            lines.push(String("</details>"))
+            lines.push(String(""))
+        }
+    }
+
+    return "{lines.join("\n").trim()}\n"
+}
+
+fn entries_to_json(entries: List<CommitEntry>) -> Json {
+    var items: List<Json> = []
+    for e in entries {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("sha"), Json.Str(e.sha.copy()))
+        m.insert(String("title"), Json.Str(e.title.copy()))
+        m.insert(String("category"), Json.Str(e.category.copy()))
+        if let pr = e.pr {
+            m.insert(String("pr"), Json.Int(pr))
+        }
+        if let task = e.task {
+            m.insert(String("task"), Json.Str(task.copy()))
+        }
+        items.push(Json.Object(m))
+    }
+    return Json.Array(items)
+}
+
+fn ensure_parent(out_path: String) {
+    if let parent = path.parent_dir(out_path.copy()) {
+        if not parent.is_empty() {
+            if let err(e) = make_dir_all(parent) {
+                die("nightly_changelog: making {parent}: {e}")
+            }
+        }
+    }
+}
+
+@cli
+struct Args {
+    /// Repository slug (owner/name) for commit and PR links.
+    repo: String = "ellipog/calcite"
+    /// Path to the git checkout (defaults to the repository root).
+    dir: String = ""
+    /// Previous release commit SHA.
+    base: String = ""
+    /// Previous release tag name.
+    base_tag: String = ""
+    /// Current commit SHA being published.
+    head: String = "HEAD"
+    /// Previous release Calx commit SHA.
+    prev_calx: String = ""
+    /// Current release Calx commit SHA.
+    calx: String = ""
+    /// Current release Calx version string.
+    calx_version: String = ""
+    /// Maximum commits to include.
+    max_commits: i64 = 100
+    /// Write structured changes JSON array to this path.
+    json_out: String?
+    /// Write Markdown release notes section to this path.
+    markdown_out: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let dir = if args.dir.is_empty() { root() } else { args.dir.copy() }
+    let head = resolve_sha(dir.copy(), args.head.copy())
+    let base = if args.base.is_empty() { String("") } else { resolve_sha(dir.copy(), args.base.copy()) }
+    let (entries, has_base) = collect_commits(dir, base.copy(), head.copy(), args.max_commits)
+    let md = render_markdown(
+        entries.copy(),
+        args.repo,
+        base,
+        args.base_tag,
+        head,
+        has_base,
+        args.prev_calx,
+        args.calx,
+        args.calx_version,
+    )
+    let json_text = "{compact(entries_to_json(entries))}\n"
+
+    if let jp = args.json_out {
+        ensure_parent(jp.copy())
+        if let err(e) = write_text(jp.copy(), json_text.copy()) {
+            die("nightly_changelog: writing {jp}: {e}")
+        }
+    }
+    if let mp = args.markdown_out {
+        ensure_parent(mp.copy())
+        if let err(e) = write_text(mp.copy(), md.copy()) {
+            die("nightly_changelog: writing {mp}: {e}")
+        }
+    }
+    if args.json_out == none and args.markdown_out == none {
+        print(md)
+    }
+}
+
+@test
+fn strips_prefixes_and_extracts_refs() {
+    let (title, pr, task) = strip_internal_prefixes(String("D2254: Port remaining bench tools to Calx (CAL-253) (#24)"))
+    assert(title == "Port remaining bench tools to Calx", title)
+    assert(pr == some(24), "pr")
+    assert(task == some(String("CAL-253")), "task")
+
+    let (t2, pr2, task2) = strip_internal_prefixes(String("CAL-1498: synchronous dismount/growth before fox chorus teleport"))
+    assert(t2 == "synchronous dismount/growth before fox chorus teleport", t2)
+    assert(pr2 == none, "pr2")
+    assert(task2 == some(String("CAL-1498")), "task2")
+}
+
+@test
+fn classifies_server_vs_other() {
+    assert(classify_commit(String("Cut resident and flight RAM"), [String("src/world/chunk.calx")]) == "performance", "perf")
+    assert(classify_commit(String("Implement 26.4 entities"), [String("src/entity/frostbite.calx")]) == "feature", "feat")
+    assert(classify_commit(String("Run idle-entity cursor skip before next_up"), [String("src/server/tick.calx")]) == "fix", "fix")
+    assert(classify_commit(String("Port bench tools to Calx"), [String("bench/worldgen.calx"), String("src/test/foo.calx")]) == "other", "other")
+}
+
+@test
+fn parses_log_and_renders_markdown() {
+    let raw = "@@CALCITE_COMMIT@@11111112222222\tOptimize chunk snapshots (CAL-1510) (#25)\nsrc/world/chunk.calx\n@@CALCITE_COMMIT@@33333334444444\tUpdate site downloads\nsite/src/lib/downloads.ts\n"
+    let entries = parse_git_log(raw)
+    assert(entries.len() == 2, "len")
+    assert(entries[0].category == "performance", entries[0].category)
+    assert(entries[0].pr == some(25), "pr")
+    assert(entries[1].category == "other", entries[1].category)
+    let md = render_markdown(
+        entries,
+        String("ellipog/calcite"),
+        String("00000001111111"),
+        String("nightly-2026-12-08"),
+        String("11111112222222"),
+        true,
+        String("aaaaaaa1111111"),
+        String("bbbbbbb2222222"),
+        String("0.1.0"),
+    )
+    assert(md.contains("#### Performance"), md)
+    assert(md.contains("<summary>Tests, tooling & docs (1)</summary>"), md)
+    assert(md.contains("Calx 0.1.0"), md)
+}

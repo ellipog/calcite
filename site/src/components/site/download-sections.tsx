@@ -1,13 +1,28 @@
 'use client';
 
-// Shared Minecraft release-line state for the download panel, its build metadata line, and the
-// interactive setup builder so switching versions keeps all three in sync.
+// Shared Minecraft release-line state for the download panel, its build metadata line, recent
+// builds/changelogs, and the interactive setup builder so switching versions keeps all of them in
+// sync.
 
 import { useMemo, useState, type ReactNode } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { Downloads } from '@/components/site/downloads';
-import { Band } from '@/components/site/parts';
+import { Band, SectionHead } from '@/components/site/parts';
 import { Setup } from '@/components/site/setup/setup';
-import { DEFAULT_RELEASE_LINE, RELEASE_LINES, releasePageUrl, TARGET_LIST, type Nightly, type TargetId } from '@/lib/downloads';
+import { Disclosure } from '@/components/ui/feedback';
+import {
+	DEFAULT_RELEASE_LINE,
+	mb,
+	releaseDownloadBase,
+	releasePageUrl,
+	TARGET_LIST,
+	TARGETS,
+	type NightlyChange,
+	type ReleaseBuild,
+	type ReleaseLine,
+	type TargetId,
+	type VersionLine,
+} from '@/lib/downloads';
 import { t } from '@/lib/i18n/client-en';
 import { SITE } from '@/lib/site';
 
@@ -22,23 +37,140 @@ export interface DownloadMetaText {
 	notesAfter: string;
 }
 
+function ChangeList({ items }: { items: NightlyChange[] }) {
+	return (
+		<ul className="grid gap-1.5 text-[15px] leading-snug">
+			{items.map((c) => (
+				<li key={c.sha} className="relative pl-4">
+					<span aria-hidden className="absolute top-[0.55em] left-0 size-[5px] bg-ink" />
+					<span>{c.title}</span>{' '}
+					<span className="font-mono text-xs text-soft">
+						{c.pr !== undefined && (
+							<>
+								<a href={`${SITE.github}/pull/${c.pr}`} className="link">
+									#{c.pr}
+								</a>
+								{', '}
+							</>
+						)}
+						<a href={`${SITE.github}/commit/${c.sha}`} className="link">
+							{c.sha.slice(0, 7)}
+						</a>
+					</span>
+				</li>
+			))}
+		</ul>
+	);
+}
+
+function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetId }) {
+	const { dict } = useLocale();
+	const d = dict.downloads;
+	const n = build.nightly;
+	const target = TARGETS[targetId];
+	const asset = n?.assets.find((a) => a.name === target.file) ?? null;
+	const changes = n?.changes ?? [];
+	const perf = changes.filter((c) => c.category === 'performance');
+	const feat = changes.filter((c) => c.category === 'feature');
+	const fix = changes.filter((c) => c.category === 'fix');
+	const other = changes.filter((c) => c.category === 'other');
+	const hasServerChanges = perf.length > 0 || feat.length > 0 || fix.length > 0;
+	const prevCommit = n?.previous?.commit;
+
+	return (
+		<div className="grid gap-5">
+			<div className="flex flex-wrap items-baseline gap-x-5 gap-y-2 font-mono text-xs">
+				<a href={build.htmlUrl} className="link">
+					{build.tag}
+				</a>
+				{n && (
+					<a href={`${SITE.github}/commit/${n.commit}`} className="link">
+						{n.commit.slice(0, 7)}
+					</a>
+				)}
+				{n && prevCommit && prevCommit !== n.commit && (
+					<a href={`${SITE.github}/compare/${prevCommit.slice(0, 7)}...${n.commit.slice(0, 7)}`} className="link">
+						{d.compareDiff}
+					</a>
+				)}
+				{n && (
+					<a href={`https://github.com/ellipog/calx/commit/${n.calx}`} className="link text-soft">
+						calx {n.calx.slice(0, 7)}
+					</a>
+				)}
+				<a href={releaseDownloadBase(build.tag) + target.file} className="link">
+					{target.file}
+					{asset ? ` (${mb(asset.size)})` : ''}
+				</a>
+				<a href={build.htmlUrl} className="link text-soft">
+					{d.releaseNotes}
+				</a>
+			</div>
+
+			{changes.length > 0 && (
+				<div className="grid gap-4">
+					{perf.length > 0 && (
+						<div className="grid gap-2">
+							<span className="label">{d.catPerf}</span>
+							<ChangeList items={perf} />
+						</div>
+					)}
+					{feat.length > 0 && (
+						<div className="grid gap-2">
+							<span className="label">{d.catFeature}</span>
+							<ChangeList items={feat} />
+						</div>
+					)}
+					{fix.length > 0 && (
+						<div className="grid gap-2">
+							<span className="label">{d.catFix}</span>
+							<ChangeList items={fix} />
+						</div>
+					)}
+					{other.length > 0 &&
+						(hasServerChanges ? (
+							<Disclosure summary={t(d.catOther, { n: other.length })}>
+								<ChangeList items={other} />
+							</Disclosure>
+						) : (
+							<div className="grid gap-2">
+								<span className="label">{t(d.catOther, { n: other.length })}</span>
+								<ChangeList items={other} />
+							</div>
+						))}
+				</div>
+			)}
+		</div>
+	);
+}
+
 export function DownloadSections({
-	releases,
-	committedDates,
+	lines,
 	defaults,
 	metaText,
 	setupHead,
 }: {
-	releases: Record<string, Nightly | null>;
-	committedDates: Record<string, string>;
+	lines: VersionLine[];
 	defaults: string;
 	metaText: DownloadMetaText;
 	setupHead: ReactNode;
 }) {
-	const [releaseTag, setReleaseTag] = useState<string>(DEFAULT_RELEASE_LINE.tag);
-	const release = RELEASE_LINES.find((r) => r.tag === releaseTag) ?? DEFAULT_RELEASE_LINE;
-	const n = releases[release.tag] ?? null;
-	const committedDate = committedDates[release.tag];
+	const { dict } = useLocale();
+	const d = dict.downloads;
+	const releaseLines: ReleaseLine[] = useMemo(
+		() => lines.map((l) => ({ version: l.version, tag: l.tag, latest: l.latest, kind: l.kind })),
+		[lines],
+	);
+	const defaultLine = lines[0];
+	const [releaseTag, setReleaseTag] = useState<string>(defaultLine?.tag ?? DEFAULT_RELEASE_LINE.tag);
+	const [selectedTarget, setSelectedTarget] = useState<TargetId>('windows-x64');
+	const activeLine = lines.find((l) => l.tag === releaseTag) ?? defaultLine;
+	const release: ReleaseLine = activeLine
+		? { version: activeLine.version, tag: activeLine.tag, latest: activeLine.latest, kind: activeLine.kind }
+		: DEFAULT_RELEASE_LINE;
+	const latestBuild = activeLine?.builds[0] ?? null;
+	const n = latestBuild?.nightly ?? null;
+	const committedDate = latestBuild?.committedDate;
 
 	const { sizes, available } = useMemo(() => {
 		const nextSizes: Partial<Record<TargetId, number>> = {};
@@ -53,10 +185,18 @@ export function DownloadSections({
 		return { sizes: nextSizes, available: nextAvailable };
 	}, [n]);
 
+	const builds = activeLine?.builds ?? [];
+
 	return (
 		<>
 			<section className="wrap mt-8">
-				<Downloads nightly={n} release={release} onReleaseChange={setReleaseTag} />
+				<Downloads
+					nightly={n}
+					release={release}
+					releaseLines={releaseLines}
+					onReleaseChange={setReleaseTag}
+					onTargetChange={setSelectedTarget}
+				/>
 				<p className="mt-6 max-w-[72ch] text-[15px] leading-normal">
 					{n ? (
 						<>
@@ -72,7 +212,7 @@ export function DownloadSections({
 						</>
 					) : null}
 					{metaText.notesBefore}
-					<a href={releasePageUrl(release.tag)} className="link">
+					<a href={latestBuild?.htmlUrl ?? releasePageUrl(release.tag)} className="link">
 						{metaText.notesLink}
 					</a>
 					{metaText.notesMid}
@@ -83,9 +223,42 @@ export function DownloadSections({
 				</p>
 			</section>
 
+			{builds.length > 0 && (
+				<Band id="builds">
+					<SectionHead title={d.recentBuilds} />
+					<div className="grid gap-6">
+						{builds.map((b, idx) => {
+							const count = b.nightly?.changes?.length ?? 0;
+							const countLabel = count > 0 ? t(count === 1 ? d.commitsOne : d.commitsMany, { n: count }) : null;
+							const summary = [b.committedDate || b.publishedAt.slice(0, 10), b.tag, countLabel].filter(Boolean).join(' · ');
+							if (idx === 0) {
+								return (
+									<div key={b.tag} className="grid gap-4 rule p-5 md:p-6">
+										<p className="font-mono text-sm font-medium">{summary}</p>
+										<BuildBody build={b} targetId={selectedTarget} />
+									</div>
+								);
+							}
+							return (
+								<Disclosure key={b.tag} summary={summary}>
+									<BuildBody build={b} targetId={selectedTarget} />
+								</Disclosure>
+							);
+						})}
+					</div>
+				</Band>
+			)}
+
 			<Band id="setup">
 				{setupHead}
-				<Setup defaults={defaults} sizes={sizes} available={available} release={release} onReleaseChange={setReleaseTag} />
+				<Setup
+					defaults={defaults}
+					sizes={sizes}
+					available={available}
+					release={release}
+					releaseLines={releaseLines}
+					onReleaseChange={setReleaseTag}
+				/>
 			</Band>
 		</>
 	);

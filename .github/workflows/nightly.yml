@@ -1,24 +1,26 @@
-# Nightly builds of the Calcite server (CAL-230, CAL-475, CAL-1436, CAL-1507). Once a day the
-# newest commit on main (published as `nightly`) or on a maintenance branch such as `26.3`
-# (published as `nightly-26.3`) whose rig run passed is built in release for Windows, Linux and
-# macOS (x86-64 and ARM64) and published as a prerelease made again on that commit each time. The
-# assets keep their names, so their addresses always give the newest build; the site's download
-# page links them and reads `nightly.json` beside them. A day when that commit is already the
-# nightly builds nothing, unless the run is by hand with `force`. It's built with the Calx commit
-# that rig run tested it with, installed from Calx's release of that commit, or built from source
-# where there's none; the notes name both commits. No Mojang code goes in an archive: the server
-# reads vanilla's data from the game, or downloads it from Mojang, the first time it starts.
+# Nightly and maintenance builds of the Calcite server (CAL-230, CAL-475, CAL-1436, CAL-1507,
+# CAL-1511). Once a day the newest commit on main whose rig run passed is built in release for
+# Windows, Linux and macOS (x86-64 and ARM64) and published as an immutable dated prerelease
+# `nightly-YYYY-MM-DD`, with a categorized changelog since the previous nightly; dated nightlies
+# older than 30 days are pruned automatically. Maintenance branches such as `26.3` run in bugfix
+# support mode: no daily schedule, publishing `<branch>-YYYY-MM-DD` (never pruned) whenever a new
+# green fix lands or the workflow is dispatched for that branch. Each build includes `SHA256SUMS`
+# and `nightly.json` (commit, Calx commit, glibc, assets, and structured changelog); the site's
+# download page reads GitHub Releases and serves both the latest and recent builds. No Mojang code
+# goes in an archive: the server reads vanilla's data from the game, or downloads it from Mojang,
+# the first time it starts.
 name: nightly
 
 on:
   # GitHub started each of the 20 scheduled runs from 2026-11-10 to 11-29 between 7 and 10.5
-  # hours after its 03:17 UTC, so the day's build starts when a rig run passes: the first after
-  # 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475).
+  # hours after its 03:17 UTC, so main's daily build starts when a rig run passes: the first after
+  # 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475). Maintenance
+  # branches (26.*) have no schedule and only build when a new green bugfix commit lands.
   workflow_run:
     workflows: [rig]
     types: [completed]
     branches: [main, '26.*']
-  # For a day when no rig run passes after 03:00 UTC.
+  # For a day when no rig run passes on main after 03:00 UTC.
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -28,11 +30,11 @@ on:
         type: string
         default: ""
       force:
-        description: Publish even if the newest green commit is already the release's
+        description: Publish even if the newest green commit is already published
         type: boolean
         default: false
       tag:
-        description: Release tag override (defaults to nightly on main, nightly-<branch> on 26.*)
+        description: Release tag override (defaults to nightly-YYYY-MM-DD on main, <branch>-YYYY-MM-DD on 26.*)
         type: string
         default: ""
 
@@ -52,6 +54,7 @@ jobs:
     outputs:
       build: ${{ steps.pick.outputs.build }}
       branch: ${{ steps.pick.outputs.branch }}
+      kind: ${{ steps.pick.outputs.kind }}
       minecraft: ${{ steps.pick.outputs.minecraft }}
       tag: ${{ steps.pick.outputs.tag }}
       sha: ${{ steps.pick.outputs.sha }}
@@ -59,6 +62,9 @@ jobs:
       calx: ${{ steps.pick.outputs.calx }}
       calx_release: ${{ steps.pick.outputs.calx_release }}
       calx_version: ${{ steps.pick.outputs.calx_version }}
+      prev_tag: ${{ steps.pick.outputs.prev_tag }}
+      prev_sha: ${{ steps.pick.outputs.prev_sha }}
+      prev_calx: ${{ steps.pick.outputs.prev_calx }}
     steps:
       - name: Pick the commit
         id: pick
@@ -88,27 +94,50 @@ jobs:
             echo "::error::Could not determine target branch."
             exit 1
           fi
+          TODAY=$(date -u +%F)
+          if [ "$BRANCH" = "main" ]; then
+            KIND="nightly"
+          elif [[ "$BRANCH" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            KIND="maintenance"
+          else
+            KIND="custom"
+          fi
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
-          elif [ "$BRANCH" = "main" ]; then
-            TAG="nightly"
-          elif [[ "$BRANCH" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            TAG="nightly-$BRANCH"
+          elif [ "$KIND" = "nightly" ]; then
+            TAG="nightly-$TODAY"
+          elif [ "$KIND" = "maintenance" ]; then
+            TAG="$BRANCH-$TODAY"
           else
-            echo "::error::Branch $BRANCH has no default nightly tag; pass inputs.tag explicitly."
+            echo "::error::Branch $BRANCH has no default release tag; pass inputs.tag explicitly."
             exit 1
           fi
-          # The release is deleted and made again, so only a nightly's.
-          case "$TAG" in
-            nightly | nightly-*) ;;
-            *) echo "::error::The tag is $TAG, not nightly or nightly-something."; exit 1 ;;
-          esac
-          if [ "$EVENT" != "workflow_dispatch" ]; then
+          # Only allow nightly or maintenance release tags so arbitrary tags are never overwritten.
+          if ! [[ "$TAG" =~ ^(nightly(-[A-Za-z0-9._-]+)?|[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._-]+)?)$ ]]; then
+            echo "::error::The tag $TAG is not a valid nightly or versioned maintenance tag."
+            exit 1
+          fi
+          releases_json=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null) || releases_json='[]'
+          if [ "$KIND" = "nightly" ]; then
+            line_filter='select((.draft | not) and (.tag_name == "nightly" or (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))))'
+          elif [ "$KIND" = "maintenance" ]; then
+            line_filter="select((.draft | not) and (.tag_name == \"nightly-$BRANCH\" or (.tag_name | startswith(\"$BRANCH-\")) or (.tag_name | startswith(\"$BRANCH.\"))))"
+          else
+            line_filter="select((.draft | not) and .tag_name == \"$TAG\")"
+          fi
+          latest_rel=$(jq -c "[.[] | $line_filter] | sort_by(.published_at) | reverse | .[0] // null" <<< "$releases_json")
+          latest_tag=$(jq -r 'if . == null then "" else .tag_name end' <<< "$latest_rel")
+          latest_published=$(jq -r 'if . == null then "" else (.published_at // "") end' <<< "$latest_rel")
+          prev_rel=$(jq -c --arg tag "$TAG" "[.[] | $line_filter | select(.tag_name != \$tag)] | sort_by(.published_at) | reverse | .[0] // null" <<< "$releases_json")
+          if [ "$prev_rel" = "null" ]; then
+            prev_rel="$latest_rel"
+          fi
+          prev_tag=$(jq -r 'if . == null then "" else .tag_name end' <<< "$prev_rel")
+          if [ "$KIND" = "nightly" ] && [ "$EVENT" != "workflow_dispatch" ]; then
             start=$(date -u -d "$(date -u +%F) 03:00" +%s)
             if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
-            made=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .published_at 2>/dev/null) || made=""
-            if [ -n "$made" ] && [ "$(date -u -d "$made" +%s)" -ge "$start" ]; then
-              skip "The $TAG was made at $made, since 03:00 UTC."
+            if [ -n "$latest_published" ] && [ "$(date -u -d "$latest_published" +%s)" -ge "$start" ]; then
+              skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
             fi
           fi
           latest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$BRANCH" --event push --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
@@ -124,9 +153,26 @@ jobs:
           if [ "$(workflows "$sha")" != "$(workflows "$BRANCH")" ]; then
             skip "${sha:0:7}, the newest commit with a passing rig run, has other workflows than $BRANCH, so it waits for a newer one to pass."
           fi
-          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null) || current=""
+          tag_sha() {
+            local t="$1"
+            if [ -z "$t" ]; then echo ""; return; fi
+            local obj_type obj_sha
+            obj_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" --jq '.object.type' 2>/dev/null) || obj_type=""
+            obj_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" --jq '.object.sha' 2>/dev/null) || obj_sha=""
+            if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo ""
+            else
+              echo "$obj_sha"
+            fi
+          }
+          current=$(tag_sha "$latest_tag")
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
-            skip "The $TAG is already ${sha:0:7}, the newest commit with a passing rig run."
+            skip "The newest release on $BRANCH ($latest_tag) is already ${sha:0:7}, the newest commit with a passing rig run."
+          fi
+          prev_sha=$(tag_sha "$prev_tag")
+          prev_calx=""
+          if [ -n "$prev_tag" ]; then
+            prev_calx=$(curl -fsSL --max-time 10 "https://github.com/$GITHUB_REPOSITORY/releases/download/$prev_tag/nightly.json" 2>/dev/null | jq -r '.calx // ""' 2>/dev/null) || prev_calx=""
           fi
           # rig's `Plan` job pins one Calx commit for the whole run and logs `calx-commit=<sha>`.
           # Fall back to the older `calx-build-<system>-<sha>` pattern across non-skipped jobs for
@@ -197,10 +243,11 @@ jobs:
             exit 1
           fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
-          echo "Building ${sha:0:7} ($BRANCH, Minecraft $minecraft), committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG."
+          echo "Building ${sha:0:7} ($BRANCH/$KIND, Minecraft $minecraft), committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG (previous: ${prev_tag:-none} ${prev_sha:0:7})."
           {
             echo "build=true"
             echo "branch=$BRANCH"
+            echo "kind=$KIND"
             echo "minecraft=$minecraft"
             echo "tag=$TAG"
             echo "sha=$sha"
@@ -208,6 +255,9 @@ jobs:
             echo "calx=$calx"
             echo "calx_release=$release"
             echo "calx_version=$version"
+            echo "prev_tag=$prev_tag"
+            echo "prev_sha=$prev_sha"
+            echo "prev_calx=$prev_calx"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -261,12 +311,14 @@ jobs:
         with:
           ref: ${{ needs.pick.outputs.sha }}
           path: calcite
-      # The archive's readme, from the target branch, which may be newer than the commit built.
+      # The archive's readme and changelog generator, from the workflow ref (main), so maintenance
+      # branches also have the latest release tooling.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.pick.outputs.branch }}
           path: workflow
-          sparse-checkout: .github/nightly
+          sparse-checkout: |
+            .github/nightly
+            tools
       # The objects and ThinLTO's machine code from the last nightly build on this target, so only
       # the modules that changed since are compiled again. They're an artifact, not in the Actions
       # cache: rig's caches fill that past its 10 GB, and GitHub drops the least recently used
@@ -575,6 +627,9 @@ jobs:
             # The newest glibc the server's symbols ask for, which the download page names.
             objdump -T "$out/calcite/calcite" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1 > "dist/glibc-$TARGET.txt"
             tar -czf "dist/$ASSET" -C "$out" calcite
+            if [ "$TARGET" = "linux-x64" ]; then
+              (cd "$GITHUB_WORKSPACE/workflow" && calx build --release tools/nightly_changelog.calx -o "$GITHUB_WORKSPACE/dist/nightly-changelog")
+            fi
           fi
           ls -l dist
       - uses: actions/upload-artifact@v4
@@ -587,23 +642,32 @@ jobs:
     needs: [pick, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pick.outputs.sha }}
+          fetch-depth: 0
+          path: calcite
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: nightly-dist-*
           merge-multiple: true
-      - name: Publish the nightly
+      - name: Publish the release
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.pick.outputs.tag }}
           BRANCH: ${{ needs.pick.outputs.branch }}
+          KIND: ${{ needs.pick.outputs.kind }}
           MINECRAFT: ${{ needs.pick.outputs.minecraft }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
           CALX_RELEASE: ${{ needs.pick.outputs.calx_release }}
           CALX_VERSION: ${{ needs.pick.outputs.calx_version }}
           COMMITTED: ${{ needs.pick.outputs.committed }}
+          PREV_TAG: ${{ needs.pick.outputs.prev_tag }}
+          PREV_SHA: ${{ needs.pick.outputs.prev_sha }}
+          PREV_CALX: ${{ needs.pick.outputs.prev_calx }}
         run: |
           set -euo pipefail
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -611,6 +675,21 @@ jobs:
           glibc_arm64=$(cat glibc-linux-arm64.txt)
           glibc=$(printf '%s\n%s\n' "$glibc_x64" "$glibc_arm64" | sort -V | tail -1)
           rm glibc-linux-x64.txt glibc-linux-arm64.txt
+
+          chmod +x ./nightly-changelog
+          ./nightly-changelog \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$GITHUB_WORKSPACE/calcite" \
+            --base "$PREV_SHA" \
+            --base-tag "$PREV_TAG" \
+            --head "$SHA" \
+            --prev-calx "$PREV_CALX" \
+            --calx "$CALX" \
+            --calx-version "$CALX_VERSION" \
+            --json-out changes.json \
+            --markdown-out changelog.md
+          rm ./nightly-changelog
+
           files="calcite-windows-x64.zip calcite-windows-arm64.zip calcite-linux-x64.tar.gz calcite-linux-arm64.tar.gz calcite-macos-arm64.tar.gz"
           sha256sum $files > SHA256SUMS
           assets='[]'
@@ -620,6 +699,8 @@ jobs:
           # calx_release is Calx's release the compiler came from, or null where it was built from
           # source. glibc stays at top level for compatibility, with per-arch values beside it.
           jq -n \
+            --arg tag "$TAG" \
+            --arg kind "$KIND" \
             --arg minecraft "$MINECRAFT" \
             --arg branch "$BRANCH" \
             --arg commit "$SHA" \
@@ -630,14 +711,40 @@ jobs:
             --arg glibc "$glibc" \
             --arg glibc_x64 "$glibc_x64" \
             --arg glibc_arm64 "$glibc_arm64" \
+            --arg prev_tag "$PREV_TAG" \
+            --arg prev_sha "$PREV_SHA" \
+            --arg prev_calx "$PREV_CALX" \
+            --slurpfile changes changes.json \
             --argjson assets "$assets" \
-            '{minecraft: $minecraft, branch: $branch, commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, glibc_by_arch: {x64: $glibc_x64, arm64: $glibc_arm64}, assets: $assets}' > nightly.json
+            '{
+              tag: $tag,
+              kind: $kind,
+              minecraft: $minecraft,
+              branch: $branch,
+              commit: $commit,
+              committed: $committed,
+              calx: $calx,
+              calx_release: (if $release == "" then null else $release end),
+              built: $built,
+              glibc: $glibc,
+              glibc_by_arch: {x64: $glibc_x64, arm64: $glibc_arm64},
+              previous: (if $prev_tag == "" and $prev_sha == "" then null else {
+                tag: (if $prev_tag == "" then null else $prev_tag end),
+                commit: (if $prev_sha == "" then null else $prev_sha end),
+                calx: (if $prev_calx == "" then null else $prev_calx end)
+              } end),
+              changes: $changes[0],
+              assets: $assets
+            }' > nightly.json
           cat nightly.json
           short=${SHA:0:7}
-          if [ "$TAG" = "nightly" ]; then
-            title="Calcite nightly ${COMMITTED%%T*} ($short) · Minecraft $MINECRAFT"
+          date_str=${COMMITTED%%T*}
+          if [ "$KIND" = "nightly" ]; then
+            title="Calcite nightly $date_str ($short) · Minecraft $MINECRAFT"
+            intro="A nightly development build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed $date_str: the newest commit on \`$BRANCH\` whose tests passed, built with the Calx they passed with"
           else
-            title="Calcite $MINECRAFT nightly ${COMMITTED%%T*} ($short)"
+            title="Calcite $MINECRAFT · $date_str ($short)"
+            intro="A maintenance build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed $date_str: built from \`$BRANCH\` after passing tests, with the Calx they passed with"
           fi
           calx_link="[\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX)"
           if [ -n "$CALX_RELEASE" ]; then
@@ -645,8 +752,12 @@ jobs:
           else
             calx_text="$calx_link, built from source as Calx has no release of it"
           fi
-          cat > notes.md <<EOF
-          A development build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on \`$BRANCH\` whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
+          {
+            printf '%s, %s. It'\''s tested no further than that, so back up a world before you open it with this build.\n\n' "$intro" "$calx_text"
+            cat changelog.md
+            cat <<EOF
+
+          ### Downloads
 
           - **Windows** (x86-64): \`calcite-windows-x64.zip\`
           - **Windows** (ARM64): \`calcite-windows-arm64.zip\`
@@ -658,11 +769,28 @@ jobs:
 
           Calcite is open source under the MIT License, in \`LICENSE\` in each archive. Calcite contains no Mojang code or assets: the first time it starts, it reads vanilla's data from Minecraft's client jar, from the game or from Mojang.
           EOF
-          # The last release and its tag go, then the release is made again on the commit built,
-          # which makes its tag, so its assets' addresses stay the same. Making it new, rather
-          # than moving the tag, doesn't ask GitHub to change a tag from one commit's workflows to
-          # another's.
+          } > notes.md
+          rm changes.json changelog.md
+          # If re-publishing the same day's tag (e.g. via workflow_dispatch), replace that tag cleanly
+          # without touching older dated releases.
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes > /dev/null 2>&1 || true
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" > /dev/null 2>&1 || true
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$title" --notes-file notes.md $files SHA256SUMS nightly.json
           echo "::notice::Published $title as $TAG"
+
+          # Keep the last 30 days of dated nightlies on main; leave maintenance and versioned releases untouched.
+          if [ "$KIND" = "nightly" ] && [[ "$TAG" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            cutoff=$(date -u -d "30 days ago" +%F)
+            all_releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null | jq -s 'add // []') || all_releases='[]'
+            for old_tag in $(jq -r --arg cutoff "$cutoff" --arg cur "$TAG" '.[] | select(.prerelease and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and .tag_name != $cur and ((.tag_name | sub("^nightly-"; "")) < $cutoff)) | .tag_name' <<< "$all_releases"); do
+              echo "Pruning expired nightly $old_tag (older than $cutoff)"
+              gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$old_tag" > /dev/null 2>&1 || true
+            done
+            # Retire the legacy floating `nightly` release once a dated nightly is live.
+            if jq -e '.[] | select(.tag_name == "nightly")' <<< "$all_releases" > /dev/null 2>&1; then
+              echo "Removing legacy floating nightly release"
+              gh release delete "nightly" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" > /dev/null 2>&1 || true
+            fi
+          fi

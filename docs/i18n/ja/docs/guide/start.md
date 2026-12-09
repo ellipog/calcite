@@ -9,13 +9,13 @@ Calcite の正式リリースはまだありません。ナイトリービルド
 
 ## ナイトリービルドをダウンロード {#download-a-nightly}
 
-毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けにビルドされます。[calcitemc.com/download](https://calcitemc.com/download) および GitHub の [`nightly` リリース](https://github.com/ellipog/calcite/releases/tag/nightly)からダウンロードでき、各ビルドのコミットとチェックサムも確認できます。アーカイブの URL は毎日同じです。
+毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けに日付付きプレリリース（`nightly-YYYY-MM-DD`、30 日間保持）と自動変更履歴付きでビルドされます。[calcitemc.com/download](https://calcitemc.com/download) に最新・最近のビルドがあり、[GitHub Releases](https://github.com/ellipog/calcite/releases) で各ビルドのコミット、変更履歴、チェックサムを確認できます。最新ナイトリーの固定 URL は毎日同じです。
 
-- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
-- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
+- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
 ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、`LICENSE`、`NOTICE`、短い readme が入っています。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
 
@@ -132,7 +132,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
  && rm -rf /var/lib/apt/lists/* \
  && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
- && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+ && curl -fsSL "https://calcitemc.com/download/archive/calcite-linux-$arch.tar.gz" \
     | tar -xz -C /opt
 WORKDIR /data
 EXPOSE 25565

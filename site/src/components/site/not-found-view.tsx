@@ -2,7 +2,6 @@
 
 import { useLocale } from '@/components/locale-provider';
 import { LostChunk } from '@/components/site/lost-chunk';
-import { Kicker } from '@/components/site/parts';
 import { ButtonLink } from '@/components/ui/button';
 
 export function NotFoundView() {
@@ -12,7 +11,6 @@ export function NotFoundView() {
 		<div className="pb-6">
 			<div className="wrap grid grid-cols-1 items-end gap-6 pt-12 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10 md:pt-16">
 				<div>
-					<Kicker>{nf.kicker}</Kicker>
 					<h1 className="font-display text-[clamp(48px,7.4vw,136px)] leading-[0.86] font-extrabold tracking-display text-balance">{nf.heading}</h1>
 				</div>
 				<div className="pb-1">
