@@ -946,7 +946,9 @@ fn wire_updated<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i
         return try wire_connections(f, r, state, x, y, z)
     }
     let above = try r.state(f, x, y + 1, z)
-    let up = not redstone_conductor_at(f, r, above, x, y + 1, z)
+    // Vanilla `RedstoneWireBlock.getConnectingSide` passes `pos`, not `pos.above()`, so an open
+    // shulker box above returns `Shapes.block()` (`isRedstoneConductor == true`) (CAL-1483).
+    let up = not redstone_conductor_at(f, r, above, x, y, z)
     let side = try wire_side(f, r, x, y, z, d, up)
     let name = direction_property(d)
     let was = f.get_name(state, name) ?? String("none")
@@ -1527,41 +1529,90 @@ fn live_update_order(i: i32) -> i32 {
     return SOUTH
 }
 
-fn live_push_multi(added: mut List<LiveUpdate>, x: i32, y: i32, z: i32, source: u32, skip: i32) {
-    let first = if live_update_order(0) == skip { 1 } else { 0 }
-    added.push(LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first })
+struct LiveUpdater {
+    stack: List<LiveUpdate>
+    added: List<LiveUpdate>
+    count: i32
 }
 
-fn drive_live_updates<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
-    var stack = List<LiveUpdate>()
-    var added = List<LiveUpdate>()
-    try live_after_set(e.facts, mut r, mut rand, mut added, x, y, z, old, state, flags, limit)
-    var count = 0
-    while not stack.is_empty() or not added.is_empty() {
-        var i = added.len()
-        while i > 0 {
-            i -= 1
-            if count < LIVE_MAX_CHAINED {
-                stack.push(added[i])
-                count += 1
+impl LiveUpdater {
+    fn new() -> LiveUpdater {
+        return LiveUpdater { stack: List<LiveUpdate>(), added: List<LiveUpdate>(), count: 0 }
+    }
+
+    fn add_and_run<T: RandomSource>(mut self, e: Env, r: mut Region, rand: mut T, update: LiveUpdate) ! Thrown {
+        let running = self.count > 0
+        let too_many = self.count >= LIVE_MAX_CHAINED
+        self.count += 1
+        if not too_many {
+            if running {
+                self.added.push(update)
+            } else {
+                self.stack.push(update)
             }
         }
-        added.clear()
-        if stack.is_empty() {
-            break
+        if not running {
+            var failed: Thrown? = none
+            match self.run_updates(e, mut r, mut rand) {
+                ok => {},
+                err(thrown) => failed = some(thrown),
+            }
+            self.stack.clear()
+            self.added.clear()
+            self.count = 0
+            if let thrown = failed {
+                fail thrown
+            }
         }
-        let top = stack.len() - 1
-        while added.is_empty() {
-            let u = stack[top]
-            if not try run_live_next(e, mut r, mut rand, mut stack, mut added, top, u) {
-                _ = stack.pop()
+    }
+
+    fn push_multi<T: RandomSource>(mut self, e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, source: u32, skip: i32) ! Thrown {
+        let first = if live_update_order(0) == skip { 1 } else { 0 }
+        try self.add_and_run(e, mut r, mut rand, LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first })
+    }
+
+    fn run_updates<T: RandomSource>(mut self, e: Env, r: mut Region, rand: mut T) ! Thrown {
+        while not self.stack.is_empty() or not self.added.is_empty() {
+            var i = self.added.len()
+            while i > 0 {
+                i -= 1
+                self.stack.push(self.added[i])
+            }
+            self.added.clear()
+            if self.stack.is_empty() {
                 break
+            }
+            let top = self.stack.len() - 1
+            while self.added.is_empty() {
+                let u = self.stack[top]
+                if not try run_live_next(e, mut r, mut rand, mut self, top, u) {
+                    _ = self.stack.pop()
+                    break
+                }
             }
         }
     }
 }
 
-fn run_live_next<T: RandomSource>(e: Env, r: mut Region, rand: mut T, stack: mut List<LiveUpdate>, added: mut List<LiveUpdate>, top: usize, u: LiveUpdate) -> bool ! Thrown {
+fn drive_live_updates<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
+    var updater = LiveUpdater.new()
+    try live_after_set(e, mut r, mut rand, mut updater, x, y, z, old, state, flags, limit)
+}
+
+fn live_set_silent<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32) -> bool ! Thrown {
+    let Env { facts: f, .. } = e
+    let old = try r.state(f, x, y, z)
+    if old == state {
+        return false
+    }
+    if not r.put_silent(f, x, y, z, state, flags) {
+        return false
+    }
+    try live_after_set(e, mut r, mut rand, mut u, x, y, z, old, state, flags, limit)
+    return true
+}
+
+fn run_live_next<T: RandomSource>(e: Env, r: mut Region, rand: mut T, updater: mut LiveUpdater, top: usize, u: LiveUpdate) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     match u {
         LiveUpdate.Shape { d, neighbour, x, y, z, flags, limit } => {
@@ -1589,19 +1640,19 @@ fn run_live_next<T: RandomSource>(e: Env, r: mut Region, rand: mut T, stack: mut
             }
             if f.is_air(made) {
                 if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
-                    try live_after_set(f, mut r, mut rand, mut added, x, y, z, nb, legacy, 3, limit)
+                    try live_after_set(e, mut r, mut rand, mut updater, x, y, z, nb, legacy, 3, limit)
                 }
             } else {
                 let next_flags = flags & -33
                 if r.put_silent(f, x, y, z, made, next_flags) {
-                    try live_after_set(f, mut r, mut rand, mut added, x, y, z, nb, made, next_flags, limit)
+                    try live_after_set(e, mut r, mut rand, mut updater, x, y, z, nb, made, next_flags, limit)
                 }
             }
             return false
         },
         LiveUpdate.Simple { x, y, z, source } => {
             let state = try r.state(f, x, y, z)
-            try live_neighbour_changed(e, mut r, mut rand, state, x, y, z, source, mut added)
+            try live_neighbour_changed(e, mut r, mut rand, mut updater, state, x, y, z, source)
             return false
         },
         LiveUpdate.Multi { x, y, z, source, skip, next } => {
@@ -1614,8 +1665,8 @@ fn run_live_next<T: RandomSource>(e: Env, r: mut Region, rand: mut T, stack: mut
             let ny = y + step_y(d)
             let nz = z + step_z(d)
             let state = try r.state(f, nx, ny, nz)
-            stack[top] = LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after }
-            try live_neighbour_changed(e, mut r, mut rand, state, nx, ny, nz, source, mut added)
+            updater.stack[top] = LiveUpdate.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after }
+            try live_neighbour_changed(e, mut r, mut rand, mut updater, state, nx, ny, nz, source)
             return after < 6
         },
     }
@@ -1665,27 +1716,50 @@ fn live_shape_draw_bound(e: Env, r: Region, nb: u32, x: i32, y: i32, z: i32, d: 
     return none
 }
 
-fn live_after_set<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, added: mut List<LiveUpdate>, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
+fn live_after_set<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, x: i32, y: i32, z: i32, old: u32, state: u32, flags: i32, limit: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     let old_block = f.block(old)
     let new_block = f.block(state)
     if (old_block != new_block or f.is_a(new_block, "BaseRailBlock")) and (flags & 1) != 0 {
-        try live_after_removal(f, mut r, mut rand, old, x, y, z, mut added, limit)
+        try live_after_removal(e, mut r, mut rand, mut u, old, x, y, z, limit)
+    }
+    if f.block(try r.state(f, x, y, z)) != new_block {
+        return
+    }
+    if (flags & 512) == 0 {
+        try live_on_place(e, mut r, mut rand, mut u, state, x, y, z, old)
+    }
+    if try r.state(f, x, y, z) != state {
+        return
     }
     if (flags & 1) != 0 {
-        live_push_multi(mut added, x, y, z, old_block, -1)
+        try u.push_multi(e, mut r, mut rand, x, y, z, old_block, -1)
     }
     if (flags & 16) == 0 and limit > 0 {
         let shape_flags = flags & -34
-        try live_indirect_shapes(f, r, old, x, y, z, shape_flags, limit - 1, mut added)
+        try live_indirect_shapes(e, mut r, mut rand, mut u, old, x, y, z, shape_flags, limit - 1)
         let order: List<i32> = [WEST, EAST, NORTH, SOUTH, DOWN, UP]
         for d in order {
-            added.push(LiveUpdate.Shape { d: opposite(d), neighbour: state, x: x + step_x(d), y: y + step_y(d), z: z + step_z(d), flags: shape_flags, limit: limit - 1 })
+            try u.add_and_run(e, mut r, mut rand, LiveUpdate.Shape { d: opposite(d), neighbour: state, x: x + step_x(d), y: y + step_y(d), z: z + step_z(d), flags: shape_flags, limit: limit - 1 })
         }
-        try live_indirect_shapes(f, r, state, x, y, z, shape_flags, limit - 1, mut added)
+        try live_indirect_shapes(e, mut r, mut rand, mut u, state, x, y, z, shape_flags, limit - 1)
     }
 }
 
-fn live_indirect_shapes(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32, added: mut List<LiveUpdate>) ! Thrown {
+fn live_on_place<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, old: u32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let kind = f.place_class(f.block(state))
+    if kind == "ShelfBlock" {
+        if f.get_bool(state, "powered") {
+            try live_shelf_powering_up(e, mut r, mut rand, mut u, state, x, y, z, old)
+        } else {
+            try live_shelf_powering_down(e, mut r, mut rand, mut u, state, x, y, z)
+        }
+    }
+}
+
+fn live_indirect_shapes<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     let wire = f.ids.redstone_wire
     if f.block(state) != wire {
         return
@@ -1704,46 +1778,46 @@ fn live_indirect_shapes(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32,
             let there = try r.state(f, nx, y + dy, nz)
             if f.block(there) == wire {
                 let neighbour = try r.state(f, x, y + dy, z)
-                added.push(LiveUpdate.Shape { d: opposite(d), neighbour: neighbour, x: nx, y: y + dy, z: nz, flags: flags, limit: limit })
+                try u.add_and_run(e, mut r, mut rand, LiveUpdate.Shape { d: opposite(d), neighbour: neighbour, x: nx, y: y + dy, z: nz, flags: flags, limit: limit })
             }
         }
     }
 }
 
-fn live_after_removal<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, old: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>, limit: i32) ! Thrown {
+fn live_after_removal<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, old: u32, x: i32, y: i32, z: i32, limit: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     let block = f.block(old)
     let kind = f.removal_class(block)
     if kind == "DiodeBlock" {
         let facing = try facing_of(f, old)
         let back = opposite(facing)
         let (fx, fy, fz) = (x + step_x(back), y + step_y(back), z + step_z(back))
-        added.push(LiveUpdate.Simple { x: fx, y: fy, z: fz, source: block })
-        live_push_multi(mut added, fx, fy, fz, block, facing)
+        try u.add_and_run(e, mut r, mut rand, LiveUpdate.Simple { x: fx, y: fy, z: fz, source: block })
+        try u.push_multi(e, mut r, mut rand, fx, fy, fz, block, facing)
         return
     }
     if kind == "RedstoneTorchBlock" {
         for d in 0..6 {
-            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+            try u.push_multi(e, mut r, mut rand, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
         }
         return
     }
     if kind == "BaseRailBlock" {
-        let shape = f.get_name(old, "shape") ?? String()
-        if shape == "ascending_east" or shape == "ascending_west" or shape == "ascending_north" or shape == "ascending_south" {
-            live_push_multi(mut added, x, y + 1, z, block, -1)
+        if live_rail_is_slope(f, old) {
+            try u.push_multi(e, mut r, mut rand, x, y + 1, z, block, -1)
         }
         if f.class_name(block) != "RailBlock" {
-            live_push_multi(mut added, x, y, z, block, -1)
-            live_push_multi(mut added, x, y - 1, z, block, -1)
+            try u.push_multi(e, mut r, mut rand, x, y, z, block, -1)
+            try u.push_multi(e, mut r, mut rand, x, y - 1, z, block, -1)
         }
         return
     }
     if kind == "RedstoneWireBlock" {
         for d in 0..6 {
-            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+            try u.push_multi(e, mut r, mut rand, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
         }
-        try live_wire_power(f, mut r, mut rand, old, x, y, z, mut added, limit)
-        try live_wire_neighbours_of_wires(f, r, block, x, y, z, mut added)
+        try live_wire_power(e, mut r, mut rand, mut u, old, x, y, z, limit)
+        try live_wire_neighbours_of_wires(e, mut r, mut rand, mut u, block, x, y, z)
         return
     }
     if kind == "ButtonBlock" or kind == "LeverBlock" {
@@ -1751,21 +1825,25 @@ fn live_after_removal<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, old
             let face = f.get_name(old, "face") ?? String("wall")
             let facing = try facing_of(f, old)
             let d = if face == "floor" { DOWN } else if face == "ceiling" { UP } else { opposite(facing) }
-            live_push_multi(mut added, x, y, z, block, -1)
-            live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+            try u.push_multi(e, mut r, mut rand, x, y, z, block, -1)
+            try u.push_multi(e, mut r, mut rand, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
         }
         return
     }
     if kind == "BasePressurePlateBlock" {
         let powered = if f.has(old, "power") { (f.get_int(old, "power") ?? 0) > 0 } else { f.get_bool(old, "powered") }
         if powered {
-            live_push_multi(mut added, x, y, z, block, -1)
-            live_push_multi(mut added, x, y - 1, z, block, -1)
+            try u.push_multi(e, mut r, mut rand, x, y, z, block, -1)
+            try u.push_multi(e, mut r, mut rand, x, y - 1, z, block, -1)
         }
         return
     }
+    if kind == "ShelfBlock" {
+        try live_shelf_powering_down(e, mut r, mut rand, mut u, old, x, y, z)
+        return
+    }
     if kind == "TripWireHookBlock" {
-        try live_hook_removed(f, mut r, mut rand, old, x, y, z, mut added)
+        try live_hook_removed(e, mut r, mut rand, mut u, old, x, y, z)
         return
     }
     if kind == "TripWireBlock" {
@@ -1777,7 +1855,7 @@ fn live_after_removal<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, old
                 let s = try r.state(f, px, py, pz)
                 if f.block(s) == f.ids.tripwire_hook {
                     if try facing_of(f, s) == opposite(d) {
-                        try live_hook_calculate_state(f, mut r, mut rand, s, px, py, pz, false, true, i, some(powered_old), mut added)
+                        try live_hook_calculate_state(e, mut r, mut rand, mut u, s, px, py, pz, false, true, i, some(powered_old))
                     }
                     break
                 }
@@ -1791,24 +1869,26 @@ fn live_after_removal<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, old
     }
 }
 
-fn live_hook_removed<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, old: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>) ! Thrown {
+fn live_hook_removed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, old: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     let attached = f.get_bool(old, "attached")
     let powered = f.get_bool(old, "powered")
     if attached or powered {
-        try live_hook_calculate_state(f, mut r, mut rand, old, x, y, z, true, false, -1, none, mut added)
+        try live_hook_calculate_state(e, mut r, mut rand, mut u, old, x, y, z, true, false, -1, none)
     }
     if powered {
-        live_hook_neighbours(mut added, f.block(old), x, y, z, try facing_of(f, old))
+        try live_hook_neighbours(e, mut r, mut rand, mut u, f.block(old), x, y, z, try facing_of(f, old))
     }
 }
 
-fn live_hook_neighbours(added: mut List<LiveUpdate>, block: u32, x: i32, y: i32, z: i32, d: i32) {
+fn live_hook_neighbours<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, block: u32, x: i32, y: i32, z: i32, d: i32) ! Thrown {
     let back = opposite(d)
-    live_push_multi(mut added, x, y, z, block, -1)
-    live_push_multi(mut added, x + step_x(back), y + step_y(back), z + step_z(back), block, -1)
+    try u.push_multi(e, mut r, mut rand, x, y, z, block, -1)
+    try u.push_multi(e, mut r, mut rand, x + step_x(back), y + step_y(back), z + step_z(back), block, -1)
 }
 
-fn live_hook_calculate_state<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, state: u32, x: i32, y: i32, z: i32, destroyed: bool, notify: bool, source: i32, source_state: u32?, added: mut List<LiveUpdate>) ! Thrown {
+fn live_hook_calculate_state<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, destroyed: bool, notify: bool, source: i32, source_state: u32?) ! Thrown {
+    let Env { facts: f, .. } = e
     if not f.has(state, "facing") {
         return
     }
@@ -1853,14 +1933,11 @@ fn live_hook_calculate_state<T: RandomSource>(f: Facts, r: mut Region, rand: mut
     if receiver > 0 {
         let (ox, oy, oz) = (x + step_x(d) * receiver, y + step_y(d) * receiver, z + step_z(d) * receiver)
         let back = opposite(d)
-        let prev_opp = try r.state(f, ox, oy, oz)
         let next_opp = try f.with_name(fresh, "facing", direction_property(back))
-        if prev_opp != next_opp and r.put_silent(f, ox, oy, oz, next_opp, 3) {
-            try live_after_set(f, mut r, mut rand, mut added, ox, oy, oz, prev_opp, next_opp, 3, 512)
-        }
-        live_hook_neighbours(mut added, block, ox, oy, oz, back)
+        _ = try live_set_silent(e, mut r, mut rand, mut u, ox, oy, oz, next_opp, 3, 512)
+        try live_hook_neighbours(e, mut r, mut rand, mut u, block, ox, oy, oz, back)
         if f.block(try r.state(f, x, y, z)) != f.ids.tripwire_hook {
-            try live_hook_removed(f, mut r, mut rand, fresh, x, y, z, mut added)
+            try live_hook_removed(e, mut r, mut rand, mut u, fresh, x, y, z)
             return
         }
         if not powered and not was_powered and not attached and was_attached {
@@ -1871,13 +1948,10 @@ fn live_hook_calculate_state<T: RandomSource>(f: Facts, r: mut Region, rand: mut
         r.toggle_float_silent(mut rand)
     }
     if not destroyed {
-        let prev_self = try r.state(f, x, y, z)
         let next_self = try f.with_name(fresh, "facing", direction_property(d))
-        if prev_self != next_self and r.put_silent(f, x, y, z, next_self, 3) {
-            try live_after_set(f, mut r, mut rand, mut added, x, y, z, prev_self, next_self, 3, 512)
-        }
+        _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next_self, 3, 512)
         if notify {
-            live_hook_neighbours(mut added, block, x, y, z, d)
+            try live_hook_neighbours(e, mut r, mut rand, mut u, block, x, y, z, d)
         }
     }
     if was_attached == attached {
@@ -1891,23 +1965,21 @@ fn live_hook_calculate_state<T: RandomSource>(f: Facts, r: mut Region, rand: mut
             let now = f.block(prev_w)
             if now == f.ids.tripwire or now == f.ids.tripwire_hook {
                 let next_w = f.try_bool(w, "attached", attached)
-                if prev_w != next_w and r.put_silent(f, wx, wy, wz, next_w, 3) {
-                    try live_after_set(f, mut r, mut rand, mut added, wx, wy, wz, prev_w, next_w, 3, 512)
-                }
+                _ = try live_set_silent(e, mut r, mut rand, mut u, wx, wy, wz, next_w, 3, 512)
             }
         }
         j += 1
     }
 }
 
-fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, state: u32, x: i32, y: i32, z: i32, source: u32, added: mut List<LiveUpdate>) ! Thrown {
+fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, source: u32) ! Thrown {
     let Env { facts: f, .. } = e
     let block = f.block(state)
     let kind = f.neighbour_class(block)
     if kind == "TntBlock" {
         if r.tnt_explodes and try has_neighbour_signal(f, r, x, y, z, true) {
             if let legacy = try r.prime_tnt_silent(f, x, y, z, mut rand) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, legacy, 3, 512)
+                try live_after_set(e, mut r, mut rand, mut u, x, y, z, state, legacy, 3, 512)
             }
         }
         return
@@ -1922,9 +1994,7 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
                 }
             }
             let next = try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered)
-            if r.put_silent(f, x, y, z, next, 2) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, next, 2, 512)
-            }
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
         }
         return
     }
@@ -1939,9 +2009,7 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
                 }
             }
             next = try f.with_bool(next, "powered", powered)
-            if r.put_silent(f, x, y, z, next, 2) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, next, 2, 512)
-            }
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
         }
         return
     }
@@ -1949,9 +2017,7 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
         let powered = try has_neighbour_signal(f, r, x, y, z, true)
         if powered != f.get_bool(state, "powered") {
             let next = try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered)
-            if r.put_silent(f, x, y, z, next, 2) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, next, 2, 512)
-            }
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
             if f.get_bool(state, "open") != powered {
                 if f.toggle_sound(block, powered) != none {
                     r.toggle_float_silent(mut rand)
@@ -1965,20 +2031,99 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
             let tilt = f.get_name(state, "tilt") ?? String("none")
             if tilt != "none" {
                 let next = try f.with_name(state, "tilt", String("none"))
-                if r.put_silent(f, x, y, z, next, 2) {
-                    try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, next, 2, 512)
-                }
+                _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
                 r.toggle_float_silent(mut rand)
             }
         }
         return
     }
+    if kind == "CopperBulbBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            var next = state
+            if not f.get_bool(state, "powered") {
+                next = try f.with_bool(next, "lit", not f.get_bool(state, "lit"))
+            }
+            next = try f.with_bool(next, "powered", powered)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 3, 512)
+        }
+        return
+    }
+    if kind == "NoteBlock" or kind == "BellBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            let next = try f.with_bool(state, "powered", powered)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 3, 512)
+        }
+        return
+    }
+    if kind == "ShelfBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            var next = try f.with_bool(state, "powered", powered)
+            if not powered {
+                next = try f.with_name(next, "side_chain", String("unconnected"))
+            }
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 3, 512)
+        }
+        return
+    }
+    if kind == "RedstoneLampBlock" {
+        let lit = f.get_bool(state, "lit")
+        if lit != try has_neighbour_signal(f, r, x, y, z, true) {
+            if not lit {
+                let next = try f.with_bool(state, "lit", true)
+                _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+            }
+        }
+        return
+    }
+    if kind == "HopperBlock" {
+        let enabled = not try has_neighbour_signal(f, r, x, y, z, true)
+        if enabled != f.get_bool(state, "enabled") {
+            let next = try f.with_bool(state, "enabled", enabled)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        }
+        return
+    }
+    if kind == "DispenserBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true) or try has_neighbour_signal(f, r, x, y + 1, z, true)
+        let triggered = f.get_bool(state, "triggered")
+        if powered and not triggered {
+            let next = try f.with_bool(state, "triggered", true)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        } else if not powered and triggered {
+            let next = try f.with_bool(state, "triggered", false)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        }
+        return
+    }
+    if kind == "CrafterBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        let triggered = f.get_bool(state, "triggered")
+        if powered and not triggered {
+            let next = try f.with_bool(state, "triggered", true)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        } else if not powered and triggered {
+            let next = try f.with_bool(try f.with_bool(state, "triggered", false), "crafting", false)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        }
+        return
+    }
+    if kind == "AbstractSkullBlock" {
+        let powered = try has_neighbour_signal(f, r, x, y, z, true)
+        if powered != f.get_bool(state, "powered") {
+            let next = try f.with_bool(state, "powered", powered)
+            _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, 512)
+        }
+        return
+    }
     if kind == "RedstoneWireBlock" {
         if try can_survive(e, r, state, x, y, z) {
-            try live_wire_power(f, mut r, mut rand, state, x, y, z, mut added, 512)
+            try live_wire_power(e, mut r, mut rand, mut u, state, x, y, z, 512)
         } else {
             if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, legacy, 3, 512)
+                try live_after_set(e, mut r, mut rand, mut u, x, y, z, state, legacy, 3, 512)
             }
         }
         return
@@ -1990,9 +2135,9 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
         }
         if not try can_survive(e, r, state, x, y, z) {
             if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, legacy, 3, 512)
+                try live_after_set(e, mut r, mut rand, mut u, x, y, z, state, legacy, 3, 512)
                 for d in 0..6 {
-                    live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
+                    try u.push_multi(e, mut r, mut rand, x + step_x(d), y + step_y(d), z + step_z(d), block, -1)
                 }
             }
         }
@@ -2005,10 +2150,239 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, s
         }
         if try rail_should_be_removed(f, r, state, x, y, z) {
             if let legacy = try r.cascade_destroy(f, x, y, z, mut rand) {
-                try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, legacy, 3, 512)
+                try live_after_set(e, mut r, mut rand, mut u, x, y, z, state, legacy, 3, 512)
             }
+            return
+        }
+        if f.class_name(block) == "PoweredRailBlock" {
+            try live_powered_rail_update(e, mut r, mut rand, mut u, state, x, y, z)
         }
         return
+    }
+}
+
+fn live_rail_is_slope(f: Facts, state: u32) -> bool {
+    let shape = f.get_name(state, "shape") ?? String()
+    return shape == "ascending_east" or shape == "ascending_west" or shape == "ascending_north" or shape == "ascending_south"
+}
+
+fn live_powered_rail_update<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let was = f.get_bool(state, "powered")
+    let now = try has_neighbour_signal(f, r, x, y, z, true) or try live_find_powered_rail_signal(f, r, state, x, y, z, true, 0) or try live_find_powered_rail_signal(f, r, state, x, y, z, false, 0)
+    if now == was {
+        return
+    }
+    let next = try f.with_bool(state, "powered", now)
+    _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 3, 512)
+    let block = f.block(state)
+    try u.push_multi(e, mut r, mut rand, x, y - 1, z, block, -1)
+    if live_rail_is_slope(f, state) {
+        try u.push_multi(e, mut r, mut rand, x, y + 1, z, block, -1)
+    }
+}
+
+fn live_find_powered_rail_signal(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i32, forward: bool, depth: i32) -> bool ! Thrown {
+    if depth >= 8 {
+        return false
+    }
+    var nx = x
+    var ny = y
+    var nz = z
+    var flat = true
+    let shape = f.get_name(state, "shape") ?? String("north_south")
+    var dir = shape.copy()
+    if shape == "north_south" {
+        nz += if forward { 1 } else { -1 }
+    } else if shape == "east_west" {
+        nx += if forward { -1 } else { 1 }
+    } else if shape == "ascending_east" {
+        if forward {
+            nx -= 1
+        } else {
+            nx += 1
+            ny += 1
+            flat = false
+        }
+        dir = String("east_west")
+    } else if shape == "ascending_west" {
+        if forward {
+            nx -= 1
+            ny += 1
+            flat = false
+        } else {
+            nx += 1
+        }
+        dir = String("east_west")
+    } else if shape == "ascending_north" {
+        if forward {
+            nz += 1
+        } else {
+            nz -= 1
+            ny += 1
+            flat = false
+        }
+        dir = String("north_south")
+    } else if shape == "ascending_south" {
+        if forward {
+            nz += 1
+            ny += 1
+            flat = false
+        } else {
+            nz -= 1
+        }
+        dir = String("north_south")
+    }
+    let block = f.block(state)
+    if try live_same_rail_with_power(f, r, block, nx, ny, nz, forward, depth, dir.copy()) {
+        return true
+    }
+    return flat and try live_same_rail_with_power(f, r, block, nx, ny - 1, nz, forward, depth, dir)
+}
+
+fn live_same_rail_with_power(f: Facts, r: Region, block: u32, x: i32, y: i32, z: i32, forward: bool, depth: i32, dir: String) -> bool ! Thrown {
+    let s = try r.state(f, x, y, z)
+    if f.block(s) != block {
+        return false
+    }
+    let other = f.get_name(s, "shape") ?? String("north_south")
+    if dir == "east_west" and (other == "north_south" or other == "ascending_north" or other == "ascending_south") {
+        return false
+    }
+    if dir == "north_south" and (other == "east_west" or other == "ascending_east" or other == "ascending_west") {
+        return false
+    }
+    if not f.get_bool(s, "powered") {
+        return false
+    }
+    if try has_neighbour_signal(f, r, x, y, z, true) {
+        return true
+    }
+    return try live_find_powered_rail_signal(f, r, s, x, y, z, forward, depth + 1)
+}
+
+const LIVE_SHELF_UNCONNECTED: i32 = 0
+const LIVE_SHELF_RIGHT: i32 = 1
+const LIVE_SHELF_CENTER: i32 = 2
+const LIVE_SHELF_LEFT: i32 = 3
+
+fn live_shelf_part_name(p: i32) -> String {
+    let names: List<str> = ["unconnected", "right", "center", "left"]
+    return String(names[usize.wrap(p)])
+}
+
+fn live_shelf_part_of(f: Facts, state: u32) -> i32 {
+    let name = f.get_name(state, "side_chain") ?? String("unconnected")
+    for p in 0..4 {
+        if name == live_shelf_part_name(p) {
+            return p
+        }
+    }
+    return LIVE_SHELF_UNCONNECTED
+}
+
+fn live_shelf_connected_to_right(p: i32) -> i32 {
+    return if p == LIVE_SHELF_UNCONNECTED or p == LIVE_SHELF_LEFT { LIVE_SHELF_LEFT } else { LIVE_SHELF_CENTER }
+}
+
+fn live_shelf_connected_to_left(p: i32) -> i32 {
+    return if p == LIVE_SHELF_UNCONNECTED or p == LIVE_SHELF_RIGHT { LIVE_SHELF_RIGHT } else { LIVE_SHELF_CENTER }
+}
+
+fn live_shelf_disconnected_from_right(p: i32) -> i32 {
+    return if p == LIVE_SHELF_UNCONNECTED or p == LIVE_SHELF_LEFT { LIVE_SHELF_UNCONNECTED } else { LIVE_SHELF_RIGHT }
+}
+
+fn live_shelf_disconnected_from_left(p: i32) -> i32 {
+    return if p == LIVE_SHELF_UNCONNECTED or p == LIVE_SHELF_RIGHT { LIVE_SHELF_UNCONNECTED } else { LIVE_SHELF_LEFT }
+}
+
+fn live_shelf_connectable(f: Facts, state: u32) -> bool {
+    return f.in_set(state, f.tag("minecraft:wooden_shelves")) and f.has(state, "powered") and f.get_bool(state, "powered")
+}
+
+fn live_shelf_beside(f: Facts, r: Region, facing: i32, x: i32, y: i32, z: i32, i: i32, left: bool) -> (i32, i32, i32, i32) ! Thrown {
+    let d = if left { clockwise(facing) } else { opposite(clockwise(facing)) }
+    let nx = x + step_x(d) * i
+    let nz = z + step_z(d) * i
+    let s = try r.state(f, nx, y, nz)
+    var part = -1
+    if live_shelf_connectable(f, s) and try facing_of(f, s) == facing {
+        part = live_shelf_part_of(f, s)
+    }
+    return (nx, y, nz, part)
+}
+
+fn live_shelf_chain_length(f: Facts, r: Region, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    let s = try r.state(f, x, y, z)
+    if not live_shelf_connectable(f, s) {
+        return 0
+    }
+    let facing = try facing_of(f, s)
+    var count = 1
+    let sides: List<bool> = [true, false]
+    for left in sides {
+        let towards = if left { LIVE_SHELF_LEFT } else { LIVE_SHELF_RIGHT }
+        var i = 1
+        while i < 3 {
+            let (_, _, _, part) = try live_shelf_beside(f, r, facing, x, y, z, i, left)
+            if part >= 0 and (part == LIVE_SHELF_CENTER or part == towards) {
+                count += 1
+            }
+            if part < 0 or part != LIVE_SHELF_CENTER {
+                break
+            }
+            i += 1
+        }
+    }
+    return count
+}
+
+fn live_shelf_set_part<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, x: i32, y: i32, z: i32, p: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let s = try r.state(f, x, y, z)
+    if live_shelf_part_of(f, s) != p {
+        _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, try f.with_name(s, "side_chain", live_shelf_part_name(p)), 3, 512)
+    }
+}
+
+fn live_shelf_powering_up<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, old: u32) ! Thrown {
+    let Env { facts: f, .. } = e
+    if not live_shelf_connectable(f, state) {
+        return
+    }
+    if live_shelf_part_of(f, state) != LIVE_SHELF_UNCONNECTED or (live_shelf_connectable(f, old) and live_shelf_part_of(f, old) != LIVE_SHELF_UNCONNECTED) {
+        return
+    }
+    let facing = try facing_of(f, state)
+    let (lx, ly, lz, lpart) = try live_shelf_beside(f, r, facing, x, y, z, 1, true)
+    let left_count = if lpart >= 0 { try live_shelf_chain_length(f, r, lx, ly, lz) } else { 0 }
+    let (rx, ry, rz, rpart) = try live_shelf_beside(f, r, facing, x, y, z, 1, false)
+    let right_count = if rpart >= 0 { try live_shelf_chain_length(f, r, rx, ry, rz) } else { 0 }
+    var part = LIVE_SHELF_UNCONNECTED
+    var total = 1
+    if left_count > 0 and total + left_count <= 3 {
+        part = live_shelf_connected_to_left(part)
+        try live_shelf_set_part(e, mut r, mut rand, mut u, lx, ly, lz, live_shelf_connected_to_right(lpart))
+        total += left_count
+    }
+    if right_count > 0 and total + right_count <= 3 {
+        part = live_shelf_connected_to_right(part)
+        try live_shelf_set_part(e, mut r, mut rand, mut u, rx, ry, rz, live_shelf_connected_to_left(rpart))
+    }
+    try live_shelf_set_part(e, mut r, mut rand, mut u, x, y, z, part)
+}
+
+fn live_shelf_powering_down<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let facing = try facing_of(f, state)
+    let (lx, ly, lz, lpart) = try live_shelf_beside(f, r, facing, x, y, z, 1, true)
+    if lpart >= 0 {
+        try live_shelf_set_part(e, mut r, mut rand, mut u, lx, ly, lz, live_shelf_disconnected_from_right(lpart))
+    }
+    let (rx, ry, rz, rpart) = try live_shelf_beside(f, r, facing, x, y, z, 1, false)
+    if rpart >= 0 {
+        try live_shelf_set_part(e, mut r, mut rand, mut u, rx, ry, rz, live_shelf_disconnected_from_left(rpart))
     }
 }
 
@@ -2032,20 +2406,19 @@ fn rail_should_be_removed(f: Facts, r: Region, state: u32, x: i32, y: i32, z: i3
     return false
 }
 
-fn live_wire_power<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, state: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>, limit: i32) ! Thrown {
+fn live_wire_power<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, limit: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     let target = try live_wire_target(f, r, x, y, z)
     if (f.get_int(state, "power") ?? 0) == target {
         return
     }
     if try r.state(f, x, y, z) == state {
         let next = try f.with_int(state, "power", target)
-        if r.put_silent(f, x, y, z, next, 2) {
-            try live_after_set(f, mut r, mut rand, mut added, x, y, z, state, next, 2, limit)
-        }
+        _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, next, 2, limit)
     }
     let wire = f.ids.redstone_wire
     for (px, py, pz) in live_hash_set_order(x, y, z) {
-        live_push_multi(mut added, px, py, pz, wire, -1)
+        try u.push_multi(e, mut r, mut rand, px, py, pz, wire, -1)
     }
 }
 
@@ -2101,29 +2474,31 @@ fn live_hash_set_order(x: i32, y: i32, z: i32) -> List<(i32, i32, i32)> {
     return out
 }
 
-fn live_wire_neighbours_of_wires(f: Facts, r: Region, wire: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>) ! Thrown {
+fn live_wire_neighbours_of_wires<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, wire: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     for i in 0..4 {
         let d = horizontal(i)
-        try live_corner_change(f, r, wire, x + step_x(d), y, z + step_z(d), mut added)
+        try live_corner_change(e, mut r, mut rand, mut u, wire, x + step_x(d), y, z + step_z(d))
     }
     for i in 0..4 {
         let d = horizontal(i)
         let (nx, nz) = (x + step_x(d), z + step_z(d))
         let beside = try r.state(f, nx, y, nz)
         if redstone_conductor_at(f, r, beside, nx, y, nz) {
-            try live_corner_change(f, r, wire, nx, y + 1, nz, mut added)
+            try live_corner_change(e, mut r, mut rand, mut u, wire, nx, y + 1, nz)
         } else {
-            try live_corner_change(f, r, wire, nx, y - 1, nz, mut added)
+            try live_corner_change(e, mut r, mut rand, mut u, wire, nx, y - 1, nz)
         }
     }
 }
 
-fn live_corner_change(f: Facts, r: Region, wire: u32, x: i32, y: i32, z: i32, added: mut List<LiveUpdate>) ! Thrown {
+fn live_corner_change<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, wire: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
     if f.block(try r.state(f, x, y, z)) != wire {
         return
     }
-    live_push_multi(mut added, x, y, z, wire, -1)
+    try u.push_multi(e, mut r, mut rand, x, y, z, wire, -1)
     for d in 0..6 {
-        live_push_multi(mut added, x + step_x(d), y + step_y(d), z + step_z(d), wire, -1)
+        try u.push_multi(e, mut r, mut rand, x + step_x(d), y + step_y(d), z + step_z(d), wire, -1)
     }
 }

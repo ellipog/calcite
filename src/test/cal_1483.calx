@@ -1,0 +1,502 @@
+/// Unit tests for CAL-1483 (Round 38 normal-play parity fixes in `blocks-growth` #1-#2,
+/// `worldgen-spawning` #1-#2, and `redstone` #1):
+/// 1. `live_neighbour_changed` 10 synchronous state-mutating redstone receivers (`CopperBulbBlock`,
+///    `NoteBlock`, `BellBlock`, `ShelfBlock` + chain propagation & removal, `PoweredRailBlock`
+///    chain propagation up to 8 rails, `RedstoneLampBlock`, `HopperBlock`, `DispenserBlock`,
+///    `CrafterBlock`, `AbstractSkullBlock`) including `ShapeInt` draws on adjacent dry coral.
+/// 2. Bonemeal sibling `set_live_block` sites (`place_double_plant`, `patch_place_ground`,
+///    `place_block_column`) drawing `ShapeInt` on adjacent dry coral synchronously mid-feature.
+/// 3. `live_hook_calculate_state` ordering (`LiveUpdater.add_and_run`): opposing hook's
+///    `setBlockAndUpdate` + `notifyNeighbors` cascade drains synchronously before origin hook
+///    and intermediate `TripWireBlock` mutations.
+/// 4. `RedstoneWireBlock` `canConnectUp` passing `pos` (not `pos.above()`) in `wire_connections`
+///    and `wire_updated`, while keeping diagonal-down wire and signal climbing dynamic.
+module test.cal_1483
+
+import chat.language.{Language}
+import json.tree.{Json, parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import random.any.{AnyRandom}
+import random.taped.{TapedRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import rig.nbt.{load_language}
+import server.log.{Entry}
+import world.chunk.{BlockStates}
+import world.pos.{BlockPos}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, Facts, UP}
+import worldgen.features.{Catalog, Decoration, Gen, place_double_plant, place_feature}
+import worldgen.predicates.{Readers}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Placing, Region, RegionChunk}
+import worldgen.shapes.{set_live_block, update_shape}
+import worldgen.signals.{wire_connections}
+import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
+import worldgen.terrain.{Filled}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+struct Loaded {
+    zip: Data
+    registries: Registries
+    facts: Facts
+}
+
+fn load_data() -> Loaded {
+    var logs = List<Entry>()
+    let jar = vanilla_jar(String("oracle/jars/server-26.3.jar"))!
+    let resources = vanilla_only(jar)
+    let lang: Language = load_language()!
+    let registries: Registries = load_registries(resources, some(lang), mut logs) ?? panic("registries didn't load")
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let facts = Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    return Loaded { zip: Data.of_zip(vanilla_jar(String("oracle/jars/server-26.3.jar"))!), registries: registries, facts: facts }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn make_test_region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    var r = Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+    r.journal = some(List<Placing>())
+    return r
+}
+
+fn shape_ints(r: Region) -> List<i32> {
+    var out = List<i32>()
+    for step in r.journal.copy() ?? List<Placing>() {
+        if let Placing.ShapeInt(v) = step {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+// Helper: repeater at (7,10,8) facing west (pointing east into (8,10,8)) powered=true.
+// Placing oak_log at (8,10,8) with flags=19 strongly powers (8,10,8) and notifies (9,10,8).
+// Dry tube_coral_block at (10,10,8) receives updateShape when (9,10,8) changes state!
+fn check_receiver_power_on(f: Facts, env: Env, receiver: u32, prop: str, want_val: bool, seed: i64, label: str) -> u32 {
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+    let coral = named(f, "tube_coral_block")
+
+    var r = make_test_region(f)
+    _ = r.set_block(f, 7, 9, 8, stone, 2)
+    _ = r.set_block(f, 7, 10, 8, repeater, 2)
+    _ = r.set_block(f, 9, 9, 8, stone, 2)
+    _ = r.set_block(f, 9, 10, 8, receiver, 2)
+    _ = r.set_block(f, 10, 10, 8, coral, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(seed)
+    var expected = TapedRandom.new(seed)
+    let want_draw = expected.next_int_below(40)
+
+    check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "{label}: set_live_block failed")
+    let now = r.state(f, 9, 10, 8)!
+    check(f.get_bool(now, prop) == want_val, "{label}: expected {prop}={want_val}")
+    let draws = shape_ints(r)
+    check(draws.len() == 1 and draws[0] == want_draw, "{label}: expected 1 ShapeInt={want_draw}, got {draws.len()}")
+    check(rand.next_double() == expected.next_double(), "{label}: rand diverged")
+    return now
+}
+
+// Fix 1: All 10 synchronous state-mutating redstone receivers in `live_neighbour_changed`.
+fn test_fix1_ten_redstone_receivers(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let coral = named(f, "tube_coral_block")
+    let repeater = f.with_bool(f.with_name(named(f, "repeater"), String("facing"), String("west"))!, String("powered"), true)!
+
+    // 1. CopperBulbBlock: powering sets powered=true and flips lit=true.
+    let bulb_after = check_receiver_power_on(f, env, named(f, "copper_bulb"), "powered", true, 101i64, "copper_bulb")
+    check(f.get_bool(bulb_after, "lit"), "copper_bulb: lit must flip to true on rising edge")
+
+    // 2. NoteBlock: powering sets powered=true.
+    _ = check_receiver_power_on(f, env, named(f, "note_block"), "powered", true, 102i64, "note_block")
+
+    // 3. BellBlock: powering sets powered=true.
+    _ = check_receiver_power_on(f, env, named(f, "bell"), "powered", true, 103i64, "bell")
+
+    // 4. RedstoneLampBlock: powering turns lit=true synchronously; unpowering schedules 4t (no sync change).
+    _ = check_receiver_power_on(f, env, named(f, "redstone_lamp"), "lit", true, 104i64, "redstone_lamp_on")
+    {
+        let lit_lamp = f.with_bool(named(f, "redstone_lamp"), String("lit"), true)!
+        var r = make_test_region(f)
+        _ = r.set_block(f, 8, 10, 8, named(f, "redstone_block"), 2)
+        _ = r.set_block(f, 9, 10, 8, lit_lamp, 2)
+        _ = r.set_block(f, 10, 10, 8, coral, 2)
+        r.journal = some(List<Placing>())
+        var rand = TapedRandom.new(105i64)
+        var exp = TapedRandom.new(105i64)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "lamp_off: set_live_block")
+        check(f.get_bool(r.state(f, 9, 10, 8)!, "lit"), "redstone_lamp must stay lit synchronously on falling edge")
+        check(shape_ints(r).is_empty() and rand.next_double() == exp.next_double(), "redstone_lamp falling edge must draw 0 ShapeInts")
+    }
+
+    // 5. HopperBlock: powering disables hopper (enabled=false).
+    _ = check_receiver_power_on(f, env, named(f, "hopper"), "enabled", false, 106i64, "hopper")
+
+    // 6. DispenserBlock (and DropperBlock): direct power and quasi-power (pos.above()).
+    _ = check_receiver_power_on(f, env, named(f, "dispenser"), "triggered", true, 107i64, "dispenser")
+    _ = check_receiver_power_on(f, env, named(f, "dropper"), "triggered", true, 108i64, "dropper")
+    {
+        // Quasi-connectivity: repeater powers log at (8,11,8), beside (9,11,8) above dispenser at (9,10,8),
+        // while log is placed at (8,10,8) only? Put redstone_block at (9,12,8) -> wait, place log at (8,10,8)
+        // when (9,11,8) is already powered by redstone_block at (9,12,8)!
+        var r = make_test_region(f)
+        _ = r.set_block(f, 9, 10, 8, named(f, "dispenser"), 2)
+        _ = r.set_block(f, 9, 12, 8, named(f, "redstone_block"), 2)
+        _ = r.set_block(f, 10, 10, 8, coral, 2)
+        r.journal = some(List<Placing>())
+        var rand = TapedRandom.new(109i64)
+        var exp = TapedRandom.new(109i64)
+        let want = exp.next_int_below(40)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "dispenser qc set_live_block")
+        check(f.get_bool(r.state(f, 9, 10, 8)!, "triggered"), "dispenser must trigger via quasi-connectivity")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "dispenser qc must draw 1 ShapeInt")
+    }
+
+    // 7. CrafterBlock: rising edge sets triggered=true; falling edge clears triggered & crafting.
+    _ = check_receiver_power_on(f, env, named(f, "crafter"), "triggered", true, 110i64, "crafter_on")
+    {
+        let active_crafter = f.with_bool(f.with_bool(named(f, "crafter"), String("triggered"), true)!, String("crafting"), true)!
+        var r = make_test_region(f)
+        _ = r.set_block(f, 8, 10, 8, named(f, "redstone_block"), 2)
+        _ = r.set_block(f, 9, 10, 8, active_crafter, 2)
+        _ = r.set_block(f, 10, 10, 8, coral, 2)
+        r.journal = some(List<Placing>())
+        var rand = TapedRandom.new(111i64)
+        var exp = TapedRandom.new(111i64)
+        let want = exp.next_int_below(40)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "crafter_off set_live_block")
+        let now = r.state(f, 9, 10, 8)!
+        check(not f.get_bool(now, "triggered") and not f.get_bool(now, "crafting"), "crafter falling edge must clear triggered & crafting")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "crafter falling edge must draw 1 ShapeInt")
+    }
+
+    // 8. AbstractSkullBlock: powering sets powered=true.
+    _ = check_receiver_power_on(f, env, named(f, "skeleton_skull"), "powered", true, 112i64, "skeleton_skull")
+
+    // 9. ShelfBlock: powering up joins adjacent powered shelf in chain and triggers coral beside BOTH shelves.
+    {
+        // Both shelves face north: clockwise(north)=east (+x is left), opposite(east)=west (-x is right).
+        // Already-powered shelf at (10,10,8) (left of (9,10,8)), dry coral at (11,10,8) beside it,
+        // and dry coral at (9,10,9) beside (9,10,8).
+        let shelf_unpowered = f.with_name(named(f, "oak_shelf"), String("facing"), String("north"))!
+        let shelf_powered = f.with_bool(shelf_unpowered, String("powered"), true)!
+        var r = make_test_region(f)
+        _ = r.set_block(f, 7, 9, 8, stone, 2)
+        _ = r.set_block(f, 7, 10, 8, repeater, 2)
+        _ = r.set_block(f, 9, 10, 8, shelf_unpowered, 2)
+        _ = r.set_block(f, 10, 10, 8, shelf_powered, 2)
+        _ = r.set_block(f, 10, 9, 8, named(f, "redstone_block"), 2)
+        _ = r.set_block(f, 11, 10, 8, coral, 2)
+        _ = r.set_block(f, 9, 10, 9, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(113i64)
+        var exp = TapedRandom.new(113i64)
+        let d0 = exp.next_int_below(40)
+        let d1 = exp.next_int_below(40)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "shelf power up set_live_block")
+        let s_self = r.state(f, 9, 10, 8)!
+        let s_left = r.state(f, 10, 10, 8)!
+        check(f.get_bool(s_self, "powered") and (f.get_name(s_self, "side_chain") ?? String()) == "right", "newly powered shelf must join as right end")
+        check((f.get_name(s_left, "side_chain") ?? String()) == "left", "left shelf must join as left end")
+        let draws = shape_ints(r)
+        check(draws.len() == 2 and draws[0] == d0 and draws[1] == d1, "shelf chain must draw 2 ShapeInts (1 per shelf, no double notify on self); got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "shelf power up rand diverged")
+
+        // Now remove (9,10,8) with flags=19 -> ShelfBlock.affectNeighborsAfterRemoval disconnects (10,10,8)!
+        r.journal = some(List<Placing>())
+        var rand2 = TapedRandom.new(114i64)
+        var exp2 = TapedRandom.new(114i64)
+        let d2 = exp2.next_int_below(40)
+        check(set_live_block(env, mut r, mut rand2, 9, 10, 8, log, 19)!, "shelf remove set_live_block")
+        check((f.get_name(r.state(f, 10, 10, 8)!, "side_chain") ?? String()) == "unconnected", "removing shelf must disconnect neighbor shelf")
+        let draws2 = shape_ints(r)
+        check(draws2.len() == 1 and draws2[0] == d2, "shelf removal disconnect must draw 1 ShapeInt on neighbor coral; got {draws2.len()}")
+    }
+
+    // 10. PoweredRailBlock: chain propagation across 9 rails (1 powered + 8 chained), stopping at 10th,
+    // and drawing ShapeInt on dry coral beside the far end of the rail chain.
+    {
+        let prail = f.with_name(named(f, "powered_rail"), String("shape"), String("east_west"))!
+        var r = make_test_region(f)
+        _ = r.set_block(f, 7, 9, 8, stone, 2)
+        _ = r.set_block(f, 7, 10, 8, repeater, 2)
+        for rx in 9..19 {
+            _ = r.set_block(f, rx, 9, 8, stone, 2)
+            _ = r.set_block(f, rx, 10, 8, prail, 2)
+        }
+        // Put dry coral at (17, 10, 9) beside rail #8 (x=17, 8 steps from x=9) and at (18, 10, 9) beside rail #9 (x=18).
+        _ = r.set_block(f, 17, 10, 9, coral, 2)
+        _ = r.set_block(f, 18, 10, 9, coral, 2)
+        r.journal = some(List<Placing>())
+
+        var rand = TapedRandom.new(115i64)
+        var exp = TapedRandom.new(115i64)
+        let want = exp.next_int_below(40)
+        check(set_live_block(env, mut r, mut rand, 8, 10, 8, log, 19)!, "powered_rail set_live_block")
+        for rx in 9..18 {
+            check(f.get_bool(r.state(f, rx, 10, 8)!, "powered"), "powered_rail at x={rx} must be powered")
+        }
+        check(not f.get_bool(r.state(f, 18, 10, 8)!, "powered"), "powered_rail at x=18 (depth 9) must remain unpowered")
+        let draws = shape_ints(r)
+        check(draws.len() == 1 and draws[0] == want, "powered_rail chain must draw 1 ShapeInt at x=17 coral; got {draws.len()}")
+        check(rand.next_double() == exp.next_double(), "powered_rail rand diverged")
+    }
+
+    println("ok fix1_ten_redstone_receivers")
+}
+
+// Fix 2: Bonemeal sibling `set_live_block` sites (`place_double_plant`, `patch_place_ground`,
+// and `place_block_column`).
+fn test_fix2_bonemeal_set_live_block(d: Loaded) {
+    let f = d.facts.copy()
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let grass = named(f, "grass_block")
+    let stone = named(f, "stone")
+    let tall_grass = named(f, "tall_grass")
+    let coral = named(f, "tube_coral_block")
+
+    // 2a: `place_double_plant` draws ShapeInt on dry coral beside both lower and upper halves.
+    var r = make_test_region(f)
+    _ = r.set_block(f, 8, 9, 8, grass, 2)
+    _ = r.set_block(f, 9, 10, 8, coral, 2)
+    _ = r.set_block(f, 9, 11, 8, coral, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(201i64)
+    var exp = TapedRandom.new(201i64)
+    let d0 = exp.next_int_below(40)
+    let d1 = exp.next_int_below(40)
+
+    place_double_plant(env, mut r, mut rand, tall_grass, 8, 10, 8, 2)!
+    let draws = shape_ints(r)
+    check(draws.len() == 2 and draws[0] == d0 and draws[1] == d1, "place_double_plant must draw 2 ShapeInts for lower & upper coral; got {draws.len()}")
+    check(rand.next_double() == exp.next_double(), "place_double_plant rand diverged")
+
+    // Build a minimal Gen catalog for `moss_patch_bonemeal` and `block_column`.
+    let bi = d.registries.find_builtin(String("block"))!
+    let fi = d.registries.find_builtin(String("fluid"))!
+    let bmi = d.registries.find(String("worldgen/biome"))!
+    let rd = Readers { blocks: d.registries.builtin[bi].copy(), fluids: d.registries.builtin[fi].copy(), biomes: d.registries.synced[bmi].copy() }
+    var catalog = Catalog.new()
+    let moss_fi = catalog.read_feature(d.zip, f, rd, Json.Str(String("minecraft:moss_patch_bonemeal")))!
+    let col_json = parse(String("\{\"type\":\"minecraft:block_column\",\"allowed_placement\":\{\"type\":\"minecraft:matching_block_tag\",\"tag\":\"minecraft:air\"\},\"direction\":\"up\",\"layers\":[\{\"height\":1,\"provider\":\{\"id\":\"minecraft:twisting_vines_plant\"\}\},\{\"height\":1,\"provider\":\{\"type\":\"minecraft:randomized_int\",\"property\":\"age\",\"source\":\{\"id\":\"minecraft:twisting_vines\",\"properties\":\{\"age\":\"0\"\}\},\"values\":\{\"type\":\"minecraft:uniform\",\"max_inclusive\":25,\"min_inclusive\":17\}\}\}],\"prioritize_tip\":true\}"))!
+    let col_fi = catalog.read_feature(d.zip, f, rd, col_json)!
+    let temps = Temperatures.read(d.zip, d.registries.synced[bmi].copy(), List<i32>())!
+    let gen = Gen.new(env.copy(), catalog, Decoration.empty(), temps)
+
+    // 2b: `patch_place_ground` (`moss_patch_bonemeal`): converting stone at (8,9,8) beside dry coral
+    // at (9,9,8) must draw ShapeInt synchronously mid-feature via `set_live_block`.
+    var r2 = make_test_region(f)
+    _ = r2.set_block(f, 8, 9, 8, stone, 2)
+    _ = r2.set_block(f, 9, 9, 8, coral, 2)
+    r2.journal = some(List<Placing>())
+    var rand2 = TapedRandom.new(202i64)
+    check(place_feature(gen, mut r2, mut rand2, moss_fi, 8, 10, 8)!, "moss_patch_bonemeal must place")
+    check(f.block(r2.state(f, 8, 9, 8)!) == f.named_block(String("moss_block"))!, "stone at (8,9,8) must convert to moss_block")
+    check(not shape_ints(r2).is_empty(), "patch_place_ground must draw ShapeInt on adjacent dry coral mid-feature")
+
+    // 2c: `place_block_column` (twisting vines column): placing `twisting_vines_plant` at (8,10,8)
+    // beside dry coral at (9,10,8) must draw ShapeInt BEFORE the tip's `RandomizedIntStateProvider`
+    // draws UniformInt(17, 25) for `age`!
+    var r3 = make_test_region(f)
+    _ = r3.set_block(f, 8, 9, 8, stone, 2)
+    _ = r3.set_block(f, 9, 10, 8, coral, 2)
+    r3.journal = some(List<Placing>())
+    var rand3 = TapedRandom.new(203i64)
+    var exp3 = TapedRandom.new(203i64)
+    let want_coral = exp3.next_int_below(40)
+    let want_age = 17 + exp3.next_int_below(25 - 17 + 1)
+    check(place_feature(gen, mut r3, mut rand3, col_fi, 8, 10, 8)!, "block_column must place")
+    let draws3 = shape_ints(r3)
+    check(draws3.len() == 1 and draws3[0] == want_coral, "place_block_column must draw ShapeInt={want_coral} before tip age; got {draws3.len()}")
+    check((f.get_int(r3.state(f, 8, 11, 8)!, "age") ?? -1) == want_age, "tip age must draw AFTER coral ShapeInt")
+    check(rand3.next_double() == exp3.next_double(), "place_block_column rand diverged")
+
+    println("ok fix2_bonemeal_set_live_block")
+}
+
+// Fix 3: `live_hook_calculate_state` drains opposite-hook cascade before mutating origin hook & wires.
+fn test_fix3_hook_calculate_state_ordering(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let log = named(f, "oak_log")
+    let tnt = named(f, "tnt")
+    let hook_e = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("east"))!, String("attached"), true)!, String("powered"), false)!
+    let hook_w = f.with_bool(f.with_bool(f.with_name(named(f, "tripwire_hook"), String("facing"), String("west"))!, String("attached"), true)!, String("powered"), false)!
+    let tripwire = f.with_bool(f.with_bool(named(f, "tripwire"), String("attached"), true)!, String("powered"), false)!
+    let wire_ew = f.with_name(f.with_name(named(f, "redstone_wire"), String("east"), String("side"))!, String("west"), String("side"))!
+    let door_low = f.with_name(named(f, "oak_door"), String("half"), String("lower"))!
+    let door_up = f.with_name(named(f, "oak_door"), String("half"), String("upper"))!
+
+    // Layout (all y=10, stone floor at y=9):
+    // TripWireBlock at (9,10,8) replaced by oak_log (flags=19):
+    // TripWireBlock.affectNeighborsAfterRemoval checks SOUTH then WEST:
+    //   WEST finds Hook A at (8,10,8) facing EAST -> receiver = 2 -> Hook B at (10,10,8) facing WEST.
+    // Hook B at (10,10,8) sits on stone at (11,10,8) with TNT at (12,10,8) and a wire line looping
+    // from (10,10,9) -> (9,10,9) -> (8,10,9) (adjacent to Hook A at (8,10,8)) -> oak_door at (7,10,9)!
+    // And Hook A at (8,10,8) sits on stone at (7,10,8) with a second oak_door at (6,10,8).
+    // In Vanilla:
+    //   Hook B's setBlockAndUpdate + notifyNeighbors drains COMPLETELY while Hook A is still powered=false!
+    //   1. Hook B turns powered=true -> notifies (10,10,9) wire (power=15) -> (9,10,9) (power=14) -> (8,10,9) (power=13)
+    //      -> opens door at (7,10,9) [ToggleFloat #1] AND Hook B notifies (11,10,8) -> primes TNT at (12,10,8) [PrimeTnt #1].
+    //   2. ONLY AFTER Hook B's cascade finishes does Hook A turn powered=true -> notifies (7,10,8) -> opens door at (6,10,8) [ToggleFloat #2]!
+    // Notice ALSO the ordering of the wire's power at (8,10,9) when Hook B's cascade reaches it:
+    //   Because Hook A is STILL powered=false during Hook B's cascade, wire (8,10,9) gets power=13 (NOT 15 from Hook A!),
+    //   and TNT at (12,10,8) primes BEFORE door at (6,10,8) opens!
+    // Even sharper: put a TNT directly at (10,10,9) (south of Hook B) AND a door at (7,10,9) (south of stone (7,10,8) behind Hook A).
+    // Hook B primes TNT at (10,10,9) BEFORE Hook A opens door at (7,10,9)!
+    // With the old buggy code (mutating Hook A before draining Hook B), Hook B's neighbor update reached a wire touching Hook A
+    // and fired Hook A's door BEFORE Hook B's TNT!
+    var r = make_test_region(f)
+    for x in 5..14 {
+        for z in 7..11 {
+            _ = r.set_block(f, x, 9, z, stone, 2)
+        }
+    }
+    _ = r.set_block(f, 7, 10, 8, stone, 2)
+    _ = r.set_block(f, 8, 10, 8, hook_e, 2)
+    _ = r.set_block(f, 9, 10, 8, tripwire, 2)
+    _ = r.set_block(f, 10, 10, 8, hook_w, 2)
+    _ = r.set_block(f, 11, 10, 8, stone, 2)
+    // Wire chain from Hook B (10,10,8) south to (10,10,9), west to (9,10,9), (8,10,9) (touching Hook A!),
+    // and TNT at (11,10,9) powered by Hook B's back block (11,10,8).
+    // And oak_door at (7,10,9) beside Hook A's back block (7,10,8) AND beside (8,10,9)? No: put door at (8,10,7) (north of Hook A)!
+    // Put a second door at (8,10,10) powered by wire (8,10,9) — wait: let's inspect exact journal order:
+    //   - Hook B back block (11,10,8) -> TNT at (12,10,8) (in Hook B's notifyNeighbors(pos.relative(east))).
+    //   - Wire from Hook B: (10,10,9) -> (9,10,9) -> (8,10,9) (touches Hook A at (8,10,8)!) -> door at (8,10,10).
+    //   - Hook A directly -> door at (8,10,7).
+    // Wait: during Hook B's setBlockAndUpdate(10,10,8):
+    //   Multi(10,10,8) visits WEST(9), EAST(11), DOWN, UP, NORTH(7), SOUTH(9 -> wire (10,10,9)!):
+    //   Wire (10,10,9) propagates to (9,10,9) -> (8,10,9)!
+    //   At (8,10,9), if Hook A were already powered=true, (8,10,9) would draw power=15 (instead of 13), AND
+    //   wire (8,10,9)'s updateNeighborsAt(8,10,8) would notify Hook A's neighbor (8,10,7) opening door (8,10,7)
+    //   BEFORE Hook B's notifyNeighbors(11,10,8) primes TNT at (12,10,8)!!
+    //   With our fix, Hook A is STILL powered=false when wire (8,10,9) runs, so door (8,10,7) stays closed until
+    //   AFTER Hook B's TNT at (12,10,8) primes!
+    _ = r.set_block(f, 10, 10, 9, wire_ew, 2)
+    _ = r.set_block(f, 9, 10, 9, wire_ew, 2)
+    _ = r.set_block(f, 8, 10, 9, wire_ew, 2)
+    _ = r.set_block(f, 12, 10, 8, tnt, 2)
+    _ = r.set_block(f, 8, 10, 7, door_low, 2)
+    _ = r.set_block(f, 8, 11, 7, door_up, 2)
+    r.journal = some(List<Placing>())
+
+    var rand = TapedRandom.new(301i64)
+    var exp = TapedRandom.new(301i64)
+    let want_tnt = exp.next_double()
+    let want_door = exp.next_float()
+
+    check(set_live_block(env, mut r, mut rand, 9, 10, 8, log, 19)!, "tripwire replace failed")
+    check(f.is_air(r.state(f, 12, 10, 8)!), "Hook B TNT at (12,10,8) must prime")
+    check(f.get_bool(r.state(f, 8, 10, 7)!, "open"), "Hook A door at (8,10,7) must open")
+
+    // Verify journal order: PrimeTnt MUST precede ToggleFloat!
+    var events = List<String>()
+    var got_tnt: f64? = none
+    var got_door: f32? = none
+    for step in r.journal.copy() ?? List<Placing>() {
+        match step {
+            Placing.PrimeTnt(_, _, _, turn) => {
+                events.push(String("tnt"))
+                got_tnt = some(turn)
+            },
+            Placing.ToggleFloat(v) => {
+                events.push(String("door"))
+                got_door = some(v)
+            },
+            _ => {},
+        }
+    }
+    check(events.len() == 2 and events[0] == "tnt" and events[1] == "door", "Hook B TNT must fire BEFORE Hook A door; got {events}")
+    check(got_tnt == some(want_tnt), "TNT turn RNG must draw first")
+    check(got_door == some(want_door), "Door toggle float RNG must draw second")
+    check(rand.next_double() == exp.next_double(), "rand diverged after hook ordering")
+    println("ok fix3_hook_calculate_state_ordering")
+}
+
+// Fix 4: `RedstoneWireBlock` `canConnectUp` passes `pos` (not `pos.above()`).
+fn test_fix4_wire_can_connect_up(f: Facts) {
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+    let stone = named(f, "stone")
+    let shulker = named(f, "shulker_box")
+    let wire_dot = named(f, "redstone_wire")
+    let wire_cross = f.with_name(f.with_name(f.with_name(f.with_name(wire_dot, String("north"), String("side"))!, String("south"), String("side"))!, String("east"), String("side"))!, String("west"), String("side"))!
+
+    // Wire at (8,10,8) beneath an OPEN shulker_box at (8,11,8), beside stone (9,10,8) with wire on top (9,11,8).
+    var r = make_test_region(f)
+    _ = r.set_block(f, 8, 9, 8, stone, 2)
+    _ = r.set_block(f, 8, 10, 8, wire_dot, 2)
+    _ = r.set_block(f, 8, 11, 8, shulker, 2)
+    _ = r.set_block(f, 9, 10, 8, stone, 2)
+    _ = r.set_block(f, 9, 11, 8, wire_cross, 2)
+    r.shulker_lids.insert(BlockPos { x: 8, y: 11, z: 8 }.pack(), (true, 1.0f32))
+
+    // 4a: `wire_connections` on dot wire must stay a dot (east=none), NOT connect up!
+    let c_dot = wire_connections(f, r, wire_dot, 8, 10, 8)!
+    check((f.get_name(c_dot, "east") ?? String()) == "none", "dot wire under open shulker must keep east=none")
+    check((f.get_name(c_dot, "north") ?? String()) == "none", "dot wire under open shulker must stay dot")
+
+    // 4b: `wire_connections` on cross wire must keep east=side (NOT up) and stay a cross!
+    let c_cross = wire_connections(f, r, wire_cross, 8, 10, 8)!
+    check((f.get_name(c_cross, "east") ?? String()) == "side", "cross wire under open shulker must keep east=side, not up")
+    check((f.get_name(c_cross, "north") ?? String()) == "side", "cross wire under open shulker must keep north=side")
+
+    // 4c: `update_shape` (`wire_updated`) on horizontal EAST and vertical UP must also keep canConnectUp=false.
+    let u_east = update_shape(env, mut r, wire_cross, 8, 10, 8, EAST, stone)!
+    check((f.get_name(u_east, "east") ?? String()) == "side", "wire_updated(EAST) under open shulker must keep east=side, not up")
+    let u_up = update_shape(env, mut r, wire_cross, 8, 10, 8, UP, shulker)!
+    check((f.get_name(u_up, "east") ?? String()) == "side", "wire_updated(UP) under open shulker must keep east=side, not up")
+    let u_dot_east = update_shape(env, mut r, wire_dot, 8, 10, 8, EAST, stone)!
+    check((f.get_name(u_dot_east, "east") ?? String()) == "none", "wire_updated(EAST) on dot wire under open shulker must keep east=none")
+
+    // 4d: Removing the shulker box (air at (8,11,8)) allows east=up normally.
+    _ = r.set_block(f, 8, 11, 8, f.ids.air_state, 2)
+    r.shulker_lids.clear()
+    let c_air = wire_connections(f, r, wire_cross, 8, 10, 8)!
+    check((f.get_name(c_air, "east") ?? String()) == "up", "wire under air must connect east=up")
+
+    println("ok fix4_wire_can_connect_up")
+}
+
+pub fn main() {
+    let d = load_data()
+    test_fix1_ten_redstone_receivers(d.facts)
+    test_fix2_bonemeal_set_live_block(d)
+    test_fix3_hook_calculate_state_ordering(d.facts)
+    test_fix4_wire_can_connect_up(d.facts)
+    println("ok")
+}
