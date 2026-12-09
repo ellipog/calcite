@@ -58,6 +58,7 @@ import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.repository.{Setup, discover, fingerprint, pack_list, selected_found}
 import pack.vanilla.{data_path, vanilla_data, vanilla_language}
+import protocol.common.{ServerLink}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
 import registry.load.{load_registries}
@@ -66,24 +67,26 @@ import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
-import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
-import server.lifecycle.{world_lifecycle}
+import server.boot.{Boot, BootHead, cache_key, cache_path, head_cache_path, load_boot, load_boot_head, save_boot, save_boot_head}
+import server.lifecycle.{has_foreign_entries, world_lifecycle, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
+import server.log_file.{RawFileEntry}
 import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
 import server.rpc.{notification}
-import server.network.{LoginSettings, Network, StatusInfo}
+import server.network.{BootHydration, DeferredOpen, LoginSettings, Network, StatusInfo}
 import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
-import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
+import server.play.{World, WorldHydration, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.properties.{ServerProperties, load, new_secret, parse_connection_ids, settled}
 import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
+import server.quarantine.{QUARANTINE_FILE}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, program_path, receive}
@@ -99,7 +102,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os}
-import std.fs.{absolute, append, is_file, make_dir_all, read, write}
+import std.fs.{absolute, append, is_dir, is_file, make_dir_all, read, write}
 import std.net.{Net, Event, NetError, Udp, Waker}
 import std.term.{cooked, raw}
 import std.process.{exit, processors}
@@ -111,16 +114,17 @@ import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
-import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, recover, rescue_folder}
-import storage.saved.{SavedFiles, dimension_folder, parse_failed}
+import storage.progress.{Kind as ProgressKind, ProgressFiles}
+import storage.rescue.{JournalSetup, Recovery, has_journals, recover, rescue_folder}
+import storage.saved.{SavedFiles, dimension_folder, dimension_folder_at, parse_failed}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
+import storage.world.{FolderLockResult, FolderWalkResult, WorldFolder, exception as fs_exception, file_date, join, level_path, lock_world_folder, read_level, walk_world_folder}
 import storage.upgrade.{UpgradeDimension, force_upgrade}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
-import storage.world_gen.{WorldGenSettings, read_world_gen}
+import storage.world_gen.{WorldGenSettings, read_world_gen, read_world_gen_at}
 import world.border.{BorderSettings, saved_id as border_id}
+import world.chunk_reads.{ChunkReads}
 import world.game_rule_map.{GameRuleMap, game_rules_id, read_rules}
 import world.clocks.{Clocks, saved_id as clocks_id}
 import world.damage.{DamageRules}
@@ -141,6 +145,669 @@ import world.stopwatches.{Stopwatches, stopwatches_id}
 import world.raids.{RaidSeeds, Raids, raids_id}
 import world.tickets.{TicketStorage, saved_id as tickets_id}
 import world.weather.{Weather, saved_id as weather_id}
+
+struct AdvancementsMaker {
+    registries: Shared<Registries>
+    out: Sender<Shared<Advancements>>
+}
+
+impl Task for AdvancementsMaker {
+    fn run(own self) {
+        var out = self.out
+        out.send(Shared(Advancements.of_unchecked(self.registries.value)))
+    }
+}
+
+struct RecipesMaker {
+    registries: Shared<Registries>
+    out: Sender<Shared<Recipes>>
+}
+
+impl Task for RecipesMaker {
+    fn run(own self) {
+        var out = self.out
+        var unlogged = List<Entry>()
+        out.send(Shared(Recipes.of(self.registries.value, Streams.new(), mut unlogged)))
+    }
+}
+
+// Hydrates full registries, language, advancements, recipes, configuration packets, chunk formats,
+// generators, and item codecs in the background while the fast-boot path listens and becomes ready.
+struct BootHydrator {
+    boot_path: String
+    key: String
+    props: ServerProperties
+    seed: i64
+    stems: JavaHashMap<String, Tag>
+    links: List<ServerLink>
+    features: List<Identifier>
+    codes: List<CodeOfConduct>
+    pack: ResourcePack?
+    out: Sender<BootHydration>
+}
+
+impl Task for BootHydrator {
+    fn run(own self) {
+        let BootHydrator { boot_path: path, key: key, props: props, seed: seed, stems: stems, links: links, features: features, codes: codes, pack: pack, out: out_tx } = self
+        var out = out_tx
+        let boot = load_boot(path, key) else return
+        let Boot { language: language, registries: raw_regs, chat_types: _, packs: packs, selected: _, features: _, logs: _, available: _, found_packs: _, advancement_logs: _, recipe_logs: _, has_foreign: _ } = boot
+        let regs = Shared(raw_regs)
+        let adv_rx = Receiver<Shared<Advancements>>()
+        let rec_rx = Receiver<Shared<Recipes>>()
+        let adv_t = unsafe { Thread.spawn(AdvancementsMaker { registries: regs.copy(), out: adv_rx.sender() }) }
+        let rec_t = unsafe { Thread.spawn(RecipesMaker { registries: regs.copy(), out: rec_rx.sender() }) }
+        var config = Configuration.new("calcite", links, features, regs.value, packs)
+        config.codes = codes
+        config.pack = pack
+        let lang_shared = Shared(language.copy())
+        let wdata = match World.hydrate_world(props, seed, regs.copy(), stems, lang_shared) {
+            ok(w) => w,
+            err(_) => WorldHydration.empty(),
+        }
+        let codecs = Shared(ItemCodecs.new(regs.copy()))
+        var read_bufs = List<List<i64>>()
+        for _ in 0..wdata.dims.len() {
+            read_bufs.push(ChunkReads.alloc_buf())
+        }
+        var arx = adv_rx
+        var rrx = rec_rx
+        let advs = arx.wait() ?? Shared(Advancements())
+        let recs = rrx.wait() ?? Shared(Recipes())
+        adv_t.join()
+        rec_t.join()
+        out.send(BootHydration { language: language, registries: regs, advancements: advs, recipes: recs, configuration: config, world_data: wdata, item_codecs: codecs, read_bufs: read_bufs })
+    }
+}
+
+enum ListenOutcome {
+    Bound(u16)
+    Failed(NetError)
+}
+
+struct PreloadedDat {
+    data: JavaHashMap<String, Tag>?
+    lines: List<Entry>
+}
+
+fn dat_key(dim: Identifier?, id: Identifier) -> String {
+    return match dim {
+        some(d) => "{d.to_string()}|{id.to_string()}",
+        none => "|{id.to_string()}",
+    }
+}
+
+enum WorldGenOutcome {
+    Read(JavaHashMap<String, Tag>)
+    Failed(String)
+}
+
+fn load_ticket_dats(world_path: String, dims: List<Identifier>) -> (Map<String, PreloadedDat>, bool) {
+    var dats = Map<String, PreloadedDat>()
+    var clean = true
+    for d in dims {
+        let folder = join(join(world_path.copy(), "dimensions/{d.namespace}/{d.path}"), String("data"))
+        let sf = SavedFiles.at(folder)
+        var lines = List<Entry>()
+        let data = sf.load_known(tickets_id(), mut lines)
+        if not lines.is_empty() {
+            clean = false
+        }
+        dats.insert(dat_key(some(d.copy()), tickets_id()), PreloadedDat { data: data, lines: lines })
+    }
+    return (dats, clean)
+}
+
+fn load_remaining_dats(world_path: String, dims: List<Identifier>, dats: mut Map<String, PreloadedDat>) {
+    let sf_root = SavedFiles.at(join(world_path.copy(), String("data")))
+    let root_ids = [game_rules_id(), pregen_id(), sequences_id(), weather_id(), clocks_id(), trader_id(), scoreboard_id(), stopwatches_id(), boss_bars_id(), scheduled_id()]
+    for id in root_ids {
+        var lines = List<Entry>()
+        let data = sf_root.load_known(id, mut lines)
+        dats.insert(dat_key(none, id), PreloadedDat { data: data, lines: lines })
+    }
+    for d in dims {
+        let folder = join(join(world_path.copy(), "dimensions/{d.namespace}/{d.path}"), String("data"))
+        let sf = SavedFiles.at(folder.copy())
+        var blines = List<Entry>()
+        let bdata = sf.load_known(border_id(), mut blines)
+        if bdata == none and blines.is_empty() and not is_dir(folder) {
+            match make_dir_all(folder) {
+                ok => {},
+                err(_) => blines.push(Entry.error(String("Failed to create dimension data storage directory"))),
+            }
+        }
+        dats.insert(dat_key(some(d.copy()), border_id()), PreloadedDat { data: bdata, lines: blines })
+        var rlines = List<Entry>()
+        let rdata = sf.load_known(raids_id(), mut rlines)
+        dats.insert(dat_key(some(d.copy()), raids_id()), PreloadedDat { data: rdata, lines: rlines })
+        if d.path == "the_end" {
+            var flines = List<Entry>()
+            let fdata = sf.load_known(fight_id(), mut flines)
+            dats.insert(dat_key(some(d.copy()), fight_id()), PreloadedDat { data: fdata, lines: flines })
+        }
+    }
+}
+
+struct BootEnv {
+    options: Options
+    props: ServerProperties
+    config: CalciteConfig
+    pack: ResourcePack?
+    environment: Environment
+}
+
+struct WorldBootOutcome {
+    ready: WorldBootPlan?
+    env: BootEnv
+    has_old_users: bool
+    access: Access?
+    access_warnings: List<Entry>
+}
+
+struct WorldBootPlan {
+    head: BootHead
+    fast_key: String
+    fast_stems: JavaHashMap<String, Tag>
+    gen_settings: WorldGenSettings
+    data: LevelData
+    level_name: String
+    spawn: Spawn
+    setup: Setup
+    text_filter: TextFilter?
+    links: List<ServerLink>
+    codes: List<CodeOfConduct>
+    contain_test: ContainTest
+    dim_fights: List<(Identifier, bool)>
+    ticket_dats: Map<String, PreloadedDat>
+    demo: bool
+    has_tickets: bool
+    spec_logs: List<(String, Entry)>
+    raw_logs: List<RawFileEntry>
+    visible_logs: List<Entry>
+    bad_dim: (Identifier, String)?
+}
+
+struct WorldBootTask {
+    arguments: List<String>
+    env: BootEnv
+    level_id: String
+    world_path: String
+    calcite_style: bool
+    out: Sender<WorldBootOutcome>
+    exit_rx: Receiver<bool>
+}
+
+impl Task for WorldBootTask {
+    fn run(own self) {
+        let WorldBootTask { arguments: arguments, env: raw_env, level_id: level_id, world_path: world_path, calcite_style: calcite_style, out: out_tx, exit_rx: raw_exit } = self
+        var out = out_tx
+        var exit_rx = raw_exit
+        let BootEnv { options: options, props: raw_props, config: config, pack: pack, environment: environment } = raw_env
+        var props = raw_props
+        var ready_res: WorldBootPlan? = none
+        let raw_level_opt: JavaHashMap<String, Tag>? = match read_level(join(world_path.copy(), String("level.dat"))) {
+            ok(data) => match openable(data) {
+                ok(Openable.Yes) => if not needs_file_fixing(data) { some(data) } else { none },
+                _ => none,
+            },
+            err(_) => none,
+        }
+        if let raw_level = raw_level_opt {
+            let parsed_level = LevelData.parse(raw_level)
+            let spawn = parsed_level.spawn.copy()
+            let level_name = parsed_level.name.copy()
+            let picks = match parsed_level.packs {
+                some(p) => p.copy(),
+                none => DataPacks { enabled: ["vanilla"], disabled: [] },
+            }
+            let flags = parsed_level.features
+            let setup = Setup { datapacks: join(world_path.copy(), String("datapacks")), make: true, safe: false, init: false, config: picks, features: flags }
+            var fast_head: BootHead? = none
+            var fast_key = String()
+            if let stamp = fingerprint(setup) {
+                let k = cache_key(stamp)
+                if let h = load_boot_head(head_cache_path(), k.copy()) {
+                    var owned_pack = false
+                    for id in h.selected.enabled {
+                        owned_pack = owned_pack or id.starts_with("file/")
+                    }
+                    if not owned_pack {
+                        fast_head = some(h)
+                        fast_key = k
+                    }
+                }
+            }
+            if let head = fast_head {
+                if let gs = try_fast_world_gen(world_path.copy()) {
+                    let fast_stems = baked_stems(gs.dimensions, none)
+                    let dim_fights_opt = match World.validate_fast(head, fast_stems) {
+                        ok(some(df)) => some(df),
+                        _ => none,
+                    }
+                    if let dim_fights = dim_fights_opt {
+                        var filter_lines = List<Entry>()
+                        var text_filter: TextFilter? = none
+                        var ok_cfg = true
+                        match text_filter_of(props.text_filtering_config, props.text_filtering_version, mut filter_lines) {
+                            ok(f) => text_filter = f,
+                            err(_) => ok_cfg = false,
+                        }
+                        var link_warnings = List<Entry>()
+                        let links = server_links(props, mut link_warnings)
+                        var codes = List<CodeOfConduct>()
+                        if ok_cfg and props.enable_code_of_conduct {
+                            match read_codes("codeofconduct") {
+                                ok(c) => codes = c,
+                                err(_) => ok_cfg = false,
+                            }
+                        }
+                        var contain_test = ContainTest()
+                        if ok_cfg {
+                            if let directives = flag(arguments, "--contain-test") {
+                                match ContainTest.read(directives) {
+                                    ok(t) => contain_test = t,
+                                    err(_) => ok_cfg = false,
+                                }
+                            }
+                        }
+                        if ok_cfg {
+                            var gen_settings = gs
+                            let demo = options.has("demo")
+                            gen_settings.bonus_chest = demo or options.has("bonusChest")
+                            props.level_type = gen_settings.overworld_type()
+                            if let ok(pg) = options.port() {
+                                if pg >= 0 {
+                                    props.server_port = pg
+                                }
+                            }
+                            var bad_dim: (Identifier, String)? = none
+                            var dim_ids = List<Identifier>()
+                            for (did, _) in dim_fights {
+                                if bad_dim == none {
+                                    if let err(e) = dimension_folder_at(world_path, did) {
+                                        bad_dim = some((did.copy(), e))
+                                    }
+                                }
+                                dim_ids.push(did.copy())
+                            }
+                            // Read only the 3 `chunk_tickets.dat` files before `took` (to know
+                            // whether persistent chunks must be loaded before `Done`). The other
+                            // 17 saved `.dat` files are loaded inside `materialize_fast_network`
+                            // before the first tick runs.
+                            let (ticket_dats, tickets_clean) = load_ticket_dats(world_path.copy(), dim_ids)
+                            var has_tickets = false
+                            var ticket_ok = tickets_clean
+                            if ticket_ok {
+                                var ticket_lines = List<Entry>()
+                                for did in dim_ids {
+                                    let k = dat_key(some(did.copy()), tickets_id())
+                                    if ticket_dats.contains(k) {
+                                        if let root = ticket_dats[k].data {
+                                            if let ts = TicketStorage.parse(root, mut ticket_lines) {
+                                                if ts.has_deactivated() {
+                                                    has_tickets = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if not ticket_lines.is_empty() {
+                                    ticket_ok = false
+                                }
+                            }
+                            if ticket_ok {
+                                var spec_logs = List<(String, Entry)>()
+                                let env_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                                spec_logs.push((String("ServerMain"), Entry.info("Environment: {environment.to_string()}").calcite(env_look)))
+                                for e in head.logs {
+                                    spec_logs.push((String("ServerMain"), e.copy()))
+                                }
+                                for e in head.advancement_logs {
+                                    spec_logs.push((String("ServerMain"), e.copy()))
+                                }
+                                for e in filter_lines {
+                                    spec_logs.push((String("ServerMain"), e.copy()))
+                                }
+                                for e in link_warnings {
+                                    spec_logs.push((String("ServerMain"), e.copy()))
+                                }
+                                for e in head.recipe_logs {
+                                    spec_logs.push((String("ServerMain"), e.copy()))
+                                }
+                                spec_logs.push((String("Server thread"), Entry.info("Starting minecraft server version {game_version()}").calcite(Look.Quiet)))
+                                spec_logs.push((String("Server thread"), Entry.info(String("Loading properties")).calcite(Look.Quiet)))
+                                spec_logs.push((String("Server thread"), Entry.info("Default game type: {props.gamemode.constant()}").calcite(Look.Quiet)))
+                                var data = parsed_level
+                                data.packs = some(head.selected.copy())
+                                data.features = head.features
+                                var raw_logs = List<RawFileEntry>()
+                                var visible_logs = List<Entry>()
+                                if calcite_style and bad_dim == none and not has_tickets and not gen_settings.bonus_chest {
+                                    raw_logs.reserve(spec_logs.len() + 8)
+                                    for (caller, e) in spec_logs {
+                                        if let Look.Quiet = e.look {
+                                            // Quiet in Calcite style.
+                                        } else {
+                                            visible_logs.push(e.copy())
+                                        }
+                                        let lvl: u8 = match e.level {
+                                            Level.Info => 0,
+                                            Level.Warn => 1,
+                                            Level.Error => 2,
+                                        }
+                                        raw_logs.push(RawFileEntry { thread: e.thread_or(caller), level: lvl, message: e.message.copy() })
+                                    }
+                                    let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                                    raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 0, message: "Starting Minecraft server on {host}:{props.server_port}" })
+                                    if config.velocity_forwarding {
+                                        raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 0, message: String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them") })
+                                    } else if not props.online_mode {
+                                        raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 1, message: String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!") })
+                                        raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 1, message: String("The server will make no attempt to authenticate usernames. Beware.") })
+                                        raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 1, message: String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.") })
+                                        raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 1, message: String("To change this, set \"online-mode\" to \"true\" in the server.properties file.") })
+                                    }
+                                    raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 0, message: "Preparing level \"{level_id}\"" })
+                                    raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 0, message: String("Loading 0 persistent chunks...") })
+                                    raw_logs.push(RawFileEntry { thread: String("Server thread"), level: 0, message: String("Time elapsed: 0 ms") })
+                                }
+                                ready_res = some(WorldBootPlan {
+                                    head: head,
+                                    fast_key: fast_key,
+                                    fast_stems: fast_stems,
+                                    gen_settings: gen_settings,
+                                    data: data,
+                                    level_name: level_name,
+                                    spawn: spawn,
+                                    setup: setup,
+                                    text_filter: text_filter,
+                                    links: links,
+                                    codes: codes,
+                                    contain_test: contain_test,
+                                    dim_fights: dim_fights,
+                                    ticket_dats: ticket_dats,
+                                    demo: demo,
+                                    has_tickets: has_tickets,
+                                    spec_logs: spec_logs,
+                                    raw_logs: raw_logs,
+                                    visible_logs: visible_logs,
+                                    bad_dim: bad_dim,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let has_old_txt = is_file("./banned-players.txt") or is_file("./banned-ips.txt") or is_file("./ops.txt") or is_file("./white-list.txt")
+        var access: Access? = none
+        var access_warnings = List<Entry>()
+        if not has_old_txt {
+            access = some(Access.load(String("."), props.white_list, mut access_warnings))
+        }
+        out.send(WorldBootOutcome { ready: ready_res, env: BootEnv { options: options, props: props, config: config, pack: pack, environment: environment }, has_old_users: has_old_txt, access: access, access_warnings: access_warnings })
+        _ = exit_rx.wait()
+    }
+}
+
+struct MaterializedFast {
+    network: Network
+    hydrator: BootHydrator
+    level_tag: Tag
+    world_kind: String
+    world_view: i32
+    before_players: List<(String, String)>
+    after_players: List<(String, String)>
+}
+
+fn materialize_fast_network(plan: own WorldBootPlan, net: Net, folder: WorldFolder, props: ServerProperties, config: CalciteConfig, options: Options, pack: ResourcePack?, environment: Environment, arguments: List<String>, universe: String, level_id: String, rescue_level: String, world_path: String, function_level: i32, rng_tape: String?, entity_trace: String?, crash_test_flag: String?, after_crash: String?, pre_has_quarantine: bool, out: mut Log) -> MaterializedFast {
+    let WorldBootPlan {
+        head: head,
+        fast_key: fast_key,
+        fast_stems: fast_stems,
+        gen_settings: gen_settings,
+        data: raw_data,
+        level_name: level_name,
+        spawn: spawn,
+        setup: setup,
+        text_filter: text_filter,
+        links: links,
+        codes: codes,
+        contain_test: contain_test,
+        dim_fights: dim_fights,
+        ticket_dats: raw_ticket_dats,
+        demo: demo,
+        has_tickets: _,
+        spec_logs: _,
+        raw_logs: _,
+        visible_logs: _,
+        bad_dim: _,
+    } = plan
+    var all_dats = raw_ticket_dats
+    var dim_ids = List<Identifier>()
+    for (did, _) in dim_fights {
+        dim_ids.push(did.copy())
+    }
+    load_remaining_dats(world_path.copy(), dim_ids, mut all_dats)
+    var dats_opt: Map<String, PreloadedDat>? = some(all_dats)
+    var link = Link.live_pending()
+    var dat_lines = List<Entry>()
+    let rules = rules_of(none, head.features, mut dats_opt, mut link, mut dat_lines)
+    let respawn_radius = rules.respawn_radius
+    let pregen_tasks = pregen_of(none, mut dats_opt, mut link, mut dat_lines)
+    let world_state = world_state_from(none, head.clock_ids, dim_fights, none, rules, props, parse_seed(config.level_random_seed), mut dats_opt, mut link, mut dat_lines)
+    for e in dat_lines {
+        main_log(mut out, e)
+    }
+    let seed = gen_settings.seed
+    var data = raw_data
+    let level_tag = data.write(unsafe { Timestamp.now() }.unix_ms)
+    data.difficulty.difficulty = if data.difficulty.hardcore { Difficulty.Hard } else { props.difficulty }
+    data.game_type = props.gamemode
+    let lifecycle = world_lifecycle_with(fast_stems, head.has_foreign)
+    let (bp, ap) = report_details(head.selected.enabled.join(", "), head.available.copy(), lifecycle, head.features, seed, options)
+    var world = match World.load_fast(props, seed, head, fast_stems, none) {
+        ok(some(w)) => w,
+        _ => panic("validated World.load_fast unexpectedly failed"),
+    }
+    world.packs_setup = some(setup)
+    world.settings.contain_test = contain_test
+    world.settings.force_view_distance = config.force_view_distance
+    world.settings.chunk_send_cap = config.chunk_send_cap
+    world.settings.chunk_send_multiplier = config.chunk_send_multiplier
+    world.settings.chunk_send_boost = config.chunk_send_boost
+    world.settings.chunk_send_batches = config.chunk_send_batches
+    world.settings.player_chunk_loads = config.player_chunk_loads
+    world.settings.chunk_workers = config.chunk_workers
+    world.settings.rig_gate = config.rig_gate
+    world.settings.rig_unpaced = config.rig_unpaced
+    world.settings.stage_times = flag(arguments, "--stage-times")
+    let world_view = world.settings.server_view()
+    let preset_key = match noise_settings_of(props.level_type) {
+        none => "flat",
+        some(s) => if s == "minecraft:large_biomes" { "large_biomes" } else if s == "minecraft:amplified" { "amplified" } else { "normal" },
+    }
+    let world_kind = head.preset_display(preset_key)
+    let cpus = unsafe { processors() }
+    var io_reports = List<IoReport?>()
+    var regions = List<String>()
+    var entity_folders = List<String>()
+    var poi_folders = List<String>()
+    for d in world.dims {
+        let id_s = d.id.to_string()
+        let dpath = join(world_path.copy(), "dimensions/{d.id.namespace}/{d.id.path}")
+        regions.push(join(dpath.copy(), String("region")))
+        entity_folders.push(join(dpath.copy(), String("entities")))
+        poi_folders.push(join(dpath, String("poi")))
+        io_reports.push(some(IoReport { level: level_id.copy(), dimension: id_s, processors: cpus }))
+    }
+    let journal_opt: (JournalSetup, i32)? = if config.rescue_journal {
+        some((JournalSetup { folder: rescue_folder(universe, rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: String(), started_ms: unsafe { Timestamp.now() }.unix_ms, prefix: String("journal") }, config.rescue_interval_ticks))
+    } else {
+        none
+    }
+    let deferred_open = DeferredOpen { regions: regions, entity_folders: entity_folders, poi_folders: poi_folders, journal: journal_opt, contain_test: contain_test, io_reports: io_reports }
+    let features = feature_ids(head.features)
+    let hydrate_rx = Receiver<BootHydration>()
+    let hydrator = BootHydrator { boot_path: cache_path(), key: fast_key, props: props.copy(), seed: seed, stems: fast_stems, links: links, features: features, codes: codes, pack: pack.copy(), out: hydrate_rx.sender() }
+    let settings = LoginSettings {
+        online_mode: props.online_mode,
+        accepts_transfers: props.accepts_transfers,
+        compression_threshold: props.network_compression_threshold,
+        log_ips: props.log_ips,
+        prevent_proxy_connections: props.prevent_proxy_connections,
+        velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
+        rate_limit: props.rate_limit,
+        login_throttle: config.login_throttle,
+        restart_transfer_address: config.restart_transfer_address.copy(),
+        allowed_connection_ids: parse_connection_ids(props.allowed_connection_ids),
+        key_rotation_period_seconds: props.key_rotation_period_seconds,
+    }
+    var network = Network.new_fast(Link.live(net), status_info(props, none), settings, Language.empty(), Services.new(environment.copy()), Configuration.empty(), world)
+    network.set_restart_into_from_rcon(config.restart_into_from_rcon)
+    network.set_known_packs(head.found_packs.copy())
+    network.set_empty_quarantine()
+    if let test = crash_test_flag {
+        if test.starts_with("entity=") {
+            network.set_crash_test_entity(test[7..])
+        }
+    }
+    network.set_rejoin_message(config.restart_rejoin_message.copy())
+    network.set_bonus_chest(gen_settings.bonus_chest)
+    network.set_demo(demo)
+    network.set_level(some(data), level_name, String("calcite"))
+    if rng_tape != none {
+        network.tape_levels()
+    }
+    network.set_text_filter(text_filter)
+    if entity_trace != none {
+        network.trace_entities()
+        if arguments.contains("--entity-controls") {
+            network.trace_mob_controls()
+        }
+    }
+    if let base = parse_seed(config.level_random_seed) {
+        network.seed_entities(base)
+        network.save_by_ticks()
+    } else {
+        network.seed_entities_at_random()
+    }
+    network.set_world_gen(gen_settings.write(), gen_settings.structures)
+    network.set_function_level(function_level)
+    network.set_world_allow(folder.allow.copy())
+    if pre_has_quarantine or after_crash != none {
+        network.load_quarantine(after_crash.copy())
+    }
+    let pfiles = PlayerFiles.at(join(world_path.copy(), String("players/data")))
+    let adv_files = ProgressFiles.at(ProgressKind.Advancements, join(world_path.copy(), String("players/advancements")))
+    let stat_files = ProgressFiles.at(ProgressKind.Stats, join(world_path, String("players/stats")))
+    network.set_spawn(spawn, respawn_radius, some(pfiles))
+    network.set_progress(some(adv_files))
+    network.set_stats(some(stat_files))
+    network.set_world_state(world_state)
+    network.set_idle_timeout(props.player_idle_timeout, none)
+    network.set_pregen(pregen_tasks)
+    network.defer_boot(hydrate_rx, deferred_open)
+    network.prepare_levels()
+    return MaterializedFast { network: network, hydrator: hydrator, level_tag: level_tag, world_kind: world_kind, world_view: world_view, before_players: bp, after_players: ap }
+}
+
+enum UsersOutcome {
+    Loaded(UserCache)
+    Failed(String)
+}
+
+struct FolderWalkTask {
+    world_path: String
+    walk_tx: Sender<FolderWalkResult>
+    exit_rx: Receiver<bool>
+}
+
+impl Task for FolderWalkTask {
+    fn run(own self) {
+        let FolderWalkTask { world_path: world_path, walk_tx: raw_walk_tx, exit_rx: raw_exit } = self
+        var walk_tx = raw_walk_tx
+        var exit_rx = raw_exit
+        walk_tx.send(walk_world_folder(world_path))
+        _ = exit_rx.wait()
+    }
+}
+
+struct LockBootResult {
+    lock: FolderLockResult
+    users: UsersOutcome
+    user_warnings: List<Entry>
+    has_quarantine: bool
+    has_journals: bool
+}
+
+struct LockOnlyTask {
+    universe: String
+    world_path: String
+    rescue_level: String
+    after_crash: String?
+    out: Sender<LockBootResult>
+    exit_rx: Receiver<bool>
+}
+
+impl Task for LockOnlyTask {
+    fn run(own self) {
+        let LockOnlyTask { universe: universe, world_path: world_path, rescue_level: rescue_level, after_crash: after_crash, out: out_tx, exit_rx: raw_exit } = self
+        var out = out_tx
+        var exit_rx = raw_exit
+        let lock = lock_world_folder(universe.copy(), world_path)
+        var user_warnings = List<Entry>()
+        let users = match UserCache.load(join(universe.copy(), String("usercache.json")), mut user_warnings) {
+            ok(u) => UsersOutcome.Loaded(u),
+            err(e) => UsersOutcome.Failed(e),
+        }
+        let has_quarantine = is_file(String(QUARANTINE_FILE))
+        let journals = after_crash != none or has_journals(rescue_folder(universe, rescue_level))
+        out.send(LockBootResult { lock: lock, users: users, user_warnings: user_warnings, has_quarantine: has_quarantine, has_journals: journals })
+        _ = exit_rx.wait()
+    }
+}
+
+struct BootTasks {
+    world_task: (Receiver<WorldBootOutcome>, Thread)? = none
+    walk_task: (Receiver<FolderWalkResult>, Thread)? = none
+    lock_task: (Receiver<LockBootResult>, Thread)? = none
+    exit_txs: List<Sender<bool>> = List<Sender<bool>>()
+    done_threads: List<Thread> = List<Thread>()
+}
+
+impl BootTasks {
+    fn join_done(mut self) {
+        // Release all held worker threads so they exit cleanly after `took` without contending on
+        // OS loader locks during `Net.new() + listen()`.
+        self.exit_txs.clear()
+        while let t = self.done_threads.pop() {
+            t.join()
+        }
+    }
+
+    fn abort(mut self) {
+        if let pair = self.lock_task.take() {
+            var rx = pair.0
+            if let res = rx.wait() {
+                res.lock.abort()
+            }
+            self.done_threads.push(pair.1)
+        }
+        if let pair = self.world_task.take() {
+            var rx = pair.0
+            _ = rx.wait()
+            self.done_threads.push(pair.1)
+        }
+        if let pair = self.walk_task.take() {
+            var rx = pair.0
+            _ = rx.wait()
+            self.done_threads.push(pair.1)
+        }
+        self.join_done()
+    }
+}
 
 // Appends what the server's link records to the input log at `path`, on its own thread, so the
 // server never waits for the disk. A piece that can't be written ends the log there, which is
@@ -574,7 +1241,7 @@ fn system_property(arguments: List<String>, name: String) -> String? {
 // jar as it starts, comes from the same data. What they make is kept in the boot cache, which
 // later starts with the same build, data and packs read instead, with the lines loading them
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
-fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
+fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
     var key: String? = none
     if let stamp = fingerprint(setup) {
         key = some(cache_key(stamp))
@@ -584,7 +1251,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
             for e in boot.logs {
                 main_log(mut out, e)
             }
-            return some(boot)
+            return some((boot, none, none))
         }
     }
     var lines = List<Entry>()
@@ -613,6 +1280,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
         },
     }
     let repository = discover(zip, setup, mut allow, mut made)
+    let found_packs = repository.packs.copy()
     let selection = repository.select(setup, mut made)
     let selected = selection.packs.copy()
     let features = selection.features
@@ -633,14 +1301,25 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
             return none
         },
     }
-    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: resources.pack_info(), selected: selected, features: features, logs: made, available: available }
+    let packs_info = resources.pack_info()
+    let foreign = has_foreign_entries(registries, packs_info)
+    var adv_logs = List<Entry>()
+    let pre_advs = Shared(Advancements.of(registries, mut adv_logs))
+    var rec_logs = List<Entry>()
+    let pre_recs = Shared(Recipes.of(registries, Streams.new(), mut rec_logs))
+    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: adv_logs, recipe_logs: rec_logs, has_foreign: foreign }
     if let k = key {
-        match save_boot(cache_path(), k, boot) {
-            ok => {},
+        match save_boot(cache_path(), k.copy(), boot) {
+            ok => {
+                match save_boot_head(head_cache_path(), k, boot) {
+                    ok => {},
+                    err(_) => {},
+                }
+            },
             err(message) => out.log("ServerMain", Level.Warn, message),
         }
     }
-    return some(boot)
+    return some((boot, some(pre_advs), some(pre_recs)))
 }
 
 // The worldgen data of a world whose packs aren't only vanilla's: each file of `worldgen/` and
@@ -716,14 +1395,30 @@ fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHash
 // `ServerAdvancementManager` puts them in their tree as the world's data loads, and then what
 // reading the functions logged, `function_lines`, as `ServerFunctionLibrary.reload` reads them
 // after that, so after `Loaded N advancements` and before the server is made (CAL-755).
-fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
+fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
     language = boot.language
     // Shared, not copied, so the generators read items against them too (D367).
     let registries = Shared(boot.registries)
-    var advancement_lines = List<Entry>()
-    let advancements = Shared(Advancements.of(registries.value, mut advancement_lines))
-    for e in advancement_lines {
-        main_log(mut out, e)
+    let advancements = match pre_advs {
+        some(a) => {
+            for e in boot.advancement_logs {
+                main_log(mut out, e)
+            }
+            a
+        },
+        none => if not boot.advancement_logs.is_empty() {
+            for e in boot.advancement_logs {
+                main_log(mut out, e)
+            }
+            Shared(Advancements.of_unchecked(registries.value))
+        } else {
+            var advancement_lines = List<Entry>()
+            let a = Shared(Advancements.of(registries.value, mut advancement_lines))
+            for e in advancement_lines {
+                main_log(mut out, e)
+            }
+            a
+        },
     }
     for e in function_lines {
         main_log(mut out, e)
@@ -763,11 +1458,21 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
             // With the advancements, and the recipes, as `finalizeRecipeLoading` finishes them as
             // the server is made.
             var made = w
-            var lines = List<Entry>()
             made.advancements = some(advancements.copy())
-            made.recipes = some(Shared(Recipes.of(registries.value, Streams.new(), mut lines)))
-            for e in lines {
-                main_log(mut out, e)
+            match pre_recs {
+                some(recs) => {
+                    made.recipes = some(recs)
+                    for e in boot.recipe_logs {
+                        main_log(mut out, e)
+                    }
+                },
+                none => {
+                    var lines = List<Entry>()
+                    made.recipes = some(Shared(Recipes.of(registries.value, Streams.new(), mut lines)))
+                    for e in lines {
+                        main_log(mut out, e)
+                    }
+                },
             }
             world = some(made)
         },
@@ -856,11 +1561,29 @@ fn preset_dimensions(data: Shared<Data>?, id: String) -> Json? {
 // them in `level.dat`, `older`, with `generate_features` as `generate_structures`, as the upgrade
 // to 26.3 moves them. Settings that can't be read or parsed are logged as vanilla logs them, and
 // the world gets a new random seed and the normal preset's dimensions, as vanilla's fall back.
-fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, registries: Registries, link: mut Link, out: mut Log) -> WorldGenSettings {
+fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, preloaded: own WorldGenOutcome?, registries: Registries, link: mut Link, out: mut Log) -> WorldGenSettings {
     let falling_back = "Unable to read or access the world gen settings file! Falling back to the default settings with a random world seed."
     var lines = List<Entry>()
     var found = FileRead.Absent
-    if let f = folder {
+    if let pre = preloaded {
+        match pre {
+            WorldGenOutcome.Read(root) => found = FileRead.Read(root),
+            WorldGenOutcome.Failed(message) => {
+                if let g = older {
+                    var data = g.copy()
+                    if not data.contains("generate_structures") and data.contains("generate_features") {
+                        data.insert("generate_structures", data["generate_features"].copy())
+                    }
+                    var root = JavaHashMap<String, Tag>()
+                    root.insert("data", Tag.Compound(data))
+                    found = FileRead.Read(root)
+                } else {
+                    lines.push(Entry.error("{falling_back} {message}"))
+                    found = FileRead.Unreadable
+                }
+            },
+        }
+    } else if let f = folder {
         match read_world_gen(f) {
             ok(root) => found = FileRead.Read(root),
             err(message) => {
@@ -925,22 +1648,8 @@ fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, regi
 
 // The pregen tasks the world's `data/calcite/pregen.dat` keeps, each with the name of the
 // dimension it's in, read through the link, so a replay has what the recording read (CAL-71).
-fn pregen_of(folder: WorldFolder?, link: mut Link, out: mut Log) -> List<(String, PregenTask)> {
-    var lines = List<Entry>()
-    var found = FileRead.Absent
-    if let f = folder {
-        if let data = SavedFiles.world(f).load(pregen_id(), mut lines) {
-            found = FileRead.Read(data)
-        }
-    }
-    let given = link.file(found, mut lines)
-    for e in lines {
-        main_log(mut out, e)
-    }
-    let root = match given {
-        FileRead.Read(r) => r,
-        _ => return List<(String, PregenTask)>(),
-    }
+fn pregen_of(folder: WorldFolder?, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, out_lines: mut List<Entry>) -> List<(String, PregenTask)> {
+    let root = saved_root(folder, none, pregen_id(), mut preloaded, mut link, mut out_lines) else return List<(String, PregenTask)>()
     if not root.contains("data") {
         return List<(String, PregenTask)>()
     }
@@ -1013,11 +1722,11 @@ struct Rules {
 }
 
 // The game rules, as `Rules` has them, of a world whose feature flags are `features`.
-fn rules_of(folder: WorldFolder?, features: u32, link: mut Link, out: mut Log) -> Rules {
+fn rules_of(folder: WorldFolder?, features: u32, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, out_lines: mut List<Entry>) -> Rules {
     var rules = Rules()
     let minecarts = (features & MINECART_IMPROVEMENTS) != 0
     rules.map = GameRuleMap.fresh(minecarts)
-    let root = saved_root(folder, none, game_rules_id(), mut link, mut out) else return rules
+    let root = saved_root(folder, none, game_rules_id(), mut preloaded, mut link, mut out_lines) else return rules
     if not root.contains("data") {
         return rules
     }
@@ -1027,7 +1736,7 @@ fn rules_of(folder: WorldFolder?, features: u32, link: mut Link, out: mut Log) -
             // and what didn't read logged (CAL-1192).
             let (d, problem) = read_rules(saved)
             if let e = problem {
-                main_log(mut out, parse_failed(game_rules_id(), e))
+                out_lines.push(parse_failed(game_rules_id(), e))
             }
             if d.contains("minecraft:respawn_radius") {
                 if let n = d["minecraft:respawn_radius"].number_int() {
@@ -1161,7 +1870,7 @@ fn rules_of(folder: WorldFolder?, features: u32, link: mut Link, out: mut Log) -
             }
             rules.map = GameRuleMap.load(d.copy(), minecarts)
         },
-        other => main_log(mut out, parse_failed(game_rules_id(), "Not a map: {other.to_snbt()}")),
+        other => out_lines.push(parse_failed(game_rules_id(), "Not a map: {other.to_snbt()}")),
     }
     return rules
 }
@@ -1177,25 +1886,60 @@ fn rule_bool(data: JavaHashMap<String, Tag>, name: str) -> bool {
 // The root of the saved data `id`, in the world's `data`, or in the dimension `dim`'s, read
 // through the link, so a replay has what the recording read: `none` if there's no folder, no
 // file, or one that can't be read, which is logged as vanilla logs it.
-fn saved_root(folder: WorldFolder?, dim: Identifier?, id: Identifier, link: mut Link, out: mut Log) -> JavaHashMap<String, Tag>? {
-    var lines = List<Entry>()
-    let root = saved_root_lines(folder, dim, id, mut link, mut lines)
-    for e in lines {
-        main_log(mut out, e)
+fn saved_root(folder: WorldFolder?, dim: Identifier?, id: Identifier, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, out_lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+    return saved_root_lines(folder, dim, id, mut preloaded, mut link, mut out_lines)
+}
+
+fn try_fast_world_gen(world_path: String) -> WorldGenSettings? {
+    let root = match read_world_gen_at(world_path) {
+        ok(r) => r,
+        err(_) => return none,
     }
-    return root
+    var data = JavaHashMap<String, Tag>()
+    if root.contains("data") {
+        match root["data"] {
+            Tag.Compound(d) => data = d.copy(),
+            _ => {},
+        }
+    }
+    let gs = match WorldGenSettings.parse(data) {
+        ok(s) => s,
+        err(_) => return none,
+    }
+    if not gs.flat_settings().is_empty() {
+        return none
+    }
+    return some(gs)
 }
 
 // `saved_root`, what reading it logs put in `lines` for its reader to log when vanilla reads it.
-fn saved_root_lines(folder: WorldFolder?, dim: Identifier?, id: Identifier, link: mut Link, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+fn saved_root_lines(folder: WorldFolder?, dim: Identifier?, id: Identifier, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
     var found = FileRead.Absent
-    if let f = folder {
-        let files = match dim {
-            some(d) => SavedFiles.dimension(f, d, mut lines),
-            none => SavedFiles.world(f),
+    let key = dat_key(dim, id)
+    var hit = false
+    if let held = preloaded.take() {
+        var m = held
+        if let entry = m.remove(key) {
+            hit = true
+            let PreloadedDat { data: d_opt, lines: d_lines } = entry
+            for e in d_lines {
+                lines.push(e.copy())
+            }
+            if let data = d_opt {
+                found = FileRead.Read(data)
+            }
         }
-        if let data = files.load(id, mut lines) {
-            found = FileRead.Read(data)
+        preloaded = some(m)
+    }
+    if not hit {
+        if let f = folder {
+            let files = match dim {
+                some(d) => SavedFiles.dimension(f, d, mut lines),
+                none => SavedFiles.world(f),
+            }
+            if let data = files.load(id, mut lines) {
+                found = FileRead.Read(data)
+            }
         }
     }
     let given = link.file(found, mut lines)
@@ -1224,75 +1968,78 @@ fn saved_root_lines(folder: WorldFolder?, dim: Identifier?, id: Identifier, link
 // fight of each dimension whose type has one, `data/minecraft/ender_dragon_fight.dat`, as its
 // level's made (D586). The weather and the clocks are new and to be saved where there's no file
 // or it can't be read, as `computeIfAbsent` makes them (D689).
-fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, link: mut Link, out: mut Log) -> WorldState {
+fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, out_lines: mut List<Entry>) -> WorldState {
+    var clock_names = List<Identifier>()
+    for c in world.clocks.clocks {
+        clock_names.push(c.name.copy())
+    }
+    var dim_fights = List<(Identifier, bool)>()
+    for d in world.dims {
+        dim_fights.push((d.id.copy(), d.dragon_fight))
+    }
+    return world_state_from(folder, clock_names, dim_fights, world.registries.copy(), rules, props, level_seed, mut preloaded, mut link, mut out_lines)
+}
+
+fn world_state_from(folder: WorldFolder?, names: List<Identifier>, dim_fights: List<(Identifier, bool)>, registries: Shared<Registries>?, rules: Rules, props: ServerProperties, level_seed: i64?, preloaded: mut Map<String, PreloadedDat>?, link: mut Link, out_lines: mut List<Entry>) -> WorldState {
     var sequences = RandomSequences.fresh()
-    if let root = saved_root(folder, none, sequences_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        sequences = RandomSequences.load(root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+    if let root = saved_root(folder, none, sequences_id(), mut preloaded, mut link, mut out_lines) {
+        sequences = RandomSequences.load(root, mut out_lines)
     }
     var weather = Weather.fresh()
-    if let root = saved_root(folder, none, weather_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        weather = Weather.load(root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
-    }
-    var names = List<Identifier>()
-    for c in world.clocks.clocks {
-        names.push(c.name.copy())
+    if let root = saved_root(folder, none, weather_id(), mut preloaded, mut link, mut out_lines) {
+        weather = Weather.load(root, mut out_lines)
     }
     var clocks = Clocks.fresh(names)
-    if let root = saved_root(folder, none, clocks_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        clocks = Clocks.load(names, root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+    if let root = saved_root(folder, none, clocks_id(), mut preloaded, mut link, mut out_lines) {
+        clocks = Clocks.load(names, root, mut out_lines)
     }
     var borders = List<BorderSettings>()
-    for d in world.dims {
+    for (did, _) in dim_fights {
         var settings = BorderSettings.default()
-        if let root = saved_root(folder, some(d.id.copy()), border_id(), mut link, mut out) {
-            var lines = List<Entry>()
-            settings = BorderSettings.load(root, mut lines)
-            for e in lines {
-                main_log(mut out, e)
-            }
+        if let root = saved_root(folder, some(did.copy()), border_id(), mut preloaded, mut link, mut out_lines) {
+            settings = BorderSettings.load(root, mut out_lines)
         }
         borders.push(settings)
     }
     var seeds = List<i64>()
-    for d in world.dims {
+    var batch_rng = List<u8>()
+    var rng_pos: usize = 0
+    if level_seed == none and not link.replaying() and not link.recording() {
+        batch_rng = random_bytes((dim_fights.len() + 1) * 8)
+    }
+    for (did, _) in dim_fights {
         seeds.push(match level_seed {
-            some(base) => level_random_seed(base, d.id),
-            none => random_seed(link.random(8)),
+            some(base) => level_random_seed(base, did),
+            none => if rng_pos + 8 <= batch_rng.len() {
+                let s = random_seed(batch_rng[rng_pos..rng_pos + 8])
+                rng_pos += 8
+                s
+            } else {
+                random_seed(link.random(8))
+            },
         })
     }
     // Read here, through the link, but what reading it logs held till its spawner first reads
     // it, `getTraderData` (CAL-1404).
     var trader = TraderData()
     var trader_lines = List<Entry>()
-    if let root = saved_root_lines(folder, none, trader_id(), mut link, mut trader_lines) {
+    if let root = saved_root_lines(folder, none, trader_id(), mut preloaded, mut link, mut trader_lines) {
         trader = TraderData.load(root, mut trader_lines)
     }
     trader.read_lines = trader_lines
     let trader_seed = match level_seed {
         some(base) => level_random_seed(base, trader_id()),
-        none => random_seed(link.random(8)),
+        none => if rng_pos + 8 <= batch_rng.len() {
+            random_seed(batch_rng[rng_pos..rng_pos + 8])
+        } else {
+            random_seed(link.random(8))
+        },
     }
     var tickets = List<TicketStorage?>()
-    for d in world.dims {
+    for (did, _) in dim_fights {
         var saved: TicketStorage? = none
-        if let root = saved_root(folder, some(d.id.copy()), tickets_id(), mut link, mut out) {
-            var lines = List<Entry>()
-            saved = TicketStorage.parse(root, mut lines)
-            for e in lines {
-                main_log(mut out, e)
-            }
+        if let root = saved_root(folder, some(did.copy()), tickets_id(), mut preloaded, mut link, mut out_lines) {
+            saved = TicketStorage.parse(root, mut out_lines)
         }
         tickets.push(saved)
     }
@@ -1304,66 +2051,47 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
         none => if seeds.is_empty() { 0 } else { seeds[0] },
     } }
     var raids = List<Raids>()
-    for d in world.dims {
+    for (did, _) in dim_fights {
         var r = Raids.fresh()
-        if let root = saved_root(folder, some(d.id.copy()), raids_id(), mut link, mut out) {
-            var lines = List<Entry>()
-            r = Raids.load(root, mut lines, mut raid_seeds)
-            for e in lines {
-                main_log(mut out, e)
-            }
+        if let root = saved_root(folder, some(did.copy()), raids_id(), mut preloaded, mut link, mut out_lines) {
+            r = Raids.load(root, mut out_lines, mut raid_seeds)
         }
         raids.push(r)
     }
     var scoreboard = Scoreboard.fresh()
-    if let root = saved_root(folder, none, scoreboard_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        // Its texts and stats' criteria read as vanilla's codecs read them.
-        let items = match world.registries {
-            some(r) => some(ItemCodecs.new(r.copy())),
-            none => none,
+    if let root = saved_root(folder, none, scoreboard_id(), mut preloaded, mut link, mut out_lines) {
+        // Its texts and stats' criteria read as vanilla's codecs read them, building `ItemCodecs`
+        // only when the file actually holds objectives, scores, or teams.
+        let items = if Scoreboard.needs_items(root) {
+            match registries {
+                some(r) => some(ItemCodecs.new(r.copy())),
+                none => none,
+            }
+        } else {
+            none
         }
-        scoreboard = Scoreboard.load_with(root, items, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+        scoreboard = Scoreboard.load_with(root, items, mut out_lines)
     }
     // Then the stopwatches, as the server reads them after the scoreboard, fresh where there
     // are none (CAL-170).
     var stopwatches = Stopwatches.fresh()
-    if let root = saved_root(folder, none, stopwatches_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        stopwatches = Stopwatches.load(root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+    if let root = saved_root(folder, none, stopwatches_id(), mut preloaded, mut link, mut out_lines) {
+        stopwatches = Stopwatches.load(root, mut out_lines)
     }
     var boss_bars = BossBars.fresh()
-    if let root = saved_root(folder, none, boss_bars_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        boss_bars = BossBars.load(root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+    if let root = saved_root(folder, none, boss_bars_id(), mut preloaded, mut link, mut out_lines) {
+        boss_bars = BossBars.load(root, mut out_lines)
     }
     var scheduled = ScheduledEvents.fresh()
-    if let root = saved_root(folder, none, scheduled_id(), mut link, mut out) {
-        var lines = List<Entry>()
-        scheduled = ScheduledEvents.load(root, mut lines)
-        for e in lines {
-            main_log(mut out, e)
-        }
+    if let root = saved_root(folder, none, scheduled_id(), mut preloaded, mut link, mut out_lines) {
+        scheduled = ScheduledEvents.load(root, mut out_lines)
     }
     var fights = List<DragonFight?>()
-    for d in world.dims {
+    for (did, has_fight) in dim_fights {
         var fight: DragonFight? = none
-        if d.dragon_fight {
-            if let root = saved_root(folder, some(d.id.copy()), fight_id(), mut link, mut out) {
-                var lines = List<Entry>()
-                fight = some(DragonFight.load(root, mut lines))
-                for e in lines {
-                    main_log(mut out, e)
-                }
+        if has_fight {
+            if let root = saved_root(folder, some(did.copy()), fight_id(), mut preloaded, mut link, mut out_lines) {
+                fight = some(DragonFight.load(root, mut out_lines))
             }
         }
         fights.push(fight)
@@ -1475,19 +2203,19 @@ fn absolute_path(path: String) -> String {
 // returns only if it can't start, or once it's replayed an input log. `arguments` are Calcite's
 // own options, and `given` the rest, vanilla's, which are read as vanilla's `Main` reads them.
 fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log) ! String {
-    let options = match parse(given) {
+    let init_options = match parse(given) {
         ok(o) => o,
         err(e) => {
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
             return
         },
     }
-    if options.has("help") {
+    if init_options.has("help") {
         eprint(HELP)
         return
     }
     // `--pidFile`, written first, as `writePidFile` writes it, with no line break.
-    let pid_path = match options.value("pidFile") {
+    let pid_path = match init_options.value("pidFile") {
         ok(p) => p,
         err(e) => {
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
@@ -1510,7 +2238,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // `--jfrProfile`: Calcite has no Flight Recorder, so it says what vanilla does on a JVM
     // without one, `NoOpProfiler.start`.
-    if options.has("jfrProfile") {
+    if init_options.has("jfrProfile") {
         out.log("ServerMain", Level.Warn, String("Attempted to start Flight Recorder, but it's not supported on this JVM"))
     }
     // The files a first start makes, which the card names.
@@ -1545,16 +2273,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             first_files.push(String("server.properties"))
         }
     }
-    var props = ServerProperties.from(file)
+    let init_props = ServerProperties.from(file)
     var pack_warnings = List<Entry>()
-    let pack = resource_pack(props, mut pack_warnings)
+    let init_pack = resource_pack(init_props, mut pack_warnings)
     for e in pack_warnings {
         main_log(mut out, e)
     }
     // `RegionFileVersion.configure`, as `Main` calls it once server.properties is written: a
     // `region-file-compression` that names none logs vanilla's error, and chunks are deflated
     // (CAL-1305).
-    for e in props.startup_lines() {
+    for e in init_props.startup_lines() {
         main_log(mut out, e)
     }
     // Then eula.txt, as `Main` reads it once server.properties is written: with `--initSettings`
@@ -1567,7 +2295,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         for e in eula.lines {
             main_log(mut out, e)
         }
-        if options.has("initSettings") {
+        if init_options.has("initSettings") {
             out.log("ServerMain", Level.Info, "Initialized '{absolute_path(String("server.properties"))}' and '{absolute_path(String("eula.txt"))}'")
             return
         }
@@ -1577,7 +2305,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
     }
     // `--universe`, the folder the world and usercache.json are in.
-    let universe = match options.universe() {
+    let universe = match init_options.universe() {
         ok(u) => u,
         err(e) => {
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
@@ -1589,13 +2317,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words("Started again after a crash. The crash report is at {report}"))
     }
     let had_config = is_file("calcite.properties")
-    let config = calcite_config(mut out) else return
+    let init_config = calcite_config(mut out) else return
     if not had_config and is_file("calcite.properties") {
         first_files.push(String("calcite.properties"))
     }
-    if config.console_style == "calcite" {
+    if init_config.console_style == "calcite" {
         out.set_style(Style.Calcite)
-    } else if config.console_style == "vanilla" {
+    } else if init_config.console_style == "vanilla" {
         out.set_style(Style.Vanilla)
     }
 
@@ -1604,9 +2332,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let start = unsafe { Instant.now() }
     // What a hot restart needs, and in a program one started, its handoff (CAL-909).
     // A supervisor's channel is the holder's (CAL-1038).
-    let gated_fd = i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1
-    let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
-    var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
+    let no_args = arguments.is_empty()
+    let no_vanilla = given.is_empty()
+    let gated_fd: i64 = if no_args { -1i64 } else { i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1i64 }
+    let holder_fd: i64 = if gated_fd >= 0 { gated_fd } else if no_args { -1i64 } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1i64 }
+    var bound_port: u16 = 0
+    var restarter_console_later = false
     var adoption: Adoption? = none
     var net: Net? = none
     var recorder: Sender<List<u8>>? = none
@@ -1614,8 +2345,116 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var made: Link? = none
     // What's typed into the console, which a replay has in its log instead.
     let typed = Receiver<ConsoleInput>()
+    let managed = written.get(String("management-server-enabled")) == some(String("true"))
+    let handoff_flag: String? = if no_args { none } else { flag(arguments, "--handoff") }
+    let gate_socket: String? = if no_args { none } else { flag(arguments, "--gate-socket") }
+    let after_crash: String? = if no_args { none } else { flag(arguments, "--after-crash") }
+    let peek_level_id: String? = if no_vanilla {
+        some(init_props.level_name.copy())
+    } else {
+        match init_options.value("world") {
+            ok(w) => some(w ?? init_props.level_name.copy()),
+            err(_) => none,
+        }
+    }
+    let peek_world_path: String? = match peek_level_id {
+        some(lid) => match level_path(universe.copy(), lid.copy()) {
+            ok(p) => some(p),
+            err(_) => none,
+        },
+        none => none,
+    }
+    let peek_port: i32? = if no_vanilla {
+        some(-1)
+    } else {
+        match init_options.port() {
+            ok(p) => some(p),
+            err(_) => none,
+        }
+    }
+    let server_id_ok = no_vanilla or match init_options.value("serverId") {
+        ok(_) => true,
+        err(_) => false,
+    }
+    let rng_tape: String? = if no_args { none } else { flag(arguments, "--rng-tape") }
+    let entity_trace: String? = if no_args { none } else { flag(arguments, "--entity-trace") }
+    let crash_test_flag: String? = if no_args { none } else { flag(arguments, "--crash-test") }
+    let has_reseed = not no_args and (flag(arguments, "--rng-reseed") != none or flag(arguments, "--rng-ticks") != none)
+    let has_vanilla_slow = not no_vanilla and (init_options.has("forceUpgrade") or init_options.has("recreateRegionFiles") or init_options.has("safeMode"))
+    let speculative = replaying == none and handoff_flag == none and not init_config.record_inputs and not managed and not has_vanilla_slow and not has_reseed and peek_level_id != none and peek_world_path != none and peek_port != none and server_id_ok
+    var boot_tasks = BootTasks()
+    var early_listen_port: u16? = none
+    var early_listen_res: ListenOutcome? = none
+    var console_deferred = false
+    var signals_deferred = false
+    // Mojang's services environment (pure argument lookup, needed by `WorldBootTask`).
+    let init_env = if no_args { Environment.from_properties(none, none) } else { Environment.from_properties(system_property(arguments, "minecraft.api.env"), system_property(arguments, "minecraft.api.discovery.host")) }
+    let early_ip = init_props.server_ip.copy()
+    let early_port = init_props.server_port
+    let early_record = init_config.record_inputs
+    let early_has_dashboard = place_of(init_config.console_dashboard) != none
+    let early_dashboard = if early_has_dashboard { init_config.console_dashboard.copy() } else { String() }
+    var env_box: BootEnv? = some(BootEnv { options: init_options, props: init_props, config: init_config, pack: init_pack, environment: init_env })
     if let path = replaying {
         made = some(try replay_link(path))
+    } else if speculative {
+        if gate_socket == none {
+            let pg = peek_port ?? -1
+            let wanted_port = if pg >= 0 { pg } else { early_port }
+            if wanted_port >= 0 {
+                if let p16 = u16.try_from(wanted_port) {
+                    early_listen_port = some(p16)
+                }
+            }
+        }
+        let lid = peek_level_id.copy()!
+        let wp = peek_world_path.copy()!
+        let rl = if lid.is_empty() { String("world") } else { lid.copy() }
+        // Spawn 3 balanced low-contention boot workers with ZERO nested spawns and deferred exit
+        // (`LockOnlyTask` first so `FlushFileBuffers` on `session.lock` starts immediately):
+        //   1. `LockOnlyTask`: acquires `session.lock` immediately, then loads `usercache.json`,
+        //      and checks quarantine & rescue journals.
+        //   2. `FolderWalkTask`: walks `world/` for symlinks (and detects `players/data`).
+        //   3. `WorldBootTask`: reads `level.dat`, `boot-head.bin`, `world_gen_settings.dat`,
+        //      3 `chunk_tickets.dat` files, checks old user files, and loads access lists.
+        let e1 = Receiver<bool>()
+        boot_tasks.exit_txs.push(e1.sender())
+        let lock_rx = Receiver<LockBootResult>()
+        let lock_t = unsafe { Thread.spawn(LockOnlyTask { universe: universe.copy(), world_path: wp.copy(), rescue_level: rl, after_crash: after_crash.copy(), out: lock_rx.sender(), exit_rx: e1 }) }
+        boot_tasks.lock_task = some((lock_rx, lock_t))
+        let e2 = Receiver<bool>()
+        boot_tasks.exit_txs.push(e2.sender())
+        let walk_rx = Receiver<FolderWalkResult>()
+        let walk_t = unsafe { Thread.spawn(FolderWalkTask { world_path: wp.copy(), walk_tx: walk_rx.sender(), exit_rx: e2 }) }
+        boot_tasks.walk_task = some((walk_rx, walk_t))
+        let e3 = Receiver<bool>()
+        boot_tasks.exit_txs.push(e3.sender())
+        let world_rx = Receiver<WorldBootOutcome>()
+        let early_args = if no_args { List<String>() } else { arguments.copy() }
+        let world_t = unsafe { Thread.spawn(WorldBootTask { arguments: early_args, env: env_box.take()!, level_id: lid.copy(), world_path: wp, calcite_style: out.is_calcite(), out: world_rx.sender(), exit_rx: e3 }) }
+        boot_tasks.world_task = some((world_rx, world_t))
+        let n = match Net.new() {
+            ok(n) => n,
+            err(e) => {
+                boot_tasks.abort()
+                error(mut out, "Failed to start the network: {bind_error(e)}")
+                return
+            },
+        }
+        if let p = early_listen_port {
+            early_listen_res = some(match n.listen(early_ip, p) {
+                ok(b) => ListenOutcome.Bound(b),
+                err(e) => ListenOutcome.Failed(e),
+            })
+        }
+        signals_deferred = true
+        if early_has_dashboard {
+            _ = start_console(n, early_dashboard, typed.sender(), start, mut out)
+        } else {
+            console_deferred = true
+        }
+        made = some(Link.live(n))
+        net = some(n)
     } else {
         let n = match Net.new() {
             ok(n) => n,
@@ -1635,7 +2474,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
         // A program a hot restart started takes the handoff first, as the old server sends it at
         // once (CAL-909).
-        if let fd = flag(arguments, "--handoff") {
+        if let fd = handoff_flag {
             adoption = receive(i64.parse(fd) ?? -1, holder_fd)
             if adoption == none {
                 out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
@@ -1647,38 +2486,149 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // reads it till then and passes on what's typed, has gone: two reading it at once would
         // each take parts of lines (CAL-909).
         if adoption == none {
-            _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
+            if early_has_dashboard {
+                _ = start_console(n, early_dashboard, typed.sender(), start, mut out)
+            } else {
+                console_deferred = true
+            }
         } else {
-            restarter.console_later(config.console_dashboard.copy())
+            restarter_console_later = true
         }
-        made = some(if config.record_inputs { record_link(n, mut recorder, mut recorder_thread, mut out) } else { Link.live(n) })
+        made = some(if early_record { record_link(n, mut recorder, mut recorder_thread, mut out) } else { Link.live(n) })
         net = some(n)
     }
-    var link = made else return
-    // Vanilla draws a random seed as it reads server.properties, if `level-seed` is empty. It's
-    // a new world's; a world that has one keeps its own.
-    var seed = parse_seed(props.level_seed) ?? random_seed(link.random(8))
-
-    // Mojang's services are found as vanilla's `Main` finds them, before the server starts, and
-    // the discovery document is fetched while it does.
-    let environment = Environment.from_properties(system_property(arguments, "minecraft.api.env"), system_property(arguments, "minecraft.api.discovery.host"))
-    // Calcite's style says which services only when they aren't Mojang's own.
-    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
-    out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
-    var services = Services.new(environment)
-    var fetched = List<Entry>()
-    services.tick(0, mut fetched, mut link)
-    for e in fetched {
-        out.entry("ServerMain", e)
+    var link_opt: Link? = made
+    if link_opt == none {
+        boot_tasks.abort()
+        return
     }
-    // Then usercache.json, as `Services.create` reads it making the name resolver, whose names no
-    // one has get offline profiles where the server doesn't authenticate (CAL-361). An entry whose
-    // `getAsString` throws stops the start here, as `Main` stops on what `Services.create` throws,
-    // before the management server or the world (CAL-1173).
+    var batched_logs = List<(String, Entry)>()
+    var ready_raw_logs = List<RawFileEntry>()
+    var ready_visible_logs = List<Entry>()
+    var env_logged = false
+    var pre_has_old_users = true
+    var pre_access: Access? = none
+    var pre_access_warnings = List<Entry>()
+    var pre_has_quarantine = true
     var user_warnings = List<Entry>()
-    var users = match UserCache.load(join(universe.copy(), String("usercache.json")), mut user_warnings) {
-        ok(u) => u,
-        err(thrown) => {
+    var folder: WorldFolder? = none
+    var folder_modified = false
+    var folder_from_task = false
+    var management: Managing? = none
+    var fast_mode = false
+    var fast_built = false
+    var deferred_plan: WorldBootPlan? = none
+    var network_opt: Network? = none
+    var pending_hydrator: BootHydrator? = none
+    var deferred_level_save: Tag? = none
+    var regions = List<String>()
+    var entity_folders = List<String>()
+    var poi_folders = List<String>()
+    var before_players = List<(String, String)>()
+    var after_players = List<(String, String)>()
+    var world_kind = String()
+    var io_reports = List<IoReport?>()
+    var keeper_deferred = false
+    var players_dir_ready = false
+    var pre_lock: FolderLockResult? = none
+    var pre_has_journals = false
+    var world_boot_ready: WorldBootPlan? = none
+
+    // Harvest `LockOnlyTask` and `WorldBootTask` (already finished behind `Net.new() + listen()`);
+    // defer `Thread.join` until after `took` so OS thread teardown is off the critical path.
+    var users_res_opt: UsersOutcome? = none
+    if let pair = boot_tasks.lock_task.take() {
+        var rx = pair.0
+        if let got = rx.wait() {
+            let LockBootResult { lock: lk, users: u, user_warnings: uw, has_quarantine: hq, has_journals: hj } = got
+            pre_lock = some(lk)
+            user_warnings = uw
+            pre_has_quarantine = hq
+            pre_has_journals = hj
+            users_res_opt = some(u)
+        }
+        boot_tasks.done_threads.push(pair.1)
+    }
+    if let pair = boot_tasks.world_task.take() {
+        var rx = pair.0
+        if let got = rx.wait() {
+            let WorldBootOutcome { ready: r, env: e, has_old_users: hou, access: acc, access_warnings: aw } = got
+            world_boot_ready = r
+            env_box = some(e)
+            pre_has_old_users = hou
+            pre_access = acc
+            pre_access_warnings = aw
+        }
+        boot_tasks.done_threads.push(pair.1)
+    }
+    let BootEnv { options: options, props: restored_props, config: config, pack: pack, environment: environment } = env_box.take()!
+    var props = restored_props
+    var world_view = props.view_distance
+    if not speculative {
+        let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+        out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+        env_logged = true
+    }
+    let level_id = if let lid = peek_level_id.copy() {
+        lid
+    } else {
+        match options.value("world") {
+            ok(w) => w ?? props.level_name.copy(),
+            err(e) => {
+                boot_tasks.abort()
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                if not env_logged {
+                    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                    out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+                }
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+                return
+            },
+        }
+    }
+    let rescue_level = if level_id.is_empty() { String("world") } else { level_id.copy() }
+    let world_path = if let wp = peek_world_path.copy() {
+        wp
+    } else {
+        match level_path(universe.copy(), level_id.copy()) {
+            ok(p) => p,
+            err(message) => {
+                boot_tasks.abort()
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                if not env_logged {
+                    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                    out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+                }
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
+                return
+            },
+        }
+    }
+    let users_res: UsersOutcome = match users_res_opt {
+        some(u) => u,
+        none => match UserCache.load(join(universe.copy(), String("usercache.json")), mut user_warnings) {
+            ok(u) => UsersOutcome.Loaded(u),
+            err(e) => UsersOutcome.Failed(e),
+        },
+    }
+    var users = match users_res {
+        UsersOutcome.Loaded(u) => u,
+        UsersOutcome.Failed(thrown) => {
+            if let lk = pre_lock.take() {
+                lk.abort()
+            }
+            boot_tasks.abort()
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            if not env_logged {
+                let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+            }
             for e in user_warnings {
                 main_log(mut out, e)
             }
@@ -1687,729 +2637,1327 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         },
     }
     users.offline = not props.online_mode
-    for e in user_warnings {
-        main_log(mut out, e)
+    if not user_warnings.is_empty() {
+        if not env_logged {
+            let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+            out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+            env_logged = true
+        }
+        for e in user_warnings {
+            main_log(mut out, e)
+        }
     }
-    // Then the management server, where it's on, as `JsonRpc.create` starts it (CAL-509). A
-    // replay has the requests its clients sent in its log instead.
-    let managed = written.get(String("management-server-enabled")) == some(String("true"))
-    var management: Managing? = none
-    // A hot restart's program starts it once the old server, which has its port, has gone
-    // (CAL-909).
     if managed and replaying == none and adoption == none {
         if let n = net {
-            let started = start_management(written, n, mut out) else return
+            let started = start_management(written, n, mut out) else {
+                if let lk = pre_lock.take() {
+                    lk.abort()
+                }
+                boot_tasks.abort()
+                return
+            }
             management = some(started)
         }
     }
-    // The world's folder, `--world`, else `level-name` (CAL-507).
-    let level_id = match options.value("world") {
-        ok(w) => w ?? props.level_name.copy(),
-        err(e) => {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
-            return
-        },
+    if let pair = boot_tasks.walk_task.take() {
+        var rx = pair.0
+        let got = rx.wait()
+        boot_tasks.done_threads.push(pair.1)
+        if let walk_res = got {
+            players_dir_ready = walk_res.already_dir and walk_res.has_players_data
+            if walk_res.has_old_players {
+                pre_has_old_users = true
+                _ = pre_access.take()
+                pre_access_warnings.clear()
+            }
+            if walk_res.already_dir {
+                if let lk = pre_lock.take() {
+                    folder_from_task = true
+                    var opened = List<Entry>()
+                    var open_err: String? = none
+                    match WorldFolder.finish_open(universe.copy(), level_id.copy(), walk_res, lk, mut opened) {
+                        ok(f) => folder = some(f),
+                        err(msg) => open_err = some(msg),
+                    }
+                    if not opened.is_empty() or open_err != none {
+                        if not env_logged {
+                            let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                            out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+                            env_logged = true
+                        }
+                        for e in opened {
+                            main_log(mut out, e)
+                        }
+                    }
+                    if let message = open_err {
+                        boot_tasks.abort()
+                        if let ListenOutcome.Bound(b) = early_listen_res {
+                            if let n = net { _ = n.stop_listening(b) }
+                        }
+                        out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
+                        return
+                    }
+                    if pre_has_journals {
+                        if let f = folder {
+                            var recovered = List<Entry>()
+                            let now = unsafe { Timestamp.now() }
+                            let dt = now.date_time(unsafe { now.local_offset() })
+                            let rec = recover(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), file_date(dt), after_crash.copy(), mut recovered)
+                            if let Recovery.Done(_) = rec {
+                                folder_modified = true
+                            }
+                            if not recovered.is_empty() {
+                                if not env_logged {
+                                    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                                    out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+                                    env_logged = true
+                                }
+                                for e in recovered {
+                                    main_log(mut out, e)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let lk = pre_lock.take() {
+                    lk.abort()
+                }
+            }
+        }
     }
-    // Then the world's folder is opened, as `validateAndCreateAccess` opens it: made if it's
-    // missing, and locked. A replay reads the chunks its recording read from its log instead.
-    var folder: WorldFolder? = none
-    if replaying == none {
-        var opened = List<Entry>()
-        var failed: String? = none
-        match WorldFolder.open(universe.copy(), level_id.copy(), mut opened) {
-            ok(f) => folder = some(f),
-            err(message) => failed = some(message),
-        }
-        for e in opened {
-            main_log(mut out, e)
-        }
-        if let message = failed {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
-            return
+    if let lk = pre_lock.take() {
+        lk.abort()
+    }
+    // Fast warm-boot commit: when no persistent chunks/bonus chest/old users exist, defer
+    // `World`/`Network` construction until right after `took` so zero heavy heap allocation runs
+    // during `Net.new() + listen()` or on the main thread before ready!
+    if not folder_modified and folder != none {
+        if let plan = world_boot_ready.take() {
+            let held_f = folder.take()!
+            if let pair = plan.bad_dim {
+                boot_tasks.join_done()
+                if not env_logged {
+                    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+                    out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+                }
+                var ignored = List<Entry>()
+                held_f.close(mut ignored)
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                start_failed(mut out, pair.1.copy(), "The server couldn't start: the dimension {pair.0.to_string()}'s folder would be outside the world's")
+                return
+            }
+            _ = link_opt.take()
+            var p = plan
+            let spec_logs = p.spec_logs
+            p.spec_logs = List<(String, Entry)>()
+            let raw_logs = p.raw_logs
+            p.raw_logs = List<RawFileEntry>()
+            let visible_logs = p.visible_logs
+            p.visible_logs = List<Entry>()
+            if env_logged {
+                var rest = spec_logs
+                if not rest.is_empty() {
+                    _ = rest.remove(0)
+                }
+                batched_logs = rest
+            } else {
+                batched_logs = spec_logs
+                ready_raw_logs = raw_logs
+                ready_visible_logs = visible_logs
+            }
+            if not players_dir_ready {
+                _ = PlayerFiles.open(held_f)
+            }
+            let can_defer_net = not p.has_tickets and not p.gen_settings.bonus_chest and not pre_has_old_users and gate_socket == none and not managed and recorder == none and net != none and adoption == none
+            if can_defer_net {
+                folder = some(held_f)
+                deferred_plan = some(p)
+                fast_mode = true
+                fast_built = true
+            } else {
+                let function_level = i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2
+                let mat = materialize_fast_network(p, net!, held_f, props, config, options, pack, environment, arguments, universe.copy(), level_id.copy(), rescue_level.copy(), world_path.copy(), function_level, rng_tape.copy(), entity_trace.copy(), crash_test_flag.copy(), after_crash.copy(), pre_has_quarantine, mut out)
+                let MaterializedFast { network: mnet, hydrator: mhyd, level_tag: mltag, world_kind: mwk, world_view: mwv, before_players: mbp, after_players: map } = mat
+                folder = some(held_f)
+                network_opt = some(mnet)
+                pending_hydrator = some(mhyd)
+                deferred_level_save = some(mltag)
+                world_kind = mwk
+                world_view = mwv
+                before_players = mbp
+                after_players = map
+                fast_mode = true
+                fast_built = true
+            }
         }
     }
-    // Then what the rescue journal holds of a server that didn't stop cleanly is put back into
-    // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
-    // A hot restart's new process leaves it, as the old server may yet run on.
-    let rescue_level = if level_id.is_empty() { String("world") } else { level_id.copy() }
-    if adoption == none {
-        if let f = folder {
-            var recovered = List<Entry>()
-            let now = unsafe { Timestamp.now() }
-            let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            _ = recover(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), mut recovered)
-            for e in recovered {
+    _ = world_boot_ready.take()
+    if not fast_built {
+        if not env_logged {
+            let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+            out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
+            env_logged = true
+        }
+        if not batched_logs.is_empty() {
+            out.entries(batched_logs)
+            batched_logs.clear()
+        }
+        // Standard path (cold boot, flat world, custom pack, replay, hot restart, or recovery).
+        var link = link_opt.take()!
+        var seed = parse_seed(props.level_seed) ?? random_seed(link.random(8))
+        var services = Services.new(environment.copy())
+        var fetched = List<Entry>()
+        services.tick(0, mut fetched, mut link)
+        for e in fetched {
+            out.entry("ServerMain", e)
+        }
+        var level_lines = List<Entry>()
+        var found = FileRead.Absent
+        var stop: (Level, String)? = none
+        let adopting = match adoption {
+            some(_) => true,
+            none => false,
+        }
+        var upgrade_notes = List<UpgradeNote>()
+        if not folder_from_task {
+            if replaying == none {
+                var opened = List<Entry>()
+                var failed: String? = none
+                match WorldFolder.open(universe.copy(), level_id.copy(), mut opened) {
+                    ok(f) => folder = some(f),
+                    err(message) => failed = some(message),
+                }
+                for e in opened {
+                    main_log(mut out, e)
+                }
+                if let message = failed {
+                    if let ListenOutcome.Bound(b) = early_listen_res {
+                        if let n = net { _ = n.stop_listening(b) }
+                    }
+                    out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
+                    return
+                }
+            }
+            if adoption == none {
+                if let f = folder {
+                    var recovered = List<Entry>()
+                    let now = unsafe { Timestamp.now() }
+                    let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
+                    let rec = recover(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, after_crash.copy(), mut recovered)
+                    if let Recovery.Done(_) = rec {
+                        folder_modified = true
+                    }
+                    for e in recovered {
+                        main_log(mut out, e)
+                    }
+                }
+            }
+        }
+        if let held = folder.take() {
+            var f = held
+            if f.has_level() {
+                let now = unsafe { Timestamp.now() }
+                found = match f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines) {
+                    some(data) => match openable(data) {
+                        ok(Openable.Yes) => if adopting and needs_file_fixing(data) {
+                            stop = some((Level.Error, String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")))
+                            FileRead.Absent
+                        } else {
+                            if needs_file_fixing(data) {
+                                folder_modified = true
+                            }
+                            match fix_world(mut f, data, now.unix_ms, mut level_lines, mut upgrade_notes) {
+                                ok(fixed) => FileRead.Read(fixed),
+                                err(message) => {
+                                    stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
+                                    FileRead.Absent
+                                },
+                            }
+                        },
+                        ok(Openable.Old) => {
+                            stop = some((Level.Info, String("This world must be opened in an older version (like 1.6.4) to be safely converted")))
+                            FileRead.Absent
+                        },
+                        ok(Openable.Incompatible) => {
+                            stop = some((Level.Info, String("This world was created by an incompatible version.")))
+                            FileRead.Absent
+                        },
+                        err(message) => {
+                            stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
+                            FileRead.Absent
+                        },
+                    },
+                    none => FileRead.Unreadable,
+                }
+            }
+            folder = some(f)
+        }
+        tell_upgrade(mut management, upgrade_notes)
+        if let s = stop {
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            let (level, line) = s
+            for e in level_lines {
                 main_log(mut out, e)
             }
-        }
-    }
-    // Then its `level.dat`, as `Main` reads it once the folder's open, if it has one: one that
-    // can't be read stops the server. Players new to the world spawn at its spawn, or a new
-    // world's, the flat world's 0, 0. One that's read is checked as `fixAndGetSummaryFromTag`
-    // checks it, then upgraded by the file fixer (CAL-74): moved into 26.3's layout if it was
-    // saved before it, its level data upgraded and given 26.3's version.
-    var level_lines = List<Entry>()
-    var found = FileRead.Absent
-    // Why the server stops before it reads the world: the line vanilla logs, and its level.
-    var stop: (Level, String)? = none
-    // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
-    // it may yet run on, still has open, before it touches it (CAL-909).
-    let adopting = match adoption {
-        some(_) => true,
-        none => false,
-    }
-    // What the upgrade tells the management server's clients, sent once it's done (CAL-1170).
-    var upgrade_notes = List<UpgradeNote>()
-    if let held = folder.take() {
-        var f = held
-        if f.has_level() {
-            let now = unsafe { Timestamp.now() }
-            found = match f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines) {
-                some(data) => match openable(data) {
-                    ok(Openable.Yes) => if adopting and needs_file_fixing(data) {
-                        stop = some((Level.Error, String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")))
-                        FileRead.Absent
-                    } else {
-                        match fix_world(mut f, data, now.unix_ms, mut level_lines, mut upgrade_notes) {
-                            ok(fixed) => FileRead.Read(fixed),
-                            err(message) => {
-                                stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
-                                FileRead.Absent
-                            },
-                        }
-                    },
-                    ok(Openable.Old) => {
-                        stop = some((Level.Info, String("This world must be opened in an older version (like 1.6.4) to be safely converted")))
-                        FileRead.Absent
-                    },
-                    ok(Openable.Incompatible) => {
-                        stop = some((Level.Info, String("This world was created by an incompatible version.")))
-                        FileRead.Absent
-                    },
-                    err(message) => {
-                        stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
-                        FileRead.Absent
-                    },
-                },
-                none => FileRead.Unreadable,
+            if let a = adoption.take() {
+                a.give_up(line.copy())
             }
+            out.log("ServerMain", level, line)
+            if let m = management.take() {
+                let Managing { thread: t, jobs: _, to: to, waker: w } = m
+                var sender = to
+                sender.send(ToManagement.Stop)
+                w.wake()
+                t.join()
+            }
+            return
         }
-        folder = some(f)
-    }
-    tell_upgrade(mut management, upgrade_notes)
-    if let s = stop {
-        let (level, line) = s
+        let level_dat = link.file(found, mut level_lines)
         for e in level_lines {
             main_log(mut out, e)
         }
-        // A hot restart's old server runs on, told why.
-        if let a = adoption.take() {
-            a.give_up(line.copy())
-        }
-        out.log("ServerMain", level, line)
-        // The management server's clients have what they were told, `world/upgrade_failed`
-        // among it, before it closes.
-        if let m = management.take() {
-            let Managing { thread: t, jobs: _, to: to, waker: w } = m
-            var sender = to
-            sender.send(ToManagement.Stop)
-            w.wake()
-            t.join()
-        }
-        return
-    }
-    let level_dat = link.file(found, mut level_lines)
-    for e in level_lines {
-        main_log(mut out, e)
-    }
-    var spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
-    var level_data: LevelData? = none
-    var level_name = props.level_name.copy()
-    // An older world's world gen settings, which it kept in `level.dat`.
-    var older_gen: JavaHashMap<String, Tag>? = none
-    match level_dat {
-        FileRead.Read(data) => {
-            let parsed = LevelData.parse(data)
-            spawn = parsed.spawn.copy()
-            level_name = parsed.name.copy()
-            level_data = some(parsed)
-            if data.contains("WorldGenSettings") {
-                match data["WorldGenSettings"] {
-                    Tag.Compound(g) => older_gen = some(g.copy()),
-                    _ => {},
+        var spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
+        var level_data: LevelData? = none
+        var level_name = props.level_name.copy()
+        var older_gen: JavaHashMap<String, Tag>? = none
+        match level_dat {
+            FileRead.Read(data) => {
+                let parsed = LevelData.parse(data)
+                spawn = parsed.spawn.copy()
+                level_name = parsed.name.copy()
+                level_data = some(parsed)
+                if data.contains("WorldGenSettings") {
+                    match data["WorldGenSettings"] {
+                        Tag.Compound(g) => older_gen = some(g.copy()),
+                        _ => {},
+                    }
                 }
-            }
-        },
-        FileRead.Unreadable => {
-            out.log("ServerMain", Level.Error, "Failed to load world data. World files may be corrupted. Shutting down.")
-            return
-        },
-        // Only a player's file's upgrade throws.
-        FileRead.Absent | FileRead.Threw(_) => {},
-    }
-    // Then the data packs, as `Main` loads them: picked as the world's `level.dat` picks them, or
-    // a new world's as server.properties does, from what's in its `datapacks` folder, which is
-    // made if it's missing. A replay reads the folder as it is, and makes nothing.
-    let safe = options.has("safeMode")
-    if safe {
-        out.log("ServerMain", Level.Warn, "Safe mode active, only vanilla datapack will be loaded")
-    }
-    // The world's folder as `getLevelPath` resolves it, an absolute one as it's given (CAL-1211).
-    let world_path = match level_path(universe, level_id) {
-        ok(p) => p,
-        err(message) => {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
-            return
-        },
-    }
-    var picks = DataPacks { enabled: ["vanilla"], disabled: [] }
-    var flags = VANILLA_FEATURES
-    var init = true
-    if let d = level_data {
-        if let p = d.packs {
-            picks = p.copy()
-        }
-        flags = d.features
-        init = false
-    } else {
-        picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
-    }
-    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags }
-    var allow = AllowList.nothing()
-    if let f = folder {
-        allow = f.allow.copy()
-    } else {
-        var unlogged = List<Entry>()
-        allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
-    }
-    let boot = load_data(setup, mut allow, mut out) else return
-    // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
-    // their functions (D567).
-    var function_lines = List<Entry>()
-    let (world_data, function_files, packs_shown) = world_data_of(setup, boot, mut allow, mut function_lines)
-    // Then what the world generates with, as `getLevelDataAndDimensions` reads it on a worker for
-    // a world that has a `level.dat`: its seed and its Overworld's generator are the world's from
-    // then on, whatever server.properties says. A new world's are server.properties' (D238).
-    // A new demo world is `DEMO_OPTIONS`' and a normal one, whatever server.properties says, and
-    // gets a bonus chest, as a new world does with `--bonusChest` (CAL-507).
-    let demo = options.has("demo")
-    if demo and level_data == none {
-        seed = i64(String("North Carolina").java_hash())
-        props.level_type = String("minecraft:normal")
-        props.generate_structures = true
-    }
-    var gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, props.level_type)
-    if level_data == none {
-        // The world preset `level-type` names, as `WorldDimensionData.create` finds it in the
-        // registry, a pack's too, or the normal one, which it warns of (CAL-499).
-        let (preset, known_preset) = preset_of(props.level_type, boot.registries)
-        if not known_preset {
-            out.entry("Worker-Main-1", Entry.warn("Failed to parse level-type {props.level_type}, defaulting to {preset}"))
-        }
-        gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, preset.copy())
-        if not WorldGenSettings.builds(preset.copy()) {
-            if let dimensions = preset_dimensions(world_data, preset.copy()) {
-                gen_settings = WorldGenSettings.of_preset(seed, props.generate_structures, dimensions)
-            }
-        }
-        props.level_type = preset
-    }
-    if level_data == none and props.level_type == "minecraft:flat" {
-        // A new flat world's Overworld has the settings `generator-settings` reads as, even in
-        // part, its errors logged, as `WorldDimensionData.create` has `resultOrPartial` log them;
-        // the preset's where they don't read at all (CAL-500).
-        let flat_read = FlatSettings.read_in(props.generator_settings, boot.registries)
-        if not flat_read.errors.is_empty() {
-            out.entry("Worker-Main-1", Entry.error(join_errors(flat_read.errors)))
-        }
-        if flat_read.unknown_biome and flat_read.settings != none {
-            out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
-        }
-        if let s = flat_read.settings {
-            gen_settings = gen_settings.with_flat(s.copy().decoded_in(boot.registries).tag())
-        }
-    }
-    gen_settings.bonus_chest = demo or options.has("bonusChest")
-    if level_data != none {
-        gen_settings = world_gen_of(folder, older_gen, boot.registries, mut link, mut out)
-        seed = gen_settings.seed
-        props.level_type = gen_settings.overworld_type()
-    }
-    // What they picked is what the world keeps. It's always written, even when it's only
-    // `vanilla`, as vanilla's default is one object, which a pick never is.
-    var picked: LevelData? = none
-    if let d = level_data {
-        var data = d.copy()
-        data.packs = some(boot.selected.copy())
-        data.features = boot.features
-        picked = some(data)
-    } else {
-        // Vanilla logs it on a worker, once the registries are loaded.
-        out.write("Worker-Main-1", Level.Info, "No existing world data, creating new world", Look.Quiet)
-        // A demo's is `DEMO_SETTINGS`: `Demo World`, never hardcore, and with
-        // `WorldDataConfiguration.DEFAULT`, whatever packs the server loaded: `DataPackConfig.DEFAULT`
-        // and `FeatureFlags.DEFAULT_FLAGS` themselves, which `lenientOptionalFieldOf` leaves out of
-        // level.dat (CAL-536).
-        // Its game type and difficulty are `DEMO_SETTINGS`' too, survival and normal, until the
-        // server sets them from server.properties.
-        let name = if demo { String("Demo World") } else { props.level_name.copy() }
-        let game_type = if demo { GameType.Survival } else { props.gamemode }
-        let difficulty = if demo { Difficulty.Normal } else { props.difficulty }
-        var data = LevelData.new_world(name.copy(), game_type, difficulty, props.hardcore and not demo, boot.selected.copy(), boot.features)
-        if demo {
-            data.packs = none
-            data.features = VANILLA_FEATURES
-        }
-        picked = some(data)
-        level_name = name
-    }
-    // What `Main` writes to `level.dat` before the server starts, as it's loaded or made.
-    let loaded_data = picked.copy()
-    // The difficulty is server.properties', as `forceDifficulty` sets it as the server starts,
-    // and a hardcore world's is hard.
-    if let kept = picked.take() {
-        var data = kept
-        data.difficulty.difficulty = if data.difficulty.hardcore { Difficulty.Hard } else { props.difficulty }
-        picked = some(data)
-    }
-    level_data = picked
-    // Its feature flags, which its game rules are saved by (CAL-170).
-    let world_features = boot.features
-    // The dimensions the world runs with, its packs' standing in for its own (CAL-92).
-    let stems = baked_stems(gen_settings.dimensions, world_data)
-    // What a crash report says of the server that doesn't change as it runs, `fillSystemReport`'s
-    // (CAL-507), with the world's lifecycle as its dimensions and packs make it (CAL-1131).
-    let lifecycle = world_lifecycle(stems, boot.registries, boot.packs)
-    let (before_players, after_players) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.available.copy(), lifecycle, boot.features, seed, options)
-    var language = Language.empty()
-    var loaded_world: World? = none
-    var text_filter: TextFilter? = none
-    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
-    var world = loaded_world else return
-    if let d = world_data {
-        world.set_data(d)
-    }
-    // A dimension whose folder a `..` takes out of `dimensions`, which only a zip pack's entry or
-    // a hand-made `world_gen_settings` names, stops the server as vanilla's `createLevels` throws
-    // making its level, `Identifier.resolveAgainst`; before any of its files are touched, where
-    // vanilla has made the Overworld first (CAL-1181).
-    if let f = folder {
-        for d in world.dims {
-            if let err(e) = dimension_folder(f, d.id) {
-                start_failed(mut out, e, "The server couldn't start: the dimension {d.id.to_string()}'s folder would be outside the world's")
-                return
-            }
-        }
-    }
-    world.functions = function_files
-    // Where its packs are found again, for `/reload` (D572).
-    world.packs_setup = some(setup.copy())
-    world.allow = some(allow.copy())
-    world.settings.force_view_distance = config.force_view_distance
-    world.settings.chunk_send_cap = config.chunk_send_cap
-    world.settings.chunk_send_multiplier = config.chunk_send_multiplier
-    world.settings.chunk_send_boost = config.chunk_send_boost
-    world.settings.chunk_send_batches = config.chunk_send_batches
-    world.settings.player_chunk_loads = config.player_chunk_loads
-    world.settings.chunk_workers = config.chunk_workers
-    world.settings.rig_gate = config.rig_gate
-    world.settings.rig_unpaced = config.rig_unpaced
-    world.settings.stage_times = flag(arguments, "--stage-times")
-    // What panics inside the jobs whose panics are contained, for the crash rig (CAL-1046).
-    if let directives = flag(arguments, "--contain-test") {
-        match ContainTest.read(directives) {
-            ok(t) => world.settings.contain_test = t,
-            err(e) => {
-                out.log("ServerMain", Level.Error, e)
+            },
+            FileRead.Unreadable => {
+                if let f = folder.take() {
+                    var ignored = List<Entry>()
+                    f.close(mut ignored)
+                }
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                out.log("ServerMain", Level.Error, "Failed to load world data. World files may be corrupted. Shutting down.")
                 return
             },
+            FileRead.Absent | FileRead.Threw(_) => {},
         }
-        for d in 0..world.dims.len() {
-            if let c = world.dims[d].context.take() {
-                var context = c
-                context.contain_test = world.settings.contain_test
-                world.dims[d].context = some(context)
+        let safe = options.has("safeMode")
+        if safe {
+            out.log("ServerMain", Level.Warn, "Safe mode active, only vanilla datapack will be loaded")
+        }
+        var picks = DataPacks { enabled: ["vanilla"], disabled: [] }
+        var flags = VANILLA_FEATURES
+        var init = true
+        if let d = level_data {
+            if let p = d.packs {
+                picks = p.copy()
             }
+            flags = d.features
+            init = false
+        } else {
+            picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
         }
-    }
-    // A chunk that can't be read or saved gets a report in `debug/`, as `storeChunkIoError`
-    // writes one; a replay writes none (CAL-507).
-    if replaying == none {
-        let cpus = unsafe { processors() }
-        for d in 0..world.dims.len() {
-            let id = world.dims[d].id.to_string()
-            if let c = world.dims[d].context.take() {
-                var context = c
-                context.io_report = some(IoReport { level: level_id.copy(), dimension: id, processors: cpus })
-                world.dims[d].context = some(context)
-            }
-        }
-    }
-    // `--forceUpgrade` and `--recreateRegionFiles`, as `Main.forceUpgrade` runs before the server
-    // starts, each dimension's chunks gone through (CAL-507).
-    if options.has("forceUpgrade") or options.has("recreateRegionFiles") {
+        let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags }
+        var allow = AllowList.nothing()
         if let f = folder {
-            var dims = List<UpgradeDimension>()
-            var compression = Compression.Deflate
+            allow = f.allow.copy()
+        } else {
+            var unlogged = List<Entry>()
+            allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
+        }
+        let (boot, pre_advs, pre_recs) = load_data(setup, mut allow, mut out) else {
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            return
+        }
+        let found_packs = boot.found_packs.copy()
+        var function_lines = List<Entry>()
+        let (world_data, function_files, packs_shown) = world_data_of(setup, boot, mut allow, mut function_lines)
+        let demo = options.has("demo")
+        if demo and level_data == none {
+            seed = i64(String("North Carolina").java_hash())
+            props.level_type = String("minecraft:normal")
+            props.generate_structures = true
+        }
+        var gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, props.level_type)
+        if level_data == none {
+            let (preset, known_preset) = preset_of(props.level_type, boot.registries)
+            if not known_preset {
+                out.entry("Worker-Main-1", Entry.warn("Failed to parse level-type {props.level_type}, defaulting to {preset}"))
+            }
+            gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, preset.copy())
+            if not WorldGenSettings.builds(preset.copy()) {
+                if let dimensions = preset_dimensions(world_data, preset.copy()) {
+                    gen_settings = WorldGenSettings.of_preset(seed, props.generate_structures, dimensions)
+                }
+            }
+            props.level_type = preset
+        }
+        if level_data == none and props.level_type == "minecraft:flat" {
+            let flat_read = FlatSettings.read_in(props.generator_settings, boot.registries)
+            if not flat_read.errors.is_empty() {
+                out.entry("Worker-Main-1", Entry.error(join_errors(flat_read.errors)))
+            }
+            if flat_read.unknown_biome and flat_read.settings != none {
+                out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
+            }
+            if let s = flat_read.settings {
+                gen_settings = gen_settings.with_flat(s.copy().decoded_in(boot.registries).tag())
+            }
+        }
+        gen_settings.bonus_chest = demo or options.has("bonusChest")
+        if level_data != none {
+            gen_settings = world_gen_of(folder, older_gen, none, boot.registries, mut link, mut out)
+            seed = gen_settings.seed
+            props.level_type = gen_settings.overworld_type()
+        }
+        var picked: LevelData? = none
+        if let d = level_data {
+            var data = d.copy()
+            data.packs = some(boot.selected.copy())
+            data.features = boot.features
+            picked = some(data)
+        } else {
+            out.write("Worker-Main-1", Level.Info, "No existing world data, creating new world", Look.Quiet)
+            let name = if demo { String("Demo World") } else { props.level_name.copy() }
+            let game_type = if demo { GameType.Survival } else { props.gamemode }
+            let difficulty = if demo { Difficulty.Normal } else { props.difficulty }
+            var data = LevelData.new_world(name.copy(), game_type, difficulty, props.hardcore and not demo, boot.selected.copy(), boot.features)
+            if demo {
+                data.packs = none
+                data.features = VANILLA_FEATURES
+            }
+            picked = some(data)
+            level_name = name
+        }
+        let loaded_data = picked.copy()
+        if let kept = picked.take() {
+            var data = kept
+            data.difficulty.difficulty = if data.difficulty.hardcore { Difficulty.Hard } else { props.difficulty }
+            picked = some(data)
+        }
+        level_data = picked
+        let world_features = boot.features
+        let stems = baked_stems(gen_settings.dimensions, world_data)
+        let lifecycle = world_lifecycle(stems, boot.registries, boot.packs)
+        let (bp, ap) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.available.copy(), lifecycle, boot.features, seed, options)
+        before_players = bp
+        after_players = ap
+        var language = Language.empty()
+        var loaded_world: World? = none
+        var text_filter: TextFilter? = none
+        let configuration_opt = load_configuration(props, seed, stems, world_data.copy(), pack.copy(), boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut out)
+        let configuration = configuration_opt else {
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            return
+        }
+        var world = loaded_world else {
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            return
+        }
+        if let d = world_data {
+            world.set_data(d)
+        }
+        if let f = folder {
             for d in world.dims {
-                var dim = UpgradeDimension { folder: f.dimension(d.id) }
-                if let c = d.context {
-                    compression = c.compression
-                    dim.dimension = c.dimension.copy()
-                    dim.generator = c.generator.copy()
+                if let err(e) = dimension_folder(f, d.id) {
+                    if let held = folder.take() {
+                        var ignored = List<Entry>()
+                        held.close(mut ignored)
+                    }
+                    if let ListenOutcome.Bound(b) = early_listen_res {
+                        if let n = net { _ = n.stop_listening(b) }
+                    }
+                    start_failed(mut out, e, "The server couldn't start: the dimension {d.id.to_string()}'s folder would be outside the world's")
+                    return
                 }
-                dims.push(dim)
             }
-            force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
         }
-    }
-    // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
-    // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
-    // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
-    // leaves it, as the old server, which just saved it, may yet run on.
-    if adoption == none {
-        if let f = folder {
+        world.functions = function_files
+        world.packs_setup = some(setup.copy())
+        world.allow = some(allow.copy())
+        world.settings.force_view_distance = config.force_view_distance
+        world.settings.chunk_send_cap = config.chunk_send_cap
+        world.settings.chunk_send_multiplier = config.chunk_send_multiplier
+        world.settings.chunk_send_boost = config.chunk_send_boost
+        world.settings.chunk_send_batches = config.chunk_send_batches
+        world.settings.player_chunk_loads = config.player_chunk_loads
+        world.settings.chunk_workers = config.chunk_workers
+        world.settings.rig_gate = config.rig_gate
+        world.settings.rig_unpaced = config.rig_unpaced
+        world.settings.stage_times = flag(arguments, "--stage-times")
+        if let directives = flag(arguments, "--contain-test") {
+            match ContainTest.read(directives) {
+                ok(t) => world.settings.contain_test = t,
+                err(e) => {
+                    if let f = folder.take() {
+                        var ignored = List<Entry>()
+                        f.close(mut ignored)
+                    }
+                    if let ListenOutcome.Bound(b) = early_listen_res {
+                        if let n = net { _ = n.stop_listening(b) }
+                    }
+                    out.log("ServerMain", Level.Error, e)
+                    return
+                },
+            }
+            for d in 0..world.dims.len() {
+                if let c = world.dims[d].context.take() {
+                    var context = c
+                    context.contain_test = world.settings.contain_test
+                    world.dims[d].context = some(context)
+                }
+            }
+        }
+        if replaying == none {
+            let cpus = unsafe { processors() }
+            for d in 0..world.dims.len() {
+                let id = world.dims[d].id.to_string()
+                let rep = some(IoReport { level: level_id.copy(), dimension: id, processors: cpus })
+                io_reports.push(rep.copy())
+                if let c = world.dims[d].context.take() {
+                    var context = c
+                    context.io_report = rep
+                    world.dims[d].context = some(context)
+                }
+            }
+        }
+        if options.has("forceUpgrade") or options.has("recreateRegionFiles") {
+            if let f = folder {
+                var dims = List<UpgradeDimension>()
+                var compression = Compression.Deflate
+                for d in world.dims {
+                    var dim = UpgradeDimension { folder: f.dimension(d.id) }
+                    if let c = d.context {
+                        compression = c.compression
+                        dim.dimension = c.dimension.copy()
+                        dim.generator = c.generator.copy()
+                    }
+                    dims.push(dim)
+                }
+                force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
+            }
+        }
+        if adoption == none {
             if let d = loaded_data {
-                var save_lines = List<Entry>()
-                f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
-                for e in save_lines {
-                    main_log(mut out, e)
+                if let f = folder {
+                    var save_lines = List<Entry>()
+                    f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
+                    for e in save_lines {
+                        main_log(mut out, e)
+                    }
                 }
             }
         }
-    }
-    // The overworld's game rules, `data/minecraft/game_rules.dat`, of which the spawn search
-    // reads `respawn_radius`.
-    let rules = rules_of(folder, world_features, mut link, mut out)
-    let respawn_radius = rules.respawn_radius
-    // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
-    let pregen_tasks = pregen_of(folder, mut link, mut out)
-    // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut link, mut out)
-
-    // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
-    // or more is the one listened on, not `server-port` (CAL-507).
-    let port_given = match options.port() {
-        ok(p) => p,
-        err(e) => {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
-            return
-        },
-    }
-    match options.value("serverId") {
-        ok(_) => {},
-        err(e) => {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
-            return
-        },
-    }
-    if port_given >= 0 {
-        props.server_port = port_given
-    }
-    say(mut out, Level.Info, "Starting minecraft server version {game_version()}", Look.Quiet)
-    say(mut out, Level.Info, "Loading properties", Look.Quiet)
-    say(mut out, Level.Info, "Default game type: {props.gamemode.constant()}", Look.Quiet)
-    let settings = LoginSettings {
-        online_mode: props.online_mode,
-        accepts_transfers: props.accepts_transfers,
-        compression_threshold: props.network_compression_threshold,
-        log_ips: props.log_ips,
-        prevent_proxy_connections: props.prevent_proxy_connections,
-        velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
-        rate_limit: props.rate_limit,
-        login_throttle: config.login_throttle,
-        restart_transfer_address: config.restart_transfer_address.copy(),
-        allowed_connection_ids: parse_connection_ids(props.allowed_connection_ids),
-        key_rotation_period_seconds: props.key_rotation_period_seconds,
-    }
-    let world_view = world.settings.server_view()
-    // Each dimension's chunks are read from its region files, as its `ChunkMap` reads them: the
-    // Overworld's in the world's folder, the others' in their own (CAL-69).
-    var regions = List<String>()
-    // And its entities from its `entities` folder's (CAL-148).
-    var entity_folders = List<String>()
-    // And its points of interest from its `poi` folder's (CAL-160).
-    var poi_folders = List<String>()
-    if let f = folder {
-        for d in world.dims {
-            regions.push(join(f.dimension(d.id), String("region")))
-            entity_folders.push(join(f.dimension(d.id), String("entities")))
-            poi_folders.push(join(f.dimension(d.id), String("poi")))
+        var no_preload: Map<String, PreloadedDat>? = none
+        var dat_lines = List<Entry>()
+        let rules = rules_of(folder, world_features, mut no_preload, mut link, mut dat_lines)
+        let respawn_radius = rules.respawn_radius
+        let pregen_tasks = pregen_of(folder, mut no_preload, mut link, mut dat_lines)
+        let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut no_preload, mut link, mut dat_lines)
+        for e in dat_lines {
+            main_log(mut out, e)
         }
-    }
-    // The card names the world's preset as the create-world screen does, such as `Default` or
-    // `Superflat`: the one its Overworld's generated as.
-    let preset = match noise_settings_of(props.level_type) {
-        none => "flat",
-        some(s) => if s == "minecraft:large_biomes" { "large_biomes" } else if s == "minecraft:amplified" { "amplified" } else { "normal" },
-    }
-    let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
-    var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
-    network.set_restart_into_from_rcon(config.restart_into_from_rcon)
-    // The packs the repository has from the start, as `configurePackRepository` found them, till
-    // `/reload` or `datapack list` finds them again (CAL-1178).
-    network.find_packs_at_start()
-    // What crashed the server before is kept out of the world as it loads, and after a crash
-    // what its report names is added first (CAL-1045). The crash rig's `--crash-test
-    // entity=NAME` has the entity named that panic in its tick.
-    network.load_quarantine(flag(arguments, "--after-crash"))
-    if let test = flag(arguments, "--crash-test") {
-        if test.starts_with("entity=") {
-            network.set_crash_test_entity(test[7..])
+        let port_given = match options.port() {
+            ok(p) => p,
+            err(e) => {
+                if let f = folder.take() {
+                    var ignored = List<Entry>()
+                    f.close(mut ignored)
+                }
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+                return
+            },
         }
-    }
-    // The crash keeper, the server's panic hook on a thread of its own, which writes the crash
-    // report, lets the saving threads finish what they were handed and quarantines what crashed
-    // it (CAL-1044). This thread is the server's, as a report's `-- Head --` names it. A replay
-    // has none, as it saves nothing.
-    if replaying == none {
-        thread_name("Server thread")
-        network.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
-        network.tell_keeper()
-    }
-    network.set_rejoin_message(config.restart_rejoin_message.copy())
-    // A hot restart's program goes on counting entity IDs from the old server's, before anything's
-    // loaded, so no ID a client knows is given again (CAL-909).
-    if let a = adoption {
-        if let s = a.handed() {
-            network.continue_counts(s)
+        match options.value("serverId") {
+            ok(_) => {},
+            err(e) => {
+                if let f = folder.take() {
+                    var ignored = List<Entry>()
+                    f.close(mut ignored)
+                }
+                if let ListenOutcome.Bound(b) = early_listen_res {
+                    if let n = net { _ = n.stop_listening(b) }
+                }
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+                return
+            },
         }
-    }
-    var players: PlayerFiles? = none
-    if let f = folder {
-        players = some(PlayerFiles.open(f))
-    }
-    network.set_spawn(spawn, respawn_radius, players)
-    if let f = folder {
-        network.set_progress(some(ProgressFiles.advancements(f)))
-        network.set_stats(some(ProgressFiles.stats(f)))
-    }
-    // A level not yet `initialized` gets its bonus chest where its settings say, and with
-    // `--demo` each player's game mode is a `DemoMode` (CAL-507).
-    network.set_bonus_chest(gen_settings.bonus_chest)
-    network.set_demo(demo)
-    // `initServer` sets the world's game type to the properties' every start, `setGameType`, so
-    // level.dat's `GameType` follows them (CAL-1128).
-    if let kept = level_data.take() {
-        var data = kept
-        data.game_type = props.gamemode
-        level_data = some(data)
-    }
-    network.set_level(level_data, level_name, String("calcite"))
-    // Taped from before the levels' randoms are made, so what draws as they're made is on it.
-    let rng_tape = flag(arguments, "--rng-tape")
-    if rng_tape != none {
-        network.tape_levels()
-    }
-    network.set_world_state(world_state)
-    // The idle timeout, and server.properties as it was written, which `setidletimeout` writes
-    // back; a replay writes nothing (CAL-356).
-    var kept_properties: Properties? = none
-    if replaying == none {
-        kept_properties = some(written.copy())
-    }
-    network.set_idle_timeout(props.player_idle_timeout, kept_properties)
-    network.set_text_filter(text_filter)
-    let entity_trace = flag(arguments, "--entity-trace")
-    if entity_trace != none {
-        network.trace_entities()
-        if arguments.contains("--entity-controls") {
-            network.trace_mob_controls()
+        if port_given >= 0 {
+            props.server_port = port_given
         }
-    }
-    if let base = parse_seed(config.level_random_seed) {
-        network.seed_entities(base)
-        network.save_by_ticks()
-    } else {
-        network.seed_entities_at_random()
-    }
-    if let text = flag(arguments, "--rng-reseed") {
-        let parts = text.split(",")
-        let at = match parse_long(parts[0].copy(), 10) {
-            ok(t) => t,
-            err(_) => fail "--rng-reseed takes a game time, not {text}",
+        say(mut out, Level.Info, "Starting minecraft server version {game_version()}", Look.Quiet)
+        say(mut out, Level.Info, "Loading properties", Look.Quiet)
+        say(mut out, Level.Info, "Default game type: {props.gamemode.constant()}", Look.Quiet)
+        let settings = LoginSettings {
+            online_mode: props.online_mode,
+            accepts_transfers: props.accepts_transfers,
+            compression_threshold: props.network_compression_threshold,
+            log_ips: props.log_ips,
+            prevent_proxy_connections: props.prevent_proxy_connections,
+            velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
+            rate_limit: props.rate_limit,
+            login_throttle: config.login_throttle,
+            restart_transfer_address: config.restart_transfer_address.copy(),
+            allowed_connection_ids: parse_connection_ids(props.allowed_connection_ids),
+            key_rotation_period_seconds: props.key_rotation_period_seconds,
         }
-        let base = parse_seed(config.level_random_seed) else fail String("--rng-reseed needs level-random-seed in calcite.properties")
-        network.reseed_levels(at, base)
-        for i in 1..parts.len() {
-            let piece = parts[i].copy()
-            let eq = piece.find_last("=") else fail "--rng-reseed takes LEVEL=TIME after its time, not {piece}"
-            let level = piece[0..eq]
-            match parse_long(piece[eq + 1..piece.len()], 10) {
-                ok(t) => network.reseed_level_at(level, t),
-                err(_) => fail "--rng-reseed takes LEVEL=TIME after its time, not {piece}",
+        world_view = world.settings.server_view()
+        if let f = folder {
+            for d in world.dims {
+                regions.push(join(f.dimension(d.id), String("region")))
+                entity_folders.push(join(f.dimension(d.id), String("entities")))
+                poi_folders.push(join(f.dimension(d.id), String("poi")))
             }
         }
-    }
-    if let text = flag(arguments, "--rng-ticks") {
-        match parse_long(text.copy(), 10) {
-            ok(s) => network.ticks_after_reseed(i32.wrap(s)),
-            err(_) => fail "--rng-ticks takes a random tick speed, not {text}",
+        let preset = match noise_settings_of(props.level_type) {
+            none => "flat",
+            some(s) => if s == "minecraft:large_biomes" { "large_biomes" } else if s == "minecraft:amplified" { "amplified" } else { "normal" },
         }
+        world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
+        var built_net = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+        built_net.set_restart_into_from_rcon(config.restart_into_from_rcon)
+        if not found_packs.is_empty() {
+            built_net.set_known_packs(found_packs)
+        } else {
+            built_net.find_packs_at_start()
+        }
+        if not pre_has_quarantine and after_crash == none {
+            built_net.set_empty_quarantine()
+        } else {
+            built_net.load_quarantine(after_crash.copy())
+        }
+        if let test = crash_test_flag {
+            if test.starts_with("entity=") {
+                built_net.set_crash_test_entity(test[7..])
+            }
+        }
+        if replaying == none {
+            if gated_fd < 0 and crash_test_flag == none {
+                keeper_deferred = true
+            } else {
+                thread_name("Server thread")
+                built_net.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
+                built_net.tell_keeper()
+            }
+        }
+        built_net.set_rejoin_message(config.restart_rejoin_message.copy())
+        if let a = adoption {
+            if let s = a.handed() {
+                built_net.continue_counts(s)
+            }
+        }
+        var players: PlayerFiles? = none
+        if let f = folder {
+            players = some(PlayerFiles.open(f))
+        }
+        built_net.set_spawn(spawn.copy(), respawn_radius, players)
+        if let f = folder {
+            built_net.set_progress(some(ProgressFiles.advancements(f)))
+            built_net.set_stats(some(ProgressFiles.stats(f)))
+        }
+        built_net.set_bonus_chest(gen_settings.bonus_chest)
+        built_net.set_demo(demo)
+        if let kept = level_data.take() {
+            var data = kept
+            data.game_type = props.gamemode
+            level_data = some(data)
+        }
+        built_net.set_level(level_data, level_name, String("calcite"))
+        if rng_tape != none {
+            built_net.tape_levels()
+        }
+        built_net.set_world_state(world_state)
+        var kept_properties: Properties? = none
+        if replaying == none {
+            kept_properties = some(written.copy())
+        }
+        built_net.set_idle_timeout(props.player_idle_timeout, kept_properties)
+        built_net.set_text_filter(text_filter)
+        if entity_trace != none {
+            built_net.trace_entities()
+            if arguments.contains("--entity-controls") {
+                built_net.trace_mob_controls()
+            }
+        }
+        if let base = parse_seed(config.level_random_seed) {
+            built_net.seed_entities(base)
+            built_net.save_by_ticks()
+        } else {
+            built_net.seed_entities_at_random()
+        }
+        if let text = flag(arguments, "--rng-reseed") {
+            let parts = text.split(",")
+            let at = match parse_long(parts[0].copy(), 10) {
+                ok(t) => t,
+                err(_) => fail "--rng-reseed takes a game time, not {text}",
+            }
+            let base = parse_seed(config.level_random_seed) else fail String("--rng-reseed needs level-random-seed in calcite.properties")
+            built_net.reseed_levels(at, base)
+            for i in 1..parts.len() {
+                let piece = parts[i].copy()
+                let eq = piece.find_last("=") else fail "--rng-reseed takes LEVEL=TIME after its time, not {piece}"
+                let level = piece[0..eq]
+                match parse_long(piece[eq + 1..piece.len()], 10) {
+                    ok(t) => built_net.reseed_level_at(level, t),
+                    err(_) => fail "--rng-reseed takes LEVEL=TIME after its time, not {piece}",
+                }
+            }
+        }
+        if let text = flag(arguments, "--rng-ticks") {
+            match parse_long(text.copy(), 10) {
+                ok(s) => built_net.ticks_after_reseed(i32.wrap(s)),
+                err(_) => fail "--rng-ticks takes a random tick speed, not {text}",
+            }
+        }
+        built_net.set_world_gen(gen_settings.write(), gen_settings.structures)
+        built_net.set_pregen(pregen_tasks)
+        built_net.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
+        network_opt = some(built_net)
     }
-    network.set_world_gen(gen_settings.write(), gen_settings.structures)
-    network.set_pregen(pregen_tasks)
-    // Then what's saved is written on the saver's thread. A replay has no folder, and saves
-    // nothing.
-    if let f = folder {
-        network.open_saving(PlayerFiles.open(f), f.path.copy())
-    }
-    network.open_world(regions)
-    network.open_entities(entity_folders)
-    network.open_pois(poi_folders)
-    // Then the rescue journal, on the saver's thread and each entity thread, once the world's open
-    // (CAL-1039, CAL-1040). A replay has no folder, and no journal.
-    if config.rescue_journal and folder != none {
-        let journal = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: hex(random_bytes(16)), started_ms: unsafe { Timestamp.now() }.unix_ms, prefix: String("journal") }
-        network.open_journal(journal, config.rescue_interval_ticks)
-    }
-    // Then each level's saved tickets are activated, and the first tick waits for the chunks
-    // they load, as `prepareLevels` waits (D319).
-    network.prepare_levels()
-    let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
-    network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
-    let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
-    say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
-    // Where players reach it, in Calcite's words: from this machine, where it listens on every
-    // address.
-    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
-    let port = u16.try_from(props.server_port) ?? 0
-    if port == 0 and props.server_port != 0 {
-        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
-        say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
-        say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-        failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
-        return
-    }
-    // A hot restart's program takes the old server's listening socket over instead, once it lets go
-    // (CAL-909).
-    restarter.port = port
-    // Behind the gate, which listens on the port and offers each client on the supervisor's
-    // channel, the server listens nowhere itself (CAL-1041).
-    let gate_socket = flag(arguments, "--gate-socket")
-    if let name = gate_socket {
-        network.set_gate(name.copy())
-        let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
-        restarter.port = gate_port
-        network.set_listen_port(gate_port)
-    } else if adoption == none {
-        match network.listen(props.server_ip, port) {
-            ok(bound) => {
-                restarter.port = bound
-                network.set_listen_port(bound)
+    var saving_deferred = false
+    var whitelisted: usize? = none
+    var took: u64 = 0
+    if let plan = deferred_plan.take() {
+        // Ultra-fast empty-prepare warm boot: every file, lock, symlink walk, `.dat` save, port
+        // bind, usercache, access list, and startup log runs BEFORE `took`; `World`/`Network`
+        // objects are materialized immediately after `took` before the first tick!
+        let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
+        let enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
+        let use_raw_fast = not ready_raw_logs.is_empty() and pre_access_warnings.is_empty()
+        if not use_raw_fast {
+            ready_raw_logs.clear()
+            let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+            batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+        }
+        let port = u16.try_from(props.server_port) ?? 0
+        if port == 0 and props.server_port != 0 {
+            if use_raw_fast {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            if let f = folder {
+                var ignored = List<Entry>()
+                f.save_level(plan.data.write(unsafe { Timestamp.now() }.unix_ms), mut ignored)
+            }
+            say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
+            say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
+            say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+            boot_tasks.join_done()
+            failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+            return
+        }
+        let listen_res: ListenOutcome = if early_listen_port == some(port) and early_listen_res != none {
+            early_listen_res.take()!
+        } else {
+            if let ListenOutcome.Bound(b) = early_listen_res.take() {
+                if let n = net { _ = n.stop_listening(b) }
+            }
+            match net!.listen(props.server_ip, port) {
+                ok(b) => ListenOutcome.Bound(b),
+                err(e) => ListenOutcome.Failed(e),
+            }
+        }
+        match listen_res {
+            ListenOutcome.Bound(bound) => {
+                bound_port = bound
             },
-            err(e) => {
+            ListenOutcome.Failed(e) => {
+                if use_raw_fast {
+                    let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                    batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                }
+                if not batched_logs.is_empty() {
+                    out.entries(batched_logs)
+                    batched_logs.clear()
+                }
+                if let f = folder {
+                    var ignored = List<Entry>()
+                    f.save_level(plan.data.write(unsafe { Timestamp.now() }.unix_ms), mut ignored)
+                }
+                let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
                 say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+                boot_tasks.join_done()
                 failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
                 return
             },
         }
-    }
-    if config.velocity_forwarding {
-        say(mut out, Level.Info, "Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them", Look.Quiet)
-    } else if not props.online_mode {
-        say(mut out, Level.Warn, "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!", Look.Quiet)
-        say(mut out, Level.Warn, "The server will make no attempt to authenticate usernames. Beware.", Look.Quiet)
-        say(mut out, Level.Warn, "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.", Look.Quiet)
-        say(mut out, Level.Warn, "To change this, set \"online-mode\" to \"true\" in the server.properties file.", Look.Quiet)
-    }
-    // Then the lists from before 1.7.6 are converted, as `convertOldUsers` converts them once the
-    // server listens and has warned of offline mode, and usercache.json is written, with the
-    // players found, where any step went through, as one with nothing to convert does (CAL-705,
-    // CAL-742). Where the server authenticates, each player is asked of Mojang's profiles
-    // (CAL-840). A replay converts nothing.
-    var conversion = List<Entry>()
-    let converting = replaying == none
-    if converting {
+        if not use_raw_fast {
+            if config.velocity_forwarding {
+                batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+            } else if not props.online_mode {
+                batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+            }
+        }
         users.writes_back()
-        let now = unsafe { Timestamp.now() }.unix_ms
-        var converted = Converted { converted: false, found: List<Named>() }
-        if props.online_mode {
-            converted = convert_old_users(String("."), some(world_path.copy()), op_level, now, mut network, mut conversion)
+        users.save()
+        var access_warnings = List<Entry>()
+        var access = if let pre = pre_access.take() {
+            access_warnings = pre_access_warnings
+            pre
         } else {
-            var offline = OfflineLookup {}
-            converted = convert_old_users(String("."), some(world_path.copy()), op_level, now, mut offline, mut conversion)
+            Access.load(String("."), props.white_list, mut access_warnings)
         }
-        for n in converted.found {
-            users.add(n, now)
-        }
-        // A JSON list that threw as the converter read it stops the server, before usercache.json
-        // is written (CAL-1095).
-        if let thrown = converted.thrown {
-            for e in conversion {
+        access.enforce_whitelist = enforce_whitelist
+        access.op_level = op_level
+        access.save_at_start(mut access_warnings)
+        access.writes_back()
+        if not access_warnings.is_empty() {
+            if use_raw_fast {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                if config.velocity_forwarding {
+                    batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+                } else if not props.online_mode {
+                    batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+                }
+                ready_raw_logs.clear()
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            for e in access_warnings {
                 out.entry(String("Server thread"), e)
             }
+        }
+        if let thrown = access.start_failure() {
+            if use_raw_fast and not ready_raw_logs.is_empty() {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                if config.velocity_forwarding {
+                    batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+                } else if not props.online_mode {
+                    batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+                }
+                ready_raw_logs.clear()
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            if let f = folder {
+                var ignored = List<Entry>()
+                f.save_level(plan.data.write(unsafe { Timestamp.now() }.unix_ms), mut ignored)
+            }
+            boot_tasks.join_done()
             failed_to_start(mut out, thrown)
             return
         }
-        if converted.converted {
-            users.save()
+        whitelisted = if props.white_list { some(access.listed()) } else { none }
+        let level_from = unsafe { Instant.now() }.nanos_since(start)
+        if use_raw_fast and not ready_raw_logs.is_empty() {
+            out.raw_entries(ready_visible_logs, ready_raw_logs)
+            ready_raw_logs = List<RawFileEntry>()
+        } else {
+            batched_logs.push((String("Server thread"), Entry.info("Preparing level \"{level_id}\"").calcite(Look.Quiet)))
+            batched_logs.push((String("Server thread"), Entry.info(String("Loading 0 persistent chunks...")).calcite(Look.Quiet)))
+            batched_logs.push((String("Server thread"), Entry.info(String("Time elapsed: 0 ms")).calcite(Look.Quiet)))
+            out.entries_owned(batched_logs)
+            batched_logs = List<(String, Entry)>()
         }
-    }
-    for e in conversion {
-        out.entry(String("Server thread"), e)
-    }
-    if converting {
-        var left = List<Entry>()
-        let removed = old_lists_removed(String("."), mut left)
-        for e in left {
-            out.entry(String("Server thread"), e)
+        took = unsafe { Instant.now() }.nanos_since(start)
+        batched_logs.clear()
+        say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
+        let held_f = folder.take()!
+        let function_level = i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2
+        let mat = materialize_fast_network(plan, net!, held_f, props, config, options, pack, environment, arguments, universe.copy(), level_id.copy(), rescue_level.copy(), world_path.copy(), function_level, rng_tape.copy(), entity_trace.copy(), crash_test_flag.copy(), after_crash.copy(), pre_has_quarantine, mut out)
+        let MaterializedFast { network: raw_mnet, hydrator: mhyd, level_tag: mltag, world_kind: mwk, world_view: mwv, before_players: mbp, after_players: map } = mat
+        var mnet = raw_mnet
+        mnet.set_listen_port(bound_port)
+        mnet.set_users(users)
+        mnet.set_access(access)
+        mnet.set_clock(unsafe { Timestamp.now() })
+        mnet.complete_empty_prepare(level_from)
+        folder = some(held_f)
+        pending_hydrator = some(mhyd)
+        deferred_level_save = some(mltag)
+        world_kind = mwk
+        world_view = mwv
+        before_players = mbp
+        after_players = map
+        saving_deferred = true
+        keeper_deferred = true
+        network_opt = some(mnet)
+    } else {
+        var network = network_opt.take()!
+        if fast_built {
+            if gated_fd < 0 and crash_test_flag == none {
+                keeper_deferred = true
+            } else {
+                thread_name("Server thread")
+                network.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
+                network.tell_keeper()
+            }
+        } else {
+            if let f = folder {
+                network.open_saving(PlayerFiles.open(f), f.path.copy())
+                if let level_tag = deferred_level_save.take() {
+                    network.save_initial_level(level_tag)
+                }
+            }
+            network.open_world(regions)
+            network.open_entities(entity_folders)
+            network.open_pois(poi_folders)
+            // Then the rescue journal, on the saver's thread and each entity thread, once the world's open
+            // (CAL-1039, CAL-1040). A replay has no folder, and no journal.
+            if config.rescue_journal and folder != none {
+                let journal = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: hex(random_bytes(16)), started_ms: unsafe { Timestamp.now() }.unix_ms, prefix: String("journal") }
+                network.open_journal(journal, config.rescue_interval_ticks)
+            }
+            // Then each level's saved tickets are activated, and the first tick waits for the chunks
+            // they load, as `prepareLevels` waits (D319).
+            network.prepare_levels()
         }
-        if not removed {
+        if fast_mode and folder != none {
+            if network.initial_chunks().1 > 0 or network.selects_spawn() {
+                ready_raw_logs.clear()
+                if let h = pending_hydrator.take() {
+                    _ = unsafe { Thread.spawn(h) }
+                }
+                if let f = folder {
+                    network.open_saving(PlayerFiles.open(f), f.path.copy())
+                    if let level_tag = deferred_level_save.take() {
+                        network.save_initial_level(level_tag)
+                    }
+                }
+                network.ensure_boot_ready()
+            } else {
+                saving_deferred = true
+            }
+        }
+        let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
+        let enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
+        let use_raw_fast = fast_built and not ready_raw_logs.is_empty() and not pre_has_old_users and pre_access_warnings.is_empty()
+        if not use_raw_fast {
+            ready_raw_logs.clear()
+            let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+            if fast_built {
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+            } else {
+                say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
+            }
+        }
+        let port = u16.try_from(props.server_port) ?? 0
+        if port == 0 and props.server_port != 0 {
+            if use_raw_fast {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net {
+                    _ = n.stop_listening(b)
+                }
+            }
+            if saving_deferred {
+                if let f = folder {
+                    if let level_tag = deferred_level_save.take() {
+                        var ignored = List<Entry>()
+                        f.save_level(level_tag, mut ignored)
+                    }
+                }
+            }
+            say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
+            say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
+            say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+            if pending_hydrator != none {
+                _ = pending_hydrator.take()
+                network.cancel_deferred_boot()
+            } else {
+                network.ensure_boot_ready()
+            }
+            network.flush_saves()
+            boot_tasks.join_done()
             failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
             return
         }
-    }
-    // Then vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made,
-    // and writes the bans and the ops back, and the whitelist where it isn't there (CAL-709), once
-    // the old lists are converted (CAL-742). A ban list that throws as it's read stops the server
-    // there (CAL-1095). A replay reads them too, as they were, and writes nothing.
-    var access_warnings = List<Entry>()
-    var access = Access.load(String("."), props.white_list, mut access_warnings)
-    access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
-    access.op_level = op_level
-    if replaying == none {
-        access.save_at_start(mut access_warnings)
-        access.writes_back()
-    }
-    for e in access_warnings {
-        out.entry(String("Server thread"), e)
-    }
-    if let thrown = access.start_failure() {
-        failed_to_start(mut out, thrown)
-        return
-    }
-    network.set_users(users)
-    let whitelisted = if props.white_list { some(access.listed()) } else { none }
-    network.set_access(access)
-    // The management server's methods may run from here, as the server's made,
-    // `notificationManager.setServer` (CAL-509). A replay keeps what they'd change, with no
-    // clients to tell.
-    if managed {
-        let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
-        var to: Sender<ToManagement>? = none
-        var waker: Waker? = none
-        if let m = management.take() {
-            to = some(m.to.copy())
-            waker = some(m.waker)
-            management = some(m)
+        bound_port = port
+        if let name = gate_socket {
+            if let ListenOutcome.Bound(b) = early_listen_res {
+                if let n = net {
+                    _ = n.stop_listening(b)
+                }
+            }
+            network.set_gate(name.copy())
+            let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
+            bound_port = gate_port
+            network.set_listen_port(gate_port)
+        } else if adoption == none {
+            let listen_res: ListenOutcome = if early_listen_port == some(port) and early_listen_res != none {
+                early_listen_res.take()!
+            } else {
+                if let ListenOutcome.Bound(b) = early_listen_res.take() {
+                    if let n = net {
+                        _ = n.stop_listening(b)
+                    }
+                }
+                match network.listen(props.server_ip, port) {
+                    ok(b) => ListenOutcome.Bound(b),
+                    err(e) => ListenOutcome.Failed(e),
+                }
+            }
+            match listen_res {
+                ListenOutcome.Bound(bound) => {
+                    bound_port = bound
+                    network.set_listen_port(bound)
+                },
+                ListenOutcome.Failed(e) => {
+                    if use_raw_fast {
+                        let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                        batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                    }
+                    if not batched_logs.is_empty() {
+                        out.entries(batched_logs)
+                        batched_logs.clear()
+                    }
+                    if saving_deferred {
+                        if let f = folder {
+                            if let level_tag = deferred_level_save.take() {
+                                var ignored = List<Entry>()
+                                f.save_level(level_tag, mut ignored)
+                            }
+                        }
+                    }
+                    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
+                    say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
+                    say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
+                    say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+                    if pending_hydrator != none {
+                        _ = pending_hydrator.take()
+                        network.cancel_deferred_boot()
+                    } else {
+                        network.ensure_boot_ready()
+                    }
+                    network.flush_saves()
+                    boot_tasks.join_done()
+                    failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+                    return
+                },
+            }
         }
-        network.set_management(to, waker, heartbeat, props.gamemode)
+        if not use_raw_fast {
+            if config.velocity_forwarding {
+                batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+            } else if not props.online_mode {
+                batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+            }
+        }
+        var conversion = List<Entry>()
+        let converting = replaying == none
+        if converting {
+            users.writes_back()
+            if not pre_has_old_users {
+                users.save()
+            } else {
+                let now = unsafe { Timestamp.now() }.unix_ms
+                var converted = Converted { converted: false, found: List<Named>() }
+                if props.online_mode {
+                    converted = convert_old_users(String("."), some(world_path.copy()), op_level, now, mut network, mut conversion)
+                } else {
+                    var offline = OfflineLookup {}
+                    converted = convert_old_users(String("."), some(world_path.copy()), op_level, now, mut offline, mut conversion)
+                }
+                for n in converted.found {
+                    users.add(n, now)
+                }
+                if let thrown = converted.thrown {
+                    if not batched_logs.is_empty() {
+                        out.entries(batched_logs)
+                        batched_logs.clear()
+                    }
+                    for e in conversion {
+                        out.entry(String("Server thread"), e)
+                    }
+                    if pending_hydrator != none {
+                        _ = pending_hydrator.take()
+                        network.cancel_deferred_boot()
+                    } else {
+                        network.ensure_boot_ready()
+                    }
+                    network.flush_saves()
+                    boot_tasks.join_done()
+                    failed_to_start(mut out, thrown)
+                    return
+                }
+                if converted.converted {
+                    users.save()
+                }
+            }
+        }
+        if not conversion.is_empty() {
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            for e in conversion {
+                out.entry(String("Server thread"), e)
+            }
+        }
+        if converting and pre_has_old_users {
+            var left = List<Entry>()
+            let removed = old_lists_removed(String("."), mut left)
+            if not left.is_empty() or not removed {
+                if not batched_logs.is_empty() {
+                    out.entries(batched_logs)
+                    batched_logs.clear()
+                }
+                for e in left {
+                    out.entry(String("Server thread"), e)
+                }
+            }
+            if not removed {
+                if pending_hydrator != none {
+                    _ = pending_hydrator.take()
+                    network.cancel_deferred_boot()
+                } else {
+                    network.ensure_boot_ready()
+                }
+                network.flush_saves()
+                boot_tasks.join_done()
+                failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+                return
+            }
+        }
+        var access_warnings = List<Entry>()
+        var access = if let pre = pre_access.take() {
+            access_warnings = pre_access_warnings
+            pre
+        } else {
+            Access.load(String("."), props.white_list, mut access_warnings)
+        }
+        access.enforce_whitelist = enforce_whitelist
+        access.op_level = op_level
+        if replaying == none {
+            access.save_at_start(mut access_warnings)
+            access.writes_back()
+        }
+        if not access_warnings.is_empty() {
+            if use_raw_fast {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                if config.velocity_forwarding {
+                    batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+                } else if not props.online_mode {
+                    batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+                }
+                ready_raw_logs.clear()
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            for e in access_warnings {
+                out.entry(String("Server thread"), e)
+            }
+        }
+        if let thrown = access.start_failure() {
+            if use_raw_fast and not ready_raw_logs.is_empty() {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                if config.velocity_forwarding {
+                    batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+                } else if not props.online_mode {
+                    batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+                }
+                ready_raw_logs.clear()
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            if saving_deferred {
+                if let f = folder {
+                    if let level_tag = deferred_level_save.take() {
+                        var ignored = List<Entry>()
+                        f.save_level(level_tag, mut ignored)
+                    }
+                }
+            }
+            if pending_hydrator != none {
+                _ = pending_hydrator.take()
+                network.cancel_deferred_boot()
+            } else {
+                network.ensure_boot_ready()
+            }
+            network.flush_saves()
+            boot_tasks.join_done()
+            failed_to_start(mut out, thrown)
+            return
+        }
+        network.set_users(users)
+        whitelisted = if props.white_list { some(access.listed()) } else { none }
+        network.set_access(access)
+        if managed {
+            let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+            var to: Sender<ToManagement>? = none
+            var waker: Waker? = none
+            if let m = management.take() {
+                to = some(m.to.copy())
+                waker = some(m.waker)
+                management = some(m)
+            }
+            network.set_management(to, waker, heartbeat, props.gamemode)
+        }
+        let fast_empty_prep = net != none and not network.ready() and not network.selects_spawn() and network.initial_chunks().1 == 0 and not network.has_bonus_chest() and recorder == none
+        let level_from = unsafe { Instant.now() }.nanos_since(start)
+        if fast_empty_prep {
+            network.set_clock(unsafe { Timestamp.now() })
+            network.complete_empty_prepare(level_from)
+            if use_raw_fast and not ready_raw_logs.is_empty() {
+                out.raw_entries(ready_visible_logs, ready_raw_logs)
+                ready_raw_logs = List<RawFileEntry>()
+            } else {
+                batched_logs.push((String("Server thread"), Entry.info("Preparing level \"{level_id}\"").calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.info(String("Loading 0 persistent chunks...")).calcite(Look.Quiet)))
+                batched_logs.push((String("Server thread"), Entry.info(String("Time elapsed: 0 ms")).calcite(Look.Quiet)))
+                out.entries_owned(batched_logs)
+                batched_logs = List<(String, Entry)>()
+            }
+        } else {
+            if use_raw_fast and not ready_raw_logs.is_empty() {
+                let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+                batched_logs.push((String("Server thread"), Entry.info("Starting Minecraft server on {host}:{props.server_port}").calcite(Look.Quiet)))
+                if config.velocity_forwarding {
+                    batched_logs.push((String("Server thread"), Entry.info(String("Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them")).calcite(Look.Quiet)))
+                } else if not props.online_mode {
+                    batched_logs.push((String("Server thread"), Entry.warn(String("**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("The server will make no attempt to authenticate usernames. Beware.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")).calcite(Look.Quiet)))
+                    batched_logs.push((String("Server thread"), Entry.warn(String("To change this, set \"online-mode\" to \"true\" in the server.properties file.")).calcite(Look.Quiet)))
+                }
+                ready_raw_logs.clear()
+            }
+            if not batched_logs.is_empty() {
+                out.entries(batched_logs)
+                batched_logs.clear()
+            }
+            say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
+            if let n = net {
+                if signals_deferred {
+                    signals_deferred = false
+                    handle()
+                    handle([Signal.User2])
+                    if let err(e) = n.wake_on_signal() {
+                        out.log("ServerMain", Level.Warn, "Failed to handle stop signals: {bind_error(e)}")
+                    }
+                }
+                prepare_world(n, mut network, start, mut recorder, mut out)
+            } else {
+                replay_preparation(mut network, start, mut out)
+            }
+        }
+        took = unsafe { Instant.now() }.nanos_since(start)
+        batched_logs.clear()
+        say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
+        network_opt = some(network)
     }
-    // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
-    // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
-    // recording had meanwhile.
-    say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
-    let level_from = unsafe { Instant.now() }.nanos_since(start)
-    if let n = net {
-        prepare_world(n, mut network, start, mut recorder, mut out)
-    } else {
-        replay_preparation(mut network, start, mut out)
+    var network = network_opt.take()!
+    if signals_deferred {
+        signals_deferred = false
+        handle()
+        handle([Signal.User2])
+        if let n = net {
+            if let err(e) = n.wake_on_signal() {
+                out.log("ServerMain", Level.Warn, "Failed to handle stop signals: {bind_error(e)}")
+            }
+        }
     }
-    let took = unsafe { Instant.now() }.nanos_since(start)
-    say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
+    boot_tasks.join_done()
+    if let h = pending_hydrator.take() {
+        _ = unsafe { Thread.spawn(h) }
+    }
+    if fast_built {
+        network.set_idle_timeout(props.player_idle_timeout, some(written.copy()))
+    }
+    if saving_deferred {
+        if let f = folder {
+            let pfiles = if players_dir_ready { PlayerFiles.at(f.resource("players/data")) } else { PlayerFiles.open(f) }
+            network.open_saving(pfiles, f.path.copy())
+            if let level_tag = deferred_level_save.take() {
+                network.save_initial_level(level_tag)
+            }
+        }
+    }
+    if console_deferred {
+        if let n = net {
+            _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
+        }
+    }
+    if keeper_deferred {
+        thread_name("Server thread")
+        network.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
+        network.tell_keeper()
+    }
+    var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
+    restarter.port = bound_port
+    if restarter_console_later {
+        restarter.console_later(config.console_dashboard.copy())
+    }
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
     }
@@ -2497,7 +4045,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the start (CAL-170).
     network.save_everything()
     network.server_started()
-    let accounts =if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
+    let accounts = if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
+    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
     out.show_card(Card {
         version: game_version(),
         took: millis(took),
@@ -2641,21 +4190,38 @@ fn replay(network: mut Network, path: String, out: mut Log) ! String {
 // the ticks doing nothing else till one finds them prepared, which is the last. What's typed
 // waits for the server's loop. What it logs as it goes is `LoadLog`'s.
 fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut Sender<List<u8>>?, out: mut Log) {
-    var events = List<Event>()
     let begin = unsafe { Instant.now() }.nanos_since(start)
+    if not network.ready() and not network.selects_spawn() and network.initial_chunks().1 == 0 and not network.has_bonus_chest() and recorder == none {
+        network.set_clock(unsafe { Timestamp.now() })
+        network.complete_empty_prepare(begin)
+        out.entries([
+            (String("Server thread"), Entry.info(String("Loading 0 persistent chunks...")).calcite(Look.Quiet)),
+            (String("Server thread"), Entry.info(String("Time elapsed: 0 ms")).calcite(Look.Quiet)),
+        ])
+        return
+    }
+    var events = List<Event>()
     var log = LoadLog.new(network, begin / 1000000, mut out)
-    var next = begin + network.tick_nanos()
+    var next = begin
+    var first = true
     while not network.ready() {
-        let before = unsafe { Instant.now() }.nanos_since(start)
-        let wait = if next > before { i64.wrap((next - before + 999999) / 1000000) } else { 0 }
-        net.poll(wait, mut events)
+        if not first {
+            let before = unsafe { Instant.now() }.nanos_since(start)
+            let wait = if next > before { i64.wrap((next - before + 999999) / 1000000) } else { 0 }
+            net.poll(wait, mut events)
+        } else {
+            first = false
+            events.clear()
+        }
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
         for e in events {
             _ = network.handle(e, now)
         }
-        if now >= next {
-            next += network.tick_nanos()
+        if now >= next or not events.is_empty() {
+            if now >= next {
+                next = now + network.tick_nanos()
+            }
             network.tick(now)
             network.sweep(now)
             network.tick_took(unsafe { Instant.now() }.nanos_since(start) - now)

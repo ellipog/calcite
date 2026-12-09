@@ -69,8 +69,8 @@ import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COU
 import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{UserCache}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
-import server.contain.{Budget, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, IoReport, Loaded}
+import server.contain.{Budget, ContainTest, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.config.{RESTART_REJOIN}
@@ -90,7 +90,7 @@ import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte
 import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
-import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
+import server.play.{World, WorldHydration, WorldState, environment_with, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{EntityDone, EntityJobs}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.suppressed.{Suppressed}
@@ -99,7 +99,7 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
-import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
+import std.crypto.{RsaPublicKey, X25519Key, compare_digest, random_bytes}
 import std.bytes.{hex as bytes_hex}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
@@ -117,11 +117,13 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
+import storage.symlinks.{AllowList}
 import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, write as write_bytes}
 import std.zip.{Writer as ZipWriter}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
+import world.distance.{DistanceManager}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import world.clocks.{saved_id as clocks_id}
@@ -2031,7 +2033,6 @@ impl MobMaker for MobMaking {
         return mob.variant_reads_structures(facts)
     }
 
-
     fn unobstructed(self, b: Aabb) -> bool {
         if self.region {
             return true
@@ -2398,7 +2399,6 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32 {
     }
     return m[key].number_int() ?? 0
 }
-
 
 fn air_stack() -> Tag {
     var m = JavaHashMap<String, Tag>()
@@ -3066,6 +3066,29 @@ struct Check {
     join: JoinCheck
 }
 
+/// Heavy boot artifacts hydrated asynchronously off the critical startup path during warm boot
+/// and installed on `Network` before the first real tick, client packet, command, or shutdown.
+pub struct BootHydration {
+    pub language: Language
+    pub registries: Shared<Registries>
+    pub advancements: Shared<Advancements>
+    pub recipes: Shared<Recipes>
+    pub configuration: Configuration
+    pub world_data: WorldHydration
+    pub item_codecs: Shared<ItemCodecs>
+    pub read_bufs: List<List<i64>>
+}
+
+/// Folder paths and configuration held until `BootHydration` finishes opening world I/O.
+pub struct DeferredOpen {
+    pub regions: List<String>
+    pub entity_folders: List<String>
+    pub poi_folders: List<String>
+    pub journal: (JournalSetup, i32)?
+    pub contain_test: ContainTest
+    pub io_reports: List<IoReport?>
+}
+
 /// Every connection the server accepted, on a `Net` that may hold other connections too, such
 /// as a test's client, through a link that may record what comes in or replay it.
 pub struct Network {
@@ -3433,6 +3456,9 @@ pub struct Network {
     // (CAL-556).
     preparing_total: i32 = 0
     levels_ready: bool = true
+    // Background boot hydration for fast warm starts, installed on first runtime access.
+    boot_pending: Receiver<BootHydration>? = none
+    deferred_open: DeferredOpen? = none
     // Whether a new world's spawn is chosen as the server starts, `setInitialSpawn`, which the
     // log says (CAL-556).
     choosing_spawn: bool = false
@@ -4806,12 +4832,61 @@ fn resent_after_adopting(packet: List<u8>) -> bool {
 }
 
 impl Network {
-    /// The network on `link`, which authenticates players with `services` in online mode,
-    /// configures them with `configuration`, and lets them into `world`.
-    pub fn new(link: own Link, status: own StatusInfo, settings: own LoginSettings, lang: own Language, services: own Services, configuration: own Configuration, world: own World) -> Network {
-        // The tickets reach the server's view distance, kept from 2 to 32, as
-        // `setServerViewDistance` has them (CAL-58).
+    /// Lightweight `Network.new` reusing `DistanceManager`s pre-built on a boot worker thread.
+    pub fn new_fast_dms(link: own Link, status: own StatusInfo, settings: own LoginSettings, lang: own Language, services: own Services, configuration: own Configuration, world: own World, dms: own List<DistanceManager>) -> Network {
         var given = world
+        var pre_dms = dms
+        var levels = List<Level>()
+        for d in 0..given.dims.len() {
+            var level = if not pre_dms.is_empty() {
+                Level.from_dm_fast(pre_dms.remove(0))
+            } else {
+                Level.new_fast(given.settings.server_view(), given.settings.simulation_distance)
+            }
+            level.set_player_loads(usize.wrap(given.settings.player_chunk_loads))
+            level.hold_light_steps(given.settings.rig_gate)
+            level.set_dimension(d, given.dims[d].id.to_string())
+            level.set_bounds(given.dims[d].min_y, given.dims[d].height, given.settings.hashed_seed)
+            level.set_flat_light(given.dims[d].ground.light())
+            level.entities_load = true
+            level.the_end = given.dims[d].id.namespace == "minecraft" and given.dims[d].id.path == String("the_end")
+            level.sea = given.dims[d].sea_level
+            level.debug = given.dims[0].debug
+            if let flat = given.dims[d].ground.take_chunk() {
+                level.ground(flat)
+            }
+            levels.push(level)
+        }
+        return Network.new_with_levels(link, status, settings, lang, services, configuration, given, levels)
+    }
+
+    /// Lightweight `Network.new` for fast warm boot: uses placeholder 128-byte `ChunkReads`
+    /// buffers on each level so boot skips ~786 KB of zero-fill page faults; `ensure_boot_ready`
+    /// swaps in the full background-allocated buffers before any chunk loads.
+    pub fn new_fast(link: own Link, status: own StatusInfo, settings: own LoginSettings, lang: own Language, services: own Services, configuration: own Configuration, world: own World) -> Network {
+        var given = world
+        var levels = List<Level>()
+        for d in 0..given.dims.len() {
+            var level = Level.new_fast(given.settings.server_view(), given.settings.simulation_distance)
+            level.set_player_loads(usize.wrap(given.settings.player_chunk_loads))
+            level.hold_light_steps(given.settings.rig_gate)
+            level.set_dimension(d, given.dims[d].id.to_string())
+            level.set_bounds(given.dims[d].min_y, given.dims[d].height, given.settings.hashed_seed)
+            level.set_flat_light(given.dims[d].ground.light())
+            level.entities_load = true
+            level.the_end = given.dims[d].id.namespace == "minecraft" and given.dims[d].id.path == String("the_end")
+            level.sea = given.dims[d].sea_level
+            level.debug = given.dims[0].debug
+            if let flat = given.dims[d].ground.take_chunk() {
+                level.ground(flat)
+            }
+            levels.push(level)
+        }
+        return Network.new_with_levels(link, status, settings, lang, services, configuration, given, levels)
+    }
+
+    /// Builds the `Level` instances for `world`.
+    pub fn build_levels(given: mut World) -> List<Level> {
         var levels = List<Level>()
         for d in 0..given.dims.len() {
             var level = Level.new(given.settings.server_view(), given.settings.simulation_distance)
@@ -4832,7 +4907,20 @@ impl Network {
             }
             levels.push(level)
         }
-        var network = Network { link: link, connections: List<Connection?>(), transformers: Transformers.new(), status: status, settings: settings, lang: lang, services: services, status_json: String(), status_due: 0, checks: List<Check>(), authenticators: 0, session: none, configuration: configuration, world: given, levels: levels, spiral: Spiral(), entity_ids: 0, ticks: 0, clock: Timestamp { unix_ms: 0 }, logs: List<Entry>(), sending: Sending.new(), to_flush: List<Conn>(), last_logins: Map<String, u64>(), access: Access.empty(false), users: UserCache.empty(), halted: false, respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, effective_respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 } }
+        return levels
+    }
+
+    /// The network on `link`, which authenticates players with `services` in online mode,
+    /// configures them with `configuration`, and lets them into `world`.
+    pub fn new(link: own Link, status: own StatusInfo, settings: own LoginSettings, lang: own Language, services: own Services, configuration: own Configuration, world: own World) -> Network {
+        var given = world
+        let levels = Network.build_levels(mut given)
+        return Network.new_with_levels(link, status, settings, lang, services, configuration, given, levels)
+    }
+
+    /// Same as `Network.new`, reusing `levels` already constructed by `Network.build_levels`.
+    pub fn new_with_levels(link: own Link, status: own StatusInfo, settings: own LoginSettings, lang: own Language, services: own Services, configuration: own Configuration, world: own World, levels: own List<Level>) -> Network {
+        var network = Network { link: link, connections: List<Connection?>(), transformers: Transformers.new(), status: status, settings: settings, lang: lang, services: services, status_json: String(), status_due: 0, checks: List<Check>(), authenticators: 0, session: none, configuration: configuration, world: world, levels: levels, spiral: Spiral(), entity_ids: 0, ticks: 0, clock: Timestamp { unix_ms: 0 }, logs: List<Entry>(), sending: Sending.new(), to_flush: List<Conn>(), last_logins: Map<String, u64>(), access: Access.empty(false), users: UserCache.empty(), halted: false, respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, effective_respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 } }
         // Encoding panics on its marker with `--contain-test codec` (CAL-1046).
         network.sending.contain_test = network.world.settings.contain_test.codec
         network.rebuild_status()
@@ -4858,6 +4946,22 @@ impl Network {
     /// Sets the folder of the world's players' statistics, which a replay hasn't (CAL-164).
     pub fn set_stats(mut self, files: own ProgressFiles?) {
         self.stats_files = files
+    }
+
+    /// Attaches an initialized `Net` to a pending live link created before `Net.new()` completed.
+    pub fn attach_net(mut self, net: Net) {
+        self.link.attach_net(net)
+    }
+
+    /// Sets the world's symlink allow list once `WorldFolder.open` finishes on a parallel boot worker.
+    pub fn set_world_allow(mut self, allow: own AllowList) {
+        self.world.allow = some(allow)
+    }
+
+    /// Sets an empty quarantine list when startup has already confirmed `QUARANTINE_FILE` is
+    /// absent and there is no crash report to process.
+    pub fn set_empty_quarantine(mut self) {
+        self.quarantine = Quarantine { path: String(QUARANTINE_FILE) }
     }
 
     /// Sets who may join, which is everyone until it's set.
@@ -5335,6 +5439,138 @@ impl Network {
         match self.link.waker() {
             ok(waker) => self.saving = some(Saving.start(players, world, waker)),
             err(_) => self.logs.push(Entry.error("Can't save the world: there's nothing to wake the server's poll with")),
+        }
+    }
+
+    /// Hands `Main`'s initial `level.dat` write to the saver thread so startup doesn't block on
+    /// disk fsync; ordered before `open_journal`.
+    pub fn save_initial_level(mut self, data: own Tag) {
+        if let held = self.saving.take() {
+            var s = held
+            s.save(Save.Level(data))
+            self.saving = some(s)
+        }
+    }
+
+    /// Waits for any queued saves to reach disk (e.g., if startup aborts before entering the loop).
+    pub fn flush_saves(mut self) {
+        if let held = self.saving.take() {
+            var s = held
+            s.wait()
+            self.saving = some(s)
+        }
+    }
+
+    /// Registers a background boot hydrator whose results are installed before the first real tick,
+    /// client event, command, or shutdown.
+    pub fn defer_boot(mut self, rx: own Receiver<BootHydration>, open: own DeferredOpen) {
+        self.boot_pending = some(rx)
+        self.deferred_open = some(open)
+    }
+
+    /// Cancels deferred boot state on early startup failure when the hydrator has not been spawned.
+    pub fn cancel_deferred_boot(mut self) {
+        self.boot_pending = none
+        self.deferred_open = none
+    }
+
+    /// Completes any pending background boot hydration, installing full registries, language,
+    /// advancements, recipes, configuration packets, chunk contexts, generators, POIs, and rescue
+    /// journal before runtime operations need them.
+    pub fn ensure_boot_ready(mut self) {
+        let rx = self.boot_pending.take() else return
+        let open_opt = self.deferred_open.take()
+        var pending = rx
+        let hydrated = pending.wait() else return
+        let BootHydration { language: lang, registries: regs, advancements: advs, recipes: recs, configuration: config, world_data: wdata, item_codecs: codecs, read_bufs: read_bufs } = hydrated
+        let WorldHydration { markers: markers, timelines: timelines, overworld_day: overworld_day, natural_source: nat, dims: dims } = wdata
+        var rbufs = read_bufs
+        var ridx = rbufs.len()
+        while let buf = rbufs.pop() {
+            ridx -= 1
+            if ridx < self.levels.len() {
+                self.levels[ridx].install_chunk_reads(buf)
+            }
+        }
+        self.lang = lang
+        self.world.registries = some(regs)
+        self.world.advancements = some(advs)
+        self.world.recipes = some(recs)
+        self.world.markers = markers
+        self.world.timelines = timelines
+        self.world.overworld_day = overworld_day
+        self.world.natural_source = nat
+        self.configuration = config
+        var has_open = false
+        var regions = List<String>()
+        var entity_folders = List<String>()
+        var poi_folders = List<String>()
+        var journal_opt: (JournalSetup, i32)? = none
+        var contain_test = ContainTest()
+        var io_reports = List<IoReport?>()
+        if let open = open_opt {
+            has_open = true
+            let DeferredOpen { regions: r, entity_folders: ef, poi_folders: pf, journal: j, contain_test: ct, io_reports: ir } = open
+            regions = r
+            entity_folders = ef
+            poi_folders = pf
+            journal_opt = j
+            contain_test = ct
+            io_reports = ir
+        }
+        var i = 0usize
+        for dh in dims {
+            if i < self.world.dims.len() {
+                var c = dh.context.copy()
+                if has_open {
+                    c.contain_test = contain_test
+                    if i < io_reports.len() {
+                        c.io_report = io_reports[i].copy()
+                    }
+                }
+                self.world.dims[i].context = some(c)
+                self.world.dims[i].gen = dh.gen.copy()
+                self.world.dims[i].environment = dh.environment.copy()
+                self.world.dims[i].logical_height = dh.logical_height
+                self.world.dims[i].ceiling = dh.ceiling
+                self.world.dims[i].scale = dh.scale
+                self.world.dims[i].weathered = dh.weathered
+                self.world.dims[i].fixed_time = dh.fixed_time
+                self.world.dims[i].default_clock = dh.default_clock
+                self.world.dims[i].type_attributes = dh.type_attributes.copy()
+                self.world.dims[i].light_test = dh.light_test.copy()
+                self.world.dims[i].block_light_limit = dh.block_light_limit
+                self.world.dims[i].ambient_light = dh.ambient_light
+                self.world.dims[i].infiniburn = dh.infiniburn.copy()
+                self.world.dims[i].update_sky_brightness(self.world.clocks)
+                var g = dh.ground.copy()
+                if i < self.levels.len() {
+                    self.levels[i].set_flat_light(g.light())
+                    if let flat = g.take_chunk() {
+                        self.levels[i].ground(flat)
+                    }
+                }
+                self.world.dims[i].ground = g
+            }
+            i += 1
+        }
+        if has_open {
+            self.open_world(regions)
+            self.open_entities(entity_folders)
+            self.open_pois(poi_folders)
+            if let pair = journal_opt {
+                var setup = pair.0.copy()
+                if setup.id.is_empty() {
+                    setup.id = bytes_hex(random_bytes(16))
+                }
+                self.open_journal(setup, pair.1)
+            }
+            self.tell_keeper()
+        }
+        for d in 0..self.levels.len() {
+            if self.levels[d].shared_items == none {
+                self.levels[d].shared_items = some(codecs.copy())
+            }
         }
     }
 
@@ -5885,6 +6121,7 @@ impl Network {
     /// A line typed into the console, kept for the next tick, as vanilla's `handleConsoleInput`
     /// keeps it, whose connections run it, `console_inputs` (D432).
     pub fn command(mut self, line: String) {
+        self.ensure_boot_ready()
         self.link.command(line)
         self.console_lines.push(line.copy())
     }
@@ -5909,6 +6146,7 @@ impl Network {
     /// stop it runs stops the server before another tick, as `halt(false)` ends vanilla's loop.
     /// `rcon_reply` is what it heard, once `rcon_waiting` says it's done.
     pub fn rcon(mut self, line: String) {
+        self.ensure_boot_ready()
         self.link.rcon(line)
         self.rcon_heard.clear()
         let input = if line.starts_with("/") { line[1..] } else { line.copy() }
@@ -5979,6 +6217,7 @@ impl Network {
     /// Stops the server at the console's request, as vanilla's shutdown hook halts it at Ctrl+C:
     /// with no command's answer.
     pub fn halt(mut self) {
+        self.ensure_boot_ready()
         self.link.halt()
         self.stop()
     }
@@ -7221,6 +7460,9 @@ impl Network {
     /// `Woken` is everyone's, since anything with a waker may have woken the poll. What the
     /// server sends because of it is flushed.
     pub fn handle(mut self, e: Event, now: u64) -> bool {
+        if self.levels_ready {
+            self.ensure_boot_ready()
+        }
         self.clock_handed(now)
         let kept = self.handled(e, now)
         self.record_starts()
@@ -7304,6 +7546,19 @@ impl Network {
     /// which the first tick waits for, as `ChunkLoadCounter` has `prepareLevels` wait (D319).
     /// They're activated in `getAllLevels`' order, and kept by level (CAL-273).
     pub fn prepare_levels(mut self) {
+        if self.boot_pending != none {
+            self.preparing.clear()
+            for _ in 0..self.levels.len() {
+                self.preparing.push(List<ChunkPos>())
+            }
+            self.preparing_total = 0
+            for d in self.all_levels() {
+                self.preparing[d] = self.levels[d].activate_saved_tickets()
+                self.preparing_total += i32.wrap(self.preparing[d].len())
+            }
+            self.levels_ready = false
+            return
+        }
         // The item codecs the levels load block entities read from region files with, till the
         // first tick lends them the commands' (CAL-869).
         if let r = self.world.registries.copy() {
@@ -7526,11 +7781,36 @@ impl Network {
     /// on and Mojang's services fetched from as they're due: until the chunks the saved tickets
     /// load are full, nothing ticks (D319); then the packets held for the tick run, as
     /// `processPacketsAndTick` runs them first (CAL-150); a server that's had no players for
+    /// Whether the world is configured to place a bonus chest at spawn.
+    pub fn has_bonus_chest(self) -> bool {
+        return self.bonus_chest
+    }
+
+    /// Fast completion of `prepare_world` when zero persistent chunks need loading, spawn is
+    /// already set, and no bonus chest is pending.
+    pub fn complete_empty_prepare(mut self, now: u64) {
+        self.clock_handed(now)
+        self.work_gate.ticked()
+        self.link.tick(now)
+        self.now = now
+        self.levels_ready = true
+        self.update_effective_respawn()
+        if self.boot_pending == none {
+            self.record_starts()
+        }
+        if self.management != none {
+            self.management_turn()
+        }
+    }
+
     /// `pause-when-empty-seconds` ticks only its connections, until someone joins; else the tick
     /// is `tick_children`'s, then the status is rebuilt if it's 5 seconds old, and the autosave
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        if self.levels_ready {
+            self.ensure_boot_ready()
+        }
         self.clock_handed(now)
         self.work_gate.ticked()
         self.ticked(now)
@@ -7771,7 +8051,11 @@ impl Network {
 
     fn ticked(mut self, now: u64) {
         self.link.tick(now)
-        self.services.tick(now, mut self.logs, mut self.link)
+        // On fast warm starts with zero persistent chunks, `prepare_world` finishes in < 100 us;
+        // avoid spawning the async Mojang discovery HTTP thread until the server is ready.
+        if self.levels_ready or self.preparing_total > 0 or self.choosing_spawn or self.link.replaying() {
+            self.services.tick(now, mut self.logs, mut self.link)
+        }
         self.authenticate()
         self.now = now
         // The tick that finds them prepared is the last of the wait, as `prepareLevels` ends
@@ -19224,7 +19508,6 @@ impl Network {
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
 
-
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
     // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
@@ -20207,7 +20490,6 @@ impl Network {
         return slots
     }
 
-
     // `MerchantMenu.updateSellItem` of the merchant's menu the player has open, as its offers
     // change (CAL-160): what its payments buy made again; what that tells the merchant.
     fn resold(mut self, con: mut Connection) -> List<Effect> {
@@ -20272,7 +20554,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
     }
-
 
     // `handlePlaceRecipe` (CAL-339): not as a spectator, on the menu they have open, by its ID,
     // where it's still valid, the recipe of the recipe book's display they name, where there's
@@ -53054,7 +53335,6 @@ impl Network {
         return self.blast_hurt(all, d, source, id, kinds.kind, 5.0f32)
     }
 
-
     // `addFreshEntity` of the evoker fangs `p` in the level `d` (CAL-200), as `add_knot` adds a
     // leash knot, their tracker a fangs', `of_fangs`.
     fn add_fangs(mut self, d: usize, p: own EvokerFangs) {
@@ -53704,7 +53984,6 @@ impl Network {
         }
         return ids
     }
-
 
     // `updateNeighbourForOutputSignal` of a frame's block `at` in the level `d` as its item or
     // turn changes (CAL-354), from air.
@@ -77071,6 +77350,11 @@ impl Network {
         }
     }
 
+    /// Sets the packs known at startup from the boot cache without re-reading vanilla data.
+    pub fn set_known_packs(mut self, packs: own List<Found>) {
+        self.packs_known = some(packs)
+    }
+
     /// The packs found as the server starts, as `configurePackRepository` has the repository
     /// find them, unlogged, as the start logged them already: what it has till `/reload` or
     /// `datapack list` finds them again (CAL-1178).
@@ -90128,7 +90412,7 @@ impl Network {
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
-        let tp =TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
+        let tp = TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
         var lines = List<Entry>()
         let found = self.levels[d].template_bounds_kept(tp.copy(), x, y, z, mut lines, true)
         for e in lines {
@@ -92019,7 +92303,6 @@ impl Network {
         return self.world.dims[d].id.to_string()
     }
 
-
     // `tellraw`, `TellRawCommand`: the message, resolved for each player named in turn, sent
     // them as a system message, giving how many (CAL-165).
     fn tellraw(mut self, source: Source, targets: own Selector, message: own Component) -> i32 ! Failure {
@@ -92382,7 +92665,6 @@ impl Network {
         return none
     }
 
-
     // The players in the level `d`, in the order they came into it, as `ServerLevel.players()`
     // has them.
     fn level_order(self, d: usize) -> List<usize> {
@@ -92667,7 +92949,6 @@ impl Network {
             },
         }
     }
-
 
     // `pregen`, as Chunky's commands: starting, pausing, carrying on with and cancelling the
     // tasks, a dimension's each, saying how they go, and choosing what the source's next one
@@ -110156,7 +110437,6 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
-
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
 fn advancement_holder_name(a: Advancements, i: usize) -> Component {
@@ -112732,7 +113012,6 @@ fn shown_of(h: HolderFound) -> Tag? {
     }
 }
 
-
 // `Objective.getFormattedDisplayName`: the objective's display name, pointed at showing its name,
 // in brackets.
 fn objective_shown(o: Objective) -> Component {
@@ -113782,6 +114061,7 @@ impl Network {
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in
     /// order, with what each answered sent back; a notification any sent goes after.
     pub fn rpc_job(mut self, job: own Job) {
+        self.ensure_boot_ready()
         self.link.rpc(job.conn, job.client, runs_text(job.runs))
         let answers = self.rpc_run(job.client, job.runs)
         self.management_turn()

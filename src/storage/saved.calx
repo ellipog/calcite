@@ -13,9 +13,9 @@ import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import std.fs.{make_dir_all, read, separator}
+import std.fs.{FsError, is_dir, make_dir_all, read, separator}
 import storage.level.{data_version_or}
-import storage.world.{WorldFolder, exists, join, read_gzipped, write_compressed}
+import storage.world.{WorldFolder, join, read_gzipped, write_compressed}
 
 /// A folder of saved data, vanilla's `SavedDataStorage`.
 pub struct SavedFiles {
@@ -28,9 +28,15 @@ pub struct SavedFiles {
 /// with the exception vanilla throws as the level's made, where a `..` in its path leaves
 /// `dimensions`.
 pub fn dimension_folder(world: WorldFolder, id: Identifier) -> String ! String {
-    let path = world.dimension(id)
+    return try dimension_folder_at(world.path, id)
+}
+
+/// Same as `dimension_folder`, given `world_path` directly so boot workers can validate dimensions
+/// off the main thread.
+pub fn dimension_folder_at(world_path: String, id: Identifier) -> String ! String {
+    let path = join(world_path, "dimensions/{id.namespace}/{id.path}")
     let normal_path = normal(path)
-    let normal_root = normal(world.resource("dimensions"))
+    let normal_root = normal(join(world_path, "dimensions"))
     if not inside(normal_path, normal_root) {
         fail "java.lang.IllegalStateException: Identifier \"{id.to_string()}\" tried to access path \"{normal_path}\" from root \"{normal_root}\""
     }
@@ -47,9 +53,11 @@ impl SavedFiles {
     /// server starts, logging vanilla's error if it can't be.
     pub fn dimension(world: WorldFolder, id: Identifier, lines: mut List<Entry>) -> SavedFiles {
         let folder = join(world.dimension(id), "data")
-        match make_dir_all(folder) {
-            ok => {},
-            err(_) => lines.push(Entry.error("Failed to create dimension data storage directory")),
+        if not is_dir(folder) {
+            match make_dir_all(folder) {
+                ok => {},
+                err(_) => lines.push(Entry.error("Failed to create dimension data storage directory")),
+            }
         }
         return SavedFiles { folder: folder }
     }
@@ -72,6 +80,12 @@ impl SavedFiles {
         return path
     }
 
+    /// Fast `load` for trusted static vanilla `Identifier`s that contain no `..` path traversal,
+    /// avoiding repeated path normalization on every boot file.
+    pub fn load_known(self, id: Identifier, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+        return SavedFiles.load_at(join(self.folder, "{id.namespace}/{id.path}.dat"), id, mut lines)
+    }
+
     /// What's saved for `id`, its `data` and the `DataVersion` it was saved at, as `get` reads
     /// it the first time a type is asked for: gzipped or not, as the file's first two bytes
     /// say, and with no quota. `none` if there's no file, or if it can't be read, which vanilla
@@ -87,10 +101,19 @@ impl SavedFiles {
                 return none
             },
         }
-        if not exists(path) {
-            return none
+        return SavedFiles.load_at(path, id, mut lines)
+    }
+
+    fn load_at(path: String, id: Identifier, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+        let bytes = match read(path) {
+            ok(b) => b,
+            err(FsError.NotFound) => return none,
+            err(_) => {
+                lines.push(Entry.error("Error loading saved data: {described(id)}"))
+                return none
+            },
         }
-        let tags = match read_tag(path) {
+        let tags = match read_tag_bytes(bytes) {
             ok(t) => t,
             err(_) => {
                 lines.push(Entry.error("Error loading saved data: {described(id)}"))
@@ -157,15 +180,9 @@ fn described(id: Identifier) -> String {
     return "SavedDataType[{id.to_string()}]"
 }
 
-// The compound in the file at `path`, as `readTagFromDisk` reads it: gzipped if it starts with
+// The compound in `bytes`, as `readTagFromDisk` reads it: gzipped if it starts with
 // gzip's two bytes, else plain, and with no quota.
-fn read_tag(path: String) -> JavaHashMap<String, Tag> ! String {
-    let bytes = match read(path) {
-        ok(b) => b,
-        err(_) => {
-            fail String("java.io.IOException: the file can't be read")
-        },
-    }
+fn read_tag_bytes(bytes: List<u8>) -> JavaHashMap<String, Tag> ! String {
     var accounter = Accounter.unlimited()
     if bytes.len() >= 2 and bytes[0] == 31 and bytes[1] == 139 {
         return try read_gzipped(bytes, mut accounter)

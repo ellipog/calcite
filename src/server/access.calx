@@ -31,7 +31,7 @@ import json.strict.{Unread, lenient_value}
 import json.tree.{Json, Member, get}
 import server.log.{Entry}
 import server.text_filter.{gson_class, gson_type}
-import std.fs.{is_dir, is_file, list, make_dir_all, read, rename, write}
+import std.fs.{FsError, is_dir, is_file, list, make_dir_all, read, rename, write}
 import std.text.utf8.{decode_lossy}
 import std.thread
 import std.time.{Timestamp}
@@ -126,6 +126,12 @@ pub struct Access {
     // was written.
     thrown: String? = none
     thrown_by_ips: bool = false
+    // Exact bytes read at startup for each list, so `save_at_start` skips redundant rewrites
+    // when the canonical serialized JSON is already on disk.
+    raw_bans: List<u8>? = none
+    raw_ip_bans: List<u8>? = none
+    raw_ops: List<u8>? = none
+    whitelist_present: bool = false
 }
 
 impl Access {
@@ -146,17 +152,20 @@ impl Access {
         access.folder = folder.copy()
         let now = unsafe { Timestamp.now() }.unix_ms
         let bans = entries(folder, "banned-players.json", "user banlist", mut lines)
+        access.raw_bans = bans.raw.copy()
         if let err(thrown) = read_bans(bans, now, mut access.bans) {
             access.thrown = some(thrown)
             return access
         }
         let ip_bans = entries(folder, "banned-ips.json", "ip banlist", mut lines)
+        access.raw_ip_bans = ip_bans.raw.copy()
         if let err(thrown) = read_ip_bans(ip_bans, now, mut access.ip_bans) {
             access.thrown = some(thrown)
             access.thrown_by_ips = true
             return access
         }
         let ops = entries(folder, "ops.json", "operators list", mut lines)
+        access.raw_ops = ops.raw.copy()
         if let err(thrown) = read_ops(ops, mut access.ops) {
             lines.push(Entry.warn("Failed to load operators list: \n{thrown}"))
         }
@@ -297,6 +306,7 @@ impl Access {
         if not listed.opened {
             return
         }
+        self.whitelist_present = true
         self.whitelist.clear()
         for o in listed.objects {
             if let u = try user(o) {
@@ -500,14 +510,63 @@ impl Access {
         if self.thrown != none and not self.thrown_by_ips {
             return
         }
-        self.write_list("banned-players.json", self.bans_items(), "user banlist", mut lines)
+        if self.bans.is_empty() {
+            if let prev = self.raw_bans {
+                if prev.len() == 2 and prev[0] == 91 and prev[1] == 93 {
+                    // Canonical empty JSON already matches disk.
+                } else {
+                    self.write_list_if_changed("banned-players.json", self.bans_items(), self.raw_bans, "user banlist", mut lines)
+                }
+            } else {
+                self.write_list_if_changed("banned-players.json", self.bans_items(), self.raw_bans, "user banlist", mut lines)
+            }
+        } else {
+            self.write_list_if_changed("banned-players.json", self.bans_items(), self.raw_bans, "user banlist", mut lines)
+        }
         if self.thrown != none {
             return
         }
-        self.write_list("banned-ips.json", self.ip_bans_items(), "ip banlist", mut lines)
-        self.write_list("ops.json", self.ops_items(), "operators list", mut lines)
-        if not is_file("{self.folder}/whitelist.json") {
+        if self.ip_bans.is_empty() {
+            if let prev = self.raw_ip_bans {
+                if prev.len() == 2 and prev[0] == 91 and prev[1] == 93 {
+                    // Canonical empty JSON already matches disk.
+                } else {
+                    self.write_list_if_changed("banned-ips.json", self.ip_bans_items(), self.raw_ip_bans, "ip banlist", mut lines)
+                }
+            } else {
+                self.write_list_if_changed("banned-ips.json", self.ip_bans_items(), self.raw_ip_bans, "ip banlist", mut lines)
+            }
+        } else {
+            self.write_list_if_changed("banned-ips.json", self.ip_bans_items(), self.raw_ip_bans, "ip banlist", mut lines)
+        }
+        if self.ops.is_empty() {
+            if let prev = self.raw_ops {
+                if prev.len() == 2 and prev[0] == 91 and prev[1] == 93 {
+                    // Canonical empty JSON already matches disk.
+                } else {
+                    self.write_list_if_changed("ops.json", self.ops_items(), self.raw_ops, "operators list", mut lines)
+                }
+            } else {
+                self.write_list_if_changed("ops.json", self.ops_items(), self.raw_ops, "operators list", mut lines)
+            }
+        } else {
+            self.write_list_if_changed("ops.json", self.ops_items(), self.raw_ops, "operators list", mut lines)
+        }
+        if not self.whitelist_present and not is_file("{self.folder}/whitelist.json") {
             self.write_list("whitelist.json", self.whitelist_items(), "white-list", mut lines)
+        }
+    }
+
+    fn write_list_if_changed(self, name: str, items: own List<Json>, raw: List<u8>?, what: str, lines: mut List<Entry>) {
+        let out = pretty(Json.Array(items)).to_bytes()
+        if let prev = raw {
+            if prev == out {
+                return
+            }
+        }
+        match write("{self.folder}/{name}", out) {
+            ok => {},
+            err(_) => lines.push(Entry.warn("Failed to save {what}: {name} can't be written")),
         }
     }
 
@@ -1127,6 +1186,8 @@ struct Listed {
     // What Gson threw after them, as Java's `toString` gives it: the text isn't JSON, or isn't
     // an array, or a value in it isn't an object.
     thrown: String?
+    // Exact bytes read from disk, if opened.
+    raw: List<u8>? = none
 }
 
 // The entries of the list `path` in `folder`, as `StoredUserList.load` reads them: none if it
@@ -1135,19 +1196,24 @@ struct Listed {
 // through Gson's `fromJson` to a `JsonArray`, which reads the value leniently, a file with none
 // in it no list at all; then each element, `GsonHelper.convertToJsonObject` (CAL-709, CAL-1095).
 fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> Listed {
-    var listed = Listed { opened: false, objects: List<List<Member>>(), thrown: none }
+    var listed = Listed { opened: false, objects: List<List<Member>>(), thrown: none, raw: none }
     let file = "{folder}/{path}"
-    if not is_file(file) {
-        return listed
-    }
     let bytes = match read(file) {
         ok(b) => b,
+        err(FsError.NotFound) => return listed,
         err(_) => {
+            if not is_file(file) {
+                return listed
+            }
             lines.push(Entry.warn("Failed to load {what}: {path} can't be read"))
             return listed
         },
     }
     listed.opened = true
+    listed.raw = some(bytes.copy())
+    if bytes.len() == 2 and bytes[0] == 91 and bytes[1] == 93 {
+        return listed
+    }
     let json = match lenient_value(decode_lossy(bytes, 0, bytes.len())) {
         ok(some(j)) => j,
         ok(none) => return listed,

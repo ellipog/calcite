@@ -1,9 +1,14 @@
 /// The boot cache: what the server makes of the data packs as it starts, kept in cache/boot.bin
 /// so the next start reads that instead of the packs (D140). It holds the server's language, the
-/// registries with their tags and their entries' contents, the world registries' entries and tags (CAL-334), the chat types' decorations, the packs a client may know, the
-/// packs picked and the features they turn on, and the lines finding, picking and loading them
-/// logged, which are logged again as if they'd been made, so a start from the cache looks like
-/// any other.
+/// registries with their tags and their entries' contents, the world registries' entries and tags
+/// (CAL-334), the chat types' decorations, the packs a client may know, the packs found and picked
+/// and the features they turn on, and the lines finding, picking, loading and checking them logged,
+/// which are logged again as if they'd been made, so a start from the cache looks like any other.
+///
+/// Alongside cache/boot.bin, a compact header cache/boot-head.bin holds only the tiny subset of
+/// registries, pack metadata and startup logs needed to reach the listening/ready state, so warm
+/// starts can hydrate the full 3+ MB registries, language table, advancements, recipes, and
+/// configuration packets asynchronously in the background.
 ///
 /// The file starts with a key that names everything it was made from: the build of Calcite that
 /// wrote it, as `std.build.build_id` gives it, the SHA-256 of the vanilla data, and the
@@ -17,7 +22,9 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import json.tree.{parse}
+import nbt.tag.{Accounter, Tag as NbtTag, read_any}
 import pack.pin.{data_sha256}
+import pack.repository.{Found}
 import pack.resources.{KnownPack}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
@@ -25,7 +32,7 @@ import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
-import std.fs.{is_file, make_dir_all, read, rename, write}
+import std.fs.{make_dir_all, read, rename, write}
 import storage.level.{DataPacks}
 
 /// What the server makes of the data packs as it starts.
@@ -45,11 +52,70 @@ pub struct Boot {
     /// Every pack found, as a crash report's `Available Data Packs` lists them,
     /// `displayPackList(getAvailablePacks())` (CAL-1131).
     pub available: String = String()
+    /// Every pack discovered at startup, so warm starts need not re-read vanilla data for
+    /// `PackRepository`'s initial available packs.
+    pub found_packs: List<Found> = List<Found>()
+    /// What `Advancements.of` logged (validation warnings and `Loaded N advancements`).
+    pub advancement_logs: List<Entry> = List<Entry>()
+    /// What `Recipes.of` logged (empty-tag recipe warnings, if any).
+    pub recipe_logs: List<Entry> = List<Entry>()
+    /// Whether any synced or world registry entry came from a non-vanilla pack.
+    pub has_foreign: bool = false
+}
+
+/// Pre-extracted dimension type metadata stored in `BootHead` so warm starts don't need to
+/// decode dimension_type NBT blobs before the server is listening and ready.
+pub struct DimTypeHead {
+    pub id: Identifier
+    pub min_y: i32
+    pub height: i32
+    pub sky_light: bool
+    pub dragon_fight: bool
+}
+
+/// Compact header written alongside `boot.bin` (`cache/boot-head.bin`) containing only what warm
+/// boot needs before the server is listening and ready.
+pub struct BootHead {
+    pub chat_types: List<Decoration>
+    pub chat_id: i32
+    pub packs: List<KnownPack?>
+    pub selected: DataPacks
+    pub features: u32
+    pub logs: List<Entry>
+    pub available: String
+    pub found_packs: List<Found>
+    pub advancement_logs: List<Entry>
+    pub recipe_logs: List<Entry>
+    pub has_foreign: bool
+    /// Display names of the 4 vanilla generator presets (`generator.minecraft.<preset>`).
+    pub preset_names: List<(String, String)>
+    /// Entry IDs of `world_clock`, `worldgen/noise_settings`, and `dimension_type` summaries.
+    pub clock_ids: List<Identifier>
+    pub noise_ids: List<Identifier>
+    pub dim_types: List<DimTypeHead>
+}
+
+impl BootHead {
+    /// Looks up a generator preset display name, falling back to `preset`.
+    pub fn preset_display(self, preset: str) -> String {
+        let key = "generator.minecraft.{preset}"
+        for (k, v) in self.preset_names {
+            if k == key {
+                return v.copy()
+            }
+        }
+        return String(preset)
+    }
 }
 
 /// Where the server keeps the cache, in the folder it runs in.
 pub fn cache_path() -> String {
     return String("cache/boot.bin")
+}
+
+/// Where the server keeps the compact fast-boot header, beside `cache/boot.bin`.
+pub fn head_cache_path() -> String {
+    return String("cache/boot-head.bin")
 }
 
 /// The key of a cache made by this build from the pinned vanilla data and the packs with
@@ -63,16 +129,17 @@ fn magic() -> String {
     return String("Calcite boot cache")
 }
 
-const FORMAT: i32 = 11
+fn head_magic() -> String {
+    return String("Calcite boot head")
+}
 
-// The longest string the cache holds, in UTF-16 units: far more than any text in the data.
-const LONGEST: i32 = 16777216
+const FORMAT: i32 = 13
+
+// The longest string or list count the cache holds.
+const LONGEST: usize = 16777216
 
 /// The cache at `path`, if it's there, can be read, and has `key`.
 pub fn load_boot(path: String, key: String) -> Boot? {
-    if not is_file(path) {
-        return none
-    }
     let bytes = match read(path) {
         ok(b) => b,
         err(_) => return none,
@@ -83,8 +150,31 @@ pub fn load_boot(path: String, key: String) -> Boot? {
     }
 }
 
+/// The compact fast-boot header at `path`, if it's there, can be read, and has `key`.
+pub fn load_boot_head(path: String, key: String) -> BootHead? {
+    let bytes = match read(path) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    return match decode_head(bytes, key) {
+        ok(h) => h,
+        err(_) => none,
+    }
+}
+
 /// Writes `boot` to `path` with `key`, or says why it couldn't.
 pub fn save_boot(path: String, key: String, boot: Boot) ! String {
+    try write_atomic(path, encode(boot, key))
+}
+
+/// Writes the compact header for `boot` to `path` with `key` if `boot` has the registries it
+/// summarizes, or says why it couldn't.
+pub fn save_boot_head(path: String, key: String, boot: Boot) ! String {
+    let head = head_of(boot) else return
+    try write_atomic(path, encode_head(head, key))
+}
+
+fn write_atomic(path: String, bytes: own List<u8>) ! String {
     var parent = String()
     for i in 0..path.len() {
         if path.byte_at(i) == 47 {
@@ -98,7 +188,7 @@ pub fn save_boot(path: String, key: String, boot: Boot) ! String {
         }
     }
     let part = "{path}.part"
-    match write(part, encode(boot, key)) {
+    match write(part, bytes) {
         ok => {},
         err(e) => fail "Couldn't write {part}: {e}",
     }
@@ -108,27 +198,299 @@ pub fn save_boot(path: String, key: String, boot: Boot) ! String {
     }
 }
 
+/// Builds the compact `BootHead` from a full `Boot`, or `none` if `boot` lacks the vanilla
+/// registries needed for fast world startup.
+pub fn head_of(boot: Boot) -> BootHead? {
+    let dim_idx = boot.registries.find(String("dimension_type")) else return none
+    let clock_idx = boot.registries.find(String("world_clock")) else return none
+    let chat_idx = boot.registries.find(String("chat_type")) else return none
+    let chat_id = boot.registries.synced[chat_idx].id(Identifier { namespace: "minecraft", path: String("chat") }) else return none
+    if usize.wrap(chat_id) >= boot.chat_types.len() {
+        return none
+    }
+    var clock_ids = List<Identifier>()
+    for e in boot.registries.synced[clock_idx].entries {
+        clock_ids.push(e.copy())
+    }
+    var noise_ids = List<Identifier>()
+    if let wi = boot.registries.find_world(String("worldgen/noise_settings")) {
+        for e in boot.registries.world[wi].entries {
+            noise_ids.push(e.copy())
+        }
+    }
+    var dim_types = List<DimTypeHead>()
+    let dim_count = boot.registries.synced[dim_idx].entries.len()
+    if boot.registries.synced[dim_idx].contents.len() < dim_count {
+        return none
+    }
+    for k in 0..dim_count {
+        var at: usize = 0
+        var acc = Accounter.unlimited()
+        let tag = match read_any(boot.registries.synced[dim_idx].contents[k], mut at, mut acc) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        let NbtTag.Compound(fields) = tag else return none
+        let min_y = if fields.contains("min_y") { match fields["min_y"] { NbtTag.Int(v) => v, _ => return none } } else { return none }
+        let height = if fields.contains("height") { match fields["height"] { NbtTag.Int(v) => v, _ => return none } } else { return none }
+        let sky_light = if fields.contains("has_skylight") { match fields["has_skylight"] { NbtTag.Byte(v) => v != 0, _ => return none } } else { return none }
+        let dragon_fight = if fields.contains("has_ender_dragon_fight") { match fields["has_ender_dragon_fight"] { NbtTag.Byte(v) => v != 0, _ => false } } else { false }
+        dim_types.push(DimTypeHead { id: boot.registries.synced[dim_idx].entries[k].copy(), min_y: min_y, height: height, sky_light: sky_light, dragon_fight: dragon_fight })
+    }
+
+    var preset_names = List<(String, String)>()
+    for p in ["normal", "flat", "large_biomes", "amplified"] {
+        let key = "generator.minecraft.{p}"
+        preset_names.push((key.copy(), boot.language.get_or_default(key, String(p))))
+    }
+
+    return some(BootHead {
+        chat_types: boot.chat_types.copy(),
+        chat_id: chat_id,
+        packs: boot.packs.copy(),
+        selected: boot.selected.copy(),
+        features: boot.features,
+        logs: boot.logs.copy(),
+        available: boot.available.copy(),
+        found_packs: boot.found_packs.copy(),
+        advancement_logs: boot.advancement_logs.copy(),
+        recipe_logs: boot.recipe_logs.copy(),
+        has_foreign: boot.has_foreign,
+        preset_names: preset_names,
+        clock_ids: clock_ids,
+        noise_ids: noise_ids,
+        dim_types: dim_types,
+    })
+}
+
+/// Encodes `head` with `key` into a compact binary buffer.
+pub fn encode_head(head: BootHead, key: String) -> List<u8> {
+    var w = Writer.new()
+    w.raw_string(head_magic())
+    w.varint(FORMAT)
+    w.raw_string(key)
+    write_decorations(head.chat_types, mut w)
+    w.varint(head.chat_id)
+    write_known_packs(head.packs, mut w)
+    write_strings(head.selected.enabled, mut w)
+    write_strings(head.selected.disabled, mut w)
+    w.varint(i32.wrap(head.features))
+    w.raw_string(head.available)
+    write_entries(head.logs, mut w)
+    write_entries(head.advancement_logs, mut w)
+    write_entries(head.recipe_logs, mut w)
+    w.bool(head.has_foreign)
+    w.count(head.found_packs.len())
+    for fp in head.found_packs {
+        fp.write(mut w)
+    }
+    w.count(head.preset_names.len())
+    for (k, v) in head.preset_names {
+        w.raw_string(k)
+        w.raw_string(v)
+    }
+    w.count(head.clock_ids.len())
+    for id in head.clock_ids {
+        write_id(id, mut w)
+    }
+    w.count(head.noise_ids.len())
+    for id in head.noise_ids {
+        write_id(id, mut w)
+    }
+    w.count(head.dim_types.len())
+    for dt in head.dim_types {
+        write_id(dt.id, mut w)
+        w.varint(dt.min_y)
+        w.varint(dt.height)
+        w.bool(dt.sky_light)
+        w.bool(dt.dragon_fight)
+    }
+    return w.into_bytes()
+}
+
+/// Decodes a `BootHead` written by `encode_head`, returning `none` if the key doesn't match.
+pub fn decode_head(bytes: own List<u8>, key: String) -> BootHead? ! DecodeError {
+    var r = Reader.new(bytes)
+    if try r.raw_string(LONGEST) != head_magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
+        return none
+    }
+    let chat_types = try read_decorations(mut r)
+    let chat_id = try r.varint()
+    let packs = try read_known_packs(mut r)
+    let enabled = try read_strings(mut r)
+    let disabled = try read_strings(mut r)
+    let features = u32.wrap(try r.varint())
+    let available = try r.raw_string(LONGEST)
+    let logs = try read_entries(mut r)
+    let advancement_logs = try read_entries(mut r)
+    let recipe_logs = try read_entries(mut r)
+    let has_foreign = try r.bool()
+    let fp_count = try r.count(LONGEST)
+    var found_packs = List<Found>()
+    found_packs.reserve(fp_count)
+    for _ in 0..fp_count {
+        found_packs.push(try Found.read(mut r, LONGEST))
+    }
+    let pn_count = try r.count(LONGEST)
+    var preset_names = List<(String, String)>()
+    preset_names.reserve(pn_count)
+    for _ in 0..pn_count {
+        let k = try r.raw_string(LONGEST)
+        let v = try r.raw_string(LONGEST)
+        preset_names.push((k, v))
+    }
+    let ck_count = try r.count(LONGEST)
+    var clock_ids = List<Identifier>()
+    clock_ids.reserve(ck_count)
+    for _ in 0..ck_count {
+        clock_ids.push(try read_id(mut r))
+    }
+    let ns_count = try r.count(LONGEST)
+    var noise_ids = List<Identifier>()
+    noise_ids.reserve(ns_count)
+    for _ in 0..ns_count {
+        noise_ids.push(try read_id(mut r))
+    }
+    let dt_count = try r.count(LONGEST)
+    var dim_types = List<DimTypeHead>()
+    dim_types.reserve(dt_count)
+    for _ in 0..dt_count {
+        let id = try read_id(mut r)
+        let min_y = try r.varint()
+        let height = try r.varint()
+        let sky_light = try r.bool()
+        let dragon_fight = try r.bool()
+        dim_types.push(DimTypeHead { id: id, min_y: min_y, height: height, sky_light: sky_light, dragon_fight: dragon_fight })
+    }
+    if r.left() != 0 {
+        fail DecodeError { message: "{r.left()} bytes after the end" }
+    }
+    return some(BootHead {
+        chat_types: chat_types,
+        chat_id: chat_id,
+        packs: packs,
+        selected: DataPacks { enabled: enabled, disabled: disabled },
+        features: features,
+        logs: logs,
+        available: available,
+        found_packs: found_packs,
+        advancement_logs: advancement_logs,
+        recipe_logs: recipe_logs,
+        has_foreign: has_foreign,
+        preset_names: preset_names,
+        clock_ids: clock_ids,
+        noise_ids: noise_ids,
+        dim_types: dim_types,
+    })
+}
+
 /// The cache's bytes: the magic, the format and the key, then what `boot` holds.
 pub fn encode(boot: Boot, key: String) -> List<u8> {
     var w = Writer.new()
-    w.string(magic(), LONGEST)
+    w.raw_string(magic())
     w.varint(FORMAT)
-    w.string(key, LONGEST)
+    w.raw_string(key)
     let texts = boot.language.texts()
     w.count(texts.len())
     for (k, text) in texts {
-        w.string(k, LONGEST)
-        w.string(text, LONGEST)
+        w.raw_string(k)
+        w.raw_string(text)
     }
-    for list in [boot.registries.synced.copy(), boot.registries.builtin.copy(), boot.registries.reloadable.copy(), boot.registries.world.copy()] {
-        w.count(list.len())
-        for r in list {
-            write_registry(r, mut w)
-        }
+    write_registry_list(boot.registries.synced, mut w)
+    write_registry_list(boot.registries.builtin, mut w)
+    write_registry_list(boot.registries.reloadable, mut w)
+    write_registry_list(boot.registries.world, mut w)
+    write_decorations(boot.chat_types, mut w)
+    write_known_packs(boot.packs, mut w)
+    write_strings(boot.selected.enabled, mut w)
+    write_strings(boot.selected.disabled, mut w)
+    w.varint(i32.wrap(boot.features))
+    w.raw_string(boot.available)
+    write_entries(boot.logs, mut w)
+    w.count(boot.found_packs.len())
+    for fp in boot.found_packs {
+        fp.write(mut w)
     }
-    w.count(boot.chat_types.len())
-    for d in boot.chat_types {
-        w.string(d.translation_key, LONGEST)
+    write_entries(boot.advancement_logs, mut w)
+    write_entries(boot.recipe_logs, mut w)
+    w.bool(boot.has_foreign)
+    return w.into_bytes()
+}
+
+/// What the cache in `bytes` holds, `none` if its key isn't `key`, or why it can't be read.
+pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
+    var r = Reader.new(bytes)
+    if try r.raw_string(LONGEST) != magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
+        return none
+    }
+    var language = Language.empty()
+    let lang_count = try r.count(LONGEST)
+    for _ in 0..lang_count {
+        let k = try r.raw_string(LONGEST)
+        language.add(k, try r.raw_string(LONGEST))
+    }
+    let synced = try read_registry_list(mut r)
+    let builtin = try read_registry_list(mut r)
+    let reloadable = try read_registry_list(mut r)
+    // The world registries, their entries and tags, which location predicates' structure tags
+    // read (CAL-334).
+    let world = try read_registry_list(mut r)
+    let chat_types = try read_decorations(mut r)
+    let packs = try read_known_packs(mut r)
+    let enabled = try read_strings(mut r)
+    let disabled = try read_strings(mut r)
+    let features = u32.wrap(try r.varint())
+    let available = try r.raw_string(LONGEST)
+    let logs = try read_entries(mut r)
+    let fp_count = try r.count(LONGEST)
+    var found_packs = List<Found>()
+    found_packs.reserve(fp_count)
+    for _ in 0..fp_count {
+        found_packs.push(try Found.read(mut r, LONGEST))
+    }
+    let advancement_logs = try read_entries(mut r)
+    let recipe_logs = try read_entries(mut r)
+    let has_foreign = try r.bool()
+    if r.left() != 0 {
+        fail DecodeError { message: "{r.left()} bytes after the end" }
+    }
+    return some(Boot {
+        language: language,
+        registries: Registries { synced: synced, builtin: builtin, world: world, reloadable: reloadable },
+        chat_types: chat_types,
+        packs: packs,
+        selected: DataPacks { enabled: enabled, disabled: disabled },
+        features: features,
+        logs: logs,
+        available: available,
+        found_packs: found_packs,
+        advancement_logs: advancement_logs,
+        recipe_logs: recipe_logs,
+        has_foreign: has_foreign,
+    })
+}
+
+fn write_strings(list: List<String>, w: mut Writer) {
+    w.count(list.len())
+    for s in list {
+        w.raw_string(s)
+    }
+}
+
+fn read_strings(r: mut Reader) -> List<String> ! DecodeError {
+    let n = try r.count(LONGEST)
+    var out = List<String>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(try r.raw_string(LONGEST))
+    }
+    return out
+}
+
+fn write_decorations(list: List<Decoration>, w: mut Writer) {
+    w.count(list.len())
+    for d in list {
+        w.raw_string(d.translation_key)
         w.count(d.parameters.len())
         for p in d.parameters {
             w.u8(match p {
@@ -138,89 +500,28 @@ pub fn encode(boot: Boot, key: String) -> List<u8> {
             })
         }
         // Its style, as an empty text's JSON (CAL-1090).
-        w.string(Component.empty().styled(d.style.copy()).to_json(), LONGEST)
+        w.raw_string(Component.empty().styled(d.style.copy()).to_json())
     }
-    w.count(boot.packs.len())
-    for p in boot.packs {
-        match p {
-            some(k) => {
-                w.bool(true)
-                w.string(k.namespace, LONGEST)
-                w.string(k.id, LONGEST)
-                w.string(k.version, LONGEST)
-            },
-            none => w.bool(false),
-        }
-    }
-    for list in [boot.selected.enabled.copy(), boot.selected.disabled.copy()] {
-        w.count(list.len())
-        for id in list {
-            w.string(id, LONGEST)
-        }
-    }
-    w.varint(i32.wrap(boot.features))
-    w.string(boot.available, LONGEST)
-    w.count(boot.logs.len())
-    for e in boot.logs {
-        w.u8(match e.level {
-            Level.Info => 0,
-            Level.Warn => 1,
-            Level.Error => 2,
-        })
-        w.string(e.message, LONGEST)
-        match e.thread {
-            some(t) => {
-                w.bool(true)
-                w.string(t, LONGEST)
-            },
-            none => w.bool(false),
-        }
-    }
-    return w.into_bytes()
 }
 
-/// What the cache in `bytes` holds, `none` if its key isn't `key`, or why it can't be read.
-pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
-    var r = Reader.new(bytes)
-    if try r.string(LONGEST) != magic() or try r.varint() != FORMAT or try r.string(LONGEST) != key {
-        return none
-    }
-    var language = Language.empty()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        let k = try r.string(LONGEST)
-        language.add(k, try r.string(LONGEST))
-    }
-    var synced = List<Registry>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        synced.push(try read_registry(mut r))
-    }
-    var builtin = List<Registry>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        builtin.push(try read_registry(mut r))
-    }
-    var reloadable = List<Registry>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        reloadable.push(try read_registry(mut r))
-    }
-    // The world registries, their entries and tags, which location predicates' structure tags
-    // read (CAL-334).
-    var world = List<Registry>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        world.push(try read_registry(mut r))
-    }
+fn read_decorations(r: mut Reader) -> List<Decoration> ! DecodeError {
+    let n = try r.count(LONGEST)
     var chat_types = List<Decoration>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        let translation = try r.string(LONGEST)
+    chat_types.reserve(n)
+    for _ in 0..n {
+        let translation = try r.raw_string(LONGEST)
+        let pn = try r.count(LONGEST)
         var parameters = List<Parameter>()
-        for _ in 0..try r.count(usize.wrap(LONGEST)) {
+        parameters.reserve(pn)
+        for _ in 0..pn {
             parameters.push(match try r.u8() {
                 0 => Parameter.Sender,
                 1 => Parameter.Target,
                 2 => Parameter.Content,
-                n => fail DecodeError { message: "a chat type's parameter {n}" },
+                v => fail DecodeError { message: "a chat type's parameter {v}" },
             })
         }
-        let styled = try r.string(LONGEST)
+        let styled = try r.raw_string(LONGEST)
         let json = parse(styled.copy()) else fail DecodeError { message: "a chat type's style {styled}" }
         let style = match Component.from_json(json) {
             ok(c) => c.style,
@@ -228,54 +529,102 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
         }
         chat_types.push(Decoration { translation_key: translation, parameters: parameters, style: style })
     }
+    return chat_types
+}
+
+fn write_known_packs(packs: List<KnownPack?>, w: mut Writer) {
+    w.count(packs.len())
+    for p in packs {
+        match p {
+            some(k) => {
+                w.bool(true)
+                w.raw_string(k.namespace)
+                w.raw_string(k.id)
+                w.raw_string(k.version)
+            },
+            none => w.bool(false),
+        }
+    }
+}
+
+fn read_known_packs(r: mut Reader) -> List<KnownPack?> ! DecodeError {
+    let n = try r.count(LONGEST)
     var packs = List<KnownPack?>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
+    packs.reserve(n)
+    for _ in 0..n {
         if try r.bool() {
-            let namespace = try r.string(LONGEST)
-            let id = try r.string(LONGEST)
-            packs.push(some(KnownPack { namespace: namespace, id: id, version: try r.string(LONGEST) }))
+            let namespace = try r.raw_string(LONGEST)
+            let id = try r.raw_string(LONGEST)
+            packs.push(some(KnownPack { namespace: namespace, id: id, version: try r.raw_string(LONGEST) }))
         } else {
             packs.push(none)
         }
     }
-    let enabled = try read_strings(mut r)
-    let disabled = try read_strings(mut r)
-    let features = u32.wrap(try r.varint())
-    let available = try r.string(LONGEST)
+    return packs
+}
+
+fn write_entries(logs: List<Entry>, w: mut Writer) {
+    w.count(logs.len())
+    for e in logs {
+        w.u8(match e.level {
+            Level.Info => 0,
+            Level.Warn => 1,
+            Level.Error => 2,
+        })
+        w.raw_string(e.message)
+        match e.thread {
+            some(t) => {
+                w.bool(true)
+                w.raw_string(t)
+            },
+            none => w.bool(false),
+        }
+    }
+}
+
+fn read_entries(r: mut Reader) -> List<Entry> ! DecodeError {
+    let n = try r.count(LONGEST)
     var logs = List<Entry>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
+    logs.reserve(n)
+    for _ in 0..n {
         let level = match try r.u8() {
             0 => Level.Info,
             1 => Level.Warn,
             _ => Level.Error,
         }
-        let message = try r.string(LONGEST)
-        let thread: String? = if try r.bool() { some(try r.string(LONGEST)) } else { none }
+        let message = try r.raw_string(LONGEST)
+        let thread: String? = if try r.bool() { some(try r.raw_string(LONGEST)) } else { none }
         logs.push(Entry { level: level, message: message, thread: thread, look: Look.Plain })
     }
-    if r.left() != 0 {
-        fail DecodeError { message: "{r.left()} bytes after the end" }
-    }
-    return some(Boot { language: language, registries: Registries { synced: synced, builtin: builtin, world: world, reloadable: reloadable }, chat_types: chat_types, packs: packs, selected: DataPacks { enabled: enabled, disabled: disabled }, features: features, logs: logs, available: available })
+    return logs
 }
 
-fn read_strings(r: mut Reader) -> List<String> ! DecodeError {
-    var out = List<String>()
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        out.push(try r.string(LONGEST))
+fn write_registry_list(list: List<Registry>, w: mut Writer) {
+    w.count(list.len())
+    for r in list {
+        write_registry(r, mut w)
+    }
+}
+
+fn read_registry_list(r: mut Reader) -> List<Registry> ! DecodeError {
+    let n = try r.count(LONGEST)
+    var out = List<Registry>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(try read_registry(mut r))
     }
     return out
 }
 
 // An identifier's namespace and path, which were checked when it was read from the packs.
 fn write_id(id: Identifier, w: mut Writer) {
-    w.string(id.namespace, LONGEST)
-    w.string(id.path, LONGEST)
+    w.raw_string(id.namespace)
+    w.raw_string(id.path)
 }
 
 fn read_id(r: mut Reader) -> Identifier ! DecodeError {
-    let namespace = try r.string(LONGEST)
-    return Identifier { namespace: namespace, path: try r.string(LONGEST) }
+    let namespace = try r.raw_string(LONGEST)
+    return Identifier { namespace: namespace, path: try r.raw_string(LONGEST) }
 }
 
 // A registry: its name, whether it's synchronized, each entry with its pack, then its tags,
@@ -311,24 +660,34 @@ fn write_registry(reg: Registry, w: mut Writer) {
 
 fn read_registry(r: mut Reader) -> Registry ! DecodeError {
     var reg = Registry.new(try read_id(mut r), try r.bool())
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
+    let entry_count = try r.count(LONGEST)
+    reg.reserve_entries(entry_count)
+    for _ in 0..entry_count {
         let entry = try read_id(mut r)
         let p = try r.varint()
         reg.add(entry, if p < 0 { none } else { some(usize.wrap(p)) })
     }
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
+    let tag_count = try r.count(LONGEST)
+    reg.tags.reserve(tag_count)
+    for _ in 0..tag_count {
         let name = try read_id(mut r)
+        let vn = try r.count(LONGEST)
         var values = List<i32>()
-        for _ in 0..try r.count(usize.wrap(LONGEST)) {
+        values.reserve(vn)
+        for _ in 0..vn {
             values.push(try r.varint())
         }
         reg.tags.push(Tag { name: name, values: values })
     }
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        reg.contents.push(try r.byte_array(usize.wrap(LONGEST)))
+    let content_count = try r.count(LONGEST)
+    reg.contents.reserve(content_count)
+    for _ in 0..content_count {
+        reg.contents.push(try r.byte_array(LONGEST))
     }
-    for _ in 0..try r.count(usize.wrap(LONGEST)) {
-        reg.full.push(try r.byte_array(usize.wrap(LONGEST)))
+    let full_count = try r.count(LONGEST)
+    reg.full.reserve(full_count)
+    for _ in 0..full_count {
+        reg.full.push(try r.byte_array(LONGEST))
     }
     return reg
 }

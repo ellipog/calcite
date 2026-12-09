@@ -15,7 +15,7 @@ import java.character.{is_whitespace}
 import java.glob.{glob_regex}
 import java.regex.{CASE_INSENSITIVE, Pattern, UNICODE_CASE}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_dir, is_file, kind, list, read_link, read_text, separator}
+import std.fs.{FsError, Kind, kind, list, read_link, read_text, separator, walk}
 
 const PREFIX: u8 = 0
 const GLOB: u8 = 1
@@ -142,13 +142,6 @@ impl AllowList {
 /// that isn't an entry, which logs `Failed to parse allowed_symlinks.txt, disallowing all
 /// symbolic links`.
 pub fn read_allow_list(path: String, lines: mut List<Entry>) -> AllowList {
-    let there = is_file(path) or is_dir(path) or match kind(path) {
-        ok(some(Kind.Other)) => true,
-        _ => false,
-    }
-    if not there {
-        return AllowList.nothing()
-    }
     match read_text(path) {
         ok(some(text)) => {
             match AllowList.parse(text) {
@@ -156,6 +149,7 @@ pub fn read_allow_list(path: String, lines: mut List<Entry>) -> AllowList {
                 err(_) => {},
             }
         },
+        err(FsError.NotFound) => return AllowList.nothing(),
         _ => {},
     }
     lines.push(Entry.error("Failed to parse allowed_symlinks.txt, disallowing all symbolic links"))
@@ -190,10 +184,9 @@ pub fn forbidden_links(directory: String, allow: mut AllowList, lines: mut List<
 /// As `forbidden_links`, also returning the directory actually validated (after resolving a
 /// top-level symlink, matching 26.4 `DirectoryValidator.validateDirectory`).
 pub fn forbidden_links_at(directory: String, allow: mut AllowList, lines: mut List<Entry>) -> (String, List<Forbidden>) ! WalkError {
-    var found = List<Forbidden>()
     var start = directory.copy()
     match kind(directory) {
-        ok(none) => return (start, found),
+        ok(none) => return (start, List<Forbidden>()),
         ok(some(Kind.File)) => fail WalkError.NotDirectory,
         ok(some(Kind.Link)) => {
             let link = try target_of(directory)
@@ -204,8 +197,62 @@ pub fn forbidden_links_at(directory: String, allow: mut AllowList, lines: mut Li
         ok(some(_)) => {},
         err(e) => fail WalkError.Files { error: e, path: directory.copy() },
     }
-    try visit(start, mut allow, mut found, mut lines)
+    let found = try forbidden_links_dir(start, mut allow, mut lines)
     return (start, found)
+}
+
+/// Same as `forbidden_links` when `directory` is already known to be a real directory (not a
+/// symbolic link or file), avoiding a redundant `kind(directory)` syscall.
+pub fn forbidden_links_dir(directory: String, allow: mut AllowList, lines: mut List<Entry>) -> List<Forbidden> ! WalkError {
+    var ignored_data = false
+    var ignored_old = false
+    return try forbidden_links_dir_scan(directory, mut allow, mut lines, mut ignored_data, mut ignored_old)
+}
+
+/// Same as `forbidden_links_dir`, also reporting in `has_players_data` whether a `players/data`
+/// directory was seen and in `has_old_players` whether any pre-1.7.6 `players/*.dat` file was seen
+/// during the walk, avoiding redundant filesystem syscalls during startup.
+pub fn forbidden_links_dir_scan(directory: String, allow: mut AllowList, lines: mut List<Entry>, has_players_data: mut bool, has_old_players: mut bool) -> List<Forbidden> ! WalkError {
+    var found = List<Forbidden>()
+    // Fast path: walk the directory tree with `std.fs.walk` (which uses the OS's typed directory
+    // listing with no per-file stat syscalls). If no symbolic links or errors are encountered,
+    // return immediately; otherwise fall back to `visit` for exact vanilla ordering and error
+    // reporting.
+    match walk(directory.copy()) {
+        ok(entries) => {
+            var has_link = false
+            for e in entries {
+                if e.kind == Kind.Link {
+                    has_link = true
+                    break
+                }
+                if e.kind == Kind.Dir {
+                    if e.path.ends_with("\\players\\data") or e.path.ends_with("/players/data") {
+                        has_players_data = true
+                    }
+                } else if e.kind == Kind.File and (e.path.contains("\\players\\") or e.path.contains("/players/")) {
+                    if e.path.len() > 4 and e.path[e.path.len() - 4..].to_lower_root() == ".dat" {
+                        // Direct child of `players/` (not inside `players/data/`).
+                        let slash = e.path.find_last("/") ?? 0
+                        let bslash = e.path.find_last("\\") ?? 0
+                        let sep = if slash > bslash { slash } else { bslash }
+                        if sep >= 8 {
+                            let parent = e.path[..sep]
+                            if parent.ends_with("/players") or parent.ends_with("\\players") {
+                                has_old_players = true
+                            }
+                        }
+                    }
+                }
+            }
+            if not has_link {
+                return found
+            }
+        },
+        err(_) => {},
+    }
+    try visit(directory, mut allow, mut found, mut lines)
+    return found
 }
 
 /// The message `ContentValidationException` gives for the links found in `directory`.
@@ -311,6 +358,35 @@ fn sort_as_windows(names: mut List<String>) {
 }
 
 fn windows_less(a: String, b: String) -> bool {
+    // Fast zero-allocation path when both strings are pure ASCII.
+    let an = a.len()
+    let bn = b.len()
+    var ascii = true
+    for i in 0..an {
+        if a.byte_at(i) >= 128 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        for i in 0..bn {
+            if b.byte_at(i) >= 128 {
+                ascii = false
+                break
+            }
+        }
+    }
+    if ascii {
+        let n = if an < bn { an } else { bn }
+        for k in 0..n {
+            let ca = upper(u32(a.byte_at(k)))
+            let cb = upper(u32(b.byte_at(k)))
+            if ca != cb {
+                return ca < cb
+            }
+        }
+        return an < bn
+    }
     var x = List<u32>()
     for c in a.chars() {
         x.push(upper(u32(c)))

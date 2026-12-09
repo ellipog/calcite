@@ -16,7 +16,7 @@
 /// (rig/differences/log-second-roll.md).
 module server.log_file
 
-import std.fs.{FsError, append, is_file, list, make_dir_all, metadata, read, remove_file, rename, write}
+import std.fs.{FsError, append, is_dir, is_file, list, make_dir_all, metadata, read, remove_file, rename, write}
 import std.thread.{Task}
 import std.time.{Timestamp}
 import std.zlib.{Format, compress}
@@ -75,6 +75,14 @@ pub struct FileLine {
     pub text: String
 }
 
+/// An unformatted log entry whose timestamp string is formatted on `FileWriter`'s thread.
+/// `level`: 0 = INFO, 1 = WARN, 2 = ERROR.
+pub struct RawFileEntry {
+    pub thread: String
+    pub level: u8
+    pub message: String
+}
+
 // One of a day's archives: its number, and its file's name.
 struct Archive {
     number: i32
@@ -100,7 +108,9 @@ impl LogFile {
     /// The log in `dir`, which is made if it isn't there, for a server that started at `start`.
     /// A latest.log left from before then, with something in it, is archived.
     pub fn open(dir: String, start: Timestamp, zone: own Zone) -> LogFile ! FsError {
-        try make_dir_all(dir)
+        if not is_dir(dir) {
+            try make_dir_all(dir)
+        }
         let latest = "{dir}/latest.log"
         var at = start
         var size: u64 = 0
@@ -248,6 +258,10 @@ pub fn compress_archive(path: String) ! FsError {
 pub enum ToFile {
     /// A line to write.
     Line(FileLine)
+    /// Multiple lines to write in one batch.
+    Batch(List<FileLine>)
+    /// Multiple unformatted entries sharing one timestamp, formatted on `FileWriter`'s thread.
+    RawBatch { at: Timestamp, offset: i32, entries: List<RawFileEntry> }
     /// Write what came before, wait for the archives being compressed, and end.
     Stop
     /// Write what came before, then say so, for a program about to end at once, as the watchdog
@@ -288,7 +302,6 @@ impl Task for FileWriter {
             ok(f) => file = some(f),
             err(e) => println("Failed to open {self.dir}/latest.log: {reason(e)}"),
         }
-        start_compressing(mut file, mut compressors)
         var stopped = false
         while not stopped {
             let first = lines.wait() else break
@@ -299,6 +312,23 @@ impl Task for FileWriter {
             while let m = next {
                 match m {
                     ToFile.Line(l) => batch.push(l),
+                    ToFile.Batch(more) => {
+                        if batch.is_empty() {
+                            batch = more
+                        } else {
+                            for l in more {
+                                batch.push(l.copy())
+                            }
+                        }
+                    },
+                    ToFile.RawBatch { at, offset, entries } => {
+                        let dt = at.date_time(offset)
+                        let stamp = "[{two(dt.hour)}:{two(dt.minute)}:{two(dt.second)}]"
+                        for e in entries {
+                            let lvl = if e.level == 0 { "INFO" } else if e.level == 1 { "WARN" } else { "ERROR" }
+                            batch.push(FileLine { at: at, text: "{stamp} [{e.thread}/{lvl}]: {e.message}\n" })
+                        }
+                    },
                     ToFile.Stop => stopped = true,
                     ToFile.Flush(s) => flushed.push(s),
                 }
@@ -317,18 +347,31 @@ impl Task for FileWriter {
             }
             start_compressing(mut file, mut compressors)
         }
+        start_compressing(mut file, mut compressors)
         while let t = compressors.pop() {
             t.join()
         }
     }
 }
 
-// Starts compressing each archive `file` has made, on a thread of its own.
+// Starts compressing each archive `file` has made: small archives inline on the writer thread
+// (avoiding extra thread spawn overhead), and large ones on a thread of their own.
 fn start_compressing(file: mut LogFile?, compressors: mut List<Thread>) {
     if let open = file.take() {
         var f = open
         for path in f.take_archived() {
-            compressors.push(unsafe { Thread.spawn(Compressor { path: path.copy() }) })
+            let small = match metadata(path) {
+                ok(m) => m.size <= 65536,
+                err(_) => false,
+            }
+            if small {
+                match compress_archive(path.copy()) {
+                    ok => {},
+                    err(e) => println("Failed to compress {path}: {reason(e)}"),
+                }
+            } else {
+                compressors.push(unsafe { Thread.spawn(Compressor { path: path.copy() }) })
+            }
         }
         file = some(f)
     }

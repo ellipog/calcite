@@ -14,9 +14,11 @@ module pack.repository
 
 import chat.component.{Component}
 import java.text.{compare_to}
+import json.tree.{parse as parse_json}
 import pack.meta.{Compatibility, PackMeta, read_filter, read_meta}
 import pack.resources.{Pack, Resources}
 import pack.vanilla.{core, feature_known}
+import protocol.wire.{DecodeError, Reader, Writer}
 import std.zip.{Zip}
 import server.log.{Entry}
 import std.fs.{FsError, Kind, is_file, kind, make_dir_all, metadata, read, read_link, real_path, separator}
@@ -66,6 +68,93 @@ pub struct Found {
 impl Order for Found {
     fn cmp(self, other: Self) -> Ordering {
         return compare_to(self.id, other.id)
+    }
+}
+
+impl Found {
+    /// Serializes this pack entry for the boot cache so warm starts need not re-read vanilla data
+    /// to populate `PackRepository`'s initial pack list.
+    pub fn write(self, w: mut Writer) {
+        w.raw_string(self.id)
+        w.u8(match self.source {
+            Source.BuiltIn => 0,
+            Source.Feature => 1,
+            Source.World => 2,
+        })
+        w.raw_string(self.meta.description.to_json())
+        w.u8(match self.meta.compatibility {
+            Compatibility.TooOld => 0,
+            Compatibility.TooNew => 1,
+            Compatibility.Unknown => 2,
+            Compatibility.Compatible => 3,
+        })
+        w.varint(i32.wrap(self.meta.features))
+        w.count(self.meta.overlays.len())
+        for ov in self.meta.overlays {
+            w.raw_string(ov)
+        }
+        match self.place {
+            Place.Vanilla => w.u8(0),
+            Place.Bundled(at) => {
+                w.u8(1)
+                w.raw_string(at)
+            },
+            Place.Folder(path) => {
+                w.u8(2)
+                w.raw_string(path)
+            },
+            Place.Zipped { path, archive: _ } => {
+                w.u8(3)
+                w.raw_string(path)
+            },
+        }
+        match self.mcmeta {
+            some(bytes) => {
+                w.bool(true)
+                w.byte_array(bytes)
+            },
+            none => w.bool(false),
+        }
+    }
+
+    /// Deserializes a pack entry written by `Found.write`.
+    pub fn read(r: mut Reader, max: usize) -> Found ! DecodeError {
+        let id = try r.raw_string(max)
+        let source = match try r.u8() {
+            0 => Source.BuiltIn,
+            1 => Source.Feature,
+            2 => Source.World,
+            n => fail DecodeError { message: "bad pack source {n}" },
+        }
+        let desc_text = try r.raw_string(max)
+        let desc_json = parse_json(desc_text.copy()) else fail DecodeError { message: "bad pack description {desc_text}" }
+        let description = match Component.from_json(desc_json) {
+            ok(c) => c,
+            err(e) => fail DecodeError { message: "bad pack description: {e}" },
+        }
+        let compatibility = match try r.u8() {
+            0 => Compatibility.TooOld,
+            1 => Compatibility.TooNew,
+            2 => Compatibility.Unknown,
+            3 => Compatibility.Compatible,
+            n => fail DecodeError { message: "bad pack compatibility {n}" },
+        }
+        let features = u32.wrap(try r.varint())
+        let overlay_count = try r.count(max)
+        var overlays = List<String>()
+        overlays.reserve(overlay_count)
+        for _ in 0..overlay_count {
+            overlays.push(try r.raw_string(max))
+        }
+        let place = match try r.u8() {
+            0 => Place.Vanilla,
+            1 => Place.Bundled(try r.raw_string(max)),
+            2 => Place.Folder(try r.raw_string(max)),
+            3 => Place.Zipped { path: try r.raw_string(max), archive: 0 },
+            n => fail DecodeError { message: "bad pack place {n}" },
+        }
+        let mcmeta: List<u8>? = if try r.bool() { some(try r.byte_array(max)) } else { none }
+        return Found { id: id, source: source, meta: PackMeta { description: description, compatibility: compatibility, features: features, overlays: overlays }, place: place, mcmeta: mcmeta }
     }
 }
 
