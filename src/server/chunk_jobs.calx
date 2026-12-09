@@ -69,7 +69,7 @@ import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
-import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
+import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -270,6 +270,8 @@ pub struct Whole {
     /// What it saves where it's held decorated and no further, part-way, at
     /// `minecraft:initialize_light`, with the engine's light put in (CAL-901).
     pub part_way: Shared<ChunkData>? = none
+    /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
+    pub init_only: bool = false
 }
 
 impl Whole {
@@ -483,10 +485,9 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
 /// which vanilla takes to `INITIALIZE_LIGHT` (CAL-901): `generated`'s, made by the generator and
 /// not on the disk, with what it saves part-way, at `minecraft:initialize_light`.
 pub fn decorated_saved(context: ChunkContext, light: LightStates, p: own Parked) -> SavedChunk {
-    let (chunk, rest, data) = decorated_parts(context.format, context.table, p)
+    let (chunk, rest) = decorated_chunk(context.table, p)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
-    saved.part_way = some(Shared(data))
     return saved
 }
 
@@ -1226,7 +1227,7 @@ impl Task for IoThread {
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         // One held decorated and no further is saved part-way, so a look at it
                         // waits for it to be written and reads it, as one parked (CAL-901).
-                        if whole.part_way != none {
+                        if whole.part_way != none or whole.init_only {
                             s.parking.insert(key)
                         } else {
                             s.parking.remove(key)
@@ -2218,7 +2219,7 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given } = job
     var cache = given
     encode_test(shared.value, pos)
-    let bytes = saved_bytes_cached(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), mut cache)
+    let bytes = saved_bytes_cached(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
     return (bytes, cache)
 }
 
@@ -2415,18 +2416,30 @@ fn references_in(structures: Tag) -> Tag? {
 /// The chunk `whole` at `pos` as the rescue journal keeps it (CAL-1040): as a save writes it, but
 /// without light, so it's lit again as it's read, `isLightOn` false.
 pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List<u8>? {
-    return saved_bytes(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy())
+    var cache = SaveCache.new()
+    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
 }
 
 pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?) -> List<u8>? {
     var cache = SaveCache.new()
-    return saved_bytes_cached(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, mut cache)
+    return saved_bytes_cached(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, false, mut cache)
 }
 
-fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, cache: mut SaveCache) -> List<u8>? {
+fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, cache: mut SaveCache) -> List<u8>? {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
         var data = p.value.copy()
+        if let l = light {
+            data.add_light(per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count))
+        }
+        data.light_correct = false
+        data.last_update = last_update
+        data.inhabited_time = inhabited
+        return encoded_cached(context, data, mut cache)
+    }
+    if init_only {
+        var data = ChunkData.generated(context.format, pos, chunk, rest)
+        data.status = context.format.init_light_status()
         if let l = light {
             data.add_light(per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count))
         }
@@ -4010,6 +4023,18 @@ impl GenOut {
             let light = s.light.copy() else return any
             let pos = ChunkPos { x: p.x, z: p.z }
             let key = chunk_key(p.x, p.z)
+            var needs_init = false
+            if let ws = s.asked.find(key) {
+                for w in ws {
+                    if w.init {
+                        needs_init = true
+                        break
+                    }
+                }
+            }
+            if not needs_init and not s.init_held.contains(key) {
+                continue
+            }
             let saved = decorated_saved(context.value, light.value, p)
             any = true
             if s.asked.contains(key) {
