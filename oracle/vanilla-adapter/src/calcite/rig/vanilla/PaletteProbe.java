@@ -172,9 +172,10 @@ final class PaletteProbe implements Probe {
         Strategy<Value> strategy = switch (kind) {
             case "block_states" -> Strategy.createForBlockStates(registry);
             case "biomes" -> Strategy.createForBiomes(registry);
-            default -> throw new CaseError("`strategy` must be block_states or biomes");
+            case "noise_biomes" -> Strategy.createForNoiseBiomes(registry);
+            default -> throw new CaseError("`strategy` must be block_states, biomes or noise_biomes");
         };
-        int axis = kind.equals("block_states") ? 4 : 2;
+        int axis = Integer.numberOfTrailingZeros(strategy.countPerAxis());
         int side = (1 << axis) - 1;
         int entries = strategy.entryCount();
         PalettedContainer<Value> c = new PalettedContainer<>(registry.value(Args.field(input, "value"), "`value`"), strategy);

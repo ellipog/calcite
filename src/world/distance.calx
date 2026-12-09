@@ -352,12 +352,12 @@ struct Players {
 
 // A `FixedPlayerDistanceChunkTracker`'s levels: a fastutil table with no chunk past
 // `max_distance`, each a player's distance. The player ticket tracker's notes each chunk whose
-// level it sets, its `toUpdate`.
+// level it sets along with its first previous level, `toUpdateFromLevel`.
 struct PlayerLevels {
     chunks: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
     max_distance: i32
     notes: bool
-    changed: OpenHashSet<i64> = OpenHashSet<i64>()
+    changed: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
     // The same distances, read without hashing (D261).
     near: NearLevels = NearLevels()
 }
@@ -375,15 +375,17 @@ impl ChunkLevels for PlayerLevels {
     }
 
     fn set_level(mut self, chunk: i64, level: i32) {
-        if level > self.max_distance {
-            _ = self.chunks.remove(chunk)
+        let old = if level > self.max_distance {
             self.near.remove(chunk)
+            self.chunks.remove(chunk) ?? (self.max_distance + 2)
         } else {
+            let prev = self.chunks.get(chunk) ?? (self.max_distance + 2)
             self.chunks.insert(chunk, level)
             self.near.set(chunk, level)
+            prev
         }
-        if self.notes {
-            self.changed.insert(chunk)
+        if self.notes and not self.changed.contains(chunk) {
+            self.changed.insert(chunk, old)
         }
     }
 }
@@ -406,9 +408,9 @@ enum Job {
     // The chunk's let go: its tasks are taken out if `clear`, and if `remove_ticket` its player
     // ticket is taken out after, on the main thread.
     Release { chunk: i64, clear: bool, remove_ticket: bool }
-    // A task for the chunk, at the level it was seen at: a check, on the main thread, for its
-    // player ticket.
-    Submit { chunk: i64, level: i32 }
+    // A task for the chunk, at its current queued level when run: a check, on the main thread, for
+    // its player ticket.
+    Submit { chunk: i64 }
     // The next chunk's tasks go to the main thread, if fewer than four chunks have theirs there.
     Poll
 }
@@ -803,7 +805,7 @@ impl DistanceManager {
         }
         let old = self.view_range
         for i in 0..chunks.len() {
-            self.on_level_change(chunks[i], levels[i], levels[i] <= old, levels[i] <= view_distance)
+            self.on_level_change(chunks[i], levels[i] <= old, levels[i] <= view_distance)
         }
         self.view_range = view_distance
     }
@@ -1041,11 +1043,13 @@ impl DistanceManager {
         match job {
             Job.Resort { chunk, level } => {
                 let old = self.queue_levels.get(chunk) ?? (PLAYER_DISTANCE + 2)
-                self.dispatcher.queue.resort(old, chunk, level)
-                if level >= PLAYER_DISTANCE + 2 {
-                    _ = self.queue_levels.remove(chunk)
-                } else {
-                    self.queue_levels.insert(chunk, level)
+                if level != old {
+                    self.dispatcher.queue.resort(old, chunk, level)
+                    if level >= PLAYER_DISTANCE + 2 {
+                        _ = self.queue_levels.remove(chunk)
+                    } else {
+                        self.queue_levels.insert(chunk, level)
+                    }
                 }
             },
             Job.Release { chunk, clear, remove_ticket } => {
@@ -1056,7 +1060,8 @@ impl DistanceManager {
                     self.main.push_last(MainTask.RemoveTicket(chunk))
                 }
             },
-            Job.Submit { chunk, level } => {
+            Job.Submit { chunk } => {
+                let level = self.queue_levels.get(chunk) ?? (PLAYER_DISTANCE + 2)
                 self.dispatcher.queue.add(chunk, level, 1)
                 self.dispatcher.wake()
             },
@@ -1180,37 +1185,34 @@ impl DistanceManager {
     }
 
     // `PlayerTicketTracker.runAllUpdates`: the graph's updates, then each chunk whose level
-    // changed has its tasks moved and comes into view or goes out of it, in its set's order.
+    // changed has its tasks moved and comes into view or goes out of it, in its map's order.
     fn run_player_updates(mut self) {
         _ = self.player.run_updates(i32.MAX, mut self.player_levels, self.players)
         if self.player_levels.changed.is_empty() {
             return
         }
-        var chunks = List<i64>()
-        for k in self.player_levels.changed {
-            chunks.push(k)
+        var entries = List<(i64, i32)>()
+        for (k, old) in self.player_levels.changed {
+            entries.push((k, old))
         }
         self.player_levels.changed.clear()
-        for chunk in chunks {
-            let old = self.queue_levels.get(chunk) ?? (PLAYER_DISTANCE + 2)
+        for (chunk, old) in entries {
             let level = self.player_levels.level(chunk)
-            if old != level {
-                self.dispatcher.schedule(Job.Resort { chunk: chunk, level: level })
-                let view = self.view_range
-                self.on_level_change(chunk, level, old <= view, level <= view)
-            }
+            self.dispatcher.schedule(Job.Resort { chunk: chunk, level: level })
+            let view = self.view_range
+            self.on_level_change(chunk, old <= view, level <= view)
         }
     }
 
     // `PlayerTicketTracker.onLevelChange`: a chunk that comes into view has a task submitted, to
     // add its ticket, and one that goes out of view is let go, its tasks taken out and its ticket
     // after.
-    fn on_level_change(mut self, chunk: i64, level: i32, saw: bool, sees: bool) {
+    fn on_level_change(mut self, chunk: i64, saw: bool, sees: bool) {
         if saw == sees {
             return
         }
         if sees {
-            self.dispatcher.schedule(Job.Submit { chunk: chunk, level: level })
+            self.dispatcher.schedule(Job.Submit { chunk: chunk })
         } else {
             self.dispatcher.schedule(Job.Release { chunk: chunk, clear: true, remove_ticket: true })
         }

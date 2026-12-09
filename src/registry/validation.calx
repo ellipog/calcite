@@ -27,7 +27,7 @@ pub fn allowed_in(set: String) -> List<String> {
     if set == "generic" {
         return ["this_entity", "last_damage_player", "damage_source", "attacking_entity", "direct_attacking_entity", "origin", "block_state", "block_entity", "tool", "explosion_radius", "additional_cost_component_allowed", "container", "interacting_entity", "target_entity", "enchantment_active", "enchantment_level"]
     }
-    if set == "chest" or set == "command" or set == "vault" {
+    if set == "chest" or set == "command" or set == "command_predicate" or set == "command_modifier" or set == "vault" {
         if set == "vault" {
             return ["origin", "this_entity", "tool"]
         }
@@ -106,7 +106,7 @@ pub fn check_effects(_c: Codecs, value: Tag, with: Tag) -> Read {
         Tag.Str(s) => s.copy(),
         _ => String(),
     }
-    var k = Checker { allowed: allowed_in(set), problems: List<(String, String, bool)>() }
+    var k = Checker { allowed: allowed_in(set), problems: List<(String, String, bool)>(), only_errors: true }
     match value {
         Tag.List(items) => {
             for i in 0..items.len() {
@@ -130,7 +130,7 @@ pub fn check_effects(_c: Codecs, value: Tag, with: Tag) -> Read {
 /// done to what it gives, against the parameters of `villager_trade`. Each is given in full, as a
 /// trade's read with the world registries, before the loot data it could name.
 pub fn check_trade(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    var k = Checker { allowed: allowed_in(String("villager_trade")), problems: List<(String, String, bool)>() }
+    var k = Checker { allowed: allowed_in(String("villager_trade")), problems: List<(String, String, bool)>(), only_errors: true }
     for name in ["wants", "additional_wants"] {
         if let cost = member(value, name) {
             if let count = member(cost, "count") {
@@ -396,6 +396,7 @@ fn entered_key(kind: usize, name: String) -> String {
 struct Checker {
     allowed: List<String>
     problems: List<(String, String, bool)>
+    only_errors: bool = false
     data: Shared<LootData>? = none
     entered: List<String> = List<String>()
     depth: usize = 0
@@ -405,6 +406,9 @@ struct Checker {
 impl Checker {
     // `reportProblem`.
     fn report(mut self, path: String, description: String, fatal: bool) {
+        if self.only_errors and not fatal {
+            return
+        }
         self.problems.push((path.copy(), description.copy(), fatal))
     }
 
@@ -427,18 +431,19 @@ impl Checker {
             }
             listed.push_str("<parameter minecraft:{p}>")
         }
-        self.report(path, "Parameters [{listed}] are not provided in this context", false)
+        self.report(path, "Parameters [{listed}] are not provided in this context", true)
     }
 
     // `getReport`: the problems grouped by path in a `HashMultimap`, whose keys are a `HashMap`'s
-    // made for 12 of them, each group ` at ` its path and its problems.
+    // made for 12 of them, each group ` at ` its path and its problems, errors before warnings,
+    // each prefixed with `[Error] ` or `[Warning] ` (26.4).
     fn report_text(self) -> String {
-        var groups = JavaHashMap<String, List<String>>(16)
-        for (path, description, _) in self.problems {
+        var groups = JavaHashMap<String, List<(String, bool)>>(16)
+        for (path, description, fatal) in self.problems {
             if groups.contains(path) {
-                groups[path].push(description.copy())
+                groups[path].push((description.copy(), fatal))
             } else {
-                groups.insert(path.copy(), [description.copy()])
+                groups.insert(path.copy(), [(description.copy(), fatal)])
             }
         }
         var out = String()
@@ -447,11 +452,24 @@ impl Checker {
                 out.push_str("\n")
             }
             out.push_str(" at {path}: ")
-            for i in 0..descriptions.len() {
-                if i > 0 {
-                    out.push_str("; ")
+            var first = true
+            for (desc, fatal) in descriptions {
+                if fatal {
+                    if not first {
+                        out.push_str("; ")
+                    }
+                    out.push_str("[Error] {desc}")
+                    first = false
                 }
-                out.push_str(descriptions[i])
+            }
+            for (desc, fatal) in descriptions {
+                if not fatal {
+                    if not first {
+                        out.push_str("; ")
+                    }
+                    out.push_str("[Warning] {desc}")
+                    first = false
+                }
             }
         }
         return out
@@ -599,11 +617,10 @@ impl Checker {
         }
     }
 
-    // A condition's `validate`: the parameters it uses, then what it holds.
+    // A condition's `validate` (26.4): conditions no longer report `ParametersNotProvidedProblem`;
+    // they only validate their nested sub-conditions and number providers.
     fn condition_value(mut self, c: Tag, path: String) {
         let kind = kind_of(c)
-        let used = condition_uses(c, kind)
-        self.uses(path, used)
         if kind == "minecraft:inverted" {
             if let term = member(c, "term") {
                 self.condition(term, "{path}.term")
@@ -1113,51 +1130,6 @@ impl Checker {
     }
 }
 
-// The parameters a condition of `kind` uses, `getReferencedContextParams`.
-fn condition_uses(c: Tag, kind: String) -> List<String> {
-    if kind == "minecraft:random_chance_with_enchanted_bonus" {
-        return [String("attacking_entity")]
-    }
-    if kind == "minecraft:entity_properties" {
-        return [String("origin"), entity_param(target_of(c))]
-    }
-    if kind == "minecraft:entity_scores" {
-        return [entity_param(target_of(c))]
-    }
-    if kind == "minecraft:killed_by_player" {
-        return [String("last_damage_player")]
-    }
-    if kind == "minecraft:match_block" {
-        // `willMatchBlockEntity`: a predicate on the block entity's data, or one on its
-        // components that isn't empty, `DataComponentMatchers.isEmpty` (CAL-1085).
-        if member(c, "nbt") != none or filled(member(c, "components")) or filled(member(c, "predicates")) {
-            return [String("block_state"), String("block_entity")]
-        }
-        return [String("block_state")]
-    }
-    if kind == "minecraft:match_tool" or kind == "minecraft:table_bonus" {
-        return [String("tool")]
-    }
-    if kind == "minecraft:survives_explosion" {
-        return [String("explosion_radius")]
-    }
-    if kind == "minecraft:damage_source_properties" {
-        return [String("origin"), String("damage_source")]
-    }
-    if kind == "minecraft:location_check" {
-        return [String("origin")]
-    }
-    if kind == "minecraft:enchantment_active_check" {
-        return [String("enchantment_active")]
-    }
-    if kind == "minecraft:environment_attribute_check" {
-        if positional(member(c, "attribute")) {
-            return [String("origin")]
-        }
-    }
-    return List<String>()
-}
-
 // The parameters an item modifier of `kind` uses, `getReferencedContextParams`.
 fn modifier_uses(f: Tag, kind: String) -> List<String> {
     if kind == "minecraft:apply_bonus" {
@@ -1289,15 +1261,6 @@ fn is_line(r: Tag) -> bool {
     return match r {
         Tag.Compound(m) => not m.contains("type"),
         _ => false,
-    }
-}
-
-// Whether `t` is there and isn't an empty compound.
-fn filled(t: Tag?) -> bool {
-    return match t {
-        some(Tag.Compound(m)) => not m.is_empty(),
-        some(_) => true,
-        none => false,
     }
 }
 
