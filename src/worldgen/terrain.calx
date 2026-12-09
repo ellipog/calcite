@@ -131,6 +131,10 @@ pub struct SurfaceLevels {
     fn_density: List<f32>? = none
     fn_part: List<f32>? = none
     fn_marks: List<u64>? = none
+    fn_rows: List<u8>? = none
+    fn_row_fluids: List<u32>? = none
+    fn_skip_to: List<i32>? = none
+    fn_skip_clear: List<u8>? = none
 }
 
 impl SurfaceLevels {
@@ -425,8 +429,10 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
     }
     var density = aquifer.surfaces.fn_density.take() ?? List<f32>()
     var part = aquifer.surfaces.fn_part.take() ?? List<f32>()
-    var rows: List<u8> = [FILLED_Y; usize.wrap(height)]
-    var row_fluids: List<u32> = [AIR_STATE; usize.wrap(height)]
+    var rows = take_u8_buf(aquifer.surfaces.fn_rows.take(), usize.wrap(height), FILLED_Y)
+    var row_fluids = take_u32_buf(aquifer.surfaces.fn_row_fluids.take(), usize.wrap(height), AIR_STATE)
+    var skip_to = take_i32_buf(aquifer.surfaces.fn_skip_to.take(), usize.wrap(height), -1)
+    var skip_clear = take_u8_buf(aquifer.surfaces.fn_skip_clear.take(), usize.wrap(height), 0u8)
     var marks = aquifer.surfaces.fn_marks.take() ?? List<u64>()
     marks.clear()
     for tz in 0..across {
@@ -532,6 +538,31 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
             while highest >= 0 and rows[usize.wrap(highest)] == SKY_AIR_Y {
                 highest -= 1
             }
+            if tile == 4 and highest >= 0 {
+                var next_y = -1
+                var clears = 0u8
+                unsafe {
+                    let rp = rows.as_ptr()
+                    let stp = skip_to.as_mut_ptr()
+                    let scp = skip_clear.as_mut_ptr()
+                    for y in 0..highest + 1 {
+                        let yu = usize.wrap(y)
+                        let rk = rp.add(yu).read()
+                        if rk == FILLED_Y or rk == SKY_FLUID_Y {
+                            next_y = y
+                            clears = 0u8
+                            stp.add(yu).write(y - 1)
+                            scp.add(yu).write(0u8)
+                        } else {
+                            if rk == SKY_AIR_Y or rk == UNIFORM_FLUID_Y {
+                                clears = 1u8
+                            }
+                            stp.add(yu).write(next_y)
+                            scp.add(yu).write(clears)
+                        }
+                    }
+                }
+            }
             // Write proven SOLID_Y and UNIFORM_FLUID_Y rows across all 4x4 columns of the tile in
             // contiguous 4-block u64 stores before descending columns for heightmaps and FILLED_Y.
             let tile_x0 = tx * tile
@@ -575,7 +606,7 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
                 for lx in 0..tile {
                     let x = tile_x0 + lx
                     let z = tile_z0 + lz
-                    try fill_column(mut out, mut aquifer, mut marks, functions.program, mut ctx, s, states, density, tv, rows, row_fluids, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
+                    try fill_column(mut out, mut aquifer, mut marks, functions.program, mut ctx, s, states, density, tv, rows, row_fluids, skip_to, skip_clear, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
                 }
             }
         }
@@ -591,6 +622,10 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
     aquifer.surfaces.fn_density = some(density)
     aquifer.surfaces.fn_part = some(part)
     aquifer.surfaces.fn_marks = some(marks)
+    aquifer.surfaces.fn_rows = some(rows)
+    aquifer.surfaces.fn_row_fluids = some(row_fluids)
+    aquifer.surfaces.fn_skip_to = some(skip_to)
+    aquifer.surfaces.fn_skip_clear = some(skip_clear)
     return (out, aquifer)
 }
 
@@ -671,7 +706,7 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
 // `tv` and what `rows` says is proven of each height outside it, from `highest`, above which it's
 // air: a solid block wherever the density is above 0, else what the aquifer says. Each fluid to
 // update is noted in `marks` by its column, `z` first, then from the top down.
-fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, highest: i32, prewritten: bool, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
+fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, skip_to: List<i32>, skip_clear: List<u8>, highest: i32, prewritten: bool, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
     let column = usize.wrap(x + z * 16)
     // The air above the highest isn't set, and `substance` would only have said so.
     if highest < height - 1 and aquifer.enabled {
@@ -693,10 +728,20 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
         let states_ptr = out.states.as_mut_ptr()
         let rows_ptr = rows.as_ptr()
         let rf_ptr = row_fluids.as_ptr()
+        let st_ptr = skip_to.as_ptr()
+        let sc_ptr = skip_clear.as_ptr()
         let dens_ptr = density.as_ptr()
         while y >= 0 {
+            let yu = usize.wrap(y)
+            let row = rows_ptr.add(yu).read()
+            if prewritten and not need_of and not need_ws and row != FILLED_Y and row != SKY_FLUID_Y {
+                if aquifer.enabled and sc_ptr.add(yu).read() != 0u8 {
+                    aquifer.schedule = false
+                }
+                y = st_ptr.add(yu).read()
+                continue
+            }
             let by = low + y
-            let row = rows_ptr.add(usize.wrap(y)).read()
             if row == SOLID_Y {
                 if not prewritten and not def_air {
                     states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_u16)
@@ -723,7 +768,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 if aquifer.enabled {
                     aquifer.schedule = false
                 }
-                let state = rf_ptr.add(usize.wrap(y)).read()
+                let state = rf_ptr.add(yu).read()
                 if not prewritten {
                     states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
                 }
@@ -881,9 +926,14 @@ pub struct Aquifer {
     near_y: [i32; 12]
     near_z: [i32; 12]
     // Horizontal squared distance `dx*dx + dz*dz` to the 12 near cells, hoisted across the up to
-    // 12 vertical blocks of a column sharing `(x, ya, z)`.
+    // 12 vertical blocks of a column sharing `(x, ya, z)`, plus the active subset that can ever
+    // attain top-2 distance anywhere in band `ya`.
     xz_at: (i32, i32, i32)
     near_xz2: [i32; 12]
+    near_act_n: usize
+    near_act_y: [i32; 12]
+    near_act_xz2: [i32; 12]
+    near_act_tag: [i32; 12]
     // Chunk-wide per-(xa, ya, za) band uniformity cache:
     // band_state: 0 = unchecked, 1 = non-uniform, 2 = uniform across all 12 near cells.
     pure_samplers: bool
@@ -920,6 +970,10 @@ impl Aquifer {
             near_z: [0; 12],
             xz_at: (i32.MIN, i32.MIN, i32.MIN),
             near_xz2: [0; 12],
+            near_act_n: 0,
+            near_act_y: [0; 12],
+            near_act_xz2: [0; 12],
+            near_act_tag: [0; 12],
             pure_samplers: false,
             band_state: [],
             band_hits: [],
@@ -1102,7 +1156,12 @@ impl Aquifer {
             return s.lava
         }
         let xa = (x + -5) >> 4
-        let ya = (y + 1).floor_div(12)
+        let y1 = y + 1
+        let ya = if y1 >= -12000 and y1 <= 120000 {
+            i32.wrap((u64.wrap(y1 + 12000) * 2863311531u64) >> 35) - 1000
+        } else {
+            y1.floor_div(12)
+        }
         let za = (z + -5) >> 4
         if self.band_in_bounds(xa, ya, za) {
             let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
@@ -1143,21 +1202,49 @@ impl Aquifer {
             self.xz_at = (i32.MIN, i32.MIN, i32.MIN)
         }
         if self.xz_at != (x, ya, z) {
+            let y_lo = ya * 12 - 1
+            let y_hi = ya * 12 + 10
+            var min_d2: [i32; 12] = [0; 12]
+            var m1 = i32.MAX
+            var m2 = i32.MAX
             for k in 0..12usize {
                 let dx = self.near_x[k] - x
                 let dz = self.near_z[k] - z
-                self.near_xz2[k] = dx * dx + dz * dz
+                let xz2 = dx * dx + dz * dz
+                self.near_xz2[k] = xz2
+                let ny = self.near_y[k]
+                let dy_min = if ny < y_lo { y_lo - ny } else if ny > y_hi { ny - y_hi } else { 0 }
+                let d_lo = (ny - y_lo).abs()
+                let d_hi = (ny - y_hi).abs()
+                let dy_max = if d_lo > d_hi { d_lo } else { d_hi }
+                min_d2[k] = xz2 + dy_min * dy_min
+                let mx = xz2 + dy_max * dy_max
+                if mx < m1 {
+                    m2 = m1
+                    m1 = mx
+                } else if mx < m2 {
+                    m2 = mx
+                }
             }
+            var n_act: usize = 0
+            for k in 0..12usize {
+                if min_d2[k] <= m2 {
+                    self.near_act_y[n_act] = self.near_y[k]
+                    self.near_act_xz2[n_act] = self.near_xz2[k]
+                    self.near_act_tag[n_act] = 15 - i32.wrap(k)
+                    n_act += 1
+                }
+            }
+            self.near_act_n = n_act
             self.xz_at = (x, ya, z)
         }
-        // Single-pass top-2 minimum over the 12 strictly distinct keys `(dist2 << 4) | (15 - k)`.
-        var keys: [i32; 12] = [0; 12]
+        // Single-pass top-2 minimum over only the active cells that can ever be top-2 in band `ya`.
         var k1 = i32.MAX
         var k2 = i32.MAX
-        for k in 0..12usize {
-            let dy = self.near_y[k] - y
-            let v = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
-            keys[k] = v
+        let n_act = self.near_act_n
+        for a in 0..n_act {
+            let dy = self.near_act_y[a] - y
+            let v = ((self.near_act_xz2[a] + dy * dy) << 4) | self.near_act_tag[a]
             if v < k1 {
                 k2 = k1
                 k1 = v
@@ -1196,8 +1283,20 @@ impl Aquifer {
             self.schedule = true
             return fluid
         }
-        let k3 = least_above(keys, k2)
-        let k4 = least_above(keys, k3)
+        var k3 = i32.MAX
+        var k4 = i32.MAX
+        for k in 0..12usize {
+            let dy = self.near_y[k] - y
+            let v = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
+            if v > k2 {
+                if v < k3 {
+                    k4 = k3
+                    k3 = v
+                } else if v < k4 {
+                    k4 = v
+                }
+            }
+        }
         let d3 = k3 >> 4
         let d4 = k4 >> 4
         let c3 = self.near_index[usize.wrap(15 - (k3 & 15))]
@@ -1508,22 +1607,6 @@ impl Aquifer {
         }
         return global.state
     }
-}
-
-/// The least of the keys above `last`, `i32.MAX` if none is, branchlessly a pair at a time.
-fn least_above(keys: [i32; 12], last: i32) -> i32 {
-    let a = past(keys[0], last).min(past(keys[1], last))
-    let b = past(keys[2], last).min(past(keys[3], last))
-    let c = past(keys[4], last).min(past(keys[5], last))
-    let d = past(keys[6], last).min(past(keys[7], last))
-    let e = past(keys[8], last).min(past(keys[9], last))
-    let f = past(keys[10], last).min(past(keys[11], last))
-    return a.min(b).min(c.min(d)).min(e.min(f))
-}
-
-/// The key if it's above `last`, else `i32.MAX`.
-fn past(key: i32, last: i32) -> i32 {
-    return if key > last { key } else { i32.MAX }
 }
 
 /// `similarity`: 1 where two aquifers are equally near, falling by 1 for every 25 the second's
