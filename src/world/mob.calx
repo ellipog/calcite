@@ -2016,6 +2016,9 @@ pub struct Mob {
     /// `EntityTracker` reads wherever its entity is, `currentPosition` (CAL-1227). Only where
     /// those targets are, never seen nor sensed: `hasLineOfSight` fails across levels.
     pub near_away: List<Near> = List<Near>()
+    /// UUIDs of projectile owners in other loaded dimensions for vibrations pending on a warden,
+    /// resolved via `ServerLevel.getEntityInAnyDimension` (CAL-1462).
+    pub vibration_owners_away: List<(i64, i64)> = List<(i64, i64)>()
     /// What hurt it, `HURT_BY_ENTITY`, where it's no longer in its level: a player in another
     /// level as they are there, a mob or armor stand that went where it went, a player gone from
     /// the server where it last found them, which `VillagerCalmDown` and `SetWalkTargetAwayFrom`
@@ -10657,6 +10660,42 @@ impl Mob {
         } else {
             self.register_goals()
         }
+        self.apply_sulfur_archetypes(previous, now, lf)
+    }
+
+    /// Synchronously applies a sulfur cube's body-item swap (`SulfurCube.equipItem` calling
+    /// `collectEquipmentChanges(lastEquipmentItems)` when `!swallowedItem.isEmpty()`, CAL-1463).
+    pub fn sulfur_sync_body(mut self, previous: Tag?, lf: LivingFacts) {
+        let now = self.living.equipment[BODY_SLOT].copy()
+        if same_stack(previous.copy(), now.copy()) {
+            return
+        }
+        if now != none {
+            for i in 0..self.goals.len() {
+                if self.goal_running(false, i) {
+                    if let held = self.goals.take(i) {
+                        match held {
+                            Goal.Tempt(g) => {
+                                if g.cube {
+                                    self.moves.set_wanted_movement(0.0)
+                                }
+                                self.goals.put(i, Goal.Tempt(g))
+                            },
+                            other => self.goals.put(i, other),
+                        }
+                    }
+                }
+            }
+            self.goals.clear()
+            self.living.speed = 0.0f32
+            self.living.zza = 0.0f32
+        } else {
+            self.register_goals()
+        }
+        self.apply_sulfur_archetypes(previous, now, lf)
+    }
+
+    fn apply_sulfur_archetypes(mut self, previous: Tag?, now: Tag?, lf: LivingFacts) {
         for a in matching(lf.archetypes, held_name(previous)) {
             for md in lf.archetypes[a].modifiers {
                 self.living.attributes.take_off(md.attribute, md.modifier.id.copy())
@@ -13258,6 +13297,30 @@ impl Mob {
             }
             if let o = v.owner {
                 out.push(o)
+            }
+        }
+        return out
+    }
+
+    /// Projectile owner UUIDs carried by a warden's current or pending vibration, for resolving
+    /// `VibrationInfo.getProjectileOwner` across loaded dimensions (CAL-1462).
+    pub fn vibration_owners(self) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
+        if self.species != WARDEN {
+            return out
+        }
+        if let v = self.allay_listener.current {
+            if let o = v.owner {
+                if not out.contains(o) {
+                    out.push(o)
+                }
+            }
+        }
+        if let v = self.allay_listener.selector.chosen {
+            if let o = v.owner {
+                if not out.contains(o) {
+                    out.push(o)
+                }
             }
         }
         return out
@@ -18777,8 +18840,12 @@ impl Mob {
         self.living.play(mut sounds, String("entity.warden.tendril_clicks"), 5.0f32, pitch)
         var suspicious = (i32.saturate(v.x.floor()), i32.saturate(v.y.floor()), i32.saturate(v.z.floor()))
         var owner: Near? = none
+        var owner_away = false
         if let u = v.owner {
             owner = self.near_with_uuid(u)
+            if owner == none and self.vibration_owners_away.contains(u) {
+                owner_away = true
+            }
         }
         if let o = owner {
             if self.distance_sqr_to(o.x, o.y, o.z) < 900.0 {
@@ -18791,6 +18858,11 @@ impl Mob {
                     self.warden_anger_at(mut brain, o.id, 10, true, mut sounds)
                 }
             }
+            brain.set_for(MEMORY_RECENT_PROJECTILE, Memo.Flag(true), 100i64)
+        } else if owner_away {
+            // Cross-dimension `projectileOwner` (`Warden.java:620-643`): `canTargetEntity` is
+            // false across levels, so no anger or shooter-pos override, but `RECENT_PROJECTILE`
+            // (100 ticks) and `DISTURBANCE_LOCATION` override still apply (CAL-1462).
             brain.set_for(MEMORY_RECENT_PROJECTILE, Memo.Flag(true), 100i64)
         } else if let u = v.source {
             if let n = self.near_with_uuid(u) {
@@ -18806,7 +18878,7 @@ impl Mob {
                     made_it = v.source == some(n.uuid)
                 }
             }
-            if owner != none or none_suspected or made_it {
+            if owner != none or owner_away or none_suspected or made_it {
                 self.warden_disturbed(mut brain, suspicious)
             }
         }
@@ -35666,15 +35738,23 @@ impl Mob {
         self.sulfur.pickup_timer = 100
     }
 
-    /// `SulfurCube.equipItem` of `stack` by a dispenser (CAL-402): grown, not holding the same,
-    /// the block it held to drop at its top, `spawnAtLocation`, which its level drops, then one
-    /// of `stack` swallowed and its absorb heard; none where it held nothing.
-    pub fn dispenser_swallow(mut self, stack: Tag, sounds: mut List<EntitySound>) -> (f64, f64, f64, Tag)? {
+    /// `SulfurCube.equipItem` of `stack` by a dispenser (CAL-402, CAL-1463): grown, not holding
+    /// the same, the block it held to drop at its top, `spawnAtLocation`, which its level drops,
+    /// then one of `stack` swallowed, its archetype properties/modifiers updated synchronously when
+    /// replacing a held block (`collectEquipmentChanges`), and its absorb heard; none where it held
+    /// nothing.
+    pub fn dispenser_swallow(mut self, stack: Tag, lf: LivingFacts?, sounds: mut List<EntitySound>) -> (f64, f64, f64, Tag)? {
         var out: (f64, f64, f64, Tag)? = none
-        if let held = self.living.equipment[BODY_SLOT].copy() {
+        let previous = self.living.equipment[BODY_SLOT].copy()
+        if let held = previous.copy() {
             out = some((self.living.body.x, self.living.body.y + f64(self.living.body.height), self.living.body.z, held))
         }
         self.swallow(stack)
+        if previous != none {
+            if let facts = lf {
+                self.sulfur_sync_body(previous, facts)
+            }
+        }
         self.living.play(mut sounds, String("entity.sulfur_cube.absorb"), 1.0f32, 1.0f32)
         return out
     }
@@ -38339,8 +38419,10 @@ impl Mob {
         }
         if squid_kind(self.species) {
             // `Squid.hurtServer` (CAL-201): hurt, with what hurt it known, `getLastHurtByMob`, its
-            // ink, `spawnInk`, and a glow squid's dark for 100 ticks, `GlowSquid.hurtServer`.
-            let h = self.hurt_as_living(lf, types, d, amount, now, ward, blocks, mut sounds, mut missing)
+            // ink, `spawnInk`, and a glow squid's dark for 100 ticks, `GlowSquid.hurtServer`;
+            // otherwise `Squid.hurtServer` returns `false` even when `super.hurtServer` hurt it
+            // (CAL-1462).
+            var h = self.hurt_as_living(lf, types, d, amount, now, ward, blocks, mut sounds, mut missing)
             if h.hurt and self.living.hurt_by_mob != none {
                 if h.dies and self.living.hurt_by_player_memory > 0 and self.experience_drops() and self.mob_drops and not d.converts and not self.xp_consumed {
                     // Its death in `super.hurtServer` draws the experience it gives from its
@@ -38351,6 +38433,8 @@ impl Mob {
                 if self.species == GLOW_SQUID {
                     self.living.data.set(GLOW_DARK, Value.Number(100))
                 }
+            } else if h.hurt {
+                h.returned_false = true
             }
             return h
         }

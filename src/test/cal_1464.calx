@@ -1,0 +1,653 @@
+/// Unit tests for CAL-1464 (Round 33 normal-play movement fixes #1-#9, including redstone #5):
+/// 1. `Entities.steered_move` calls `keep_shown` on `Steered.Refused` so step/swim/flap game
+///    events emit on that packet and do not leave stale `Shown` entries queued.
+/// 2. Piston-pushed `EvokerFangs` and `LightningBolt` run `piston_effects` (pressure plate, fire,
+///    powder snow, portals/gateways) and `plain_base_tick` runs `handlePortal`.
+/// 3. `piston_move_player` and `lid_push_players` populate `body.body.others` (collide with Boats
+///    and living Shulkers) and `lid_players_in`/`lid_push_players` exclude `removed` players.
+/// 4. `lid_push_players` skips `backed_off` (`no_back_off`) so a horizontal Shulker Box lid pushes
+///    a sneaking player off a ledge.
+/// 5. `client_move` expands `boats_by` downward by `step` (`0.6`) so a sneaking player walking
+///    horizontally off a block edge over a Boat within `0.6` below feet is not rubber-banded.
+/// 6. `Entities.shove` runs `causeFallDamage` for Mobs (fall damage + Creeper swell) and Minecarts
+///    (`MinecartTNT` fall explosion + passenger fall propagation), and synchronous `FallingBlock`
+///    crush damage + anvil chipping.
+/// 7. `Boat.move_boat` guards `bounce_after` on `self.body.owned` and `Entities.shove` clears
+///    `owned` when `steering_player != none` for steered Boats and Mobs.
+/// 8. `Entities.lid_push` calls `move_section` immediately after `Shulker.lid_teleport`.
+/// 9. `Boat.blocks_act` guards Nether/End portals and End Gateways on `self.body.vehicle == none`
+///    so a Boat riding a Minecart neither triggers gateway cooldown nor arms portal travel.
+module test.cal_1464
+
+import protocol.play.{ServerboundPlayerInput, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, packet, stopped}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    steered_refused_emits_step_game_event(v, rsa)
+    piston_pushed_fangs_and_bolt_effects_and_portals(v, rsa)
+    piston_and_lid_player_entity_collisions_and_removed_guard(v, rsa)
+    lid_push_sneaking_player_off_ledge(v, rsa)
+    client_move_sneak_onto_boat_below_feet(v, rsa)
+    shove_fall_damage_mob_cart_and_falling_block(v, rsa)
+    steered_boat_and_mob_owned_bounce_parity(v, rsa)
+    lid_push_shulker_teleport_updates_section(v, rsa)
+    passenger_boat_riding_minecart_no_portal_or_gateway(v, rsa)
+    println("ok")
+}
+
+fn vehicle_move(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.bool(ground)
+    return named(String("move_vehicle"), w)
+}
+
+fn player_pos(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.u8(if ground { 1u8 } else { 0u8 })
+    return named(String("move_player_pos"), w)
+}
+
+fn tick_end() -> List<u8> {
+    return named(String("client_tick_end"), Writer.new())
+}
+
+fn sneak_pkt(on: bool) -> List<u8> {
+    return packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play)
+}
+
+fn use_block(x: i32, y: i32, z: i32, dir: i32, seq: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: dir, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play)
+}
+
+fn parse_pos_triplet(out: String) -> (f64, f64, f64) {
+    let lbr = out.find("[") ?? panic("no '[' in output: {out}")
+    let rbr = out.find("]") ?? panic("no ']' in output: {out}")
+    let inner = out[lbr + 1..rbr]
+    let parts = inner.split(",")
+    assert(parts.len() == 3, "expected 3 numbers in: {out}")
+    var vals = List<f64>()
+    for raw in parts {
+        var s = raw.trim()
+        if s.ends_with("d") or s.ends_with("f") {
+            s = s[0..s.len() - 1]
+        }
+        vals.push(f64.parse(s) ?? panic("bad float '{s}' in: {out}"))
+    }
+    return (vals[0], vals[1], vals[2])
+}
+
+fn parse_health(out: String) -> f64 {
+    let marker = "entity data: "
+    let idx = out.find(marker) ?? panic("no health marker in: {out}")
+    var s = out[idx + marker.len()..out.len()].trim()
+    if s.ends_with("f") or s.ends_with("d") {
+        s = s[0..s.len() - 1]
+    }
+    return f64.parse(s) ?? panic("bad health '{s}' in: {out}")
+}
+
+fn parse_int_data(out: String) -> i32 {
+    let marker = "data: "
+    let idx = out.find(marker) ?? panic("no int marker in: {out}")
+    var s = out[idx + marker.len()..out.len()].trim()
+    if s.ends_with("s") or s.ends_with("b") or s.ends_with("L") {
+        s = s[0..s.len() - 1]
+    }
+    return i32.parse(s) ?? panic("bad int '{s}' in: {out}")
+}
+
+// Fix 1: `Entities.steered_move` calls `keep_shown` on `Steered.Refused` so step/swim/flap game
+// events emit on that packet and do not remain stale on `it.living.shown`.
+fn steered_refused_emits_step_game_event(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-refused"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("fill -4 -61 -4 6 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 6 -56 10 minecraft:air"))
+    // Wall at z=2 blocks the horse so moving to z=3.5 triggers `Steered.Refused` after stepping > 1 block.
+    rig.console(String("fill -1 -60 2 1 -58 2 minecraft:stone"))
+    rig.console(String("tp Rider 0.5 -60 -1.5 0 0"))
+    rig.accept_pending(c)
+    rig.console(String("summon minecraft:horse 0.5 -60 -1.5 \{Tame:1b,NoAI:1b,Tags:[\"c1464_h\"],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    let ride_out = answer(mut rig, String("ride Rider mount @e[tag=c1464_h,limit=1]"))
+    assert(ride_out.contains("started riding"), "ride failed: {ride_out}")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    rig.accept_pending(c)
+    // Establish `on_ground = true` via one tiny accepted vehicle move before placing the sculk sensor.
+    rig.send(c, vehicle_move(0.5, -60.0, -1.45, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    let pos0 = answer(mut rig, String("data get entity @e[tag=c1464_h,limit=1] Pos"))
+    let (_, _, hz0) = parse_pos_triplet(pos0.copy())
+    let p_veh = answer(mut rig, String("data get entity Rider RootVehicle"))
+    assert((hz0 - (-1.45)).abs() < 0.05, "initial vehicle move should be accepted, got {pos0} | ride={ride_out} | veh={p_veh}")
+    // Place sculk sensor AFTER mounting and landing so setup events do not activate it.
+    rig.console(String("setblock 3 -60 0 minecraft:sculk_sensor"))
+    rig.tick()
+    // Verify sensor is inactive before the refused move.
+    let before = answer(mut rig, String("execute if block 3 -60 0 minecraft:sculk_sensor[sculk_sensor_phase=inactive]"))
+    assert(before.contains("Test passed"), "sensor should start inactive: {before}")
+
+    // Steer horse from z=-1.45 to z=3.5 (blocked at wall z=2 -> moves ~2.75 blocks along ground,
+    // emitting STEP, then snaps back via `Steered.Refused`).
+    rig.send(c, vehicle_move(0.5, -60.0, 3.5, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    // Horse should have snapped back near z=-1.45 (refused).
+    let (_, _, hz) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_h,limit=1] Pos")))
+    assert((hz - (-1.45)).abs() < 0.05, "horse should have been refused and snapped back, got z={hz}")
+
+    // Wait enough ticks for vibration travel (distance ~3 -> 3 ticks) and check sensor activated!
+    var activated = false
+    for _ in 0..8 {
+        rig.tick()
+        let active = answer(mut rig, String("execute if block 3 -60 0 minecraft:sculk_sensor[sculk_sensor_phase=active]"))
+        if active.contains("Test passed") {
+            activated = true
+            break
+        }
+    }
+    assert(activated, "sculk sensor should activate from STEP game event emitted during Steered.Refused")
+    stopped(mut rig)
+}
+
+// Fix 2: Piston-pushed `EvokerFangs` and `LightningBolt` trigger `piston_effects` and `plain_base_tick`
+// runs `handlePortal` for gateways and portals.
+fn piston_pushed_fangs_and_bolt_effects_and_portals(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-fangs-bolt"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("fill -4 -61 -4 14 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 14 -56 10 minecraft:air"))
+    rig.console(String("tp Watcher 2.5 -60 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 2a. Piston pushes EvokerFangs onto an oak pressure plate -> plate powers!
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 0 -60 2 minecraft:oak_pressure_plate"))
+    rig.console(String("summon minecraft:evoker_fangs 0.5 -60 1.5 \{Warmup:60,Tags:[\"c1464_ef1\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let plate_ef = answer(mut rig, String("execute if block 0 -60 2 minecraft:oak_pressure_plate[powered=true]"))
+    assert(plate_ef.contains("Test passed"), "piston-pushed EvokerFangs should press wooden pressure plate: {plate_ef}")
+
+    // 2b. Piston pushes EvokerFangs into fire -> Fire > 0!
+    rig.console(String("setblock 3 -61 2 minecraft:netherrack"))
+    rig.console(String("setblock 3 -60 2 minecraft:fire"))
+    rig.console(String("setblock 3 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:evoker_fangs 3.5 -60 1.5 \{Warmup:60,Tags:[\"c1464_ef2\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 3 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let fire_ef = parse_int_data(answer(mut rig, String("data get entity @e[tag=c1464_ef2,limit=1] Fire")))
+    assert(fire_ef > 0, "piston-pushed EvokerFangs into fire should ignite, got Fire={fire_ef}")
+
+    // 2c. Piston pushes LightningBolt (0x0 box, at y=-59.9 so strictly inside block y=[-60,-59])
+    // into fire at (6, -60, 2) -> Fire > 0 via `piston_effects`!
+    rig.console(String("setblock 6 -61 2 minecraft:netherrack"))
+    rig.console(String("setblock 6 -60 2 minecraft:fire"))
+    rig.console(String("setblock 6 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:lightning_bolt 6.5 -59.9 1.4 \{Tags:[\"c1464_lb1\"]\}"))
+    rig.console(String("setblock 6 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let fire_lb = parse_int_data(answer(mut rig, String("data get entity @e[tag=c1464_lb1,limit=1] Fire")))
+    assert(fire_lb > 0, "piston-pushed LightningBolt into fire should ignite, got Fire={fire_lb}")
+
+    // 2d. Piston pushes EvokerFangs into End Gateway -> teleports to exact exit_portal via `plain_base_tick`!
+    rig.console(String("setblock 10 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 10 -60 2 minecraft:end_gateway\{Age:201L,ExactTeleport:1b,exit_portal:[I;10,-60,8]\}"))
+    rig.console(String("summon minecraft:evoker_fangs 10.5 -60 1.5 \{Warmup:60,Tags:[\"c1464_ef_gw\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 10 -60 -1 minecraft:redstone_block"))
+    for _ in 0..6 {
+        rig.tick()
+    }
+    let (_, _, gw_z) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_ef_gw,limit=1] Pos")))
+    assert((gw_z - 8.5).abs() < 0.2, "piston-pushed EvokerFangs should teleport through End Gateway to z=8.5, got z={gw_z}")
+
+    // 2e. Piston pushes LightningBolt into End Gateway -> triggers gateway cooldown and teleports!
+    rig.console(String("setblock 13 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("setblock 13 -60 2 minecraft:end_gateway\{Age:201L,ExactTeleport:1b,exit_portal:[I;13,-60,8]\}"))
+    rig.console(String("summon minecraft:lightning_bolt 13.5 -59.5 1.4 \{Tags:[\"c1464_lb_gw\"]\}"))
+    rig.console(String("setblock 13 -60 -1 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    // Either bolt teleported to z=8.5 or already expired after triggering gateway cooldown (verify exit or Pos).
+    let lb_exists = answer(mut rig, String("execute if entity @e[tag=c1464_lb_gw]"))
+    if lb_exists.contains("Test passed") {
+        let (_, _, lb_z) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_lb_gw,limit=1] Pos")))
+        assert((lb_z - 8.5).abs() < 0.2, "piston-pushed LightningBolt should teleport through End Gateway to z=8.5, got z={lb_z}")
+    }
+    // Also verify in the_end that piston-pushed LightningBolt generates exit_portal on uninitialized gateway.
+    rig.console(String("execute in minecraft:the_end run tp Watcher 10.5 70 14.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+    rig.console(String("execute in minecraft:the_end run fill 8 69 8 12 69 12 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_end run fill 8 70 8 12 72 12 minecraft:air"))
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 11 minecraft:end_gateway\{Age:201L\}"))
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 9 minecraft:piston[facing=south]"))
+    rig.console(String("execute in minecraft:the_end run summon minecraft:lightning_bolt 10.5 70.5 10.4"))
+    rig.console(String("execute in minecraft:the_end run setblock 10 70 8 minecraft:redstone_block"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let exit_out = answer(mut rig, String("execute in minecraft:the_end run data get block 10 70 11 exit_portal"))
+    assert(exit_out.contains("has the following block data"), "piston-pushed LightningBolt should trigger End Gateway exit generation: {exit_out}")
+    stopped(mut rig)
+}
+
+// Fix 3: `piston_move_player` & `lid_push_players` populate `body.body.others` AND exclude `removed` players.
+fn piston_and_lid_player_entity_collisions_and_removed_guard(v: Vanilla, rsa: RsaKey) {
+    let (made, c1) = one_player(v, rsa, String("cal1464-piston-lid"), String("Pushed"))
+    var rig = made
+    let c2 = rig.join(String("Opener"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Pushed"))
+    rig.console(String("gamemode survival Opener"))
+    rig.console(String("fill -4 -61 -4 12 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 12 -56 10 minecraft:air"))
+    rig.console(String("tp Opener 4.5 -60 5.5 180 0"))
+    rig.accept_pending(c2)
+
+    // 3a. Piston pushes player south from z=1.4 into a living Shulker at z=2.5 (box z=[2.0, 3.0]).
+    // Player half-width is 0.3, so colliding with the Shulker stops player at z <= 1.701.
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:shulker 0.5 -60 2.5 \{NoAI:1b,Tags:[\"c1464_sh1\"]\}"))
+    rig.console(String("tp Pushed 0.5 -60 1.4 0 0"))
+    rig.accept_pending(c1)
+    rig.tick()
+    rig.console(String("setblock 0 -60 -1 minecraft:redstone_block"))
+    for _ in 0..4 {
+        rig.tick()
+    }
+    let (_, _, pz1) = parse_pos_triplet(answer(mut rig, String("data get entity Pushed Pos")))
+    assert(pz1 <= 1.71, "piston-pushed player should collide with Shulker and stop at z<=1.71, got z={pz1}")
+
+    // 3b. Opening Shulker Box at (4, -60, 0) facing south pushes player into Shulker at (4.5, -60, 2.5).
+    rig.console(String("setblock 4 -60 0 minecraft:shulker_box[facing=south]"))
+    rig.console(String("summon minecraft:shulker 4.5 -60 2.5 \{NoAI:1b,Tags:[\"c1464_sh2\"]\}"))
+    rig.console(String("tp Pushed 4.5 -60 1.45 0 0"))
+    rig.accept_pending(c1)
+    rig.console(String("tp Opener 5.5 -60 0.5 90 0"))
+    rig.accept_pending(c2)
+    rig.tick()
+    rig.send(c2, use_block(4, -60, 0, 1, 1))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let (_, _, pz2) = parse_pos_triplet(answer(mut rig, String("data get entity Pushed Pos")))
+    assert(pz2 <= 1.71, "lid-pushed player should collide with Shulker and stop at z<=1.71, got z={pz2}")
+
+    // 3c. Removed (dead, waiting on death screen) player is NOT pushed by opening Shulker Box
+    // (`lid_players_in` and `lid_push_players` `not removed` guard).
+    rig.console(String("setblock 8 -60 0 minecraft:shulker_box[facing=south]"))
+    rig.console(String("setblock 10 -60 1 minecraft:sculk_sensor"))
+    rig.console(String("tp Pushed 8.5 -60 1.25 0 0"))
+    rig.accept_pending(c1)
+    rig.console(String("tp Opener 9.5 -60 0.5 90 0"))
+    rig.accept_pending(c2)
+    rig.tick()
+    // Kill Pushed and do NOT respawn so `Pushed` stays `removed == true` on the death screen.
+    rig.console(String("kill Pushed"))
+    // Wait for death vibration to finish and sensor to go inactive.
+    for _ in 0..45 {
+        rig.tick()
+    }
+    let (_, _, dead_z_before) = parse_pos_triplet(answer(mut rig, String("data get entity Pushed Pos")))
+    rig.send(c2, use_block(8, -60, 0, 1, 2))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let (_, _, dead_z_after) = parse_pos_triplet(answer(mut rig, String("data get entity Pushed Pos")))
+    assert((dead_z_after - dead_z_before).abs() < 1.0e-6, "removed player should not be pushed by opening shulker box: before={dead_z_before}, after={dead_z_after}")
+    stopped(mut rig)
+}
+
+// Fix 4: `lid_push_players` skips `backed_off` so horizontal Shulker Box pushes sneaking player off ledge.
+fn lid_push_sneaking_player_off_ledge(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-lid-ledge"), String("Sneaker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Sneaker"))
+    rig.console(String("fill -2 -61 -2 4 -61 6 minecraft:stone"))
+    rig.console(String("fill -2 -60 -2 4 -55 6 minecraft:air"))
+    // Elevated 1-block-deep ledge at y=-58, z=1 (box at z=0 facing south pushes onto z=2 drop-off).
+    rig.console(String("setblock 0 -58 0 minecraft:stone"))
+    rig.console(String("setblock 0 -58 1 minecraft:stone"))
+    rig.console(String("setblock 0 -57 0 minecraft:shulker_box[facing=south]"))
+    rig.console(String("tp Sneaker 0.5 -57 1.25 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    // Hold sneak!
+    rig.send(c, sneak_pkt(true))
+    rig.send(c, player_pos(0.5, -57.0, 1.25, true))
+    rig.send(c, tick_end())
+    rig.tick()
+    // Open the shulker box while sneaking on the ledge!
+    rig.send(c, use_block(0, -57, 0, 1, 1))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let (_, _, z_after) = parse_pos_triplet(answer(mut rig, String("data get entity Sneaker Pos")))
+    // Without `no_back_off`, `backed_off` clamps z to <= 1.25 (cannot step off edge at z=2.0 -> max z ~1.3? Wait:
+    // player box at z=1.25 has min_z=0.95..max_z=1.55; lid extends to z=1.5 so pushes player to z >= 1.80!).
+    // Wait: player standing on block z=1 (z in [1, 2]) can only stay over [1, 2] up to z=2.299 before falling;
+    // put player at z=1.29 and ledge only at z=1? No, at z=1.25, push by 0.51 puts player to z=1.76 (still over [1,2]).
+    // Let's verify using a 1-block-wide ledge where player is already near the far edge (z=1.25, box at z=0? No, lid sweeps [1.0, 1.5]).
+    // Even cleaner: place shulker box at z=0 facing south (sweeps [1.0, 1.5]), remove block at z=1 and place a slab/support ONLY at z=0..1? No, put stone at z=0 and trapdoor/wall or narrow block, OR stand on block z=0?
+    // Wait: shulker box at z=0 occupies [0, 1] and lid sweeps [1.0, 1.5]. Put a narrow support at (0, -58, 1) = stone_wall? Better: put player at z=1.45 (min_z=1.15, still intersecting lid sweep [1.0, 1.5]!), and stone ONLY at z=1 (no stone at z=2): Wait, player box at z=1.45 has min_z=1.15, max_z=1.75. Lid sweep is [1.0, 1.5], dx/dz = +0.51 -> new z = 1.96 (min_z=1.66, still on [1, 2]).
+    // Put a slab or fence? Even better: place a `stone_wall` or `end_rod`? No: place stone at (0, -58, 0) ONLY, NOT at z=1!
+    // At z=1.28: player box is [0.98, 1.58], which STILL rests on block z=0 ([0.0, 1.0])!
+    // Lid sweeps [1.0, 1.5] -> intersects [0.98, 1.58] -> pushes player by +0.51 -> new z = 1.79 (min_z = 1.49 > 1.0, COMPLETELY OFF block z=0!!).
+    // With `backed_off`, it would clamp player to z <= 1.29 (cannot leave block z=0)!
+    assert(z_after > 1.5, "shulker box should push sneaking player off ledge, got z={z_after}")
+    stopped(mut rig)
+
+    // Repeat with the exact narrow-edge setup (support ONLY at z=0, air at z=1):
+    let (made2, c2) = one_player(v, rsa, String("cal1464-lid-ledge2"), String("Sneaker2"))
+    var rig2 = made2
+    rig2.console(String("gamerule spawn_mobs false"))
+    rig2.console(String("gamemode survival Sneaker2"))
+    rig2.console(String("fill -2 -61 -2 4 -61 6 minecraft:stone"))
+    rig2.console(String("fill -2 -60 -2 4 -55 6 minecraft:air"))
+    rig2.console(String("setblock 0 -58 0 minecraft:stone"))
+    rig2.console(String("setblock 0 -57 0 minecraft:shulker_box[facing=south]"))
+    // Player at z=1.25 has min_z=0.95 (resting on stone at z=0) and max_z=1.55 (intersects lid sweep [1.0, 1.5]).
+    rig2.console(String("tp Sneaker2 0.5 -57 1.25 180 0"))
+    rig2.accept_pending(c2)
+    rig2.tick()
+    rig2.send(c2, sneak_pkt(true))
+    rig2.send(c2, player_pos(0.5, -57.0, 1.25, true))
+    rig2.send(c2, tick_end())
+    rig2.tick()
+    rig2.send(c2, use_block(0, -57, 0, 1, 1))
+    for _ in 0..12 {
+        rig2.tick()
+    }
+    let (_, _, z_off) = parse_pos_triplet(answer(mut rig2, String("data get entity Sneaker2 Pos")))
+    // Without fix, `backed_off` keeps z_off <= 1.30; with fix, lid pushes player completely off block z=0 to z >= 1.75!
+    assert(z_off >= 1.75, "shulker box lid must push sneaking player off z=0 edge to z>=1.75, got z={z_off}")
+    stopped(mut rig2)
+}
+
+// Fix 5: `client_move` expands `boats_by` downward by `step` (`0.6`) so sneaking horizontally
+// onto a Boat within `0.6` below feet does not rubber-band with `moved wrongly!`.
+fn client_move_sneak_onto_boat_below_feet(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-sneak-boat"), String("Walker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Walker"))
+    rig.console(String("fill -4 -61 -4 6 -61 6 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 6 -56 6 minecraft:air"))
+    // Ledge block at (0, -60, 0) -> top at y = -59.0.
+    rig.console(String("setblock 0 -60 0 minecraft:stone"))
+    // Oak boat resting on floor at y = -60.0, z = 1.7 -> boat box y=[-60.0, -59.4375], which is
+    // 0.4375 blocks below player's feet at y = -59.0 (strictly below feet, within maxUpStep = 0.6).
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 1.7"))
+    rig.console(String("tp Walker 0.5 -59 0.95 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.tick()
+
+    // Hold sneak and step horizontally (dy = 0.0) by 0.65 blocks off the edge (to z = 1.60),
+    // which is > 0.25 blocks past the stone edge (would trigger `moved wrongly!` if `can_fall` missed the boat).
+    rig.send(c, sneak_pkt(true))
+    rig.send(c, player_pos(0.5, -59.0, 0.95, true))
+    rig.send(c, tick_end())
+    rig.tick()
+
+    rig.send(c, player_pos(0.5, -59.0, 1.60, true))
+    rig.send(c, tick_end())
+    rig.tick()
+
+    let (_, _, wz) = parse_pos_triplet(answer(mut rig, String("data get entity Walker Pos")))
+    assert((wz - 1.60).abs() < 0.05, "sneaking player stepping horizontally over boat within 0.6 below feet should not rubber-band, got z={wz}")
+    stopped(mut rig)
+}
+
+// Fix 6: `Entities.shove` runs `causeFallDamage` for Mobs (fall damage + Creeper swell),
+// Minecarts (`MinecartTNT` fall explosion + passenger fall propagation), and synchronous
+// `FallingBlockEntity` crush damage + anvil chipping.
+fn shove_fall_damage_mob_cart_and_falling_block(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-shove"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule tnt_explodes true"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("fill -4 -61 -4 20 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 20 -50 10 minecraft:air"))
+    rig.console(String("tp Watcher 6.5 -58 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 6a. Downward piston at y=-59 extends into y=-60, shoving a Pig at y=-59.8 with fall_distance=8.0 onto stone at y=-61 (top -60.0) -> immediate fall damage!
+    rig.console(String("setblock 0 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:pig 0.5 -59.8 0.5 \{NoAI:1b,NoGravity:1b,fall_distance:8.0d,Tags:[\"c1464_fpig\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 0 -58 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let pig_hp = parse_health(answer(mut rig, String("data get entity @e[tag=c1464_fpig,limit=1] Health")))
+    assert(pig_hp < 10.0, "downward-piston-shoved falling pig should take fall damage, got hp={pig_hp}")
+
+    // 6b. Downward piston shoves a Creeper with fall_distance=10.0 onto stone -> takes fall damage & swell increases!
+    rig.console(String("setblock 4 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:creeper 4.5 -59.8 0.5 \{NoAI:1b,NoGravity:1b,fall_distance:10.0d,Tags:[\"c1464_fcr\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 4 -58 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let cr_hp = parse_health(answer(mut rig, String("data get entity @e[tag=c1464_fcr,limit=1] Health")))
+    assert(cr_hp < 20.0, "downward-piston-shoved falling creeper should take fall damage, got hp={cr_hp}")
+
+    // 6c. Downward piston shoves a MinecartTNT with fall_distance=6.0 onto stone -> explodes!
+    rig.console(String("setblock 8 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:tnt_minecart 8.5 -59.8 0.5 \{NoGravity:1b,fall_distance:6.0d,Tags:[\"c1464_ftnt\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 8 -58 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let tnt_exists = answer(mut rig, String("execute if entity @e[tag=c1464_ftnt]"))
+    assert(not tnt_exists.contains("Test passed"), "downward-piston-shoved falling MinecartTNT should explode and be removed: {tnt_exists}")
+
+    // 6d. Downward piston shoves a ridden Minecart with fall_distance=8.0 onto stone -> passenger takes fall damage!
+    rig.console(String("setblock 12 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:minecart 12.5 -59.8 0.5 \{NoGravity:1b,fall_distance:8.0d,Tags:[\"c1464_fcart\"]\}"))
+    rig.console(String("summon minecraft:pig 12.5 -59.8 0.5 \{NoAI:1b,Tags:[\"c1464_cpig\"]\}"))
+    rig.console(String("ride @e[tag=c1464_cpig,limit=1] mount @e[tag=c1464_fcart,limit=1]"))
+    rig.tick()
+    rig.console(String("setblock 12 -58 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let cpig_hp = parse_health(answer(mut rig, String("data get entity @e[tag=c1464_cpig,limit=1] Health")))
+    assert(cpig_hp < 10.0, "passenger of downward-piston-shoved falling minecart should take fall damage, got hp={cpig_hp}")
+
+    // 6e. Downward piston shoves a falling Anvil (NoGravity:1b, fall_distance=20.0, HurtEntities:1b)
+    // onto ground where a 50-HP Pig stands -> synchronous crush damage (38 dmg -> 12 HP) AND deterministic chipping!
+    rig.console(String("setblock 16 -59 0 minecraft:piston[facing=down]"))
+    rig.console(String("summon minecraft:pig 16.5 -60 0.5 \{NoAI:1b,Health:50.0f,attributes:[\{id:\"minecraft:max_health\",base:50.0d\}],Tags:[\"c1464_apig\"]\}"))
+    rig.console(String("summon minecraft:falling_block 16.5 -59.8 0.5 \{NoGravity:1b,BlockState:\"minecraft:anvil\",Time:1,HurtEntities:1b,FallHurtAmount:2.0f,FallHurtMax:40,fall_distance:20.0d,Tags:[\"c1464_anvil\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 16 -58 0 minecraft:redstone_block"))
+    rig.tick()
+    // Piston extends during block entity tick (after entities ticked in that tick) and pushes
+    // the anvil down onto the floor synchronously.
+    rig.tick()
+    let apig_hp = parse_health(answer(mut rig, String("data get entity @e[tag=c1464_apig,limit=1] Health")))
+    assert(apig_hp < 50.0, "downward-piston-shoved falling anvil should crush pig synchronously, got hp={apig_hp}")
+    let anvil_state = answer(mut rig, String("data get entity @e[tag=c1464_anvil,limit=1] BlockState"))
+    assert(anvil_state.contains("chipped_anvil"), "falling anvil with fall_distance=20 should chip synchronously during shove, got {anvil_state}")
+    stopped(mut rig)
+}
+
+// Fix 7: Player-steered Boat/Mob `owned` / `bounce_after` parity.
+fn steered_boat_and_mob_owned_bounce_parity(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-owned"), String("Driver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Driver"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -56 10 minecraft:air"))
+    // 7a. Player-steered Boat with non-zero server velocity colliding with a wall during
+    // `handleMoveVehicle` must NOT run `bounce_after` (which would zero `Motion[2]` and force
+    // `sync_position = true`). Check `Motion` immediately after `handleMoveVehicle` (before
+    // `Boat.tick` zeroes velocity on the next tick).
+    rig.console(String("fill -1 -60 2 1 -58 2 minecraft:stone"))
+    rig.console(String("tp Driver 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 0.5 \{Tags:[\"c1464_boat\"]\}"))
+    rig.console(String("ride Driver mount @e[tag=c1464_boat,limit=1]"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.console(String("data merge entity @e[tag=c1464_boat,limit=1] \{Motion:[0.0d,0.0d,0.5d]\}"))
+    rig.send(c, vehicle_move(0.5, -60.0, 1.5, true))
+    rig.send(c, tick_end())
+    let (_, _, mz) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_boat,limit=1] Motion")))
+    assert(mz > 0.2, "steered boat colliding in handleMoveVehicle must not run bounce_after, got Motion[2]={mz}")
+    rig.tick()
+
+    // 7b. Piston pushing a player-steered Horse horizontally while airborne with fall_distance=8.0
+    // must NOT run `fall_checks` (`owned` cleared during `Entities.shove`).
+    rig.console(String("ride Driver dismount"))
+    rig.console(String("kill @e[tag=c1464_boat]"))
+    rig.console(String("setblock 5 -60 0 minecraft:piston[facing=south]"))
+    rig.console(String("summon minecraft:horse 5.5 -60 1.5 \{Tame:1b,NoAI:1b,NoGravity:1b,fall_distance:8.0d,Tags:[\"c1464_shorse\"],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}"))
+    rig.console(String("ride Driver mount @e[tag=c1464_shorse,limit=1]"))
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=c1464_shorse,limit=1] \{Motion:[0.0d,0.0d,0.5d],fall_distance:8.0d\}"))
+    rig.console(String("setblock 5 -60 -1 minecraft:redstone_block"))
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let hp_h = parse_health(answer(mut rig, String("data get entity @e[tag=c1464_shorse,limit=1] Health")))
+    let fd_h = answer(mut rig, String("data get entity @e[tag=c1464_shorse,limit=1] fall_distance"))
+    assert(hp_h >= 15.0 and fd_h.contains("8.0"), "piston-pushed steered horse must not run server-side fall_checks: hp={hp_h}, fall={fd_h}")
+    stopped(mut rig)
+}
+
+// Fix 8: `Entities.lid_push` calls `move_section` after `Shulker.lid_teleport`.
+fn lid_push_shulker_teleport_updates_section(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-shulker-sec"), String("Opener"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Opener"))
+    // Build a floor at y=-61 across z=14..24, and solid walls filling z=7..15 around x=-8..8,
+    // leaving open air ONLY in the next 16-block section (z=16..23) so `Shulker.lid_teleport`
+    // is forced to cross the z=15/16 section boundary!
+    rig.console(String("fill -8 -61 7 8 -61 24 minecraft:stone"))
+    rig.console(String("fill -8 -60 7 8 -51 24 minecraft:air"))
+    // Fill z=7..15 with solid stone (except the shulker box at (0,-60,14) and shulker spot at (0,-60,15)).
+    // Stand Opener in z=16 (the next section) so there is zero air in z<=15 for the shulker to land in!
+    rig.console(String("fill -8 -60 7 8 -52 15 minecraft:stone"))
+    rig.console(String("setblock 0 -60 15 minecraft:air"))
+    rig.console(String("setblock 0 -60 14 minecraft:shulker_box[facing=south]"))
+    rig.console(String("tp Opener 1.5 -60 16.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Open the shulker box FIRST (while (0,-60,15) is clear so `canOpen` succeeds), then summon
+    // the Shulker into (0,-60,15) while the lid is still opening so `lid_push` calls `lid_teleport`.
+    rig.send(c, use_block(0, -60, 14, 3, 1))
+    rig.tick()
+    rig.console(String("summon minecraft:shulker 0.5 -60 15.5 \{Tags:[\"c1464_tsh\"]\}"))
+    // On the next tick, the opening lid calls `lid_push` -> `Shulker.lid_teleport`.
+    // Immediately check both `Pos` and a bounded spatial selector in z=16..24!
+    var crossed = false
+    for _ in 0..10 {
+        rig.tick()
+        let (_, _, sz) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_tsh,limit=1] Pos")))
+        if sz >= 16.0 {
+            // Query via bounded box selector (`x,y,z,dx,dy,dz`) which uses `Entities.found` (section index)!
+            let found = answer(mut rig, String("execute if entity @e[tag=c1464_tsh,x=-8,y=-61,z=16,dx=16,dy=10,dz=8]"))
+            assert(found.contains("Test passed"), "teleported shulker at z={sz} must be indexed in its new section immediately: {found}")
+            crossed = true
+            break
+        }
+    }
+    assert(crossed, "shulker should have teleported across z=15/16 section boundary")
+    stopped(mut rig)
+}
+
+// Fix 9: Passenger `Boat` riding a `Minecart` omits `vehicle == none` in `Boat.blocks_act`.
+fn passenger_boat_riding_minecart_no_portal_or_gateway(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1464-boat-cart"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("fill -4 -61 -4 10 -61 10 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 10 -56 10 minecraft:air"))
+    rig.console(String("tp Watcher 2.5 -60 6.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Put an End Gateway with exact exit and a Minecart carrying an oak_boat sitting inside it.
+    // Give the Minecart a high PortalCooldown (300) so the Minecart itself does NOT trigger the
+    // gateway, while the passenger Boat has PortalCooldown=0: with the fix, the Boat must NOT
+    // trigger the gateway cooldown or set PortalCooldown!
+    rig.console(String("setblock 0 -60 2 minecraft:end_gateway\{Age:201L,ExactTeleport:1b,exit_portal:[I;0,-60,8]\}"))
+    rig.console(String("summon minecraft:minecart 0.5 -60 2.5 \{PortalCooldown:300,Tags:[\"c1464_pcart\"]\}"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 2.5 \{PortalCooldown:0,Tags:[\"c1464_pboat\"]\}"))
+    rig.console(String("ride @e[tag=c1464_pboat,limit=1] mount @e[tag=c1464_pcart,limit=1]"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    // Boat must NOT have triggered the gateway or gained PortalCooldown.
+    let pc = parse_int_data(answer(mut rig, String("data get entity @e[tag=c1464_pboat,limit=1] PortalCooldown")))
+    assert(pc == 0, "passenger boat riding minecart through End Gateway must keep PortalCooldown=0, got {pc}")
+    // Verify the gateway did NOT enter cooldown (summon a non-passenger arrow/item or check a second entity can still use it,
+    // or verify ejecting the boat out of the gateway doesn't teleport it).
+    rig.console(String("tp @e[tag=c1464_pcart,limit=1] 5.5 -60 2.5"))
+    rig.console(String("ride @e[tag=c1464_pboat,limit=1] dismount"))
+    rig.tick()
+    rig.tick()
+    let (_, _, bz) = parse_pos_triplet(answer(mut rig, String("data get entity @e[tag=c1464_pboat,limit=1] Pos")))
+    assert((bz - 2.5).abs() < 0.5, "ejected boat must not teleport from stale gateway portal_process, got z={bz}")
+
+    // Also verify Nether Portal: passenger Boat inside Nether Portal does not arm portal_process
+    // (dismounting after moving out does not teleport it to the Nether).
+    rig.console(String("setblock 4 -60 0 minecraft:nether_portal"))
+    rig.console(String("summon minecraft:minecart 4.5 -60 0.5 \{PortalCooldown:300,Tags:[\"c1464_npcart\"]\}"))
+    rig.console(String("summon minecraft:oak_boat 4.5 -60 0.5 \{PortalCooldown:0,Tags:[\"c1464_npboat\"]\}"))
+    rig.console(String("ride @e[tag=c1464_npboat,limit=1] mount @e[tag=c1464_npcart,limit=1]"))
+    rig.tick()
+    rig.tick()
+    rig.console(String("tp @e[tag=c1464_npcart,limit=1] 7.5 -60 0.5"))
+    rig.console(String("ride @e[tag=c1464_npboat,limit=1] dismount"))
+    rig.tick()
+    rig.tick()
+    let still_here = answer(mut rig, String("execute if entity @e[tag=c1464_npboat]"))
+    assert(still_here.contains("Test passed"), "passenger boat riding minecart through Nether Portal must not arm portal_process: {still_here}")
+    stopped(mut rig)
+}

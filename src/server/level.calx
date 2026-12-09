@@ -168,7 +168,7 @@ import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
-import worldgen.region.{Placing, RegionChunk, light_value as region_light_value}
+import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, direction_property}
@@ -789,6 +789,7 @@ pub struct Finders {
     pub touchers: bool = false
     pub arrows: bool = false
     pub carts: bool = false
+    pub cats: bool = false
 }
 
 /// What `take_full_changes` tells the entities of a chunk, `onFullChunkStatusChange` (CAL-148):
@@ -1594,6 +1595,9 @@ pub struct Level {
     pushed_motion: (BlockPos, u64, MovingPiston)? = none
     /// Whether `resume_block_entities` last stopped for a push (CAL-1108).
     pub stopped_for_push: bool = false
+    /// Whether `resume_block_entities` last stopped for synchronous drops from a finishing piston
+    /// move (`PistonMovingBlockEntity.tick`, CAL-1463).
+    pub stopped_for_drops: bool = false
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -3964,6 +3968,9 @@ impl Level {
                 out.arrows = true
             } else if kind == "DetectorRailBlock" {
                 out.carts = true
+            } else if kind == "ComparatorBlock" {
+                out.carts = true
+                out.cats = true
             }
         }
         return out
@@ -6239,14 +6246,34 @@ impl Level {
     }
 
     // The minecarts a comparator reads on the detector rail at x, y, z: those its server found on
-    // the rail an entity went into, where it's that one, else the place's (CAL-386).
+    // the rail an entity went into, where it's that one, else the place's (CAL-386). While hoppers
+    // are lent `hopper_world`, reflect any live slot changes or loot-table unpacks directly
+    // (CAL-1463).
     fn carts_read_at(self, x: i32, y: i32, z: i32) -> List<CartOutput> {
         if let (at, carts) = self.cart_output_on {
             if at == (x, y, z) {
                 return carts.copy()
             }
         }
-        return self.place.cart_outputs.copy()
+        var out = self.place.cart_outputs.copy()
+        if let hw = self.hopper_world {
+            if let shared = self.env.copy() {
+                for b in hw.boxes {
+                    if not b.changed and not b.unpacked {
+                        continue
+                    }
+                    for i in 0..out.len() {
+                        if out[i].id == b.id {
+                            out[i].n = slots_signal(shared.value.facts, b.slots)
+                            if b.unpacked {
+                                out[i].loot = none
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     // Every minecart a comparator may read on a detector rail now: those an entity's going into
@@ -6725,7 +6752,7 @@ impl Level {
         while let at = self.resume_block_entities() {
             let (x, y, z) = at
             let ticker = self.ticker_kind_at(x, y, z)
-            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push {
+            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push and not self.stopped_for_drops {
                 self.spawners_ticked.push(at)
             }
         }
@@ -6819,6 +6846,7 @@ impl Level {
 
     fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
         self.stopped_for_push = false
+        self.stopped_for_drops = false
         self.pushes_moved()
         let some_env = self.env.copy()
         let shared = some_env else {
@@ -6948,6 +6976,7 @@ impl Level {
                 }
                 continue
             }
+            let had = self.dropped.len()
             let m = self.motions.get(p) else continue
             match tick_moving(shared.value, mut self, t.pos.x, t.pos.y, t.pos.z, m) {
                 ok(next) => {
@@ -6970,6 +6999,15 @@ impl Level {
             }
             if self.pushes.len() > pushed_before {
                 self.stopped_for_push = true
+                self.ticker_at = i
+                self.tickers_kept = kept
+                return some((t.pos.x, t.pos.y, t.pos.z))
+            }
+            // A finishing moving piston (`progress_o >= 1.0`) spawns dropped items synchronously
+            // before later block entities (such as hoppers) tick (`PistonMovingBlockEntity.tick`,
+            // CAL-1463).
+            if self.dropped.len() > had or self.hearing_waits() {
+                self.stopped_for_drops = self.dropped.len() > had
                 self.ticker_at = i
                 self.tickers_kept = kept
                 return some((t.pos.x, t.pos.y, t.pos.z))
@@ -7050,7 +7088,9 @@ impl Level {
 
     /// The item frame `id` gone (CAL-354).
     pub fn drop_frame(mut self, id: i32) {
-        _ = self.frames.remove(id)
+        if not self.frames.is_empty() {
+            _ = self.frames.remove(id)
+        }
     }
 
     /// The bells whose block entities ticked since it was last asked, in their order (CAL-394).
@@ -8536,6 +8576,42 @@ impl Level {
     /// loaded` asks, `getFullStatus` being `ENTITY_TICKING` (CAL-165).
     pub fn entities_ticking_status(self, pos: ChunkPos) -> bool {
         return self.full(pos) and self.dm.chunk_level(pos.pack(), false) <= ENTITY_TICKING
+    }
+
+    // Live block entities of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
+    // `update_edges` reads live `OutputSignal` and other block entity state.
+    fn live_region_block_entities(self, k: i64) -> List<BlockEntity> {
+        var out = List<BlockEntity>()
+        var seen = OpenHashSet<BlockPos>()
+        for (pos, tag) in self.block_entities_of(k) {
+            seen.insert(pos)
+            if let be = live_block_entity(pos, tag) {
+                out.push(be)
+            }
+        }
+        if let pending = self.columns.pending.find(k) {
+            for (pos, _) in pending {
+                if not seen.contains(pos) {
+                    if let tag = self.block_entity_at(k, pos) {
+                        if let be = live_block_entity(pos, tag) {
+                            out.push(be)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // Live scheduled block ticks of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
+    // `Region.has_block_tick` sees pending ticks such as falling speleothems.
+    fn live_region_block_ticks(self, k: i64) -> List<Tick> {
+        var out = List<Tick>()
+        let ticks = self.block_ticks.pack(k, self.game_time) else return out
+        for t in ticks {
+            out.push(Tick { kind: t.kind, x: t.x, y: t.y, z: t.z, priority: t.priority })
+        }
+        return out
     }
 
     // The block entities of the chunk `k`, each with where it is (CAL-415).
@@ -10178,7 +10254,11 @@ impl Level {
                 let k = ChunkPos { x: cx + dx, z: cz + dz }.pack()
                 // One that isn't full reads as air, and what's set in it is lost.
                 let full = self.made_live(k)
-                let (built, quarts) = if full { live_region_chunk(f, self.columns.live[k], self.min_section, self.sections) } else { air_region_chunk(f, self.min_section, self.sections) }
+                let (built, quarts) = if full {
+                    live_region_chunk(f, self.columns.live[k], self.min_section, self.sections, self.live_region_block_entities(k), self.live_region_block_ticks(k))
+                } else {
+                    air_region_chunk(f, self.min_section, self.sections)
+                }
                 var made = built
                 // A full chunk's `_WG` heightmaps as a placement first read them, or its save
                 // held them (CAL-472, CAL-912).
@@ -18078,10 +18158,35 @@ impl RandomSource for Level {
 }
 
 
+fn live_block_entity(pos: BlockPos, tag: Tag) -> BlockEntity? {
+    let Tag.Compound(m) = tag else return none
+    var kind = String()
+    if m.contains("id") {
+        if let Tag.Str(s) = m["id"] {
+            kind = s.copy()
+        }
+    }
+    if kind.is_empty() or kind == "DUMMY" {
+        return none
+    }
+    var components = JavaHashMap<String, Tag>()
+    if m.contains("components") {
+        if let Tag.Compound(c) = m["components"] {
+            components = c.copy()
+        }
+    }
+    var fields = m.copy()
+    for key in ["id", "x", "y", "z", "components", "keepPacked"] {
+        _ = fields.remove(key)
+    }
+    return some(BlockEntity { x: pos.x, y: pos.y, z: pos.z, tag: tag.copy(), real: true, kind: kind, fields: fields, components: components })
+}
+
 // A chunk of the level's as a region holds it for a placement (CAL-362): its blocks, section by
-// section from the bottom, and its biomes, each section's 64 quarts with `x` outermost and `z`
-// innermost, as `BiomeSource.chunk` gives them.
-fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32) -> (RegionChunk, List<i32>) {
+// section from the bottom, its biomes, each section's 64 quarts with `x` outermost and `z`
+// innermost, as `BiomeSource.chunk` gives them, and its live block entities and scheduled block
+// ticks (CAL-1461).
+fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32, block_entities: own List<BlockEntity>, block_ticks: own List<Tick>) -> (RegionChunk, List<i32>) {
     let count = usize.wrap(sections)
     let min_y = min_section * 16
     var states: List<u16> = [u16.wrap(f.ids.air_state); count * 4096]
@@ -18106,7 +18211,10 @@ fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32) ->
         }
     }
     let filled = Filled { min_y: min_y, height: sections * 16, states: states, ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
-    return (RegionChunk.live(f, filled), quarts)
+    var made = RegionChunk.live(f, filled)
+    made.block_entities = block_entities
+    made.block_ticks = block_ticks
+    return (made, quarts)
 }
 
 // A chunk of air as a region holds it for a placement, for one of the level's that isn't full

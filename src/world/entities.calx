@@ -526,6 +526,10 @@ pub struct Entities {
     /// the sounds of the tick going on had been played as each went.
     pub gone: List<i32> = List<i32>()
     pub gone_after: List<usize> = List<usize>()
+    /// How many `shown` entries had been queued when each entity in `gone` was removed, so `shown`
+    /// items emitted after `Entity.setRemoved` at the same sound index (such as `ENTITY_DIE` and
+    /// vehicle drops) run after `ClientboundRemoveEntities` (CAL-1463).
+    pub gone_shown: List<usize> = List<usize>()
     /// The fishing hooks gone since they were last taken, each as it went, `take_hooks_gone`,
     /// none unloaded with its chunk (CAL-1363).
     pub hooks_gone: List<ThrownItem> = List<ThrownItem>()
@@ -3750,6 +3754,7 @@ impl Entities {
         }
         self.gone.push(id)
         self.gone_after.push(self.heard)
+        self.gone_shown.push(self.shown.len())
     }
 
     // The item `id` gone emptied (CAL-200), kept 40 ticks, those kept longer forgotten.
@@ -3917,6 +3922,7 @@ impl Entities {
         }
         self.gone.clear()
         self.gone_after.clear()
+        self.gone_shown.clear()
         return out
     }
 
@@ -5156,11 +5162,45 @@ impl Entities {
     fn eject_from_cart(mut self, id: i32, ejected: List<(i32, f64, f64, f64, f32, bool)>, heard: usize) {
         self.heard = heard
         for (rider, x, y, z, yaw, flipped) in ejected {
+            let player = self.riding_player(rider) != none
             self.ejected_at = some((x, y, z, yaw, flipped))
             self.got_off(rider, id)
-            self.leave(rider, false)
+            // The cart was still alive when `activateMinecart` ejected its riders, even if
+            // lava/cactus/fire destroyed it later in the same tick (`present = true`, CAL-1463).
+            self.leave_with(rider, false, true)
             self.ejected_at = none
+            // Flush each ejected player synchronously (`Minecart.activateMinecart` ->
+            // `ejectPassengers` -> `ServerPlayer.removeVehicle`) before same-tick splash/burn
+            // sounds, events, pushes, and `ClientboundRemoveEntities` (CAL-1463).
+            if player {
+                self.shown.push(Shown.PlayersOff)
+                self.shown_by.push(id)
+                self.shown_after.push(heard)
+            }
         }
+    }
+
+    // Dismounts every passenger of a vehicle destroyed in its own tick (`Entity.setRemoved` ->
+    // `getPassengers().forEach(Entity::stopRiding)` first-to-last), flushing riding players and
+    // mob `ENTITY_DISMOUNT` events at `heard` before `ClientboundRemoveEntities` (CAL-1463).
+    fn dismount_removed_vehicle<B: CollisionBlocks>(mut self, id: i32, heard: usize, f: Facts, m: MovementStates, blocks: B) {
+        let riders = self.passengers_of(id)
+        if riders.is_empty() {
+            return
+        }
+        self.heard = heard
+        for r in riders {
+            if self.riding_player(r) != none {
+                self.leave(r, true)
+                self.shown.push(Shown.PlayersOff)
+                self.shown_by.push(id)
+                self.shown_after.push(heard)
+            } else {
+                self.got_off(r, id)
+                self.leave(r, true)
+            }
+        }
+        self.seat_off(f, m, blocks)
     }
 
     // `ejectPassengers` of `id`, as `eject` but each rider's `ENTITY_DISMOUNT` kept as it gets
@@ -5751,6 +5791,37 @@ impl Entities {
             }
         }
         return body_of(e).passengers.is_empty()
+    }
+
+    /// Whether the entity `vehicle` will have room for another rider (`canAddPassenger`) once
+    /// `leaving` dismounts from it (CAL-1462).
+    pub fn has_room_after(self, vehicle: i32, leaving: i32) -> bool {
+        if not self.at.contains(vehicle) {
+            return false
+        }
+        let e = self.all[self.at[vehicle]] else return false
+        var remaining: usize = 0
+        for p in body_of(e).passengers {
+            if p != leaving {
+                remaining += 1
+            }
+        }
+        if let Entity.Boat(b) = e {
+            let most: usize = if b.has_chest() { 1 } else { 2 }
+            return remaining < most and not b.body.water_eyes
+        }
+        if let Entity.Mob(m) = e {
+            if m.species == STRIDER and m.living.body.lava_eyes {
+                return false
+            }
+            if m.species == HAPPY_GHAST {
+                return remaining < 4
+            }
+            if camel_kind(m.species) {
+                return remaining <= 2
+            }
+        }
+        return remaining == 0
     }
 
     /// Whether the entity `id` is a boat out of control under water, 60 ticks or more, which keeps
@@ -6634,6 +6705,7 @@ impl Entities {
         if (wrong and room) or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz, checks) {
             snap_body(mut it.living, ox, oy, oz, yr, xr)
             it.living.body.forget_move()
+            _ = self.keep_shown(id, mut it)
             self.all[i] = some(Entity.Mob(it))
             self.move_section(id, section_key(ox, oy, oz))
             return Steered.Refused((ox, oy, oz), yr, xr, wx * wx + wz * wz)
@@ -9944,22 +10016,28 @@ impl Entities {
     // `SPLASH` (CAL-700); what it does to the level, `Shown.Bolt`, which its level does after the
     // sounds so far; gone once it has no flashes left, or below the world, its removal sent first
     // then (CAL-732).
-    fn tick_bolt<B: CollisionBlocks>(mut self, i: usize, bolt: own LightningBolt, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn tick_bolt<B: CollisionBlocks + Gateways>(mut self, i: usize, bolt: own LightningBolt, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = bolt
         let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
         let heard = sounds.len()
-        self.post_splashes(mut p.body, heard)
         let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        self.post_splashes(mut p.body, heard)
         if out.strike or out.flash or out.hits or out.gone {
             self.shown.push(Shown.Bolt(BoltDue { id: id, x: p.body.x, y: p.body.y, z: p.body.z, strike: out.strike, flash: out.flash, hits: out.hits, gone: out.gone, struck: p.struck.copy(), fires: p.fires, name: p.body.custom_name_tag(), uuid: p.body.uuid, cause: p.cause, fell: out.fell }))
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }
+        let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
         self.all[i] = some(Entity.Bolt(p))
         self.heard = heard
         if removed {
             self.remove(id)
+        } else {
+            self.move_section(id, key)
         }
     }
 
@@ -9967,23 +10045,29 @@ impl Entities {
     // its splash's `SPLASH` (CAL-700); its warning and its drop, `Shown.Omen`, which its level does
     // after the sounds so far; gone once it's dropped its item, or below the world, its removal
     // sent first then (CAL-732).
-    fn tick_omen<B: CollisionBlocks>(mut self, i: usize, omen: own OminousItemSpawner, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn tick_omen<B: CollisionBlocks + Gateways>(mut self, i: usize, omen: own OminousItemSpawner, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = omen
         let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
         let heard = sounds.len()
-        self.post_splashes(mut p.body, heard)
         let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        self.post_splashes(mut p.body, heard)
         if out.warn or out.drop {
             let drop = if out.drop { p.item.copy() } else { none }
             self.shown.push(Shown.Omen(OmenDue { id: id, uuid: p.body.uuid, x: p.body.x, y: p.body.y, z: p.body.z, warn: out.warn, drop: drop, gone: out.drop, fell: out.fell }))
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }
+        let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
         self.all[i] = some(Entity.Omen(p))
         self.heard = heard
         if removed {
             self.remove(id)
+        } else {
+            self.move_section(id, key)
         }
     }
 
@@ -9991,12 +10075,15 @@ impl Entities {
     // (CAL-700); their bite shown, entity event 4, and their bite, `Shown.Fanged`, which their
     // level does, after the sounds so far; gone once their life's out, or below the world, their
     // removal sent before their bite then (CAL-732).
-    fn tick_fangs<B: CollisionBlocks>(mut self, i: usize, fangs: own EvokerFangs, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn tick_fangs<B: CollisionBlocks + Gateways>(mut self, i: usize, fangs: own EvokerFangs, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = fangs
         let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
         let heard = sounds.len()
-        self.post_splashes(mut p.body, heard)
         let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        self.post_splashes(mut p.body, heard)
         if out.bite {
             let b = p.body.bounding_box()
             let reach = Aabb { min_x: b.min_x - 0.2, min_y: b.min_y, min_z: b.min_z - 0.2, max_x: b.max_x + 0.2, max_y: b.max_y, max_z: b.max_z + 0.2 }
@@ -10009,11 +10096,14 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }
+        let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
         self.all[i] = some(Entity.Fangs(p))
         self.heard = heard
         if removed {
             self.remove(id)
+        } else {
+            self.move_section(id, key)
         }
     }
 
@@ -10183,7 +10273,9 @@ impl Entities {
         let id = b.body.id
         let bb = b.body.bounding_box()
         let near = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y + f64(0.01f32), min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y - f64(0.01f32), max_z: bb.max_z + f64(0.2f32) }
-        self.keep_acted(id, bb, b.acted, b.acted_after)
+        let removed_at = b.removed_at.take()
+        let b_acted = b.acted.copy()
+        let b_acted_after = b.acted_after.copy()
         b.acted.clear()
         b.acted_after.clear()
         let bubbled = b.bubbled.take()
@@ -10191,6 +10283,25 @@ impl Entities {
         let removed = b.body.removed
         let riders = not b.body.passengers.is_empty()
         self.all[i] = some(Entity.Boat(b))
+        if removed {
+            let (rem_act, rem_sound) = removed_at ?? (b_acted.len(), sounds.len())
+            let (early, early_after) = slice_acted(b_acted, b_acted_after, 0, rem_act)
+            let (late, late_after) = slice_acted(b_acted, b_acted_after, rem_act, b_acted.len())
+            self.keep_acted(id, bb, early, early_after)
+            self.dismount_removed_vehicle(id, rem_sound, f, m, blocks)
+            self.heard = rem_sound
+            self.remove(id)
+            self.keep_acted(id, bb, late, late_after)
+            if let (ev, bubbled_after) = bubbled {
+                self.shown.push(Shown.Event(ev))
+                self.shown_by.push(id)
+                self.shown_after.push(bubbled_after)
+            }
+            self.heard = sounds.len()
+            self.boat_ejected.clear()
+            return
+        }
+        self.keep_acted(id, bb, b_acted, b_acted_after)
         self.heard = sounds.len()
         if let (ev, bubbled_after) = bubbled {
             // A column dragging it down lets its riders go before its event, put where they get
@@ -10223,12 +10334,8 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(bubbled_after)
         }
-        if removed {
-            self.remove(id)
-        } else {
-            self.move_section(id, key)
-            self.boat_pushes(id, near, steered, lf, f, blocks, players)
-        }
+        self.move_section(id, key)
+        self.boat_pushes(id, near, steered, lf, f, blocks, players)
         self.boat_ejected.clear()
     }
 
@@ -10243,7 +10350,7 @@ impl Entities {
         c.max_cart_speed = self.max_cart_speed
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
         let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // The rest of the minecart's tick at `i` after its command block's command ran, which its
@@ -10253,7 +10360,7 @@ impl Entities {
         var c = cart
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
         let ticked = c.tick_on(f, m, t, lf.damage, blocks, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // What the minecart `c` meets as it moves, found as it's to move: what it collides with, as a
@@ -10283,7 +10390,7 @@ impl Entities {
     // once its level's run it, the next `tick_next`, `cart_on` (CAL-1306); else what it took in,
     // what it landed on, its blasts, what it did, its riders let go, its pushes and the rest of
     // its own, as `tick_cart` has it.
-    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
         c.body.others.clear()
         c.near.clear()
@@ -10316,31 +10423,29 @@ impl Entities {
         }
         let id = c.body.id
         let bb = c.body.bounding_box()
+        var ejected_at = c.ejected_at_act.take()
+        var removed_at = c.removed_at.take()
         // A fall's blast set off where it came among what its move did, before its `HIT_GROUND`,
         // `MinecartTNT.causeFallDamage` in `fallOn` (CAL-1208).
         if let (acts, heard) = c.blast_before.take() {
-            var early = List<Acted>()
-            var early_after = List<usize>()
-            var late = List<Acted>()
-            var late_after = List<usize>()
-            for k in 0..c.acted.len() {
-                if k < acts {
-                    early.push(c.acted[k].copy())
-                    early_after.push(c.acted_after[k])
-                } else {
-                    late.push(c.acted[k].copy())
-                    late_after.push(c.acted_after[k])
-                }
-            }
+            let (early, early_after) = slice_acted(c.acted, c.acted_after, 0, acts)
+            let (late, late_after) = slice_acted(c.acted, c.acted_after, acts, c.acted.len())
             self.keep_acted_as(id, bb, true, early, early_after)
             self.keep_blasts(id, mut c, heard)
             c.acted = late
             c.acted_after = late_after
+            if let (ea, esnd) = ejected_at {
+                ejected_at = some((if ea >= acts { ea - acts } else { 0 }, esnd))
+            }
+            if let (ra, rsnd) = removed_at {
+                removed_at = some((if ra >= acts { ra - acts } else { 0 }, rsnd))
+            }
         }
-        self.keep_acted_as(id, bb, true, c.acted, c.acted_after)
-        self.keep_blasts(id, mut c, sounds.len())
+        let c_acted = c.acted.copy()
+        let c_acted_after = c.acted_after.copy()
         c.acted.clear()
         c.acted_after.clear()
+        self.keep_blasts(id, mut c, sounds.len())
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
         // The riders an activator rail let go of, off it since it fired (CAL-1329).
@@ -10349,31 +10454,56 @@ impl Entities {
         let blew = self.keeps_blast(id)
         // Broken in its move, it goes on with the rest of its tick all the same, its fluids and
         // lava, which hurts what's removed as it would, heard again (CAL-386).
+        var early_end_acted = List<Acted>()
+        var early_end_after = List<usize>()
+        var early_end_bb = bb
         if removed {
             c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
             // Its splash's `SPLASH` kept as it's made (CAL-1126).
-            self.keep_acted_as(id, c.body.bounding_box(), true, c.acted, c.acted_after)
+            early_end_acted = c.acted.copy()
+            early_end_after = c.acted_after.copy()
+            early_end_bb = c.body.bounding_box()
             c.acted.clear()
             c.acted_after.clear()
         }
         self.all[i] = some(Entity.Cart(c))
-        self.heard = sounds.len()
-        if removed {
-            if not blew {
-                self.remove(id)
-            }
-            return
-        }
-        self.move_section(id, key)
         // Those it threw off are where they get off in vanilla before it pushes, `dismountTo`,
-        // out of its reach, so its push and its taking in leave them be (CAL-1333).
+        // out of its reach, so its push and its taking in leave them be (CAL-1333). Drain
+        // activator-rail ejections before any post-activate destruction or early return (CAL-1463).
         var thrown = List<i32>()
         for (rider, _, _, _, _, _) in ejected {
             thrown.push(rider)
         }
+        var act_pos = 0usize
         if ticked.eject and not ejected.is_empty() {
-            self.eject_from_cart(id, ejected, sounds.len())
+            let (ea, esnd) = ejected_at ?? (c_acted.len(), sounds.len())
+            let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, ea)
+            self.keep_acted_as(id, bb, true, pre, pre_after)
+            act_pos = ea
+            self.eject_from_cart(id, ejected, esnd)
+            self.seat_off(f, m, blocks)
         }
+        if removed {
+            if not blew {
+                let (ra, rsnd) = removed_at ?? (c_acted.len(), sounds.len())
+                let split = if ra < act_pos { act_pos } else { ra }
+                let (pre, pre_after) = slice_acted(c_acted, c_acted_after, act_pos, split)
+                self.keep_acted_as(id, bb, true, pre, pre_after)
+                act_pos = split
+                self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                self.heard = rsnd
+                self.remove(id)
+            }
+            let (post, post_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
+            self.keep_acted_as(id, bb, true, post, post_after)
+            self.keep_acted_as(id, early_end_bb, true, early_end_acted, early_end_after)
+            self.heard = sounds.len()
+            return
+        }
+        let (rest, rest_after) = slice_acted(c_acted, c_acted_after, act_pos, c_acted.len())
+        self.keep_acted_as(id, bb, true, rest, rest_after)
+        self.heard = sounds.len()
+        self.move_section(id, key)
         self.thrown_off = thrown
         if ticked.push and self.carts_experimental {
             self.cart_pushes_new(id, lf, f, blocks, codecs, players)
@@ -10384,15 +10514,29 @@ impl Entities {
         var back = self.lend_cart(id) else return
         back.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
         let bb2 = back.body.bounding_box()
-        self.keep_acted(id, bb2, back.acted, back.acted_after)
+        let end_removed_at = back.removed_at.take()
+        let end_acted = back.acted.copy()
+        let end_acted_after = back.acted_after.copy()
         back.acted.clear()
         back.acted_after.clear()
         self.keep_blasts(id, mut back, sounds.len())
         let gone = back.body.removed
         self.give_back_cart(back)
-        self.heard = sounds.len()
         if gone and not self.keeps_blast(id) {
+            let (ra, rsnd) = end_removed_at ?? (end_acted.len(), sounds.len())
+            let (pre, pre_after) = slice_acted(end_acted, end_acted_after, 0, ra)
+            let (post, post_after) = slice_acted(end_acted, end_acted_after, ra, end_acted.len())
+            self.keep_acted(id, bb2, pre, pre_after)
+            self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+            self.heard = rsnd
             self.remove(id)
+            self.keep_acted(id, bb2, post, post_after)
+            self.heard = sounds.len()
+            return
+        }
+        self.keep_acted(id, bb2, end_acted, end_acted_after)
+        self.heard = sounds.len()
+        if gone {
             return
         }
         self.hopper_cart_takes(id, f, blocks, codecs)
@@ -12920,9 +13064,30 @@ impl Entities {
                             }
                         }
                     }
+                    if o.species == WARDEN {
+                        for u in o.vibration_owners() {
+                            if not out.contains(u) and self.living_by_uuid(u) == none {
+                                out.push(u)
+                            }
+                        }
+                    }
                 },
                 Entity.Arrow(a) => {
                     if let u = a.owner {
+                        if not out.contains(u) and self.living_by_uuid(u) == none {
+                            out.push(u)
+                        }
+                    }
+                },
+                Entity.Thrown(t) => {
+                    if let u = t.owner {
+                        if not out.contains(u) and self.living_by_uuid(u) == none {
+                            out.push(u)
+                        }
+                    }
+                },
+                Entity.Fireball(b) => {
+                    if let u = b.owner {
                         if not out.contains(u) and self.living_by_uuid(u) == none {
                             out.push(u)
                         }
@@ -13575,6 +13740,9 @@ impl Entities {
             a.near_went = self.hurt_by_went(a, lf, players)
             a.near = self.brain_near(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
+            if a.species == WARDEN {
+                a.vibration_owners_away = self.warden_owners_away(a)
+            }
             if a.species == PIGLIN {
                 a.note_avoided()
             }
@@ -15659,6 +15827,21 @@ impl Entities {
         return out
     }
 
+    // Projectile owner UUIDs in other loaded dimensions (`self.away`) for a warden's pending
+    // vibrations (CAL-1462).
+    fn warden_owners_away(self, a: Mob) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
+        for u in a.vibration_owners() {
+            for p in self.away {
+                if p.uuid == some(u) {
+                    out.push(u)
+                    break
+                }
+            }
+        }
+        return out
+    }
+
     // Each villager among `near`, by ID, with when it last gossiped and what it's heard, which a
     // villager gossiping with one in its tick reads, `Villager.gossip` (CAL-1022).
     fn gossip_near(self, near: List<Near>) -> List<(i32, i64, Gossips)> {
@@ -16902,7 +17085,7 @@ impl Entities {
     /// in the ground with nothing around, `shoved`; the rest's moves, farmland drawing as they land
     /// on it, and what isn't alive landing or bouncing heard, `HIT_GROUND` and `BOUNCE` (CAL-426).
     /// Each is moved into the section it's in then.
-    pub fn lid_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn lid_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
         for id in self.found(b, -1, PUSHED | HANGING | KNOTS) {
             if self.attached(id) {
                 self.push_broken(id, sounds.len())
@@ -16910,7 +17093,7 @@ impl Entities {
             }
             // A shulker teleports instead, `Shulker.move(MoverType.SHULKER_BOX, ...)`, finding no
             // room where the boats and shulkers about it are, and its level shown what it does
-            // (CAL-489).
+            // (CAL-489), updating its section immediately (`setPos` -> `onMove`, CAL-1464).
             if self.is_mob(id) and self.mob(id).species == SHULKER {
                 let i = self.at[id]
                 if let Entity.Mob(held) = self.all[i].take() {
@@ -16920,11 +17103,13 @@ impl Entities {
                     it.lid_teleport(f, m, blocks, mut sounds)
                     it.living.body.others.clear()
                     _ = self.keep_shown(id, mut it)
+                    let (sx, sy, sz) = (it.living.body.x, it.living.body.y, it.living.body.z)
                     self.all[i] = some(Entity.Mob(it))
+                    self.move_section(id, section_key(sx, sy, sz))
                 }
                 continue
             }
-            self.shove(lf, f, m, t, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
+            self.shove(lf, f, m, t, codecs, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
         }
     }
 
@@ -16933,7 +17118,7 @@ impl Entities {
     /// physics, `noPhysics`, and what rides with it, `isPassengerOfSameVehicle`, moved by dx, dy,
     /// dz, `Entity.move(MoverType.SHULKER, ...)`, as `lid_push` moves them, and evoker fangs and
     /// lightning too. What hangs and leash knots break instead, as it gets to them, `push_broken`.
-    pub fn peek_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn peek_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
         let root = self.root_vehicle(shulker)
         for id in self.found(b, shulker, PUSHED | FANGS | BOLTS | HANGING | KNOTS) {
             let body = self.body_at(id) else continue
@@ -16947,7 +17132,7 @@ impl Entities {
             if self.is_mob(id) and self.mob(id).species == SHULKER {
                 continue
             }
-            self.shove(lf, f, m, t, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
+            self.shove(lf, f, m, t, codecs, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
         }
     }
 
@@ -17012,6 +17197,9 @@ impl Entities {
                 self.piston_shove(lf, f, m, t, codecs, blocks, players, id, p.movement, delta, p.movement, now, fast_lava, mut sounds)
                 if p.fix_base {
                     let after = self.body_at(id) else continue
+                    if after.removed {
+                        continue
+                    }
                     if let back = base_push(p, after.bounding_box()) {
                         self.piston_shove(lf, f, m, t, codecs, blocks, players, id, p.movement, back, opposite(p.movement), now, fast_lava, mut sounds)
                     }
@@ -17055,7 +17243,7 @@ impl Entities {
         }
         body.noclip = noclip
         self.put_body(id, body)
-        self.shove(lf, f, m, t, blocks, players, id, gx, gy, gz, (dx, dy, dz), fast_lava, mut sounds)
+        self.shove(lf, f, m, t, codecs, blocks, players, id, gx, gy, gz, (dx, dy, dz), fast_lava, mut sounds)
         self.piston_effects(lf, f, m, t, codecs, blocks, players, id, from, mut sounds)
         let moved = self.body_at(id) else return
         var after = moved
@@ -17199,9 +17387,25 @@ impl Entities {
                 _ = self.keep_shown(id, mut it)
                 Entity.Mob(it)
             },
+            Entity.Fangs(p) => {
+                var it = p
+                it.piston_effects(f, t, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Fangs(it)
+            },
+            Entity.Bolt(p) => {
+                var it = p
+                it.piston_effects(f, t, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Bolt(it)
+            },
             other => other,
         }
-        let gone = body_of(done).removed and not mob
+        let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         self.all[i] = some(done)
         if gone {
             self.heard = sounds.len()
@@ -17260,11 +17464,14 @@ impl Entities {
 
     // One entity's push by dx, dy, dz, as `lid_push` and `piston_shove` move each, moved into the
     // section it's in then.
-    fn shove<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, dx: f64, dy: f64, dz: f64, aim: (f64, f64, f64), fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn shove<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, id: i32, dx: f64, dy: f64, dz: f64, aim: (f64, f64, f64), fast_lava: bool, sounds: mut List<EntitySound>) {
         let griefing = self.mob_griefing
         if not self.at.contains(id) {
             return
         }
+        // Whether a player steers this vehicle (`isLocalInstanceAuthoritative` / `canSimulateMovement`
+        // false on the server, CAL-1464); checked before `self.all[i].take()`.
+        let steered = self.steering_player(id, players) != none
         // What it collides with as it's pushed, `collide`'s `getEntityCollisions` (CAL-852).
         let others = self.pushed_others(lf, f, blocks, id, dx, dy, dz, players)
         let has_others = not others.is_empty()
@@ -17278,6 +17485,7 @@ impl Entities {
         let i = self.at[id]
         let taken = self.all[i].take() else return
         var fell: f64? = none
+        var mob = false
         var cart_moved: ((f64, f64, f64), bool, bool, bool)? = none
         let pushed = match taken {
             Entity.Stand(a) => {
@@ -17297,15 +17505,32 @@ impl Entities {
                 }
                 Entity.Stand(it)
             },
-            Entity.Mob(mob) => {
-                var it = mob
+            Entity.Mob(m_held) => {
+                var it = m_held
+                mob = true
+                let was_owned = it.living.body.owned
+                if steered {
+                    it.living.body.owned = false
+                }
                 it.living.body.predicting = true
                 it.living.move_self(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
                 it.living.body.predicting = false
+                it.living.body.owned = was_owned
                 // A shulker pushed into another block closes, `Shulker.setPos` (CAL-1202).
                 it.block_moved()
                 let bat = it.species == BAT
                 self.tramples(mut it.living, griefing, bat)
+                it.game_time = self.game_time
+                it.hard = self.hard
+                it.difficulty = self.difficulty
+                it.level_random = self.level_random.take()
+                it.fall_hurt(lf, f, m, blocks, codecs, mut sounds)
+                self.level_random = it.level_random.take()
+                if let fell_d = it.living.fell_on.take() {
+                    if it.species == CREEPER {
+                        it.swell = (it.swell + i32.saturate(fell_d * 1.5)).min(it.max_swell - 5)
+                    }
+                }
                 _ = self.keep_shown(id, mut it)
                 Entity.Mob(it)
             },
@@ -17423,7 +17648,12 @@ impl Entities {
             // lands on no block (CAL-749).
             Entity.Boat(b) => {
                 var it = b
+                let was_owned = it.body.owned
+                if steered {
+                    it.body.owned = false
+                }
                 it.moved_by(f, m, t, blocks, dx, dy, dz)
+                it.body.owned = was_owned
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Boat(it)
             },
@@ -17436,21 +17666,49 @@ impl Entities {
             // tick, kept as what it shows (CAL-791).
             Entity.Cart(c) => {
                 var it = c
+                it.tnt_explodes = self.tnt_explodes
                 let (x0, y0, z0) = (it.body.x, it.body.y, it.body.z)
                 it.body.move_by(f, m, t, blocks, dx, dy, dz)
                 it.body.others.clear()
                 fell = landed_on_farmland(mut it.body)
-                self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
-                if self.carts_experimental {
-                    let (ax, ay, az) = aim
-                    cart_moved = some(((x0 + ax, y0 + ay, z0 + az), it.body.horizontal_collision or it.body.vertical_collision, it.rideable(), it.body.noclip >= 0))
-                } else {
-                    it.moved_effects(f, t, lf.damage, blocks, self.entity_drops, mut sounds)
-                    let bb = it.body.bounding_box()
-                    self.keep_acted_as(id, bb, true, it.acted, it.acted_after)
-                    self.keep_blasts(id, mut it, sounds.len())
-                    it.acted.clear()
-                    it.acted_after.clear()
+                it.moved_acts(f, m, t, blocks, mut sounds)
+                let bb = it.body.bounding_box()
+                let cart_riders = it.body.passengers.copy()
+                if let (acts, heard) = it.blast_before.take() {
+                    var early = List<Acted>()
+                    var early_after = List<usize>()
+                    var late = List<Acted>()
+                    var late_after = List<usize>()
+                    for k in 0..it.acted.len() {
+                        if k < acts {
+                            early.push(it.acted[k].copy())
+                            early_after.push(it.acted_after[k])
+                        } else {
+                            late.push(it.acted[k].copy())
+                            late_after.push(it.acted_after[k])
+                        }
+                    }
+                    self.keep_acted_as(id, bb, true, early, early_after)
+                    self.keep_blasts(id, mut it, heard)
+                    it.acted = late
+                    it.acted_after = late_after
+                }
+                self.shove_keep_cart_acted(id, bb, cart_riders, lf, f, blocks, codecs, it, mut sounds)
+                self.keep_blasts(id, mut it, sounds.len())
+                it.acted.clear()
+                it.acted_after.clear()
+                if not it.body.removed {
+                    if self.carts_experimental {
+                        let (ax, ay, az) = aim
+                        cart_moved = some(((x0 + ax, y0 + ay, z0 + az), it.body.horizontal_collision or it.body.vertical_collision, it.rideable(), it.body.noclip >= 0))
+                    } else {
+                        it.moved_effects(f, t, lf.damage, blocks, self.entity_drops, mut sounds)
+                        let bb2 = it.body.bounding_box()
+                        self.keep_acted_as(id, bb2, true, it.acted, it.acted_after)
+                        self.keep_blasts(id, mut it, sounds.len())
+                        it.acted.clear()
+                        it.acted_after.clear()
+                    }
                 }
                 Entity.Cart(it)
             },
@@ -17458,6 +17716,20 @@ impl Entities {
                 var it = p
                 it.body.move_by(f, m, t, blocks, dx, dy, dz)
                 fell = landed_on_farmland(mut it.body)
+                if let (_, heard) = it.body.honey_fall_act(mut sounds) {
+                    self.shown.push(Shown.Event(54i8))
+                    self.shown_by.push(id)
+                    self.shown_after.push(heard)
+                }
+                if let landed = it.body.fell_on.take() {
+                    let (dist, on) = landed
+                    it.fall_on(f, m, on, dist)
+                    if let hurt = it.hurt.take() {
+                        self.shown.push(Shown.FallingHurt(hurt))
+                        self.shown_by.push(id)
+                        self.shown_after.push(sounds.len())
+                    }
+                }
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Falling(it)
             },
@@ -17472,11 +17744,135 @@ impl Entities {
             cleared.others.clear()
             done = with_body(done, cleared)
         }
+        let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         let (x, y, z) = place_of(done)
         self.all[i] = some(done)
-        self.move_section(id, section_key(x, y, z))
+        if gone {
+            self.heard = sounds.len()
+            self.remove(id)
+        } else {
+            self.move_section(id, section_key(x, y, z))
+        }
         if let (target, collided, rideable, piston) = cart_moved {
             self.cart_shoved_on(lf, f, m, t, blocks, players, id, target, collided, rideable, piston, mut sounds)
+        }
+    }
+
+    // Flushes a shoved minecart's `acted`, running `PassedFall` synchronously for non-player
+    // passengers while they are still at their pre-shove position (before a later iteration of
+    // `piston_push`/`lid_push` moves the passenger itself, CAL-1464).
+    fn shove_keep_cart_acted<B: CollisionBlocks + Warding, S: Wearing>(mut self, id: i32, bb: Aabb, riders: List<i32>, lf: LivingFacts, f: Facts, blocks: B, codecs: S, it: Minecart, sounds: mut List<EntitySound>) {
+        var kept = List<Acted>()
+        var kept_after = List<usize>()
+        for k in 0..it.acted.len() {
+            if let Acted.PassedFall((pf, pm, ps)) = it.acted[k] {
+                if self.all_riders_local(riders) {
+                    if not kept.is_empty() {
+                        self.keep_acted_as(id, bb, true, kept, kept_after)
+                        kept.clear()
+                        kept_after.clear()
+                    }
+                    self.shove_pass_fall(lf, f, blocks, codecs, riders, pf, pm, ps, mut sounds)
+                    continue
+                }
+            }
+            kept.push(it.acted[k].copy())
+            kept_after.push(sounds.len().max(it.acted_after[k]))
+        }
+        if not kept.is_empty() {
+            self.keep_acted_as(id, bb, true, kept, kept_after)
+        }
+    }
+
+    // Whether every rider in `riders` (recursively) lives in `self` (no player passengers).
+    fn all_riders_local(self, riders: List<i32>) -> bool {
+        for r in riders {
+            if not self.at.contains(r) {
+                return false
+            }
+            if not self.all_riders_local(self.passengers_of(r)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Synchronous `propagateFallToPassengers` for non-player passengers during `Entities.shove`
+    // (CAL-1464), so fall sounds play at the passenger's pre-shove position before subsequent
+    // pushed entities move in the same `piston_push`/`lid_push` loop.
+    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, codecs: S, riders: List<i32>, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>) {
+        for rider in riders {
+            if not self.at.contains(rider) {
+                continue
+            }
+            let ri = self.at[rider]
+            let taken = self.all[ri].take() else continue
+            match taken {
+                Entity.Mob(m_held) => {
+                    var mob = m_held
+                    let sub_riders = mob.living.body.passengers.copy()
+                    let before = mob.living.shown.len()
+                    mob.game_time = self.game_time
+                    mob.hard = self.hard
+                    mob.difficulty = self.difficulty
+                    mob.level_random = self.level_random.take()
+                    mob.passed_fall(lf, f, blocks, codecs, fell, modifier, stalagmite, mut sounds)
+                    self.level_random = mob.level_random.take()
+                    var kept = List<Shown>()
+                    var kept_after = List<usize>()
+                    var sub_falls = List<(f64, f32, bool)>()
+                    for n in 0..mob.living.shown.len() {
+                        if n < before {
+                            kept.push(mob.living.shown[n].copy())
+                            kept_after.push(mob.living.shown_after[n])
+                        } else if let Shown.PassedFall((pf, pm, ps)) = mob.living.shown[n] {
+                            sub_falls.push((pf, pm, ps))
+                        } else {
+                            self.shown.push(mob.living.shown[n].copy())
+                            self.shown_by.push(rider)
+                            self.shown_after.push(mob.living.shown_after[n])
+                        }
+                    }
+                    mob.living.shown = kept
+                    mob.living.shown_after = kept_after
+                    self.all[ri] = some(Entity.Mob(mob))
+                    for (pf, pm, ps) in sub_falls {
+                        self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, pf, pm, ps, mut sounds)
+                    }
+                },
+                Entity.Stand(s_held) => {
+                    var stand = s_held
+                    let sub_riders = stand.living.body.passengers.copy()
+                    let before = stand.living.shown.len()
+                    _ = stand.living.passed_fall(lf, f, blocks, fell, modifier, stalagmite, mut sounds)
+                    var kept = List<Shown>()
+                    var kept_after = List<usize>()
+                    var sub_falls = List<(f64, f32, bool)>()
+                    for n in 0..stand.living.shown.len() {
+                        if n < before {
+                            kept.push(stand.living.shown[n].copy())
+                            kept_after.push(stand.living.shown_after[n])
+                        } else if let Shown.PassedFall((pf, pm, ps)) = stand.living.shown[n] {
+                            sub_falls.push((pf, pm, ps))
+                        } else {
+                            self.shown.push(stand.living.shown[n].copy())
+                            self.shown_by.push(rider)
+                            self.shown_after.push(stand.living.shown_after[n])
+                        }
+                    }
+                    stand.living.shown = kept
+                    stand.living.shown_after = kept_after
+                    self.all[ri] = some(Entity.Stand(stand))
+                    for (pf, pm, ps) in sub_falls {
+                        self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, pf, pm, ps, mut sounds)
+                    }
+                },
+                other => {
+                    let sub_riders = body_of(other).passengers.copy()
+                    self.all[ri] = some(other)
+                    self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, fell, modifier, stalagmite, mut sounds)
+                },
+            }
         }
     }
 
@@ -20329,4 +20725,18 @@ fn follower_meets(players: List<Follower>, id: i32, b: Aabb) -> bool {
         }
     }
     return false
+}
+
+// Slices `acted` and `after` over `[from, to)`, clamped to the lists' length (CAL-1463).
+fn slice_acted(acted: List<Acted>, after: List<usize>, from: usize, to: usize) -> (List<Acted>, List<usize>) {
+    var out = List<Acted>()
+    var out_after = List<usize>()
+    let end = if to < acted.len() { to } else { acted.len() }
+    var k = from
+    while k < end {
+        out.push(acted[k].copy())
+        out_after.push(after[k])
+        k += 1
+    }
+    return (out, out_after)
 }
