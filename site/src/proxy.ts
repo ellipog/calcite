@@ -27,19 +27,21 @@ function isAssetOrSystem(pathname: string): boolean {
 	) {
 		return true;
 	}
-	// Files with an extension (other than unknown routes handled by not-found)
 	return /\.(?:ico|png|jpg|jpeg|svg|webp|gif|woff2?|ttf|css|js|map|xml|txt|webmanifest)$/i.test(pathname);
 }
 
+/** Redirect using request.url as base so Next.js relativizes Location without leaking internal hosts. */
+function redirectPath(request: NextRequest, pathname: string, search: string, status: 307 | 308): NextResponse {
+	return NextResponse.redirect(new URL(pathname + search, request.url), status);
+}
+
 export function proxy(request: NextRequest) {
-	const { pathname } = request.nextUrl;
+	const { pathname, search } = request.nextUrl;
 	if (isAssetOrSystem(pathname)) return NextResponse.next();
 
 	// Canonical English lives at /, not /en.
 	if (pathname === '/en' || pathname.startsWith('/en/')) {
-		const url = request.nextUrl.clone();
-		url.pathname = pathname.slice(3) || '/';
-		return NextResponse.redirect(url, 308);
+		return redirectPath(request, pathname.slice(3) || '/', search, 308);
 	}
 
 	// Non-default locale routes (/zh, /ja, /es) pass straight through.
@@ -59,9 +61,8 @@ export function proxy(request: NextRequest) {
 	if (!isBot && isDocument) {
 		const target = isLocale(cookieVal) ? cookieVal : pickLocale(request.headers.get('accept-language'));
 		if (target !== DEFAULT_LOCALE) {
-			const url = request.nextUrl.clone();
-			url.pathname = pathname === '/' ? `/${target}` : `/${target}${pathname}`;
-			const res = NextResponse.redirect(url, 307);
+			const dest = pathname === '/' ? `/${target}` : `/${target}${pathname}`;
+			const res = redirectPath(request, dest, search, 307);
 			// Prevent Cloudflare/CDNs from caching a per-visitor language redirect on the canonical English URL.
 			res.headers.set('Cache-Control', 'private, no-store');
 			res.headers.set('Vary', 'Cookie, Accept-Language');
@@ -69,10 +70,8 @@ export function proxy(request: NextRequest) {
 		}
 	}
 
-	// Internally rewrite canonical English URLs to /en/... so static pages under app/[locale]/ serve them.
-	const rewriteUrl = request.nextUrl.clone();
-	rewriteUrl.pathname = pathname === '/' ? '/en' : `/en${pathname}`;
-	return NextResponse.rewrite(rewriteUrl);
+	// Internal rewrite to /en/... is handled by next.config.ts afterFiles.
+	return NextResponse.next();
 }
 
 export const config = {

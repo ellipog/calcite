@@ -39,6 +39,20 @@ export default function config(phase: string): NextConfig {
 		async redirects() {
 			return [{ source: '/roadmap', destination: '/', permanent: true }];
 		},
+		// Canonical English lives at / without a locale prefix; internally serve it from app/[locale]
+		// via afterFiles rewrites so host binding (-H 127.0.0.1 vs Host: calcitemc.com) never turns
+		// an internal rewrite into an external HTTP proxy hop.
+		async rewrites() {
+			return {
+				afterFiles: [
+					{ source: '/', destination: '/en' },
+					{
+						source: '/:path((?!en(?:/|$)|zh(?:/|$)|ja(?:/|$)|es(?:/|$)|api(?:/|$)|_next(?:/|$)|download/archive(?:/|$)|brand(?:/|$)|components(?:/|$)|opengraph-image(?:/|$)|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|favicon\\.ico$|icon\\.svg$|apple-icon\\.png$).*)',
+						destination: '/en/:path',
+					},
+				],
+			};
+		},
 		// site/ is its own project inside the calcite repo; don't look further up for a lockfile
 		turbopack: { root: __dirname },
 	};
