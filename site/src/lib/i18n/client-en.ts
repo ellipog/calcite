@@ -94,6 +94,7 @@ export interface ClientDict {
 	};
 	downloads: {
 		thisMachine: string;
+		minecraft: string;
 		system: string;
 		architecture: string;
 		appleSilicon: string;
@@ -350,6 +351,7 @@ export const CLIENT_EN: ClientDict = {
 	},
 	downloads: {
 		thisMachine: 'this machine',
+		minecraft: 'Minecraft',
 		system: 'System',
 		architecture: 'Architecture',
 		appleSilicon: 'Apple Silicon',

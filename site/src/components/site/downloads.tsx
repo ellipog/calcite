@@ -13,9 +13,12 @@ import { CodeBlock, useToast } from '@/components/ui/overlay';
 import { Panel } from '@/components/ui/text';
 import {
 	ARCH_OPTIONS,
+	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
 	OS_OPTIONS,
+	RELEASE_LINES,
+	releaseDownloadBase,
 	startCommand,
 	TARGET_LIST,
 	targetFor,
@@ -24,12 +27,13 @@ import {
 	type BuildTarget,
 	type Nightly,
 	type Os,
+	type ReleaseLine,
 	type TargetId,
 } from '@/lib/downloads';
 import { t as tpl, type ClientDict } from '@/lib/i18n/client-en';
-import { SITE } from '@/lib/site';
 
 const OS_LABELS = OS_OPTIONS.map((o) => o.label);
+const RELEASE_OPTIONS = RELEASE_LINES.map((r) => ({ value: r.tag, label: r.version }));
 
 function localizedRequirements(target: BuildTarget, n: Nightly | null, d: ClientDict['downloads']): string {
 	if (target.id === 'windows-x64') return d.reqWin64;
@@ -39,7 +43,15 @@ function localizedRequirements(target: BuildTarget, n: Nightly | null, d: Client
 	return glibc ? tpl(d.reqLinuxGlibc, { arch: target.archLabel, glibc }) : tpl(d.reqLinuxNoGlibc, { arch: target.archLabel });
 }
 
-export function Downloads({ nightly }: { nightly: Nightly | null }) {
+export function Downloads({
+	nightly,
+	release = DEFAULT_RELEASE_LINE,
+	onReleaseChange,
+}: {
+	nightly: Nightly | null;
+	release?: ReleaseLine;
+	onReleaseChange?: (tag: string) => void;
+}) {
 	const [selected, setSelected] = useState<TargetId>('windows-x64');
 	const [detected, setDetected] = useState<TargetId | null>(null);
 	const manual = useRef(false);
@@ -67,6 +79,7 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 	const target = TARGETS[selected];
 	const asset = nightly?.assets.find((a) => a.name === target.file) ?? null;
 	const missing = nightly !== null && asset === null;
+	const downloadBase = releaseDownloadBase(release.tag);
 
 	const pickOs = (label: string) => {
 		const nextOs = (OS_OPTIONS.find((o) => o.label === label)?.id ?? 'windows') as Os;
@@ -96,6 +109,7 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 				<div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-start">
 					<div className="grid content-start gap-5">
 						<div className="flex flex-wrap items-end gap-x-6 gap-y-4">
+							<Segmented label={d.minecraft} name="dl-mc" options={RELEASE_OPTIONS} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
 							<Segmented label={d.system} name="dl-os" options={OS_LABELS} value={target.osLabel} onChange={pickOs} className="max-w-full!" />
 							{target.os === 'macos' ? (
 								<div className="grid gap-1.5">
@@ -123,7 +137,7 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 									<p className="font-mono text-xs text-soft">{d.publishedNextNightly}</p>
 								</>
 							) : (
-								<a href={SITE.nightly + target.file} className={buttonClass()}>
+								<a href={downloadBase + target.file} className={buttonClass()}>
 									{tpl(d.downloadFor, { label: target.label })}
 									{asset && <span className="font-mono text-xs font-normal">{mb(asset.size)}</span>}
 								</a>
@@ -174,7 +188,7 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 									{t.file} <span className="text-xs">{d.nextNightlyTag}</span>
 								</span>
 							) : (
-								<a key="file" href={SITE.nightly + t.file} className="link font-mono text-sm">
+								<a key="file" href={downloadBase + t.file} className="link font-mono text-sm">
 									{t.file}
 								</a>
 							),

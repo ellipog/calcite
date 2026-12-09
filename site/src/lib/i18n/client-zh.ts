@@ -98,6 +98,7 @@ export const CLIENT_ZH: ClientDict = {
 	},
 	downloads: {
 		thisMachine: '当前设备',
+		minecraft: 'Minecraft',
 		system: '系统',
 		architecture: '架构',
 		appleSilicon: 'Apple Silicon',

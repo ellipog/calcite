@@ -98,6 +98,7 @@ export const CLIENT_ES: ClientDict = {
 	},
 	downloads: {
 		thisMachine: 'este equipo',
+		minecraft: 'Minecraft',
 		system: 'Sistema',
 		architecture: 'Arquitectura',
 		appleSilicon: 'Apple Silicon',

@@ -98,6 +98,7 @@ export const CLIENT_JA: ClientDict = {
 	},
 	downloads: {
 		thisMachine: 'この端末',
+		minecraft: 'Minecraft',
 		system: 'OS',
 		architecture: 'アーキテクチャ',
 		appleSilicon: 'Apple Silicon',

@@ -18,14 +18,17 @@ import { Tabs } from '@/components/ui/tabs';
 import { cn } from '@/lib/cn';
 import {
 	ARCH_OPTIONS,
+	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
 	OS_OPTIONS,
+	RELEASE_LINES,
 	startCommand,
 	targetFor,
 	TARGETS,
 	type Arch,
 	type Os,
+	type ReleaseLine,
 	type TargetId,
 } from '@/lib/downloads';
 import { t as tpl } from '@/lib/i18n/client-en';
@@ -58,6 +61,7 @@ import { IconPicker, ServerRow, toIcon, type Fit } from './parts';
 import { Players } from './players';
 
 const OS_LABELS = OS_OPTIONS.map((o) => o.label);
+const RELEASE_OPTIONS = RELEASE_LINES.map((r) => ({ value: r.tag, label: r.version }));
 
 interface Job {
 	label: string;
@@ -95,7 +99,19 @@ function Group({ title, children, className }: { title: string; children: React.
 	);
 }
 
-export function Setup({ defaults, sizes, available }: { defaults: string; sizes: Partial<Record<TargetId, number>>; available?: TargetId[] }) {
+export function Setup({
+	defaults,
+	sizes,
+	available,
+	release = DEFAULT_RELEASE_LINE,
+	onReleaseChange,
+}: {
+	defaults: string;
+	sizes: Partial<Record<TargetId, number>>;
+	available?: TargetId[];
+	release?: ReleaseLine;
+	onReleaseChange?: (tag: string) => void;
+}) {
 	const [s, setS] = useState<SetupT>(DEFAULTS);
 	const set = useCallback((f: (s: SetupT) => SetupT) => setS(f), []);
 	const put = <K extends keyof SetupT>(k: K, v: SetupT[K]) => setS((x) => ({ ...x, [k]: v }));
@@ -104,7 +120,7 @@ export function Setup({ defaults, sizes, available }: { defaults: string; sizes:
 	const [job, setJob] = useState<Job | null>(null);
 	const [target, setTarget] = useState<TargetId>('windows-x64');
 	const manualTarget = useRef(false);
-	const fetched = useRef<Partial<Record<TargetId, Uint8Array>>>({});
+	const fetched = useRef<Record<string, Uint8Array>>({});
 	const motdAt = useRef(0);
 	const toast = useToast();
 	const { dict } = useLocale();
@@ -177,12 +193,13 @@ export function Setup({ defaults, sizes, available }: { defaults: string; sizes:
 
 	const build = async (which: TargetId) => {
 		const t = TARGETS[which];
-		const name = `${folder}-${which}.${t.ext}`;
+		const cacheKey = `${release.tag}/${which}`;
+		const name = `${folder}-${release.version}-${which}.${t.ext}`;
 		try {
-			let src = fetched.current[which];
+			let src = fetched.current[cacheKey];
 			if (!src) {
 				setJob({ label: sd.job.fetching, value: 0 });
-				const r = await fetch(`/download/archive/${t.file}`);
+				const r = await fetch(`/download/archive/${release.tag}/${t.file}`);
 				if (!r.ok || !r.body) throw new Error(tpl(sd.job.fetchError, { status: r.status }));
 				const total = Number(r.headers.get('content-length')) || sizes[which] || 0;
 				const reader = r.body.getReader();
@@ -204,7 +221,7 @@ export function Setup({ defaults, sizes, available }: { defaults: string; sizes:
 					src.set(p, at);
 					at += p.length;
 				}
-				fetched.current[which] = src;
+				fetched.current[cacheKey] = src;
 			}
 			setJob({ label: tpl(add.length === 1 ? sd.job.addingOne : sd.job.addingMany, { n: add.length }) });
 			const blob = t.ext === 'zip' ? rezip(src, folder, add) : await retar(src, folder, add);
@@ -255,6 +272,7 @@ export function Setup({ defaults, sizes, available }: { defaults: string; sizes:
 	const downloads = (scope: 'main' | 'side') => (
 		<div className="grid justify-items-start gap-4">
 			<div className="flex flex-wrap items-end gap-x-5 gap-y-3">
+				<Segmented label={dl.minecraft} name={`setup-mc-${scope}`} options={RELEASE_OPTIONS} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
 				<Segmented label={dl.system} name={`setup-os-${scope}`} options={OS_LABELS} value={current.osLabel} onChange={pickOs} className="max-w-full!" />
 				{current.os === 'macos' ? (
 					<div className="grid gap-1.5">
@@ -505,7 +523,7 @@ export function Setup({ defaults, sizes, available }: { defaults: string; sizes:
 						</div>
 						<Disclosure summary={sd.preview.howToStart}>
 							<div className="grid gap-3 pb-1">
-								<CodeBlock code={startCommand(current, `${folder}-${target}.${current.ext}`, folder)} lang={current.lang} comment={null} />
+								<CodeBlock code={startCommand(current, `${folder}-${release.version}-${target}.${current.ext}`, folder)} lang={current.lang} comment={null} />
 							</div>
 						</Disclosure>
 					</div>

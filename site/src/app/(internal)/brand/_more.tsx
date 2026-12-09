@@ -443,7 +443,7 @@ export function InUse() {
 						<pre className="m-0 overflow-x-auto px-5 py-[18px] font-mono text-[13px] leading-[1.65] whitespace-pre">
 							{'   '}
 							<b className="bg-ink px-1.5 py-px font-medium text-paper">calcite</b>
-							{'   Minecraft 26.3 · ready in 4.8 ms\n\n  ›  Address    localhost:25565\n  ›  Accounts   checked with Mojang\n  ›  World      flat, 32 chunks in view, 10 simulated\n  ›  Players    up to 20'}
+							{'   Minecraft 26.4 · ready in 4.8 ms\n\n  ›  Address    localhost:25565\n  ›  Accounts   checked with Mojang\n  ›  World      flat, 32 chunks in view, 10 simulated\n  ›  Players    up to 20'}
 						</pre>
 					</div>
 					<Cap>The server&apos;s ready card, as src/README.md shows it. The badge is the ink on paper, reversed.</Cap>

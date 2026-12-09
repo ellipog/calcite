@@ -1,10 +1,35 @@
-// The nightly builds' five targets, their archive metadata, requirements, start commands and
-// browser platform detection. Shared between the download page, its archive proxy route, and the
-// interactive setup builder.
+// The nightly builds' release lines, five targets, archive metadata, requirements, start commands
+// and browser platform detection. Shared between the download page, its archive proxy routes, and
+// the interactive setup builder.
+
+import { SITE } from '@/lib/site';
 
 export type Os = 'windows' | 'linux' | 'macos';
 export type Arch = 'x64' | 'arm64';
 export type TargetId = 'windows-x64' | 'windows-arm64' | 'linux-x64' | 'linux-arm64' | 'macos-arm64';
+
+export interface ReleaseLine {
+	version: string;
+	tag: string;
+	latest?: boolean;
+}
+
+export const RELEASE_LINES: readonly ReleaseLine[] = [
+	{ version: '26.4', tag: 'nightly', latest: true },
+	{ version: '26.3', tag: 'nightly-26.3' },
+] as const;
+
+export const DEFAULT_RELEASE_LINE: ReleaseLine = RELEASE_LINES.find((r) => r.latest) ?? RELEASE_LINES[0];
+
+export const ALLOWED_RELEASE_TAGS: ReadonlySet<string> = new Set(RELEASE_LINES.map((r) => r.tag));
+
+export function releaseDownloadBase(tag: string): string {
+	return `${SITE.github}/releases/download/${tag}/`;
+}
+
+export function releasePageUrl(tag: string): string {
+	return `${SITE.github}/releases/tag/${tag}`;
+}
 
 export interface NightlyAsset {
 	name: string;
@@ -13,6 +38,8 @@ export interface NightlyAsset {
 }
 
 export interface Nightly {
+	minecraft?: string;
+	branch?: string;
 	commit: string;
 	committed: string;
 	calx: string;

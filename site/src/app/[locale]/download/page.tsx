@@ -1,13 +1,11 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { Downloads } from '@/components/site/downloads';
+import { DownloadSections } from '@/components/site/download-sections';
 import { Band, PageHead, SectionHead } from '@/components/site/parts';
-import { Setup } from '@/components/site/setup/setup';
 import { Callout } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
-import { TARGET_LIST, type Nightly, type TargetId } from '@/lib/downloads';
-import { t } from '@/lib/i18n/client-en';
+import { RELEASE_LINES, releaseDownloadBase, type Nightly } from '@/lib/downloads';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
@@ -23,9 +21,9 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	return meta({ title: p.title, description: p.description, path: '/download', locale });
 }
 
-async function nightly(): Promise<Nightly | null> {
+async function fetchNightly(tag: string): Promise<Nightly | null> {
 	try {
-		const r = await fetch(`${SITE.nightly}nightly.json`, { next: { revalidate: 3600 }, signal: AbortSignal.timeout(5000) });
+		const r = await fetch(`${releaseDownloadBase(tag)}nightly.json`, { next: { revalidate: 3600 }, signal: AbortSignal.timeout(5000) });
 		if (!r.ok) return null;
 		return (await r.json()) as Nightly;
 	} catch {
@@ -41,15 +39,11 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 	const lp = (p: string) => localePath(locale, p);
 	const day = (iso: string) => new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 
-	const n = await nightly();
-	const sizes: Partial<Record<TargetId, number>> = {};
-	const available: TargetId[] | undefined = n ? [] : undefined;
-	for (const target of TARGET_LIST) {
-		const a = n?.assets.find((x) => x.name === target.file);
-		if (a) {
-			sizes[target.id] = a.size;
-			available?.push(target.id);
-		}
+	const entries = await Promise.all(RELEASE_LINES.map(async (line) => [line.tag, await fetchNightly(line.tag)] as const));
+	const releases: Record<string, Nightly | null> = Object.fromEntries(entries);
+	const committedDates: Record<string, string> = {};
+	for (const [tag, n] of entries) {
+		if (n) committedDates[tag] = day(n.committed);
 	}
 	return (
 		<>
@@ -77,38 +71,22 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 				</div>
 			</PageHead>
 
-			<section className="wrap mt-8">
-				<Downloads nightly={n} />
-				<p className="mt-6 max-w-[72ch] text-[15px] leading-normal">
-					{n ? (
-						<>
-							{dl.builtFrom}
-							<a href={`${SITE.github}/commit/${n.commit}`} className="link font-mono text-sm">
-								{n.commit.slice(0, 7)}
-							</a>
-							{t(dl.committedOn, { date: day(n.committed) })}
-							<a href={`https://github.com/ellipog/calx/commit/${n.calx}`} className="link font-mono text-sm">
-								{n.calx.slice(0, 7)}
-							</a>
-							{dl.withCalxAt}
-						</>
-					) : null}
-					{dl.notesBefore}
-					<a href={SITE.nightlyRelease} className="link">
-						{dl.notesLink}
-					</a>
-					{dl.notesMid}
-					<a href="#setup" className="link">
-						{dl.notesSetupLink}
-					</a>
-					{dl.notesAfter}
-				</p>
-			</section>
-
-			<Band id="setup">
-				<SectionHead split title={dl.setupTitle} lead={<p>{dl.setupLead}</p>} />
-				<Setup defaults={DATA.calciteProperties} sizes={sizes} available={available} />
-			</Band>
+			<DownloadSections
+				releases={releases}
+				committedDates={committedDates}
+				defaults={DATA.calciteProperties}
+				metaText={{
+					builtFrom: dl.builtFrom,
+					committedOn: dl.committedOn,
+					withCalxAt: dl.withCalxAt,
+					notesBefore: dl.notesBefore,
+					notesLink: dl.notesLink,
+					notesMid: dl.notesMid,
+					notesSetupLink: dl.notesSetupLink,
+					notesAfter: dl.notesAfter,
+				}}
+				setupHead={<SectionHead split title={dl.setupTitle} lead={<p>{dl.setupLead}</p>} />}
+			/>
 
 			<Band>
 				<SectionHead split title={dl.firstStartTitle} lead={<p>{dl.firstStartLead}</p>} />
