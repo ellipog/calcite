@@ -756,6 +756,9 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 if aquifer.enabled and by > aquifer.skip_above {
                     aquifer.schedule = false
                     state = s.global(by).at(by)
+                } else if aquifer.enabled and wx == aquifer.safe_x and wz == aquifer.safe_z and by <= aquifer.safe_y_hi and by >= aquifer.safe_y_lo {
+                    aquifer.schedule = false
+                    state = if by < aquifer.safe_level { aquifer.safe_fluid } else { AIR_STATE }
                 } else {
                     state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
                     if state == SOLID {
@@ -949,12 +952,21 @@ pub struct Aquifer {
     near_x: [i32; 12]
     near_y: [i32; 16]
     near_z: [i32; 12]
+    near_min_y: i32
     // Horizontal squared distance `dx*dx + dz*dz` to the 12 near cells, hoisted across the up to
     // 12 vertical blocks of a column sharing `(x, ya, z)`. Padded to 16 for clean 2x AVX2 loops.
     xz_x: i32
     xz_ya: i32
     xz_z: i32
     near_xz2: [i32; 16]
+    // Exact linear vertical-span dominance cache for descending column queries (`y'^2` cancels
+    // in `d_k(y') - d_best(y')`): skips `floor_div12`, band lookups, and 12-cell distance math.
+    safe_x: i32
+    safe_z: i32
+    safe_y_lo: i32
+    safe_y_hi: i32
+    safe_level: i32
+    safe_fluid: u32
     // Chunk-wide per-(xa, ya, za) band uniformity cache:
     // band_state: 0 = unchecked, 1 = non-uniform, 2 = uniform across all 12 near cells.
     pure_samplers: bool
@@ -989,10 +1001,17 @@ impl Aquifer {
             near_x: [0; 12],
             near_y: [0; 16],
             near_z: [0; 12],
+            near_min_y: i32.MAX,
             xz_x: i32.MIN,
             xz_ya: i32.MIN,
             xz_z: i32.MIN,
             near_xz2: [0; 16],
+            safe_x: i32.MIN,
+            safe_z: i32.MIN,
+            safe_y_lo: 1,
+            safe_y_hi: 0,
+            safe_level: i32.MIN,
+            safe_fluid: AIR_STATE,
             pure_samplers: false,
             band_state: [],
             band_hits: [],
@@ -1161,12 +1180,17 @@ impl Aquifer {
             self.schedule = false
             return SOLID
         }
+        if x == self.safe_x and z == self.safe_z and y <= self.safe_y_hi and y >= self.safe_y_lo {
+            self.schedule = false
+            return if y < self.safe_level { self.safe_fluid } else { AIR_STATE }
+        }
         if y > self.skip_above {
             self.schedule = false
             return s.global(y).at(y)
         }
         let lava_below = (-54).min(s.sea_level)
-        if y < lava_below or (s.fluid_lava and y < s.sea_level) {
+        let lava_guard = if s.fluid_lava { lava_below.max(s.sea_level) } else { lava_below }
+        if y < lava_guard {
             self.schedule = false
             return s.lava
         }
@@ -1178,6 +1202,7 @@ impl Aquifer {
             y1.floor_div(12)
         }
         let za = (z + -5) >> 4
+        let y_band_lo = (ya * 12 - 1).max(lava_guard)
         if self.band_in_bounds(xa, ya, za) {
             let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
             let bs = unsafe { self.band_state.as_ptr().add(bidx).read() }
@@ -1185,12 +1210,31 @@ impl Aquifer {
                 let bl = unsafe { self.band_level.as_ptr().add(bidx).read() }
                 let bf = unsafe { self.band_fluid.as_ptr().add(bidx).read() }
                 let fluid = if y < bl { bf } else { AIR_STATE }
-                if not (s.is_water(fluid) and (y - 1 < lava_below or (s.fluid_lava and y - 1 < s.sea_level))) {
+                if not (s.is_water(fluid) and y - 1 < lava_guard) {
+                    let y_safe = if s.is_water(bf) { y_band_lo.max(lava_guard + 1) } else { y_band_lo }
+                    if y_safe < y {
+                        self.safe_x = x
+                        self.safe_z = z
+                        self.safe_y_lo = y_safe
+                        self.safe_y_hi = y
+                        self.safe_level = bl
+                        self.safe_fluid = bf
+                    }
                     self.schedule = false
                     return fluid
                 }
             } else if bs == 1u8 {
-                if y >= unsafe { self.band_level.as_ptr().add(bidx).read() } + 5 {
+                let bl = unsafe { self.band_level.as_ptr().add(bidx).read() }
+                if y >= bl + 5 {
+                    let y_safe = y_band_lo.max(bl + 5)
+                    if y_safe < y {
+                        self.safe_x = x
+                        self.safe_z = z
+                        self.safe_y_lo = y_safe
+                        self.safe_y_hi = y
+                        self.safe_level = i32.MIN
+                        self.safe_fluid = AIR_STATE
+                    }
                     self.schedule = false
                     return AIR_STATE
                 }
@@ -1200,13 +1244,34 @@ impl Aquifer {
                 if hits == 2u8 {
                     if let st = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
                         let fluid = st.at(y)
-                        if not (s.is_water(fluid) and (y - 1 < lava_below or (s.fluid_lava and y - 1 < s.sea_level))) {
+                        if not (s.is_water(fluid) and y - 1 < lava_guard) {
+                            let y_safe = if s.is_water(st.state) { y_band_lo.max(lava_guard + 1) } else { y_band_lo }
+                            if y_safe < y {
+                                self.safe_x = x
+                                self.safe_z = z
+                                self.safe_y_lo = y_safe
+                                self.safe_y_hi = y
+                                self.safe_level = st.level
+                                self.safe_fluid = st.state
+                            }
                             self.schedule = false
                             return fluid
                         }
-                    } else if unsafe { self.band_state.as_ptr().add(bidx).read() } == 1u8 and y >= unsafe { self.band_level.as_ptr().add(bidx).read() } + 5 {
-                        self.schedule = false
-                        return AIR_STATE
+                    } else if unsafe { self.band_state.as_ptr().add(bidx).read() } == 1u8 {
+                        let bl = unsafe { self.band_level.as_ptr().add(bidx).read() }
+                        if y >= bl + 5 {
+                            let y_safe = y_band_lo.max(bl + 5)
+                            if y_safe < y {
+                                self.safe_x = x
+                                self.safe_z = z
+                                self.safe_y_lo = y_safe
+                                self.safe_y_hi = y
+                                self.safe_level = i32.MIN
+                                self.safe_fluid = AIR_STATE
+                            }
+                            self.schedule = false
+                            return AIR_STATE
+                        }
                     }
                 }
             }
@@ -1266,7 +1331,8 @@ impl Aquifer {
         let k2 = s01.min(s23).min(s45.min(s67)).min(s89.min(sAB))
         let d1 = k1 >> 4
         let d2 = k2 >> 4
-        let c1 = self.near_index[usize.wrap((15 - (k1 & 15)).min(11))]
+        let i1 = usize.wrap((15 - (k1 & 15)).min(11))
+        let c1 = self.near_index[i1]
         var raw1 = unsafe { self.cell_status.as_ptr().add(c1).read() }
         if raw1 == 0u64 {
             raw1 = try self.learn(p, mut ctx, s, c1)
@@ -1275,6 +1341,17 @@ impl Aquifer {
         let fluid = if y < st1.level { st1.state } else { AIR_STATE }
         let diff12 = d2 - d1
         if diff12 >= 45 {
+            // Exact linear vertical dominance: `d_k(y-s) - d_i1(y-s) = (d_k(y)-d_i1(y)) + 2*s*(near_y[k]-near_y[i1])`.
+            let drop = 2 * (self.near_y[i1] - self.near_min_y)
+            let y_safe = if drop <= 0 { y_band_lo } else { (y - (diff12 - 45) / drop).max(y_band_lo) }
+            if y_safe < y {
+                self.safe_x = x
+                self.safe_z = z
+                self.safe_y_lo = y_safe
+                self.safe_y_hi = y
+                self.safe_level = st1.level
+                self.safe_fluid = st1.state
+            }
             self.schedule = false
             return fluid
         }
@@ -1460,6 +1537,7 @@ impl Aquifer {
     // needed, as `computeSubstance` goes over them: `x` outermost, then `y` from below, then `z`.
     fn find_near(mut self, xa: i32, ya: i32, za: i32) ! Thrown {
         var k: usize = 0
+        var min_ny = i32.MAX
         for x1 in 0..2 {
             for y1 in -1..2 {
                 for z1 in 0..2 {
@@ -1476,14 +1554,19 @@ impl Aquifer {
                         location = block_pack((gx << 4) + ox, gy * 12 + oy, (gz << 4) + oz)
                         self.locations[index] = location
                     }
+                    let ny = block_y(location)
+                    if ny < min_ny {
+                        min_ny = ny
+                    }
                     self.near_index[k] = index
                     self.near_x[k] = block_x(location)
-                    self.near_y[k] = block_y(location)
+                    self.near_y[k] = ny
                     self.near_z[k] = block_z(location)
                     k += 1
                 }
             }
         }
+        self.near_min_y = min_ny
         self.near_xa = xa
         self.near_ya = ya
         self.near_za = za
