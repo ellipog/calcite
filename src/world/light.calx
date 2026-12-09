@@ -2144,13 +2144,19 @@ impl Engine {
         }
         self.spreading_now = true
         var count = 0
+        let sky = self.sky
+        let noting = self.storage.noting
+        let run_cnt = self.storage.run_count
+        unsafe {
+        let edge_p = self.edge_bits.as_ptr()
+        let around_p = self.storage.around.as_ptr()
         while let e = self.spreading.pop_first() {
             count += 1
             let slot = usize.wrap(e >> 24)
             let index = i32.wrap(e >> 12) & 4095
             let level = i32.wrap(e) & 15
             let ways = i32.wrap(e >> 4) & 63
-            let edges = unsafe { i32(self.edge_bits.as_ptr().add(usize.wrap(index)).read()) }
+            let edges = i32(edge_p.add(usize.wrap(index)).read())
             if e & FROM_EMISSION != 0 {
                 // Light a block gives is set first, where the block has less.
                 let had = self.storage.layers[slot].get(index)
@@ -2161,135 +2167,170 @@ impl Engine {
                     continue
                 }
             }
-            unsafe {
-                // The block's light, then which of its neighbours in its section are darker than
-                // `level - 1`, read from the layer at once; a layer with no bytes has its fill
-                // all through, so none of them is.
-                let lp = self.storage.layers[slot].data.as_mut_ptr()
-                var inside = 0
-                if lp.is_null() {
-                    if self.storage.layers[slot].fill != level {
-                        continue
-                    }
-                } else {
-                    let shift = (index & 1) << 2
-                    if (i32(lp.add(usize.wrap(index >> 1)).read()) >> shift) & 15 != level {
-                        continue
-                    }
-                    let w = ways & ~edges
-                    if w != 0 {
-                        let reach = level - 1
-                        let down = (index - 256) & 4095
-                        let up = (index + 256) & 4095
-                        let north = (index - 16) & 4095
-                        let south = (index + 16) & 4095
-                        let west = (index - 1) & 4095
-                        let east = (index + 1) & 4095
-                        if (i32(lp.add(usize.wrap(down >> 1)).read()) >> shift) & 15 < reach {
-                            inside |= 1
-                        }
-                        if (i32(lp.add(usize.wrap(up >> 1)).read()) >> shift) & 15 < reach {
-                            inside |= 2
-                        }
-                        if (i32(lp.add(usize.wrap(north >> 1)).read()) >> shift) & 15 < reach {
-                            inside |= 4
-                        }
-                        if (i32(lp.add(usize.wrap(south >> 1)).read()) >> shift) & 15 < reach {
-                            inside |= 8
-                        }
-                        if (i32(lp.add(usize.wrap(west >> 1)).read()) >> (4 - shift)) & 15 < reach {
-                            inside |= 16
-                        }
-                        if (i32(lp.add(usize.wrap(east >> 1)).read()) >> (4 - shift)) & 15 < reach {
-                            inside |= 32
-                        }
-                        inside &= w
-                    }
-                }
-                var todo = inside | (ways & edges)
-                if todo == 0 {
+            // The block's light, then which of its neighbours in its section are darker than
+            // `level - 1`, read from the layer at once; a layer with no bytes has its fill
+            // all through, so none of them is.
+            let lp = self.storage.layers[slot].data.as_mut_ptr()
+            var inside = 0
+            if lp.is_null() {
+                if self.storage.layers[slot].fill != level {
                     continue
                 }
-                let empty_below = if self.sky and index < 256 { self.count_empty_sections_below_if_at_border(node_at(self.storage.section_at[slot], index)) } else { 0 }
-                let from_empty = e & FROM_EMPTY_SHAPE != 0
-                var from_byte = if from_empty { BYTE_EMPTY } else { BYTE_UNREAD }
-                // The light properties of the block's section, read once for its neighbours there:
-                // `one`, the byte every block has, or else from `bytes[at]`.
-                var one = 0
-                var at: usize = 0
-                if inside != 0 {
-                    if self.bytes_at[slot] != self.reads {
-                        self.read_bytes(states, chunks, slot)
-                    }
-                    let of = self.bytes_of[slot]
-                    if of >= ONE_BYTE {
-                        one = i32.wrap(of - ONE_BYTE)
-                    } else {
-                        one = -1
-                        at = usize(of)
-                    }
+            } else {
+                let ib = usize.wrap(index >> 1)
+                let shift = (index & 1) << 2
+                let cur_byte = i32(lp.add(ib).read())
+                if (cur_byte >> shift) & 15 != level {
+                    continue
                 }
-                let bp = self.bytes[at].as_ptr()
-                while todo != 0 {
-                    let direction = todo.trailing_zeros()
-                    todo &= todo - 1
-                    if (inside >> direction) & 1 == 0 {
-                        // The neighbour is in the next section, which may keep no light; light
-                        // goes on only if it's darker than `level - 1`.
-                        if self.next_at[slot] != self.reads {
-                            self.find_next_slots(slot)
+                let w = ways & ~edges
+                if w != 0 {
+                    let reach = level - 1
+                    // `w = ways & ~edges` guarantees every active in-section neighbour stays
+                    // strictly within `0..4095`, so byte offsets need no `& 4095` wrapping.
+                    if (w & 1) != 0 and (i32(lp.add(ib - 128usize).read()) >> shift) & 15 < reach {
+                        inside |= 1
+                    }
+                    if (w & 2) != 0 and (i32(lp.add(ib + 128usize).read()) >> shift) & 15 < reach {
+                        inside |= 2
+                    }
+                    if (w & 4) != 0 and (i32(lp.add(ib - 8usize).read()) >> shift) & 15 < reach {
+                        inside |= 4
+                    }
+                    if (w & 8) != 0 and (i32(lp.add(ib + 8usize).read()) >> shift) & 15 < reach {
+                        inside |= 8
+                    }
+                    if (w & 16) != 0 {
+                        let wb = if shift != 0 { cur_byte } else { i32(lp.add(ib - 1usize).read()) }
+                        if (wb >> (4 - shift)) & 15 < reach {
+                            inside |= 16
                         }
-                        let found = self.next_slots[slot * 6 + usize.wrap(direction)]
-                        if found == NO_SLOT {
-                            continue
+                    }
+                    if (w & 32) != 0 {
+                        let eb = if shift == 0 { cur_byte } else { i32(lp.add(ib + 1usize).read()) }
+                        if (eb >> (4 - shift)) & 15 < reach {
+                            inside |= 32
                         }
-                        let to_slot = usize(found)
-                        let to_index = step_in(index, direction)
-                        let to_level = self.storage.layers[to_slot].get(to_index)
-                        if level - 1 <= to_level {
-                            continue
-                        }
-                        from_byte = self.spread_across(states, chunks, slot, index, level, from_empty, from_byte, direction, to_slot, to_index, to_level, empty_below)
-                        continue
-                    }
-                    // As `spread_to`, for a neighbour `spread_mask` would find darker.
-                    let to_index = step_inside(index, direction)
-                    let to_byte = if one >= 0 { one } else { i32(bp.add(usize.wrap(to_index)).read()) }
-                    if from_byte == BYTE_UNREAD {
-                        from_byte = if one >= 0 { one } else { i32(bp.add(usize.wrap(index)).read()) }
-                    }
-                    let dampening = to_byte & 15
-                    let new_level = level - dampening.max(1)
-                    let to_at = lp.add(usize.wrap(to_index >> 1))
-                    let to_shift = (to_index & 1) << 2
-                    if dampening > 1 and new_level <= (i32(to_at.read()) >> to_shift) & 15 {
-                        continue
-                    }
-                    // Two empty shapes never occlude; otherwise their states' faces say.
-                    if from_byte & to_byte & BYTE_EMPTY == 0 and self.occludes_inside(states, chunks, slot, index, to_index, direction, from_empty) {
-                        continue
-                    }
-                    if self.storage.touched[slot] != self.storage.run_count {
-                        let section = self.storage.section_at[slot]
-                        self.storage.touch(section)
-                        self.storage.touched[slot] = self.storage.run_count
-                    }
-                    to_at.write(u8.wrap((i32(to_at.read()) & ~(15 << to_shift)) | (new_level << to_shift)))
-                    // As `set_in`, the sections about the block are marked, `setStoredLevel`'s
-                    // `aroundAndAtBlockPos`, those beside its section too where it's on its border
-                    // (CAL-252).
-                    if self.storage.noting {
-                        self.storage.marks[slot] |= self.storage.around[usize.wrap(to_index)]
-                    }
-                    if new_level > 1 {
-                        self.spreading.push_last(spread_entry(slot, to_index, increase_skip_one(new_level, to_byte & BYTE_EMPTY != 0, direction ^ 1)))
-                    }
-                    if empty_below != 0 {
-                        let to = node_at(self.storage.section_at[slot], to_index)
-                        self.propagate_from_empty_sections(to, direction, new_level, true, empty_below)
                     }
                 }
             }
+            var todo = inside | (ways & edges)
+            if todo == 0 {
+                continue
+            }
+            let empty_below = if sky and index < 256 { self.count_empty_sections_below_if_at_border(node_at(self.storage.section_at[slot], index)) } else { 0 }
+            let from_empty = e & FROM_EMPTY_SHAPE != 0
+            var from_byte = if from_empty { BYTE_EMPTY } else { BYTE_UNREAD }
+            // The light properties of the block's section, read once for its neighbours there:
+            // `one`, the byte every block has, or else from `bytes[at]`.
+            var one = 0
+            var at: usize = 0
+            if inside != 0 {
+                if self.bytes_at.as_ptr().add(slot).read() != self.reads {
+                    self.read_bytes(states, chunks, slot)
+                }
+                let of = self.bytes_of.as_ptr().add(slot).read()
+                if of >= ONE_BYTE {
+                    one = i32.wrap(of - ONE_BYTE)
+                } else {
+                    one = -1
+                    at = usize(of)
+                }
+            }
+            let bp = self.bytes[at].as_ptr()
+            var slot_touched = self.storage.touched.as_ptr().add(slot).read() == run_cnt
+            // Fast path for uniform empty-air sections (e.g. open sky / caves): every block
+            // in `slot` has `dampening == 0` and `BYTE_EMPTY`, so no occlusion or dampening
+            // re-check can reject an in-section neighbour.
+            if one == BYTE_EMPTY and inside != 0 and empty_below == 0 and (ways & edges) == 0 {
+                if not slot_touched {
+                    let section = self.storage.section_at[slot]
+                    self.storage.touch(section)
+                    self.storage.touched.as_mut_ptr().add(slot).write(run_cnt)
+                }
+                let nl = level - 1
+                var m_acc = if noting { self.storage.marks.as_ptr().add(slot).read() } else { 0u32 }
+                while todo != 0 {
+                    let direction = todo.trailing_zeros()
+                    todo &= todo - 1
+                    let to_index = step_inside(index, direction)
+                    let to_at = lp.add(usize.wrap(to_index >> 1))
+                    let to_shift = (to_index & 1) << 2
+                    to_at.write(u8.wrap((i32(to_at.read()) & ~(15 << to_shift)) | (nl << to_shift)))
+                    if noting {
+                        m_acc |= around_p.add(usize.wrap(to_index)).read()
+                    }
+                    if nl > 1 {
+                        self.spreading.push_last(spread_entry(slot, to_index, increase_skip_one(nl, true, direction ^ 1)))
+                    }
+                }
+                if noting {
+                    self.storage.marks.as_mut_ptr().add(slot).write(m_acc)
+                }
+                continue
+            }
+            while todo != 0 {
+                let direction = todo.trailing_zeros()
+                todo &= todo - 1
+                if (inside >> direction) & 1 == 0 {
+                    // The neighbour is in the next section, which may keep no light; light
+                    // goes on only if it's darker than `level - 1`.
+                    if self.next_at.as_ptr().add(slot).read() != self.reads {
+                        self.find_next_slots(slot)
+                    }
+                    let found = self.next_slots.as_ptr().add(slot * 6 + usize.wrap(direction)).read()
+                    if found == NO_SLOT {
+                        continue
+                    }
+                    let to_slot = usize(found)
+                    let to_index = step_in(index, direction)
+                    let to_level = self.storage.layers[to_slot].get(to_index)
+                    if level - 1 <= to_level {
+                        continue
+                    }
+                    from_byte = self.spread_across(states, chunks, slot, index, level, from_empty, from_byte, direction, to_slot, to_index, to_level, empty_below)
+                    continue
+                }
+                // As `spread_to`, for a neighbour `spread_mask` would find darker.
+                let to_index = step_inside(index, direction)
+                let to_byte = if one >= 0 { one } else { i32(bp.add(usize.wrap(to_index)).read()) }
+                if from_byte == BYTE_UNREAD {
+                    from_byte = if one >= 0 { one } else { i32(bp.add(usize.wrap(index)).read()) }
+                }
+                let dampening = to_byte & 15
+                let new_level = level - dampening.max(1)
+                let to_at = lp.add(usize.wrap(to_index >> 1))
+                let to_shift = (to_index & 1) << 2
+                if dampening > 1 and new_level <= (i32(to_at.read()) >> to_shift) & 15 {
+                    continue
+                }
+                // Two empty shapes never occlude; otherwise their states' faces say.
+                if from_byte & to_byte & BYTE_EMPTY == 0 and self.occludes_inside(states, chunks, slot, index, to_index, direction, from_empty) {
+                    continue
+                }
+                if not slot_touched {
+                    let section = self.storage.section_at[slot]
+                    self.storage.touch(section)
+                    self.storage.touched.as_mut_ptr().add(slot).write(run_cnt)
+                    slot_touched = true
+                }
+                to_at.write(u8.wrap((i32(to_at.read()) & ~(15 << to_shift)) | (new_level << to_shift)))
+                // As `set_in`, the sections about the block are marked, `setStoredLevel`'s
+                // `aroundAndAtBlockPos`, those beside its section too where it's on its border
+                // (CAL-252).
+                if noting {
+                    let mp = self.storage.marks.as_mut_ptr().add(slot)
+                    mp.write(mp.read() | around_p.add(usize.wrap(to_index)).read())
+                }
+                if new_level > 1 {
+                    self.spreading.push_last(spread_entry(slot, to_index, increase_skip_one(new_level, to_byte & BYTE_EMPTY != 0, direction ^ 1)))
+                }
+                if empty_below != 0 {
+                    let to = node_at(self.storage.section_at[slot], to_index)
+                    self.propagate_from_empty_sections(to, direction, new_level, true, empty_below)
+                }
+            }
+        }
         }
         self.spreading_now = false
         return count

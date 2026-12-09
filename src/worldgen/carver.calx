@@ -5,7 +5,7 @@
 module worldgen.carver
 
 import json.tree.{Json, as_string, get}
-import math.mth.{SinTable, floor}
+import math.mth.{SinTable}
 import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
@@ -26,6 +26,10 @@ import worldgen.terrain.{Aquifer, Filled, Shape, SurfaceLevels, UPGRADE_HEIGHT, 
 
 /// How far a carver's tunnels reach: `getRange() * 2 - 1` chunks, 112 blocks.
 const MAX_DISTANCE: i32 = 112
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
 /// How many chunks around the chunk the carvers start in: `range`.
 const RANGE: i32 = 8
 /// The blocks under the top of the generated world no carver reaches: `protectedBlocksOnTop`.
@@ -278,14 +282,6 @@ struct Mask {
 }
 
 impl Mask {
-    fn carve(mut self, x: i32, y: i32, z: i32) {
-        let col = usize.wrap(z + (x << 4))
-        let ry = usize.wrap(y - self.min_y)
-        let wi = col * self.words_per_col + (ry >> 6)
-        self.bits[wi] = self.bits[wi] | (1u64 << u64(ry & 63))
-        self.any = true
-    }
-
     fn has(self, col: usize, ry: i32) -> bool {
         let r = usize.wrap(ry)
         return (self.bits[col * self.words_per_col + (r >> 6)] & (1u64 << u64(r & 63))) != 0u64
@@ -322,6 +318,10 @@ struct CachedTunnel {
 }
 
 struct CarveSlot {
+    min_cx: i32 = i32.MAX
+    max_cx: i32 = i32.MIN
+    min_cz: i32 = i32.MAX
+    max_cz: i32 = i32.MIN
     tunnels: List<CachedTunnel> = List<CachedTunnel>()
     ells: List<CachedEll> = List<CachedEll>()
     widths: List<List<f32>> = List<List<f32>>()
@@ -357,7 +357,7 @@ pub struct Corners {
     carve_depth: i32 = 0
     carve_ready: bool = false
     carve_slots: List<CarveSlot> = List<CarveSlot>()
-    mask_words: List<u64> = List<u64>()
+    mask_words: List<u64>? = none
 }
 
 impl Corners {
@@ -463,14 +463,22 @@ pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: M
     let height = max_y - min_y + 1
     let words_per_col = usize.wrap((height + 63) >> 6)
     let total_words = 256 * words_per_col
-    var mask_bits = List<u64>()
-    if corners.mask_words.len() == total_words {
-        for i in 0..total_words {
-            corners.mask_words[i] = 0u64
-        }
-        mask_bits = corners.mask_words.copy()
-    } else {
-        mask_bits = [0u64; total_words]
+    let mask_bits = match corners.mask_words.take() {
+        some(buf) => {
+            var b = buf
+            if b.len() == total_words {
+                unsafe {
+                    let p = b.as_mut_ptr()
+                    for i in 0..total_words {
+                        p.add(i).write(0u64)
+                    }
+                }
+                b
+            } else {
+                [0u64; total_words]
+            }
+        },
+        none => [0u64; total_words],
     }
     var c = Carving {
         chunk_x: cx,
@@ -499,22 +507,45 @@ pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: M
                         biome = try biomes.at(functions.program, (sx << 4) >> 2, 0, (sz << 4) >> 2)
                         corners.put(sx, sz, key, biome)
                     }
+                    corners.carve_slots[slot_idx].min_cx = i32.MAX
+                    corners.carve_slots[slot_idx].max_cx = i32.MIN
+                    corners.carve_slots[slot_idx].min_cz = i32.MAX
+                    corners.carve_slots[slot_idx].max_cz = i32.MIN
                     corners.carve_slots[slot_idx].tunnels.clear()
                     corners.carve_slots[slot_idx].ells.clear()
                     corners.carve_slots[slot_idx].widths.clear()
                     try record_start(carvers, carvers.by_biome[usize.wrap(biome)], mut random, gen, seed, sx, sz, mut corners.carve_slots[slot_idx])
+                    var s_min_cx = i32.MAX
+                    var s_max_cx = i32.MIN
+                    var s_min_cz = i32.MAX
+                    var s_max_cz = i32.MIN
+                    for ti in 0..corners.carve_slots[slot_idx].tunnels.len() {
+                        let tn = corners.carve_slots[slot_idx].tunnels[ti]
+                        if tn.is_root {
+                            if tn.min_cx < s_min_cx { s_min_cx = tn.min_cx }
+                            if tn.max_cx > s_max_cx { s_max_cx = tn.max_cx }
+                            if tn.min_cz < s_min_cz { s_min_cz = tn.min_cz }
+                            if tn.max_cz > s_max_cz { s_max_cz = tn.max_cz }
+                        }
+                    }
+                    corners.carve_slots[slot_idx].min_cx = s_min_cx
+                    corners.carve_slots[slot_idx].max_cx = s_max_cx
+                    corners.carve_slots[slot_idx].min_cz = s_min_cz
+                    corners.carve_slots[slot_idx].max_cz = s_max_cz
                     if key != NO_CARVE_KEY {
                         corners.carve_keys[slot_idx] = key
                     }
                 }
-                replay_slot(corners.carve_slots[slot_idx], mut c)
+                if cx >= corners.carve_slots[slot_idx].min_cx and cx <= corners.carve_slots[slot_idx].max_cx and cz >= corners.carve_slots[slot_idx].min_cz and cz <= corners.carve_slots[slot_idx].max_cz {
+                    replay_slot(corners.carve_slots[slot_idx], mut c)
+                }
             }
         }
     }
     if c.mask.any {
         try apply_mask(mut f, mut functions, shape, mat, rules, states, mut ctx, mut aquifer, mut biomes, carvers, c.mask, cx, cz)
     }
-    corners.mask_words = c.mask.bits
+    corners.mask_words = some(c.mask.bits)
 }
 
 // Records all caves and canyons starting in `(sx, sz)` into `slot` once, for reuse across all
@@ -1025,29 +1056,173 @@ fn carve_ellipsoid(c: mut Carving, x: f64, y: f64, z: f64, horizontal_radius: f6
     let max_y = (floor(y + vertical_radius) + 1).min(c.mask.max_y)
     let min_zi = (floor(z - horizontal_radius) - min_z - 1).max(0)
     let max_zi = (floor(z + horizontal_radius) - min_z).min(15)
-    var xi = min_xi
-    while xi <= max_xi {
-        let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
-        var zi = min_zi
-        while zi <= max_zi {
-            let zd = (f64(min_z + zi) + 0.5 - z) / horizontal_radius
-            if not (xd * xd + zd * zd >= 1.0) {
-                var wy = max_y
-                while wy > min_y {
-                    let yd = (f64(wy) - 0.5 - y) / vertical_radius
-                    let skipped = match skip {
-                        Skip.Cave(floor_level) => yd <= floor_level or xd * xd + yd * yd + zd * zd >= 1.0,
-                        Skip.Canyon => (xd * xd + zd * zd) * f64(widths[usize.wrap(wy - c.gen.min_y - 1)]) + yd * yd / 6.0 >= 1.0,
-                    }
-                    if not skipped {
-                        c.mask.carve(xi, wy, zi)
-                    }
-                    wy -= 1
-                }
-            }
-            zi += 1
+    if min_xi > max_xi or min_zi > max_zi or max_y <= min_y {
+        return
+    }
+    let m_min_y = c.mask.min_y
+    let wpc = c.mask.words_per_col
+    unsafe {
+        let bp = c.mask.bits.as_mut_ptr()
+        // Precompute `(min_z + zi + 0.5 - z) / horizontal_radius` squared once per ellipsoid
+        // instead of repeating 16 divisions inside the `xi` loop.
+        var zd2: [f64; 16] = [0.0; 16]
+        let zdp = zd2.as_mut_ptr()
+        var zc = min_zi
+        while zc <= max_zi {
+            let zd = (f64(min_z + zc) + 0.5 - z) / horizontal_radius
+            zdp.add(usize.wrap(zc)).write(zd * zd)
+            zc += 1
         }
-        xi += 1
+        match skip {
+            Skip.Cave(floor_level) => {
+                // Precompute exact `(wy - 0.5 - y) / vertical_radius` and its square once per
+                // ellipsoid (`ny <= 64`) so the `(xi, zi)` boundary trim loops do zero `vdivsd`.
+                let fl_y = floor(y + 0.5 + floor_level * vertical_radius)
+                let ny_cave = max_y - min_y
+                var yd_c: [f64; 64] = [0.0; 64]
+                var yd2_c: [f64; 64] = [0.0; 64]
+                let use_yd_c = ny_cave > 0 and ny_cave <= 64
+                let ydp = yd_c.as_mut_ptr()
+                let yd2p = yd2_c.as_mut_ptr()
+                if use_yd_c {
+                    for k in 0..usize.wrap(ny_cave) {
+                        let wy = min_y + 1 + i32.wrap(k)
+                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
+                        ydp.add(k).write(yd)
+                        yd2p.add(k).write(yd * yd)
+                    }
+                }
+                var xi = min_xi
+                while xi <= max_xi {
+                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
+                    let xd2 = xd * xd
+                    if xd2 < 1.0 {
+                        var zi = min_zi
+                        while zi <= max_zi {
+                            let xz2 = xd2 + zdp.add(usize.wrap(zi)).read()
+                            if xz2 < 1.0 {
+                                let y_rem = vertical_radius * (1.0 - xz2).sqrt()
+                                var wy_lo = (floor(y + 0.5 - y_rem) - 1).max(fl_y).max(min_y + 1)
+                                var wy_hi = (floor(y + 0.5 + y_rem) + 1).min(max_y)
+                                if use_yd_c {
+                                    while wy_lo <= wy_hi {
+                                        let yi = usize.wrap(wy_lo - (min_y + 1))
+                                        if ydp.add(yi).read() <= floor_level or xz2 + yd2p.add(yi).read() >= 1.0 {
+                                            wy_lo += 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    while wy_hi >= wy_lo {
+                                        let yi = usize.wrap(wy_hi - (min_y + 1))
+                                        if ydp.add(yi).read() <= floor_level or xz2 + yd2p.add(yi).read() >= 1.0 {
+                                            wy_hi -= 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                } else {
+                                    while wy_lo <= wy_hi {
+                                        let yd = (f64(wy_lo) - 0.5 - y) / vertical_radius
+                                        if yd <= floor_level or xz2 + yd * yd >= 1.0 {
+                                            wy_lo += 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    while wy_hi >= wy_lo {
+                                        let yd = (f64(wy_hi) - 0.5 - y) / vertical_radius
+                                        if yd <= floor_level or xz2 + yd * yd >= 1.0 {
+                                            wy_hi -= 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                }
+                                if wy_lo <= wy_hi {
+                                    let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                                    var r0 = usize.wrap(wy_lo - m_min_y)
+                                    let r1 = usize.wrap(wy_hi - m_min_y)
+                                    while r0 <= r1 {
+                                        let wi = r0 >> 6
+                                        let bit_lo = r0 & 63usize
+                                        let word_end = ((wi + 1) << 6) - 1
+                                        let r_end = if r1 < word_end { r1 } else { word_end }
+                                        let len = r_end - r0 + 1
+                                        let mask_bits = if len >= 64usize {
+                                            0xFFFFFFFFFFFFFFFFu64
+                                        } else {
+                                            ((1u64 << u64(len)) - 1u64) << u64(bit_lo)
+                                        }
+                                        let wp = bp.add(col_base + wi)
+                                        wp.write(wp.read() | mask_bits)
+                                        r0 = r_end + 1
+                                    }
+                                    c.mask.any = true
+                                }
+                            }
+                            zi += 1
+                        }
+                    }
+                    xi += 1
+                }
+            },
+            Skip.Canyon => {
+                let wptr = widths.as_ptr()
+                let g_min_y = c.gen.min_y + 1
+                let ny_c = max_y - min_y
+                var yd_stack: [f64; 128] = [0.0; 128]
+                let use_yd_s = ny_c <= 128
+                let ydp = yd_stack.as_mut_ptr()
+                if use_yd_s {
+                    for k in 0..usize.wrap(ny_c) {
+                        let wy = min_y + 1 + i32.wrap(k)
+                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
+                        ydp.add(k).write(yd * yd / 6.0)
+                    }
+                }
+                var xi = min_xi
+                while xi <= max_xi {
+                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
+                    let xd2 = xd * xd
+                    if xd2 < 1.0 {
+                        var zi = min_zi
+                        while zi <= max_zi {
+                            let xz2 = xd2 + zdp.add(usize.wrap(zi)).read()
+                            if xz2 < 1.0 {
+                                let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                                var wy = max_y
+                                if use_yd_s {
+                                    while wy > min_y {
+                                        let yd_term = ydp.add(usize.wrap(wy - (min_y + 1))).read()
+                                        if xz2 * f64(wptr.add(usize.wrap(wy - g_min_y)).read()) + yd_term < 1.0 {
+                                            let ry = usize.wrap(wy - m_min_y)
+                                            let wp = bp.add(col_base + (ry >> 6))
+                                            wp.write(wp.read() | (1u64 << u64(ry & 63usize)))
+                                            c.mask.any = true
+                                        }
+                                        wy -= 1
+                                    }
+                                } else {
+                                    while wy > min_y {
+                                        let yd = (f64(wy) - 0.5 - y) / vertical_radius
+                                        if xz2 * f64(wptr.add(usize.wrap(wy - g_min_y)).read()) + yd * yd / 6.0 < 1.0 {
+                                            let ry = usize.wrap(wy - m_min_y)
+                                            let wp = bp.add(col_base + (ry >> 6))
+                                            wp.write(wp.read() | (1u64 << u64(ry & 63usize)))
+                                            c.mask.any = true
+                                        }
+                                        wy -= 1
+                                    }
+                                }
+                            }
+                            zi += 1
+                        }
+                    }
+                    xi += 1
+                }
+            },
+        }
     }
 }
 

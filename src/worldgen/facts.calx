@@ -489,6 +489,14 @@ impl BlockSet {
         }
         return self.words[w] & (1u64 << u64(block & 63)) != 0
     }
+
+    pub unsafe fn words_ptr(self) -> *const u64 {
+        unsafe { return self.words.as_ptr() }
+    }
+
+    pub fn words_len(self) -> usize {
+        return self.words.len()
+    }
 }
 
 /// What features ask of block states and blocks.
@@ -599,6 +607,13 @@ struct Tables {
     move_shapes: List<u16>
     move_starts: List<u16>
     move_boxes: List<u8>
+    is_multiface: BlockSet
+    is_sculk_vein_class: BlockSet
+    multiface_has_faces: List<u8>
+    multiface_faces: List<u8>
+    multiface_slot: List<u16>
+    multiface_dir_props: List<Prop?>
+    multiface_wl_props: List<Prop?>
 }
 
 // The block and fluid tags as a registry binds them, which every copy of the facts made with them
@@ -611,6 +626,16 @@ struct TagTables {
     // `FlowingFluid.canHoldAnyFluid`: the blocks that hold liquid, and those fluids wash away, by
     // the tag `washed_away_by_fluids` (D328).
     holds: BlockSet
+    sculk_replaceable: BlockSet
+    sculk_replaceable_wg: BlockSet
+    sculk_growth_inhibitors: BlockSet
+    fire_tag: BlockSet
+    supports_vegetation: BlockSet
+    cannot_support_seagrass: BlockSet
+    cannot_support_kelp: BlockSet
+    snow_tag: BlockSet
+    prevents_nearby_leaf_decay: BlockSet
+    walls_tag: BlockSet
 }
 
 impl TagTables {
@@ -641,7 +666,17 @@ impl TagTables {
                 }
             }
         }
-        return TagTables { tags: tags, tag_lists: tag_lists, fluid_tags: fluid_tags, holds: holds }
+        let sculk_replaceable = if tags.contains("minecraft:sculk_replaceable") { tags["minecraft:sculk_replaceable"].copy() } else { BlockSet.empty(count) }
+        let sculk_replaceable_wg = if tags.contains("minecraft:sculk_replaceable_world_gen") { tags["minecraft:sculk_replaceable_world_gen"].copy() } else { BlockSet.empty(count) }
+        let sculk_growth_inhibitors = if tags.contains("minecraft:sculk_growth_inhibitors") { tags["minecraft:sculk_growth_inhibitors"].copy() } else { BlockSet.empty(count) }
+        let fire_tag = if tags.contains("minecraft:fire") { tags["minecraft:fire"].copy() } else { BlockSet.empty(count) }
+        let supports_vegetation = if tags.contains("minecraft:supports_vegetation") { tags["minecraft:supports_vegetation"].copy() } else { BlockSet.empty(count) }
+        let cannot_support_seagrass = if tags.contains("minecraft:cannot_support_seagrass") { tags["minecraft:cannot_support_seagrass"].copy() } else { BlockSet.empty(count) }
+        let cannot_support_kelp = if tags.contains("minecraft:cannot_support_kelp") { tags["minecraft:cannot_support_kelp"].copy() } else { BlockSet.empty(count) }
+        let snow_tag = if tags.contains("minecraft:snow") { tags["minecraft:snow"].copy() } else { BlockSet.empty(count) }
+        let prevents_nearby_leaf_decay = if tags.contains("minecraft:prevents_nearby_leaf_decay") { tags["minecraft:prevents_nearby_leaf_decay"].copy() } else { BlockSet.empty(count) }
+        let walls_tag = if tags.contains("minecraft:walls") { tags["minecraft:walls"].copy() } else { BlockSet.empty(count) }
+        return TagTables { tags: tags, tag_lists: tag_lists, fluid_tags: fluid_tags, holds: holds, sculk_replaceable: sculk_replaceable, sculk_replaceable_wg: sculk_replaceable_wg, sculk_growth_inhibitors: sculk_growth_inhibitors, fire_tag: fire_tag, supports_vegetation: supports_vegetation, cannot_support_seagrass: cannot_support_seagrass, cannot_support_kelp: cannot_support_kelp, snow_tag: snow_tag, prevents_nearby_leaf_decay: prevents_nearby_leaf_decay, walls_tag: walls_tag }
     }
 }
 
@@ -724,6 +759,10 @@ pub struct Known {
     pub void_air_state: u32
     pub water_state: u32
     pub lava_state: u32
+    pub sculk_shrieker_summon: u32
+    pub sculk_shrieker_summon_wl: u32
+    pub sculk_sensor_state: u32
+    pub sculk_sensor_wl: u32
 }
 
 impl Facts {
@@ -897,6 +936,64 @@ impl Facts {
         for s in 0..small.len() {
             stack_sizes.insert(String(small[s]), i32.wrap(sizes[s]))
         }
+        var is_multiface = BlockSet.empty(count)
+        var is_sculk_vein_class = BlockSet.empty(count)
+        var multiface_has_faces: List<u8> = [0u8; usize(count)]
+        var multiface_slot: List<u16> = [0xFFFFu16; usize(count)]
+        var multiface_dir_props = List<Prop?>()
+        var multiface_wl_props = List<Prop?>()
+        for b in 0..classes.len() {
+            var cls = usize(classes[b])
+            var mf = false
+            var sv = false
+            while cls < names.len() {
+                if names[cls] == "MultifaceBlock" {
+                    mf = true
+                }
+                if names[cls] == "SculkVeinBlock" {
+                    sv = true
+                }
+                cls = usize(parents[cls])
+            }
+            if mf {
+                is_multiface.add(u32.wrap(b))
+            }
+            if sv {
+                is_sculk_vein_class.add(u32.wrap(b))
+            }
+            var hmask = 0u8
+            for d in 0..6 {
+                if codec.prop(u32.wrap(b), direction_name(d)) != none {
+                    hmask = hmask | u8.wrap(1u32 << u32.wrap(d))
+                }
+            }
+            multiface_has_faces[b] = hmask
+            if mf or hmask != 0u8 {
+                let slot = multiface_wl_props.len()
+                multiface_slot[b] = u16.wrap(slot)
+                for d in 0..6 {
+                    multiface_dir_props.push(codec.prop(u32.wrap(b), direction_name(d)))
+                }
+                multiface_wl_props.push(codec.prop(u32.wrap(b), String("waterlogged")))
+            }
+        }
+        var multiface_faces: List<u8> = [0u8; block.len()]
+        for st in 0..block.len() {
+            let b = usize(block[st])
+            let slot = multiface_slot[b]
+            if slot != 0xFFFFu16 {
+                var mask = 0u8
+                let base = usize(slot) * 6
+                for d in 0..6usize {
+                    if let p = multiface_dir_props[base + d] {
+                        if p.get(u32.wrap(st)) == 0 {
+                            mask = mask | u8.wrap(1u32 << u32.wrap(d))
+                        }
+                    }
+                }
+                multiface_faces[st] = mask
+            }
+        }
         return Facts {
             codec: codec,
             table: table,
@@ -964,6 +1061,13 @@ impl Facts {
                 move_shapes: move_state_shapes(),
                 move_starts: move_shape_starts(),
                 move_boxes: move_shape_boxes(),
+                is_multiface: is_multiface,
+                is_sculk_vein_class: is_sculk_vein_class,
+                multiface_has_faces: multiface_has_faces,
+                multiface_faces: multiface_faces,
+                multiface_slot: multiface_slot,
+                multiface_dir_props: multiface_dir_props,
+                multiface_wl_props: multiface_wl_props,
             }),
             tags: Shared(TagTables.of(blocks, fluids, count)),
         }
@@ -1282,6 +1386,22 @@ impl Facts {
         return self.t.value.flag_bits[usize(state)]
     }
 
+    pub unsafe fn flag_bits_ptr(self) -> *const u32 {
+        unsafe { return self.t.value.flag_bits.as_ptr() }
+    }
+
+    pub unsafe fn facts_ptr(self) -> *const u32 {
+        unsafe { return self.t.value.facts.as_ptr() }
+    }
+
+    pub unsafe fn blocks_of_ptr(self) -> *const u16 {
+        unsafe { return self.t.value.blocks_of.as_ptr() }
+    }
+
+    pub unsafe fn fluids_ptr(self) -> *const u8 {
+        unsafe { return self.t.value.fluids.as_ptr() }
+    }
+
     /// `isAir`.
     pub fn is_air(self, state: u32) -> bool {
         return self.t.value.flag_bits[usize(state)] & AIR != 0
@@ -1463,6 +1583,94 @@ impl Facts {
             return set.contains(u32(self.t.value.blocks_of[usize(state)]))
         }
         return false
+    }
+
+    pub fn in_sculk_replaceable(self, state: u32) -> bool {
+        return self.tags.value.sculk_replaceable.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_sculk_replaceable_wg(self, state: u32) -> bool {
+        return self.tags.value.sculk_replaceable_wg.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_sculk_growth_inhibitors(self, state: u32) -> bool {
+        return self.tags.value.sculk_growth_inhibitors.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_fire(self, state: u32) -> bool {
+        return self.tags.value.fire_tag.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_supports_vegetation(self, state: u32) -> bool {
+        return self.tags.value.supports_vegetation.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_cannot_support_seagrass(self, state: u32) -> bool {
+        return self.tags.value.cannot_support_seagrass.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_cannot_support_kelp(self, state: u32) -> bool {
+        return self.tags.value.cannot_support_kelp.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_snow_tag(self, state: u32) -> bool {
+        return self.tags.value.snow_tag.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_prevents_nearby_leaf_decay(self, state: u32) -> bool {
+        return self.tags.value.prevents_nearby_leaf_decay.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn in_walls_tag(self, state: u32) -> bool {
+        return self.tags.value.walls_tag.contains(u32(self.t.value.blocks_of[usize(state)]))
+    }
+
+    pub fn is_multiface_block(self, block: u32) -> bool {
+        return self.t.value.is_multiface.contains(block)
+    }
+
+    pub fn is_sculk_vein_block(self, block: u32) -> bool {
+        return self.t.value.is_sculk_vein_class.contains(block)
+    }
+
+    pub fn multiface_available_faces(self, state: u32) -> i32 {
+        let b = u32(self.t.value.blocks_of[usize(state)])
+        if not self.t.value.is_multiface.contains(b) {
+            return 0
+        }
+        return i32(self.t.value.multiface_faces[usize(state)])
+    }
+
+    pub fn multiface_has_dir(self, block: u32, d: i32) -> bool {
+        return (u32(self.t.value.multiface_has_faces[usize(block)]) & (1u32 << u32.wrap(d))) != 0u32
+    }
+
+    pub fn multiface_get_dir(self, state: u32, d: i32) -> bool {
+        return (u32(self.t.value.multiface_faces[usize(state)]) & (1u32 << u32.wrap(d))) != 0u32
+    }
+
+    pub fn multiface_set_dir(self, state: u32, d: i32, value: bool) -> u32 {
+        let b = usize(self.t.value.blocks_of[usize(state)])
+        let slot = self.t.value.multiface_slot[b]
+        if slot == 0xFFFFu16 {
+            return state
+        }
+        if let p = self.t.value.multiface_dir_props[usize(slot) * 6 + usize.wrap(d)] {
+            return p.set(state, if value { 0 } else { 1 })
+        }
+        return state
+    }
+
+    pub fn multiface_set_wl(self, state: u32, value: bool) -> u32 {
+        let b = usize(self.t.value.blocks_of[usize(state)])
+        let slot = self.t.value.multiface_slot[b]
+        if slot == 0xFFFFu16 {
+            return state
+        }
+        if let p = self.t.value.multiface_wl_props[usize(slot)] {
+            return p.set(state, if value { 0 } else { 1 })
+        }
+        return state
     }
 
     /// The class whose `canSurvive` the block runs, as `VegetationBlock`.
@@ -1903,7 +2111,26 @@ fn known_blocks(codec: StateCodec) -> Known ! String {
         void_air_state: codec.default_state(void_air),
         water_state: codec.default_state(water),
         lava_state: codec.default_state(lava),
+        sculk_shrieker_summon: known_bool(codec, try named(codec, "sculk_shrieker"), "can_summon", true, false),
+        sculk_shrieker_summon_wl: known_bool(codec, try named(codec, "sculk_shrieker"), "can_summon", true, true),
+        sculk_sensor_state: codec.default_state(try named(codec, "sculk_sensor")),
+        sculk_sensor_wl: known_bool(codec, try named(codec, "sculk_sensor"), "", false, true),
     }
+}
+
+fn known_bool(codec: StateCodec, block: u32, prop: str, val: bool, wl: bool) -> u32 {
+    var s = codec.default_state(block)
+    if prop != "" {
+        if let p = codec.prop(block, String(prop)) {
+            s = p.set(s, if val { 0 } else { 1 })
+        }
+    }
+    if wl {
+        if let p = codec.prop(block, String("waterlogged")) {
+            s = p.set(s, 0)
+        }
+    }
+    return s
 }
 
 fn named(codec: StateCodec, name: String) -> u32 ! String {

@@ -56,7 +56,7 @@ import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
-import storage.region.{Compression, External, ReadError, Stored, encode}
+import storage.region.{Compression, External, ReadError, Stored, encode_cached}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -69,7 +69,7 @@ import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
-import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
+import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -93,10 +93,10 @@ pub fn gen_thread() -> String {
 }
 
 // The most chunk workers/savers, whatever the processors.
-const MOST_WORKERS: usize = 8
+const MOST_WORKERS: usize = 16
 
 // The most chunks the IO thread holds to write together.
-const WRITE_BATCH: usize = 64
+const WRITE_BATCH: usize = 128
 
 // How long the generator's thread waits after its last work before it lets go of what its
 // scheduler keeps, in nanoseconds (D228, D260).
@@ -270,6 +270,8 @@ pub struct Whole {
     /// What it saves where it's held decorated and no further, part-way, at
     /// `minecraft:initialize_light`, with the engine's light put in (CAL-901).
     pub part_way: Shared<ChunkData>? = none
+    /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
+    pub init_only: bool = false
 }
 
 impl Whole {
@@ -364,6 +366,28 @@ pub struct Proto {
 /// What the chunk at `pos`, read as `read`, comes to as a `Proto` (CAL-526), with what reading it
 /// logs added to `lines`, as `prepare` logs it.
 pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Proto {
+    // Fast single-pass path for valid this-version stored chunks: unpacks and parses NBT once
+    // instead of running `prepare` + `saved_of` + `saved_part` (2-3x inflate + NBT load), and
+    // skips unused `sky_sources`, light layers, and `PackedRest` construction.
+    if let ChunkRead.Stored(stored) = read {
+        var io = List<Entry>()
+        match unpack_root(pos, stored, mut io) {
+            ok(some(Tag.Compound(root_read))) => {
+                if this_version(root_read) {
+                    if let (structures, chunk, listed) = ChunkData.parse_proto_fast(context.format, context.table, context.min_section, context.sections, pos, root_read) {
+                        on(io, io_thread(), mut lines)
+                        var p = Proto()
+                        p.started = true
+                        p.starts = starts_of(structures)
+                        p.chunk = some(chunk.into_shared())
+                        p.listed = some(listed)
+                        return p
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
     var p = Proto()
     match prepare(pos, read, context, light, mut lines) {
         Loaded.Saved(s) => {
@@ -483,10 +507,19 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
 /// which vanilla takes to `INITIALIZE_LIGHT` (CAL-901): `generated`'s, made by the generator and
 /// not on the disk, with what it saves part-way, at `minecraft:initialize_light`.
 pub fn decorated_saved(context: ChunkContext, light: LightStates, p: own Parked) -> SavedChunk {
-    let (chunk, rest, data) = decorated_parts(context.format, context.table, p)
+    let (chunk, rest) = decorated_chunk(context.table, p)
     var saved = generated(chunk, rest, light, context.sections)
     saved.init_only = true
-    saved.part_way = some(Shared(data))
+    return saved
+}
+
+fn decorated_saved_with_lut(context: ChunkContext, light: LightStates, p: own Parked, lut: mut List<u8>) -> SavedChunk {
+    if lut.len() < 65536usize {
+        lut = [255u8; 65536]
+    }
+    let (chunk, rest) = decorated_chunk_with_lut(context.table, p, mut lut)
+    var saved = generated(chunk, rest, light, context.sections)
+    saved.init_only = true
     return saved
 }
 
@@ -955,7 +988,7 @@ fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> Starts
 // Which chunks a region's file has is asked first, once a region, so one it hasn't isn't read.
 struct IoSaved {
     to_io: Sender<Ask>
-    context: ChunkContext
+    context: Shared<ChunkContext>
     regions: Map<i64, List<u64>> = Map<i64, List<u64>>()
 }
 
@@ -982,7 +1015,7 @@ impl SavedSource for IoSaved {
         var reply = Receiver<Scanned>()
         self.to_io.send(Ask.Starts(pos, reply.sender()))
         let got = reply.wait() else return StartsScan {}
-        return starts_scan(self.context, pos, got)
+        return starts_scan(self.context.value, pos, got)
     }
 }
 
@@ -1111,7 +1144,7 @@ enum Ask {
 // to encode (CAL-114).
 enum Work {
     Read(ChunkPos, List<Entry>, ChunkRead)
-    Save(ChunkPos, u64, Whole, LightData?)
+    Save(ChunkPos, u64, Whole, Shared<LightData>?)
     Peek(ChunkPos, Stored)
     Whole(ChunkPos, Stored)
     Park(ChunkPos, u64, Parked)
@@ -1119,6 +1152,27 @@ enum Work {
     ParkBiomes(ChunkPos, u64, List<i32>, Tag)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
     ProtoNow(ChunkPos, ChunkRead, Sender<Proto>)
+}
+
+// Bounded in-memory cache of recently saved full chunks on the IO thread so neighbor
+// `Ask.Proto`, `Ask.Chunk`, and `Ask.Peek` reloads during pregen/scrolling avoid forced disk flushes,
+// `cx_inflate`, NBT loading, and palette unpacking while still writing identical region files.
+const RECENT_FULL_MAX: usize = 512
+// Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk) for recently saved
+// zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and `Ask.Peek`
+// never decompress from disk even across large pregen spirals.
+const RECENT_PROTO_MAX: usize = 8192
+
+struct RecentFull {
+    chunk: Shared<Chunk>
+    rest: PackedRest
+    inhabited: i64
+    light_on: bool
+    light: Shared<LightData>?
+    starts: Tag? = none
+    starts_computed: bool = false
+    checked_pieces: bool = false
+    has_pieces: bool = false
 }
 
 // The IO thread: it owns the region files, and reads and writes what it's asked, in the order
@@ -1136,6 +1190,11 @@ struct IoThread {
     done: Sender<Done>
     gen: Sender<GenIn>
     waker: Waker
+    cache_recent: bool = false
+    min_section: i32 = 0
+    sections: i32 = 0
+    sky_light: bool = true
+    empty_chunk: Shared<Chunk>? = none
 }
 
 // What the IO thread keeps as it goes.
@@ -1147,6 +1206,16 @@ struct IoState {
     done: Sender<Done>
     gen: Sender<GenIn>
     waker: Waker
+    cache_recent: bool = false
+    min_section: i32 = 0
+    sections: i32 = 0
+    sky_light: bool = true
+    empty_chunk: Shared<Chunk>? = none
+    recent: Map<i64, RecentFull> = Map<i64, RecentFull>()
+    recent_order: Deque<i64> = Deque<i64>()
+    recent_proto: Map<i64, Tag?> = Map<i64, Tag?>()
+    recent_proto_order: Deque<i64> = Deque<i64>()
+    light_states: LightStates? = none
     writes: List<(ChunkPos, List<u8>?)> = List<(ChunkPos, List<u8>?)>()
     // The chunks among `writes`, so a read of one writes them first and a read of another doesn't
     // wait for them (D258).
@@ -1194,7 +1263,7 @@ struct IoState {
 impl Task for IoThread {
     fn run(own self) {
         var asks = self.asks
-        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker }
+        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
             // What waited while the files were sealed goes first, in the order it was asked.
             var got: Ask? = none
@@ -1217,19 +1286,93 @@ impl Task for IoThread {
                 continue
             }
             match ask {
-                Ask.Seal(to) => s.seal(to),
+                Ask.Seal(to) => {
+                    s.recent.clear()
+                    s.recent_order.clear()
+                    s.recent_proto.clear()
+                    s.recent_proto_order.clear()
+                    s.seal(to)
+                },
                 Ask.Unseal => {},
-                Ask.Write(pos, bytes) => s.write(pos, some(bytes)),
+                Ask.Write(pos, bytes) => {
+                    let key = chunk_key(pos.x, pos.z)
+                    _ = s.recent.remove(key)
+                    _ = s.recent_proto.remove(key)
+                    s.write(pos, some(bytes))
+                },
                 Ask.Save(pos, whole, light) => {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         // One held decorated and no further is saved part-way, so a look at it
                         // waits for it to be written and reads it, as one parked (CAL-901).
-                        if whole.part_way != none {
+                        if whole.part_way != none or whole.init_only {
                             s.parking.insert(key)
+                            _ = s.recent.remove(key)
                         } else {
                             s.parking.remove(key)
+                            if s.cache_recent and not whole.spawn_due and whole.upgrade == none {
+                                let shared_light: Shared<LightData>? = match light {
+                                    some(l) => some(Shared(l)),
+                                    none => none,
+                                }
+                                let existed = s.recent.contains(key)
+                                s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.rest.copy(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
+                                if not existed {
+                                    s.recent_order.push_last(key)
+                                    while s.recent.len() > RECENT_FULL_MAX {
+                                        let old_k = s.recent_order.pop_first() else break
+                                        if let evicted = s.recent.remove(old_k) {
+                                            if s.empty_chunk != none {
+                                                var any_poi = false
+                                                let sc = evicted.chunk.value.section_count()
+                                                for si in 0..sc {
+                                                    if evicted.chunk.value.section_may_have_pois(si) {
+                                                        any_poi = true
+                                                        break
+                                                    }
+                                                }
+                                                if not any_poi {
+                                                    var any_p = evicted.has_pieces
+                                                    if not evicted.checked_pieces {
+                                                        for held in evicted.rest.structure_index().starts {
+                                                            if not held.pieces.is_empty() {
+                                                                any_p = true
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                    if not any_p {
+                                                        let st_tag = if evicted.starts_computed { evicted.starts } else { starts_of(evicted.rest.unpack().structures) }
+                                                        let p_existed = s.recent_proto.contains(old_k)
+                                                        s.recent_proto.insert(old_k, st_tag)
+                                                        if not p_existed {
+                                                            s.recent_proto_order.push_last(old_k)
+                                                            while s.recent_proto.len() > RECENT_PROTO_MAX {
+                                                                let pk = s.recent_proto_order.pop_first() else break
+                                                                _ = s.recent_proto.remove(pk)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Written once the journal has a batch after its game time (CAL-1040).
+                                if s.gated {
+                                    let t = u64.wrap(whole.last_update) + 1
+                                    if t > (s.need.get(key) ?? 0) {
+                                        s.need.insert(key, t)
+                                    }
+                                }
+                                s.asked_saves += 1
+                                s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light))
+                                continue
+                            } else {
+                                _ = s.recent.remove(key)
+                            }
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         if s.gated {
@@ -1239,12 +1382,18 @@ impl Task for IoThread {
                             }
                         }
                         s.asked_saves += 1
-                        s.saves.send(Work.Save(pos, s.asked_saves, whole, light))
+                        let shared_light_out: Shared<LightData>? = match light {
+                            some(l) => some(Shared(l)),
+                            none => none,
+                        }
+                        s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light_out))
                     }
                 },
                 Ask.Park(pos, parked) => {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
+                        _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1254,6 +1403,8 @@ impl Task for IoThread {
                 Ask.ParkStarts(pos, structures) => {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
+                        _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1263,6 +1414,8 @@ impl Task for IoThread {
                 Ask.ParkBiomes(pos, biomes, structures) => {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
+                        _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1294,6 +1447,10 @@ impl Task for IoThread {
                     }
                 },
                 Ask.Close => {
+                    s.recent.clear()
+                    s.recent_order.clear()
+                    s.recent_proto.clear()
+                    s.recent_proto_order.clear()
                     if s.encoding.is_empty() {
                         s.close()
                     } else {
@@ -1338,10 +1495,61 @@ impl Task for IoThread {
                     s.waker.wake()
                 },
                 Ask.Chunk(pos) => {
-                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
-                        s.held.push(pos)
-                    } else {
-                        s.read(pos)
+                    let key = chunk_key(pos.x, pos.z)
+                    var served = false
+                    if s.recent.contains(key) {
+                        var r = s.recent[key].copy()
+                        if not r.checked_pieces {
+                            var any_p = false
+                            for held in r.rest.structure_index().starts {
+                                if not held.pieces.is_empty() {
+                                    any_p = true
+                                    break
+                                }
+                            }
+                            r.has_pieces = any_p
+                            r.checked_pieces = true
+                            s.recent.insert(key, r.copy())
+                        }
+                        if not r.has_pieces {
+                            let light_count = usize.wrap(s.sections) + 2
+                            var sky = List<List<u8>?>()
+                            var block = List<List<u8>?>()
+                            if let sl = r.light {
+                                if s.sky_light {
+                                    sky = per_section(sl.value.sky_mask, sl.value.sky, light_count)
+                                } else {
+                                    for _ in 0..light_count {
+                                        sky.push(none)
+                                    }
+                                }
+                                block = per_section(sl.value.block_mask, sl.value.block, light_count)
+                            } else {
+                                for _ in 0..light_count {
+                                    sky.push(none)
+                                    block.push(none)
+                                }
+                            }
+                            if s.light_states == none {
+                                s.light_states = some(LightStates.new())
+                            }
+                            var sources = SkySources.new(s.min_section * 16)
+                            if let ls = s.light_states {
+                                sources.fill_from(r.chunk.value, ls)
+                            }
+                            let listed: List<bool> = [true; usize.wrap(s.sections)]
+                            let sc = SavedChunk { chunk: r.chunk, listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: r.light != none and r.light_on, whole: true, rest: some(r.rest), inhabited: r.inhabited }
+                            s.done.send(Done.Chunk(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), Loaded.Saved(sc)))
+                            s.waker.wake()
+                            served = true
+                        }
+                    }
+                    if not served {
+                        if s.encoding.contains(key) {
+                            s.held.push(pos)
+                        } else {
+                            s.read(pos)
+                        }
                     }
                 },
                 Ask.Presence(region) => {
@@ -1370,10 +1578,50 @@ impl Task for IoThread {
                     reply.send(s.storage.presence(region, mut logged))
                 },
                 Ask.Proto(pos, starts) => {
-                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
-                        s.held_protos.push((pos, starts))
-                    } else {
-                        s.read_proto(pos, starts)
+                    let key = chunk_key(pos.x, pos.z)
+                    var served = false
+                    if s.recent.contains(key) {
+                        var r = s.recent[key].copy()
+                        if not r.checked_pieces {
+                            var any_p = false
+                            for held in r.rest.structure_index().starts {
+                                if not held.pieces.is_empty() {
+                                    any_p = true
+                                    break
+                                }
+                            }
+                            r.has_pieces = any_p
+                            r.checked_pieces = true
+                            s.recent.insert(key, r.copy())
+                        }
+                        if not r.has_pieces {
+                            if not r.starts_computed {
+                                r.starts = starts_of(r.rest.unpack().structures)
+                                r.starts_computed = true
+                                s.recent.insert(key, r.copy())
+                            }
+                            let listed: List<bool> = [true; usize.wrap(s.sections)]
+                            let p = Proto { chunk: some(r.chunk), listed: some(listed), starts: r.starts, started: true }
+                            s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
+                            s.waker.wake()
+                            served = true
+                        }
+                    }
+                    if not served and s.recent_proto.contains(key) {
+                        if let ec = s.empty_chunk.copy() {
+                            let listed: List<bool> = [true; usize.wrap(s.sections)]
+                            let p = Proto { chunk: some(ec), listed: some(listed), starts: s.recent_proto[key].copy(), started: true }
+                            s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
+                            s.waker.wake()
+                            served = true
+                        }
+                    }
+                    if not served {
+                        if s.encoding.contains(key) {
+                            s.held_protos.push((pos, starts))
+                        } else {
+                            s.read_proto(pos, starts)
+                        }
                     }
                 },
                 Ask.ProtoNow(pos, to) => {
@@ -1495,14 +1743,15 @@ impl IoState {
         }
         var go = List<(ChunkPos, List<u8>?)>()
         var wait = List<(ChunkPos, List<u8>?)>()
-        while self.writes.len() > 0 {
-            let w = self.writes.remove(0)
+        while let w = self.writes.pop() {
             if (self.need.get(chunk_key(w.0.x, w.0.z)) ?? 0) <= self.durable {
                 go.push(w)
             } else {
                 wait.push(w)
             }
         }
+        go.reverse()
+        wait.reverse()
         if go.is_empty() {
             self.writes = wait
             return
@@ -1607,6 +1856,10 @@ impl IoState {
     // it logs isn't logged, as the read the chunk's asked for logs it.
     fn peek(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
+        if self.recent.contains(key) or self.recent_proto.contains(key) {
+            self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none))
+            return
+        }
         if self.parking.contains(key) {
             if self.encoding.contains(key) {
                 self.held_peeks.push(pos)
@@ -1902,16 +2155,28 @@ impl Task for ChunkWorker {
                     to_io.send(Ask.Saved(pos, n, bytes))
                 },
                 Work.ParkStarts(pos, n, structures) => {
-                    let bytes = match isolate(|| encoded(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.copy()))) {
-                        ok(b) => b,
-                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    let bytes = match isolate_owned(ParkStartsJob { context: shared.copy(), pos: pos, structures: structures, cache: save_cache }, park_starts_job) {
+                        ok((b, returned)) => {
+                            save_cache = returned
+                            b
+                        },
+                        err(p) => {
+                            save_cache = SaveCache.new()
+                            not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
+                        },
                     }
                     to_io.send(Ask.Saved(pos, n, bytes))
                 },
                 Work.ParkBiomes(pos, n, biomes, structures) => {
-                    let bytes = match isolate(|| encoded(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes.copy(), structures.copy()))) {
-                        ok(b) => b,
-                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    let bytes = match isolate_owned(ParkBiomesJob { context: shared.copy(), pos: pos, biomes: biomes, structures: structures, cache: save_cache }, park_biomes_job) {
+                        ok((b, returned)) => {
+                            save_cache = returned
+                            b
+                        },
+                        err(p) => {
+                            save_cache = SaveCache.new()
+                            not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
+                        },
                     }
                     to_io.send(Ask.Saved(pos, n, bytes))
                 },
@@ -2210,7 +2475,7 @@ struct SaveJob {
     context: Shared<ChunkContext>
     pos: ChunkPos
     whole: Whole
-    light: LightData?
+    light: Shared<LightData>?
     cache: SaveCache
 }
 
@@ -2218,7 +2483,7 @@ fn saved_job(job: own SaveJob) -> (List<u8>?, SaveCache) {
     let SaveJob { context: shared, pos: pos, whole: whole, light: light, cache: given } = job
     var cache = given
     encode_test(shared.value, pos)
-    let bytes = saved_bytes_cached(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), mut cache)
+    let bytes = saved_bytes_cached(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
     return (bytes, cache)
 }
 
@@ -2235,6 +2500,35 @@ fn parked_job(job: own ParkJob) -> (List<u8>?, SaveCache) {
     var cache = given
     encode_test(shared.value, pos)
     let bytes = encoded_cached(shared.value, parked_data(shared.value.format, shared.value.table, parked), mut cache)
+    return (bytes, cache)
+}
+
+struct ParkStartsJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    structures: Tag
+    cache: SaveCache
+}
+
+fn park_starts_job(job: own ParkStartsJob) -> (List<u8>?, SaveCache) {
+    let ParkStartsJob { context: shared, pos: pos, structures: structures, cache: given } = job
+    var cache = given
+    let bytes = encoded_cached(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures), mut cache)
+    return (bytes, cache)
+}
+
+struct ParkBiomesJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    biomes: List<i32>
+    structures: Tag
+    cache: SaveCache
+}
+
+fn park_biomes_job(job: own ParkBiomesJob) -> (List<u8>?, SaveCache) {
+    let ParkBiomesJob { context: shared, pos: pos, biomes: biomes, structures: structures, cache: given } = job
+    var cache = given
+    let bytes = encoded_cached(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes, structures), mut cache)
     return (bytes, cache)
 }
 
@@ -2415,20 +2709,36 @@ fn references_in(structures: Tag) -> Tag? {
 /// The chunk `whole` at `pos` as the rescue journal keeps it (CAL-1040): as a save writes it, but
 /// without light, so it's lit again as it's read, `isLightOn` false.
 pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List<u8>? {
-    return saved_bytes(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy())
+    var cache = SaveCache.new()
+    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, mut cache)
 }
 
 pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?) -> List<u8>? {
     var cache = SaveCache.new()
-    return saved_bytes_cached(context, pos, chunk, rest, light, light_on, last_update, inhabited, spawn_due, part_way, mut cache)
+    let sl: Shared<LightData>? = match light {
+        some(l) => some(Shared(l)),
+        none => none,
+    }
+    return saved_bytes_cached(context, pos, chunk, rest, sl, light_on, last_update, inhabited, spawn_due, part_way, false, mut cache)
 }
 
-fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, cache: mut SaveCache) -> List<u8>? {
+fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own Shared<LightData>?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?, init_only: bool, cache: mut SaveCache) -> List<u8>? {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
         var data = p.value.copy()
-        if let l = light {
-            data.add_light(per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count))
+        if let sl = light {
+            data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
+        }
+        data.light_correct = false
+        data.last_update = last_update
+        data.inhabited_time = inhabited
+        return encoded_cached(context, data, mut cache)
+    }
+    if init_only {
+        var data = ChunkData.generated_for_save(context.format, pos, chunk, rest)
+        data.status = context.format.init_light_status()
+        if let sl = light {
+            data.add_light(per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count))
         }
         data.light_correct = false
         data.last_update = last_update
@@ -2436,8 +2746,8 @@ fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: 
         return encoded_cached(context, data, mut cache)
     }
     var data = match light {
-        some(l) => ChunkData.lit(context.format, pos, chunk, rest, per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count)),
-        none => ChunkData.generated(context.format, pos, chunk, rest),
+        some(sl) => ChunkData.lit_for_save(context.format, pos, chunk, rest, per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count)),
+        none => ChunkData.generated_for_save(context.format, pos, chunk, rest),
     }
     if not light_on {
         data.light_correct = false
@@ -2450,29 +2760,17 @@ fn saved_bytes_cached(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: 
     return encoded_cached(context, data, mut cache)
 }
 
-// `data` as its region file holds it, or none if it can't be encoded: its NBT written straight to
-// bytes, with no tree (D305), then compressed.
-fn encoded(context: ChunkContext, data: own ChunkData) -> List<u8>? {
-    var payload = List<u8>()
-    payload.reserve(SAVE_ROOM)
-    return match data.write_bytes(context.format, mut payload) {
-        ok => some(encode(payload, context.compression)),
-        err(_) => none,
-    }
-}
-
 fn encoded_cached(context: ChunkContext, data: own ChunkData, cache: mut SaveCache) -> List<u8>? {
     var payload = cache.take_payload()
+    var scratch = cache.take_encoded()
     let out = match data.write_bytes_cached(context.format, mut payload, mut cache) {
-        ok => some(encode(payload, context.compression)),
+        ok => some(encode_cached(payload, context.compression, mut scratch)),
         err(_) => none,
     }
     cache.put_payload(payload)
+    cache.put_encoded(scratch)
     return out
 }
-
-// Room for a saved chunk's NBT, which is about 30 to 40 KB, so it's written without growing.
-const SAVE_ROOM: usize = 65536
 
 // The layers a packet's mask says are there, in their places among `count`, `none` in the rest.
 fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<List<u8>?> {
@@ -2669,7 +2967,7 @@ struct SampleAsk {
 // here, and encoded for its region file.
 struct GenWorker {
     worker: Shared<Worker>
-    context: ChunkContext
+    context: Shared<ChunkContext>
     tasks: Receiver<GenGiven>
     out: Sender<GenIn>
     // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
@@ -2685,7 +2983,7 @@ impl Task for GenWorker {
         // of the copy, with the templates, pools, features and noise it cached, once it's been
         // handed nothing for a while; the next job copies it again. What a chunk comes to doesn't
         // depend on which worker makes it, or what it made before (D226).
-        var held: Worker? = none
+        var held = List<Worker>()
         // How many reloads the held copy has taken in, and of the templates structure blocks
         // saved since, how many (CAL-833, CAL-826). A new copy is the generator as it was made.
         var reloads_in: usize = 0
@@ -2698,12 +2996,12 @@ impl Task for GenWorker {
         var budget = Budget.new(Site.ChunkGen)
         loop {
             var next: GenGiven? = none
-            if held == none {
+            if held.is_empty() {
                 next = tasks.wait()
             } else {
                 next = unsafe { tasks.wait_for(KEEP_COPY_NANOS) }
                 if next == none {
-                    held = none
+                    held.clear()
                     next = tasks.wait()
                 }
             }
@@ -2712,29 +3010,29 @@ impl Task for GenWorker {
             // A copy of a generator made before the tags were last reloaded is let go of, and
             // the one made with them copied (CAL-880).
             if changes.value.retags != retags_in {
-                held = none
+                held.clear()
             }
-            if held == none {
+            if held.is_empty() {
                 reloads_in = 0
                 taken_in = 0
                 retags_in = changes.value.retags
+                held.push((changes.value.base.copy() ?? worker.copy()).value.copy())
             }
-            var w = held.take() ?? (changes.value.base.copy() ?? worker.copy()).value.copy()
             if changes.value.reloads != reloads_in {
                 if let data = changes.value.data {
-                    w.templates_reloaded(data.copy(), changes.value.reloads)
+                    held[0].templates_reloaded(data.copy(), changes.value.reloads)
                 }
                 reloads_in = changes.value.reloads
                 taken_in = 0
             }
             while taken_in < changes.value.saved.len() {
                 let (id, t) = changes.value.saved[taken_in]
-                w.template_saved(id.copy(), t.copy())
+                held[0].template_saved(id.copy(), t.copy())
                 taken_in += 1
             }
             match task {
                 GenTask.Origin => {
-                    match w.origin() {
+                    match held[0].origin() {
                         ok(o) => {
                             let (x, z) = o
                             out.send(GenIn.Origin(x, z, none))
@@ -2751,32 +3049,32 @@ impl Task for GenWorker {
                     var saved_look = SavedLook.new(known, IoSaved { to_io: io.share(), context: context.copy() })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
-                    var found = w.locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
+                    var found = held[0].locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
                     found.nanos = unsafe { Instant.now() }.nanos_since(began)
                     reply.send(found)
                     // Then the chunks vanilla's search reads, which don't hold up the answer
                     // (CAL-831).
                     if more {
-                        let reads = w.locate_reads(rings, sought, x, y, z, mut saved_look)
+                        let reads = held[0].locate_reads(rings, sought, x, y, z, mut saved_look)
                         reply.send(Nearest { reads: reads, scans: saved_look.take_scans() })
                     }
                 },
                 GenTask.Place(ask) => {
                     let PlaceAsk { job: job, reply: back } = ask
                     var reply = back
-                    reply.send(w.place(job))
+                    reply.send(held[0].place(job))
                 },
                 GenTask.LoadStarts(ask) => {
                     let StartsAsk { pos: pos, structures: structures, reply: back } = ask
                     var reply = back
                     var logged = List<Entry>()
-                    let t = w.reloaded_structures(structures, pos, mut logged)
+                    let t = held[0].reloaded_structures(structures, pos, mut logged)
                     reply.send(StartsBack { structures: t, logged: logged })
                 },
                 GenTask.Sample(ask) => {
                     let SampleAsk { quarts: quarts, reply: back } = ask
                     var reply = back
-                    reply.send(w.noise_biomes(quarts))
+                    reply.send(held[0].noise_biomes(quarts))
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
@@ -2791,11 +3089,11 @@ impl Task for GenWorker {
                         // never saved (CAL-1046).
                         let kind = job.kind()
                         let again = job.retry_copy()
-                        let (kept, result) = match isolate_owned(GenRun { worker: w, job: job, test: context.contain_test, attempt: 0 }, run_job) {
+                        let (kept, result) = match isolate_owned(GenRun { worker: held, job: job, test: context.value.contain_test, attempt: 0 }, run_job) {
                             ok(back) => back,
-                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.contain_test, mut budget, mut out),
+                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.value.contain_test, mut budget, mut out),
                         }
-                        w = kept
+                        held = kept
                         let finished = match result {
                             Made.Finished(_, _, _, _, _) => true,
                             _ => false,
@@ -2803,9 +3101,9 @@ impl Task for GenWorker {
                         if finished {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
-                                    var saved = generated(chunk, rest, light, context.sections)
-                                    saved.spawn_due = w.mob_generation and not saved.upgrading
-                                    saved.legacy = w.legacy
+                                    var saved = generated(chunk, rest, light, context.value.sections)
+                                    saved.spawn_due = held[0].mob_generation and not saved.upgrading
+                                    saved.legacy = held[0].legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
                                 _ => {},
@@ -2817,21 +3115,22 @@ impl Task for GenWorker {
                     out.send(GenIn.Free)
                 },
             }
-            held = some(w)
         }
     }
 }
 
 // A generation job and the worker's copy it runs on, for `isolate_owned` (CAL-1046), with what
 // `--contain-test` panics on and which try it is.
+// `worker` is a 1-element `List<Worker>` so moving it in and out of `isolate_owned` moves a
+// 24-byte header instead of copying the multi-kilobyte `Worker` struct on every job.
 struct GenRun {
-    worker: Worker
+    worker: List<Worker>
     job: Job
     test: ContainTest
     attempt: u32
 }
 
-fn run_job(r: own GenRun) -> (Worker, Made) {
+fn run_job(r: own GenRun) -> (List<Worker>, Made) {
     let GenRun { worker: given, job: job, test: test, attempt: attempt } = r
     let hit = match job.kind() {
         JobKind.Terrain(x, z) => attempt == 0 and ContainTest.is(test.gen_once, x, z),
@@ -2842,7 +3141,7 @@ fn run_job(r: own GenRun) -> (Worker, Made) {
         panic("--contain-test: {job.kind().describe()} panics, try {attempt + 1}")
     }
     var w = given
-    let made = w.run(job)
+    let made = w[0].run(job)
     return (w, made)
 }
 
@@ -2850,14 +3149,14 @@ fn run_job(r: own GenRun) -> (Worker, Made) {
 // `changes` have it (CAL-1046): tried again, once, where it was copied to be, `again`, and
 // otherwise, or if that panics too, what one that went wrong makes, whose chunks the IO thread
 // is told never to write. Each panic is reported.
-fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (Worker, Made) {
+fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (List<Worker>, Made) {
     budget.spend(p)
     let lines = contained_report(Site.ChunkGen, p, [(String("Job"), kind.describe()), (String("Try"), String("1"))], String("Worker-Main"))
     var fresh = base.value.copy()
     caught_up(mut fresh, changes)
     if let retry = again {
         out.send(GenIn.Failed(List<(i32, i32)>(), lines))
-        match isolate_owned(GenRun { worker: fresh, job: retry, test: test, attempt: 1 }, run_job) {
+        match isolate_owned(GenRun { worker: [fresh], job: retry, test: test, attempt: 1 }, run_job) {
             ok(back) => return back,
             err(second) => {
                 budget.spend(second)
@@ -2866,13 +3165,13 @@ fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, cha
                 caught_up(mut last, changes)
                 out.send(GenIn.Failed(kind.chunks(), more))
                 let made = last.failed(kind, second.message.copy())
-                return (last, made)
+                return ([last], made)
             },
         }
     }
     out.send(GenIn.Failed(kind.chunks(), lines))
     let made = fresh.failed(kind, p.message.copy())
-    return (fresh, made)
+    return ([fresh], made)
 }
 
 // Has a new copy of the generator's worker take in what's changed of the templates since it was
@@ -2957,6 +3256,7 @@ struct GenState {
     // random source, for the chunks saved lit (D584).
     mobs: bool = false
     legacy: bool = false
+    pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
     epoch: u32 = 0
@@ -3039,8 +3339,8 @@ struct GenState {
     init_asks: Map<i64, bool> = Map<i64, bool>()
     init_held: Map<i64, bool> = Map<i64, bool>()
     init_saved: Map<i64, bool> = Map<i64, bool>()
-    context: ChunkContext? = none
-    light: LightStates? = none
+    context: Shared<ChunkContext>? = none
+    light: Shared<LightStates>? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
     // The chunks this run's generator parked as its thread settled (D683), which it carries on
     // from as from memory: their references aren't read back from those saves, as a park isn't a
@@ -3109,7 +3409,8 @@ impl Task for GenThread {
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(context.copy()) }
+        let shared_ctx = Shared(context)
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
         match setup_data(setup, mut s.lines) {
             ok(zip) => {
                 // One worker is made, and each thread gets a copy: reading vanilla's data on
@@ -3147,7 +3448,7 @@ impl Task for GenThread {
                         let tasks = Receiver<GenGiven>()
                         s.to_tasks = some(tasks.sender())
                         for _ in 0..s.workers {
-                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: context.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
+                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: shared_ctx.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
                         }
                     },
                     err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
@@ -3639,6 +3940,7 @@ impl GenOut {
         if holding and sched.chunk_jobs_out() == 0 {
             if s.closing {
                 if not s.close_sent {
+                    sched.flush_finishing()
                     _ = self.hand_snapshots(mut s, mut sched)
                     _ = park(mut s, mut sched)
                     self.drained(mut s)
@@ -3977,10 +4279,29 @@ impl GenOut {
         // Wanted finished, it's still handed back as each decoration beside it changes it till
         // its finishing starts, as vanilla's light sees what they put in its `ProtoChunk`.
         if what == INIT_FINISH {
-            if s.asked.contains(key) {
+            if not s.init_held.contains(key) {
+                if let ws = s.asked.remove(key) {
+                    var upgraded = List<GenWork>()
+                    for w in ws {
+                        var nw = w.copy()
+                        nw.init = false
+                        upgraded.push(nw)
+                    }
+                    s.asked.insert(key, upgraded)
+                    if let g = s.sched.take() {
+                        var sched = g
+                        sched.unwant_decorated(pos.x, pos.z)
+                        sched.want(pos.x, pos.z)
+                        s.sched = some(sched)
+                    }
+                }
+            } else {
                 if let g = s.sched.take() {
                     var sched = g
-                    sched.want(pos.x, pos.z)
+                    sched.mark_finishing(pos.x, pos.z)
+                    if s.asked.contains(key) {
+                        sched.want(pos.x, pos.z)
+                    }
                     s.sched = some(sched)
                 }
             }
@@ -3996,6 +4317,35 @@ impl GenOut {
         }
     }
 
+    fn deliver_snapshot(mut self, s: mut GenState, pos: ChunkPos, key: i64, saved: own SavedChunk) {
+        let context = s.context.copy() else return
+        if s.asked.contains(key) {
+            var waiting = List<GenWork>()
+            var handed = false
+            let works = s.asked.remove(key) ?? List<GenWork>()
+            for w in works {
+                if w.init {
+                    let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.value)
+                    self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
+                    handed = true
+                } else {
+                    waiting.push(w.copy())
+                }
+            }
+            if not waiting.is_empty() {
+                s.asked.insert(key, waiting)
+            }
+            if handed {
+                s.init_held.insert(key, true)
+                return
+            }
+        }
+        if s.init_held.contains(key) {
+            self.done.send(Done.Redecorated(pos, saved))
+            self.waker.wake()
+        }
+    }
+
     // Hands back each chunk wanted decorated as it is now (CAL-901): to each read for a level-34
     // holder that waits for it, the server holding it from then on, or, where the server holds
     // it, as `Done.Redecorated`, as a decoration beside it changed it.
@@ -4003,39 +4353,27 @@ impl GenOut {
         var any = false
         while let p = sched.take_snapshot() {
             let context = s.context.copy() else return any
-            if s.light == none {
-                s.light = some(LightStates.new())
-            }
-            let light = s.light.copy() else return any
             let pos = ChunkPos { x: p.x, z: p.z }
             let key = chunk_key(p.x, p.z)
-            let saved = decorated_saved(context, light, p)
-            any = true
-            if s.asked.contains(key) {
-                var waiting = List<GenWork>()
-                var handed = false
-                let works = s.asked.remove(key) ?? List<GenWork>()
-                for w in works {
+            var needs_init = false
+            if let ws = s.asked.find(key) {
+                for w in ws {
                     if w.init {
-                        let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.copy())
-                        self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
-                        handed = true
-                    } else {
-                        waiting.push(w.copy())
+                        needs_init = true
+                        break
                     }
                 }
-                if not waiting.is_empty() {
-                    s.asked.insert(key, waiting)
-                }
-                if handed {
-                    s.init_held.insert(key, true)
-                    continue
-                }
             }
-            if s.init_held.contains(key) {
-                self.done.send(Done.Redecorated(pos, saved))
-                self.waker.wake()
+            if not needs_init and not s.init_held.contains(key) {
+                continue
             }
+            any = true
+            if s.light == none {
+                s.light = some(Shared(LightStates.new()))
+            }
+            let light = s.light.copy() else return any
+            let saved = decorated_saved_with_lut(context.value, light.value, p, mut s.pack_lut)
+            self.deliver_snapshot(mut s, pos, key, saved)
         }
         return any
     }
@@ -4118,8 +4456,8 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     if let context = s.context {
         for p in held {
             let (x, z) = (p.x, p.z)
-            var data = parked_data(context.format, context.table, p.copy())
-            data.status = context.format.init_light_status()
+            var data = parked_data(context.value.format, context.value.table, p.copy())
+            data.status = context.value.format.init_light_status()
             fresh.peeked(x, z, Saved.Decorated(data))
             fresh.want_decorated(x, z, false)
         }
@@ -4861,7 +5199,16 @@ impl ChunkJobs {
     // Starts the IO thread, if it hasn't, and the generator's, with its workers.
     fn start(mut self) {
         let storage = self.storage.take() else return
-        _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker }) }
+        let cache_recent = not self.record_looks and self.context.contain_test.decode == none
+        var empty_chunk: Shared<Chunk>? = none
+        if cache_recent and self.context.sections > 0 {
+            var empty_secs = List<Section>()
+            for _ in 0..usize.wrap(self.context.sections) {
+                empty_secs.push(Section.new(self.context.table, self.context.format.plains))
+            }
+            empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
+        }
+        _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
         // The savers start with it, so what the generator saves has them too (D258).
         while self.savers < self.most {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }

@@ -294,6 +294,7 @@ pub struct Scheduler {
     init_wanted: Map<i64, bool> = Map<i64, bool>()
     // Those of them the server has as they are, not to hand back till a decoration changes them.
     init_quiet: Map<i64, bool> = Map<i64, bool>()
+    init_finishing: Set<i64> = Set<i64>()
     snapshots_due: Deque<i64> = Deque<i64>()
     snapshots_set: Set<i64> = Set<i64>()
     // What it parked, or the scheduler it was started again from did, carries on with of each
@@ -409,6 +410,7 @@ impl Scheduler {
         let k = chunk_key(x, z)
         _ = self.init_wanted.remove(k)
         _ = self.init_quiet.remove(k)
+        self.init_finishing.remove(k)
         if self.snapshots_set.contains(k) {
             self.snapshots_set.remove(k)
             var kept = Deque<i64>()
@@ -424,8 +426,34 @@ impl Scheduler {
 
     // The chunk at `k`, wanted decorated, is to be handed back as it is now, unless the server has
     // it as it is.
+    /// Suppresses intermediate `Redecorated` snapshots for a level-34 chunk already promoted to
+    /// `FINISH`, avoiding redundant `RegionChunk` copies and `to_chunk` packs before `FINISH`.
+    pub fn mark_finishing(mut self, x: i32, z: i32) {
+        let k = chunk_key(x, z)
+        self.init_finishing.insert(k)
+        self.snapshots_set.remove(k)
+    }
+
+    /// Re-queues any suppressed `init_finishing` chunks still wanted decorated, for clean shutdown.
+    pub fn flush_finishing(mut self) {
+        var keys = List<i64>()
+        for k in self.init_finishing {
+            keys.push(k)
+        }
+        self.init_finishing = Set<i64>()
+        for k in keys {
+            if self.init_wanted.contains(k) and not self.snapshots_set.contains(k) {
+                self.snapshots_set.insert(k)
+                self.snapshots_due.push_last(k)
+            }
+        }
+    }
+
     fn snapshot_due(mut self, k: i64) {
         if self.init_quiet.remove(k) != none {
+            return
+        }
+        if self.init_finishing.contains(k) {
             return
         }
         if not self.snapshots_set.contains(k) {
@@ -530,6 +558,7 @@ impl Scheduler {
         if state == RUNNING or state == DONE or not self.nodes[n].dependents.is_empty() {
             return
         }
+        let deps = self.needs(n)
         _ = self.nodes.remove(n)
         without(mut self.held_back, n)
         if kind_of(n) == FINISH {
@@ -540,7 +569,6 @@ impl Scheduler {
                 without(mut self.search_waiting[k], n)
             }
         }
-        let deps = self.needs(n)
         for d in deps {
             if self.nodes.contains(d) {
                 without(mut self.nodes[d].dependents, n)
@@ -1325,7 +1353,7 @@ impl Scheduler {
                 self.let_go_of_biomes(x, z)
             },
             Made.Decorated(job, problems) => {
-                let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, sets: sets, block_entities: changed_data, .. } = job
+                let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, sets: sets, block_entities: changed_data, changed_mask: changed_mask, .. } = job
                 // Its references, which its finishing saves, if it's to be finished (D288).
                 if self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(chunk_key(x, z)) {
                     self.refs.insert(chunk_key(x, z), refs)
@@ -1350,6 +1378,10 @@ impl Scheduler {
                 if not self.init_wanted.is_empty() {
                     for dz in -1..2 {
                         for dx in -1..2 {
+                            let bit = u16.wrap(1u32 << u32.wrap((dz + 1) * 3 + (dx + 1)))
+                            if (dx != 0 or dz != 0) and (changed_mask & bit) == 0u16 {
+                                continue
+                            }
                             let k = chunk_key(x + dx, z + dz)
                             let d = node(DECORATE, x + dx, z + dz)
                             if self.init_wanted.contains(k) and self.nodes.contains(d) and self.nodes[d].state == DONE {
@@ -1371,6 +1403,7 @@ impl Scheduler {
     /// Takes in that the chunk at `x`, `z` was finished, as a thread that made the server's chunk
     /// of it and kept it says.
     pub fn finished_at(mut self, x: i32, z: i32) {
+        self.init_finishing.remove(chunk_key(x, z))
         self.done(node(FINISH, x, z))
     }
 
@@ -1721,7 +1754,7 @@ impl Scheduler {
             if self.by_asking or self.scripted {
                 // Those 2 or less from it asked for before it and not decorated yet; in a
                 // replay, none, as it goes when it's let go, in the recording's order.
-                let asked = if self.scripted { 0u64 } else { self.nodes[n].asked }
+                let asked = if self.scripted or not self.nodes.contains(n) { 0u64 } else { self.nodes[n].asked }
                 for dz in -2..3 {
                     for dx in -2..3 {
                         let other = node(DECORATE, x + dx, z + dz)

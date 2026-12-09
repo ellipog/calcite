@@ -9,6 +9,7 @@ import nbt.tag.{Tag}
 import random.source.{RandomSource}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import world.block_facts.{REPLACEABLE, SOLID}
 import worldgen.codec.{field, float_field, int_field, int_of, map_of, no_key, type_of}
 import worldgen.facts.{BlockSet, Facts, direction_named}
 import worldgen.interval.{Thrown}
@@ -148,6 +149,143 @@ impl PredAccess for Region {
     fn pred_outside(self, y: i32) -> bool {
         return self.outside(y)
     }
+}
+
+/// Fast concrete `Region` predicate evaluator avoiding cross-module `BlockAccess.state` calls.
+pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let Env { facts: facts, .. } = e
+    var has_block_op: u8 = 0u8
+    var bx = 0
+    var by = 0
+    var bz = 0
+    match p {
+        Pred.Blocks { dx, dy, dz, .. } => {
+            has_block_op = 1u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Fluids { dx, dy, dz, .. } => {
+            has_block_op = 2u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Replaceable { dx, dy, dz } => {
+            has_block_op = 3u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Solid { dx, dy, dz } => {
+            has_block_op = 4u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Biomes(ids) => {
+            let b = try r.pred_biome(x, y, z)
+            for id in ids {
+                if id == b {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.Sturdy { dx, dy, dz, direction } => {
+            return try sturdy_at(e, r, x + dx, y + dy, z + dz, direction)
+        },
+        Pred.Survives { dx, dy, dz, state } => return try can_survive(e, r, state, x + dx, y + dy, z + dz),
+        Pred.InsideWorld { dy, .. } => return u32.wrap(y + dy - r.min_y) < u32.wrap(r.height),
+        Pred.AnyOf(preds) => {
+            for q in preds {
+                if try test_region(e, r, q, x, y, z) {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.AllOf(preds) => {
+            for q in preds {
+                if not try test_region(e, r, q, x, y, z) {
+                    return false
+                }
+            }
+            return true
+        },
+        Pred.Not(q) => return not try test_region(e, r, q.value, x, y, z),
+        Pred.True => return true,
+        Pred.Unobstructed => return true,
+        Pred.HeightRange { min, max } => {
+            let lo = e.ctx.resolve(min)
+            let hi = e.ctx.resolve(max)
+            return y >= lo and y <= hi
+        },
+        Pred.Volume { min_x, min_y, min_z, max_x, max_y, max_z, of } => {
+            var ox = min_x
+            while ox <= max_x {
+                var oz = min_z
+                while oz <= max_z {
+                    var oy = min_y
+                    while oy <= max_y {
+                        if not try test_region(e, r, of.value, x + ox, y + oy, z + oz) {
+                            return false
+                        }
+                        oy += 1
+                    }
+                    oz += 1
+                }
+                ox += 1
+            }
+            return true
+        },
+    }
+    var st = facts.ids.air_state
+    if r.chunk_reach == 1 {
+        let dx = u32.wrap((bx >> 4) - r.cx + 1)
+        let dz = u32.wrap((bz >> 4) - r.cz + 1)
+        if dx < 3u32 and dz < 3u32 {
+            let ry = by - r.min_y
+            if u32.wrap(ry) >= u32.wrap(r.height) {
+                st = facts.ids.void_air_state
+            } else {
+                let c = usize(dz * 3u32 + dx)
+                let sec = usize.wrap(ry >> 4)
+                let empty = if sec < 64usize {
+                    (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                } else {
+                    r.chunks[c].non_air[sec] == 0
+                }
+                if not empty {
+                    let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
+                    st = unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+                }
+            }
+        } else {
+            st = try r.state(facts, bx, by, bz)
+        }
+    } else {
+        st = try r.state(facts, bx, by, bz)
+    }
+    if has_block_op == 1u8 {
+        if let Pred.Blocks { set, .. } = p {
+            let b = unsafe { u32(facts.blocks_of_ptr().add(usize(st)).read()) }
+            let w = usize(b >> 6)
+            return w < set.words_len() and (unsafe { set.words_ptr().add(w).read() } & (1u64 << u64(b & 63))) != 0u64
+        }
+        return false
+    }
+    if has_block_op == 2u8 {
+        if let Pred.Fluids { mask, .. } = p {
+            let fl = (unsafe { u32(facts.fluids_ptr().add(usize(st)).read()) } >> 4) & 7u32
+            return (mask & (1u32 << fl)) != 0u32
+        }
+        return false
+    }
+    if has_block_op == 3u8 {
+        return (unsafe { facts.facts_ptr().add(usize(st)).read() } & REPLACEABLE) != 0u32
+    }
+    return (unsafe { facts.facts_ptr().add(usize(st)).read() } & SOLID) != 0u32
 }
 
 pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
