@@ -2330,6 +2330,7 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
         lut = [255u8; 65536]
     }
     var row = List<u32>()
+    var bvals = List<u32>()
     var sections = List<Section>()
     sections.reserve(count)
     for s in 0..count {
@@ -2344,15 +2345,23 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
             }
         }
         if not uniform_b {
+            if bvals.is_empty() {
+                bvals = [0u32; 64]
+            }
             var bi = quarts
-            for x in 0..4 {
-                for y in 0..4 {
-                    for z in 0..4 {
-                        b.set(x, y, z, u32.wrap(biomes[bi]))
-                        bi += 1
+            unsafe {
+                let bvp = bvals.as_mut_ptr()
+                let bp = biomes.as_ptr()
+                for x in 0..4usize {
+                    for y in 0..4usize {
+                        for z in 0..4usize {
+                            bvp.add((y << 4) | (z << 2) | x).write(u32.wrap(bp.add(bi).read()))
+                            bi += 1
+                        }
                     }
                 }
             }
+            b = PalettedContainer.from_values(u32.wrap(b0), biome_strategy, bvals)
         }
         if s >= stored {
             sections.push(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0))
@@ -2429,19 +2438,26 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                         continue
                     }
                     var word: u64 = 0
+                    var last_v: u16 = 0xFFFFu16
+                    var last_i: u8 = 0u8
                     for k in 0..16usize {
                         let v = rptr.add(k).read()
-                        var idx = lut_p.add(usize(v)).read()
-                        if idx == 255u8 {
-                            if plen < 16 {
-                                idx = u8.wrap(plen)
-                                pal[plen] = v
-                                lut_p.add(usize(v)).write(idx)
-                                plen += 1
-                            } else {
-                                overflow = true
-                                break
+                        var idx = last_i
+                        if v != last_v {
+                            idx = lut_p.add(usize(v)).read()
+                            if idx == 255u8 {
+                                if plen < 16 {
+                                    idx = u8.wrap(plen)
+                                    pal[plen] = v
+                                    lut_p.add(usize(v)).write(idx)
+                                    plen += 1
+                                } else {
+                                    overflow = true
+                                    break
+                                }
                             }
+                            last_v = v
+                            last_i = idx
                         }
                         word = word | (u64(idx) << u64(k << 2))
                         pcnt[usize(idx)] += 1
@@ -2652,118 +2668,119 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                 err(_) => {},
             }
         }
-        // Fast single-pass 5..8-bit palette builder for sections with 17..=256 distinct states,
-        // using a stack open-addressed hash table (0 = empty, key stored as v + 1) and packing
-        // directly without `PalettedContainer.from_values` or `PalettedContainer.counts`.
-        var pal256: [u16; 256] = [0u16; 256]
-        var pcnt256: [i32; 256] = [0; 256]
-        var ht_key: [u32; 512] = [0u32; 512]
-        var ht_val: [u8; 512] = [0u8; 512]
-        var idx4096: [u8; 4096] = [0u8; 4096]
-        pal256[0] = air16
-        let h0 = usize.wrap(((u64(air16) * 2654435761u64) >> 23) & 511u64)
-        ht_key[h0] = u32(air16) + 1u32
-        ht_val[h0] = 0u8
-        var plen256: usize = 1
-        var last_v2 = air16
-        var last_idx2: u8 = 0u8
-        var overflow256 = false
-        unsafe {
-            let sp = f.states.as_ptr().add(base)
-            for i in 0..4096usize {
-                let v = sp.add(i).read()
-                var idx = last_idx2
-                if v != last_v2 {
-                    let key = u32(v) + 1u32
-                    var slot = usize.wrap(((u64(v) * 2654435761u64) >> 23) & 511u64)
-                    loop {
-                        let k = ht_key[slot]
-                        if k == key {
-                            idx = ht_val[slot]
-                            break
-                        }
-                        if k == 0u32 {
-                            if plen256 >= 256 {
-                                overflow256 = true
-                                break
-                            }
-                            idx = u8.wrap(plen256)
-                            pal256[plen256] = v
-                            ht_key[slot] = key
-                            ht_val[slot] = idx
-                            plen256 += 1
-                            break
-                        }
-                        slot = (slot + 1) & 511usize
-                    }
-                    if overflow256 {
-                        break
-                    }
-                    last_v2 = v
-                    last_idx2 = idx
-                }
-                idx4096[i] = idx
-                pcnt256[usize(idx)] += 1
-            }
-        }
-        if not overflow256 {
-            let bits: usize = if plen256 <= 32 { 5 } else if plen256 <= 64 { 6 } else if plen256 <= 128 { 7 } else { 8 }
-            let per_long = 64usize / bits
-            let nlongs = (4096usize + per_long - 1) / per_long
-            var longs2: List<i64> = [0; nlongs]
-            unsafe {
-                let lp = longs2.as_mut_ptr()
-                var src: usize = 0
-                for w in 0..nlongs {
-                    var word: u64 = 0
-                    var shift: u64 = 0
-                    let take = if src + per_long <= 4096 { per_long } else { 4096 - src }
-                    for _ in 0..take {
-                        word = word | (u64(idx4096[src]) << shift)
-                        shift += u64(bits)
-                        src += 1
-                    }
-                    lp.add(w).write(i64.wrap(word))
-                }
-            }
-            var entries = List<u32>()
-            var counts = List<i32>()
-            entries.reserve(plen256)
-            counts.reserve(plen256)
-            for p in 0..plen256 {
-                entries.push(u32(pal256[p]))
-                counts.push(pcnt256[p])
-            }
-            let (ne, tk, fl, tfl, li, po) = table.count_palette(entries, counts)
-            let cached_disk2: Shared<Packed>? = if cache_disk and v0 == air16 {
-                some(Shared(Packed { palette: entries.copy(), data: some(longs2.copy()) }))
-            } else {
-                none
-            }
-            match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs2) }) {
-                ok(states) => {
-                    sections.push(Section.from_counted_packed(states, b, cached_disk2, ne, tk, fl, tfl, li, po))
-                    continue
-                },
-                err(_) => {},
-            }
-        }
-        if row.is_empty() {
-            row = [AIR_STATE; 4096]
-        }
-        unsafe {
-            let sp = f.states.as_ptr().add(base)
-            let rp = row.as_mut_ptr()
-            for i in 0..4096usize {
-                rp.add(i).write(u32(sp.add(i).read()))
-            }
-        }
-        let states = PalettedContainer.from_values(AIR_STATE, strategy, row)
-        sections.push(Section.from(table, states, b))
+        sections.push(pack_section_wide(table, f.states, base, v0, air16, cache_disk, b, mut row))
     }
     var chunk = Chunk.of(f.min_y, sections)
     chunk.prime_finals_flat(table, f.states, non_air)
     return chunk
+}
+
+// Out-of-line 5..8-bit and global fallback section packer so `to_chunk_with_lut`'s hot 4-bit path
+// never allocates or zero-fills the 8 KiB stack hash table and index buffers on every section.
+fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0: u16, air16: u16, cache_disk: bool, b: own PalettedContainer, row: mut List<u32>) -> Section {
+    let strategy = table.block_strategy()
+    var pal256: [u16; 256] = [0u16; 256]
+    var pcnt256: [i32; 256] = [0; 256]
+    var ht_key: [u32; 512] = [0u32; 512]
+    var ht_val: [u8; 512] = [0u8; 512]
+    var idx4096: [u8; 4096] = [0u8; 4096]
+    pal256[0] = air16
+    let h0 = usize.wrap(((u64(air16) * 2654435761u64) >> 23) & 511u64)
+    ht_key[h0] = u32(air16) + 1u32
+    ht_val[h0] = 0u8
+    var plen256: usize = 1
+    var last_v2 = air16
+    var last_idx2: u8 = 0u8
+    var overflow256 = false
+    unsafe {
+        let sp = states_flat.as_ptr().add(base)
+        for i in 0..4096usize {
+            let v = sp.add(i).read()
+            var idx = last_idx2
+            if v != last_v2 {
+                let key = u32(v) + 1u32
+                var slot = usize.wrap(((u64(v) * 2654435761u64) >> 23) & 511u64)
+                loop {
+                    let k = ht_key[slot]
+                    if k == key {
+                        idx = ht_val[slot]
+                        break
+                    }
+                    if k == 0u32 {
+                        if plen256 >= 256 {
+                            overflow256 = true
+                            break
+                        }
+                        idx = u8.wrap(plen256)
+                        pal256[plen256] = v
+                        ht_key[slot] = key
+                        ht_val[slot] = idx
+                        plen256 += 1
+                        break
+                    }
+                    slot = (slot + 1) & 511usize
+                }
+                if overflow256 {
+                    break
+                }
+                last_v2 = v
+                last_idx2 = idx
+            }
+            idx4096[i] = idx
+            pcnt256[usize(idx)] += 1
+        }
+    }
+    if not overflow256 {
+        let bits: usize = if plen256 <= 32 { 5 } else if plen256 <= 64 { 6 } else if plen256 <= 128 { 7 } else { 8 }
+        let per_long = 64usize / bits
+        let nlongs = (4096usize + per_long - 1) / per_long
+        var longs2: List<i64> = [0; nlongs]
+        unsafe {
+            let lp = longs2.as_mut_ptr()
+            var src: usize = 0
+            for w in 0..nlongs {
+                var word: u64 = 0
+                var shift: u64 = 0
+                let take = if src + per_long <= 4096 { per_long } else { 4096 - src }
+                for _ in 0..take {
+                    word = word | (u64(idx4096[src]) << shift)
+                    shift += u64(bits)
+                    src += 1
+                }
+                lp.add(w).write(i64.wrap(word))
+            }
+        }
+        var entries = List<u32>()
+        var counts = List<i32>()
+        entries.reserve(plen256)
+        counts.reserve(plen256)
+        for p in 0..plen256 {
+            entries.push(u32(pal256[p]))
+            counts.push(pcnt256[p])
+        }
+        let (ne, tk, fl, tfl, li, po) = table.count_palette(entries, counts)
+        let cached_disk2: Shared<Packed>? = if cache_disk and v0 == air16 {
+            some(Shared(Packed { palette: entries.copy(), data: some(longs2.copy()) }))
+        } else {
+            none
+        }
+        match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs2) }) {
+            ok(states) => return Section.from_counted_packed(states, b, cached_disk2, ne, tk, fl, tfl, li, po),
+            err(_) => {},
+        }
+    }
+    if row.is_empty() {
+        row = [AIR_STATE; 4096]
+    }
+    unsafe {
+        let sp = states_flat.as_ptr().add(base)
+        let rp = row.as_mut_ptr()
+        for i in 0..4096usize {
+            rp.add(i).write(u32(sp.add(i).read()))
+        }
+    }
+    let states = PalettedContainer.from_values(AIR_STATE, strategy, row)
+    return Section.from(table, states, b)
 }
 
 // The settings `place template` places a template with (CAL-362): its mirror and rotation,
