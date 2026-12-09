@@ -9344,7 +9344,7 @@ impl Entities {
         return self.mob_boat_boxes(a)
     }
 
-    fn mob_boat_boxes(self, a: Mob) -> List<Aabb> {
+    pub fn mob_boat_boxes(self, a: Mob) -> List<Aabb> {
         if not self.any_boats {
             return List<Aabb>()
         }
@@ -14597,6 +14597,12 @@ impl Entities {
     // its again, `getNavigation`; its `ENTITY_DISMOUNT` where what it rode is, `removeVehicle`; and
     // it put where it gets off, `dismountVehicle`. The mob, from where it's put, for its tick to go
     // on with.
+    // The mob `mob` at `i` off what it rides, synchronously mid-tick (CAL-1230, CAL-1498): what
+    // it steered given back its navigation and move control, `boat_top` and `mount_box` cleared,
+    // `ENTITY_DISMOUNT` queued at `heard` where what it rode is, `stop_riding` + `seat_off`
+    // moving it to the vehicle's dismount spot, and `body.others` / `teleport_boxes` refreshed so
+    // any following teleport or travel sees the post-dismount colliders (including a dismounted
+    // adult `HappyGhast`'s `still_timeout` box).
     fn off_underwater<B: CollisionBlocks>(mut self, i: usize, mob: own Mob, f: Facts, m: MovementStates, blocks: B, heard: usize) -> Mob? {
         var a = mob
         let id = a.living.body.id
@@ -14607,6 +14613,7 @@ impl Entities {
             }
         }
         a.mount_box = none
+        a.living.body.boat_top = none
         self.all[i] = some(Entity.Mob(a))
         if let v = vehicle {
             self.heard = heard
@@ -14615,9 +14622,14 @@ impl Entities {
             self.seat_off(f, m, blocks)
         }
         let held = self.all[i].take() else return none
-        let Entity.Mob(off) = held else {
+        let Entity.Mob(off_mob) = held else {
             self.all[i] = some(held)
             return none
+        }
+        var off = off_mob
+        off.living.body.others = self.mob_boat_boxes(off)
+        if self.any_boats {
+            off.living.teleport_boxes = self.teleport_colliders(id)
         }
         return some(off)
     }
@@ -14737,7 +14749,24 @@ impl Entities {
         // The range its sensors test with, any mob's last, and that its own sensors leave (CAL-697).
         a.sensor_range = self.sensor_range
         a.gone_before_ai = a.living.body.removed
-        let entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
+        var bred_now = bred_before
+        var entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
+        if let pending = a.fox_tp_dismount.take() {
+            // Seated `Fox` eating Chorus Fruit (`TeleportRandomlyConsumeEffect.apply`, CAL-1498):
+            // attempt 0 was drawn around the seated position; now synchronously run `stopRiding()`
+            // (`ENTITY_DISMOUNT`, move to vehicle dismount spot, refresh colliders) before
+            // capturing `oldPos` and running attempt 0 + retries `1..15` around `oldPos`.
+            self.sensor_range = a.sensor_range
+            self.level_random = a.level_random.take()
+            bred_now = self.keep_shown(id, mut a) or bred_now
+            let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
+            a = off
+            a.sensor_range = self.sensor_range
+            a.level_random = self.level_random.take()
+            a.fox_finish_dismount_teleport(pending, lf, f, m, blocks, items, min_y, players, mut sounds)
+            self.fox_near(mut a, players)
+            entered = a.tick_thinking_after_fox(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
+        }
         self.sensor_range = a.sensor_range
         self.level_random = a.level_random.take()
         // A parrot that sat on a shoulder, noted for those ticking after it (CAL-487).
@@ -14782,7 +14811,6 @@ impl Entities {
         }
         // `Raider.ObtainRaidLeaderBannerGoal.tick` runs `pickUpItem` inside `serverAiStep` before
         // `travel()` and `pushEntities()` (CAL-1419).
-        var bred_now = bred_before
         if a.banner_take >= 0 {
             let item = a.banner_take
             a.banner_take = -1

@@ -2395,6 +2395,16 @@ fn is_teleport_shown(s: Shown) -> bool {
     }
 }
 
+// Whether what's shown is a totem random-teleport game event (`ENTITY_DISMOUNT` or `TELEPORT`)
+// that must flush after `ClientboundDamageEvent` and before `EntityEvent(35)` in exact Vanilla
+// order alongside `EntityEvent(46)`, sound, and `LevelEvent(2017)` (CAL-1498).
+fn is_totem_tp_event(s: Shown) -> bool {
+    return match s {
+        Shown.GameEvent((name, _, _, _, _)) => name == "minecraft:entity_dismount" or name == "minecraft:teleport",
+        _ => false,
+    }
+}
+
 // Whether what's shown is particles spread, `Shown.Spread`.
 fn is_spread(s: Shown) -> bool {
     return match s {
@@ -26314,6 +26324,7 @@ impl Network {
             Shown.Mount(v) => return self.shown_mount(es, d, id, v),
             Shown.Boarded(shown) => return self.shown_boarded(es, d, id, shown),
             Shown.Dismount(_) => return self.shown_dismount(es, d, id),
+            Shown.DismountInPlace(_) => return self.shown_dismount_in_place(es, d, id),
             Shown.Outgrown(shown) => return self.shown_outgrown(es, d, id, shown),
             Shown.Ejected => {
                 // `ejectPassengers` of the mob (CAL-487), last first: each off it, `stopRiding`,
@@ -29086,6 +29097,55 @@ impl Network {
             self.post_by_entity(d, "minecraft:entity_dismount", at, by)
         }
         return all
+    }
+
+    // `show_one`'s `Shown.DismountInPlace` (CAL-1498): like `shown_dismount`, but uses
+    // `leave_for_travel` so `seat_off` does not overwrite an already-teleported mob's position.
+    fn shown_dismount_in_place(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        let by = all.list.event_source(id)
+        var was: (f64, f64, f64)? = none
+        if let v = all.list.vehicle_of(id) {
+            if let p = all.list.place(v) {
+                was = some(p)
+            }
+        }
+        all.list.leave_for_travel(id)
+        if let at = was {
+            self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+        }
+        return all
+    }
+
+    // Synchronously dismounts `mob` (id `target`) inside `all` when a totem's
+    // `TeleportRandomlyConsumeEffect.apply` drew attempt 0 around the seated coordinates and now
+    // calls `user.stopRiding()` before capturing `oldPos` and running attempt 0 + retries `1..15`
+    // (CAL-1498).
+    fn dismount_mob_for_warded_tp(mut self, all: mut LevelEntities, d: usize, target: i32, mob: own Mob, heard: usize) -> Mob {
+        all.list.give_back_mob(mob)
+        let by = all.list.event_source(target)
+        var was: (f64, f64, f64)? = none
+        if let v = all.list.vehicle_of(target) {
+            if let p = all.list.place(v) {
+                was = some(p)
+            }
+        }
+        all.list.stop_riding(target)
+        if all.list.has_unseated() {
+            if let f = self.block_facts(d) {
+                let mv = self.movement.take() ?? MovementStates.new(f)
+                all.list.seat_off(f, mv, self.levels[d])
+                self.movement = some(mv)
+            }
+        }
+        var out = all.list.lend_mob(target) ?? panic("mob {target} went missing during totem dismount")
+        out.living.body.boat_top = none
+        out.living.body.others = all.list.mob_boat_boxes(out)
+        out.living.teleport_boxes = all.list.teleport_colliders(target)
+        if let at = was {
+            out.living.show(Shown.GameEvent((String("minecraft:entity_dismount"), at, none, by, false)), heard)
+        }
+        return out
     }
 
     // `show_one`'s `Shown.Outgrown`, in a function of its own, so its locals aren't in a debug
@@ -39151,8 +39211,12 @@ impl Network {
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
-            some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
-            none => mob.hurt(lf, lf.damage, dmg, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
+            some(p) => mob.hurt_part_defer_dismount(lf, lf.damage, dmg, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
+            none => mob.hurt_defer_dismount(lf, lf.damage, dmg, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
+        }
+        if let pending = mob.warded_tp_dismount.take() {
+            mob = self.dismount_mob_for_warded_tp(mut all, d, target, mob, sounds.len())
+            mob.finish_warded_teleport(pending, lf, self.levels[d], mut sounds, mut missing)
         }
         if ward.totem != none {
             mob.living.teleport_boxes.clear()
@@ -39287,7 +39351,7 @@ impl Network {
         var rest = List<Shown>()
         var rest_after = List<usize>()
         for n in 0..mob.living.shown.len() {
-            if n >= shown_before and is_game_event(mob.living.shown[n]) {
+            if n >= shown_before and is_game_event(mob.living.shown[n]) and not (h.totem and is_totem_tp_event(mob.living.shown[n])) {
                 posted.push(mob.living.shown[n].copy())
                 posted_after.push(mob.living.shown_after[n])
             } else {
@@ -39330,8 +39394,8 @@ impl Network {
             } else if n >= shown_before and h.hurt and squid_kind(mob.species) and is_spread(mob.living.shown[n]) {
                 late.push(mob.living.shown[n].copy())
                 took_shown = true
-            } else if n >= shown_before and h.hurt and h.totem and is_teleport_shown(mob.living.shown[n]) {
-                // A totem's teleport too, before its event 35 (CAL-495).
+            } else if n >= shown_before and h.hurt and h.totem and (is_teleport_shown(mob.living.shown[n]) or is_totem_tp_event(mob.living.shown[n])) {
+                // A totem's teleport too, before its event 35 (CAL-495, CAL-1498).
                 hearts.push(mob.living.shown[n].copy())
                 hearts_after.push(mob.living.shown_after[n])
                 took_shown = true
@@ -71187,8 +71251,13 @@ impl Network {
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         let h = match part {
-            some(p) => mob.hurt_part(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
-            none => mob.hurt(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
+            some(p) => mob.hurt_part_defer_dismount(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
+            none => mob.hurt_defer_dismount(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
+        }
+        if let pending = mob.warded_tp_dismount.take() {
+            let target_id = mob.living.body.id
+            mob = self.dismount_mob_for_warded_tp(mut es, d, target_id, mob, sounds.len())
+            mob.finish_warded_teleport(pending, lf, self.levels[d], mut sounds, mut missing)
         }
         if ward.totem != none {
             mob.living.teleport_boxes.clear()
@@ -71254,7 +71323,7 @@ impl Network {
             var rest = List<Shown>()
             var rest_after = List<usize>()
             for n in 0..mob.living.shown.len() {
-                if n >= shown_before {
+                if n >= shown_before and not (h.totem and is_totem_tp_event(mob.living.shown[n])) {
                     if let Shown.GameEvent(g) = mob.living.shown[n] {
                         posted.push(g.copy())
                         continue
@@ -71321,7 +71390,7 @@ impl Network {
                         ink.push(mob.living.shown[n].copy())
                         took_any = true
                         continue
-                    } else if h.totem and is_teleport_shown(mob.living.shown[n]) {
+                    } else if h.totem and (is_teleport_shown(mob.living.shown[n]) or is_totem_tp_event(mob.living.shown[n])) {
                         saved.push(mob.living.shown[n].copy())
                         saved_after.push(mob.living.shown_after[n])
                         took_any = true
@@ -71392,6 +71461,11 @@ impl Network {
                 },
                 Shown.Level((kind, x, y, z, data)) => {
                     self.levels[d].level_event(kind, x, y, z, data)
+                    self.send_level_events_with(d, mut con)
+                },
+                Shown.GameEvent(g) => {
+                    self.send_level_events_with(d, mut con)
+                    self.post_shown(d, [g])
                     self.send_level_events_with(d, mut con)
                 },
                 _ => {},
@@ -73172,6 +73246,75 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
+        // When feeding a baby `Horse`/`Donkey`/`Mule`/`Camel`/`Llama` brings `age` from `< 0` to
+        // `>= 0` inside `mob.interact` (`AgeableMob.setAge` -> `refreshDimensions` ->
+        // `fudgePositionAfterSizeChange` + `ageBoundaryReached` -> `stopRiding`), synchronously
+        // run `settle_growth` and `Outgrown` boat dismount BEFORE playing `entity.*.eat` and
+        // emitting `GameEvent.EAT` / `GameEvent.ENTITY_INTERACT` at the new coordinates (CAL-1498).
+        var outgrown_now: (i32, f32)? = none
+        if not mob.living.shown.is_empty() {
+            var kept_shown = List<Shown>()
+            var kept_after = List<usize>()
+            for i in 0..mob.living.shown.len() {
+                if let Shown.Outgrown(o) = mob.living.shown[i] {
+                    outgrown_now = some(o)
+                } else {
+                    kept_shown.push(mob.living.shown[i].copy())
+                    kept_after.push(mob.living.shown_after[i])
+                }
+            }
+            if outgrown_now != none {
+                mob.living.shown = kept_shown
+                mob.living.shown_after = kept_after
+            }
+        }
+        let grew_now = mob.grown_from != none
+        if grew_now {
+            if let f = self.block_facts(d) {
+                let mv = self.movement.take() ?? MovementStates.new(f)
+                mob.border = some(self.border_of(d))
+                mob.settle_growth(f, mv, self.levels[d])
+                self.movement = some(mv)
+            }
+        }
+        var dismounted_growth = false
+        if let (v, width) = outgrown_now {
+            let grown_id = mob.living.body.id
+            es.list.give_back_mob(mob)
+            var outgrew_boat = false
+            if es.list.vehicle_of(grown_id) == some(v) {
+                if let boat = es.list.lend_boat(v) {
+                    outgrew_boat = not (width < boat.body.width)
+                    es.list.give_back_boat(boat)
+                }
+            }
+            if outgrew_boat {
+                es = self.shown_dismount(es, d, grown_id)
+                if es.list.has_unseated() {
+                    if let f = self.block_facts(d) {
+                        let mv = self.movement.take() ?? MovementStates.new(f)
+                        es.list.seat_off(f, mv, self.levels[d])
+                        self.movement = some(mv)
+                    }
+                }
+                dismounted_growth = true
+                extra_heard = true
+            }
+            mob = es.list.lend_mob(grown_id) ?? panic("mob {grown_id} went missing during growth dismount")
+        }
+        if grew_now or dismounted_growth {
+            let (nx, ny, nz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+            for k in 0..done.sounds.len() {
+                done.sounds[k].x = nx
+                done.sounds[k].y = ny
+                done.sounds[k].z = nz
+            }
+            for k in 0..mob.living.shown.len() {
+                if let Shown.GameEvent((name, _, state, by, asked)) = mob.living.shown[k].copy() {
+                    mob.living.shown[k] = Shown.GameEvent((name, (nx, ny, nz), state, by, asked))
+                }
+            }
+        }
         // Where the mob passed, the player's item's own use on it, `ItemStack.interactLivingEntity`
         // (CAL-179): an equippable put on as it's used, as a saddle, `equipOnTarget`; else a dye on
         // a sheep, `DyeItem`, its colour that, the dye's use heard from it by all but the player,

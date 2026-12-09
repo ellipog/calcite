@@ -1,0 +1,680 @@
+/// Unit tests for CAL-1498 (Round 40 normal-play fixes for `animals` #1-#2):
+///  1. `animals` #1: Seated `Fox` eating Chorus Fruit (`Mob.fox_ai_start` -> `fox_eats` ->
+///     `mob_teleport_randomly`) and seated mob saved by a `teleport_randomly` totem
+///     (`mob_teleport_warded`) synchronously run `stopRiding()` (`GameEvent.ENTITY_DISMOUNT`,
+///     dismount spot, collider refresh) AFTER drawing attempt 0 around the seated position and
+///     BEFORE capturing `oldPos`, running retries `1..15` around `oldPos`, teleporting, emitting
+///     `EntityEvent(46)`, `GameEvent.TELEPORT`, sound, and `LevelEvent(2017)` — and `seat_off`
+///     does NOT snap the teleported mob back to the vehicle dismount spot.
+///  2. `animals` #2: Feeding a baby `Horse`/`Donkey`/`Mule`/`Camel`/`Llama` to adulthood inside
+///     `Network.interact_with` synchronously runs (a) `settle_growth` (`fudgePositionAfterSizeChange`,
+///     clearing `grown_from`) and (b) `Outgrown` boat dismount (`GameEvent.ENTITY_DISMOUNT` +
+///     dismount spot) BEFORE playing `entity.*.eat` and emitting `GameEvent.EAT` /
+///     `GameEvent.ENTITY_INTERACT` at the new post-fudge/post-dismount coordinates.
+module test.cal_1498
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract}
+import protocol.state.{State}
+import random.source.{RandomSource}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.attributes.{Wearing}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Shown, Warding}
+import world.loot.{LootParams}
+import world.minecart.{Minecart}
+import world.mob.{FOX, Mob, MobLight}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1a_seated_fox_chorus_fruit(v)
+    fix1b_seated_mob_warded_teleport(v, rsa)
+    fix2a_baby_horse_camel_boat_growth(v, rsa)
+    fix2b_baby_equine_camel_llama_wall_fudge(v, rsa)
+    println("ok")
+}
+
+struct FoxWorld {
+    stone: u32
+    sealed: bool = false
+}
+
+impl CollisionBlocks for FoxWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if x < -64 or x >= 64 or z < -64 or z >= 64 {
+            return none
+        }
+        if self.sealed {
+            if y >= 1 and y <= 12 {
+                // Leave only a tiny 2x1x2 air pocket for the boat at (0, 1, 0) so all 16
+                // randomTeleport attempts fail within the 16-block diameter!
+                if x >= 0 and x <= 1 and y == 1 and z >= 0 and z <= 1 {
+                    return some(0u32)
+                }
+                return some(self.stone)
+            }
+        }
+        return some(if y < 1 { self.stone } else { 0u32 })
+    }
+}
+
+impl EntityTicking for FoxWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        return chunk_x >= -4 and chunk_x < 4 and chunk_z >= -4 and chunk_z < 4
+    }
+
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        return self.ticks_entities(chunk_x, chunk_z)
+    }
+}
+
+impl Rain for FoxWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for FoxWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+
+    fn end_leads_within(self) -> bool {
+        return false
+    }
+
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        return none
+    }
+
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl MobLight for FoxWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = x + y + z
+        return 0.0f32
+    }
+
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return true
+    }
+
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = x + y + z
+        return none
+    }
+
+    fn bright_outside(self) -> bool {
+        return false
+    }
+
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Warding for FoxWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl NavLevel for FoxWorld {
+    fn level_time(self) -> i64 {
+        return 0
+    }
+
+    fn top_y(self) -> i32 {
+        return 319
+    }
+
+    fn sent_first(self) -> u64 {
+        return 0
+    }
+
+    fn sent_total(self) -> u64 {
+        return 0
+    }
+
+    fn sent_at(self, i: u64) -> SentBlock {
+        return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 }
+    }
+}
+
+struct ChorusItems {}
+
+impl StackSizes for ChorusItems {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for ChorusItems {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        let Tag.Compound(m) = stack else return none
+        if not m.contains("components") {
+            return none
+        }
+        let Tag.Compound(c) = m["components"].copy() else return none
+        if not c.contains(name.copy()) {
+            return none
+        }
+        return some(c[name].copy())
+    }
+
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+fn chorus_stack() -> Tag {
+    let snbt = "\{id:\"minecraft:chorus_fruit\",count:1,components:\{\"minecraft:food\":\{nutrition:4,saturation:2.4f,can_always_eat:1b\},\"minecraft:consumable\":\{on_consume_effects:[\{type:\"minecraft:teleport_randomly\",diameter:16.0f\}]\}\}\}"
+    return parse(snbt)!
+}
+
+fn parse_float(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_pos(out: String) -> (f64, f64, f64) {
+    let lo = out.find("[") ?? panic("expected '[' in Pos output: {out}")
+    let hi = out.find("]") ?? panic("expected ']' in Pos output: {out}")
+    let parts = out[lo + 1..hi].split(",")
+    assert(parts.len() == 3, "expected 3 coords in Pos output: {out}")
+    var coords = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") or s.ends_with("f") {
+            s = s[0..s.len() - 1]
+        }
+        coords.push(f64.parse(s) ?? panic("bad coord '{s}' in: {out}"))
+    }
+    return (coords[0], coords[1], coords[2])
+}
+
+fn dist2d(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let dx = a.0 - b.0
+    let dz = a.2 - b.2
+    return (dx * dx + dz * dz).sqrt()
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1a (`animals` #1): Directly verifies seated `Fox` eating Chorus Fruit on `Entities`:
+//  - Boat + Fox: synchronously emits `GameEvent.ENTITY_DISMOUNT` BEFORE `EntityEvent(46)`,
+//    `GameEvent.TELEPORT`, `entity.fox.teleport`, `LevelEvent(2017)`, and `GameEvent.EAT`;
+//    computes `TELEPORT` and `LevelEvent(2017)` from the boat's DISMOUNT spot (not seated spot);
+//    does NOT emit `Shown.Dismount`; and `seat_off` leaves the fox at its teleported destination!
+//  - Minecart + Fox: same synchronous dismount + teleport without snap-back.
+//  - Sealed chamber + Boat + Fox (all 16 teleport attempts fail): still dismounts synchronously
+//    to the boat's dismount spot, emits `ENTITY_DISMOUNT` and `EAT` at the dismount spot.
+//  - Unseated Fox control: teleports cleanly with zero regressions.
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn fix1a_seated_fox_chorus_fruit(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let stone_block = f.block_named(String("minecraft:stone")) ?? panic("missing stone block")
+    let stone = f.default_state(stone_block)
+    let fox_kind = 1u32
+    let nobody = List<Follower>()
+    let open_w = FoxWorld { stone: stone, sealed: false }
+
+    // 1. Seated Fox in Oak Boat eating Chorus Fruit:
+    var store = Entities.new()
+    let boat = Boat.placed(10, 1001, 0.5, 1.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    store.add_boat(boat)
+    var fox = Mob.made(lf, mf, FOX, fox_kind, 11, 2002, 0.5, 1.0, 0.5)
+    fox.living.body.on_ground = true
+    fox.fox.since_eaten = 600
+    fox.living.equipment[0] = some(chorus_stack())
+    store.add_mob(fox)
+    assert(store.start_riding(11, 10, true), "Fix 1a: fox must mount boat")
+    // Verify `start_riding` preserved `on_ground == true` (matching Vanilla `Entity.startRiding`).
+    let mounted = store.lend_mob(11) ?? panic("missing fox 11")
+    let seated_pos = (mounted.living.body.x, mounted.living.body.y, mounted.living.body.z)
+    assert(mounted.living.body.on_ground, "Fix 1a: mounted fox must preserve on_ground == true")
+    store.give_back_mob(mounted)
+
+    store.begin_tick()
+    var sounds = List<EntitySound>()
+    while store.tick_next(u64.MAX, f, m, t, lf, ChorusItems {}, open_w, -64, false, nobody, mut sounds) {}
+    store.end_tick()
+
+    // Check `shown` ordering: ENTITY_DISMOUNT -> Event(46) -> TELEPORT -> Level(2017) -> EAT, and NO Shown.Dismount!
+    let shown = store.take_shown()
+    var idx_dismount: i32 = -1
+    var idx_event46: i32 = -1
+    var idx_teleport: i32 = -1
+    var idx_level2017: i32 = -1
+    var idx_eat: i32 = -1
+    var tp_origin = (0.0, 0.0, 0.0)
+    var lvl_origin = (0, 0, 0)
+    for k in 0..shown.len() {
+        match shown[k] {
+            Shown.Dismount(_) => panic("Fix 1a: seated fox chorus fruit must NOT queue deferred Shown.Dismount"),
+            Shown.GameEvent((name, at, _, _, _)) => {
+                if name == "minecraft:entity_dismount" and idx_dismount < 0 {
+                    idx_dismount = i32.wrap(k)
+                } else if name == "minecraft:teleport" and idx_teleport < 0 {
+                    idx_teleport = i32.wrap(k)
+                    tp_origin = at
+                } else if name == "minecraft:eat" and idx_eat < 0 {
+                    idx_eat = i32.wrap(k)
+                }
+            },
+            Shown.Event(ev) => {
+                if ev == 46i8 and idx_event46 < 0 {
+                    idx_event46 = i32.wrap(k)
+                }
+            },
+            Shown.Level((kind, lx, ly, lz, _)) => {
+                if kind == 2017 and idx_level2017 < 0 {
+                    idx_level2017 = i32.wrap(k)
+                    lvl_origin = (lx, ly, lz)
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(idx_dismount >= 0, "Fix 1a: expected GameEvent.ENTITY_DISMOUNT")
+    assert(idx_event46 > idx_dismount, "Fix 1a: Event(46) ({idx_event46}) must come AFTER ENTITY_DISMOUNT ({idx_dismount})")
+    assert(idx_teleport > idx_event46, "Fix 1a: TELEPORT ({idx_teleport}) must come AFTER Event(46) ({idx_event46})")
+    assert(idx_level2017 > idx_teleport, "Fix 1a: LevelEvent(2017) ({idx_level2017}) must come AFTER TELEPORT ({idx_teleport})")
+    assert(idx_eat > idx_level2017, "Fix 1a: GameEvent.EAT ({idx_eat}) must come AFTER LevelEvent(2017) ({idx_level2017})")
+
+    // `TELEPORT` and `LevelEvent(2017)` must originate from the boat's DISMOUNT spot, NOT the seated spot!
+    assert(dist2d(tp_origin, seated_pos) > 0.2 or (tp_origin.1 - seated_pos.1).abs() > 0.1, "Fix 1a: TELEPORT origin {tp_origin} must be boat dismount spot, not seated spot {seated_pos}")
+    assert(lvl_origin == (i32.saturate(tp_origin.0.floor()), i32.saturate(tp_origin.1.floor()), i32.saturate(tp_origin.2.floor())), "Fix 1a: LevelEvent(2017) origin {lvl_origin} must match floor(oldPos) of dismount spot {tp_origin}")
+
+    // Verify `entity.fox.teleport` sound fired and `unseated` is already empty so `seat_off` is a no-op.
+    var saw_fox_tp_sound = false
+    for s in sounds {
+        if s.sound == "entity.fox.teleport" {
+            saw_fox_tp_sound = true
+        }
+    }
+    assert(saw_fox_tp_sound, "Fix 1a: expected entity.fox.teleport sound")
+    assert(not store.has_unseated(), "Fix 1a: unseated queue must already be drained after sync dismount")
+    let after_tp = store.place(11) ?? panic("missing fox 11 after tp")
+    store.seat_off(f, m, open_w)
+    let after_seat_off = store.place(11) ?? panic("missing fox 11 after seat_off")
+    assert(after_tp == after_seat_off, "Fix 1a: seat_off must NOT overwrite teleported fox position")
+    assert(dist2d(after_tp, tp_origin) > 0.5, "Fix 1a: fox must land at teleported pos {after_tp}, away from dismount spot {tp_origin}")
+    assert(store.vehicle_of(11) == none, "Fix 1a: fox must no longer have a vehicle")
+
+    // 2. Seated Fox in Minecart eating Chorus Fruit:
+    var cart_store = Entities.new()
+    let cart = Minecart.placed(20, 3003, 0.5, 1.0, 0.5, String("minecraft:minecart"))
+    cart_store.add_cart(cart)
+    var fox_c = Mob.made(lf, mf, FOX, fox_kind, 21, 4004, 0.5, 1.0, 0.5)
+    fox_c.living.body.on_ground = true
+    fox_c.fox.since_eaten = 600
+    fox_c.living.equipment[0] = some(chorus_stack())
+    cart_store.add_mob(fox_c)
+    assert(cart_store.start_riding(21, 20, true), "Fix 1a: fox must mount minecart")
+    cart_store.begin_tick()
+    var cart_sounds = List<EntitySound>()
+    while cart_store.tick_next(u64.MAX, f, m, t, lf, ChorusItems {}, open_w, -64, false, nobody, mut cart_sounds) {}
+    cart_store.end_tick()
+    assert(cart_store.vehicle_of(21) == none and not cart_store.has_unseated(), "Fix 1a: minecart fox must synchronously dismount")
+    let cart_fox_pos = cart_store.place(21) ?? panic("missing minecart fox")
+    assert(dist2d(cart_fox_pos, (0.5, 1.0, 0.5)) > 1.0, "Fix 1a: minecart fox must stay at teleported pos {cart_fox_pos}")
+
+    // 3. Sealed chamber (all 16 teleport attempts fail): fox STILL dismounts synchronously!
+    let sealed_w = FoxWorld { stone: stone, sealed: true }
+    var seal_store = Entities.new()
+    seal_store.add_boat(Boat.placed(30, 5005, 0.5, 1.0, 0.5, 0.0f32, String("minecraft:oak_boat")))
+    var fox_s = Mob.made(lf, mf, FOX, fox_kind, 31, 6006, 0.5, 1.0, 0.5)
+    fox_s.living.body.on_ground = true
+    fox_s.fox.since_eaten = 600
+    fox_s.living.equipment[0] = some(chorus_stack())
+    seal_store.add_mob(fox_s)
+    assert(seal_store.start_riding(31, 30, true), "Fix 1a: sealed fox must mount boat")
+    seal_store.begin_tick()
+    var seal_sounds = List<EntitySound>()
+    while seal_store.tick_next(u64.MAX, f, m, t, lf, ChorusItems {}, sealed_w, -64, false, nobody, mut seal_sounds) {}
+    seal_store.end_tick()
+    assert(seal_store.vehicle_of(31) == none and not seal_store.has_unseated(), "Fix 1a: sealed fox must still dismount when all 16 attempts fail")
+    var saw_seal_dismount = false
+    var saw_seal_tp = false
+    for sh in seal_store.take_shown() {
+        if let Shown.GameEvent((name, _, _, _, _)) = sh {
+            if name == "minecraft:entity_dismount" {
+                saw_seal_dismount = true
+            }
+            if name == "minecraft:teleport" {
+                saw_seal_tp = true
+            }
+        }
+    }
+    assert(saw_seal_dismount and not saw_seal_tp, "Fix 1a: sealed fox must emit ENTITY_DISMOUNT without TELEPORT")
+
+    // 4. Unseated Fox control: still teleports cleanly with no regressions.
+    var free_store = Entities.new()
+    var fox_f = Mob.made(lf, mf, FOX, fox_kind, 41, 7007, 0.5, 1.0, 0.5)
+    fox_f.living.body.on_ground = true
+    fox_f.fox.since_eaten = 600
+    fox_f.living.equipment[0] = some(chorus_stack())
+    free_store.add_mob(fox_f)
+    free_store.begin_tick()
+    var free_sounds = List<EntitySound>()
+    while free_store.tick_next(u64.MAX, f, m, t, lf, ChorusItems {}, open_w, -64, false, nobody, mut free_sounds) {}
+    free_store.end_tick()
+    let free_pos = free_store.place(41) ?? panic("missing unseated fox")
+    assert(dist2d(free_pos, (0.5, 1.0, 0.5)) > 0.5, "Fix 1a: unseated fox must still teleport cleanly")
+
+    println("ok fix1a_seated_fox_chorus_fruit")
+}
+
+// Fix 1b (`animals` #1, `mob_teleport_warded`): A seated mob saved by a totem with
+// `teleport_randomly` synchronously dismounts before teleporting via `Network.hurt_mob`
+// (`/damage`), stays at its teleported coordinates, and is NOT snapped back by `seat_off`.
+fn fix1b_seated_mob_warded_teleport(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1498-fix1b"), String("Striker"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Striker"))
+    rig.console(String("tp Striker 0.5 -60.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Summon a villager in a boat holding a custom totem with `teleport_randomly` death effect.
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 3.5 \{Tags:[\"tboat1\"]\}"))
+    rig.console(String("summon minecraft:villager 0.5 -60.0 3.5 \{NoAI:1b,Health:1.0f,PersistenceRequired:1b,equipment:\{mainhand:\{id:\"minecraft:totem_of_undying\",count:1,components:\{\"minecraft:death_protection\":\{death_effects:[\{type:\"minecraft:teleport_randomly\",diameter:16.0f\}]\}\}\}\},Tags:[\"tmob1\"]\}"))
+    rig.console(String("ride @e[tag=tmob1,limit=1] mount @e[tag=tboat1,limit=1]"))
+    rig.tick()
+    assert(answer(mut rig, String("data get entity @e[tag=tboat1,limit=1] Passengers")).contains("villager"), "Fix 1b: villager must start mounted in boat")
+
+    // Lethal `/damage` triggers `Network.hurt_mob` -> `mob_teleport_warded`.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.console(String("damage @e[tag=tmob1,limit=1] 10 minecraft:generic"))
+    rig.tick()
+    rig.clients[a].listening = false
+
+    let hp = parse_float(answer(mut rig, String("data get entity @e[tag=tmob1,limit=1] Health")))
+    assert((hp - 1.0).abs() < 0.01, "Fix 1b: totem must save villager at 1.0 HP, got {hp}")
+    let boat_p = answer(mut rig, String("data get entity @e[tag=tboat1,limit=1] Passengers"))
+    assert(not boat_p.contains("villager"), "Fix 1b: villager must have dismounted from boat: {boat_p}")
+    let boat_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=tboat1,limit=1] Pos")))
+    let mob_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=tmob1,limit=1] Pos")))
+    assert(dist2d(mob_pos, boat_pos) > 1.6, "Fix 1b: totem-saved villager must stay at teleported pos, not boat dismount spot: mob={mob_pos} boat={boat_pos}")
+    assert(count_heard(rig.clients[a].heard, "level_event") >= 1, "Fix 1b: expected LevelEvent(2017) from warded teleport")
+
+    stopped(mut rig)
+    println("ok fix1b_seated_mob_warded_teleport")
+}
+
+// Fix 2a (`animals` #2): Feeding a baby Horse or baby Camel in a boat to adulthood synchronously
+// dismounts it from the outgrown boat BEFORE emitting `GameEvent.EAT` and playing `entity.*.eat`
+// at the dismount spot (so a sculk sensor hears frequency 5 `entity_dismount` ahead of 8 `eat`).
+fn fix2a_baby_horse_camel_boat_growth(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1498-fix2a"), String("Feeder"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Feeder"))
+    rig.console(String("tp Feeder -1.5 -60.0 2.5 -90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place two sculk sensors straddling the boat at (0.5, -60.0, 2.5) along Z (yaw=0 boat
+    // dismounts south to z ~= 4.17):
+    // - North sensor at (0, -60, 0): closer to boat seat (z=2.5, dist ~2.06) than south dismount
+    //   spot (z~=4.17, dist ~3.7), so it hears `entity_dismount` (5) ONLY when `EAT` (8) fires
+    //   at the post-dismount spot (before our fix both fired at z=2.5 and 8>5 won!).
+    // - South sensor at (0, -60, 6): closer to south dismount spot, so it hears `eat` (8).
+    rig.console(String("setblock 0 -60 0 minecraft:sculk_sensor"))
+    rig.console(String("setblock 0 -60 6 minecraft:sculk_sensor"))
+    rig.tick_n(5)
+
+    // 2a-1: Baby Horse (Age:-150, so after 50-tick sensor settle Age=-100) in an oak_boat at
+    // (0.5, -60.0, 2.5), fed an apple (ageUp 60s = +1200 ticks -> Age 0).
+    rig.console(String("item replace entity Feeder weapon.mainhand with minecraft:apple 4"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 2.5 \{Tags:[\"hboat\"]\}"))
+    rig.tick()
+    let before_horse = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:horse 0.5 -60.0 2.5 \{Age:-150,NoAI:1b,PersistenceRequired:1b,Tags:[\"bhorse\"]\}"))
+    rig.console(String("ride @e[tag=bhorse,limit=1] mount @e[tag=hboat,limit=1]"))
+    rig.tick()
+    let horse_id = rig.clients[a].seen[before_horse]
+    assert(answer(mut rig, String("data get entity @e[tag=hboat,limit=1] Passengers")).contains("horse"), "Fix 2a: baby horse must start mounted")
+
+    // Wait for any riding-setup vibrations on the sensors to clear, then feed the baby horse.
+    rig.tick_n(50)
+    rig.send(a, packet(ServerboundInteract { entity_id: horse_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=bhorse,limit=1] Age"))) == 0, "Fix 2a: baby horse must grow to Age 0")
+    assert(not answer(mut rig, String("data get entity @e[tag=hboat,limit=1] Passengers")).contains("horse"), "Fix 2a: adult horse must be dismounted from boat immediately")
+    let h_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=bhorse,limit=1] Pos")))
+    let hb_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=hboat,limit=1] Pos")))
+    assert(h_pos.2 > hb_pos.2 + 0.5, "Fix 2a: adult horse must be at south boat dismount spot, not boat seat: horse={h_pos} boat={hb_pos}")
+
+    // Let vibrations arrive: north sensor hears 5 (`entity_dismount` at boat), south hears 8 (`eat` at dismount spot)!
+    rig.tick_n(6)
+    let h_north = parse_int(answer(mut rig, String("data get block 0 -60 0 last_vibration_frequency")))
+    let h_south = parse_int(answer(mut rig, String("data get block 0 -60 6 last_vibration_frequency")))
+    assert(h_north == 5, "Fix 2a: north sensor must hear entity_dismount (5) at boat seat, got {h_north}")
+    assert(h_south == 8, "Fix 2a: south sensor must hear eat (8) at post-dismount spot, got {h_south}")
+
+    // 2a-2: Baby Camel (Age:-20) in an oak_boat, fed a cactus (ageUp 10s -> Age 0).
+    rig.console(String("kill @e[tag=bhorse]"))
+    rig.console(String("kill @e[tag=hboat]"))
+    rig.console(String("setblock 0 -60 0 minecraft:air"))
+    rig.console(String("setblock 0 -60 6 minecraft:air"))
+    rig.console(String("setblock 0 -60 0 minecraft:sculk_sensor"))
+    rig.console(String("setblock 0 -60 6 minecraft:sculk_sensor"))
+    rig.console(String("item replace entity Feeder weapon.mainhand with minecraft:cactus 4"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 2.5 \{Tags:[\"cboat\"]\}"))
+    rig.tick()
+    let before_camel = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:camel 0.5 -60.0 2.5 \{Age:-150,NoAI:1b,PersistenceRequired:1b,Tags:[\"bcamel\"]\}"))
+    rig.console(String("ride @e[tag=bcamel,limit=1] mount @e[tag=cboat,limit=1]"))
+    rig.tick()
+    let camel_id = rig.clients[a].seen[before_camel]
+    rig.tick_n(50)
+
+    rig.send(a, packet(ServerboundInteract { entity_id: camel_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=bcamel,limit=1] Age"))) == 0, "Fix 2a: baby camel must grow to Age 0")
+    assert(not answer(mut rig, String("data get entity @e[tag=cboat,limit=1] Passengers")).contains("camel"), "Fix 2a: adult camel must be dismounted from boat immediately")
+    rig.tick_n(6)
+    let c_north = parse_int(answer(mut rig, String("data get block 0 -60 0 last_vibration_frequency")))
+    let c_south = parse_int(answer(mut rig, String("data get block 0 -60 6 last_vibration_frequency")))
+    assert(c_north == 5, "Fix 2a: north sensor must hear entity_dismount (5) at boat seat for camel, got {c_north}")
+    assert(c_south == 8, "Fix 2a: south sensor must hear eat (8) at post-dismount spot for camel, got {c_south}")
+
+    // 2a-3: Control — Baby Llama (adult width 0.9 < 1.375) in an oak_boat stays mounted on growth!
+    rig.console(String("kill @e[tag=bcamel]"))
+    rig.console(String("kill @e[tag=cboat]"))
+    rig.console(String("item replace entity Feeder weapon.mainhand with minecraft:wheat 4"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 2.5 \{Tags:[\"lboat\"]\}"))
+    rig.tick()
+    let before_llama = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:llama 0.5 -60.0 2.5 \{Age:-20,NoAI:1b,PersistenceRequired:1b,Tags:[\"bllama\"]\}"))
+    rig.console(String("ride @e[tag=bllama,limit=1] mount @e[tag=lboat,limit=1]"))
+    rig.tick()
+    let llama_id = rig.clients[a].seen[before_llama]
+    rig.send(a, packet(ServerboundInteract { entity_id: llama_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=bllama,limit=1] Age"))) == 0, "Fix 2a: baby llama must grow to Age 0")
+    assert(answer(mut rig, String("data get entity @e[tag=lboat,limit=1] Passengers")).contains("llama"), "Fix 2a: adult llama (width 0.9 < 1.375) must remain in boat")
+
+    stopped(mut rig)
+    println("ok fix2a_baby_horse_camel_boat_growth")
+}
+
+// Fix 2b (`animals` #2): Feeding a baby Horse, Donkey, Mule, Camel, or Llama flush against a
+// stone wall to adulthood synchronously runs `fudgePositionAfterSizeChange` (`settle_growth`)
+// inside `interact_with` BEFORE emitting `GameEvent.EAT` (verified by a calibrated sculk sensor
+// tuned to frequency 8 at the exact 16.0-block boundary that only hears the post-fudge position!).
+fn fix2b_baby_equine_camel_llama_wall_fudge(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1498-fix2b"), String("WallFeeder"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival WallFeeder"))
+    rig.console(String("fill 1 -60 -2 1 -57 2 minecraft:stone"))
+    rig.console(String("tp WallFeeder -1.5 -60.0 0.5 -90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Calibrated sculk sensor at (-16, -60, 0) (center (-15.5, -59.5, 0.5)) tuned to frequency 8 (`eat`)
+    // via a lectern with a 15-page book open to page 8 (comparator output 8 -> frequency 8):
+    // - Pre-fudge baby Camel (width 0.95) at x=0.52: dist to (-15.5, -59.5, 0.5) = sqrt(16.02^2 + 0.5^2) = 16.028 > 16.0 (OUT of range)
+    // - Post-fudge adult Camel (width 1.7) at x=0.15: dist to (-15.5, -59.5, 0.5) = sqrt(15.65^2 + 0.5^2) = 15.658 <= 16.0 (IN range!)
+    rig.console(String("setblock -16 -60 0 minecraft:calibrated_sculk_sensor[facing=north]"))
+    rig.console(String("setblock -16 -60 1 minecraft:comparator[facing=south]"))
+    rig.console(String("setblock -16 -60 2 minecraft:lectern[has_book=true]\{Book:\{id:\"minecraft:written_book\",count:1,components:\{\"minecraft:written_book_content\":\{title:\{raw:\"t\"\},author:\"a\",pages:[\{raw:\"1\"\},\{raw:\"2\"\},\{raw:\"3\"\},\{raw:\"4\"\},\{raw:\"5\"\},\{raw:\"6\"\},\{raw:\"7\"\},\{raw:\"8\"\},\{raw:\"9\"\},\{raw:\"10\"\},\{raw:\"11\"\},\{raw:\"12\"\},\{raw:\"13\"\},\{raw:\"14\"\},\{raw:\"15\"\}]\}\}\},Page:7\}"))
+    rig.tick_n(5)
+
+    // 2b-1: Baby Camel at x=0.52 against x=1 wall -> adult width 1.7 fudges to x <= 0.151!
+    rig.console(String("item replace entity WallFeeder weapon.mainhand with minecraft:cactus 4"))
+    let before_c = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:camel 0.52 -60.0 0.5 \{Age:-20,NoAI:1b,PersistenceRequired:1b,Tags:[\"wcamel\"]\}"))
+    rig.tick()
+    let cid = rig.clients[a].seen[before_c]
+    rig.send(a, packet(ServerboundInteract { entity_id: cid, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let c_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=wcamel,limit=1] Pos")))
+    assert(c_pos.0 <= 0.16, "Fix 2b: adult camel must fudge away from x=1 wall to x<=0.15, got {c_pos}")
+    // Wait 18 ticks for the 15.66-block vibration to reach the calibrated sculk sensor!
+    rig.tick_n(18)
+    let c_eat_freq = parse_int(answer(mut rig, String("data get block -16 -60 0 last_vibration_frequency")))
+    assert(c_eat_freq == 8, "Fix 2b: calibrated sensor at 16-block boundary must hear GameEvent.EAT (8) at post-fudge camel pos, got {c_eat_freq}")
+    rig.console(String("kill @e[tag=wcamel]"))
+
+    // 2b-2: Baby Horse (width 1.3964844 * 0.7 = 0.9775) at x=0.51 against x=1 wall -> adult width
+    // 1.3964844 fudges to x <= 0.302! Pre-fudge x=0.51 -> dist 16.018 > 16.0; post-fudge x=0.3018 -> dist 15.81 <= 16.0!
+    rig.console(String("setblock -16 -60 0 minecraft:air"))
+    rig.console(String("setblock -16 -60 0 minecraft:calibrated_sculk_sensor[facing=north]"))
+    rig.console(String("item replace entity WallFeeder weapon.mainhand with minecraft:apple 8"))
+    rig.tick_n(5)
+    let before_h = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:horse 0.51 -60.0 0.5 \{Age:-20,NoAI:1b,PersistenceRequired:1b,Tags:[\"whorse\"]\}"))
+    rig.tick()
+    let hid = rig.clients[a].seen[before_h]
+    rig.send(a, packet(ServerboundInteract { entity_id: hid, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let h_pos = parse_pos(answer(mut rig, String("data get entity @e[tag=whorse,limit=1] Pos")))
+    assert(h_pos.0 <= 0.31, "Fix 2b: adult horse must fudge away from x=1 wall to x<=0.302, got {h_pos}")
+    rig.tick_n(18)
+    let h_eat_freq = parse_int(answer(mut rig, String("data get block -16 -60 0 last_vibration_frequency")))
+    assert(h_eat_freq == 8, "Fix 2b: calibrated sensor at 16-block boundary must hear GameEvent.EAT (8) at post-fudge horse pos, got {h_eat_freq}")
+    rig.console(String("kill @e[tag=whorse]"))
+
+    // 2b-3: Baby Donkey, Mule, and Llama flush against x=1 wall all fudge cleanly on growth!
+    for (kind, tag, start_x, food, max_x) in [
+        ("donkey", "wdonkey", "0.65", "apple", 0.31),
+        ("mule", "wmule", "0.65", "apple", 0.31),
+        ("llama", "wllama", "0.77", "wheat", 0.56),
+    ] {
+        rig.console("item replace entity WallFeeder weapon.mainhand with minecraft:{food} 4")
+        let before_m = rig.clients[a].seen.len()
+        rig.console("summon minecraft:{kind} {start_x} -60.0 0.5 \{Age:-20,NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]\}")
+        rig.tick()
+        let mid = rig.clients[a].seen[before_m]
+        rig.send(a, packet(ServerboundInteract { entity_id: mid, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        let m_pos = parse_pos(answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos"))
+        assert(m_pos.0 <= max_x, "Fix 2b: adult {kind} must fudge away from x=1 wall to x<={max_x}, got {m_pos}")
+        rig.console("kill @e[tag={tag}]")
+    }
+
+    stopped(mut rig)
+    println("ok fix2b_baby_equine_camel_llama_wall_fudge")
+}

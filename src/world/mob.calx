@@ -1450,6 +1450,27 @@ pub struct BeeLife {
     pub flower_travel: i32 = 0
 }
 
+/// Target and options saved when a seated mob's `TeleportRandomlyConsumeEffect.apply` draws
+/// attempt 0's target around its seated coordinates and must synchronously `stopRiding()` before
+/// capturing `oldPos` and running attempt 0 + retries `1..15` (CAL-1498).
+pub struct PendingTeleport {
+    pub xx: f64
+    pub yy: f64
+    pub zz: f64
+    pub diameter: f32
+    pub directional: bool
+}
+
+/// State saved when a seated `Fox` in `fox_ai_start` -> `fox_eats` -> `mob_teleport_randomly`
+/// pauses for a synchronous `stopRiding()` via `Entities` before resuming its teleport and the
+/// rest of `fox_eats` / `fox_ai_start` / `tick_thinking_on` (CAL-1498).
+pub struct PendingFoxTeleport {
+    pub held: Tag
+    pub consumable: Consumable
+    pub effect_index: usize
+    pub teleport: PendingTeleport
+}
+
 /// A mob.
 pub struct Mob {
     /// What every living entity has; its kind, and its type's category.
@@ -1468,6 +1489,14 @@ pub struct Mob {
     /// room, `fudgePositionAfterSizeChange`, which `settle_growth` does once its blocks are known
     /// (CAL-1136).
     pub grown_from: (f32, f32)? = none
+    /// Pending seated fox chorus-fruit dismount+teleport paused mid-`fox_eats` so `Entities` can
+    /// synchronously run `stopRiding()` before capturing `oldPos` and running attempt 0 + retries
+    /// `1..15` (CAL-1498).
+    pub fox_tp_dismount: PendingFoxTeleport? = none
+    /// Pending seated mob totem `teleport_randomly` dismount paused after attempt 0's draw so
+    /// `Network` can synchronously run `stopRiding()` before capturing `oldPos` and running
+    /// attempt 0 + retries `1..15` (CAL-1498).
+    pub warded_tp_dismount: PendingTeleport? = none
     /// Its ticks gliding, `fallFlyTicks`, not saved (CAL-1136).
     pub fall_fly_ticks: i32 = 0
     /// Its brain's attack target as its brain's tick read it before each behavior started or
@@ -8895,7 +8924,7 @@ impl Mob {
             return
         }
         self.trader_drink_sound(c.drinks(), stack.copy(), mut sounds)
-        self.mob_consumed(lf, f, m, blocks, items, min_y, stack.copy(), c, mut sounds)
+        _ = self.mob_consumed(lf, f, m, blocks, items, min_y, stack.copy(), c, false, mut sounds)
         let have = count_of(some(stack.copy()))
         if have > 1 {
             self.living.equipment[0] = some(stack_of_count(stack, have - 1))
@@ -9313,8 +9342,17 @@ impl Mob {
             _ = self.living.body.random.next_int_below(200)
         }
         if self.species == FOX {
-            self.fox_ai_start(lf, f, m, blocks, items, min_y, players, mut sounds)
+            if self.fox_ai_start(lf, f, m, blocks, items, min_y, players, mut sounds) {
+                return false
+            }
         }
+        return self.tick_thinking_after_fox(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+    }
+
+    /// The rest of `tick_thinking_on` after `fox_ai_start` (CAL-1498): called inline for normal
+    /// ticks, or after `Entities` synchronously dismounts a seated fox eating chorus fruit.
+    pub fn tick_thinking_after_fox<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+        let horse = self.equine()
         if self.species == CREAKING {
             self.creaking_ai_start(f, m, blocks, players, mut sounds)
         }
@@ -29717,9 +29755,9 @@ impl Mob {
     // is and does as it's used up, `mob_consumed`. Then one of it gone, `consume`, and where none's
     // left, what it leaves, `use_remainder`, in its mouth, `applyAfterUseComponentSideEffects`;
     // where some's left the remainder is lost, as a mob's `handleExtraItemsCreatedOnUse` keeps none.
-    fn fox_eats<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, held: Tag, sounds: mut List<EntitySound>) {
+    fn fox_eats<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, held: Tag, sounds: mut List<EntitySound>) -> bool {
         let tag = items.worn_component(held.copy(), String("minecraft:consumable")) ?? Tag.End
-        let c = read_consumable(tag) else return
+        let c = read_consumable(tag) else return false
         let soft = self.living.body.random.next_boolean()
         let first = self.living.body.random.next_float()
         let second = self.living.body.random.next_float()
@@ -29733,7 +29771,15 @@ impl Mob {
         let volume = if c.drinks() or soft { 0.5f32 } else { 1.0f32 }
         let pitch = if c.drinks() { drink_pitch } else { eat_pitch }
         self.living.play_consumed(mut sounds, c.sound.copy(), volume, pitch)
-        self.mob_consumed(lf, f, m, blocks, items, min_y, held.copy(), c, mut sounds)
+        if self.mob_consumed(lf, f, m, blocks, items, min_y, held.copy(), c, true, mut sounds) {
+            return true
+        }
+        self.fox_eats_finish(items, held, mut sounds)
+        return false
+    }
+
+    // Shrinks the eaten stack in `MAINHAND` and applies `use_remainder` (`fox_eats` tail, CAL-1498).
+    fn fox_eats_finish<W: Wearing>(mut self, items: W, held: Tag, sounds: mut List<EntitySound>) {
         let have = count_of(some(held.copy()))
         if have > 1 {
             self.living.equipment[0] = some(stack_of_count(held, have - 1))
@@ -29755,8 +29801,8 @@ impl Mob {
     // the consumable `c`, in its own tick (CAL-495): what it is as it's used up, each
     // `ConsumableListener.onConsume` in the order `getAllOfType` meets them, `listener_order`,
     // `mob_consume_as`; what its consume effects do, `mob_consume_effects`; then its `DRINK` or
-    // `EAT` (CAL-465).
-    fn mob_consumed<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, stack: Tag, c: Consumable, sounds: mut List<EntitySound>) {
+    // `EAT` (CAL-465). Returns true when paused for a synchronous dismount before random teleport.
+    fn mob_consumed<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, stack: Tag, c: Consumable, defer_dismount: bool, sounds: mut List<EntitySound>) -> bool {
         var has = List<String>()
         for n in CONSUME_LISTENERS {
             if items.worn_component(stack.copy(), String(n)) != none {
@@ -29768,9 +29814,12 @@ impl Mob {
                 self.mob_consume_as(lf, f, m, blocks, items, stack.copy(), name, value, c, mut sounds)
             }
         }
-        self.mob_consume_effects(lf, f, m, blocks, min_y, c.effects.copy(), mut sounds)
+        if self.mob_consume_effects(lf, f, m, blocks, min_y, stack, c.copy(), 0, defer_dismount, mut sounds) {
+            return true
+        }
         // Its chunks asked for as it's raised, `post_now` (CAL-542).
         self.living.post_now(blocks, String(if c.drinks() { "minecraft:drink" } else { "minecraft:eat" }), none, sounds.len())
+        return false
     }
 
     // `ConsumableListener.onConsume` of the component `name` of the stack `stack`, its `value`, as
@@ -29831,18 +29880,35 @@ impl Mob {
         self.hurt_self(lf, f, m, blocks, items, "magic", f32.nearest(amount), mut sounds)
     }
 
-    // What the consume effects `effects` do to a mob in its own tick, in their order (CAL-495):
-    // each as `Living.consume` does it, but a random teleport, `mob_teleport_randomly`, which reads
-    // the blocks about it.
-    fn mob_consume_effects<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, effects: List<ConsumeEffect>, sounds: mut List<EntitySound>) {
-        for e in effects {
-            match e {
+    // What the consume effects `c.effects[from..]` do to a mob in its own tick, in their order
+    // (CAL-495): each as `Living.consume` does it, but a random teleport, `mob_teleport_randomly`,
+    // which reads the blocks about it. Returns true when a seated mob pauses after drawing attempt
+    // 0's target so `Entities` can synchronously run `stopRiding()` first (CAL-1498).
+    fn mob_consume_effects<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, held: Tag, c: Consumable, from: usize, defer_dismount: bool, sounds: mut List<EntitySound>) -> bool {
+        for idx in from..c.effects.len() {
+            match c.effects[idx] {
                 ConsumeEffect.Teleport(diameter, directional) => {
-                    _ = self.mob_teleport_randomly(lf, f, m, blocks, min_y, diameter, directional, mut sounds)
+                    if defer_dismount and self.living.body.vehicle != none {
+                        let span = f64(diameter)
+                        let lo = f64(min_y)
+                        let hi = f64(self.logical_top ?? i32.MAX)
+                        let xx = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                        let drawn_y = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                        let zz = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                        let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
+                        self.fox_tp_dismount = some(PendingFoxTeleport {
+                            held: held.copy(),
+                            consumable: c.copy(),
+                            effect_index: idx,
+                            teleport: PendingTeleport { xx: xx, yy: yy, zz: zz, diameter: diameter, directional: directional },
+                        })
+                        return true
+                    }
+                    _ = self.mob_teleport_randomly_from(none, lf, f, m, blocks, min_y, diameter, directional, mut sounds)
                 },
                 _ => {
                     var one = List<ConsumeEffect>()
-                    one.push(e.copy())
+                    one.push(c.effects[idx].copy())
                     var missing = List<String>()
                     self.living.consume(lf, one, mut sounds, mut missing)
                     for gap in missing {
@@ -29851,38 +29917,42 @@ impl Mob {
                 },
             }
         }
+        return false
     }
 
-    // `TeleportRandomlyConsumeEffect.apply` for a mob (CAL-495), as chorus fruit takes it: up to
-    // 16 tries, each a place within `diameter` of it along each axis, drawn from its random, x, y
-    // then z, its height held within its level's logical height, `logical_top`; off what it rides
-    // first, `stopRiding`, which its level does once its tick's done; then `randomTeleport` there,
-    // the first place it finds, `random_teleport_spot`, onto no block
-    // `#consumable_does_not_teleport_to`. There it's put, `teleportTo`, its entity event 46 shown,
-    // its path stopped; `TELEPORT` where it was; its sound, a fox's `entity.fox.teleport` among the
-    // neutral sounds, another's `item.chorus_fruit.teleport` among the players', where it is now;
-    // where `directional`, the level event 2017 at its old block with how far it went, within 127
-    // each way; and its fall and impulse forgotten. Whether it went.
-    fn mob_teleport_randomly<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, diameter: f32, directional: bool, sounds: mut List<EntitySound>) -> bool {
+    // `TeleportRandomlyConsumeEffect.apply` for a mob (CAL-495, CAL-1498): up to 16 tries, attempt
+    // 0 optionally using a target drawn before synchronous `stopRiding()`, retries `1..15` drawn
+    // around the post-dismount position; `oldPos` captured after dismount; `randomTeleport` onto
+    // no block `#consumable_does_not_teleport_to`, then `EntityEvent(46)`, `GameEvent.TELEPORT`,
+    // `entity.fox.teleport` / `item.chorus_fruit.teleport`, and level event `2017`.
+    fn mob_teleport_randomly_from<B: CollisionBlocks>(mut self, first: (f64, f64, f64)?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, diameter: f32, directional: bool, sounds: mut List<EntitySound>) -> bool {
         let span = f64(diameter)
         let lo = f64(min_y)
         let hi = f64(self.logical_top ?? i32.MAX)
         let border = self.border ?? widest_border()
-        var riding = self.living.body.vehicle != none
-        for _ in 0..16 {
-            let xx = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
-            let drawn_y = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
-            let zz = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
-            let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
-            if riding {
-                if let v = self.living.body.vehicle {
-                    self.living.show(Shown.Dismount(v), sounds.len())
+        let vehicle = self.living.body.vehicle
+        for attempt in 0..16 {
+            let (xx, yy, zz) = if attempt == 0 {
+                if let p = first {
+                    p
+                } else {
+                    let x = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                    let dy = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                    let z = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                    (x, if dy < lo { lo } else { dy.min(hi) }, z)
                 }
-                riding = false
+            } else {
+                let x = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                let dy = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                let z = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                (x, if dy < lo { lo } else { dy.min(hi) }, z)
             }
             let (width, height) = (self.living.body.width, self.living.body.height)
             let spot = random_teleport_spot(f, m, blocks, lf.teleport_onto, lf.consumable_avoids, min_y, border, xx, yy, zz, width, height, false, self.living.teleport_boxes.copy())
             let (tx, ty, tz) = spot else continue
+            if let v = vehicle {
+                self.living.show(Shown.DismountInPlace(v), sounds.len())
+            }
             // Its `TELEPORT` where it was, its chunks asked for as it's raised, `post_at_now`
             // (CAL-542).
             let old = self.mob_teleport_to(tx, ty, tz, sounds)
@@ -29890,35 +29960,51 @@ impl Mob {
             self.mob_teleported(old, tx, ty, tz, directional, mut sounds)
             return true
         }
+        if let v = vehicle {
+            self.living.show(Shown.Dismount(v), sounds.len())
+        }
         return false
     }
 
     // `mob_teleport_randomly` as a totem's death effect does it as it saves the mob, the place
-    // found by its level, `Warding.teleport_spot`, from `floor`, its lowest block, up (CAL-495).
-    fn mob_teleport_warded<B: Warding>(mut self, lf: LivingFacts, blocks: B, floor: i32, diameter: f32, directional: bool, sounds: mut List<EntitySound>) -> bool {
+    // found by its level, `Warding.teleport_spot`, from `floor`, its lowest block, up (CAL-495,
+    // CAL-1498). When `first` is `some(...)`, `Network` has already synchronously dismounted the
+    // mob after drawing attempt 0's target.
+    fn mob_teleport_warded_from<B: Warding>(mut self, first: (f64, f64, f64)?, lf: LivingFacts, blocks: B, floor: i32, diameter: f32, directional: bool, sounds: mut List<EntitySound>) -> bool {
         let span = f64(diameter)
         let lo = f64(floor)
         let hi = f64(self.logical_top ?? i32.MAX)
         let border = self.border ?? widest_border()
-        var riding = self.living.body.vehicle != none
-        for _ in 0..16 {
-            let xx = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
-            let drawn_y = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
-            let zz = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
-            let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
-            if riding {
-                if let v = self.living.body.vehicle {
-                    self.living.show(Shown.Dismount(v), sounds.len())
+        let vehicle = self.living.body.vehicle
+        for attempt in 0..16 {
+            let (xx, yy, zz) = if attempt == 0 {
+                if let p = first {
+                    p
+                } else {
+                    let x = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                    let dy = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                    let z = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                    (x, if dy < lo { lo } else { dy.min(hi) }, z)
                 }
-                riding = false
+            } else {
+                let x = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                let dy = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                let z = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                (x, if dy < lo { lo } else { dy.min(hi) }, z)
             }
             let (width, height) = (self.living.body.width, self.living.body.height)
             let spot = blocks.teleport_spot(lf.teleport_onto, lf.consumable_avoids, border, xx, yy, zz, width, height, self.living.teleport_boxes.copy())
             let (tx, ty, tz) = spot else continue
+            if let v = vehicle {
+                self.living.show(Shown.DismountInPlace(v), sounds.len())
+            }
             let old = self.mob_teleport_to(tx, ty, tz, sounds)
             self.living.post_at(String("minecraft:teleport"), old, none, sounds.len())
             self.mob_teleported(old, tx, ty, tz, directional, mut sounds)
             return true
+        }
+        if let v = vehicle {
+            self.living.show(Shown.Dismount(v), sounds.len())
         }
         return false
     }
@@ -29957,38 +30043,76 @@ impl Mob {
     }
 
     // What's left of the death effects of the totem that saved it, `Living.totem_rest`, put
-    // through in their order (CAL-495): a random teleport as its level finds it a place,
-    // `mob_teleport_warded`, said missing where its level can't; any other as `Living.consume`
-    // does it.
-    fn totem_rest<B: Warding>(mut self, lf: LivingFacts, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) {
+    // through in their order (CAL-495, CAL-1498): when `defer_dismount` is true and the mob is
+    // seated, a `Teleport` draws attempt 0 around its seated coordinates and pauses in
+    // `warded_tp_dismount` so `Network` can synchronously dismount it before running attempt 0 +
+    // retries `1..15`.
+    fn totem_rest_inner<B: Warding>(mut self, lf: LivingFacts, blocks: B, defer_dismount: bool, sounds: mut List<EntitySound>, missing: mut List<String>) {
         if self.living.totem_rest.is_empty() {
             return
         }
         let rest = self.living.totem_rest.copy()
         self.living.totem_rest.clear()
-        for e in rest {
-            match e {
+        for idx in 0..rest.len() {
+            match rest[idx] {
                 ConsumeEffect.Teleport(diameter, directional) => {
                     if let floor = blocks.teleport_floor() {
-                        _ = self.mob_teleport_warded(lf, blocks, floor, diameter, directional, mut sounds)
+                        if defer_dismount and self.living.body.vehicle != none {
+                            let span = f64(diameter)
+                            let lo = f64(floor)
+                            let hi = f64(self.logical_top ?? i32.MAX)
+                            let xx = self.living.body.x + (self.living.body.random.next_double() - 0.5) * span
+                            let drawn_y = self.living.body.y + (self.living.body.random.next_double() - 0.5) * span
+                            let zz = self.living.body.z + (self.living.body.random.next_double() - 0.5) * span
+                            let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
+                            self.warded_tp_dismount = some(PendingTeleport { xx: xx, yy: yy, zz: zz, diameter: diameter, directional: directional })
+                            for rem in (idx + 1)..rest.len() {
+                                self.living.totem_rest.push(rest[rem].copy())
+                            }
+                            return
+                        }
+                        _ = self.mob_teleport_warded_from(none, lf, blocks, floor, diameter, directional, mut sounds)
                     } else {
                         missing.push(String("A consumed item's random teleport, teleport_randomly"))
                     }
                 },
                 _ => {
                     var one = List<ConsumeEffect>()
-                    one.push(e.copy())
+                    one.push(rest[idx].copy())
                     self.living.consume(lf, one, mut sounds, mut missing)
                 },
             }
         }
     }
 
+    /// Resumes a seated mob's totem `teleport_randomly` after `Network` synchronously dismounted
+    /// it to its vehicle's dismount spot, then finishes any remaining `totem_rest` effects (CAL-1498).
+    pub fn finish_warded_teleport<B: Warding>(mut self, pending: PendingTeleport, lf: LivingFacts, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) {
+        if let floor = blocks.teleport_floor() {
+            _ = self.mob_teleport_warded_from(some((pending.xx, pending.yy, pending.zz)), lf, blocks, floor, pending.diameter, pending.directional, mut sounds)
+        }
+        self.totem_rest_inner(lf, blocks, false, mut sounds, mut missing)
+    }
+
+    /// Resumes a seated fox's chorus-fruit `fox_eats` / `fox_ai_start` after `Entities`
+    /// synchronously dismounted it (`stopRiding()`, `ENTITY_DISMOUNT`, dismount spot, refreshed
+    /// colliders) (CAL-1498).
+    pub fn fox_finish_dismount_teleport<B: CollisionBlocks + Warding, W: Wearing>(mut self, pending: PendingFoxTeleport, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) {
+        let tp = pending.teleport
+        _ = self.mob_teleport_randomly_from(some((tp.xx, tp.yy, tp.zz)), lf, f, m, blocks, min_y, tp.diameter, tp.directional, mut sounds)
+        _ = self.mob_consume_effects(lf, f, m, blocks, min_y, pending.held.copy(), pending.consumable.copy(), pending.effect_index + 1, false, mut sounds)
+        self.living.post_now(blocks, String(if pending.consumable.drinks() { "minecraft:drink" } else { "minecraft:eat" }), none, sounds.len())
+        self.fox_eats_finish(items, pending.held, mut sounds)
+        self.fox.since_eaten = 0
+        self.fox_ai_start_after_eat(players)
+    }
+
     // `Fox.aiStep`'s, before an animal's (CAL-201): alive and thinking, a tick more since it ate;
     // food in its mouth, `isConsumableFood`, without a target, on the ground and awake, past 600
     // ticks it's eaten, `fox_eats`, and its count 0, else past 560 one in 10, drawn, its eating heard and shown, entity event 45; without a target alive,
     // neither crouching nor interested. Asleep or dying, not jumping nor told to walk.
-    fn fox_ai_start<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) {
+    // Returns true when paused for a synchronous dismount before chorus-fruit teleport (CAL-1498).
+    fn fox_ai_start<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
         if self.living.alive() and not self.no_ai() {
             self.fox.since_eaten += 1
             let held = self.living.equipment[0].copy()
@@ -29996,7 +30120,9 @@ impl Mob {
                 let food = items.worn_component(h.copy(), String("minecraft:food")) != none and items.worn_component(h.copy(), String("minecraft:consumable")) != none
                 if food and self.without_target(players) and self.living.body.on_ground and not self.fox_flag(FOX_SLEEPING) {
                     if self.fox.since_eaten > 600 {
-                        self.fox_eats(lf, f, m, blocks, items, min_y, h.copy(), mut sounds)
+                        if self.fox_eats(lf, f, m, blocks, items, min_y, h.copy(), mut sounds) {
+                            return true
+                        }
                         self.fox.since_eaten = 0
                     } else if self.fox.since_eaten > 560 and self.living.body.random.next_float() < 0.1f32 {
                         self.living.play(mut sounds, String("entity.fox.eat"), 1.0f32, 1.0f32)
@@ -30004,14 +30130,26 @@ impl Mob {
                     }
                 }
             }
-            let alive = match self.target_in(players) {
-                some(p) => not p.dead,
-                none => false,
-            }
-            if not alive {
-                self.set_fox_flag(FOX_CROUCHING, false)
-                self.set_fox_flag(FOX_INTERESTED, false)
-            }
+            self.fox_ai_start_after_eat(players)
+            return false
+        }
+        if self.fox_flag(FOX_SLEEPING) or self.living.dead_or_dying() {
+            self.living.jumping = false
+            self.living.xxa = 0.0f32
+            self.living.zza = 0.0f32
+        }
+        return false
+    }
+
+    // The tail of `fox_ai_start` after eating, shared by normal and post-dismount paths (CAL-1498).
+    fn fox_ai_start_after_eat(mut self, players: List<Follower>) {
+        let alive = match self.target_in(players) {
+            some(p) => not p.dead,
+            none => false,
+        }
+        if not alive {
+            self.set_fox_flag(FOX_CROUCHING, false)
+            self.set_fox_flag(FOX_INTERESTED, false)
         }
         if self.fox_flag(FOX_SLEEPING) or self.living.dead_or_dying() {
             self.living.jumping = false
@@ -38444,7 +38582,16 @@ impl Mob {
     /// what's missing is said in `missing`.
     pub fn hurt<B: Warding>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, ward: Ward, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
         let h = self.hurt_warded(lf, types, d, amount, now, ward, blocks, mut sounds, mut missing)
-        self.totem_rest(lf, blocks, mut sounds, mut missing)
+        self.totem_rest_inner(lf, blocks, false, mut sounds, mut missing)
+        return h
+    }
+
+    /// Like `hurt`, but defers a seated mob's totem `teleport_randomly` dismount in
+    /// `warded_tp_dismount` so `Network` can synchronously dismount it before running attempt 0 +
+    /// retries `1..15` (CAL-1498).
+    pub fn hurt_defer_dismount<B: Warding>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, ward: Ward, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
+        let h = self.hurt_warded(lf, types, d, amount, now, ward, blocks, mut sounds, mut missing)
+        self.totem_rest_inner(lf, blocks, true, mut sounds, mut missing)
         return h
     }
 
@@ -38626,7 +38773,14 @@ impl Mob {
     /// as `blocks` has them (CAL-495).
     pub fn hurt_part<B: Warding>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, ward: Ward, part: usize, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
         let h = self.hurt_part_warded(lf, types, d, amount, now, ward, part, blocks, mut sounds, mut missing)
-        self.totem_rest(lf, blocks, mut sounds, mut missing)
+        self.totem_rest_inner(lf, blocks, false, mut sounds, mut missing)
+        return h
+    }
+
+    /// Like `hurt_part`, but defers a seated mob's totem `teleport_randomly` dismount (CAL-1498).
+    pub fn hurt_part_defer_dismount<B: Warding>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, ward: Ward, part: usize, blocks: B, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
+        let h = self.hurt_part_warded(lf, types, d, amount, now, ward, part, blocks, mut sounds, mut missing)
+        self.totem_rest_inner(lf, blocks, true, mut sounds, mut missing)
         return h
     }
 
