@@ -1869,6 +1869,8 @@ struct Shooter {
     // A mob's kind, `world.mob`'s, -1 for what isn't one (CAL-401).
     species: i32 = -1
     living: (i64, i64)? = none
+    // A non-living owner's UUID, `DamageSource.getEntity()` (CAL-1489).
+    cause_uuid: (i64, i64)? = none
     name: Component? = none
     weapon: Component? = none
     loot: LootEntity? = none
@@ -32181,13 +32183,17 @@ impl Network {
             source.stand_cause = not o.mob and o.living != none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             blame.weapon = o.weapon.copy()
             attacker = o.loot.copy()
         } else {
             // Its own aim where nothing owns it, as it causes its hit itself, which a sulfur
-            // cube's knockback reads (CAL-1138).
+            // cube's knockback reads (CAL-1138), and its UUID for `source.getEntity()`
+            // (`AbstractArrow`/`ThrownTrident` `arrow(this, this)` / `trident(this, this)`,
+            // CAL-1489).
             source.aim = some(aim_of(a.body))
+            source.cause_uuid = some(a.body.uuid)
         }
         // A trident hits with what it's picked up as, `getWeaponItem`, though nothing fired it, so
         // it knocks nothing back more (CAL-200).
@@ -38916,7 +38922,7 @@ impl Network {
             if id == arrow {
                 return none
             }
-            return some(self.unliving_owner(es, d, id))
+            return some(self.unliving_owner(es, d, id, u))
         }
         for k in 0..self.entities.len() {
             if k == d {
@@ -38924,7 +38930,7 @@ impl Network {
             }
             let other = self.entities[k] else continue
             if let id = other.list.id_with_uuid(u) {
-                return some(self.unliving_owner(other, k, id))
+                return some(self.unliving_owner(other, k, id, u))
             }
         }
         return none
@@ -38933,14 +38939,14 @@ impl Network {
     // A projectile's owner `id` of the level `d`, whose entities are `es`, that's neither living
     // nor a player (CAL-718): its ID what caused the projectile's hits, `arrow(this, owner)`, named
     // as it shows, `entity_name_in`, and its type and place to loot, but no weapon of its own.
-    fn unliving_owner(self, es: LevelEntities, d: usize, id: i32) -> Shooter {
+    fn unliving_owner(self, es: LevelEntities, d: usize, id: i32, uuid: (i64, i64)) -> Shooter {
         var loot = es.list.loot_entity_of(id)
         if loot.kind.is_empty() {
             if let p = es.list.picking(id) {
                 loot.kind = p.kind.copy()
             }
         }
-        return Shooter { id: id, name: self.entity_name_in(es, d, id), loot: some(loot) }
+        return Shooter { id: id, cause_uuid: some(uuid), name: self.entity_name_in(es, d, id), loot: some(loot) }
     }
 
     // What owns an arrow, of the UUID `uuid`, in the level `d` alone (CAL-159): a player of the
@@ -39847,6 +39853,7 @@ impl Network {
             source.stand_cause = not o.mob and o.living != none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             attacker = o.loot.copy()
             stand_by = StandHurter { mob_without_griefing: o.mob and not self.world.mob_griefing, player_without_building: o.player != none and not o.may_build }
@@ -39865,7 +39872,15 @@ impl Network {
             if let held = self.connections[slot].take() {
                 var con = held
                 if let lf = self.living_facts.take() {
+                    // `FireworkRocketEntity.dealExplosionDamage` calls
+                    // `attachedToEntity.hurtServer(level, ...)` with the rocket's `ServerLevel`
+                    // `d` even after the player crossed a portal (CAL-1489).
+                    let prev_hurt_in = self.hurt_in
+                    if con.player.dim != d {
+                        self.hurt_in = some(d)
+                    }
                     _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+                    self.hurt_in = prev_hurt_in
                     self.living_facts = some(lf)
                 }
                 self.connections[slot] = some(con)
@@ -40441,10 +40456,11 @@ impl Network {
         // and no place, `new DamageSource(type)`, so nothing deals it (CAL-465).
         let plain = damage == "magic"
         var source = if plain { Damage { kind: kind } } else { Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), shulker_bullet: name == "minecraft:shulker_bullet", projectile_fire: some(s.burning) } }
-        // `new DamageSource(type, entity)`, caused by what hits.
+        // `new DamageSource(type, entity)`, caused by what hits (CAL-462, CAL-1489).
         let unattributed = damage == "unattributed_fireball"
         if unattributed {
             source.cause = s.id
+            source.cause_uuid = some(s.uuid)
         }
         var custom: Component? = none
         if let tag = s.name {
@@ -40464,6 +40480,7 @@ impl Network {
             source.stand_cause = not o.mob and o.living != none
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             attacker = o.loot.copy()
             stand_by = StandHurter { mob_without_griefing: o.mob and not self.world.mob_griefing, player_without_building: o.player != none and not o.may_build }
@@ -96854,11 +96871,11 @@ impl Network {
         let hi = f64(min_y + self.world.dims[d].logical_height - 1)
         let border = self.border_of(d)
         let span = f64(diameter)
-        // What its box mustn't meet where it goes, `noEntityCollision` (CAL-1107).
-        let colliders = self.take_entities(d)
-        let others = colliders.list.teleport_colliders(-1)
-        self.put_entities(d, colliders)
-        for _ in 0..16 {
+        // What its box mustn't meet where it goes, `noEntityCollision` (CAL-1107), snapshotted
+        // after `stopRiding` on the first attempt so a dismounted happy ghast's still-timeout
+        // 4x4x4 box is already solid (CAL-1489).
+        var others = List<Aabb>()
+        for i in 0..16 {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let xx = con.player.x + (random.next_double() - 0.5) * span
             let drawn_y = con.player.y + (random.next_double() - 0.5) * span
@@ -96867,6 +96884,11 @@ impl Network {
             let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
             if con.player.vehicle != none {
                 self.stop_riding_now(d, mut con)
+            }
+            if i == 0 {
+                let colliders = self.take_entities(d)
+                others = colliders.list.teleport_colliders(-1)
+                self.put_entities(d, colliders)
             }
             let (width, height) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
             let m = self.movement.take() else return
@@ -101455,6 +101477,7 @@ impl Network {
             source.living_cause = o.mob
             source.mob = o.living
             source.cause_species = o.species
+            source.cause_uuid = o.cause_uuid
             blame.cause = o.name.copy()
             attacker = o.loot.copy()
         }

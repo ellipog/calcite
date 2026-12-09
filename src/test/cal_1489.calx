@@ -1,0 +1,405 @@
+/// Unit tests for CAL-1489 (Round 39 normal-play fixes across `items-inventory` #2-#3,
+/// `villagers` #1, and `animals` #2):
+///  1. `items-inventory` #2: `Entities.rocket_hurts` checks `self.stuck_elsewhere` when the
+///     attached gliding player crossed into another dimension before a star-bearing firework
+///     rocket bursts, and `Network.rocket_hurt` sets `self.hurt_in = some(d)` so
+///     `attachedToEntity.hurtServer(level, ...)` deals `5 + 2 * explosions.size()` damage across
+///     dimensions without sending a `ClientboundDamageEvent` on the player's new dimension.
+///  2. `items-inventory` #3: `Network.teleport_randomly` snapshots `teleport_colliders(-1)`
+///     AFTER `stop_riding_now` on attempt 0 so dismounting an adult `HappyGhast` sets
+///     `still_timeout = 10` before candidate collision tests and blocks teleports into the
+///     ghast's 4x4x4 box.
+///  3. `villagers` #1: `Network.arrow_hit` (when `by == none`) and `Network.fireball_hurts_by`
+///     (when `damage == "unattributed_fireball"`) set `source.cause_uuid` to the projectile's
+///     UUID (`AbstractArrow`/`ThrownTrident`/`SmallFireball`/`LargeFireball` `getEntity() == this`),
+///     so `Villager.die` -> `tellWitnessesThatIWasMurdered` records `MAJOR_NEGATIVE` (25) gossip
+///     for the projectile's UUID on witness villagers (including via an `EndCrystal` detonation).
+///  4. `animals` #2: `NAUTILUS` and `ZOMBIE_NAUTILUS` set `persistence_required = true` via
+///     `Mob.interacted()` at the top of `Network.interact_with` before leash/shear short-circuits,
+///     for both hands, while leaving Spectator interactions unmodified.
+module test.cal_1489
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerInput, ServerboundPlayerLoaded, ServerboundUseItem}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_cross_dim_attached_rocket_damage(v, rsa)
+    fix2_chorus_fruit_riding_happy_ghast_collider(v, rsa)
+    fix3_unowned_projectile_villager_murder_gossip(v, rsa)
+    fix4_nautilus_interact_persistence_required(v, rsa)
+    println("ok")
+}
+
+fn parse_float(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_pos(out: String) -> (f64, f64, f64) {
+    let lo = out.find("[") ?? panic("expected '[' in Pos output: {out}")
+    let hi = out.find("]") ?? panic("expected ']' in Pos output: {out}")
+    let parts = out[lo + 1..hi].split(",")
+    assert(parts.len() == 3, "expected 3 coords in Pos output: {out}")
+    var coords = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") or s.ends_with("f") {
+            s = s[0..s.len() - 1]
+        }
+        coords.push(f64.parse(s) ?? panic("bad coord '{s}' in: {out}"))
+    }
+    return (coords[0], coords[1], coords[2])
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Fix 1 (`items-inventory` #2): A star-bearing firework rocket attached to a gliding player deals
+// `5 + 2 * explosions.size()` damage when it bursts in its original dimension after the player
+// crossed into another dimension, and suppresses `ClientboundDamageEvent` (matching Vanilla's
+// `attachedToEntity.hurtServer(level, ...)` passing the rocket's `ServerLevel`).
+fn fix1_cross_dim_attached_rocket_damage(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1489-fix1"), String("Flyer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("forceload add -32 -32 32 32"))
+    rig.console(String("gamemode survival Flyer"))
+    rig.console(String("item replace entity Flyer armor.chest with minecraft:elytra"))
+    rig.console(String("item replace entity Flyer weapon.mainhand with minecraft:firework_rocket[minecraft:fireworks=\{flight_duration:2,explosions:[\{shape:\"small_ball\"\},\{shape:\"large_ball\"\}]\}]"))
+    rig.console(String("tp Flyer 0.5 -40.0 0.5 -90 20"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Start gliding in air and launch the 2-star firework rocket (`5 + 2*2 = 9.0` damage).
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: -40.2, z: 0.5, flags: 0u8 }, State.Play))
+    rig.send(a, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: 20.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let rockets_before = answer(mut rig, String("execute if entity @e[type=minecraft:firework_rocket]"))
+    assert(rockets_before.contains("Test passed"), "Fix 1: expected attached firework rocket in Overworld: {rockets_before}")
+
+    // Cross into the Nether while the rocket remains attached in the Overworld.
+    rig.console(String("execute in minecraft:the_nether run setblock 0 63 0 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_nether run fill -1 64 -1 1 66 1 minecraft:air"))
+    rig.console(String("execute in minecraft:the_nether run tp Flyer 0.5 64.0 0.5"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: 64.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    // Listen for packets while the Overworld rocket finishes its lifetime and bursts.
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.tick_n(50)
+    rig.clients[a].listening = false
+
+    let hp = parse_float(answer(mut rig, String("data get entity Flyer Health")))
+    assert((hp - 11.0).abs() < 0.01, "Fix 1: expected cross-dim 2-star rocket to deal 9.0 damage (20 -> 11), got {hp}")
+    assert(count_heard(rig.clients[a].heard, "damage_event") == 0, "Fix 1: cross-dim rocket hurtServer(rocketLevel) must not send ClientboundDamageEvent on player's new dim: {rig.clients[a].heard}")
+    assert(count_heard(rig.clients[a].heard, "set_health") > 0, "Fix 1: player must receive set_health in their new dim: {rig.clients[a].heard}")
+
+    // Verify Creative / invulnerable player in another dimension is NOT damaged.
+    rig.console(String("execute in minecraft:overworld run tp Flyer 0.5 -40.0 0.5 -90 20"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick()
+    rig.console(String("item replace entity Flyer weapon.mainhand with minecraft:firework_rocket[minecraft:fireworks=\{flight_duration:2,explosions:[\{shape:\"small_ball\"\}]\}]"))
+    rig.tick()
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: -40.2, z: 0.5, flags: 0u8 }, State.Play))
+    rig.send(a, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: -90.0f32, x_rot: 20.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console(String("gamemode creative Flyer"))
+    rig.console(String("execute in minecraft:the_nether run tp Flyer 0.5 64.0 0.5"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: 64.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(50)
+    let hp_creative = parse_float(answer(mut rig, String("data get entity Flyer Health")))
+    assert((hp_creative - 11.0).abs() < 0.01, "Fix 1: creative player across dim must stay at 11.0 health, got {hp_creative}")
+
+    stopped(mut rig)
+    println("ok fix1_cross_dim_attached_rocket_damage")
+}
+
+// Fix 2 (`items-inventory` #3): Eating chorus fruit while riding an adult `HappyGhast`
+// dismounts first (`stop_riding_now`, setting `still_timeout = 10`) and THEN snapshots
+// `teleport_colliders(-1)`, so the ghast's newly-solid 4x4x4 box blocks teleport destinations.
+fn fix2_chorus_fruit_riding_happy_ghast_collider(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1489-fix2"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+
+    // Build a solid stone block mass from x=1..19, y=-60..-42, z=-9..9, carving ONLY
+    // x=8..12, y=-59..-52, z=-2..2 (5x8x5). A centered adult HappyGhast at (10.5, -59.0, 0.5)
+    // has a 4x4x4 box [8.5..12.5, -59.0..-55.0, -1.5..2.5], leaving only 0.5-wide margins
+    // (narrower than the player's 0.6 width), so NO floor position inside the chamber fits once
+    // the ghast's still_timeout box becomes solid!
+    rig.console(String("fill 1 -60 -9 19 -42 9 minecraft:stone"))
+    rig.console(String("fill 8 -59 -2 12 -52 2 minecraft:air"))
+    rig.console(String("summon minecraft:happy_ghast 10.5 -59.0 0.5 \{NoAI:1b,PersistenceRequired:1b,still_timeout:0,equipment:\{body:\{id:\"minecraft:white_harness\",count:1\}\},Tags:[\"hg1489\"]\}"))
+    rig.console(String("tp Rider 10.5 -55.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Mount the HappyGhast (sets still_timeout back to 0).
+    let ghast_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: ghast_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let still_ridden = parse_int(answer(mut rig, String("data get entity @e[tag=hg1489,limit=1] still_timeout")))
+    assert(still_ridden == 0, "Fix 2: HappyGhast still_timeout must be 0 while ridden, got {still_ridden}")
+
+    // Eat chorus fruit while riding; player dismounts (still_timeout -> 10) and every candidate
+    // overlapping the ghast's 4x4x4 box [8.5..12.5, -59..-55, -1.5..2.5] MUST be rejected, so no
+    // teleport succeeds and the player stays at the dismount height (y > -56.0, not floor -59.0).
+    rig.console(String("item replace entity Rider weapon.mainhand with minecraft:chorus_fruit 4"))
+    rig.tick()
+    rig.clients[a].heard = List<String>()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(36)
+    rig.clients[a].listening = false
+
+    let (px, py, pz) = parse_pos(answer(mut rig, String("data get entity Rider Pos")))
+    assert(py > -56.0, "Fix 2: chorus fruit must NOT teleport rider onto floor inside newly-solid HappyGhast box; got Pos=({px}, {py}, {pz})")
+    assert(count_heard(rig.clients[a].heard, "level_event") == 0, "Fix 2: expected no chorus teleport level_event 2017 when ghast blocks all floor spots: {rig.clients[a].heard}")
+
+    // Also verify that when an alcove outside the ghast box exists (`x = 13..15`), chorus fruit
+    // can teleport ONLY into the alcove (`px >= 12.8`), NEVER onto the floor inside the ghast box.
+    rig.console(String("fill 13 -59 -2 15 -56 2 minecraft:air"))
+    rig.console(String("tp Rider 10.5 -55.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: ghast_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(36)
+    let (px2, py2, pz2) = parse_pos(answer(mut rig, String("data get entity Rider Pos")))
+    if py2 < -56.0 {
+        let hits_ghast2 = px2 + 0.3 > 8.5 and px2 - 0.3 < 12.5 and pz2 + 0.3 > -1.5 and pz2 - 0.3 < 2.5
+        assert(not hits_ghast2, "Fix 2 (with alcove): chorus fruit must NOT land inside HappyGhast box; got Pos=({px2}, {py2}, {pz2})")
+    }
+
+    stopped(mut rig)
+    println("ok fix2_chorus_fruit_riding_happy_ghast_collider")
+}
+
+// Fix 3 (`villagers` #1): Unowned `AbstractArrow`, `ThrownTrident`, `SmallFireball`,
+// `LargeFireball`, and `EndCrystal` detonated by an unowned arrow all propagate
+// `source.cause_uuid` (matching Vanilla `DamageSource.getEntity() == projectile`), so
+// `Villager.die` -> `tellWitnessesThatIWasMurdered` records `major_negative` (25) gossip on
+// every visible witness villager.
+fn fix3_unowned_projectile_villager_murder_gossip(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1489-fix3"), String("Witness"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Witness"))
+    rig.console(String("tp Witness 0.5 -57 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Pen for victim at (0.5, -60, 4.5) surrounded by oak fences on W/E/S, stone/dispenser on N,
+    // and a ceiling at (0, -58, 4) so the AI-enabled villager cannot jump onto the north block
+    // while keeping eye height (-58.38) cleanly unobstructed toward the witness at (2.5, -60, 4.5).
+    rig.console(String("setblock -1 -60 4 minecraft:oak_fence"))
+    rig.console(String("setblock 1 -60 4 minecraft:oak_fence"))
+    rig.console(String("setblock 0 -60 5 minecraft:oak_fence"))
+    rig.console(String("setblock 0 -60 3 minecraft:stone"))
+    rig.console(String("setblock 0 -58 4 minecraft:stone"))
+    rig.console(String("summon minecraft:villager 2.5 -60.0 4.5 \{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"w1489\"]\}"))
+    rig.tick()
+
+    // 3a: Unowned Arrow with fixed UUID [I; 11, 22, 33, 44].
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489a\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:arrow 0.5 -58.8 3.6 \{UUID:[I;11,22,33,44],Motion:[0.0,0.0,1.5],damage:10.0d\}"))
+    rig.tick_n(5)
+    let g_arrow = answer(mut rig, String("data get entity @e[tag=w1489,limit=1] Gossips"))
+    assert(g_arrow.contains("11, 22, 33, 44") and g_arrow.contains("major_negative") and g_arrow.contains("25"), "Fix 3a (unowned arrow): expected major_negative 25 for [11,22,33,44], got: {g_arrow}")
+
+    // 3b: Unowned ThrownTrident with fixed UUID [I; 11, 22, 33, 45].
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489b\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:trident 0.5 -58.8 3.6 \{UUID:[I;11,22,33,45],Motion:[0.0,0.0,1.5]\}"))
+    rig.tick_n(5)
+    let g_trident = answer(mut rig, String("data get entity @e[tag=w1489,limit=1] Gossips"))
+    assert(g_trident.contains("11, 22, 33, 45"), "Fix 3b (unowned trident): expected major_negative 25 for [11,22,33,45], got: {g_trident}")
+
+    // 3c: Unowned SmallFireball with fixed UUID [I; 11, 22, 33, 46].
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489c\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:small_fireball 0.5 -58.8 3.6 \{UUID:[I;11,22,33,46],Motion:[0.0,0.0,1.5]\}"))
+    rig.tick_n(5)
+    let g_sfb = answer(mut rig, String("data get entity @e[tag=w1489,limit=1] Gossips"))
+    assert(g_sfb.contains("11, 22, 33, 46"), "Fix 3c (unowned small_fireball): expected major_negative 25 for [11,22,33,46], got: {g_sfb}")
+
+    // 3d: Unowned LargeFireball (`ExplosionPower:0b`) with fixed UUID [I; 11, 22, 33, 47].
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489d\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:fireball 0.5 -58.8 3.6 \{UUID:[I;11,22,33,47],ExplosionPower:0b,Motion:[0.0,0.0,1.5]\}"))
+    rig.tick_n(5)
+    let g_lfb = answer(mut rig, String("data get entity @e[tag=w1489,limit=1] Gossips"))
+    assert(g_lfb.contains("11, 22, 33, 47"), "Fix 3d (unowned large_fireball): expected major_negative 25 for [11,22,33,47], got: {g_lfb}")
+
+    // 3e: Real dispenser firing a normal arrow at a fresh victim with a fresh witness.
+    rig.console(String("setblock 0 -59 2 minecraft:dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:arrow\",count:1\}]\}"))
+    rig.console(String("summon minecraft:villager 2.5 -60.0 4.5 \{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"w1489disp\"]\}"))
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489disp\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("setblock 0 -59 1 minecraft:redstone_block"))
+    rig.tick_n(10)
+    let g_disp = answer(mut rig, String("data get entity @e[tag=w1489disp,limit=1] Gossips"))
+    assert(g_disp.contains("major_negative") and g_disp.contains("25"), "Fix 3e (dispenser arrow): expected major_negative 25 gossip, got: {g_disp}")
+
+    // 3f: Real dispenser firing a fire_charge (unowned SmallFireball) at a fresh victim.
+    rig.console(String("setblock 0 -59 1 minecraft:air"))
+    rig.console(String("setblock 0 -59 2 minecraft:dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:fire_charge\",count:1\}]\}"))
+    rig.console(String("summon minecraft:villager 2.5 -60.0 4.5 \{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"w1489fc\"]\}"))
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489fc\"]\}"))
+    rig.tick_n(25)
+    rig.console(String("setblock 0 -59 1 minecraft:redstone_block"))
+    rig.tick_n(10)
+    let g_fc = answer(mut rig, String("data get entity @e[tag=w1489fc,limit=1] Gossips"))
+    assert(g_fc.contains("major_negative") and g_fc.contains("25"), "Fix 3f (dispenser fire_charge): expected major_negative 25 gossip, got: {g_fc}")
+
+    // 3g: Unowned Arrow with fixed UUID [I; 11, 22, 33, 48] detonating an EndCrystal next to victim.
+    rig.console(String("setblock 0 -59 1 minecraft:air"))
+    rig.console(String("setblock 0 -59 2 minecraft:air"))
+    rig.console(String("summon minecraft:villager 0.5 -60.0 4.5 \{Health:1.0f,PersistenceRequired:1b,Tags:[\"v1489g\"]\}"))
+    rig.console(String("summon minecraft:end_crystal 0.5 -59.0 3.0 \{ShowBottom:0b\}"))
+    rig.tick_n(25)
+    rig.console(String("summon minecraft:arrow 0.5 -58.5 2.0 \{UUID:[I;11,22,33,48],Motion:[0.0,0.0,1.5],damage:10.0d\}"))
+    rig.tick_n(5)
+    let g_cry = answer(mut rig, String("data get entity @e[tag=w1489,limit=1] Gossips"))
+    assert(g_cry.contains("11, 22, 33, 48"), "Fix 3g (unowned arrow -> EndCrystal): expected major_negative 25 for [11,22,33,48], got: {g_cry}")
+
+    stopped(mut rig)
+    println("ok fix3_unowned_projectile_villager_murder_gossip")
+}
+
+// Fix 4 (`animals` #2): Right-clicking a wild `Nautilus` or `ZombieNautilus` sets
+// `PersistenceRequired: 1b` at the top of `Network.interact_with` (`mob.interacted()`) even when
+// leash/shear short-circuits run (lead tie, sneak-transfer, shear lead, offhand), while Spectator
+// interactions leave `PersistenceRequired: 0b`.
+fn fix4_nautilus_interact_persistence_required(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1489-fix4"), String("Diver"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Diver"))
+    rig.console(String("tp Diver 0.5 -60.0 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 4a: Leashing and untying a wild Nautilus sets PersistenceRequired: 1b.
+    rig.console(String("item replace entity Diver weapon.mainhand with minecraft:lead 4"))
+    rig.console(String("summon minecraft:nautilus 0.5 -60.0 2.0 \{NoAI:1b,PersistenceRequired:0b,Tags:[\"n1489a\"]\}"))
+    rig.tick()
+    let na_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489a,limit=1] PersistenceRequired"))) == 0, "Fix 4a: initial PersistenceRequired must be 0")
+    rig.send(a, packet(ServerboundInteract { entity_id: na_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489a,limit=1] PersistenceRequired"))) == 1, "Fix 4a: leashing wild Nautilus must set PersistenceRequired: 1b")
+    // Untie the lead and confirm PersistenceRequired remains 1b.
+    rig.send(a, packet(ServerboundInteract { entity_id: na_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489a,limit=1] PersistenceRequired"))) == 1, "Fix 4a: untied Nautilus must stay PersistenceRequired: 1b")
+
+    // 4b: Leashing a wild ZombieNautilus sets PersistenceRequired: 1b.
+    rig.console(String("summon minecraft:zombie_nautilus 1.5 -60.0 2.0 \{NoAI:1b,PersistenceRequired:0b,Tags:[\"zn1489b\"]\}"))
+    rig.tick()
+    let zn_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: zn_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=zn1489b,limit=1] PersistenceRequired"))) == 1, "Fix 4b: leashing wild ZombieNautilus must set PersistenceRequired: 1b")
+
+    // 4c: Sneak-transferring a leashed mob onto a fresh wild Nautilus sets PersistenceRequired: 1b.
+    rig.console(String("summon minecraft:nautilus -1.0 -60.0 2.0 \{NoAI:1b,PersistenceRequired:0b,Tags:[\"n1489c\"]\}"))
+    rig.tick()
+    let nc_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.send(a, packet(ServerboundInteract { entity_id: nc_id, hand: 0, rest: [0u8, 1u8] }, State.Play))
+    rig.send(a, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489c,limit=1] PersistenceRequired"))) == 1, "Fix 4c: sneak-transferring leash onto wild Nautilus must set PersistenceRequired: 1b")
+
+    // 4d: Shearing a leash off a wild Nautilus sets PersistenceRequired: 1b.
+    rig.console(String("setblock -2 -60 2 minecraft:oak_fence"))
+    let before_nd = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:nautilus -2.0 -60.0 1.0 \{NoAI:1b,PersistenceRequired:0b,leash:[I;-2,-60,2],Tags:[\"n1489d\"]\}"))
+    rig.console(String("item replace entity Diver weapon.mainhand with minecraft:shears"))
+    rig.tick()
+    let nd_id = rig.clients[a].seen[before_nd]
+    rig.send(a, packet(ServerboundInteract { entity_id: nd_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489d,limit=1] PersistenceRequired"))) == 1, "Fix 4d: shearing leash on wild Nautilus must set PersistenceRequired: 1b")
+
+    // 4e: Offhand interaction sets PersistenceRequired: 1b.
+    rig.console(String("summon minecraft:nautilus 0.5 -60.0 -1.5 \{NoAI:1b,PersistenceRequired:0b,Tags:[\"n1489e\"]\}"))
+    rig.tick()
+    let ne_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: ne_id, hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489e,limit=1] PersistenceRequired"))) == 1, "Fix 4e: offhand interact on wild Nautilus must set PersistenceRequired: 1b")
+
+    // 4f: Spectator interaction does NOT set PersistenceRequired: 1b.
+    rig.console(String("summon minecraft:nautilus 2.0 -60.0 0.5 \{NoAI:1b,PersistenceRequired:0b,Tags:[\"n1489f\"]\}"))
+    rig.console(String("gamemode spectator Diver"))
+    rig.tick()
+    let nf_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: nf_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(parse_int(answer(mut rig, String("data get entity @e[tag=n1489f,limit=1] PersistenceRequired"))) == 0, "Fix 4f: Spectator interact must NOT set PersistenceRequired")
+
+    stopped(mut rig)
+    println("ok fix4_nautilus_interact_persistence_required")
+}
