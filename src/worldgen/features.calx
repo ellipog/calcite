@@ -2464,6 +2464,8 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
     if idempotent {
         var x_squares_heap = List<f64>()
         var x_sq_stack: [f64; 32] = [0.0; 32]
+        var y_sq_stack: [f64; 32] = [0.0; 32]
+        var z_sq_stack: [f64; 32] = [0.0; 32]
         // Compute tight bounding box across all surviving spheres clamped to region bounds.
         let rx_min = (r.cx - reach) << 4
         let rx_max = ((r.cx + reach + 1) << 4) - 1
@@ -2548,7 +2550,11 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                         continue
                     }
                     let nx_s = usize.wrap(x_max - x_min + 1)
+                    let ny_s = usize.wrap(y_max - y_min + 1)
+                    let nz_s = usize.wrap(z_max - z_min + 1)
                     let use_stack = nx_s <= 32
+                    let use_y_stack = ny_s <= 32
+                    let use_z_stack = nz_s <= 32
                     if use_stack {
                         for xi in 0..nx_s {
                             let xd = (f64(x_min + i32.wrap(xi)) + 0.5 - xx) / radius
@@ -2561,22 +2567,36 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                             x_squares_heap.push(xd * xd)
                         }
                     }
-                    y_squares.clear()
-                    for y in y_min..y_max + 1 {
-                        let yd = (f64(y) + 0.5 - yy) / radius
-                        y_squares.push(yd * yd)
+                    if use_y_stack {
+                        for yi in 0..ny_s {
+                            let yd = (f64(y_min + i32.wrap(yi)) + 0.5 - yy) / radius
+                            y_sq_stack[yi] = yd * yd
+                        }
+                    } else {
+                        y_squares.clear()
+                        for y in y_min..y_max + 1 {
+                            let yd = (f64(y) + 0.5 - yy) / radius
+                            y_squares.push(yd * yd)
+                        }
                     }
-                    z_squares.clear()
-                    for z in z_min..z_max + 1 {
-                        let zd = (f64(z) + 0.5 - zz) / radius
-                        z_squares.push(zd * zd)
+                    if use_z_stack {
+                        for zi in 0..nz_s {
+                            let zd = (f64(z_min + i32.wrap(zi)) + 0.5 - zz) / radius
+                            z_sq_stack[zi] = zd * zd
+                        }
+                    } else {
+                        z_squares.clear()
+                        for z in z_min..z_max + 1 {
+                            let zd = (f64(z) + 0.5 - zz) / radius
+                            z_squares.push(zd * zd)
+                        }
                     }
                     let z_sq_ptr = z_squares.as_ptr()
                     for y in y_lo..y_hi + 1 {
                         if r.below_zero_only and (y < -64 or y >= 0) {
                             continue
                         }
-                        let y_sq = y_squares[usize.wrap(y - y_min)]
+                        let y_sq = if use_y_stack { y_sq_stack[usize.wrap(y - y_min)] } else { y_squares[usize.wrap(y - y_min)] }
                         if not (y_sq < 1.0) {
                             continue
                         }
@@ -2585,7 +2605,8 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                         let z_lo = (i32.saturate((zz - z_rem - 0.5).floor()) - 1).max(z_min).max(bz_min)
                         let z_hi = (i32.saturate((zz + z_rem - 0.5).floor()) + 1).min(z_max).min(bz_max)
                         for z in z_lo..z_hi + 1 {
-                            let yz = y_sq + z_sq_ptr.add(usize.wrap(z - z_min)).read()
+                            let z_sq_v = if use_z_stack { z_sq_stack[usize.wrap(z - z_min)] } else { z_sq_ptr.add(usize.wrap(z - z_min)).read() }
+                            let yz = y_sq + z_sq_v
                             if not (yz < 1.0) {
                                 continue
                             }
@@ -2617,9 +2638,13 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                         }
                     }
                 }
-                // Pass 2: visit each unique block in the union once, with a 2-entry rule cache
-                // (one hit + one miss) so stone/granite alternation never re-tests rules.
+                // Pass 2: visit each unique block in the union once, with a 4-entry rule cache
+                // (2 hits + 2 misses) so stone/deepslate/tuff/air alternation never re-tests rules.
                 var miss_state = u32.MAX
+                var miss2_state = u32.MAX
+                var last2_state = u32.MAX
+                var last2_target_state = 0u32
+                var last2_air_delta = 0
                 var last_air_delta = 0
                 for y in by_min..by_max + 1 {
                     let y_row_base = usize.wrap((y - by_min) * z_span)
@@ -2668,7 +2693,16 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                                             placed += 1
                                             continue
                                         }
-                                        if st == miss_state or (st == plain_air and not any_plain_air) {
+                                        if st == last2_state {
+                                            if last2_target_state != st {
+                                                row_ptr.add(xl).write(u16.wrap(last2_target_state))
+                                                delta_na += last2_air_delta
+                                                wrote_any = true
+                                            }
+                                            placed += 1
+                                            continue
+                                        }
+                                        if st == miss_state or st == miss2_state or (st == plain_air and not any_plain_air) {
                                             continue
                                         }
                                         var hit = -1
@@ -2681,9 +2715,13 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
                                             }
                                         }
                                         if hit < 0 {
+                                            miss2_state = miss_state
                                             miss_state = st
                                             continue
                                         }
+                                        last2_state = last_state
+                                        last2_target_state = last_target_state
+                                        last2_air_delta = last_air_delta
                                         last_state = st
                                         last_hit = hit
                                         last_target_state = t_st
