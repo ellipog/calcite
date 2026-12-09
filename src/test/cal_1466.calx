@@ -154,9 +154,11 @@ fn test_fungus_cascade_destroy(f: Facts) {
     let fungus = named(f, "crimson_fungus")
 
     var r = make_test_region(f, true)
-    // Planted crimson fungus at (8, 10, 8) on nylium at y=9, with stacked moss_carpet at y=11,12
-    // and white_carpet resting on moss_carpet at (8, 13, 8) (in stem) and at (9, 13, 8) on (9, 12, 8)
-    // in the hat area (over stone at (9, 11, 8) so py-1 is non-air).
+    // Case A: Planted crimson fungus at (8, 10, 8) on nylium at y=9, with stacked moss_carpet at
+    // y=11,12 and white_carpet at y=13 resting directly on the fungus. Per Vanilla
+    // `HugeFungusFeature.place` (`level.setBlock(origin, AIR, 260)` -> `(260 & 16) == 0`), clearing
+    // the fungus at y=10 synchronously cascades `updateNeighbourShapes` through y=11..13 before
+    // `placeStem` runs (D2243).
     _ = r.set_block(f, 8, 9, 8, nylium, 2)
     _ = r.set_block(f, 8, 10, 8, fungus, 2)
     _ = r.set_block(f, 8, 11, 8, moss, 2)
@@ -176,14 +178,63 @@ fn test_fungus_cascade_destroy(f: Facts) {
         planted: true,
     }
     var rand = TapedRandom.new(42i64)
-    let placed = place_huge_fungus(env, 64, mut r, mut rand, h, 8, 10, 8)!
+    let placed = place_huge_fungus(env, 64, mut r, mut rand, h.copy(), 8, 10, 8)!
     check(placed, "planted huge fungus must place")
+
+    var origin_destroy = 0
+    var origin_cascade_11 = 0
+    var origin_cascade_12 = 0
+    var origin_cascade_13 = 0
+    for step in r.journal ?? List<Placing>() {
+        match step {
+            Placing.Destroy(bx, by, bz, _, _) => {
+                if bx == 8 and bz == 8 and by >= 11 and by <= 13 {
+                    origin_destroy += 1
+                }
+            },
+            Placing.CascadeDestroy(bx, by, bz, _, drawn) => {
+                if bx == 8 and bz == 8 and by == 11 {
+                    origin_cascade_11 += 1
+                    check(drawn.len() == 3, "origin cascade destroy at y=11 must draw 3 doubles, got {drawn.len()}")
+                }
+                if bx == 8 and bz == 8 and by == 12 {
+                    origin_cascade_12 += 1
+                    check(drawn.len() == 3, "origin cascade destroy at y=12 must draw 3 doubles, got {drawn.len()}")
+                }
+                if bx == 8 and bz == 8 and by == 13 {
+                    origin_cascade_13 += 1
+                    check(drawn.len() == 3, "origin cascade destroy at y=13 must draw 3 doubles, got {drawn.len()}")
+                }
+            },
+            _ => {},
+        }
+    }
+    check(origin_destroy == 0, "origin flags=260 cascade must clear y=11..13 before placeStem Destroy, got {origin_destroy}")
+    check(origin_cascade_11 == 1, "expected 1 CascadeDestroy at (8,11,8), got {origin_cascade_11}")
+    check(origin_cascade_12 == 1, "expected 1 CascadeDestroy at (8,12,8), got {origin_cascade_12}")
+    check(origin_cascade_13 == 1, "expected 1 CascadeDestroy at (8,13,8), got {origin_cascade_13}")
+
+    // Case B: `oak_leaves` at y=11 survives the origin fungus clearing to AIR, so `placeStem`
+    // destroys (8,11,8) via `destroyBlock(pos, true)` and synchronously cascades `moss_carpet` at
+    // y=12 and `white_carpet` at y=13 without a duplicate primary `Destroy` at y=12.
+    let leaves = named(f, "oak_leaves")
+    var r2 = make_test_region(f, true)
+    _ = r2.set_block(f, 8, 9, 8, nylium, 2)
+    _ = r2.set_block(f, 8, 10, 8, fungus, 2)
+    _ = r2.set_block(f, 8, 11, 8, leaves, 2)
+    _ = r2.set_block(f, 8, 12, 8, moss, 2)
+    _ = r2.set_block(f, 8, 13, 8, white_carpet, 2)
+    r2.journal = some(List<Placing>())
+    r2.drop_plan = [1, 1, 1, 1, 1, 1]
+    var rand2 = TapedRandom.new(42i64)
+    let placed2 = place_huge_fungus(env, 64, mut r2, mut rand2, h, 8, 10, 8)!
+    check(placed2, "planted huge fungus (case B) must place")
 
     var destroy_at_11 = 0
     var destroy_at_12 = 0
     var cascade_at_12 = 0
     var cascade_at_13 = 0
-    for step in r.journal ?? List<Placing>() {
+    for step in r2.journal ?? List<Placing>() {
         match step {
             Placing.Destroy(bx, by, bz, _, drawn) => {
                 if bx == 8 and bz == 8 and by == 11 {
@@ -591,11 +642,11 @@ fn assert_bundle_pops_dirt(h: mut Harness, alice: usize, slot: i16, label: str) 
 fn run_loopback(v: Vanilla) {
     let dir = "{TEST_DIR}/world"
     var h = Harness.start(v, dir.copy())
-    let alice = h.join(String("Alice"))
-    let bob = h.join(String("Bob"))
     _ = h.console(String("gamerule minecraft:random_tick_speed 0"))
     _ = h.console(String("gamerule minecraft:spawn_mobs false"))
     _ = h.console(String("gamerule minecraft:natural_health_regeneration false"))
+    let alice = h.join(String("Alice"))
+    let bob = h.join(String("Bob"))
     _ = h.console(String("gamemode survival Alice"))
     _ = h.console(String("gamemode survival Bob"))
     _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
@@ -605,35 +656,43 @@ fn run_loopback(v: Vanilla) {
     var seq = 1
 
     // Fix 2: TreeFeature live update_edges preserves post-neighborChanged redstone_wire power and
-    // note_block powered=true alongside instrument=bass. With seed 20261209, `minecraft:cherry`
-    // at (-8, -60, 10) places a branch `cherry_log` at (-8, -56, 7), outside TwoLayersFeatureSize.
-    // A repeater at (-9, -56, 7) strongly powers that log; `redstone_wire` directly below at
-    // (-8, -57, 7) has `east=up` cut to `east=none` while keeping `power=15`, and `note_block`
-    // directly above at (-8, -55, 7) updates `instrument=bass` while keeping `powered=true`.
-    _ = h.console(String("fill -16 -60 4 0 -40 20 minecraft:air"))
-    _ = h.console(String("setblock -8 -61 10 minecraft:dirt"))
-    _ = h.console(String("setblock -8 -58 7 minecraft:stone"))
-    _ = h.console(String("setblock -7 -57 7 minecraft:stone"))
-    _ = h.console(String("setblock -7 -56 7 minecraft:redstone_wire"))
-    _ = h.console(String("setblock -8 -57 7 minecraft:redstone_wire"))
-    _ = h.console(String("setblock -8 -55 7 minecraft:note_block[instrument=harp,powered=false]"))
-    _ = h.console(String("setblock -9 -57 7 minecraft:stone"))
-    _ = h.console(String("setblock -10 -56 7 minecraft:redstone_block"))
-    _ = h.console(String("setblock -9 -56 7 minecraft:repeater[facing=west,powered=true]"))
-    let wire_before = h.console(String("execute if block -8 -57 7 minecraft:redstone_wire[east=up,power=0]"))
-    check(wire_before.contains("Test passed"), "redstone_wire before cherry must be east=up, power=0: {wire_before}")
-    let nb_before = h.console(String("execute if block -8 -55 7 minecraft:note_block[instrument=harp,powered=false]"))
-    check(nb_before.contains("Test passed"), "note_block before cherry must be harp, powered=false: {nb_before}")
-    let cherry_ok = h.console(String("place feature minecraft:cherry -8 -60 10"))
-    check(cherry_ok.contains("Placed "), "cherry placement failed: {cherry_ok}")
-    let log_ok = h.console(String("execute if block -8 -56 7 minecraft:cherry_log"))
-    check(log_ok.contains("Test passed"), "cherry branch log must land at (-8,-56,7): {log_ok}")
-    let wire_cut = h.console(String("execute unless block -8 -57 7 minecraft:redstone_wire[east=up]"))
-    check(wire_cut.contains("Test passed"), "cherry log must cut redstone_wire east=up connection: {wire_cut}")
-    let wire_after = h.console(String("execute if block -8 -57 7 minecraft:redstone_wire[power=15]"))
-    check(wire_after.contains("Test passed"), "redstone_wire under powered cherry log must keep power=15: {wire_after}")
-    let nb_after = h.console(String("execute if block -8 -55 7 minecraft:note_block[instrument=bass,powered=true]"))
-    check(nb_after.contains("Test passed"), "note_block above powered cherry log must keep powered=true with instrument=bass: {nb_after}")
+    // note_block powered=true alongside instrument=bass. Retry `minecraft:cherry` at (-8, -60, 10)
+    // until a branch `cherry_log` lands at (-8, -56, 7) (outside TwoLayersFeatureSize), making the
+    // check independent of how many login ticks shifted `Level.random`. A repeater at (-9, -56, 7)
+    // strongly powers that log; `redstone_wire` directly below at (-8, -57, 7) has `east=up` cut to
+    // `east=none` while keeping `power=15`, and `note_block` directly above at (-8, -55, 7) updates
+    // `instrument=bass` while keeping `powered=true`.
+    var landed_cherry = false
+    for _ in 0..80 {
+        _ = h.console(String("fill -16 -60 4 0 -40 20 minecraft:air"))
+        _ = h.console(String("setblock -8 -61 10 minecraft:dirt"))
+        _ = h.console(String("setblock -8 -58 7 minecraft:stone"))
+        _ = h.console(String("setblock -7 -57 7 minecraft:stone"))
+        _ = h.console(String("setblock -7 -56 7 minecraft:redstone_wire"))
+        _ = h.console(String("setblock -8 -57 7 minecraft:redstone_wire"))
+        _ = h.console(String("setblock -8 -55 7 minecraft:note_block[instrument=harp,powered=false]"))
+        _ = h.console(String("setblock -9 -57 7 minecraft:stone"))
+        _ = h.console(String("setblock -10 -56 7 minecraft:redstone_block"))
+        _ = h.console(String("setblock -9 -56 7 minecraft:repeater[facing=west,powered=true]"))
+        let wire_before = h.console(String("execute if block -8 -57 7 minecraft:redstone_wire[east=up,power=0]"))
+        check(wire_before.contains("Test passed"), "redstone_wire before cherry must be east=up, power=0: {wire_before}")
+        let nb_before = h.console(String("execute if block -8 -55 7 minecraft:note_block[instrument=harp,powered=false]"))
+        check(nb_before.contains("Test passed"), "note_block before cherry must be harp, powered=false: {nb_before}")
+        let cherry_ok = h.console(String("place feature minecraft:cherry -8 -60 10"))
+        check(cherry_ok.contains("Placed "), "cherry placement failed: {cherry_ok}")
+        let log_ok = h.console(String("execute if block -8 -56 7 minecraft:cherry_log"))
+        if log_ok.contains("Test passed") {
+            let wire_cut = h.console(String("execute unless block -8 -57 7 minecraft:redstone_wire[east=up]"))
+            check(wire_cut.contains("Test passed"), "cherry log must cut redstone_wire east=up connection: {wire_cut}")
+            let wire_after = h.console(String("execute if block -8 -57 7 minecraft:redstone_wire[power=15]"))
+            check(wire_after.contains("Test passed"), "redstone_wire under powered cherry log must keep power=15: {wire_after}")
+            let nb_after = h.console(String("execute if block -8 -55 7 minecraft:note_block[instrument=bass,powered=true]"))
+            check(nb_after.contains("Test passed"), "note_block above powered cherry log must keep powered=true with instrument=bass: {nb_after}")
+            landed_cherry = true
+            break
+        }
+    }
+    check(landed_cherry, "cherry branch log must land at (-8,-56,7) within 80 attempts")
     _ = h.console(String("fill -16 -60 4 0 -40 20 minecraft:air"))
     println("ok tree_live_update_edges")
 

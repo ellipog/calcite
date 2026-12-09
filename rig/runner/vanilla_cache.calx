@@ -25,6 +25,7 @@ import std.hash.{Algorithm, Digest}
 import std.path
 import std.process.{Command}
 import std.random.{Random}
+import std.thread
 import std.time.{Timestamp}
 import rig.runner.bot_slice.{BotSources, bot_key_from, load_bot_sources}
 import rig.runner.inputs.{compiler_stamp}
@@ -325,15 +326,35 @@ pub fn has(dir: String, key: String) -> bool {
     return is_file(path.join(entry(dir, key), WHOLE))
 }
 
+fn store_in_flight(dir: String, key: String) -> bool {
+    let items = match list(dir) {
+        ok(es) => es,
+        err(_) => return false,
+    }
+    let prefix = ".{key}-"
+    let old_prefix = ".old-{key}-"
+    for item in items {
+        let name = path.file_name(item) ?? String()
+        if name.starts_with(prefix) or name.starts_with(old_prefix) {
+            return true
+        }
+    }
+    return false
+}
+
 /// Puts the cached vanilla folder of `key` at `folder`, in place of what's there, and marks the
 /// entry used now. Whether it could. Marks the entry used before copying so a concurrent
 /// eviction leaves it alone while it is read, and verifies the copied byte total against `size`
 /// (retrying if a concurrent `store` replaced the entry mid-copy, CAL-1429).
 pub fn restore(dir: String, key: String, folder: String) -> bool {
     let e = entry(dir.copy(), key.copy())
-    for _ in 0..4 {
+    for _ in 0..20 {
         if not has(dir.copy(), key.copy()) {
-            return false
+            if not store_in_flight(dir.copy(), key.copy()) {
+                return false
+            }
+            unsafe { thread.sleep(5000000) }
+            continue
         }
         mark_used(e.copy())
         let expected: u64? = match read_text(path.join(e.copy(), SIZE)) {
@@ -361,6 +382,7 @@ pub fn restore(dir: String, key: String, folder: String) -> bool {
             }
         }
         remove_quietly(folder.copy())
+        unsafe { thread.sleep(5000000) }
     }
     return false
 }
@@ -428,15 +450,33 @@ pub fn store(dir: String, key: String, folder: String) {
         err(_) => {},
     }
     let old = path.join(dir, ".old-{key}-{r.next_u32():08x}{r.next_u32():08x}")
-    match rename(e.copy(), old.copy()) {
-        ok => {},
-        err(_) => {},
+    let moved_old = match rename(e.copy(), old.copy()) {
+        ok => true,
+        err(_) => false,
     }
-    match rename(aside.copy(), e) {
-        ok => {},
-        err(_) => {
-            remove_quietly(aside)
-        },
+    var placed = false
+    for _ in 0..8 {
+        match rename(aside.copy(), e.copy()) {
+            ok => {
+                placed = true
+                break
+            },
+            err(_) => {
+                if has(path.parent_dir(e.copy()) ?? String("."), key.copy()) {
+                    break
+                }
+                unsafe { thread.sleep(5000000) }
+            },
+        }
+    }
+    if not placed {
+        if moved_old and not exists(e.copy()) and exists(old.copy()) {
+            match rename(old.copy(), e) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        remove_quietly(aside)
     }
     if exists(old.copy()) {
         remove_quietly(old)
