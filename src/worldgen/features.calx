@@ -2334,34 +2334,7 @@ fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<
     return false
 }
 
-// `OreFeature.doPlace`.
-fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<Replacement>, size: i32, discard: f32, x0: f64, x1: f64, z0: f64, z1: f64, y0: f64, y1: f64, x_start: i32, y_start: i32, z_start: i32, size_xz: i32, size_y: i32) -> bool ! Thrown {
-    let Env { facts: f, .. } = g.env
-    var placed = 0
-    // Reuse scratch buffers on `Region` to avoid per-vein heap allocations.
-    var data = r.ore_data.take() ?? List<f64>()
-    var y_squares = r.ore_y_sq.take() ?? List<f64>()
-    var z_squares = r.ore_z_sq.take() ?? List<f64>()
-    let data_n = usize.wrap(size * 4)
-    if data.len() < data_n {
-        data.reserve(data_n - data.len())
-        while data.len() < data_n {
-            data.push(0.0)
-        }
-    }
-    for i in 0..size {
-        let step = f32.nearest(i) / f32.nearest(size)
-        let xx = x0 + f64(step) * (x1 - x0)
-        let yy = y0 + f64(step) * (y1 - y0)
-        let zz = z0 + f64(step) * (z1 - z0)
-        let ss = rand.next_double() * f64(size) / 16.0
-        let radius = (f64(g.sin.sin(f64(PI_F32 * step)) + 1.0f32) * ss + 1.0) / 2.0
-        let at = usize.wrap(i * 4)
-        data[at] = xx
-        data[at + 1] = yy
-        data[at + 2] = zz
-        data[at + 3] = radius
-    }
+fn prune_ore_spheres(data: mut List<f64>, size: i32) {
     unsafe {
         let dp = data.as_mut_ptr()
         for i1 in 0..size - 1 {
@@ -2392,6 +2365,37 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
             }
         }
     }
+}
+
+// `OreFeature.doPlace`.
+fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<Replacement>, size: i32, discard: f32, x0: f64, x1: f64, z0: f64, z1: f64, y0: f64, y1: f64, x_start: i32, y_start: i32, z_start: i32, size_xz: i32, size_y: i32) -> bool ! Thrown {
+    let Env { facts: f, .. } = g.env
+    var placed = 0
+    // Reuse scratch buffers on `Region` to avoid per-vein heap allocations.
+    var data = r.ore_data.take() ?? List<f64>()
+    var y_squares = r.ore_y_sq.take() ?? List<f64>()
+    var z_squares = r.ore_z_sq.take() ?? List<f64>()
+    let data_n = usize.wrap(size * 4)
+    if data.len() < data_n {
+        data.reserve(data_n - data.len())
+        while data.len() < data_n {
+            data.push(0.0)
+        }
+    }
+    for i in 0..size {
+        let step = f32.nearest(i) / f32.nearest(size)
+        let xx = x0 + f64(step) * (x1 - x0)
+        let yy = y0 + f64(step) * (y1 - y0)
+        let zz = z0 + f64(step) * (z1 - z0)
+        let ss = rand.next_double() * f64(size) / 16.0
+        let radius = (f64(g.sin.sin(f64(PI_F32 * step)) + 1.0f32) * ss + 1.0) / 2.0
+        let at = usize.wrap(i * 4)
+        data[at] = xx
+        data[at + 1] = yy
+        data[at + 2] = zz
+        data[at + 3] = radius
+    }
+    prune_ore_spheres(mut data, size)
     var all_pure = true
     var any_plain_air = false
     var any_air_target = false
@@ -2423,22 +2427,52 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
     let reach = r.chunk_reach
     let stride = 2 * reach + 1
     let z_step = size_xz * size_y
-    // Check whether every surviving sphere stays strictly inside the [0..size_xz) x [0..size_y) x [0..size_xz)
-    // box (no `tested` bitset index aliasing possible).
+    // Single fused pass over surviving spheres: checks `z_contig` (no `tested` bitset aliasing)
+    // and computes tight region-clamped bounding box `[bx_min..bx_max] x [by_min..by_max] x [bz_min..bz_max]`.
+    let rx_min = (r.cx - reach) << 4
+    let rx_max = ((r.cx + reach + 1) << 4) - 1
+    let rz_min = (r.cz - reach) << 4
+    let rz_max = ((r.cz + reach + 1) << 4) - 1
+    var bx_min = i32.MAX
+    var bx_max = i32.MIN
+    var by_min = i32.MAX
+    var by_max = i32.MIN
+    var bz_min = i32.MAX
+    var bz_max = i32.MIN
     var z_contig = size_xz > 0 and size_y > 0
-    if z_contig {
+    unsafe {
+        let dp = data.as_ptr()
         for i in 0..size {
             let at = usize.wrap(i * 4)
-            let radius = data[at + 3]
+            let radius = dp.add(at + 3).read()
             if radius < 0.0 {
                 continue
             }
-            let x_max = i32.saturate((data[at] + radius).floor()).max(i32.saturate((data[at] - radius).floor()).max(x_start))
-            let y_max = i32.saturate((data[at + 1] + radius).floor()).max(i32.saturate((data[at + 1] - radius).floor()).max(y_start))
-            let z_max = i32.saturate((data[at + 2] + radius).floor()).max(i32.saturate((data[at + 2] - radius).floor()).max(z_start))
-            if x_max - x_start >= size_xz or y_max - y_start >= size_y or z_max - z_start >= size_xz {
+            let xx = dp.add(at).read()
+            let yy = dp.add(at + 1).read()
+            let zz = dp.add(at + 2).read()
+            let x_lo_s = i32.saturate((xx - radius).floor()).max(x_start)
+            let x_hi_s = i32.saturate((xx + radius).floor()).max(x_lo_s)
+            let y_lo_s = i32.saturate((yy - radius).floor()).max(y_start)
+            let y_hi_s = i32.saturate((yy + radius).floor()).max(y_lo_s)
+            let z_lo_s = i32.saturate((zz - radius).floor()).max(z_start)
+            let z_hi_s = i32.saturate((zz + radius).floor()).max(z_lo_s)
+            if x_hi_s - x_start >= size_xz or y_hi_s - y_start >= size_y or z_hi_s - z_start >= size_xz {
                 z_contig = false
-                break
+            }
+            let xl = x_lo_s.max(rx_min)
+            let xh = x_hi_s.min(rx_max)
+            let yl = y_lo_s.max(min_y)
+            let yh = y_hi_s.min(max_y)
+            let zl = z_lo_s.max(rz_min)
+            let zh = z_hi_s.min(rz_max)
+            if xl <= xh and yl <= yh and zl <= zh {
+                bx_min = bx_min.min(xl)
+                bx_max = bx_max.max(xh)
+                by_min = by_min.min(yl)
+                by_max = by_max.max(yh)
+                bz_min = bz_min.min(zl)
+                bz_max = bz_max.max(zh)
             }
         }
     }
@@ -2467,44 +2501,6 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
         var x_sq_stack: [f64; 32] = [0.0; 32]
         var y_sq_stack: [f64; 32] = [0.0; 32]
         var z_sq_stack: [f64; 32] = [0.0; 32]
-        // Compute tight bounding box across all surviving spheres clamped to region bounds.
-        let rx_min = (r.cx - reach) << 4
-        let rx_max = ((r.cx + reach + 1) << 4) - 1
-        let rz_min = (r.cz - reach) << 4
-        let rz_max = ((r.cz + reach + 1) << 4) - 1
-        var bx_min = i32.MAX
-        var bx_max = i32.MIN
-        var by_min = i32.MAX
-        var by_max = i32.MIN
-        var bz_min = i32.MAX
-        var bz_max = i32.MIN
-        for i in 0..size {
-            let at = usize.wrap(i * 4)
-            let radius = data[at + 3]
-            if radius < 0.0 {
-                continue
-            }
-            let x_lo_s = i32.saturate((data[at] - radius).floor()).max(x_start)
-            let x_hi_s = i32.saturate((data[at] + radius).floor()).max(x_lo_s)
-            let y_lo_s = i32.saturate((data[at + 1] - radius).floor()).max(y_start)
-            let y_hi_s = i32.saturate((data[at + 1] + radius).floor()).max(y_lo_s)
-            let z_lo_s = i32.saturate((data[at + 2] - radius).floor()).max(z_start)
-            let z_hi_s = i32.saturate((data[at + 2] + radius).floor()).max(z_lo_s)
-            let xl = x_lo_s.max(rx_min)
-            let xh = x_hi_s.min(rx_max)
-            let yl = y_lo_s.max(min_y)
-            let yh = y_hi_s.min(max_y)
-            let zl = z_lo_s.max(rz_min)
-            let zh = z_hi_s.min(rz_max)
-            if xl <= xh and yl <= yh and zl <= zh {
-                bx_min = bx_min.min(xl)
-                bx_max = bx_max.max(xh)
-                by_min = by_min.min(yl)
-                by_max = by_max.max(yh)
-                bz_min = bz_min.min(zl)
-                bz_max = bz_max.max(zh)
-            }
-        }
         if bx_min > bx_max {
             r.ore_data = some(data)
             r.ore_y_sq = some(y_squares)
