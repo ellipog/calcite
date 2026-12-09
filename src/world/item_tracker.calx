@@ -92,9 +92,9 @@ pub enum Sent {
     PosRot(i16, i16, i16, i8, i8, bool)
     /// `ClientboundMoveEntityPacket.Rot`.
     Rot(i8, i8, bool)
-    /// `ClientboundEntityPositionSyncPacket`: where it is, its yaw and pitch, and whether it's on
-    /// the ground.
-    Sync(f64, f64, f64, f32, f32, bool)
+    /// `ClientboundEntityPositionSyncPacket`: where it is, its yaw, pitch, head yaw, and whether
+    /// it's on the ground.
+    Sync(f64, f64, f64, f32, f32, f32, bool)
     /// `ClientboundSetEntityDataPacket` of its data: its shared flags, where they changed, its
     /// air, name, whether that's shown and whether it's silent, those that changed, packed without
     /// their end (CAL-1128), its `NoGravity`, `DATA_NO_GRAVITY`, where it did (CAL-407), its
@@ -107,13 +107,13 @@ pub enum Sent {
     /// `ClientboundRotateHeadPacket`: its head's turn.
     Head(i8)
     /// `ClientboundMoveEntityPacket.Pos` of a living entity's path, `VecDelta.Stepped`: each
-    /// step's ticks and move from the step before, and whether it's on the ground.
-    StepsPos(List<DeltaStep>, bool)
-    /// `ClientboundMoveEntityPacket.PosRot` of one, its yaw and pitch.
-    StepsPosRot(List<DeltaStep>, i8, i8, bool)
-    /// `ClientboundEntityPositionSyncPacket` of one, `PositionPath.Stepped`: each step where and
-    /// its ticks, its yaw and pitch, and whether it's on the ground.
-    StepsSync(List<PathStep>, f32, f32, bool)
+    /// step's ticks and move from the step before, `start_immediately`, and whether it's on the ground.
+    StepsPos(List<DeltaStep>, bool, bool)
+    /// `ClientboundMoveEntityPacket.PosRot` of one: steps, `start_immediately`, yaw, pitch, ground.
+    StepsPosRot(List<DeltaStep>, bool, i8, i8, bool)
+    /// `ClientboundEntityPositionSyncPacket` of one, `PositionPath.Stepped`: steps, `start_immediately`,
+    /// yaw, pitch, head yaw, and whether it's on the ground.
+    StepsSync(List<PathStep>, bool, f32, f32, f32, bool)
     /// `ClientboundSetPassengersPacket`: what rides it now, in order, where that changed (D708).
     Passengers(List<i32>)
     /// `ClientboundMoveMinecartPacket`: a minecart's steps along its track, as it moves where the
@@ -689,23 +689,28 @@ impl Tracker {
             var moved = List<Sent>()
             var has_position = false
             var has_rotation = false
+            let start_immediately = e.needs_sync
+            let head_rot = if self.living { y_head_rot } else { 0.0f32 }
+            var sent_head_in_sync = false
             if e.precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != e.on_ground {
                 self.was_on_ground = e.on_ground
                 self.teleport_delay = 0
-                moved.push(sync_of(e, path))
+                moved.push(sync_of(e, path, head_rot, start_immediately))
                 has_position = true
                 has_rotation = true
+                sent_head_in_sync = true
             } else if send_position and not path.is_empty() {
                 if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, path) {
                     if turned {
-                        moved.push(Sent.StepsPosRot(deltas, y_rot, x_rot, e.on_ground))
+                        moved.push(Sent.StepsPosRot(deltas, start_immediately, y_rot, x_rot, e.on_ground))
                         has_rotation = true
                     } else {
-                        moved.push(Sent.StepsPos(deltas, e.on_ground))
+                        moved.push(Sent.StepsPos(deltas, start_immediately, e.on_ground))
                     }
                 } else {
-                    moved.push(sync_of(e, path))
+                    moved.push(sync_of(e, path, head_rot, start_immediately))
                     has_rotation = true
+                    sent_head_in_sync = true
                 }
                 has_position = true
             } else if send_position {
@@ -714,8 +719,9 @@ impl Tracker {
                 let za = round(e.z * 4096.0) - round(self.base_z * 4096.0)
                 let big = xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767
                 if big or (self.item and full_precision(e, xa, za)) {
-                    moved.push(Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, e.on_ground))
+                    moved.push(Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, head_rot, e.on_ground))
                     has_rotation = true
+                    sent_head_in_sync = true
                 } else if turned {
                     moved.push(Sent.PosRot(i16.wrap(xa), i16.wrap(ya), i16.wrap(za), y_rot, x_rot, e.on_ground))
                     has_rotation = true
@@ -726,6 +732,9 @@ impl Tracker {
             } else if turned {
                 moved.push(Sent.Rot(y_rot, x_rot, e.on_ground))
                 has_rotation = true
+            }
+            if sent_head_in_sync and self.living {
+                self.sent_head = pack_degrees(head_rot)
             }
             if (self.deltas or e.needs_sync or e.fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
                 self.sent_vx = e.vx
@@ -815,11 +824,11 @@ impl Tracker {
 }
 
 // `ClientboundEntityPositionSyncPacket.of`: where `e` is, along `path` where it has one.
-fn sync_of(e: Body, path: List<PathStep>) -> Sent {
+fn sync_of(e: Body, path: List<PathStep>, y_head_rot: f32, start_immediately: bool) -> Sent {
     if path.is_empty() {
-        return Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, e.on_ground)
+        return Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
     }
-    return Sent.StepsSync(path.copy(), e.y_rot, e.x_rot, e.on_ground)
+    return Sent.StepsSync(path.copy(), start_immediately, e.y_rot, e.x_rot, y_head_rot, e.on_ground)
 }
 
 // `VecDelta.Stepped.tryEncode`: each step's move from the one before, the first's from x, y, z,
@@ -844,9 +853,11 @@ fn deltas_of(x: f64, y: f64, z: f64, path: List<PathStep>) -> List<DeltaStep>? {
     return some(out)
 }
 
-/// The steps as `VecDelta.write` writes a stepped delta: each its ticks and its move.
-pub fn delta_bytes(steps: List<DeltaStep>) -> List<u8> {
+/// The steps as `VecDelta.Stepped.write` writes a stepped delta (26.4): `start_immediately`
+/// BEFORE the steps loop, then each step's ticks and move.
+pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> List<u8> {
     var w = Writer.new()
+    w.bool(start_immediately)
     for s in steps {
         w.varint(s.ticks)
         w.i16(s.xa)
@@ -856,9 +867,9 @@ pub fn delta_bytes(steps: List<DeltaStep>) -> List<u8> {
     return w.into_bytes()
 }
 
-/// The path as `PositionPath.STREAM_CODEC` writes a stepped one: its type, 1, how many steps, and
-/// each where and its ticks.
-pub fn path_bytes(steps: List<PathStep>) -> List<u8> {
+/// The path as `PositionPath.STREAM_CODEC` writes a stepped one (26.4): its type, 1, how many
+/// steps, each where and its ticks, then `start_immediately` AFTER the steps loop.
+pub fn path_bytes(steps: List<PathStep>, start_immediately: bool = false) -> List<u8> {
     var w = Writer.new()
     w.varint(1)
     w.varint(i32.wrap(steps.len()))
@@ -868,6 +879,7 @@ pub fn path_bytes(steps: List<PathStep>) -> List<u8> {
         w.f64(s.z)
         w.varint(s.ticks)
     }
+    w.bool(start_immediately)
     return w.into_bytes()
 }
 

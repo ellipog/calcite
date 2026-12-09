@@ -14,7 +14,7 @@ import protocol.common.{ChatVisibility, ClientInformation, ClientboundKeepAlive,
 import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ClientboundLoginCompression, ClientboundLoginFinished, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
@@ -94,18 +94,28 @@ fn records() {
     }
 }
 
-// What a client sends to log in, configure and play, as bytes, with where its key packet ends;
-// encrypted after it, and compressed after the threshold's set.
-fn client_stream(secret: List<u8>) -> (List<u8>, usize) {
+fn cipher_record(out_key: List<u8>, out_iv: List<u8>, in_key: List<u8>, in_iv: List<u8>) -> List<u8> {
+    var body = List<u8>()
+    body.extend(out_key)
+    body.extend(out_iv)
+    body.extend(in_key)
+    body.extend(in_iv)
+    return body
+}
+
+// What a client sends to log in, configure and play, as bytes, with where its options_applied
+// packet ends; encrypted after it, and compressed after login_acknowledged.
+fn client_stream(secret: List<u8>, iv: List<u8>) -> (List<u8>, usize) {
     var c = Codec.new()
     var out = List<u8>()
     out.extend(c.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))!)
     out.extend(c.encode(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))!)
-    out.extend(c.encode(packet_bytes(ServerboundKey { key_bytes: [1, 2, 3], encrypted_challenge: [4, 5] }, State.Login))!)
+    out.extend(c.encode(packet_bytes(ServerboundKey { client_key: [1, 2, 3], signature: KeySignature { bytes: [0u8; 32] } }, State.Login))!)
+    out.extend(c.encode(packet_bytes(ServerboundOptionsApplied {}, State.Login))!)
     let key_end = out.len()
-    c.start_encryption(secret.copy())
-    c.start_compression(64)
+    c.start_encryption(secret.copy(), iv.copy(), secret.copy(), iv.copy())
     out.extend(c.encode(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))!)
+    c.start_compression(64)
     out.extend(c.encode(packet_bytes(ServerboundClientInformation { information: info() }, State.Configuration))!)
     out.extend(c.encode(packet_bytes(ServerboundKeepAlive { challenge: 41 }, State.Configuration))!)
     out.extend(c.encode(packet_bytes(ServerboundFinishConfiguration {}, State.Configuration))!)
@@ -114,21 +124,22 @@ fn client_stream(secret: List<u8>) -> (List<u8>, usize) {
 }
 
 // The gate's copy of what a client sends: its states in order, the key given as it would come,
-// after the key packet and before or after more arrived, at every split.
+// after the options_applied packet and before or after more arrived, at every split.
 fn inbound() {
     let secret = random_bytes(16)
-    let (stream, key_end) = client_stream(secret.copy())
+    let iv = random_bytes(16)
+    let (stream, key_end) = client_stream(secret.copy(), iv.copy())
     for cut in 0..stream.len() + 1 {
         var i = Inbound.new()
         var states = List<String>()
         var keyed = false
         for at in 0..stream.len() {
             i.push([stream[at]])
-            // The server's key and threshold, once the server would have read the key packet,
+            // The server's key and threshold, once the server would have read options_applied,
             // and a split's worth later.
             if not keyed and at + 1 >= key_end and at >= cut {
                 i.threshold(64)
-                i.key(secret.copy())
+                i.key(secret.copy(), iv.copy())
                 keyed = true
             }
             let s = "{i.state}"
@@ -138,7 +149,7 @@ fn inbound() {
         }
         if not keyed {
             i.threshold(64)
-            i.key(secret.copy())
+            i.key(secret.copy(), iv.copy())
             states.push("{i.state}")
         }
         var seen = List<String>()
@@ -161,12 +172,13 @@ fn inbound() {
 // encoded, then what the gate encoded after it, at whatever sizes the server's bytes came.
 fn outbound() {
     let secret = random_bytes(16)
+    let iv = random_bytes(16)
     for piece in [1usize, 3, 15, 16, 17, 100] {
         var server = Encoder.new()
         var gate = Outbound()
         var e = Enveloped.new(true)
-        e.record(CIPHER, secret.copy())
-        server.start_encryption(secret.copy())
+        e.record(CIPHER, cipher_record(secret.copy(), iv.copy(), secret.copy(), iv.copy()))
+        server.start_encryption(secret.copy(), iv.copy())
         e.record(THRESHOLD, threshold_body(64))
         server.start_compression(64)
         e.frames(server.encode(packet_bytes(ClientboundSystemChat { content: Component.literal(long_text(300)), overlay: false }, State.Play))!)
@@ -177,7 +189,7 @@ fn outbound() {
         var to_client = List<u8>()
         while let ok(some((kind, body))) = stream.next() {
             if kind == CIPHER {
-                gate.start_encryption(body)
+                gate.start_encryption(body[..16], body[16..32])
             } else if kind == THRESHOLD {
                 gate.threshold = 64
             } else if kind == DATA {
@@ -194,7 +206,7 @@ fn outbound() {
         to_client.extend(gate.encode(packet_bytes(ClientboundStartConfiguration {}, State.Play)) ?? panic("the gate couldn't encode"))
         to_client.extend(gate.encode(packet_bytes(ClientboundKeepAlive { challenge: 6 }, State.Configuration)) ?? panic("the gate couldn't encode"))
         var client = Codec.new()
-        client.start_encryption(secret.copy())
+        client.start_encryption(secret.copy(), iv.copy(), secret.copy(), iv.copy())
         client.start_compression(64)
         client.push(to_client)
         var ids = List<i32>()
@@ -276,6 +288,7 @@ struct Run {
     codec: Codec
     got: List<i32> = List<i32>()
     state: State = State.Login
+    pending_threshold: i32 = -1
 }
 
 impl Run {
@@ -298,10 +311,9 @@ impl Run {
                 var r = Reader.new(body)
                 let id = r.varint()!
                 self.got.push(id)
-                // Compression from the packet that starts it, as a client starts it.
-                if self.state == State.Login and id == ClientboundLoginCompression.id(State.Login) {
-                    self.codec.start_compression(r.varint()!)
-                    self.state = State.Configuration
+                // Compression is deferred until after login_acknowledged in 26.4.
+                if self.state == State.Login and id == ClientboundSetupCompression.id(State.Login) {
+                    self.pending_threshold = r.varint()!
                 }
             }
         }
@@ -322,10 +334,12 @@ fn through() {
     let client = other.connect(String("127.0.0.1"), gate.port)!
     var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
     let secret = random_bytes(16)
+    let iv = random_bytes(16)
     run.send(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
     run.send(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))
-    run.send(packet_bytes(ServerboundKey { key_bytes: [1, 2, 3], encrypted_challenge: [4, 5] }, State.Login))
-    run.codec.start_encryption(secret.copy())
+    run.send(packet_bytes(ServerboundKey { client_key: [1, 2, 3], signature: KeySignature { bytes: [0u8; 32] } }, State.Login))
+    run.send(packet_bytes(ServerboundOptionsApplied {}, State.Login))
+    run.codec.start_encryption(secret.copy(), iv.copy(), secret.copy(), iv.copy())
     run.pump(100)
     // The server's offered the client, connects and says so.
     var offered: Offer? = none
@@ -345,30 +359,36 @@ fn through() {
     var server = Server { conn: conn, decoder: Decoder.new(), encoder: Encoder.new() }
     run.pump(100)
     server.take(other, State.Login)
-    check("{server.read}", "[0, {ServerboundHello.id(State.Login)}, {ServerboundKey.id(State.Login)}]", "what the server read before the key")
-    // Encryption, compression, the login's end and configuration's.
-    server.decoder.start_encryption(secret.copy())
-    server.record(other, CIPHER, secret.copy())
-    server.encoder.start_encryption(secret.copy())
-    server.data(other, packet_bytes(ClientboundLoginCompression { threshold: 64 }, State.Login))
-    server.record(other, THRESHOLD, threshold_body(64))
-    server.encoder.start_compression(64)
-    server.decoder.start_compression(64)
+    check("{server.read}", "[0, {ServerboundHello.id(State.Login)}, {ServerboundKey.id(State.Login)}, {ServerboundOptionsApplied.id(State.Login)}]", "what the server read before the key")
+    // Encryption, deferred compression, the login's end and configuration's.
+    server.decoder.start_encryption(secret.copy(), iv.copy())
+    server.record(other, CIPHER, cipher_record(secret.copy(), iv.copy(), secret.copy(), iv.copy()))
+    server.encoder.start_encryption(secret.copy(), iv.copy())
+    server.data(other, packet_bytes(ClientboundSetupCompression { threshold: 64 }, State.Login))
     let profile = GameProfile { id: Uuid.new(1, 2), name: "Alice", properties: [] }
-    server.data(other, packet_bytes(ClientboundLoginFinished { profile: profile.copy(), session_id: Uuid.new(9, 9) }, State.Login))
+    server.data(other, packet_bytes(ClientboundLoginFinished { profile: profile.copy(), session_id: Uuid.new(9, 9), options: FLAG_COMPRESSION }, State.Login))
     var pw = Writer.new()
     profile.write(mut pw)
     server.record(other, PROFILE, pw.into_bytes())
     server.record(other, PHASE, [phase_byte(State.Configuration)])
     run.pump(100)
     run.send(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))
+    if run.pending_threshold >= 0 {
+        run.codec.start_compression(run.pending_threshold)
+        run.state = State.Configuration
+    }
+    run.pump(50)
+    server.take(other, State.Login)
+    server.record(other, THRESHOLD, threshold_body(64))
+    server.encoder.start_compression(64)
+    server.decoder.start_compression(64)
     server.data(other, packet_bytes(ClientboundFinishConfiguration {}, State.Configuration))
     server.record(other, PHASE, [phase_byte(State.Play)])
     run.pump(100)
     run.send(packet_bytes(ServerboundFinishConfiguration {}, State.Configuration))
     server.data(other, packet_bytes(ClientboundSystemChat { content: Component.literal(long_text(400)), overlay: false }, State.Play))
     run.pump(150)
-    check("{run.got}", "[{ClientboundLoginCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
+    check("{run.got}", "[{ClientboundSetupCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
     server.take(other, State.Configuration)
     // The server dies, with half a record sent.
     other.write(conn, [0u8, 0, 1, 0, DATA, 1, 2])

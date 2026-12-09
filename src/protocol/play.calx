@@ -36,12 +36,8 @@ pub struct SpawnInfo {
     @varint
     pub dimension_type: i32
     pub dimension: Identifier
-    /// The world's seed as `BiomeManager.obfuscateSeed` hides it, which the client's biome
-    /// blending uses.
-    pub seed: i64
     pub game_type: GameType
     pub previous_game_type: PreviousGameType
-    pub is_debug: bool
     pub is_flat: bool
     pub last_death_location: GlobalPos?
     @varint
@@ -242,13 +238,47 @@ pub struct ClientboundEntityEvent {
     pub event: i8
 }
 
+/// A custom suggestion provider on an argument command node, vanilla 26.4's
+/// `SerializableSuggestionTypes.STREAM_CODEC`: registry ID in `minecraft:command_suggestion_type`
+/// (0=ask_server, 1=available_sounds, 2=summonable_entities, 3=post_effects, 4=literal), plus
+/// the string list for `literal` (ID 4).
+pub struct CustomSuggestion {
+    pub kind: i32
+    pub literals: List<String> = List<String>()
+}
+
+impl Wire for CustomSuggestion {
+    fn read(r: mut Reader) -> CustomSuggestion ! DecodeError {
+        let kind = try r.varint()
+        var literals = List<String>()
+        if kind == 4 {
+            let count = try r.count(2147483647)
+            literals.reserve(count)
+            for _ in 0..count {
+                literals.push(try r.string(32767))
+            }
+        }
+        return CustomSuggestion { kind: kind, literals: literals }
+    }
+
+    fn write(self, w: mut Writer) {
+        w.varint(self.kind)
+        if self.kind == 4 {
+            w.count(self.literals.len())
+            for s in self.literals {
+                w.string(s, 32767)
+            }
+        }
+    }
+}
+
 /// What a node of the command tree is: the root, a word, or an argument, with its name, its
-/// type's ID in `command_argument_type`, the type's properties as `ArgumentTypeInfo` writes them,
-/// and the custom suggestions it asks for, such as `minecraft:ask_server`, where it has them.
+/// type's ID in `command_argument_type`, the type's properties as `SerializableArgumentTypes`
+/// writes them, and optional custom suggestions (`SerializableSuggestionTypes`).
 pub enum NodeKind {
     Root
     Literal(String)
-    Argument { name: String, parser: i32, properties: List<u8>, suggestions: String? }
+    Argument { name: String, parser: i32, properties: List<u8>, suggestions: CustomSuggestion? }
 }
 
 /// A node of the command tree, vanilla's `ClientboundCommandsPacket.Entry`: its kind, whether a
@@ -283,9 +313,9 @@ impl Wire for CommandNode {
                 let name = try r.string(32767)
                 let parser = try r.varint()
                 let properties = try argument_properties(mut r, parser)
-                var suggestions: String? = none
+                var suggestions: CustomSuggestion? = none
                 if flags & 16 != 0 {
-                    suggestions = some(try r.string(32767))
+                    suggestions = some(try CustomSuggestion.read(mut r))
                 }
                 NodeKind.Argument { name: name, parser: parser, properties: properties, suggestions: suggestions }
             },
@@ -326,7 +356,7 @@ impl Wire for CommandNode {
                 w.varint(parser)
                 w.raw(properties)
                 if let s = suggestions {
-                    w.string(s, 32767)
+                    s.write(mut w)
                 }
             },
             NodeKind.Root => {},
@@ -334,15 +364,13 @@ impl Wire for CommandNode {
     }
 }
 
-// The properties of an argument whose type is `parser`, by its ID in 26.3's
-// `command_argument_type`, as each type's `serializeToNetwork` writes them: a number's flags and
-// bounds, a string's kind, an entity's or a score holder's flags, a time's least, a registry's
-// name, and none for the rest. Read only to check what's sent.
+// The properties of an argument whose type is `parser`, by its ID in 26.4's alphabetical
+// `command_argument_type` (63 entries), as `SerializableArgumentTypes.STREAM_CODEC` writes them.
 fn argument_properties(r: mut Reader, parser: i32) -> List<u8> ! DecodeError {
     var out = List<u8>()
-    // `brigadier:float`, `double`, `integer` and `long`, 1 to 4, and the size of each bound.
-    if parser >= 1 and parser <= 4 {
-        let size = if parser == 2 or parser == 4 { 8 } else { 4 }
+    // `double` (11), `float` (15), `integer` (24), `long` (29), `time` (58): MinMaxBounds.Bounds.
+    if parser == 11 or parser == 15 or parser == 24 or parser == 29 or parser == 58 {
+        let size = if parser == 11 or parser == 29 { 8 } else { 4 }
         let flags = try r.u8()
         out.push(flags)
         var n = 0
@@ -355,20 +383,28 @@ fn argument_properties(r: mut Reader, parser: i32) -> List<u8> ! DecodeError {
         for _ in 0..n {
             out.push(try r.u8())
         }
-    } else if parser == 5 {
-        // `brigadier:string`'s kind, a word, a phrase or greedy, a varint of one byte.
-        out.push(u8.wrap(try r.varint()))
-    } else if parser == 6 or parser == 31 {
-        // `minecraft:entity`'s and `score_holder`'s flags.
+    } else if parser == 12 or parser == 48 or parser == 60 or parser == 61 {
+        // `entity` (12), `score_holder` (48), `vec2` (60), `vec3` (61): 1-byte flags/bool.
         out.push(try r.u8())
-    } else if parser == 43 {
-        // `minecraft:time`'s least, an int.
-        for _ in 0..4 {
-            out.push(try r.u8())
+    } else if parser == 7 or parser == 8 or parser == 30 or parser == 31 or parser == 32 or parser == 50 {
+        // `context_float_provider` (7), `context_int_provider` (8), `loot_modifier` (30),
+        // `loot_predicate` (31), `loot_table` (32), `slot_source` (50): VarInt context_key_set ID.
+        var w = Writer.new()
+        w.varint(try r.varint())
+        out = w.into_bytes()
+    } else if parser == 41 {
+        // `pattern` (41): UTF-8 regex pattern + optional NBT Component error message.
+        var w = Writer.new()
+        w.string(try r.string(32767), 32767)
+        let has_err = try r.bool()
+        w.bool(has_err)
+        if has_err {
+            let comp = try Component.read(mut r)
+            comp.write(mut w)
         }
-    } else if parser >= 44 and parser <= 48 {
-        // `resource_or_tag`, `resource_or_tag_key`, `resource`, `resource_key` and
-        // `resource_selector`: the registry's name.
+        out = w.into_bytes()
+    } else if parser == 43 or parser == 45 or parser == 46 {
+        // `resource` (43), `resource_or_tag` (45), `resource_selector` (46): registry Identifier.
         var w = Writer.new()
         w.string(try r.string(32767), 32767)
         out = w.into_bytes()
@@ -1505,21 +1541,17 @@ pub struct BlastParticle {
     pub weight: i32
 }
 
-/// An explosion, vanilla's `ClientboundExplodePacket` (CAL-182): its middle; its radius; how many
-/// places its rays reached, `blockCount`; the push it gave the player it's sent to, where it gave
-/// them one, `playerKnockback`; its particle, small or large; its sound as `SoundEvent.STREAM_CODEC`
-/// writes it, a registered one's ID plus one or one given in full (CAL-675); the particles its
-/// blocks show; and whether its sound plays, which it doesn't where what it came from is silent.
+/// An explosion, vanilla's `ClientboundExplodePacket` (26.4): its middle; its radius; how many
+/// places its rays reached, `blockCount`; optional explosion particle; optional explosion sound
+/// (`none` when source is silent); and the particles its blocks show.
 @packet(Bound.Clientbound, "explode")
 pub struct ClientboundExplode {
     pub center: Point
     pub radius: f32
     pub block_count: i32
-    pub knockback: Point?
-    pub particle: Particle
-    pub sound: SoundHolder
+    pub particle: Particle?
+    pub sound: SoundHolder?
     pub block_particles: List<BlastParticle>
-    pub play_sound: bool
 }
 
 /// What an entity looks to have been hit with, vanilla's `ClientboundAnimatePacket` (D418): the
@@ -1591,6 +1623,16 @@ pub struct ClientboundSetEntityMotion {
     pub entity_id: i32
     @rest
     pub motion: List<u8>
+}
+
+/// Additive velocity impulse for an entity (e.g., explosion knockback), vanilla's
+/// `ClientboundAddEntityMotionPacket` (26.4), as `LpVec3` writes it.
+@packet(Bound.Clientbound, "add_entity_motion")
+pub struct ClientboundAddEntityMotion {
+    @varint
+    pub entity_id: i32
+    @rest
+    pub impulse: List<u8>
 }
 
 /// An accelerating projectile's acceleration, vanilla's `ClientboundProjectilePowerPacket`, which
@@ -1676,8 +1718,8 @@ pub struct ClientboundMoveEntityRot {
 }
 
 /// Where an entity is, whole, vanilla's `ClientboundEntityPositionSyncPacket` (CAL-148): its
-/// `PositionPath`, a linear one, `kind` 0, to x, y, z, its yaw and pitch, and whether it's on the
-/// ground.
+/// `PositionPath`, a linear one, `kind` 0, to x, y, z, its yaw, pitch, head yaw, and whether
+/// it's on the ground.
 @packet(Bound.Clientbound, "entity_position_sync")
 pub struct ClientboundEntityPositionSync {
     @varint
@@ -1689,12 +1731,13 @@ pub struct ClientboundEntityPositionSync {
     pub z: f64
     pub y_rot: f32
     pub x_rot: f32
+    pub y_head_rot: f32
     pub on_ground: bool
 }
 
 /// Where a living entity is, whole, along its path, vanilla's
 /// `ClientboundEntityPositionSyncPacket` of a `PositionPath.Stepped` (CAL-155): `body` is the
-/// path as `path_bytes` writes it, then its yaw and pitch and whether it's on the ground.
+/// path as `path_bytes` writes it, then its yaw, pitch, head yaw, and whether it's on the ground.
 @packet(Bound.Clientbound, "entity_position_sync")
 pub struct ClientboundEntityPathSync {
     @varint

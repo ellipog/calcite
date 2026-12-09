@@ -3,6 +3,7 @@ module protocol.handshake
 
 import protocol.codegen.{packet, packets, wire_enum}
 import protocol.state.{State, Bound}
+import std.text.utf8.{decode_lossy}
 
 /// What a client wants after its handshake, as vanilla's `ClientIntent`.
 @wire_enum("Unknown connection intent")
@@ -18,7 +19,7 @@ pub enum ClientIntent: i32 {
 pub struct ClientIntention {
     @varint
     pub protocol_version: i32
-    @max(255)
+    @max(1024)
     pub host_name: String
     pub port: u16
     pub intention: ClientIntent
@@ -28,4 +29,86 @@ pub struct ClientIntention {
 @packets(State.Handshake, Bound.Serverbound)
 pub enum HandshakeIn {
     Intention(ClientIntention)
+}
+
+/// Parsed hostname and query properties from `ClientIntention.host_name` or a 1.6 legacy ping,
+/// vanilla's `ServerConnectionDetails`.
+pub struct ConnectionDetails {
+    pub host: String
+    pub port: i32
+    pub properties: Map<String, String>
+}
+
+impl ConnectionDetails {
+    /// Parses `host?key=val&...`, matching `ServerConnectionDetails.fromIntentPacket`.
+    pub fn from_intent(host_name: String, port: i32) -> ConnectionDetails {
+        var props = Map<String, String>()
+        if let q = host_name.find("?") {
+            let host = host_name[..q]
+            let query = host_name[q + 1..]
+            if not query.is_empty() {
+                for part in query.split("&") {
+                    if let eq = part.find("=") {
+                        let k = url_decode(part[..eq])
+                        let v = url_decode(part[eq + 1..])
+                        props.insert(k, v)
+                    } else {
+                        props.insert(url_decode(part), String())
+                    }
+                }
+            }
+            return ConnectionDetails { host: host, port: port, properties: props }
+        }
+        return ConnectionDetails { host: host_name.copy(), port: port, properties: props }
+    }
+
+    /// The `_id` connection query property, if present.
+    pub fn connection_id(self) -> String? {
+        if let v = self.properties.find("_id") {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+fn hex_val(b: u8) -> u8? {
+    if b >= 48 and b <= 57 {
+        return some(b - 48)
+    }
+    if b >= 65 and b <= 70 {
+        return some(b - 55)
+    }
+    if b >= 97 and b <= 102 {
+        return some(b - 87)
+    }
+    return none
+}
+
+// URL-decodes a query key or value as Java's `URLDecoder.decode(s, UTF_8)`: `+` becomes space,
+// `%XX` becomes the byte.
+fn url_decode(s: String) -> String {
+    var out = List<u8>()
+    var i: usize = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 43 {
+            out.push(32)
+            i += 1
+        } else if b == 37 and i + 2 < n {
+            if let hi = hex_val(s.byte_at(i + 1)) {
+                if let lo = hex_val(s.byte_at(i + 2)) {
+                    out.push(u8.wrap((u32(hi) << 4) | u32(lo)))
+                    i += 3
+                    continue
+                }
+            }
+            out.push(b)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    return decode_lossy(out, 0, out.len())
 }

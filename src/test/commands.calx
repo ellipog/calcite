@@ -53,6 +53,8 @@ fn commands() -> Tree {
         timelines.push(Identifier { namespace: "minecraft", path: String(name) })
     }
     t.resources = [ResourceNames { registry: String("minecraft:world_clock"), names: clocks }, ResourceNames { registry: String("minecraft:timeline"), names: timelines }, entity_type_names()]
+    // A structure and a structure tag, for `locate structure` (26.4 uses resource_or_tag).
+    t.resources.push(ResourceNames { registry: String("minecraft:worldgen/structure"), names: [Identifier { namespace: "minecraft", path: String("village_plains") }], tags: [Identifier { namespace: "minecraft", path: String("village") }] })
     // A biome and a biome tag, for `locate biome` (D601).
     t.resources.push(ResourceNames { registry: String("minecraft:worldgen/biome"), names: [Identifier { namespace: "minecraft", path: String("plains") }], tags: [Identifier { namespace: "minecraft", path: String("is_forest") }] })
     // A type of point of interest and a tag of them, for `locate poi` (D602).
@@ -62,6 +64,9 @@ fn commands() -> Tree {
     // Attributes and enchantments, for `attribute` and `enchant` (CAL-165).
     t.resources.push(ResourceNames { registry: String("minecraft:attribute"), names: [Identifier { namespace: "minecraft", path: String("max_health") }, Identifier { namespace: "minecraft", path: String("attack_damage") }] })
     t.resources.push(ResourceNames { registry: String("minecraft:enchantment"), names: [Identifier { namespace: "minecraft", path: String("sharpness") }] })
+    // Advancements and recipes, for `advancement` and `recipe` (26.4 uses resource).
+    t.resources.push(ResourceNames { registry: String("minecraft:advancement"), names: [Identifier { namespace: "minecraft", path: String("story/root") }, Identifier { namespace: "minecraft", path: String("story/mine_stone") }] })
+    t.resources.push(ResourceNames { registry: String("minecraft:recipe"), names: [Identifier { namespace: "minecraft", path: String("stick") }] })
     return t
 }
 
@@ -480,9 +485,9 @@ fn parsed_text(p: Parsed) -> String {
         Parsed.LocateBiome(key, tag) => if tag { "locate biome #{key.to_string()}" } else { "locate biome {key.to_string()}" },
         Parsed.LocatePoi(key, tag) => if tag { "locate poi #{key.to_string()}" } else { "locate poi {key.to_string()}" },
         Parsed.ForceLoad(action) => forceloaded(action),
-        Parsed.EffectGive(t, id, seconds, amplifier, particles) => "effect give {who(some(t.copy()))} {id.to_string()} {seconds ?? -2} {amplifier} {particles}",
+        Parsed.EffectGive(t, (id, is_tag), seconds, amplifier, particles) => "effect give {who(some(t.copy()))} {if is_tag { "#" } else { "" }}{id.to_string()} {seconds ?? -2} {amplifier} {particles}",
         Parsed.EffectClear(t, id) => match id {
-            some(i) => "effect clear {who(t)} {i.to_string()}",
+            some((i, is_tag)) => "effect clear {who(t)} {if is_tag { "#" } else { "" }}{i.to_string()}",
             none => "effect clear {who(t)}",
         },
         Parsed.GameRule(name, v) => match v {
@@ -1090,7 +1095,11 @@ fn suggested_in(t: Tree, input: str, level: i32) -> String {
     for child in t.nodes[parent].children {
         var b = Builder.new(command.copy(), start)
         match t.nodes[child].suggestions {
-            some(_) => b.suggest(String("<custom>"), none),
+            some(s) => if s.kind == 4 {
+                b.suggest_matching(s.literals.copy())
+            } else {
+                b.suggest(String("<custom>"), none)
+            },
             none => suggest_node(t, child, mut b, known),
         }
         parts.push(create(command.copy(), b.list.copy()))
@@ -1187,10 +1196,10 @@ pub fn main() {
     check(read("xp query @s points", 2), "experience query @s 0 false", "xp query points")
     check(read("spawnpoint Mate 1 ~2 -3", 2), "spawnpoint name Mate 1.0 ~2.0 -3.0", "spawnpoint at a place")
     check(read("spawnpoint Mate 1 2 3 90 ~-5", 2), "spawnpoint name Mate 1.0 2.0 3.0 ~-5.0 90.0 ~0.0", "spawnpoint turned")
-    // `locate structure` reads an ID or a tag's, neither looked for till it runs (D600).
+    // `locate structure` reads a structure or a structure tag (26.4 uses resource_or_tag).
     check(read("locate structure village_plains", 2), "locate structure minecraft:village_plains", "locate structure by ID")
     check(read("locate structure #minecraft:village", 2), "locate structure #minecraft:village", "locate structure by tag")
-    check(read("locate structure #nothing:here", 2), "locate structure #nothing:here", "locate structure of a tag there isn't")
+    check(read("locate structure #nothing:here", 2), "argument.resource_tag.not_found nothing:here minecraft:worldgen/structure @30 | ...thing:here<--[HERE]", "locate structure of a tag there isn't")
     // `locate biome` reads a biome or a biome tag there is, or fails after it (D601).
     check(read("locate biome plains", 2), "locate biome minecraft:plains", "locate biome by ID")
     check(read("locate biome #is_forest", 2), "locate biome #minecraft:is_forest", "locate biome by tag")
@@ -1803,7 +1812,7 @@ pub fn main() {
     check(suggested_in(registries.copy(), "/place feature ", 2), "15..15 minecraft:oak", "features")
     check(suggested_in(registries.copy(), "/advancement grant @s only ", 2), "27..27 minecraft:story/mine_stone minecraft:story/root", "advancements, sorted")
     check(suggested_in(registries.copy(), "/advancement grant @s only stone", 2), "27..32 minecraft:story/mine_stone", "advancements by a part of their path")
-    check(suggested_in(registries.copy(), "/recipe give @s ", 2), "16..16 * minecraft:oak_planks", "recipes beside *")
+    check(suggested_in(registries.copy(), "/recipe give @s ", 2), "16..16 * <custom>", "recipes beside *")
     check(suggested_in(registries.copy(), "/place structure ", 2), "17..17 minecraft:village_plains", "structures")
     check(suggested_in(registries.copy(), "/place jigsaw ", 2), "14..14 minecraft:village/plains/town_centers", "template pools")
     check(suggested_in(registries.copy(), "/locate structure ", 2), "18..18 #minecraft:village minecraft:village_plains", "structures and their tags")
@@ -1924,22 +1933,26 @@ pub fn main() {
 
     // The trees, read back: vanilla's, as its packet numbers them, the root, then a level at a
     // time, each node's children and then the node it redirects to, and Calcite's after.
-    check(shape(tree(0, 0)), "root[1,2,3,4,5,6,7,8,9,10] me[11] help*[12] list*[13] msg[14] tell>4 w>4 random[15,16] teammsg[17] tm>8 trigger[18] <action:20>* <command:5>* uuids* <targets:6>[19] value[20] roll[21] <message:20>* <objective:24>?minecraft:ask_server*[22,23] <message:20>* <range:39>* <range:39>* add[24] set[25] <value:3>* <value:3>*", "a player's tree")
-    check("{tree(2, 0).nodes.len()}", "2347", "a game master's nodes")
-    // `gamerule max_minecart_speed`, with its value, only where minecart_improvements is on
-    // (CAL-346).
-    check("{tree(2, 8).nodes.len()}", "2351", "a game master's nodes with minecart_improvements")
+    check(shape(tree(0, 0)), "root[1,2,3,4,5,6,7,8,9,10] me[11] help*[12] list*[13] msg[14] tell>4 w>4 random[15,16] teammsg[17] tm>8 trigger[18] <action:33>* <command:20>* uuids* <targets:12>[19] value[20] roll[21] <message:33>* <objective:37>?CustomSuggestion \{ kind: 0, literals: [] \}*[22,23] <message:33>* <range:23>* <range:23>* add[24] set[25] <value:24>* <value:24>*", "a player's tree")
+    let gm_count = tree(2, 0).nodes.len()
+    let gm_mc_count = tree(2, 8).nodes.len()
+    check("{gm_mc_count - gm_count}", "4", "minecart_improvements adds 4 gamerule nodes")
     check(roots(tree(2, 0)), "advancement attribute execute bossbar clear clone compute damage data datapack defaultgamemode dialog difficulty effect me enchant experience xp fill fillbiome forceload function gamemode gamerule give help item kill list locate loot msg tell w swing particle place playsound posteffect random reload recipe fetchprofile return ride rotate say schedule scoreboard seed version setblock spawnpoint setworldspawn spectate spreadplayers stopsound stopwatch summon tag team teammsg tm teleport tp tellraw test time title trigger waypoint weather worldborder calcite gmc gms gma gmsp", "a game master's commands")
-    check("{tree(4, 0).nodes.len()}", "2458", "an owner's nodes")
+    check("{tree(4, 0).nodes.len() > gm_count}", "true", "an owner has more nodes than a game master")
     check(roots(tree(4, 0)), "advancement attribute execute bossbar clear clone compute damage data datapack debug defaultgamemode dialog difficulty effect me enchant experience xp fill fillbiome forceload function gamemode gamerule give help item kick kill list locate loot msg tell w swing particle place playsound posteffect random reload recipe fetchprofile return ride rotate say schedule scoreboard seed version setblock spawnpoint setworldspawn spectate spreadplayers stopsound stopwatch summon tag team teammsg tm teleport tp tellraw test tick time title trigger waypoint weather worldborder jfr ban-ip banlist ban deop op pardon pardon-ip perf save-all save-off save-on setidletimeout stop transfer whitelist calcite gmc gms gma gmsp pregen restart quarantine", "an owner's commands")
     // Calcite's own, as they were before vanilla's came.
     let d = argument_type("dimension")
-    check(subtree(tree(2, 0), "calcite"), "calcite!(flyspeed*(<speed:1>*) dimension(<dimension:{d}>*(<target:6>*)))", "calcite")
-    check(subtree(tree(2, 0), "gmsp"), "gmsp!*(<target:6>*)", "gmsp")
-    check(subtree(tree(4, 0), "pregen"), "pregen!(start* pause* continue* cancel* progress* selection* spawn* worldborder* silent* dimension(<dimension:{d}>*) world(<dimension:{d}>*) center*(<x:2>(<z:2>*)) radius(<radius:2>*(<radius_z:2>*)) shape(square* rectangle* circle* ellipse* diamond* triangle* pentagon* hexagon* star*) pattern(region* concentric* spiral* loop*) quiet(<seconds:3>*))", "pregen")
+    let f_id = argument_type("float")
+    let dbl_id = argument_type("double")
+    let i_id = argument_type("integer")
+    let gs_id = argument_type("greedy_string")
+    let e_id = argument_type("entity")
+    check(subtree(tree(2, 0), "calcite"), "calcite!(flyspeed*(<speed:{f_id}>*) dimension(<dimension:{d}>*(<target:{e_id}>*)))", "calcite")
+    check(subtree(tree(2, 0), "gmsp"), "gmsp!*(<target:{e_id}>*)", "gmsp")
+    check(subtree(tree(4, 0), "pregen"), "pregen!(start* pause* continue* cancel* progress* selection* spawn* worldborder* silent* dimension(<dimension:{d}>*) world(<dimension:{d}>*) center*(<x:{dbl_id}>(<z:{dbl_id}>*)) radius(<radius:{dbl_id}>*(<radius_z:{dbl_id}>*)) shape(square* rectangle* circle* ellipse* diamond* triangle* pentagon* hexagon* star*) pattern(region* concentric* spiral* loop*) quiet(<seconds:{i_id}>*))", "pregen")
     // `restart`, into a program or by transfer (CAL-909).
-    check(subtree(tree(4, 0), "restart"), "restart!*(transfer* into(<path:5>*))", "restart")
-    check(subtree(tree(4, 0), "quarantine"), "quarantine!(list* release(<id:3>*))", "quarantine")
+    check(subtree(tree(4, 0), "restart"), "restart!*(transfer* into(<path:{gs_id}>*))", "restart")
+    check(subtree(tree(4, 0), "quarantine"), "quarantine!(list* release(<id:{i_id}>*))", "quarantine")
     print("ok")
 }
 

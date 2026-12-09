@@ -8,7 +8,8 @@ import java.uuid.{Uuid}
 import json.gson.{is_text, text_of}
 import json.tree.{Json, get, parse}
 import server.log.{Entry}
-import std.hash.{sha1}
+import std.crypto.{X25519Key, X25519PublicKey}
+import std.hash.{Algorithm, hkdf_expand, hkdf_extract, hmac_sha256, sha1}
 import std.http.{Response}
 import std.text.utf8.{decode_lossy}
 
@@ -71,6 +72,253 @@ pub fn server_hash(secret: List<u8>, public_key: List<u8>) -> String {
     }
     if not started {
         out.push('0')
+    }
+    return out
+}
+
+// The 12-byte ASN.1 SubjectPublicKeyInfo header for X25519 (OID 1.3.101.110), RFC 8410.
+fn x25519_spki_header() -> List<u8> {
+    return [0x30u8, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00]
+}
+
+/// Encodes an X25519 public key as X.509 SubjectPublicKeyInfo DER (44 bytes), matching Java's
+/// `XECPublicKey.getEncoded()`.
+pub fn x25519_public_der(key: X25519PublicKey) -> List<u8> {
+    var out = x25519_spki_header()
+    out.extend(key.bytes())
+    return out
+}
+
+/// Decodes an X.509 SubjectPublicKeyInfo DER X25519 public key, or `none` if malformed.
+pub fn x25519_public_from_der(der: List<u8>) -> X25519PublicKey? {
+    let header = x25519_spki_header()
+    if der.len() != 44 {
+        return none
+    }
+    for i in 0usize..12 {
+        if der[i] != header[i] {
+            return none
+        }
+    }
+    return X25519PublicKey.from_bytes(der[12..44])
+}
+
+/// Per-direction AES/CFB8 IVs derived from the integrity digest, vanilla's
+/// `StreamCryptoUtils.IVPair`.
+pub struct IvPair {
+    pub server_to_client: List<u8>
+    pub client_to_server: List<u8>
+}
+
+/// Keys derived from a 26.4 X25519 login key exchange, vanilla's `SessionKeys`.
+pub struct SessionKeys {
+    pub protocol_version: i32
+    pub salt: i64
+    pub should_authenticate: bool
+    pub peer_a_name: String
+    pub peer_a_key_der: List<u8>
+    pub peer_b_name: String
+    pub peer_b_key_der: List<u8>
+    pub stream_a_to_b: List<u8>
+    pub stream_b_to_a: List<u8>
+    pub auth_signature: List<u8>
+    pub integrity_signature: List<u8>
+}
+
+fn push_be32(out: mut List<u8>, v: i32) {
+    let u = u32.wrap(v)
+    out.push(u8.wrap(u >> 24))
+    out.push(u8.wrap(u >> 16))
+    out.push(u8.wrap(u >> 8))
+    out.push(u8.wrap(u))
+}
+
+fn push_be64(out: mut List<u8>, v: i64) {
+    let u = u64.wrap(v)
+    out.push(u8.wrap(u >> 56))
+    out.push(u8.wrap(u >> 48))
+    out.push(u8.wrap(u >> 40))
+    out.push(u8.wrap(u >> 32))
+    out.push(u8.wrap(u >> 24))
+    out.push(u8.wrap(u >> 16))
+    out.push(u8.wrap(u >> 8))
+    out.push(u8.wrap(u))
+}
+
+impl SessionKeys {
+    /// Derives `SessionKeys` from an X25519 key exchange, matching `SessionKeyExchange.createSessionKeys`.
+    /// `own_is_a` is true for the server (Side.A, name `"server"`) and false for the client (Side.B).
+    pub fn derive(
+        protocol_version: i32,
+        salt: i64,
+        should_authenticate: bool,
+        own_is_a: bool,
+        own_key: X25519Key,
+        own_name: String,
+        peer_key_der: List<u8>,
+        peer_name: String,
+    ) -> SessionKeys? {
+        let peer_pub = x25519_public_from_der(peer_key_der) else return none
+        let shared = own_key.exchange(peer_pub) else return none
+        let own_key_der = x25519_public_der(own_key.public_key())
+        let peer_a_name = if own_is_a { own_name.copy() } else { peer_name.copy() }
+        let peer_a_key_der = if own_is_a { own_key_der.copy() } else { peer_key_der.copy() }
+        let peer_b_name = if own_is_a { peer_name.copy() } else { own_name.copy() }
+        let peer_b_key_der = if own_is_a { peer_key_der.copy() } else { own_key_der.copy() }
+        return some(SessionKeys.derive_from_shared(protocol_version, salt, should_authenticate, peer_a_name, peer_a_key_der, peer_b_name, peer_b_key_der, shared))
+    }
+
+    /// Derives `SessionKeys` directly from an already-agreed 32-byte shared secret.
+    pub fn derive_from_shared(
+        protocol_version: i32,
+        salt: i64,
+        should_authenticate: bool,
+        peer_a_name: String,
+        peer_a_key_der: List<u8>,
+        peer_b_name: String,
+        peer_b_key_der: List<u8>,
+        shared: List<u8>,
+    ) -> SessionKeys {
+
+        // HKDF salt: BE(salt) || SALT_CONST (3 longs from SessionKeyExchange.SALT).
+        var hkdf_salt = List<u8>()
+        push_be64(mut hkdf_salt, salt)
+        push_be64(mut hkdf_salt, 3195254534265565831i64)
+        push_be64(mut hkdf_salt, 8302438179253405948i64)
+        push_be64(mut hkdf_salt, 6794457759077931664i64)
+
+        let prk = hkdf_extract(Algorithm.Sha256, hkdf_salt, shared)
+        let conn_params = "a={peer_a_name};b={peer_b_name};protocol={protocol_version}"
+        let auth_params = "a={peer_a_name};b={peer_b_name}"
+
+        let stream_a_to_b = hkdf_expand(Algorithm.Sha256, prk, "a_to_b;{conn_params}".to_bytes(), 16)
+        let stream_b_to_a = hkdf_expand(Algorithm.Sha256, prk, "b_to_a;{conn_params}".to_bytes(), 16)
+        let auth_signature = hkdf_expand(Algorithm.Sha256, prk, "authenticate;{auth_params}".to_bytes(), 32)
+        let integrity_signature = hkdf_expand(Algorithm.Sha256, prk, "verify;{auth_params}".to_bytes(), 32)
+
+        return SessionKeys {
+            protocol_version: protocol_version,
+            salt: salt,
+            should_authenticate: should_authenticate,
+            peer_a_name: peer_a_name.copy(),
+            peer_a_key_der: peer_a_key_der.copy(),
+            peer_b_name: peer_b_name.copy(),
+            peer_b_key_der: peer_b_key_der.copy(),
+            stream_a_to_b: stream_a_to_b,
+            stream_b_to_a: stream_b_to_a,
+            auth_signature: auth_signature,
+            integrity_signature: integrity_signature,
+        }
+    }
+
+    /// 32-byte HMAC-SHA256 integrity digest verified in `ServerboundKey.signature`, matching
+    /// `SessionKeys.computeIntegrityDigest`.
+    pub fn integrity_digest(self) -> List<u8> {
+        var msg = List<u8>()
+        push_be32(mut msg, self.protocol_version)
+        msg.push(43u8)
+        push_be64(mut msg, self.salt)
+        msg.push(43u8)
+        msg.push(if self.should_authenticate { 1u8 } else { 2u8 })
+        msg.push(43u8)
+        msg.extend(self.peer_a_name.to_bytes())
+        msg.push(43u8)
+        msg.extend(self.peer_a_key_der)
+        msg.push(43u8)
+        msg.extend(self.peer_b_name.to_bytes())
+        msg.push(43u8)
+        msg.extend(self.peer_b_key_der)
+        return hmac_sha256(self.integrity_signature, msg)
+    }
+
+    /// 40-char RFC 4648 Base32hex authentication digest sent as `serverId` to `hasJoined`,
+    /// matching `SessionKeys.computeKeysAuthenticationDigest`.
+    pub fn auth_digest(self) -> String {
+        var msg = self.peer_a_key_der.copy()
+        msg.push(43u8)
+        msg.extend(self.peer_b_key_der)
+        let digest = hmac_sha256(self.auth_signature, msg)
+        return base32hex(digest[..25])
+    }
+}
+
+/// RFC 4648 Base32hex encoding (`0-9A-V`) without padding, matching Commons Codec
+/// `Base32.builder().setHexEncodeTable(true).get()` for inputs whose length is a multiple of 5.
+pub fn base32hex(bytes: List<u8>) -> String {
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+    var out = String()
+    var i: usize = 0
+    while i < bytes.len() {
+        let b0 = u32(bytes[i])
+        let has1 = i + 1 < bytes.len()
+        let has2 = i + 2 < bytes.len()
+        let has3 = i + 3 < bytes.len()
+        let has4 = i + 4 < bytes.len()
+        let b1 = if has1 { u32(bytes[i + 1]) } else { 0u32 }
+        let b2 = if has2 { u32(bytes[i + 2]) } else { 0u32 }
+        let b3 = if has3 { u32(bytes[i + 3]) } else { 0u32 }
+        let b4 = if has4 { u32(bytes[i + 4]) } else { 0u32 }
+
+        let c0 = usize((b0 >> 3) & 0x1Fu32)
+        let c1 = usize(((b0 & 0x07u32) << 2) | (b1 >> 6))
+        out.push_str(alphabet[c0..c0 + 1])
+        out.push_str(alphabet[c1..c1 + 1])
+        if has1 {
+            let c2 = usize((b1 >> 1) & 0x1Fu32)
+            let c3 = usize(((b1 & 0x01u32) << 4) | (b2 >> 4))
+            out.push_str(alphabet[c2..c2 + 1])
+            out.push_str(alphabet[c3..c3 + 1])
+        }
+        if has2 {
+            let c4 = usize(((b2 & 0x0Fu32) << 1) | (b3 >> 7))
+            out.push_str(alphabet[c4..c4 + 1])
+        }
+        if has3 {
+            let c5 = usize((b3 >> 2) & 0x1Fu32)
+            let c6 = usize(((b3 & 0x03u32) << 3) | (b4 >> 5))
+            out.push_str(alphabet[c5..c5 + 1])
+            out.push_str(alphabet[c6..c6 + 1])
+        }
+        if has4 {
+            let c7 = usize(b4 & 0x1Fu32)
+            out.push_str(alphabet[c7..c7 + 1])
+        }
+        i += 5
+    }
+    return out
+}
+
+/// Derives the server-to-client and client-to-server 16-byte AES/CFB8 IVs from `seed` (the
+/// computed integrity signature), matching `StreamCryptoUtils.IVGenerator(seed).generatePair()`:
+/// Java `Arrays.hashCode(byte[])` (signed bytes) seeded into `java.util.Random` LCG.
+pub fn iv_pair(seed: List<u8>) -> IvPair {
+    var hash: i32 = 1
+    for b in seed {
+        let signed = i32(i8.wrap(b))
+        hash = hash * 31 + signed
+    }
+    let mask: u64 = (1u64 << 48) - 1u64
+    var state: u64 = (u64.wrap(i64(hash)) ^ 0x5DEECE66Du64) & mask
+    let s2c = java_random_bytes(mut state, 16)
+    let c2s = java_random_bytes(mut state, 16)
+    return IvPair { server_to_client: s2c, client_to_server: c2s }
+}
+
+fn java_random_bytes(state: mut u64, len: usize) -> List<u8> {
+    let mask: u64 = (1u64 << 48) - 1u64
+    var out = List<u8>()
+    out.reserve(len)
+    while out.len() < len {
+        state = (state * 0x5DEECE66Du64 + 0xBu64) & mask
+        var rnd = u32.wrap(state >> 16)
+        var take = len - out.len()
+        if take > 4 {
+            take = 4
+        }
+        for _ in 0..take {
+            out.push(u8.wrap(rnd))
+            rnd >>= 8
+        }
     }
     return out
 }

@@ -31,7 +31,7 @@ import protocol.common.{ClientboundDisconnect, ClientboundKeepAlive, Serverbound
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader}
 import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.login.{ClientboundLoginDisconnect, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundLoginDisconnect, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, ServerboundPingRequest, ServerboundStatusRequest}
@@ -301,10 +301,13 @@ pub struct Inbound {
     pub state: State = State.Handshake
     /// The handshake, once it's come.
     pub intention: ClientIntention? = none
-    /// Whether the client sent its key, after which what it sends is encrypted, and whether the
-    /// gate has the key yet, from the server's `Cipher` record.
+    /// Whether the client applied encryption options, after which what it sends is encrypted,
+    /// and whether the gate has the key/IV yet, from the server's `Cipher` record.
     key_sent: bool = false
     keyed: bool = false
+    /// Deferred compression threshold configured during login, applied after
+    /// `ServerboundLoginAcknowledged`.
+    pending_threshold: i32 = -1
     /// Whether it's the old server list ping, which isn't framed, and whether what came didn't
     /// read, after which nothing more is looked at.
     pub legacy: bool = false
@@ -337,20 +340,24 @@ impl Inbound {
         self.read()
     }
 
-    /// The key encryption starts with, which the server sends as it starts it.
-    pub fn key(mut self, key: List<u8>) {
-        if self.keyed or self.legacy or self.broken or key.len() != 16 {
+    /// The key and IV encryption starts with, which the server sends as it starts it.
+    pub fn key(mut self, key: List<u8>, iv: List<u8>) {
+        if self.keyed or self.legacy or self.broken or key.len() != 16 or iv.len() != 16 {
             return
         }
         self.keyed = true
-        // What came after the client's key packet is ciphertext, and is decrypted now.
-        self.decoder.start_encryption(key)
+        // What came after the client's options_applied packet is ciphertext, and is decrypted now.
+        self.decoder.start_encryption(key, iv)
         self.read()
     }
 
-    /// The compression threshold, from the packet that starts compression on.
+    /// The compression threshold, applied after `ServerboundLoginAcknowledged` in 26.4.
     pub fn threshold(mut self, t: i32) {
-        self.decoder.start_compression(t)
+        if self.state == State.Handshake or self.state == State.Login {
+            self.pending_threshold = t
+        } else {
+            self.decoder.start_compression(t)
+        }
     }
 
     /// Whether the gate can say where the client's stream is: it read every packet so far.
@@ -416,10 +423,14 @@ impl Inbound {
                 }
             },
             State.Login => {
-                if id == ServerboundKey.id(State.Login) {
+                if id == ServerboundOptionsApplied.id(State.Login) {
                     self.key_sent = true
                 } else if id == ServerboundLoginAcknowledged.id(State.Login) {
                     self.state = State.Configuration
+                    if self.pending_threshold >= 0 {
+                        self.decoder.start_compression(self.pending_threshold)
+                        self.pending_threshold = -1
+                    }
                 }
             },
             State.Configuration => {
@@ -451,14 +462,14 @@ pub struct Outbound {
 }
 
 impl Outbound {
-    /// Encryption starts here, with `key`, which is also the IV.
-    pub fn start_encryption(mut self, key: List<u8>) {
-        if key.len() != 16 {
+    /// Encryption starts here, with `key` and initial register `iv`.
+    pub fn start_encryption(mut self, key: List<u8>, iv: List<u8>) {
+        if key.len() != 16 or iv.len() != 16 {
             return
         }
         self.encrypted = true
         self.key = key.copy()
-        self.register = key.copy()
+        self.register = iv.copy()
     }
 
     /// Bytes written to the client: the register moves on by them where they're ciphertext.
@@ -905,9 +916,9 @@ impl Proxy {
             g.answered = true
             g.given.clear()
             g.clean = false
-        } else if kind == CIPHER {
-            g.out.start_encryption(body.copy())
-            g.inbound.key(body)
+        } else if kind == CIPHER and body.len() == 64 {
+            g.out.start_encryption(body[..16], body[16..32])
+            g.inbound.key(body[32..48], body[48..64])
             self.gated[slot] = some(g)
             self.look(slot)
             return

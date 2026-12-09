@@ -5,7 +5,32 @@ import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import protocol.codegen.{packet, packets}
 import protocol.state.{State, Bound}
+import protocol.wire.{DecodeError, Reader, Wire, Writer}
 import resources.identifier.{Identifier}
+
+/// Connection option bitmask flags, vanilla's `ConnectionOptionsPacket`.
+pub const FLAG_ENCRYPTION: u8 = 1
+pub const FLAG_COMPRESSION: u8 = 2
+
+/// Fixed 32-byte HMAC-SHA256 integrity signature with no VarInt length prefix, vanilla's
+/// `ByteBufCodecs.fixedSizeByteArray(32)` in `ServerboundKeyPacket`.
+pub struct KeySignature {
+    pub bytes: List<u8>
+}
+
+impl Wire for KeySignature {
+    fn read(r: mut Reader) -> KeySignature ! DecodeError {
+        return KeySignature { bytes: try r.bytes(32) }
+    }
+
+    fn write(self, w: mut Writer) {
+        if self.bytes.len() != 32 {
+            w.refuse("Invalid array size, expected 32, but got {self.bytes.len()}")
+            return
+        }
+        w.raw(self.bytes)
+    }
+}
 
 /// The player's name and UUID, vanilla's `ServerboundHelloPacket`.
 @packet(Bound.Serverbound, "hello")
@@ -15,12 +40,13 @@ pub struct ServerboundHello {
     pub profile_id: Uuid
 }
 
-/// The shared secret and the challenge, each encrypted with the server's public key,
+/// The client's X.509 DER X25519 public key and 32-byte integrity HMAC signature,
 /// vanilla's `ServerboundKeyPacket`.
 @packet(Bound.Serverbound, "key")
 pub struct ServerboundKey {
-    pub key_bytes: List<u8>
-    pub encrypted_challenge: List<u8>
+    @max(384)
+    pub client_key: List<u8>
+    pub signature: KeySignature
 }
 
 /// The answer to a custom query, vanilla's `ServerboundCustomQueryAnswerPacket`. Vanilla reads
@@ -49,6 +75,11 @@ pub struct ServerboundCookieResponse {
     pub payload: List<u8>?
 }
 
+/// Acknowledges that the client has applied the deferred connection options from
+/// `ClientboundApplyOptions`, vanilla's `ServerboundOptionsAppliedPacket`.
+@packet(Bound.Serverbound, "options_applied")
+pub struct ServerboundOptionsApplied {}
+
 /// Ends the login with a reason, as a text component in JSON, vanilla's
 /// `ClientboundLoginDisconnectPacket`.
 @packet(Bound.Clientbound, "login_disconnect")
@@ -57,28 +88,32 @@ pub struct ClientboundLoginDisconnect {
     pub reason_json: String
 }
 
-/// Starts encryption: the server's public key and a challenge, vanilla's
-/// `ClientboundHelloPacket`. `server_id` is always empty since 1.7.
-@packet(Bound.Clientbound, "hello")
-pub struct ClientboundHello {
+/// Starts X25519 key exchange: salt, server name (`"server"`), X.509 DER X25519 public key,
+/// and whether to authenticate, vanilla's `ClientboundKeyPacket`.
+@packet(Bound.Clientbound, "key")
+pub struct ClientboundKey {
+    pub salt: i64
     @max(20)
     pub server_id: String
-    pub public_key: List<u8>
-    pub challenge: List<u8>
+    @max(384)
+    pub server_key: List<u8>
     pub should_authenticate: bool
 }
 
 /// The player's profile, which ends the login, vanilla's `ClientboundLoginFinishedPacket`.
+/// `options` holds `FLAG_COMPRESSION` (`0x02`) if deferred compression should activate after
+/// `ServerboundLoginAcknowledged`, else `0x00`.
 @packet(Bound.Clientbound, "login_finished")
 pub struct ClientboundLoginFinished {
     pub profile: GameProfile
     pub session_id: Uuid
+    pub options: u8 = 0
 }
 
-/// Turns on compression for packets of at least `threshold` bytes, vanilla's
-/// `ClientboundLoginCompressionPacket`.
-@packet(Bound.Clientbound, "login_compression")
-pub struct ClientboundLoginCompression {
+/// Configures the compression threshold for deferred activation at the end of login, vanilla's
+/// `ClientboundSetupCompressionPacket`.
+@packet(Bound.Clientbound, "setup_compression")
+pub struct ClientboundSetupCompression {
     @varint
     pub threshold: i32
 }
@@ -100,6 +135,13 @@ pub struct ClientboundCookieRequest {
     pub key: Identifier
 }
 
+/// Directs the client to apply negotiated connection options (encryption/compression) and
+/// reply with `ServerboundOptionsApplied`, vanilla's `ClientboundApplyOptionsPacket`.
+@packet(Bound.Clientbound, "apply_options")
+pub struct ClientboundApplyOptions {
+    pub options: u8
+}
+
 /// Every packet a client can send in the login state.
 @packets(State.Login, Bound.Serverbound)
 pub enum LoginIn {
@@ -108,4 +150,5 @@ pub enum LoginIn {
     CustomQueryAnswer(ServerboundCustomQueryAnswer)
     LoginAcknowledged(ServerboundLoginAcknowledged)
     CookieResponse(ServerboundCookieResponse)
+    OptionsApplied(ServerboundOptionsApplied)
 }

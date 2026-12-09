@@ -5,9 +5,10 @@ module test.packets
 
 import auth.profile.{GameProfile, ProfileProperty}
 import java.uuid.{Uuid}
-import protocol.handshake.{ClientIntent, ClientIntention, HandshakeIn}
-import protocol.login.{ServerboundCookieResponse, ClientboundHello, ClientboundLoginFinished, ClientboundCookieRequest, LoginIn}
-import protocol.play.{BlastParticle, ClientboundExplode, Particle, Point, SoundHolder, ServerboundEditBook, ServerboundMovePlayerPos, ServerboundDebugSubscriptionRequest, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetStructureBlock, ON_GROUND, PlayIn}
+import protocol.common.{ClientboundTransfer, ModEntry, ModListPayload, ModProperty, TransferProperty}
+import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
+import protocol.login.{ClientboundApplyOptions, ClientboundCookieRequest, ClientboundKey, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, FLAG_ENCRYPTION, LoginIn, ServerboundCookieResponse}
+import protocol.play.{BlastParticle, ClientboundAddEntityMotion, ClientboundEntityPositionSync, ClientboundExplode, ON_GROUND, Particle, PlayIn, Point, ServerboundDebugSubscriptionRequest, ServerboundEditBook, ServerboundMovePlayerPos, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetStructureBlock, SoundHolder}
 import world.pos.{BlockPos}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest, ClientboundStatusResponse, ClientboundPongResponse, StatusIn}
@@ -71,10 +72,11 @@ fn read_login(bytes: String) -> String {
     var r = Reader.new(unhex(bytes))
     return match LoginIn.read(mut r) {
         ok(LoginIn.Hello(p)) => "hello {p.name} {p.profile_id.to_string()}",
-        ok(LoginIn.Key(p)) => "key {hex(p.key_bytes)} {hex(p.encrypted_challenge)}",
+        ok(LoginIn.Key(p)) => "key {hex(p.client_key)} {hex(p.signature.bytes)}",
         ok(LoginIn.CustomQueryAnswer(p)) => "answer {p.transaction_id} {hex(p.payload)}",
         ok(LoginIn.LoginAcknowledged(_)) => String("acknowledged"),
         ok(LoginIn.CookieResponse(p)) => "cookie {p.key.to_string()} {payload(p)}",
+        ok(LoginIn.OptionsApplied(_)) => String("options_applied"),
         err(e) => e.message,
     }
 }
@@ -154,10 +156,17 @@ pub fn main() {
     // IDs: a packet's place in its state's list, and -1 in a state it isn't in.
     assert(ClientIntention.id(State.Handshake) == 0 and ClientIntention.id(State.Status) == -1)
     assert(ServerboundPingRequest.id(State.Status) == 1)
-    assert(ClientboundHello.id(State.Login) == 1)
     assert(ServerboundCookieResponse.id(State.Login) == 4)
     assert(ServerboundCookieResponse.id(State.Configuration) == 1)
+    assert(ClientboundKey.id(State.Login) == 1)
+    assert(ClientboundSetupCompression.id(State.Login) == 3)
     assert(ClientboundCookieRequest.id(State.Login) == 5 and ClientboundCookieRequest.id(State.Configuration) == 0)
+    assert(ClientboundApplyOptions.id(State.Login) == 6)
+
+    // Connection details query parsing (26.4 ServerConnectionDetails).
+    let det = ConnectionDetails.from_intent("play.example.com?_id=lobby%201&k=a+b", 25565)
+    check(det.host, "play.example.com")
+    check(det.connection_id() ?? String(), "lobby 1")
 
     // The handshake that `localhost:25565` gets from a 26.3 client that wants to log in.
     let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
@@ -192,7 +201,8 @@ pub fn main() {
     check(read_login("0004416c6578000000000000000100000000000002"), "Failed to decode packet 'serverbound/minecraft:hello': not enough bytes: 8 wanted, 7 left")
     check(read_login("0011416c6578416c6578416c6578416c657841"), "Failed to decode packet 'serverbound/minecraft:hello': The received string length is longer than maximum allowed (17 > 16)")
     check(read_login("0031"), "Failed to decode packet 'serverbound/minecraft:hello': The received encoded string buffer length is longer than maximum allowed (49 > 48)")
-    check(read_login("0102abcd01ff"), "key abcd ff")
+    let sig_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    check(read_login("0102abcd{sig_hex}"), "key abcd {sig_hex}")
     check(read_login("0207"), "answer 7 ")
     check(read_login("020701cafe"), "answer 7 01cafe")
     check(read_login("03"), "acknowledged")
@@ -201,24 +211,51 @@ pub fn main() {
     check(read_login("0403782f790103010203"), "cookie minecraft:x/y 010203")
     check(read_login("040161018128"), "Failed to decode packet 'serverbound/minecraft:cookie_response': ByteArray with size 5121 is bigger than allowed 5120")
     check(read_login("04014100"), "Failed to decode packet 'serverbound/minecraft:cookie_response': Non [a-z0-9/._-] character in path of location: minecraft:A")
-    check(read_login("05"), "Received unknown packet id 5")
+    check(read_login("05"), "options_applied")
+    check(read_login("06"), "Received unknown packet id 6")
+    check(packet_bytes(ClientboundApplyOptions { options: FLAG_ENCRYPTION }, State.Login), "0601")
 
-    // The profile that ends the login.
+    // The profile that ends the login (26.4 includes trailing options byte).
     let profile = GameProfile {
         id: Uuid.new(1, 2),
         name: "Alex",
         properties: [ProfileProperty { name: "textures", value: "e30=", signature: some("c2ln") }, ProfileProperty { name: "x", value: "", signature: none }],
     }
-    let finished = ClientboundLoginFinished { profile: profile, session_id: Uuid.new(-1, 0) }
-    check(packet_bytes(finished, State.Login), "020000000000000001000000000000000204416c657802087465787475726573046533303d010463326c6e01780000ffffffffffffffff0000000000000000")
+    let finished = ClientboundLoginFinished { profile: profile, session_id: Uuid.new(-1, 0), options: FLAG_COMPRESSION }
+    check(packet_bytes(finished, State.Login), "020000000000000001000000000000000204416c657802087465787475726573046533303d010463326c6e01780000ffffffffffffffff000000000000000002")
+
+    // 26.4 ClientboundTransfer with properties and ModListPayload round-trip.
+    let transfer = ClientboundTransfer { host: "h", port: 25565, properties: [TransferProperty { key: "_id", value: "s1" }] }
+    check("{packet_bytes(transfer, State.Configuration).ends_with("01035f6964027331")}", "true")
+    let mods = ModListPayload { entries: [ModEntry { id: Identifier { namespace: "minecraft", path: "core" }, properties: [ModProperty { key: Identifier { namespace: "minecraft", path: "ver" }, value: "1" }] }] }
+    var mw = Writer.new()
+    mods.write(mut mw)
+    var mr = Reader.new(mw.into_bytes())
+    let mods_back = ModListPayload.read(mut mr)!
+    check("{mods_back.entries.len()} {mods_back.entries[0].id.to_string()}", "1 minecraft:core")
+
+    // 26.4 ClientboundAddEntityMotion & ClientboundEntityPositionSync (+y_head_rot).
+    let add_motion = ClientboundAddEntityMotion { entity_id: 7, impulse: [0x01u8, 0x02u8, 0x03u8] }
+    var amw = Writer.new()
+    add_motion.write(mut amw)
+    check(hex(amw.into_bytes()), "07010203")
+    let pos_sync = ClientboundEntityPositionSync { entity_id: 1, kind: 0, x: 0.0, y: 0.0, z: 0.0, y_rot: 0.0f32, x_rot: 0.0f32, y_head_rot: 90.0f32, on_ground: true }
+    var psw = Writer.new()
+    pos_sync.write(mut psw)
+    let ps_hex = hex(psw.into_bytes())
+    check("{ps_hex.ends_with("42b4000001")}", "true")
 
     // An explosion an `explode` effect made (CAL-675): its particle's options, a dragon's breath's
     // power of 1, as its type's stream codec writes them; its sound given in full, 0, its ID and
     // its fixed range of 2; one block particle of a type without options; its sound played.
-    let blast = ClientboundExplode { center: Point { x: 0.0, y: 0.0, z: 0.0 }, radius: 1.0f32, block_count: 0, knockback: none, particle: Particle { id: 5, option: [0x3fu8, 0x80u8, 0u8, 0u8] }, sound: SoundHolder { id: 0, name: "minecraft:a", range: some(2.0f32) }, block_particles: [BlastParticle { particle: Particle { id: 2, option: List<u8>() }, scaling: 1.0f32, speed: 1.0f32, weight: 1 }], play_sound: true }
+    let blast = ClientboundExplode { center: Point { x: 0.0, y: 0.0, z: 0.0 }, radius: 1.0f32, block_count: 0, particle: some(Particle { id: 5, option: [0x3fu8, 0x80u8, 0u8, 0u8] }), sound: some(SoundHolder { id: 0, name: "minecraft:a", range: some(2.0f32) }), block_particles: [BlastParticle { particle: Particle { id: 2, option: List<u8>() }, scaling: 1.0f32, speed: 1.0f32, weight: 1 }] }
     var w = Writer.new()
     blast.write(mut w)
-    check(hex(w.into_bytes()), "0000000000000000000000000000000000000000000000003f8000000000000000053f800000000b6d696e6563726166743a61014000000001023f8000003f8000000101")
+    check(hex(w.into_bytes()), "0000000000000000000000000000000000000000000000003f8000000000000001053f80000001000b6d696e6563726166743a61014000000001023f8000003f80000001")
+    let silent_blast = ClientboundExplode { center: Point { x: 0.0, y: 0.0, z: 0.0 }, radius: 1.0f32, block_count: 0, particle: none, sound: none, block_particles: [] }
+    var sw = Writer.new()
+    silent_blast.write(mut sw)
+    check(hex(sw.into_bytes()), "0000000000000000000000000000000000000000000000003f80000000000000000000")
 
     // A book's pages, `stringUtf8(1024).apply(list(100))` (CAL-1181): a page of 1024 units read,
     // one of 1025 failing the packet; and Calcite won't write one either.

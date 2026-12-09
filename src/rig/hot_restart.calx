@@ -54,14 +54,15 @@ import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
-import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import auth.session.{SessionKeys, iv_pair, x25519_public_der}
+import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundBlockChangedAck, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundLogin, ClientboundSectionBlocksUpdate, ServerboundPlayerAction, ServerboundUseItemOn, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, INITIALIZE_CHAT, PlayerInfo, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ClientboundSetPassengers, ON_GROUND}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
 import std.bytes.{base64}
 import std.cli.{cli}
-import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
+import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
 import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, walk, write_text}
 import std.hash.{Algorithm}
@@ -388,7 +389,10 @@ struct Player {
     conn: Conn
     codec: Codec
     state: State = State.Login
-    secret: List<u8>
+    pending_in_key: List<u8> = List<u8>()
+    pending_in_iv: List<u8> = List<u8>()
+    pending_out_key: List<u8> = List<u8>()
+    pending_out_iv: List<u8> = List<u8>()
     closed: bool = false
     kicked: String? = none
     // What it was sent: its entity ID, from each login packet; chunks; teleports; the entities
@@ -723,17 +727,32 @@ impl Player {
             let name = packet_names(self.state, Bound.Clientbound)[id].copy()
             match self.state {
                 State.Login => {
-                    if name == "hello" {
-                        let hello = ClientboundHello.read(mut r)!
-                        let key = RsaPublicKey.from_der(hello.public_key.copy()) ?? die("hot_restart: the server's key doesn't read")
-                        let answer = packet(ServerboundKey { key_bytes: key.encrypt(self.secret.copy())!, encrypted_challenge: key.encrypt(hello.challenge.copy())! }, State.Login)
+                    if name == "key" {
+                        let srv = ClientboundKey.read(mut r)!
+                        let client_key = X25519Key.generate()
+                        let keys = SessionKeys.derive(PROTOCOL_VERSION, srv.salt, srv.should_authenticate, false, client_key, self.name, srv.server_key, srv.server_id) ?? die("hot_restart: key exchange failed")
+                        let sig = keys.integrity_digest()
+                        let ivs = iv_pair(sig)
+                        self.pending_in_key = keys.stream_a_to_b.copy()
+                        self.pending_in_iv = ivs.server_to_client.copy()
+                        self.pending_out_key = keys.stream_b_to_a.copy()
+                        self.pending_out_iv = ivs.client_to_server.copy()
+                        let answer = packet(ServerboundKey { client_key: x25519_public_der(client_key.public_key()), signature: KeySignature { bytes: sig } }, State.Login)
                         self.send(net, answer)
-                        self.codec.start_encryption(self.secret.copy())
-                    } else if name == "login_compression" {
+                    } else if name == "apply_options" {
+                        let opts = ClientboundApplyOptions.read(mut r)!
+                        self.send(net, packet(ServerboundOptionsApplied {}, State.Login))
+                        if (opts.options & FLAG_ENCRYPTION) != 0 {
+                            self.codec.start_encryption(self.pending_in_key.copy(), self.pending_in_iv.copy(), self.pending_out_key.copy(), self.pending_out_iv.copy())
+                        }
+                    } else if name == "setup_compression" {
                         self.compression = r.varint()!
-                        self.codec.start_compression(self.compression)
                     } else if name == "login_finished" {
+                        let fin = ClientboundLoginFinished.read(mut r)!
                         self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                        if (fin.options & FLAG_COMPRESSION) != 0 and self.compression >= 0 {
+                            self.codec.start_compression(self.compression)
+                        }
                         self.state = State.Configuration
                         let info = ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
                         self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
@@ -744,7 +763,7 @@ impl Player {
                 State.Configuration => {
                     // The packs it has, when the server asks, as a vanilla client answers.
                     if name == "select_known_packs" {
-                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4" }] }, State.Configuration))
                     } else if name == "finish_configuration" {
                         self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
                         self.state = State.Play
@@ -1369,7 +1388,7 @@ impl Check {
     fn connect(mut self, name: str, slow: bool) -> usize {
         let net = if slow { self.slow_net } else { self.net }
         let conn = net.connect("127.0.0.1", self.port)!
-        var p = Player { name: String(name), conn: conn, codec: Codec.new(), secret: random_bytes(16), key: RsaKey.generate(2048), slow: slow }
+        var p = Player { name: String(name), conn: conn, codec: Codec.new(), key: RsaKey.generate(2048), slow: slow }
         p.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Login }, State.Handshake))
         p.send(net, packet(ServerboundHello { name: String(name), profile_id: id_of(String(name)) }, State.Login))
         self.players.push(p)

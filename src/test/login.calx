@@ -6,24 +6,25 @@
 module test.login
 
 import auth.services.{Environment, Services}
-import auth.session.{server_hash}
+import auth.session.{SessionKeys, iv_pair, x25519_public_der}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import protocol.codec.{Codec}
 import protocol.configuration.{ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.login.{ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundCustomQueryAnswer, ClientboundHello, ClientboundLoginFinished}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries}
 import server.configuration.{Configuration}
 import server.gate.{GATE_GIVE_UP_NS}
 import server.link.{Link}
-import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo, key_ready}
+import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
-import std.crypto.{RsaKey}
+import std.crypto.{X25519Key}
 import std.hash.{hmac_sha256}
 import std.net.{Net, Conn, Event}
 
@@ -65,35 +66,34 @@ fn online_services(discovery: String) -> Services {
 // An offline server with `threshold`, and an invented text for the generic reason, so the log
 // shows how a translation's argument goes in.
 fn new_server(net: Net, threshold: i32, log_ips: bool) -> Network {
-    return with_link(Link.record(net), offline_settings(threshold, log_ips), Services.offline(), RsaKey.generate(1024))
+    return with_link(Link.record(net), offline_settings(threshold, log_ips), Services.offline())
 }
 
 // A server in online mode, with the services the discovery document at `discovery` gives.
-fn online_server(net: Net, discovery: String, prevent_proxy_connections: bool, key: RsaKey) -> Network {
-    return with_link(Link.record(net), online_settings(prevent_proxy_connections), online_services(discovery), key.copy())
+fn online_server(net: Net, discovery: String, prevent_proxy_connections: bool) -> Network {
+    return with_link(Link.record(net), online_settings(prevent_proxy_connections), online_services(discovery))
 }
 
 fn velocity_server(net: Net, secret: String) -> Network {
-    return with_link(Link.record(net), velocity_settings(secret), Services.offline(), RsaKey.generate(1024))
+    return with_link(Link.record(net), velocity_settings(secret), Services.offline())
 }
 
-// Replays what `s` was handed into a server made with `settings`, `services` and a key pair of
-// its own, which must send and log what `s` did. The log holds the recording's key pair, so what
-// clients encrypted with its public key opens again.
+// Replays what `s` was handed into a server made with `settings` and `services`, which must send
+// and log what `s` did. The log holds the random bytes that seeded the server's X25519 key.
 fn replays(s: mut Network, settings: own LoginSettings, services: own Services) {
     _ = s.take_logs()
-    var replay = with_link(Link.replay(s.take_log())!, settings, services, RsaKey.generate(1024))
+    var replay = with_link(Link.replay(s.take_log())!, settings, services)
     let report = replay.replay_all()
     assert(report.same(), "the replay differs: {report.to_string()}")
 }
 
-fn with_link(link: own Link, settings: own LoginSettings, services: own Services, key: own RsaKey) -> Network {
+fn with_link(link: own Link, settings: own LoginSettings, services: own Services) -> Network {
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var lang = Language.empty()
     lang.add("disconnect.genericReason", "Error: %s")
     // Configuration has no registries here; test.configuration checks it.
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    return Network.new(link, status, settings, lang, services, key_ready(key), configuration, World.defaults())
+    return Network.new(link, status, settings, lang, services, configuration, World.defaults())
 }
 
 fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
@@ -141,16 +141,21 @@ impl Client {
 
     // The next packet, which must be the login's last, as its profile's UUID, name and number
     // of properties, then each property, and the session ID.
-    fn finished(mut self) -> (String, Uuid) {
+    fn finished_with(mut self, want_options: u8) -> (String, Uuid) {
         let body = self.codec.next()!!
         var r = Reader.new(body)
         check("{r.varint()!}", "2")
         let p = ClientboundLoginFinished.read(mut r)!
+        check("{p.options}", "{want_options}")
         var out = "{p.profile.id.to_string()} {p.profile.name} {p.profile.properties.len()}"
         for property in p.profile.properties {
             out.push_str(" {property.name}={property.value}/{property.signature.copy() ?? String("-")}")
         }
         return (out, p.session_id)
+    }
+
+    fn finished(mut self) -> (String, Uuid) {
+        return self.finished_with(0)
     }
 
     // The next packet, which must be the query for Velocity's player data, as its transaction ID.
@@ -356,9 +361,13 @@ fn connect(net: Net, s: mut Network, port: u16, clients: mut List<Client>) {
     clients.push(Client { conn: conn, codec: Codec.new(), address: address, closed: false })
 }
 
-fn login_start(name: String) -> List<List<u8>> {
-    let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+fn login_start_host(host: String, name: String) -> List<List<u8>> {
+    let intention = ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: host.copy(), port: 25565, intention: ClientIntent.Login }
     return [packet(intention, State.Handshake), packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login)]
+}
+
+fn login_start(name: String) -> List<List<u8>> {
+    return login_start_host(String("localhost"), name)
 }
 
 // A new client that has sent the handshake and, unless `name` is empty, its hello.
@@ -397,10 +406,9 @@ fn offline(net: Net) {
     check(clients[a].next(), "nothing")
     s.tick(0)
     settle(net, mut s, mut clients)
-    // Compression first, then the profile, compressed.
+    // Setup compression first, then the profile — both uncompressed (26.4 deferred compression).
     check(clients[a].next(), "3:8002")
-    clients[a].codec.start_compression(256)
-    let (profile, session) = clients[a].finished()
+    let (profile, session) = clients[a].finished_with(FLAG_COMPRESSION)
     check(profile, "5627dd98-e6be-3c21-b8a8-e92344183641 Steve 0")
     check("{clients[a].next()}", "nothing")
 
@@ -409,15 +417,14 @@ fn offline(net: Net) {
     s.tick(0)
     settle(net, mut s, mut clients)
     check(clients[b].next(), "3:8002")
-    clients[b].codec.start_compression(256)
-    let (notch, again) = clients[b].finished()
+    let (notch, again) = clients[b].finished_with(FLAG_COMPRESSION)
     check(notch, "b50ad385-829d-3141-a216-7e7d7539ba7f Notch 0")
     assert(again == session, "two logins got different session IDs")
     check(session.to_string()[14..15], "4")
 
-    // The acknowledgement moves to configuration, which starts with the brand, the enabled
-    // features, and the packs the client is asked about, none here.
+    // The acknowledgement goes uncompressed, then compression activates for configuration.
     clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    clients[a].codec.start_compression(256)
     settle(net, mut s, mut clients)
     check(clients[a].next(), "1:0f{hex("minecraft:brand".to_bytes())}07{hex("calcite".to_bytes())}")
     check(clients[a].next(), "13:00")
@@ -442,8 +449,7 @@ fn offline(net: Net) {
     s.tick(0)
     settle(net, mut s, mut clients)
     check(clients[c].next(), "3:8002")
-    clients[c].codec.start_compression(256)
-    let (_, renewed) = clients[c].finished()
+    let (_, renewed) = clients[c].finished_with(FLAG_COMPRESSION)
     assert(renewed != session, "the session ID outlived every connection")
     net.close(clients[c].conn)
     settle(net, mut s, mut clients)
@@ -511,7 +517,7 @@ fn failures(net: Net) {
     let (r1, at1) = refused(net, mut s, port, "Steve", hello, false)
     check(r1, generic("{unexpected}Unexpected hello packet"))
     check(logs(mut s), "Steve ({at1}) lost connection: Error: Internal Exception: {unexpected}Unexpected hello packet|")
-    let key = packet(ServerboundKey { key_bytes: [1], encrypted_challenge: [2] }, State.Login)
+    let key = packet(ServerboundKey { client_key: [1], signature: KeySignature { bytes: [0u8; 32] } }, State.Login)
     let (r2, _) = refused(net, mut s, port, "Steve", key, false)
     check(r2, generic("{unexpected}Unexpected key packet"))
     _ = logs(mut s)
@@ -558,51 +564,74 @@ fn failures(net: Net) {
     replays(mut s, offline_settings(256, true), Services.offline())
 }
 
-// The server's hello in online mode, as its public key and challenge, which must match `key`.
-fn server_hello(c: mut Client, key: RsaKey) -> List<u8> {
+// The server's key packet in online mode, verifying its fields and returning it.
+fn server_key(c: mut Client) -> ClientboundKey {
     let body = c.codec.next()!!
     var r = Reader.new(body)
     check("{r.varint()!}", "1")
-    let hello = ClientboundHello.read(mut r)!
-    check(hello.server_id, "")
-    check(hex(hello.public_key), hex(key.public_der()))
-    check("{hello.challenge.len()} {hello.should_authenticate}", "4 true")
-    return hello.challenge.copy()
+    let k = ClientboundKey.read(mut r)!
+    check(k.server_id, "server")
+    check("{k.server_key.len()} {k.should_authenticate}", "44 true")
+    return k
 }
 
-// Logs in as `name` in online mode, with the secret `secret`, and gives back the client, which
-// encrypts from then on.
-fn online_start(net: Net, web: mut Web, s: mut Network, port: u16, clients: mut List<Client>, name: String, key: RsaKey, secret: List<u8>) -> usize {
-    let a = start(net, mut s, port, mut clients, name)
-    let challenge = server_hello(mut clients[a], key)
-    clients[a].send(net, packet(ServerboundKey { key_bytes: key.encrypt(secret)!, encrypted_challenge: key.encrypt(challenge)! }, State.Login))
-    clients[a].codec.start_encryption(secret)
+// Logs in as `name` in online mode using X25519 key exchange, returning the client index and
+// derived SessionKeys (encryption is deferred until `ClientboundApplyOptions`).
+fn online_start(net: Net, web: mut Web, s: mut Network, port: u16, clients: mut List<Client>, name: String) -> (usize, SessionKeys) {
+    let a = start(net, mut s, port, mut clients, name.copy())
+    let srv = server_key(mut clients[a])
+    let client_key = X25519Key.generate()
+    let keys = SessionKeys.derive(PROTOCOL_VERSION, srv.salt, srv.should_authenticate, false, client_key, name, srv.server_key, srv.server_id) ?? panic("client SessionKeys.derive failed")
+    let sig = keys.integrity_digest()
+    clients[a].send(net, packet(ServerboundKey { client_key: x25519_public_der(client_key.public_key()), signature: KeySignature { bytes: sig } }, State.Login))
     web.serve(0)
-    return a
+    return (a, keys)
+}
+
+// Reads `ClientboundApplyOptions(FLAG_ENCRYPTION)`, sends `ServerboundOptionsApplied`, and
+// activates per-direction CFB8 encryption on the client codec.
+fn apply_client_encryption(net: Net, c: mut Client, keys: SessionKeys) {
+    let body = c.codec.next()!!
+    var r = Reader.new(body)
+    check("{r.varint()!}", "{ClientboundApplyOptions.id(State.Login)}")
+    let opts = ClientboundApplyOptions.read(mut r)!
+    check("{opts.options}", "{FLAG_ENCRYPTION}")
+    c.send(net, packet(ServerboundOptionsApplied {}, State.Login))
+    let ivs = iv_pair(keys.integrity_digest())
+    c.codec.start_encryption(keys.stream_a_to_b.copy(), ivs.server_to_client, keys.stream_b_to_a.copy(), ivs.client_to_server)
 }
 
 fn online(net: Net) {
     var web = Web.new()
-    let key = RsaKey.generate(1024)
-    var s = online_server(net, web.url("/discovery"), false, key)
+    var s = online_server(net, web.url("/discovery"), false)
     let port = s.listen("127.0.0.1", 0)!
     var clients = List<Client>()
-    let secret: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    let hash = server_hash(secret, key.public_der())
 
     // A player the session server knows: their UUID and properties, under the name they gave,
-    // encrypted and compressed.
-    let a = online_start(net, mut web, mut s, port, mut clients, "Steve", key, secret)
+    // authenticated via X25519 + HKDF + Base32hex auth digest, encrypted after apply_options,
+    // and deferred compression after login_acknowledged.
+    let (a, keys_a) = online_start(net, mut web, mut s, port, mut clients, "Steve")
+    let hash_a = keys_a.auth_digest()
     var seen = String()
     run_until(net, mut web, mut s, mut clients, a, "", mut seen)
     check(seen, "User Authenticator #1: UUID of player Steve is 069a79f4-44e9-4726-a5be-fca90e38aaf5|")
     // The keys and the check are asked for at once, once the discovery document is in.
     check(web.asked[0], "/discovery")
-    assert(web.asked.contains("/hasJoined?serverId={hash}&username=Steve"), "the session server wasn't asked")
+    assert(web.asked.contains("/hasJoined?serverId={hash_a}&username=Steve"), "the session server wasn't asked")
+    apply_client_encryption(net, mut clients[a], keys_a)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
     check(clients[a].next(), "3:8002")
-    clients[a].codec.start_compression(256)
-    let (profile, _) = clients[a].finished()
+    let (profile, _) = clients[a].finished_with(FLAG_COMPRESSION)
     check(profile, "069a79f4-44e9-4726-a5be-fca90e38aaf5 Steve 3 textures=abc/c2ln textures=def/- other=x/-")
+    // Send login_acknowledged (encrypted, uncompressed) -> compression activates -> Configuration brand arrives.
+    clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    clients[a].codec.start_compression(256)
+    settle(net, mut s, mut clients)
+    check(clients[a].next(), "1:0f{hex("minecraft:brand".to_bytes())}07{hex("calcite".to_bytes())}")
+    check(clients[a].next(), "13:00")
+    check(clients[a].next(), "15:00")
     var keys_seen = false
     for _ in 0..1000 {
         if let k = s.service_keys() {
@@ -625,7 +654,8 @@ fn online(net: Net) {
     let names: List<String> = [String("Nobody"), String("Down"), String("Banned"), String("Html")]
     for i in 0..names.len() {
         let name = names[i].copy()
-        let b = online_start(net, mut web, mut s, port, mut clients, name, key, secret)
+        let (b, keys_b) = online_start(net, mut web, mut s, port, mut clients, name.copy())
+        let hash_b = keys_b.auth_digest()
         var lines = String()
         run_until(net, mut web, mut s, mut clients, b, "", mut lines)
         check(clients[b].reason(), "\{\"translate\":\"multiplayer.disconnect.{reasons[i]}\"\}")
@@ -634,7 +664,7 @@ fn online(net: Net) {
         let user = "{name} ({clients[b].address})"
         var want = String()
         if name == "Html" {
-            want.push_str("{thread}Got an error with a html body connecting to {web.url("/hasJoined")}?serverId={hash}&username=Html: <h1>Bad Gateway</h1>|")
+            want.push_str("{thread}Got an error with a html body connecting to {web.url("/hasJoined")}?serverId={hash_b}&username=Html: <h1>Bad Gateway</h1>|")
         }
         want.push_str("{thread}Disconnecting {user}: multiplayer.disconnect.{reasons[i]}|")
         if reasons[i] == "unverified_username" {
@@ -648,7 +678,7 @@ fn online(net: Net) {
 
     // A player who leaves while the session server is asked: it's still logged, as vanilla's
     // authenticator logs it.
-    let c = online_start(net, mut web, mut s, port, mut clients, "Later", key, secret)
+    let (c, _) = online_start(net, mut web, mut s, port, mut clients, "Later")
     for _ in 0..20 {
         web.serve(5)
         s.tick(0)
@@ -657,7 +687,7 @@ fn online(net: Net) {
     settle(net, mut s, mut clients)
     s.tick(0)
     settle(net, mut s, mut clients)
-    check(logs(mut s), "Later ({clients[c].address}) lost connection: multiplayer.disconnect.generic|Later ({clients[c].address}) closed the connection after the server sent it login/minecraft:hello and it sent login/minecraft:key|")
+    check(logs(mut s), "Later ({clients[c].address}) lost connection: multiplayer.disconnect.generic|Later ({clients[c].address}) closed the connection after the server sent it login/minecraft:key and it sent login/minecraft:key|")
     web.release()
     for _ in 0..200 {
         web.serve(5)
@@ -669,52 +699,38 @@ fn online(net: Net) {
         }
     }
 
-    // A challenge that isn't the server's, and a secret that isn't an AES-128 key.
+    // A bad integrity signature and a malformed X25519 public key both fail with Protocol error.
     let protocol_error = generic("java.lang.IllegalStateException: Protocol error")
     for wrong in 0..2 {
         let d = start(net, mut s, port, mut clients, "Steve")
-        var challenge = server_hello(mut clients[d], key)
-        var shared = secret.copy()
+        let srv = server_key(mut clients[d])
+        let ck = X25519Key.generate()
+        let dk = SessionKeys.derive(PROTOCOL_VERSION, srv.salt, srv.should_authenticate, false, ck, "Steve", srv.server_key, srv.server_id) ?? panic("derive")
+        var sig = dk.integrity_digest()
+        var pub_der = x25519_public_der(ck.public_key())
         if wrong == 0 {
-            challenge[0] ^= 1
+            sig[0] ^= 1
         } else {
-            shared.push(17)
+            pub_der = [1u8, 2, 3]
         }
-        clients[d].send(net, packet(ServerboundKey { key_bytes: key.encrypt(shared)!, encrypted_challenge: key.encrypt(challenge)! }, State.Login))
+        clients[d].send(net, packet(ServerboundKey { client_key: pub_der, signature: KeySignature { bytes: sig } }, State.Login))
         settle(net, mut s, mut clients)
         check(clients[d].reason(), protocol_error)
         check(clients[d].next(), "closed")
         s.tick(0)
-        check(logs(mut s), "Steve ({clients[d].address}) lost connection: Error: Internal Exception: java.lang.IllegalStateException: Protocol error|")
+        let prefix = if wrong == 0 { "Signature mismatch, potential tampering detected!|" } else { "" }
+        check(logs(mut s), "{prefix}Steve ({clients[d].address}) lost connection: Error: Internal Exception: java.lang.IllegalStateException: Protocol error|")
     }
-    // An encrypted challenge with its leading zero byte left out still decrypts, as Java's
-    // cipher takes it.
-    let e = start(net, mut s, port, mut clients, "Steve")
-    let challenge = server_hello(mut clients[e], key)
-    var encrypted = key.encrypt(challenge)!
-    while encrypted[0] != 0 {
-        encrypted = key.encrypt(challenge)!
-    }
-    _ = encrypted.remove(0)
-    clients[e].send(net, packet(ServerboundKey { key_bytes: key.encrypt(secret)!, encrypted_challenge: encrypted }, State.Login))
-    clients[e].codec.start_encryption(secret)
-    var short = String()
-    run_until(net, mut web, mut s, mut clients, e, "", mut short)
-    check(clients[e].next(), "3:8002")
-    net.close(clients[e].conn)
-    settle(net, mut s, mut clients)
-    s.tick(0)
-    settle(net, mut s, mut clients)
-    _ = logs(mut s)
     replays(mut s, online_settings(false), online_services(web.url("/discovery")))
 
     // With `prevent-proxy-connections`, the session server is given the player's address.
-    var proxied = online_server(net, web.url("/discovery"), true, key)
+    var proxied = online_server(net, web.url("/discovery"), true)
     let proxied_port = proxied.listen("127.0.0.1", 0)!
-    let f = online_start(net, mut web, mut proxied, proxied_port, mut clients, "Steve", key, secret)
+    let (f, keys_f) = online_start(net, mut web, mut proxied, proxied_port, mut clients, "Steve")
+    let hash_f = keys_f.auth_digest()
     var lines = String()
     run_until(net, mut web, mut proxied, mut clients, f, "", mut lines)
-    assert(web.asked.contains("/hasJoined?ip=127.0.0.1&serverId={hash}&username=Steve"), "the session server wasn't given the address")
+    assert(web.asked.contains("/hasJoined?ip=127.0.0.1&serverId={hash_f}&username=Steve"), "the session server wasn't given the address")
     net.close(clients[f].conn)
     settle(net, mut proxied, mut clients)
     proxied.tick(0)
@@ -726,12 +742,10 @@ fn online(net: Net) {
 // document and the keys fail, and a login is told the authentication servers are down.
 fn unreachable(net: Net) {
     var web = Web.new()
-    let key = RsaKey.generate(1024)
-    var s = online_server(net, web.url("/missing"), false, key)
+    var s = online_server(net, web.url("/missing"), false)
     let port = s.listen("127.0.0.1", 0)!
     var clients = List<Client>()
-    let secret: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    let a = online_start(net, mut web, mut s, port, mut clients, "Steve", key, secret)
+    let (a, _) = online_start(net, mut web, mut s, port, mut clients, "Steve")
     var seen = String()
     run_until(net, mut web, mut s, mut clients, a, "", mut seen)
     let discovery = "Minecraft Services Discovery: "
@@ -793,8 +807,7 @@ fn velocity(net: Net) {
     s.tick(0)
     settle(net, mut s, mut clients)
     check(clients[a].next(), "3:8002")
-    clients[a].codec.start_compression(256)
-    let (profile, _) = clients[a].finished()
+    let (profile, _) = clients[a].finished_with(FLAG_COMPRESSION)
     check(profile, "069a79f4-44e9-4726-a5be-fca90e38aaf5 Notch 1 textures=abc/c2ln")
     let local = clients[a].address[clients[a].address.find(":")! + 1..]
     net.close(clients[a].conn)
@@ -815,8 +828,7 @@ fn velocity(net: Net) {
     s.tick(0)
     settle(net, mut s, mut clients)
     check(clients[b].next(), "3:8002")
-    clients[b].codec.start_compression(256)
-    let (alex, _) = clients[b].finished()
+    let (alex, _) = clients[b].finished_with(FLAG_COMPRESSION)
     check(alex, "00000000-0000-0001-0000-000000000002 Alex 0")
     let alex_port = clients[b].address[clients[b].address.find(":")! + 1..]
     net.close(clients[b].conn)
@@ -864,7 +876,7 @@ fn gate(net: Net) {
     world.settings.rig_gate = true
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    var s = Network.new(Link.record(net), status, offline_settings(-1, false), Language.empty(), Services.offline(), key_ready(RsaKey.generate(1024)), configuration, world)
+    var s = Network.new(Link.record(net), status, offline_settings(-1, false), Language.empty(), Services.offline(), configuration, world)
     let port = s.listen("127.0.0.1", 0)!
     var clients = List<Client>()
     check("{s.gate_shut(0)}", "false")
@@ -919,6 +931,46 @@ fn gate(net: Net) {
     _ = logs(mut s)
 }
 
+// 26.4 allowed-connection-ids: rejects missing or unlisted `_id`, accepts listed `_id`.
+fn allowed_ids(net: Net) {
+    var settings = offline_settings(-1, false)
+    settings.allowed_connection_ids = [String("lobby"), String("main")]
+    var s = with_link(Link.record(net), settings, Services.offline())
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    // Rejected without _id (Vanilla closes without sending a disconnect packet in handshake).
+    connect(net, mut s, port, mut clients)
+    let a = clients.len() - 1
+    for p in login_start_host(String("localhost"), String("Steve")) {
+        clients[a].send(net, p.copy())
+    }
+    settle(net, mut s, mut clients)
+    check(clients[a].next(), "closed")
+    // Rejected with wrong _id.
+    connect(net, mut s, port, mut clients)
+    let b = clients.len() - 1
+    for p in login_start_host(String("localhost?_id=wrong"), String("Steve")) {
+        clients[b].send(net, p.copy())
+    }
+    settle(net, mut s, mut clients)
+    check(clients[b].next(), "closed")
+    // Accepted with matching _id.
+    connect(net, mut s, port, mut clients)
+    let c = clients.len() - 1
+    for p in login_start_host(String("localhost?_id=lobby"), String("Steve")) {
+        clients[c].send(net, p.copy())
+    }
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (profile, _) = clients[c].finished()
+    check(profile, "5627dd98-e6be-3c21-b8a8-e92344183641 Steve 0")
+    net.close(clients[c].conn)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    _ = logs(mut s)
+}
+
 pub fn main() {
     let net = Net.new()!
     offline(net)
@@ -928,5 +980,6 @@ pub fn main() {
     unreachable(net)
     velocity(net)
     gate(net)
+    allowed_ids(net)
     println("ok")
 }

@@ -12,12 +12,14 @@ import command.block_state.{given_has, parse_for_block as parse_block}
 import command.coordinates.{Coordinates, block_pos, column_pos, rotation, vec2, vec3}
 import command.item_test.{ItemTest, read_item_test}
 import command.reader.{Reader, is_identifier_unit}
+import protocol.play.{CustomSuggestion}
 import protocol.wire.{Reader as WireReader}
 import command.selector.{Doubles, Hint, Ints, Selector, read_doubles, read_entities, read_ints, selector_hint}
 import java.text.{string_hash}
 import java.uuid.{Uuid}
-import command.tree.{NODES, node_facts, node_names, node_parents, node_properties, node_redirects, node_sameness, suggestion_names}
-import math.mth.{round_float}
+import command.tree.{NODES, node_facts, node_names, node_parents, node_properties, node_redirects, suggestion_literal_nodes, suggestion_literal_values, suggestion_names}
+import math.mth.{round_double}
+import std.regex.{Regex}
 import nbt.path.{NbtPath, PathError, read as read_path}
 import nbt.snbt.{SyntaxError, compound_at, from_units, tag_at, units_of}
 import nbt.tag.{Tag}
@@ -81,10 +83,9 @@ pub enum ArgType {
     FloatRange
     /// `minecraft:component`: a text component, as SNBT.
     TextComponent
-    /// `minecraft:time`: a number of ticks, days or seconds, no fewer ticks than its least.
-    Time(i32)
-    /// `minecraft:vec3`, its whole x and z centred on their blocks, or not, as `particle`'s
-    /// `delta`, `Vec3Argument.vec3(false)`; and `minecraft:rotation`.
+    /// `minecraft:time`: a number of ticks, days or seconds, within `[min, max]` ticks.
+    Time(i32, i32)
+    /// `minecraft:vec3`, its whole x and z centred on their blocks, or not (`centerCorrect`).
     Vec3
     Vec3Uncentered
     Rotation
@@ -92,9 +93,6 @@ pub enum ArgType {
     Anchor
     /// `minecraft:resource`: an entry of the registry named.
     Resource(String)
-    /// `minecraft:resource_key`: a key of the registry named, read as an identifier alone, its
-    /// entry looked for as the command runs, `ResourceKeyArgument` (CAL-165).
-    ResourceKey(String)
     /// `minecraft:resource_selector`: the entries of the registry named whose IDs a pattern with
     /// `*` and `?` matches, `ResourceSelectorArgument` (CAL-365).
     ResourceSelector(String)
@@ -104,9 +102,9 @@ pub enum ArgType {
     BlockPos
     /// `minecraft:column_pos`: an x and a z, whole numbers, each relative or not (D622).
     ColumnPos
-    /// `minecraft:vec2`: an x and a z, doubles, each relative or not, a whole one made its
-    /// block's middle (CAL-165).
+    /// `minecraft:vec2`: an x and a z, doubles, each relative or not (`centerCorrect`).
     Vec2
+    Vec2Uncentered
     /// `minecraft:block_state`: a block, its properties and its block entity's NBT,
     /// `BlockStateArgument`.
     Block
@@ -161,12 +159,11 @@ pub enum ArgType {
     /// `minecraft:item_slot`: a name `SlotRanges` has of one slot, its ID, `SlotArgument`
     /// (CAL-165).
     ItemSlot
-    /// `minecraft:resource_or_tag_key`: an entry's ID of the registry named, or after `#` a tag's,
-    /// which the command finds as it runs, `ResourceOrTagKeyArgument` (D600).
-    ResourceOrTagKey(String)
     /// `minecraft:resource_or_tag`: an entry of the registry named, or after `#` a tag of it,
     /// which must be there, `ResourceOrTagArgument` (D601).
     ResourceOrTag(String)
+    /// `minecraft:pattern`: regex match at cursor with optional custom error component (26.4).
+    Pattern(String, Component?)
     /// `minecraft:item_predicate`: an item, a tag or `*`, and tests of a stack's components,
     /// `ItemPredicateArgument` (CAL-255).
     ItemPredicate
@@ -194,11 +191,7 @@ pub struct Node {
     pub redirect: usize?
     pub parser: i32
     pub properties: List<u8>
-    pub suggestions: String?
-    /// Its argument type's and its command's numbers, each the place of the first equal to it
-    /// by vanilla's `equals`, or -1: none, or one of Calcite's own, like no other (CAL-345).
-    pub same_type: i32 = -1
-    pub same_command: i32 = -1
+    pub suggestions: CustomSuggestion?
 }
 
 impl Node {
@@ -307,6 +300,8 @@ impl Tree {
         let name = node_names()
         let bytes = node_properties()
         let asks = suggestion_names()
+        let lit_nodes = suggestion_literal_nodes()
+        let lit_vals = suggestion_literal_values()
         let types = argument_types()
         var nodes = List<Node>()
         var at: usize = 0
@@ -327,27 +322,27 @@ impl Tree {
                     Kind.Argument(arg_type(types[usize.wrap(parser)].copy(), properties))
                 },
             }
-            var suggestions: String? = none
+            var suggestions: CustomSuggestion? = none
             let which = usize((f >> 6) & 7)
-            if which > 0 {
-                suggestions = some(String(asks[which - 1]))
-            }
-            // `particle`'s `delta`, the tree's only node of that name, isn't centred (CAL-165).
-            var reads = kind
-            if name[i] == "delta" {
-                if let Kind.Argument(ArgType.Vec3) = reads {
-                    reads = Kind.Argument(ArgType.Vec3Uncentered)
+            if which > 0 and which <= asks.len() {
+                let kind_id = i32.wrap(which - 1)
+                var literals = List<String>()
+                if kind_id == 4 {
+                    for j in 0..lit_nodes.len() {
+                        if usize(lit_nodes[j]) == i {
+                            for s in lit_vals[j] {
+                                literals.push(String(s))
+                            }
+                            break
+                        }
+                    }
                 }
+                suggestions = some(CustomSuggestion { kind: kind_id, literals: literals })
             }
-            nodes.push(Node { kind: reads, name: String(name[i]), children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions })
+            nodes.push(Node { kind: kind, name: String(name[i]), children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions })
             if i > 0 {
                 nodes[usize.wrap(parent[i])].children.push(i)
             }
-        }
-        let same = node_sameness()
-        for i in 0..NODES {
-            nodes[i].same_type = same[2 * i]
-            nodes[i].same_command = same[2 * i + 1]
         }
         let pairs = node_redirects()
         var k: usize = 0
@@ -925,7 +920,7 @@ pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
                 }
                 b.suggest_matching(names)
             },
-            ArgType.Time(_) => suggest_time(mut b),
+            ArgType.Time(_, _) => suggest_time(mut b),
             ArgType.Anchor => b.suggest_matching([String("eyes"), String("feet")]),
         ArgType.Item => {
                 if let items = t.items {
@@ -937,16 +932,13 @@ pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
                     suggest_block(mut b, blocks.value)
                 }
             },
-            // `ResourceArgument`, `ResourceKeyArgument`, `ResourceSelectorArgument` and
-            // `ResourceOrIdArgument`, `ELEMENTS`; `ResourceOrTagArgument` and
-            // `ResourceOrTagKeyArgument`, `ALL` (CAL-1182).
+            // `ResourceArgument`, `ResourceSelectorArgument`, `ResourceOrIdArgument`: `ELEMENTS`;
+            // `ResourceOrTagArgument`: `ALL` (CAL-1182).
             ArgType.Resource(registry) => suggest_registry(t, registry, false, mut b),
-            ArgType.ResourceKey(registry) => suggest_registry(t, registry, false, mut b),
             ArgType.ResourceSelector(registry) => suggest_registry(t, registry, false, mut b),
             ArgType.Loot(registry) => suggest_registry(t, registry, false, mut b),
             ArgType.Feature => suggest_registry(t, String("minecraft:worldgen/feature"), false, mut b),
             ArgType.ResourceOrTag(registry) => suggest_registry(t, registry, true, mut b),
-            ArgType.ResourceOrTagKey(registry) => suggest_registry(t, registry, true, mut b),
             // `SlotSourceArgument.listSuggestions`: the names `SlotRanges` has, then the slot
             // sources' IDs (CAL-1182).
             ArgType.SlotSource => {
@@ -1827,20 +1819,23 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 err(why) => fail r.error_here("argument.component.invalid", [Component.literal(why)]),
             }
         },
-        ArgType.Time(least) => {
-            // `TimeArgument.parse`: a number, then its unit, days, seconds or ticks, none being
-            // ticks, rounded as `Math.round` rounds a float.
-            let value = try r.read_float()
+        ArgType.Time(least, most) => {
+            // `TimeArgument.parse` (26.4): a double, then its unit (`d`/`s`/`t`/none), rounded via
+            // `Math.round`, checked against `MinMaxBounds.Bounds<Integer>`.
+            let value = try r.read_double()
             let unit = r.read_unquoted()
             let factor: i32 = if unit == "" or unit == "t" { 1 } else if unit == "s" { 20 } else if unit == "d" { 24000 } else { 0 }
             if factor == 0 {
                 fail r.error_here("argument.time.invalid_unit", [])
             }
-            let ticks = round_float(value * f32.nearest(factor))
-            if ticks < least {
-                fail number_error(r, "argument.time.tick_count_too_low", Tag.Int(least), Tag.Int(ticks))
+            let ticks = round_double(value * f64(factor))
+            if ticks < i64(least) {
+                fail number_error(r, "argument.time.tick_count_too_low", Tag.Int(least), Tag.Long(ticks))
             }
-            return Value.Int(ticks)
+            if ticks > i64(most) {
+                fail number_error(r, "argument.time.tick_count_too_high", Tag.Int(most), Tag.Long(ticks))
+            }
+            return Value.Int(i32.wrap(ticks))
         },
         ArgType.Vec3 => return Value.Place(try vec3(mut r, true)),
         ArgType.Vec3Uncentered => return Value.Place(try vec3(mut r, false)),
@@ -1871,7 +1866,6 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.copy(), cursor: r.at }
             return Value.ItemTest(try read_item_test(mut r, codecs.value))
         },
-        ArgType.ResourceKey(_) => return Value.Id(try r.read_identifier()),
         ArgType.ResourceSelector(registry) => {
             // `ResourceSelectorArgument.parse`: the characters of an identifier, `*` and `?`,
             // `minecraft:` before it where it names no namespace, then every entry it matches,
@@ -1906,7 +1900,8 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         },
         ArgType.BlockPos => return Value.Place(try block_pos(mut r)),
         ArgType.ColumnPos => return Value.Place(try column_pos(mut r)),
-        ArgType.Vec2 => return Value.Place(try vec2(mut r)),
+        ArgType.Vec2 => return Value.Place(try vec2(mut r, true)),
+        ArgType.Vec2Uncentered => return Value.Place(try vec2(mut r, false)),
         ArgType.Block => {
             let names = blocks else fail SyntaxError { message: Component.literal("Calcite can't read blocks yet"), input: r.text.copy(), cursor: r.at }
             return Value.Block(try read_block(mut r, names.value))
@@ -2100,14 +2095,20 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
         },
-        ArgType.ResourceOrTagKey(_) => {
-            // `ResourceOrTagKeyArgument.parse`: `#` and a tag's ID, or an entry's, neither looked
-            // for till the command runs (D600).
-            let tag = r.can_read() and r.peek() == '#'
-            if tag {
-                r.skip()
+        ArgType.Pattern(pattern, custom_error) => {
+            let rest = r.remaining()
+            if let ok(re_val) = Regex.new(pattern) {
+                var re = re_val
+                if let m = re.match_start(rest) {
+                    let matched = m.text.copy()
+                    r.at += matched.utf16_len()
+                    return Value.Text(matched)
+                }
             }
-            return Value.Key(try r.read_identifier(), tag)
+            if let msg = custom_error {
+                fail SyntaxError { message: msg.copy(), input: r.text.copy(), cursor: r.at }
+            }
+            fail r.error_here("argument.pattern.not_matched", [])
         },
         ArgType.ResourceOrTag(registry) => {
             // `ResourceOrTagArgument.parse`: `#` and a tag's ID, or an entry's, which must be
@@ -2514,12 +2515,12 @@ pub fn entity_type_names() -> ResourceNames {
     return ResourceNames { registry: String("minecraft:entity_type"), names: all.entries.copy() }
 }
 
-// How an argument of the type `name` reads, with its `properties`.
+// How an argument of the type `name` reads, with its `properties` (26.4).
 fn arg_type(name: String, properties: List<u8>) -> ArgType {
-    if name == "brigadier:bool" {
+    if name == "bool" {
         return ArgType.Bool
     }
-    if name == "brigadier:float" {
+    if name == "float" {
         let flags = properties[0]
         var at: usize = 1
         var min = -f32.MAX
@@ -2533,7 +2534,7 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         }
         return ArgType.Float(min, max)
     }
-    if name == "brigadier:double" {
+    if name == "double" {
         let flags = properties[0]
         var at: usize = 1
         var min = -f64.MAX
@@ -2547,7 +2548,7 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         }
         return ArgType.Double(min, max)
     }
-    if name == "brigadier:integer" {
+    if name == "integer" {
         let flags = properties[0]
         var at: usize = 1
         var min = i32.MIN
@@ -2561,7 +2562,7 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         }
         return ArgType.Integer(min, max)
     }
-    if name == "brigadier:long" {
+    if name == "long" {
         let flags = properties[0]
         var at: usize = 1
         var min = i64.MIN
@@ -2575,12 +2576,32 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         }
         return ArgType.Long(min, max)
     }
-    if name == "brigadier:string" {
-        return match properties[0] {
-            0 => ArgType.Word,
-            1 => ArgType.Phrase,
-            _ => ArgType.Greedy,
+    if name == "word" {
+        return ArgType.Word
+    }
+    if name == "quoted_string" {
+        return ArgType.Phrase
+    }
+    if name == "greedy_string" {
+        return ArgType.Greedy
+    }
+    if name == "pattern" {
+        var w = WireReader.new(properties.copy())
+        let pat = match w.string(32767) {
+            ok(s) => s,
+            err(_) => return ArgType.Unread(name.copy()),
         }
+        let has_err = match w.bool() {
+            ok(b) => b,
+            err(_) => false,
+        }
+        var err_comp: Component? = none
+        if has_err {
+            if let ok(c) = Component.read(mut w) {
+                err_comp = some(c)
+            }
+        }
+        return ArgType.Pattern(pat, err_comp)
     }
     if name == "entity" {
         return ArgType.Entity(properties[0] & 1 != 0, properties[0] & 2 != 0)
@@ -2613,7 +2634,18 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         return ArgType.TextComponent
     }
     if name == "time" {
-        return ArgType.Time(i32.wrap(be(properties, 0, 4)))
+        let flags = if properties.is_empty() { 0u8 } else { properties[0] }
+        var at: usize = 1
+        var min = i32.MIN
+        var max = i32.MAX
+        if flags & 1 != 0 {
+            min = i32.wrap(be(properties, at, 4))
+            at += 4
+        }
+        if flags & 2 != 0 {
+            max = i32.wrap(be(properties, at, 4))
+        }
+        return ArgType.Time(min, max)
     }
     if name == "float_range" {
         return ArgType.FloatRange
@@ -2622,6 +2654,9 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         return ArgType.IntRange
     }
     if name == "vec3" {
+        if not properties.is_empty() and properties[0] == 0 {
+            return ArgType.Vec3Uncentered
+        }
         return ArgType.Vec3
     }
     if name == "rotation" {
@@ -2643,6 +2678,9 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         return ArgType.ColumnPos
     }
     if name == "vec2" {
+        if not properties.is_empty() and properties[0] == 0 {
+            return ArgType.Vec2Uncentered
+        }
         return ArgType.Vec2
     }
     if name == "block_state" {
@@ -2735,20 +2773,6 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         var w = WireReader.new(properties.copy())
         return match w.string(32767) {
             ok(registry) => ArgType.ResourceSelector(registry),
-            err(_) => ArgType.Unread(name.copy()),
-        }
-    }
-    if name == "resource_key" {
-        var w = WireReader.new(properties.copy())
-        return match w.string(32767) {
-            ok(registry) => ArgType.ResourceKey(registry),
-            err(_) => ArgType.Unread(name.copy()),
-        }
-    }
-    if name == "resource_or_tag_key" {
-        var w = WireReader.new(properties.copy())
-        return match w.string(32767) {
-            ok(registry) => ArgType.ResourceOrTagKey(registry),
             err(_) => ArgType.Unread(name.copy()),
         }
     }
