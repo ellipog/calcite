@@ -91,7 +91,7 @@ The first time, it writes `server.properties` with every setting vanilla has, at
 When it's ready, a terminal shows its card, here for a later start:
 
 ```text
-   calcite   Minecraft 26.3 · ready in 4.8 ms
+   calcite   Minecraft 26.4 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang

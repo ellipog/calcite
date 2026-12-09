@@ -91,7 +91,7 @@ cd server
 就绪后，终端会显示如下状态卡片（此处为非首次启动的示例）：
 
 ```text
-   calcite   Minecraft 26.3 · ready in 4.8 ms
+   calcite   Minecraft 26.4 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang

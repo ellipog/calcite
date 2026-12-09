@@ -91,7 +91,7 @@ La primera vez escribe `server.properties` con cada ajuste que tiene vanilla, en
 Cuando está listo, una terminal muestra su tarjeta, aquí en un inicio posterior:
 
 ```text
-   calcite   Minecraft 26.3 · ready in 4.8 ms
+   calcite   Minecraft 26.4 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang
