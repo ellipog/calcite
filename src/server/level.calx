@@ -995,6 +995,11 @@ pub struct Level {
     dropping: OpenHashSet<i64> = OpenHashSet<i64>()
     // What's to go to the IO thread at the next `dispatch`.
     asks: List<Ask> = List<Ask>()
+    diff_wire_a: List<u8> = List<u8>()
+    diff_wire_b: List<u8> = List<u8>()
+    diff_vals_a: List<u32> = List<u32>()
+    diff_vals_b: List<u32> = List<u32>()
+    diff_out: List<(i32, u32)> = List<(i32, u32)>()
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -1076,7 +1081,7 @@ pub struct Level {
     light_to: Sender<Deque<LightAsk>>? = none
     light_back: Receiver<LightDone>? = none
     light_here: LightService? = none
-    light_asks: Deque<LightAsk> = Deque<LightAsk>()
+    light_asks: Deque<LightAsk>? = none
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
@@ -1270,6 +1275,10 @@ pub struct Level {
     // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
     // `loadedChunks` (CAL-526).
     known_starts: OpenHashSet<i64> = OpenHashSet<i64>()
+    known_starts_made: OpenHashSet<i64> = OpenHashSet<i64>()
+    loaded_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    full_seen: OpenHashSet<i64> = OpenHashSet<i64>()
+    post_center: i64? = none
     // Structure starts synchronously fetched for referenced start chunks not yet held in
     // `columns.rests` or `protos`, as `StructureManager.fillStartsForStructure` reads them.
     fetched_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
@@ -2708,12 +2717,7 @@ impl Level {
             }
             return
         }
-        let pos = unpacked(k)
-        for x in pos.x - 11..pos.x + 12 {
-            for z in pos.z - 11..pos.z + 12 {
-                self.known_starts.insert(ChunkPos { x: x, z: z }.pack())
-            }
-        }
+        self.known_starts_made.insert(k)
     }
 
     /// Whether `StructureCheck` knows the starts of the chunk at `pos` (CAL-526): it's come to
@@ -2722,7 +2726,20 @@ impl Level {
     /// dolphin's, finds its start `START_PRESENT` and doesn't read the chunk. What a search finds
     /// in region files it finds as it searches, `SavedLook` (CAL-1190).
     pub fn starts_known(self, pos: ChunkPos) -> bool {
-        return self.known_starts.contains(pos.pack())
+        if self.known_starts.contains(pos.pack()) {
+            return true
+        }
+        if self.known_starts_made.is_empty() {
+            return false
+        }
+        for x in pos.x - 11..pos.x + 12 {
+            for z in pos.z - 11..pos.z + 12 {
+                if self.known_starts_made.contains(ChunkPos { x: x, z: z }.pack()) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // What `StructureCheck` knows of chunks' starts other than by making them, for a search to
@@ -3051,13 +3068,19 @@ impl Level {
     /// Whether the chunk at `pos` is full, as a chunk's future for `FULL` is done.
     pub fn full(self, pos: ChunkPos) -> bool {
         let k = pos.pack()
-        return self.dm.chunk_level(k, false) <= FULL and self.loaded(k)
+        if self.opened {
+            return self.loaded_chunks.contains(k) and self.dm.chunk_level(k, false) <= FULL
+        }
+        return self.columns.slots.contains(k) and self.dm.chunk_level(k, false) <= FULL
     }
 
     // Whether the chunk at `k` is full as the entities are told it, lit as well where chunks
     // are read.
     fn full_now(self, k: i64) -> bool {
-        return self.full(unpacked(k)) and (not self.lighting or self.lit.contains(k))
+        if self.opened {
+            return self.loaded_chunks.contains(k) and self.dm.chunk_level(k, false) <= FULL
+        }
+        return self.columns.slots.contains(k) and self.dm.chunk_level(k, false) <= FULL and (not self.lighting or self.lit.contains(k))
     }
 
     // The chunk at `k`'s holder came to `level`: where that's a ticking level and its promotion
@@ -3209,12 +3232,12 @@ impl Level {
         self.full_maybe.clear()
         var came = List<(i32, ChunkPos)>()
         var shown = List<ChunkPos>()
-        var seen = OpenHashSet<i64>()
+        self.full_seen.clear()
         for k in maybe {
-            if seen.contains(k) {
+            if self.full_seen.contains(k) {
                 continue
             }
-            seen.insert(k)
+            self.full_seen.insert(k)
             let pos = unpacked(k)
             let level = self.dm.chunk_level(k, false)
             let now = self.full_now(k)
@@ -3643,6 +3666,41 @@ impl Level {
     /// none past its top, or where the chunk isn't full (D318). `ServerLevel.tickChunk` asks each
     /// section as its loop reaches it, so one that a random tick below has just grown into ticks
     /// in the same pass, and one a tick below has left with none doesn't (CAL-1394).
+    /// `(min_y, section_count, ticking_mask)` for the chunk at `pos` in a single lookup; none if
+    /// the chunk isn't full or has >64 sections (caller falls back to `ticking_section`).
+    pub fn ticking_chunk_mask(self, pos: ChunkPos) -> (i32, usize, u64)? {
+        if not self.full(pos) {
+            return none
+        }
+        let k = pos.pack()
+        if let live = self.columns.live.find(k) {
+            let n = live.section_count()
+            if n <= 64usize {
+                return some((live.min_y(), n, live.ticking_mask()))
+            }
+            return none
+        }
+        let slot_body = self.columns.slots.find(k) else return none
+        match slot_body {
+            Body.Saved(s) => {
+                let n = s.chunk.value.section_count()
+                if n <= 64usize {
+                    return some((s.chunk.value.min_y(), n, s.chunk.value.ticking_mask()))
+                }
+            },
+            Body.Flat => {
+                if let f = self.columns.flat {
+                    let n = f.chunk.section_count()
+                    if n <= 64usize {
+                        return some((f.chunk.min_y(), n, f.chunk.ticking_mask()))
+                    }
+                }
+            },
+            Body.Loading => {},
+        }
+        return none
+    }
+
     pub fn ticking_section(self, pos: ChunkPos, index: usize) -> (i32, bool)? {
         if not self.full(pos) {
             return none
@@ -8382,12 +8440,17 @@ impl Level {
     // it, or `none` as `replay_light` gives `false`.
     fn step_as_recorded(mut self, covered: u64) -> LightDone? {
         var s = self.light_here.take() else return none
+        var q = self.light_asks.take() ?? Deque<LightAsk>()
         let had = s.covered()
-        if covered < had or covered - had > u64(self.light_asks.len()) {
+        if covered < had or covered - had > u64(q.len()) {
+            self.light_asks = some(q)
             self.light_here = some(s)
             return none
         }
-        let d = s.step(mut self.light_asks, usize.wrap(covered - had))
+        let d = s.step(mut q, usize.wrap(covered - had))
+        if not q.is_empty() {
+            self.light_asks = some(q)
+        }
         self.light_here = some(s)
         return d
     }
@@ -8412,15 +8475,20 @@ impl Level {
     fn reset_as_recorded(mut self, covered: u64, logged: own List<Entry>) -> LightDone? {
         let setup = self.light_setup.copy() else return none
         let s = self.light_here.take() else return none
+        var q = self.light_asks.take() ?? Deque<LightAsk>()
         let had = s.covered()
-        if covered < had or covered - had > u64(self.light_asks.len()) {
+        if covered < had or covered - had > u64(q.len()) {
+            self.light_asks = some(q)
             self.light_here = some(s)
             return none
         }
         let n = usize.wrap(covered - had)
-        let saves = saves_in(self.light_asks, n)
+        let saves = saves_in(q, n)
         for _ in 0..n {
-            _ = self.light_asks.pop_first()
+            _ = q.pop_first()
+        }
+        if not q.is_empty() {
+            self.light_asks = some(q)
         }
         self.light_here = some(setup.service(covered))
         return some(reset_done(covered, saves, logged))
@@ -11497,6 +11565,14 @@ impl Level {
     /// wanted. Then the distance manager settles, and what can be lit is. `false` if no read of it was asked for, which only a replay that's gone another
     /// way hands over.
     pub fn read_chunk(mut self, pos: ChunkPos, io: List<Entry>, loaded: own Loaded, made: List<Entry>) -> bool {
+        return self.read_chunk_opt(pos, io, loaded, made, true)
+    }
+
+    pub fn read_chunk_unpumped(mut self, pos: ChunkPos, io: List<Entry>, loaded: own Loaded, made: List<Entry>) -> bool {
+        return self.read_chunk_opt(pos, io, loaded, made, false)
+    }
+
+    fn read_chunk_opt(mut self, pos: ChunkPos, io: List<Entry>, loaded: own Loaded, made: List<Entry>, do_pump: bool) -> bool {
         let k = pos.pack()
         let n = self.asked.get(k) ?? 0
         if n == 0 {
@@ -11530,7 +11606,9 @@ impl Level {
         if self.finish_asked.contains(k) and self.init_bodies.contains(k) and not self.reading.chunks.contains(k) {
             if self.held(k) {
                 self.swap_body(k, loaded)
-                self.pump()
+                if do_pump {
+                    self.pump()
+                }
             } else {
                 self.let_go(k, loaded)
             }
@@ -11543,7 +11621,9 @@ impl Level {
                 // level's copy is the one sent and saved (CAL-1084).
                 self.drop_far(k)
                 self.accept(k, loaded)
-                self.pump()
+                if do_pump {
+                    self.pump()
+                }
             } else {
                 _ = self.columns.take(k)
                 self.stale(k)
@@ -11609,20 +11689,16 @@ impl Level {
             let at = unpacked(k)
             let fresh = saved.chunk.copy()
             let low = fresh.value.min_y()
-            var wire_a = List<u8>()
-            var wire_b = List<u8>()
-            var vals_a = List<u32>()
-            var vals_b = List<u32>()
-            var diffs = List<(i32, u32)>()
             for i in 0..fresh.value.section_count() {
                 if i >= was.value.section_count() or (fresh.value.section_only_air(i) and was.value.section_only_air(i)) {
                     continue
                 }
-                diffs.clear()
-                fresh.value.diff_section(was.value, i, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut diffs)
-                if not diffs.is_empty() {
+                self.diff_out.clear()
+                fresh.value.diff_section(was.value, i, mut self.diff_wire_a, mut self.diff_wire_b, mut self.diff_vals_a, mut self.diff_vals_b, mut self.diff_out)
+                if not self.diff_out.is_empty() {
                     let base = low + i32.wrap(i) * 16
-                    for (idx, state) in diffs {
+                    for di in 0..self.diff_out.len() {
+                        let (idx, state) = self.diff_out[di]
                         self.send_light(LightAsk.Block { k: k, x: at.x * 16 + (idx & 15), y: base + (idx >> 8), z: at.z * 16 + ((idx >> 4) & 15), state: state })
                     }
                 }
@@ -11654,6 +11730,7 @@ impl Level {
         } else {
             _ = self.spawn_due.remove(k)
         }
+        self.sync_loaded(k)
         self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
         if saved.fresh and saved.whole {
             self.marked_unsaved(k)
@@ -11732,11 +11809,11 @@ impl Level {
         match gone {
             Body.Saved(s) => {
                 if s.fresh and s.whole {
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
-                    let part = part_way != none
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, part_way: part_way }, none)
+                    let part = part_way != none or init_only
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only }, none)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
                         jobs.init_only(unpacked(k), INIT_GONE)
@@ -12048,6 +12125,9 @@ impl Level {
                 self.fluid_ticks.add_container(k, ChunkTicks.saved(fluid))
                 self.load_tickers(k)
             }
+        }
+        for k in keys {
+            let pos = unpacked(k)
             if self.sendable(pos) {
                 self.post_process_lit(k)
                 self.block_ticks.unpack(k, self.game_time)
@@ -12141,6 +12221,8 @@ impl Level {
         }
         let marks = self.columns.rests.take_marks(k)
         let pos = unpacked(k)
+        let prev_center = self.post_center
+        self.post_center = some(k)
         var section_y = self.min_section
         for section in marks {
             if let list = section {
@@ -12158,6 +12240,7 @@ impl Level {
             }
             section_y += 1
         }
+        self.post_center = prev_center
         // Each block entity still waiting promoted, each place's `getBlockEntity` (CAL-913).
         self.promote_all_waiting(k)
         if let upgrade = self.columns.take_upgrade(k) {
@@ -12242,6 +12325,7 @@ impl Level {
         // Held decorated and no further, it's so no more (CAL-901).
         self.full_back.remove(k)
         self.init_bodies.remove(k)
+        self.sync_loaded(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
         self.full_level.remove(k)
@@ -12293,6 +12377,7 @@ impl Level {
             }
         }
         _ = self.spawn_due.remove(k)
+        self.sync_loaded(k)
         self.spawn_next.remove(k)
         self.spawn_watch.remove(k)
         _ = self.inhabited.remove(k)
@@ -12360,7 +12445,7 @@ impl Level {
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
-                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, .. } = s
+                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
                 if whole {
                     let kept = rest else return none
                     let r = if old { self.with_blending(k, kept) } else { kept }
@@ -12368,9 +12453,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only })
                 }
             },
             _ => {},
@@ -12399,7 +12484,7 @@ impl Level {
             w.light_on = on
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901).
-            let gone = w.part_way != none and not self.init_bodies.contains(k)
+            let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
             jobs.save_chunk(unpacked(k), w, light)
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE)
@@ -12951,6 +13036,7 @@ impl Level {
         var rest = self.columns.rests.copied(k)
         var upgrade_left: Upgrade? = none
         var part_way: Shared<ChunkData>? = none
+        var init_only = false
         match self.columns.slots[k] {
             Body.Saved(s) => {
                 if not s.whole {
@@ -12961,6 +13047,7 @@ impl Level {
                 }
                 upgrade_left = s.upgrade.copy()
                 part_way = s.part_way.copy()
+                init_only = s.init_only
             },
             Body.Flat => {
                 if rest == none {
@@ -12985,7 +13072,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only })
     }
 
     /// The chunk at `pos` had a tick where mobs may spawn in it, `incrementInhabitedTime`, which
@@ -13224,6 +13311,7 @@ impl Level {
                 self.init_asked.remove(k)
                 self.finish_asked.remove(k)
                 _ = self.spawn_due.remove(k)
+                self.sync_loaded(k)
                 self.columns.put(k, Body.Flat)
                 self.came(k, LightBody.Flat, [], [], false)
             },
@@ -13264,6 +13352,7 @@ impl Level {
                 } else {
                     _ = self.spawn_due.remove(k)
                 }
+                self.sync_loaded(k)
                 // One held decorated and no further has its points of interest as it's finished.
                 if not saved.init_only {
                     self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
@@ -13315,6 +13404,7 @@ impl Level {
         self.full_maybe.push(k)
         self.initialized.remove(k)
         self.lit.remove(k)
+        self.loaded_chunks.remove(k)
         self.relighting.remove(k)
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
@@ -13329,7 +13419,13 @@ impl Level {
 
     // Tells light `ask`, once it's handed over.
     fn send_light(mut self, ask: own LightAsk) {
-        self.light_asks.push_last(ask)
+        if let q = mut self.light_asks {
+            q.push_last(ask)
+        } else {
+            var q = Deque<LightAsk>()
+            q.push_last(ask)
+            self.light_asks = some(q)
+        }
         self.light_sent += 1
     }
 
@@ -13354,15 +13450,15 @@ impl Level {
     pub fn wake_light(mut self) {
         // Every ask there's been is handed on now, as a replay counts it too (CAL-240).
         self.light_handed = self.light_sent
-        if self.light_asks.is_empty() {
+        if self.light_asks == none {
             return
         }
         var to = self.light_to.take() else return
-        var asks = Deque<LightAsk>()
-        while let a = self.light_asks.pop_first() {
-            asks.push_last(a)
+        if let asks = self.light_asks.take() {
+            if not asks.is_empty() {
+                to.send(asks)
+            }
         }
-        to.send(asks)
         self.light_to = some(to)
     }
 
@@ -13520,20 +13616,27 @@ impl Level {
         let base = if replaying { self.light_covered } else { self.light_handed }
         let from = usize.wrap(w - base - 1)
         let to = usize.wrap(self.light_handed - base)
+        var q = self.light_asks.take() ?? Deque<LightAsk>()
         var kept = List<LightAsk>()
-        while let a = self.light_asks.pop_first() {
+        while let a = q.pop_first() {
             kept.push(a)
         }
         if from >= kept.len() or to > from {
             for a in kept {
-                self.light_asks.push_last(a.copy())
+                q.push_last(a.copy())
+            }
+            if not q.is_empty() {
+                self.light_asks = some(q)
             }
             return
         }
         let ask = kept.remove(from)
         kept.insert(to, ask)
         for a in kept {
-            self.light_asks.push_last(a.copy())
+            q.push_last(a.copy())
+        }
+        if not q.is_empty() {
+            self.light_asks = some(q)
         }
         let handed = self.light_handed
         for (key, at) in self.came_at.copy() {
@@ -13553,8 +13656,10 @@ impl Level {
         }
         var to_light = self.light_to.take() else return
         var one = Deque<LightAsk>()
-        if let a = self.light_asks.pop_first() {
-            one.push_last(a)
+        if let q2 = mut self.light_asks {
+            if let a = q2.pop_first() {
+                one.push_last(a)
+            }
         }
         to_light.send(one)
         self.light_to = some(to_light)
@@ -13689,6 +13794,7 @@ impl Level {
                 self.marked_unsaved(k)
             }
             self.lit.insert(k)
+            self.sync_loaded(k)
             self.spawn_maybe(k)
             self.came_loaded(k)
             self.reading.unlit.remove(k)
@@ -13834,12 +13940,16 @@ impl Level {
         var any = false
         loop {
             var s = self.light_here.take() else return any
-            if self.light_asks.is_empty() and not s.pending() {
+            var q = self.light_asks.take() ?? Deque<LightAsk>()
+            if q.is_empty() and not s.pending() {
                 self.light_here = some(s)
                 return any
             }
-            let n = self.light_asks.len().min(LIGHT_ASKS)
-            let d = s.step(mut self.light_asks, n)
+            let n = q.len().min(LIGHT_ASKS)
+            let d = s.step(mut q, n)
+            if not q.is_empty() {
+                self.light_asks = some(q)
+            }
             self.light_here = some(s)
             if let done = d {
                 self.take_in(done)
@@ -14102,11 +14212,18 @@ impl Level {
         return any
     }
 
+    fn sync_loaded(mut self, k: i64) {
+        if self.lit.contains(k) and not self.spawn_due.contains(k) and not self.init_bodies.contains(k) {
+            self.loaded_chunks.insert(k)
+        } else {
+            self.loaded_chunks.remove(k)
+        }
+    }
+
     // Whether the chunk at `k` is full: lit, if chunks are read, or there, if they're all flat.
     fn loaded(self, k: i64) -> bool {
         if self.opened {
-            // One held decorated and no further isn't, till it's finished (CAL-901).
-            return self.lit.contains(k) and not self.spawn_due.contains(k) and not self.init_bodies.contains(k)
+            return self.loaded_chunks.contains(k)
         }
         return self.columns.slots.contains(k)
     }
@@ -14212,6 +14329,7 @@ impl Level {
         if self.spawn_due.remove(k) == none {
             return
         }
+        self.sync_loaded(k)
         self.spawn_next.remove(k)
         self.came_loaded(k)
         if self.spawn_watch.contains(k) {
@@ -18193,23 +18311,22 @@ impl Level {
     /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
     pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        if not self.full(pos) and not self.in_region(pos) {
+        let k = pos.pack()
+        if self.post_center != some(k) and not self.full(pos) and not self.in_region(pos) {
             return none
         }
-        return self.own_state(pos.pack(), x, y, z)
+        return self.own_state(k, x, y, z)
     }
 
     // The block at x, y, z as the chunk at `k` it's in holds it, whatever the chunk's level, as
     // a `LevelChunk`'s own `getBlockState` reads its sections, which a chunk keeps once it's let
     // down from full (CAL-987); none where the chunk's blocks aren't here.
     fn own_state(self, k: i64, x: i32, y: i32, z: i32) -> u32? {
-        if self.columns.live.contains(k) {
-            return some(self.columns.live[k].block(x & 15, y, z & 15))
+        if let live = self.columns.live.find(k) {
+            return some(live.block(x & 15, y, z & 15))
         }
-        if not self.columns.slots.contains(k) {
-            return none
-        }
-        match self.columns.slots[k] {
+        let slot_body = self.columns.slots.find(k) else return none
+        match slot_body {
             Body.Saved(s) => return some(s.chunk.value.block(x & 15, y, z & 15)),
             Body.Flat => {
                 if let f = self.columns.flat {

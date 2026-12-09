@@ -126,6 +126,51 @@ pub fn encode(payload: List<u8>, compression: Compression) -> List<u8> {
     return out
 }
 
+/// Encodes `payload` into reusable `scratch` (keeping the large deflate-bound buffer out of the
+/// global large allocator across worker threads) and returns a right-sized copy.
+pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut List<u8>) -> List<u8> {
+    scratch.clear()
+    scratch.push(0u8)
+    scratch.push(0u8)
+    scratch.push(0u8)
+    scratch.push(0u8)
+    scratch.push(compression.id())
+    match compression {
+        Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, 6, mut scratch),
+        Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut scratch),
+        Compression.Stored => {
+            scratch.reserve(payload.len())
+            let m = payload.len()
+            unsafe {
+                let sp = payload.as_ptr()
+                let dp = scratch.as_mut_ptr().add(5)
+                for i in 0..m {
+                    dp.add(i).write(sp.add(i).read())
+                }
+                scratch.set_len(5 + m)
+            }
+        },
+        Compression.Lz4 => lz4_compress(payload, 0, payload.len(), mut scratch),
+    }
+    let len = scratch.len()
+    let n = u32.wrap(len - 4)
+    scratch[0] = u8.wrap(n >> 24)
+    scratch[1] = u8.wrap(n >> 16)
+    scratch[2] = u8.wrap(n >> 8)
+    scratch[3] = u8.wrap(n)
+    var tight = List<u8>()
+    tight.reserve(len)
+    unsafe {
+        let sp = scratch.as_ptr()
+        let dp = tight.as_mut_ptr()
+        for i in 0..len {
+            dp.add(i).write(sp.add(i).read())
+        }
+        tight.set_len(len)
+    }
+    return tight
+}
+
 /// Why a chunk couldn't be read: the exception vanilla's streams throw, by its class's simple
 /// name, and its message.
 pub struct ReadError {
@@ -854,6 +899,8 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
     }
     let limit: usize = 2147483648
     var out = List<u8>()
+    let est = ((to - from) * 4usize).max(4096usize).min(262144usize)
+    out.reserve(est)
     var cut: ReadError? = none
     match compression {
         // A stream that wants a dictionary ends where it asks, as `InflaterInputStream` ends it.

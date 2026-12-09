@@ -6,7 +6,7 @@ module worldgen.terrain
 import json.tree.{Json, Member, as_i32, get}
 import nbt.tag.{Tag}
 import pack.data.{Data}
-import random.any.{AnyPositional}
+import random.any.{AnyPositional, AnyRandom}
 import world.block_flags.{FLUID}
 import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.states.{StateCodec}
@@ -470,9 +470,13 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
                 let top = (low + height).min(base + (last + 1) * g)
                 tv = try volume(tile, top - bottom, tile, (cx << 4) + tx * tile, bottom, (cz << 4) + tz * tile, 1, 1, 1)
                 let n = usize.wrap(tv.size())
-                density.truncate(n)
-                while density.len() < n {
-                    density.push(0.0f32)
+                if density.len() < n {
+                    density.reserve(n - density.len())
+                    unsafe {
+                        density.set_len(n)
+                    }
+                } else {
+                    density.truncate(n)
                 }
                 // Each run of layers not proven is filled on its own, and the proven layers
                 // between them aren't filled at all: a point's density is the same whatever part
@@ -493,17 +497,28 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
                         let run_bottom = low.max(base + j * g)
                         let run_top = (low + height).min(base + (end + 1) * g)
                         let rv = try volume(tile, run_top - run_bottom, tile, tv.min_x, run_bottom, tv.min_z, 1, 1, 1)
-                        part.truncate(0)
-                        while part.len() < usize.wrap(rv.size()) {
-                            part.push(0.0f32)
+                        let rn = usize.wrap(rv.size())
+                        if part.len() < rn {
+                            part.reserve(rn - part.len())
+                            unsafe {
+                                part.set_len(rn)
+                            }
+                        } else {
+                            part.truncate(rn)
                         }
                         try fill_part(functions.program, mut ctx, fd, mut part, rv, v)
-                        for lz in 0..tile {
-                            for lx in 0..tile {
-                                let from = usize.wrap(rv.index(lx, 0, lz))
-                                let to = usize.wrap(tv.index(lx, run_bottom - tv.min_y, lz))
-                                for k in 0..usize.wrap(rv.size_y) {
-                                    density[to + k] = part[from + k]
+                        let r_ny = usize.wrap(rv.size_y)
+                        let y_off_tv = run_bottom - tv.min_y
+                        unsafe {
+                            let pp = part.as_ptr()
+                            let dp = density.as_mut_ptr()
+                            for lz in 0..tile {
+                                for lx in 0..tile {
+                                    let from = usize.wrap(rv.index(lx, 0, lz))
+                                    let to = usize.wrap(tv.index(lx, y_off_tv, lz))
+                                    for k in 0..r_ny {
+                                        dp.add(to + k).write(pp.add(from + k).read())
+                                    }
                                 }
                             }
                         }
@@ -513,14 +528,137 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
             }
             // What each height of the tile's columns is, from the bottom, and the highest that
             // isn't proven air: a proven layer is read as proven wherever it is (D310).
+            let lava_below_t = (-54).min(s.sea_level)
+            let lava_guard_t = if s.fluid_lava { lava_below_t.max(s.sea_level) } else { lava_below_t }
             for j in 0..layers {
                 let at = usize.wrap(tile_index * layers + j)
                 let kind = cells.kinds[at]
                 let bottom = low.max(base + j * g)
                 let top = (low + height).min(base + (j + 1) * g)
                 if kind == UNKNOWN_CELL {
-                    for by in bottom..top {
-                        rows[usize.wrap(by - low)] = FILLED_Y
+                    // Inspect the filled 4x(top-bottom)x4 density slice once for all 16 columns:
+                    // upgrades all-solid layers to `SOLID_Y`, and solves uniform/dry-cave/lava
+                    // aquifer layers once via `box_uniform_or_max` so `fill_column` never calls
+                    // `Aquifer.substance` on any of their 128 blocks.
+                    var non_solid = 0
+                    var solid_cnt = 0
+                    unsafe {
+                        let dp = density.as_ptr()
+                        let ly0 = bottom - tv.min_y
+                        let ly1 = top - tv.min_y
+                        for lz in 0..tile {
+                            for lx in 0..tile {
+                                let col_b = usize.wrap(tv.index(lx, 0, lz))
+                                for ly in ly0..ly1 {
+                                    let dv = dp.add(col_b + usize.wrap(ly)).read()
+                                    if dv > 0.0f32 {
+                                        solid_cnt += 1
+                                    } else {
+                                        non_solid += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let all_non_solid = solid_cnt == 0
+                    if non_solid == 0 {
+                        for by in bottom..top {
+                            rows[usize.wrap(by - low)] = SOLID_Y
+                        }
+                    } else if not aquifer.enabled or bottom > aquifer.skip_above {
+                        for by in bottom..top {
+                            let ri = usize.wrap(by - low)
+                            let fl = s.global(by).at(by)
+                            if all_non_solid {
+                                if fl == AIR_STATE {
+                                    rows[ri] = SKY_AIR_Y
+                                } else {
+                                    rows[ri] = UNIFORM_FLUID_Y
+                                    row_fluids[ri] = fl
+                                }
+                            } else {
+                                rows[ri] = FILLED_UNIFORM_Y
+                                row_fluids[ri] = fl
+                            }
+                        }
+                    } else if top - 1 < lava_guard_t {
+                        for by in bottom..top {
+                            let ri = usize.wrap(by - low)
+                            if all_non_solid {
+                                if s.lava == AIR_STATE {
+                                    rows[ri] = SKY_AIR_Y
+                                } else {
+                                    rows[ri] = UNIFORM_FLUID_Y
+                                    row_fluids[ri] = s.lava
+                                }
+                            } else {
+                                rows[ri] = FILLED_UNIFORM_Y
+                                row_fluids[ri] = s.lava
+                            }
+                        }
+                    } else if aquifer.pure_samplers and non_solid >= 6 {
+                        let (bk, blv, bfl) = try aquifer.box_uniform_or_max(functions.program, mut ctx, s, tv.min_x, bottom, tv.min_z, tv.min_x + tile - 1, top - 1, tv.min_z + tile - 1)
+                        if bk == 2u8 {
+                            for by in bottom..top {
+                                let ri = usize.wrap(by - low)
+                                if by < lava_guard_t {
+                                    if all_non_solid {
+                                        rows[ri] = if s.lava == AIR_STATE { SKY_AIR_Y } else { UNIFORM_FLUID_Y }
+                                    } else {
+                                        rows[ri] = FILLED_UNIFORM_Y
+                                    }
+                                    row_fluids[ri] = s.lava
+                                } else if by > aquifer.skip_above {
+                                    let fl = s.global(by).at(by)
+                                    if all_non_solid {
+                                        rows[ri] = if fl == AIR_STATE { SKY_AIR_Y } else { UNIFORM_FLUID_Y }
+                                    } else {
+                                        rows[ri] = FILLED_UNIFORM_Y
+                                    }
+                                    row_fluids[ri] = fl
+                                } else {
+                                    let fl = if by < blv { bfl } else { AIR_STATE }
+                                    if s.is_water(fl) and by - 1 < lava_guard_t {
+                                        rows[ri] = FILLED_Y
+                                    } else if all_non_solid {
+                                        if fl == AIR_STATE {
+                                            rows[ri] = SKY_AIR_Y
+                                        } else {
+                                            rows[ri] = UNIFORM_FLUID_Y
+                                            row_fluids[ri] = fl
+                                        }
+                                    } else {
+                                        rows[ri] = FILLED_UNIFORM_Y
+                                        row_fluids[ri] = fl
+                                    }
+                                }
+                            }
+                        } else if bk == 1u8 {
+                            for by in bottom..top {
+                                let ri = usize.wrap(by - low)
+                                if by < lava_guard_t {
+                                    rows[ri] = if all_non_solid { if s.lava == AIR_STATE { SKY_AIR_Y } else { UNIFORM_FLUID_Y } } else { FILLED_UNIFORM_Y }
+                                    row_fluids[ri] = s.lava
+                                } else if by > aquifer.skip_above {
+                                    let fl = s.global(by).at(by)
+                                    rows[ri] = if all_non_solid { if fl == AIR_STATE { SKY_AIR_Y } else { UNIFORM_FLUID_Y } } else { FILLED_UNIFORM_Y }
+                                    row_fluids[ri] = fl
+                                } else if by >= blv + 5 {
+                                    rows[ri] = if all_non_solid { SKY_AIR_Y } else { FILLED_UNIFORM_Y }
+                                    row_fluids[ri] = AIR_STATE
+                                } else {
+                                    rows[ri] = FILLED_Y
+                                }
+                            }
+                        } else {
+                            for by in bottom..top {
+                                rows[usize.wrap(by - low)] = FILLED_Y
+                            }
+                        }
+                    } else {
+                        for by in bottom..top {
+                            rows[usize.wrap(by - low)] = FILLED_Y
+                        }
                     }
                 } else if kind == SOLID_CELL {
                     for by in bottom..top {
@@ -558,13 +696,13 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
                     for y in 0..highest + 1 {
                         let yu = usize.wrap(y)
                         let rk = rp.add(yu).read()
-                        if rk == FILLED_Y or rk == SKY_FLUID_Y {
+                        if rk == FILLED_Y or rk == FILLED_UNIFORM_Y or rk == SKY_FLUID_Y {
                             next_y = y
                             clears = 0u8
                             stp.add(yu).write(y - 1)
                             scp.add(yu).write(0u8)
                         } else {
-                            if rk == SKY_AIR_Y or rk == UNIFORM_FLUID_Y {
+                            if rk == SOLID_Y or rk == SKY_AIR_Y or rk == UNIFORM_FLUID_Y {
                                 clears = 1u8
                             }
                             stp.add(yu).write(next_y)
@@ -668,6 +806,7 @@ const SOLID_Y: u8 = 1
 const SKY_FLUID_Y: u8 = 2
 const SKY_AIR_Y: u8 = 3
 const UNIFORM_FLUID_Y: u8 = 4
+const FILLED_UNIFORM_Y: u8 = 5
 
 // How far from 0 a bound must be for a layer to be proven.
 const PROOF_MARGIN: f64 = 0.0001
@@ -754,6 +893,32 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 while y >= 0 {
                     let yu = usize.wrap(y)
                     let row = rows_ptr.add(yu).read()
+                    if row == FILLED_UNIFORM_Y {
+                        if aquifer.enabled {
+                            aquifer.schedule = false
+                        }
+                        var si = (usize.wrap(base_off + y) << 8) | xz_off
+                        var di = usize.wrap(dens_base + y)
+                        var yi = yu
+                        loop {
+                            let d0 = dens_ptr.add(di).read()
+                            let st = if d0 > 0.0f32 { def_block } else { rf_ptr.add(yi).read() }
+                            if st != AIR_STATE {
+                                states_ptr.add(si).write(u16.wrap(st))
+                            }
+                            y -= 1
+                            if y < 0 {
+                                break
+                            }
+                            yi = yi.wrapping_sub(1usize)
+                            if rows_ptr.add(yi).read() != FILLED_UNIFORM_Y {
+                                break
+                            }
+                            di = di.wrapping_sub(1usize)
+                            si = si.wrapping_sub(256usize)
+                        }
+                        continue
+                    }
                     if row == FILLED_Y {
                         let d0 = dens_ptr.add(usize.wrap(dens_base + y)).read()
                         if d0 > 0.0f32 {
@@ -787,10 +952,33 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                             state = s.global(by).at(by)
                         } else if aquifer.enabled and wx == aquifer.safe_x and wz == aquifer.safe_z and by <= aquifer.safe_y_hi and by >= aquifer.safe_y_lo {
                             aquifer.schedule = false
-                            if by < aquifer.safe_level and aquifer.safe_fluid != AIR_STATE {
-                                states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(aquifer.safe_fluid))
+                            let s_lvl = aquifer.safe_level
+                            let s_fl = aquifer.safe_fluid
+                            let s_fl16 = u16.wrap(s_fl)
+                            let s_lo_y = (aquifer.safe_y_lo - low).max(0)
+                            var si = (usize.wrap(base_off + y) << 8) | xz_off
+                            var di = usize.wrap(dens_base + y)
+                            var yi = yu
+                            if by < s_lvl and s_fl != AIR_STATE {
+                                states_ptr.add(si).write(s_fl16)
                             }
                             y -= 1
+                            while y >= s_lo_y {
+                                yi = yi.wrapping_sub(1usize)
+                                if rows_ptr.add(yi).read() != FILLED_Y {
+                                    break
+                                }
+                                di = di.wrapping_sub(1usize)
+                                si = si.wrapping_sub(256usize)
+                                if dens_ptr.add(di).read() > 0.0f32 {
+                                    if not def_air {
+                                        states_ptr.add(si).write(def_u16)
+                                    }
+                                } else if low + y < s_lvl and s_fl != AIR_STATE {
+                                    states_ptr.add(si).write(s_fl16)
+                                }
+                                y -= 1
+                            }
                             continue
                         } else {
                             state = try aquifer.substance(p, mut ctx, s, wx, by, wz, d)
@@ -855,6 +1043,29 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
             }
             let yu = usize.wrap(y)
             let row = rows_ptr.add(yu).read()
+            if row == FILLED_UNIFORM_Y {
+                let by = low + y
+                let d0 = dens_ptr.add(usize.wrap(column_at + by)).read()
+                if aquifer.enabled {
+                    aquifer.schedule = false
+                }
+                let state = if d0 > 0.0f32 { def_block } else { rf_ptr.add(yu).read() }
+                if state != AIR_STATE {
+                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                    let entry = ep.add(usize(state)).read()
+                    if need_of and (entry & m_of) != 0 {
+                        out.ocean_floor[column] = by + 1
+                        need_of = false
+                    }
+                    if need_ws and (entry & m_ws) != 0 {
+                        out.world_surface[column] = by + 1
+                        out.col_max_y[column] = y
+                        need_ws = false
+                    }
+                }
+                y -= 1
+                continue
+            }
             if row == FILLED_Y {
                 let by = low + y
                 let d = f64(dens_ptr.add(usize.wrap(column_at + by)).read())
@@ -1119,6 +1330,7 @@ pub struct Aquifer {
     near_ya: i32
     near_za: i32
     near_index: [usize; 12]
+    near_raw: [u64; 12]
     near_x: [i32; 12]
     near_y: [i32; 16]
     near_z: [i32; 12]
@@ -1147,6 +1359,51 @@ pub struct Aquifer {
 }
 
 impl Aquifer {
+    /// Zero-allocation inert aquifer placeholder for standalone `build_surface` without carvers.
+    pub fn empty() -> Aquifer {
+        var r = AnyRandom.of(true, 0)
+        return Aquifer {
+            enabled: false,
+            samplers: AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 },
+            random: r.fork_positional(),
+            cell_status: [],
+            locations: [],
+            schedule: false,
+            skip_above: 0,
+            min_gx: 0,
+            min_gy: 0,
+            min_gz: 0,
+            size_x: 0,
+            size_y: 0,
+            size_z: 0,
+            surfaces: SurfaceLevels.new(),
+            near_xa: i32.MIN,
+            near_ya: i32.MIN,
+            near_za: i32.MIN,
+            near_index: [0; 12],
+            near_raw: [0u64; 12],
+            near_x: [0; 12],
+            near_y: [0; 16],
+            near_z: [0; 12],
+            near_min_y: i32.MAX,
+            xz_x: i32.MIN,
+            xz_ya: i32.MIN,
+            xz_z: i32.MIN,
+            near_xz2: [0; 16],
+            safe_x: i32.MIN,
+            safe_z: i32.MIN,
+            safe_y_lo: 1,
+            safe_y_hi: 0,
+            safe_level: i32.MIN,
+            safe_fluid: AIR_STATE,
+            pure_samplers: false,
+            band_state: [],
+            band_hits: [],
+            band_level: [],
+            band_fluid: [],
+        }
+    }
+
     /// `Aquifer.createDisabled`: the global fluid picker's fluid wherever the density isn't solid.
     fn disabled(s: Shape, levels: own SurfaceLevels) -> Aquifer {
         return Aquifer {
@@ -1168,6 +1425,7 @@ impl Aquifer {
             near_ya: i32.MIN,
             near_za: i32.MIN,
             near_index: [0; 12],
+            near_raw: [0u64; 12],
             near_x: [0; 12],
             near_y: [0; 16],
             near_z: [0; 12],
@@ -1224,10 +1482,12 @@ impl Aquifer {
         let cells = usize.wrap(total)
         a.cell_status = take_u64_buf(a.surfaces.aq_status.take(), cells, 0u64)
         a.locations = take_i64_buf(a.surfaces.aq_locations.take(), cells, NO_LOCATION)
-        a.band_state = take_u8_buf(a.surfaces.aq_band_state.take(), cells, 0u8)
-        a.band_hits = take_u8_buf(a.surfaces.aq_band_hits.take(), cells, 0u8)
-        a.band_level = take_i32_buf(a.surfaces.aq_band_level.take(), cells, 0)
-        a.band_fluid = take_u32_buf(a.surfaces.aq_band_fluid.take(), cells, 0u32)
+        if a.pure_samplers {
+            a.band_state = take_u8_buf(a.surfaces.aq_band_state.take(), cells, 0u8)
+            a.band_hits = take_u8_buf(a.surfaces.aq_band_hits.take(), cells, 0u8)
+            a.band_level = take_i32_buf(a.surfaces.aq_band_level.take(), cells, 0)
+            a.band_fluid = take_u32_buf(a.surfaces.aq_band_fluid.take(), cells, 0u32)
+        }
         let min_x = a.min_gx << 4
         let min_z = a.min_gz << 4
         let max_surface = try a.max_surface_level(functions.program, mut ctx, min_x, min_z, (max_gx << 4) + 9, (max_gz << 4) + 9)
@@ -1276,7 +1536,11 @@ impl Aquifer {
         } else {
             self.surfaces.forget()
         }
-        var buffer = try zeros(v.size())
+        let vsz = v.size()
+        if vsz < 0 {
+            fail Thrown { exception: "NegativeArraySizeException", message: "{vsz}" }
+        }
+        var buffer = ctx.take_f32(usize.wrap(vsz))
         try fill(p, mut ctx, self.samplers.surface, mut buffer, v)
         for z in 0..v.size_z {
             for x in 0..v.size_x {
@@ -1285,6 +1549,7 @@ impl Aquifer {
                 max_y = max_y.max(level)
             }
         }
+        ctx.put_f32(buffer)
         return max_y
     }
 
@@ -1373,7 +1638,7 @@ impl Aquifer {
         }
         let za = (z + -5) >> 4
         let y_band_lo = (ya * 12 - 1).max(lava_guard)
-        if self.band_in_bounds(xa, ya, za) {
+        if self.pure_samplers and self.band_in_bounds(xa, ya, za) {
             let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
             let bs = unsafe { self.band_state.as_ptr().add(bidx).read() }
             if bs == 2u8 {
@@ -1464,13 +1729,20 @@ impl Aquifer {
         var ka: [i32; 4] = [0; 4]
         var kb: [i32; 4] = [0; 4]
         var kc: [i32; 4] = [0; 4]
+        var d_all: [i32; 12] = [0; 12]
         for j in 0..4usize {
             let dya = self.near_y[j] - y
             let dyb = self.near_y[j + 4] - y
             let dyc = self.near_y[j + 8] - y
-            ka[j] = ((self.near_xz2[j] + dya * dya) << 4) | (15 - i32.wrap(j))
-            kb[j] = ((self.near_xz2[j + 4] + dyb * dyb) << 4) | (11 - i32.wrap(j))
-            kc[j] = ((self.near_xz2[j + 8] + dyc * dyc) << 4) | (7 - i32.wrap(j))
+            let da = self.near_xz2[j] + dya * dya
+            let db = self.near_xz2[j + 4] + dyb * dyb
+            let dc = self.near_xz2[j + 8] + dyc * dyc
+            d_all[j] = da
+            d_all[j + 4] = db
+            d_all[j + 8] = dc
+            ka[j] = (da << 4) | (15 - i32.wrap(j))
+            kb[j] = (db << 4) | (11 - i32.wrap(j))
+            kc[j] = (dc << 4) | (7 - i32.wrap(j))
         }
         var b4: [i32; 4] = [0; 4]
         var s4: [i32; 4] = [0; 4]
@@ -1489,10 +1761,11 @@ impl Aquifer {
         let d1 = k1 >> 4
         let d2 = k2 >> 4
         let i1 = usize.wrap((15 - (k1 & 15)).min(11))
-        let c1 = self.near_index[i1]
-        var raw1 = unsafe { self.cell_status.as_ptr().add(c1).read() }
+        var raw1 = unsafe { self.near_raw.as_ptr().add(i1).read() }
         if raw1 == 0u64 {
+            let c1 = self.near_index[i1]
             raw1 = try self.learn(p, mut ctx, s, c1)
+            unsafe { self.near_raw.as_mut_ptr().add(i1).write(raw1) }
         }
         let st1 = unpack_status(raw1)
         let fluid = if y < st1.level { st1.state } else { AIR_STATE }
@@ -1503,21 +1776,23 @@ impl Aquifer {
             if s_safe > 0 {
                 let y_i1 = self.near_y[i1]
                 if y_i1 > self.near_min_y {
-                    for k in 0..12usize {
-                        let nyk = self.near_y[k]
-                        if nyk < y_i1 {
-                            let dyk = nyk - y
-                            let dk = self.near_xz2[k] + dyk * dyk
-                            let gap = dk - d1 - 45
-                            if gap <= 0 {
-                                s_safe = 0
-                                break
-                            }
-                            let step = gap / (2 * (y_i1 - nyk))
-                            if step < s_safe {
-                                s_safe = step
-                                if s_safe == 0 {
+                    let base_d1 = d1 + 45
+                    unsafe {
+                        let ny_p = self.near_y.as_ptr()
+                        let da_p = d_all.as_ptr()
+                        let rp = RECIP_2DY.as_ptr()
+                        for k in 0..12usize {
+                            let nyk = ny_p.add(k).read()
+                            if nyk < y_i1 {
+                                let dy = y_i1 - nyk
+                                let gap = da_p.add(k).read() - base_d1
+                                let d2_step = dy << 1
+                                if gap < d2_step {
+                                    s_safe = 0
                                     break
+                                }
+                                if gap < s_safe * d2_step {
+                                    s_safe = (gap * rp.add(usize.wrap(dy)).read()) >> 16
                                 }
                             }
                         }
@@ -1536,23 +1811,117 @@ impl Aquifer {
             return fluid
         }
         let i2 = usize.wrap((15 - (k2 & 15)).min(11))
-        let c2 = self.near_index[i2]
         if diff12 >= 25 {
-            // `diff12 < 45` guarantees `similarity(d1, d2) >= FLOWING` (-0.76) without any `vdivsd`.
-            var raw2 = unsafe { self.cell_status.as_ptr().add(c2).read() }
-            if raw2 == 0u64 {
-                raw2 = try self.learn(p, mut ctx, s, c2)
+            // When `fluid == AIR_STATE` (`y >= st1.level`), `schedule` is never observed by
+            // `fill_column` or `carve_chunk`, so `c2`/`raw2` need not be learned and exact
+            // 1-cell linear dominance holds down to `y_band_lo.max(st1.level)` with gap 25.
+            if fluid == AIR_STATE {
+                var s_safe = y - y_band_lo.max(st1.level)
+                if s_safe > 0 {
+                    let y_i1 = self.near_y[i1]
+                    if y_i1 > self.near_min_y {
+                        let base_d1 = d1 + 25
+                        unsafe {
+                            let ny_p = self.near_y.as_ptr()
+                            let da_p = d_all.as_ptr()
+                            let rp = RECIP_2DY.as_ptr()
+                            for k in 0..12usize {
+                                let nyk = ny_p.add(k).read()
+                                if nyk < y_i1 {
+                                    let dy = y_i1 - nyk
+                                    let gap = da_p.add(k).read() - base_d1
+                                    let d2_step = dy << 1
+                                    if gap < d2_step {
+                                        s_safe = 0
+                                        break
+                                    }
+                                    if gap < s_safe * d2_step {
+                                        s_safe = (gap * rp.add(usize.wrap(dy)).read()) >> 16
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if s_safe > 0 {
+                        self.safe_x = x
+                        self.safe_z = z
+                        self.safe_y_lo = y - s_safe
+                        self.safe_y_hi = y
+                        self.safe_level = i32.MIN
+                        self.safe_fluid = AIR_STATE
+                    }
+                }
+                self.schedule = false
+                return AIR_STATE
             }
-            self.schedule = raw1 != raw2
+            // `diff12 < 45` guarantees `similarity(d1, d2) >= FLOWING` (-0.76) without any `vdivsd`.
+            var raw2 = unsafe { self.near_raw.as_ptr().add(i2).read() }
+            if raw2 == 0u64 {
+                let c2 = self.near_index[i2]
+                raw2 = try self.learn(p, mut ctx, s, c2)
+                unsafe { self.near_raw.as_mut_ptr().add(i2).write(raw2) }
+            }
+            if raw1 == raw2 {
+                // Exact two-cell `{i1, i2}` vertical dominance: as long as every other cell `k`
+                // stays `>= 45` further than both `i1` and `i2`, `{i1, i2}` remain the top-2 cells
+                // with `raw1 == raw2` and `diff23 >= 45` -> guaranteed `fluid` with `schedule = false`.
+                let y_floor = if s.is_water(st1.state) { y_band_lo.max(lava_guard + 1) } else { y_band_lo }
+                var s_safe = y - y_floor
+                if s_safe > 0 {
+                    let y_hi12 = self.near_y[i1].max(self.near_y[i2])
+                    let base_d2 = d2 + 45
+                    let skip_mask = (1u32 << u32.wrap(i1)) | (1u32 << u32.wrap(i2))
+                    unsafe {
+                        let ny_p = self.near_y.as_ptr()
+                        let da_p = d_all.as_ptr()
+                        let rp = RECIP_2DY.as_ptr()
+                        for k in 0..12usize {
+                            if ((skip_mask >> u32.wrap(k)) & 1u32) != 0u32 {
+                                continue
+                            }
+                            let gap = da_p.add(k).read() - base_d2
+                            if gap < 0 {
+                                s_safe = 0
+                                break
+                            }
+                            let nyk = ny_p.add(k).read()
+                            if nyk < y_hi12 {
+                                let dy = y_hi12 - nyk
+                                let d2_step = dy << 1
+                                if gap < d2_step {
+                                    s_safe = 0
+                                    break
+                                }
+                                if gap < s_safe * d2_step {
+                                    s_safe = (gap * rp.add(usize.wrap(dy)).read()) >> 16
+                                }
+                            }
+                        }
+                    }
+                    if s_safe > 0 {
+                        self.safe_x = x
+                        self.safe_z = z
+                        self.safe_y_lo = y - s_safe
+                        self.safe_y_hi = y
+                        self.safe_level = st1.level
+                        self.safe_fluid = st1.state
+                    }
+                }
+                self.schedule = false
+                return fluid
+            }
+            self.schedule = true
             return fluid
         }
         if s.is_water(fluid) and s.is_lava(s.global(y - 1).at(y - 1)) {
             self.schedule = true
             return fluid
         }
-        var raw2 = unsafe { self.cell_status.as_ptr().add(c2).read() }
+        var raw2 = unsafe { self.near_raw.as_ptr().add(i2).read() }
         if raw2 == 0u64 {
+            let c2 = self.near_index[i2]
             raw2 = try self.learn(p, mut ctx, s, c2)
+            unsafe { self.near_raw.as_mut_ptr().add(i2).write(raw2) }
         }
         var m3: [i32; 4] = [0; 4]
         for j in 0..4usize {
@@ -1564,24 +1933,112 @@ impl Aquifer {
         let k3 = m3[0].min(m3[1]).min(m3[2].min(m3[3]))
         let d3 = k3 >> 4
         let diff23 = d3 - d2
+        let st2 = unpack_status(raw2)
+        if fluid == AIR_STATE and diff23 >= 25 and y >= st1.level + 5 and y >= st2.level + 5 {
+            // Both top-2 cells are dry (`>= level + 5` => `pressure(st1, st2) == 0.0` without
+            // sampling barrier noise) and `diff23 >= 25` (`diff13 >= 25` => no `c3`/`c4` barrier).
+            let y_floor = y_band_lo.max(st1.level + 5).max(st2.level + 5)
+            var s_safe = y - y_floor
+            if s_safe > 0 {
+                let y_i1 = self.near_y[i1]
+                let y_i2 = self.near_y[i2]
+                let y_hi12 = y_i1.max(y_i2)
+                if y_hi12 > self.near_min_y {
+                    let base_d1 = d1 + 25
+                    let base_d2 = d2 + 25
+                    unsafe {
+                        let ny_p = self.near_y.as_ptr()
+                        let da_p = d_all.as_ptr()
+                        let rp = RECIP_2DY.as_ptr()
+                        for k in 0..12usize {
+                            let nyk = ny_p.add(k).read()
+                            if nyk >= y_hi12 or k == i1 or k == i2 {
+                                continue
+                            }
+                            let dk = da_p.add(k).read()
+                            if nyk < y_i1 {
+                                let dy = y_i1 - nyk
+                                let gap1 = dk - base_d1
+                                let d2_step = dy << 1
+                                if gap1 < d2_step {
+                                    s_safe = 0
+                                    break
+                                }
+                                if gap1 < s_safe * d2_step {
+                                    s_safe = (gap1 * rp.add(usize.wrap(dy)).read()) >> 16
+                                }
+                            }
+                            if nyk < y_i2 {
+                                let dy = y_i2 - nyk
+                                let gap2 = dk - base_d2
+                                let d2_step = dy << 1
+                                if gap2 < d2_step {
+                                    s_safe = 0
+                                    break
+                                }
+                                if gap2 < s_safe * d2_step {
+                                    s_safe = (gap2 * rp.add(usize.wrap(dy)).read()) >> 16
+                                }
+                            }
+                        }
+                    }
+                }
+                if s_safe > 0 {
+                    self.safe_x = x
+                    self.safe_z = z
+                    self.safe_y_lo = y - s_safe
+                    self.safe_y_hi = y
+                    self.safe_level = i32.MIN
+                    self.safe_fluid = AIR_STATE
+                }
+            }
+            self.schedule = false
+            return AIR_STATE
+        }
         if raw1 == raw2 and diff23 >= 45 {
+            let y_floor = if s.is_water(st1.state) { y_band_lo.max(lava_guard + 1) } else { y_band_lo }
+            var s_safe = y - y_floor
+            if s_safe > 0 {
+                let y_hi12 = self.near_y[i1].max(self.near_y[i2])
+                if y_hi12 > self.near_min_y {
+                    let base_d2 = d2 + 45
+                    let skip_mask = (1u32 << u32.wrap(i1)) | (1u32 << u32.wrap(i2))
+                    unsafe {
+                        let ny_p = self.near_y.as_ptr()
+                        let da_p = d_all.as_ptr()
+                        let rp = RECIP_2DY.as_ptr()
+                        for k in 0..12usize {
+                            let nyk = ny_p.add(k).read()
+                            if nyk >= y_hi12 or ((skip_mask >> u32.wrap(k)) & 1u32) != 0u32 {
+                                continue
+                            }
+                            let dy = y_hi12 - nyk
+                            let gap = da_p.add(k).read() - base_d2
+                            let d2_step = dy << 1
+                            if gap < d2_step {
+                                s_safe = 0
+                                break
+                            }
+                            if gap < s_safe * d2_step {
+                                s_safe = (gap * rp.add(usize.wrap(dy)).read()) >> 16
+                            }
+                        }
+                    }
+                }
+                if s_safe > 0 {
+                    self.safe_x = x
+                    self.safe_z = z
+                    self.safe_y_lo = y - s_safe
+                    self.safe_y_hi = y
+                    self.safe_level = st1.level
+                    self.safe_fluid = st1.state
+                }
+            }
             self.schedule = false
             return fluid
         }
         let sim12 = SIM_LUT[usize.wrap(diff12)]
-        var m4: [i32; 4] = [0; 4]
-        for j in 0..4usize {
-            let a = if ka[j] > k3 { ka[j] } else { i32.MAX }
-            let b = if kb[j] > k3 { kb[j] } else { i32.MAX }
-            let c = if kc[j] > k3 { kc[j] } else { i32.MAX }
-            m4[j] = a.min(b).min(c)
-        }
-        let k4 = m4[0].min(m4[1]).min(m4[2].min(m4[3]))
-        let d4 = k4 >> 4
-        let c3 = self.near_index[usize.wrap((15 - (k3 & 15)).min(11))]
-        let c4 = self.near_index[usize.wrap((15 - (k4 & 15)).min(11))]
         var barrier = f64.NAN
-        let st2 = unpack_status(raw2)
         if raw1 != raw2 {
             let b12 = sim12 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st2)
             if density + b12 > 0.0 {
@@ -1589,9 +2046,12 @@ impl Aquifer {
                 return SOLID
             }
         }
-        var raw3 = unsafe { self.cell_status.as_ptr().add(c3).read() }
+        let i3 = usize.wrap((15 - (k3 & 15)).min(11))
+        var raw3 = unsafe { self.near_raw.as_ptr().add(i3).read() }
         if raw3 == 0u64 {
+            let c3 = self.near_index[i3]
             raw3 = try self.learn(p, mut ctx, s, c3)
+            unsafe { self.near_raw.as_mut_ptr().add(i3).write(raw3) }
         }
         let st3 = unpack_status(raw3)
         let diff13 = d3 - d1
@@ -1609,17 +2069,33 @@ impl Aquifer {
                 return SOLID
             }
         }
+        if fluid == AIR_STATE {
+            self.schedule = false
+            return AIR_STATE
+        }
         let flow12 = raw1 != raw2
         let flow23 = diff23 < 45 and raw2 != raw3
         let flow13 = diff13 < 45 and raw1 != raw3
         if not flow12 and not flow23 and not flow13 {
             var schedule = false
-            if diff13 < 45 and d4 - d1 < 45 {
-                var raw4 = unsafe { self.cell_status.as_ptr().add(c4).read() }
-                if raw4 == 0u64 {
-                    raw4 = try self.learn(p, mut ctx, s, c4)
+            if diff13 < 45 {
+                var m4: [i32; 4] = [0; 4]
+                for j in 0..4usize {
+                    let a = if ka[j] > k3 { ka[j] } else { i32.MAX }
+                    let b = if kb[j] > k3 { kb[j] } else { i32.MAX }
+                    let c = if kc[j] > k3 { kc[j] } else { i32.MAX }
+                    m4[j] = a.min(b).min(c)
                 }
-                schedule = raw1 != raw4
+                let k4 = m4[0].min(m4[1]).min(m4[2].min(m4[3]))
+                let d4 = k4 >> 4
+                if d4 - d1 < 45 {
+                    let c4 = self.near_index[usize.wrap((15 - (k4 & 15)).min(11))]
+                    var raw4 = unsafe { self.cell_status.as_ptr().add(c4).read() }
+                    if raw4 == 0u64 {
+                        raw4 = try self.learn(p, mut ctx, s, c4)
+                    }
+                    schedule = raw1 != raw4
+                }
             }
             self.schedule = schedule
         } else {
@@ -1777,9 +2253,10 @@ impl Aquifer {
         return (1u8, max_lvl, AIR_STATE)
     }
 
-    // Returns the shared `FluidStatus` if every block in `[x0..x1] x [y0..y1] x [z0..z1]` is
-    // proven uniform (either via full band uniformity or exact box-Voronoi active-cell pruning).
-    fn box_uniform_status(mut self, p: Program, ctx: mut Context, s: Shape, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> FluidStatus? ! Thrown {
+    // Returns `(2u8, level, fluid)` if every block in `[x0..x1] x [y0..y1] x [z0..z1]` is
+    // proven uniform (via band uniformity or exact box-Voronoi pruning), `(1u8, max_level, AIR_STATE)`
+    // if non-uniform with a valid max fluid level across active cells, or `(0u8, 0, 0)` if out of bounds.
+    fn box_uniform_or_max(mut self, p: Program, ctx: mut Context, s: Shape, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> (u8, i32, u32) ! Thrown {
         let xa0 = (x0 + -5) >> 4
         let xa1 = (x1 + -5) >> 4
         let ya0 = (y0 + 1).floor_div(12)
@@ -1793,7 +2270,7 @@ impl Aquifer {
             for za in za0..za1 + 1 {
                 for xa in xa0..xa1 + 1 {
                     if not self.band_in_bounds(xa, ya, za) {
-                        return none
+                        return (0u8, 0, 0u32)
                     }
                     let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
                     let bs = self.band_state[bidx]
@@ -1828,9 +2305,15 @@ impl Aquifer {
             }
         }
         if band_ok and have {
-            return some(st0)
+            return (2u8, st0.level, st0.state)
         }
-        let (kind, lv, fl) = try self.box_voronoi_pruned(p, mut ctx, s, x0, y0, z0, x1, y1, z1)
+        return try self.box_voronoi_pruned(p, mut ctx, s, x0, y0, z0, x1, y1, z1)
+    }
+
+    // Returns the shared `FluidStatus` if every block in `[x0..x1] x [y0..y1] x [z0..z1]` is
+    // proven uniform (either via full band uniformity or exact box-Voronoi active-cell pruning).
+    fn box_uniform_status(mut self, p: Program, ctx: mut Context, s: Shape, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> FluidStatus? ! Thrown {
+        let (kind, lv, fl) = try self.box_uniform_or_max(p, mut ctx, s, x0, y0, z0, x1, y1, z1)
         if kind == 2u8 {
             return some(FluidStatus { level: lv, state: fl })
         }
@@ -1863,6 +2346,7 @@ impl Aquifer {
                         min_ny = ny
                     }
                     self.near_index[k] = index
+                    self.near_raw[k] = unsafe { self.cell_status.as_ptr().add(index).read() }
                     self.near_x[k] = block_x(location)
                     self.near_y[k] = ny
                     self.near_z[k] = block_z(location)
@@ -1915,6 +2399,10 @@ impl Aquifer {
 
     /// The fluid of a cell not yet known, worked out and kept in `cell_status`.
     fn learn(mut self, p: Program, ctx: mut Context, s: Shape, index: usize) -> u64 ! Thrown {
+        let existing = unsafe { self.cell_status.as_ptr().add(index).read() }
+        if existing != 0u64 {
+            return existing
+        }
         let location = self.locations[index]
         let st = try self.compute_fluid(p, mut ctx, s, block_x(location), block_y(location), block_z(location))
         let packed = (1u64 << 63) | (u64(st.state) << 32) | u64(u32.wrap(st.level))
@@ -2004,6 +2492,17 @@ impl Aquifer {
         return global.state
     }
 }
+
+// Conservative floor reciprocal `65536 / (2 * dy)` for `dy in 0..36` (max near_y span is 32),
+// so `(gap * rp.add(dy).read()) >> 16` computes `<= floor(gap / (2 * dy))` with zero `idiv`
+// and zero bounds checks.
+const RECIP_2DY: [i32; 36] = [
+    0, 32768, 16384, 10922, 8192, 6553, 5461, 4681,
+    4096, 3640, 3276, 2978, 2730, 2520, 2340, 2184,
+    2048, 1927, 1820, 1724, 1638, 1560, 1489, 1424,
+    1365, 1310, 1260, 1213, 1170, 1129, 1092, 1057,
+    1024, 992, 963, 936,
+]
 
 const SIM_LUT: [f64; 25] = [
     1.0 - 0.0 / 25.0, 1.0 - 1.0 / 25.0, 1.0 - 2.0 / 25.0, 1.0 - 3.0 / 25.0, 1.0 - 4.0 / 25.0,

@@ -54,21 +54,21 @@ pub struct Zoom {
     /// Each chunk's biomes as `BiomeSource.chunk` gives them, the chunks from the lower corner
     /// with `x` fastest.
     pub chunks: List<Shared<List<i32>>>
-    /// The fiddles of the quart corners the middle chunk's blocks are zoomed between, three
-    /// each, worked out the first time each is needed; `UNFIDDLED` until then.
+    /// Direct-mapped 64-slot cache of quart corner fiddles (`key` + 3 `f64`s = 2 KiB small-class,
+    /// replacing the 85 KiB dense `[UNFIDDLED; 10584]` large_alloc per mixed chunk).
+    fiddle_key: List<i32> = List<i32>()
     fiddles: List<f64> = List<f64>()
     /// For each quart cell of the middle chunk's, by its lower corner: the biome all eight of
     /// its corners have, which every block in it zooms to whichever corner is nearest,
     /// `MIXED` where they differ, or `UNSEEN`.
     cells: List<i32> = List<i32>()
+    /// Single biome covering all 6x6xN quarts of this chunk + 1-quart border (`-1` if unknown/mixed).
+    uniform_biome: i32 = -1
     /// Which of the nine are full chunks read through an imposter, as `chunks` has them, none
     /// where none is (CAL-1185); and `minecraft:plains`, what an imposter's own sections hold.
     pub imposters: List<bool> = List<bool>()
     pub plains: i32 = -1
 }
-
-// What no fiddle is: each is under 0.45 across.
-const UNFIDDLED: f64 = 9.0
 
 // A cell whose corners' biomes differ, and one not yet looked at.
 const MIXED: i32 = -1
@@ -96,11 +96,18 @@ impl BlockBiomes for Zoom {
         let qy0 = (self.min_y - 2) >> 2
         let ys = ((self.min_y + self.height - 3) >> 2) + 2 - qy0
         if px >= qx0 and px + 1 < qx0 + ACROSS and pz >= qz0 and pz + 1 < qz0 + ACROSS and py >= qy0 and py + 1 < qy0 + ys {
+            if self.uniform_biome >= 0 {
+                return self.uniform_biome
+            }
             if self.cells.is_empty() {
                 self.cells = [UNSEEN; usize.wrap(ACROSS * ACROSS * ys)]
             }
             let at = usize.wrap(((px - qx0) * ACROSS + (pz - qz0)) * ys + (py - qy0))
-            if self.cells[at] == UNSEEN {
+            let cached = unsafe { self.cells.as_ptr().add(at).read() }
+            if cached >= 0 {
+                return cached
+            }
+            if cached == UNSEEN {
                 let first = try self.quart(px, py, pz)
                 var same = true
                 for i in 1..8 {
@@ -110,10 +117,11 @@ impl BlockBiomes for Zoom {
                         break
                     }
                 }
-                self.cells[at] = if same { first } else { MIXED }
-            }
-            if self.cells[at] != MIXED {
-                return self.cells[at]
+                let v = if same { first } else { MIXED }
+                unsafe { self.cells.as_mut_ptr().add(at).write(v) }
+                if same {
+                    return first
+                }
             }
         }
         let (qx, qy, qz) = self.kept_corner(x, y, z)
@@ -146,17 +154,68 @@ impl BlockBiomes for Zoom {
             }
             return out
         }
-        let low = self.min_y >> 2
-        let high = low + (self.height >> 2) - 1
+        let nsec = usize.wrap(self.height >> 4)
+        var last_b = -1
         for qx in self.chunk_x * 4 - 1..self.chunk_x * 4 + 5 {
+            let cx = (qx >> 2) - self.chunk_x + 1
+            let lx = usize.wrap(qx & 3)
             for qz in self.chunk_z * 4 - 1..self.chunk_z * 4 + 5 {
-                for qy in low..high + 1 {
-                    let b = try self.quart(qx, qy, qz)
-                    if not out.contains(b) {
-                        out.push(b)
+                let cz = (qz >> 2) - self.chunk_z + 1
+                let lz = usize.wrap(qz & 3)
+                let c = usize.wrap(cz * 3 + cx)
+                let xz_off = (lx << 4) | lz
+                if nsec * 64usize <= self.chunks[c].value.len() {
+                    unsafe {
+                        let vp = self.chunks[c].value.as_ptr()
+                        for s in 0..nsec {
+                            let base = (s << 6) | xz_off
+                            let b0 = vp.add(base).read()
+                            if b0 != last_b {
+                                last_b = b0
+                                if not out.contains(b0) {
+                                    out.push(b0)
+                                }
+                            }
+                            let b1 = vp.add(base + 4usize).read()
+                            if b1 != last_b {
+                                last_b = b1
+                                if not out.contains(b1) {
+                                    out.push(b1)
+                                }
+                            }
+                            let b2 = vp.add(base + 8usize).read()
+                            if b2 != last_b {
+                                last_b = b2
+                                if not out.contains(b2) {
+                                    out.push(b2)
+                                }
+                            }
+                            let b3 = vp.add(base + 12usize).read()
+                            if b3 != last_b {
+                                last_b = b3
+                                if not out.contains(b3) {
+                                    out.push(b3)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let low = self.min_y >> 2
+                    let high = low + (self.height >> 2) - 1
+                    for qy in low..high + 1 {
+                        let b = try self.quart(qx, qy, qz)
+                        if b != last_b {
+                            last_b = b
+                            if not out.contains(b) {
+                                out.push(b)
+                            }
+                        }
                     }
                 }
             }
+        }
+        if out.len() == 1 {
+            self.uniform_biome = out[0]
         }
         return out
     }
@@ -251,35 +310,56 @@ impl Zoom {
         if px < qx0 or px + 1 >= qx0 + ACROSS or pz < qz0 or pz + 1 >= qz0 + ACROSS or py < qy0 or py + 1 >= qy0 + ys {
             return corner(self.seed, x, y, z)
         }
-        if self.fiddles.is_empty() {
-            self.fiddles = [UNFIDDLED; usize.wrap(ACROSS * ACROSS * ys * 3)]
+        if self.fiddle_key.is_empty() {
+            self.fiddle_key = [-1; 64usize]
+            self.fiddles = [0.0; 192usize]
         }
-        let fx = f64(ax & 3) / 4.0
-        let fy = f64(ay & 3) / 4.0
-        let fz = f64(az & 3) / 4.0
+        let fx = f64(ax & 3) * 0.25
+        let fy = f64(ay & 3) * 0.25
+        let fz = f64(az & 3) * 0.25
         var min_i = 0
         var min = f64.INFINITY
-        for i in 0..8 {
-            let x_even = (i & 4) == 0
-            let y_even = (i & 2) == 0
-            let z_even = (i & 1) == 0
-            let cx = if x_even { px } else { px + 1 }
-            let cy = if y_even { py } else { py + 1 }
-            let cz = if z_even { pz } else { pz + 1 }
-            let dx = if x_even { fx } else { fx - 1.0 }
-            let dy = if y_even { fy } else { fy - 1.0 }
-            let dz = if z_even { fz } else { fz - 1.0 }
-            let at = usize.wrap((((cx - qx0) * ACROSS + (cz - qz0)) * ys + (cy - qy0)) * 3)
-            if self.fiddles[at] == UNFIDDLED {
-                let (ox, oy, oz) = fiddles(self.seed, cx, cy, cz)
-                self.fiddles[at] = ox
-                self.fiddles[at + 1] = oy
-                self.fiddles[at + 2] = oz
-            }
-            let next = square(dx + self.fiddles[at]) + square(dy + self.fiddles[at + 1]) + square(dz + self.fiddles[at + 2])
-            if min > next {
-                min_i = i
-                min = next
+        unsafe {
+            let kp = self.fiddle_key.as_mut_ptr()
+            let fp = self.fiddles.as_mut_ptr()
+            for i in 0..8 {
+                let x_even = (i & 4) == 0
+                let y_even = (i & 2) == 0
+                let z_even = (i & 1) == 0
+                let cx = if x_even { px } else { px + 1 }
+                let cy = if y_even { py } else { py + 1 }
+                let cz = if z_even { pz } else { pz + 1 }
+                let dx = if x_even { fx } else { fx - 1.0 }
+                let dy = if y_even { fy } else { fy - 1.0 }
+                let dz = if z_even { fz } else { fz - 1.0 }
+                let rx = cx - qx0
+                let ry = cy - qy0
+                let rz = cz - qz0
+                let key = (rx << 20) | (rz << 12) | ry
+                let slot = usize.wrap(((rx * 29) ^ (rz * 13) ^ ry) & 63)
+                let at = slot * 3usize
+                var ox = 0.0
+                var oy = 0.0
+                var oz = 0.0
+                if kp.add(slot).read() == key {
+                    ox = fp.add(at).read()
+                    oy = fp.add(at + 1usize).read()
+                    oz = fp.add(at + 2usize).read()
+                } else {
+                    let (nx, ny, nz) = fiddles(self.seed, cx, cy, cz)
+                    ox = nx
+                    oy = ny
+                    oz = nz
+                    kp.add(slot).write(key)
+                    fp.add(at).write(ox)
+                    fp.add(at + 1usize).write(oy)
+                    fp.add(at + 2usize).write(oz)
+                }
+                let next = square(dx + ox) + square(dy + oy) + square(dz + oz)
+                if min > next {
+                    min_i = i
+                    min = next
+                }
             }
         }
         let bx = if (min_i & 4) == 0 { px } else { px + 1 }
@@ -375,38 +455,54 @@ pub fn corner(seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
     let px = ax >> 2
     let py = ay >> 2
     let pz = az >> 2
-    let fx = f64(ax & 3) / 4.0
-    let fy = f64(ay & 3) / 4.0
-    let fz = f64(az & 3) / 4.0
+    let fx = f64(ax & 3) * 0.25
+    let fy = f64(ay & 3) * 0.25
+    let fz = f64(az & 3) * 0.25
+    let rx0 = lcg(seed, i64(px))
+    let rx1 = lcg(seed, i64(px + 1))
+    let py64 = i64(py)
+    let py1_64 = i64(py + 1)
+    let pz64 = i64(pz)
+    let pz1_64 = i64(pz + 1)
+    let px64 = i64(px)
+    let px1_64 = i64(px + 1)
     var min_i = 0
     var min = f64.INFINITY
-    for i in 0..8 {
-        let x_even = (i & 4) == 0
-        let y_even = (i & 2) == 0
-        let z_even = (i & 1) == 0
-        let cx = if x_even { px } else { px + 1 }
-        let cy = if y_even { py } else { py + 1 }
-        let cz = if z_even { pz } else { pz + 1 }
-        let dx = if x_even { fx } else { fx - 1.0 }
-        let dy = if y_even { fy } else { fy - 1.0 }
-        let dz = if z_even { fz } else { fz - 1.0 }
-        let next = fiddled(seed, cx, cy, cz, dx, dy, dz)
-        if min > next {
-            min_i = i
-            min = next
+    for ix in 0..2 {
+        let rx = if ix == 0 { rx0 } else { rx1 }
+        let cx64 = if ix == 0 { px64 } else { px1_64 }
+        let dx = if ix == 0 { fx } else { fx - 1.0 }
+        let rxy0 = lcg(rx, py64)
+        let rxy1 = lcg(rx, py1_64)
+        for iy in 0..2 {
+            let rxy = if iy == 0 { rxy0 } else { rxy1 }
+            let cy64 = if iy == 0 { py64 } else { py1_64 }
+            let dy = if iy == 0 { fy } else { fy - 1.0 }
+            let base_i = (ix << 2) | (iy << 1)
+            for iz in 0..2 {
+                let cz64 = if iz == 0 { pz64 } else { pz1_64 }
+                let dz = if iz == 0 { fz } else { fz - 1.0 }
+                var r = lcg(rxy, cz64)
+                r = lcg(r, cx64)
+                r = lcg(r, cy64)
+                r = lcg(r, cz64)
+                let fdx = fiddle(r)
+                r = lcg(r, seed)
+                let fdy = fiddle(r)
+                r = lcg(r, seed)
+                let fdz = fiddle(r)
+                let next = square(dx + fdx) + square(dy + fdy) + square(dz + fdz)
+                if min > next {
+                    min_i = base_i | iz
+                    min = next
+                }
+            }
         }
     }
     let bx = if (min_i & 4) == 0 { px } else { px + 1 }
     let by = if (min_i & 2) == 0 { py } else { py + 1 }
     let bz = if (min_i & 1) == 0 { pz } else { pz + 1 }
     return (bx, by, bz)
-}
-
-/// `getFiddledDistance`: a corner's squared distance, each axis moved by up to 0.45 by the
-/// corner's random (`CachedChunkBiomeResolver` X + Y + Z order).
-fn fiddled(seed: i64, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64) -> f64 {
-    let (fx, fy, fz) = fiddles(seed, x, y, z)
-    return square(dx + fx) + square(dy + fy) + square(dz + fz)
 }
 
 /// The corner's fiddles, by axis.
@@ -433,7 +529,7 @@ fn lcg(r: i64, c: i64) -> i64 {
 
 /// `getFiddle`.
 fn fiddle(r: i64) -> f64 {
-    let uniform = f64(i32.wrap((r >> 24).floor_mod(1024))) / 1024.0
+    let uniform = f64(i32.wrap((r >> 24) & 1023)) * (1.0 / 1024.0)
     return (uniform - 0.5) * 0.9
 }
 
@@ -455,17 +551,33 @@ pub fn share_chunks(chunks: own List<List<i32>>) -> List<Shared<List<i32>>> {
 // Returns the uniform biome ID if all 4 (when `same_y`) or 8 corners of the quart cell inside a
 // single chunk section share the same biome, else -1.
 fn uniform_in_section(chunk: List<i32>, base: usize, same_y: bool) -> i32 {
-    let b0 = chunk[base]
-    if chunk[base + 1] != b0 or chunk[base + 16] != b0 or chunk[base + 17] != b0 {
-        return -1
-    }
-    if same_y {
+    if base + 21usize >= chunk.len() {
+        let b0 = chunk[base]
+        if chunk[base + 1] != b0 or chunk[base + 16] != b0 or chunk[base + 17] != b0 {
+            return -1
+        }
+        if same_y {
+            return b0
+        }
+        if chunk[base + 4] != b0 or chunk[base + 5] != b0 or chunk[base + 20] != b0 or chunk[base + 21] != b0 {
+            return -1
+        }
         return b0
     }
-    if chunk[base + 4] != b0 or chunk[base + 5] != b0 or chunk[base + 20] != b0 or chunk[base + 21] != b0 {
-        return -1
+    unsafe {
+        let p = chunk.as_ptr().add(base)
+        let b0 = p.read()
+        if p.add(1).read() != b0 or p.add(16).read() != b0 or p.add(17).read() != b0 {
+            return -1
+        }
+        if same_y {
+            return b0
+        }
+        if p.add(4).read() != b0 or p.add(5).read() != b0 or p.add(20).read() != b0 or p.add(21).read() != b0 {
+            return -1
+        }
+        return b0
     }
-    return b0
 }
 
 // ---------------------------------------------------------------------------
@@ -651,14 +763,262 @@ impl CachedChunkBiomes {
 
     /// Upscales all sections of chunk `(cx, cz)` into 16 × 16 × 16 `BiomeContainer`s.
     pub fn upscale_chunk(cx: i32, cz: i32, min_y: i32, height: i32, chunks: List<Shared<List<i32>>>, seed: i64, biome_count: u32) -> List<BiomeContainer> ! Thrown {
-        let resolver = CachedChunkBiomes.from_chunks(cx, cz, min_y, height, chunks, seed)
         let sections = height >> 4
         let min_x = cx << 4
         let min_z = cz << 4
+        let safe_coords = min_x >= i32.MIN + 64 and min_x <= i32.MAX - 64 and min_z >= i32.MIN + 64 and min_z <= i32.MAX - 64 and min_y >= i32.MIN + 64 and min_y + height <= i32.MAX - 64
+        if not safe_coords or sections <= 0 {
+            let resolver = CachedChunkBiomes.from_chunks(cx, cz, min_y, height, chunks, seed)
+            var out = List<BiomeContainer>()
+            out.reserve(usize.wrap(sections.max(0)))
+            for s in 0..sections {
+                out.push(try resolver.fill_section(min_x, min_y + (s << 4), min_z, biome_count))
+            }
+            return out
+        }
+        let min_qx = (cx << 2) - 1
+        let min_qz = (cz << 2) - 1
+        let min_qy = (min_y >> 2) - 1
+        let max_qy = ((min_y + height - 1) >> 2) + 1
+        let y_size = max_qy - min_qy + 1
+        let low_q = min_y >> 2
+        let high_q = ((min_y + height) >> 2) - 1
+        let min_sec = min_y >> 4
+        // Fast stage 1: check chunk-wide biome uniformity directly on the 9 quart chunks (zero allocs, zero fiddles).
+        let first_b = chunks[4].value[0]
+        var chunk_uniform = true
+        for x in 0..6 {
+            let qx = min_qx + x
+            let dx = (qx >> 2) - cx + 1
+            let qx_off = (qx & 3) << 4
+            for z in 0..6 {
+                let qz = min_qz + z
+                let dz = (qz >> 2) - cz + 1
+                let c = usize.wrap(dz * 3 + dx)
+                let xz_off = qx_off | (qz & 3)
+                unsafe {
+                    let cp = chunks[c].value.as_ptr()
+                    for y in 0..y_size {
+                        let qy = min_qy + y
+                        let cy = if qy < low_q { low_q } else { qy.min(high_q) }
+                        let ci = usize.wrap((((cy >> 2) - min_sec) << 6) | xz_off | ((cy & 3) << 2))
+                        if cp.add(ci).read() != first_b {
+                            chunk_uniform = false
+                            break
+                        }
+                    }
+                }
+                if not chunk_uniform {
+                    break
+                }
+            }
+            if not chunk_uniform {
+                break
+            }
+        }
+        if chunk_uniform {
+            var out = List<BiomeContainer>()
+            out.reserve(usize.wrap(sections))
+            let b0 = u32.wrap(first_b)
+            for _ in 0..sections {
+                out.push(BiomeContainer.new(b0, biome_count))
+            }
+            return out
+        }
+        // Stage 2: mixed chunk — populate only the 6x6xY noise_biomes grid (14 KiB); compute fiddles lazily per non-uniform 4x4x4 cell.
+        let total = usize.wrap(36 * y_size)
+        var nb: List<i32> = [0; total]
+        unsafe {
+            let nbp = nb.as_mut_ptr()
+            for x in 0..6 {
+                let qx = min_qx + x
+                let dx = (qx >> 2) - cx + 1
+                let qx_off = (qx & 3) << 4
+                for z in 0..6 {
+                    let qz = min_qz + z
+                    let dz = (qz >> 2) - cz + 1
+                    let c = usize.wrap(dz * 3 + dx)
+                    let xz_off = qx_off | (qz & 3)
+                    let col_base = usize.wrap((x * 6 + z) * y_size)
+                    let cp = chunks[c].value.as_ptr()
+                    for y in 0..y_size {
+                        let qy = min_qy + y
+                        let cy = if qy < low_q { low_q } else { qy.min(high_q) }
+                        let ci = usize.wrap((((cy >> 2) - min_sec) << 6) | xz_off | ((cy & 3) << 2))
+                        nbp.add(col_base + usize.wrap(y)).write(cp.add(ci).read())
+                    }
+                }
+            }
+        }
+        var values = List<u32>()
+        let ys_u = usize.wrap(y_size)
+        let ys6_u = ys_u * 6usize
         var out = List<BiomeContainer>()
         out.reserve(usize.wrap(sections))
         for s in 0..sections {
-            out.push(try resolver.fill_section(min_x, min_y + (s << 4), min_z, biome_count))
+            let min_qy_in_sec = (s << 2) + 1
+            let min_qy_below = min_qy_in_sec - 1
+            let first_i = nb[usize.wrap((6 + 1) * y_size + min_qy_in_sec)]
+            let first = u32.wrap(first_i)
+            // Per-section uniform check over the 6x6x6 quart neighborhood.
+            var sec_uniform = true
+            unsafe {
+                let nbp = nb.as_ptr()
+                for x in 0..6usize {
+                    for z in 0..6usize {
+                        let base = (x * 6usize + z) * ys_u + usize.wrap(min_qy_below)
+                        if nbp.add(base).read() != first_i or nbp.add(base + 1usize).read() != first_i or nbp.add(base + 2usize).read() != first_i or nbp.add(base + 3usize).read() != first_i or nbp.add(base + 4usize).read() != first_i or nbp.add(base + 5usize).read() != first_i {
+                            sec_uniform = false
+                            break
+                        }
+                    }
+                    if not sec_uniform {
+                        break
+                    }
+                }
+            }
+            if sec_uniform {
+                out.push(BiomeContainer.new(first, biome_count))
+                continue
+            }
+            if values.is_empty() {
+                values = [0u32; 4096]
+            }
+            // Stack-allocated 6x6x6 section fiddle cache (5.1 KiB, zero heap/mmap).
+            var sec_fid: [f64; 648] = [0.0; 648]
+            var sec_ok: [u8; 216] = [0u8; 216]
+            unsafe {
+                let nbp = nb.as_ptr()
+                let vp = values.as_mut_ptr()
+                let fp = sec_fid.as_mut_ptr()
+                let okp = sec_ok.as_mut_ptr()
+                for qx in 0..5 {
+                    let x0 = (qx * 4 - 2).max(0)
+                    let x1 = (qx * 4 + 2).min(16) - 1
+                    let qx_base = usize.wrap(qx) * ys6_u
+                    let sx_base = usize.wrap(qx) * 36usize
+                    for qz in 0..5 {
+                        let z0 = (qz * 4 - 2).max(0)
+                        let z1 = (qz * 4 + 2).min(16) - 1
+                        let qxz_base = qx_base + usize.wrap(qz) * ys_u
+                        let sxz_base = sx_base + usize.wrap(qz) * 6usize
+                        for qy in 0..5 {
+                            let y0 = (qy * 4 - 2).max(0)
+                            let y1 = (qy * 4 + 2).min(16) - 1
+                            let py = min_qy_below + qy
+                            let c000 = qxz_base + usize.wrap(py)
+                            let b0 = nbp.add(c000).read()
+                            let b1 = nbp.add(c000 + ys_u).read()
+                            let b2 = nbp.add(c000 + 1usize).read()
+                            let b3 = nbp.add(c000 + ys_u + 1usize).read()
+                            let c100 = c000 + ys6_u
+                            let b4 = nbp.add(c100).read()
+                            let b5 = nbp.add(c100 + ys_u).read()
+                            let b6 = nbp.add(c100 + 1usize).read()
+                            let b7 = nbp.add(c100 + ys_u + 1usize).read()
+                            if b1 == b0 and b2 == b0 and b3 == b0 and b4 == b0 and b5 == b0 and b6 == b0 and b7 == b0 {
+                                let bu = u32.wrap(b0)
+                                var y = y0
+                                while y <= y1 {
+                                    var z = z0
+                                    while z <= z1 {
+                                        let row = usize.wrap(((y << 4) | z) << 4)
+                                        var x = x0
+                                        while x <= x1 {
+                                            vp.add(row | usize.wrap(x)).write(bu)
+                                            x += 1
+                                        }
+                                        z += 1
+                                    }
+                                    y += 1
+                                }
+                            } else {
+                                let s000 = sxz_base + usize.wrap(qy)
+                                let s100 = s000 + 36usize
+                                let sidx: [usize; 8] = [s000, s000 + 6usize, s000 + 1usize, s000 + 7usize, s100, s100 + 6usize, s100 + 1usize, s100 + 7usize]
+                                let cb: [u32; 8] = [u32.wrap(b0), u32.wrap(b1), u32.wrap(b2), u32.wrap(b3), u32.wrap(b4), u32.wrap(b5), u32.wrap(b6), u32.wrap(b7)]
+                                var cfx: [f64; 8] = [0.0; 8]
+                                var cfy: [f64; 8] = [0.0; 8]
+                                var cfz: [f64; 8] = [0.0; 8]
+                                for ci in 0..8usize {
+                                    let idx = sidx[ci]
+                                    let fi = idx * 3usize
+                                    if okp.add(idx).read() == 0u8 {
+                                        let gqx = min_qx + qx + i32.wrap((ci >> 2) & 1usize)
+                                        let gqy = min_qy + py + i32.wrap((ci >> 1) & 1usize)
+                                        let gqz = min_qz + qz + i32.wrap(ci & 1usize)
+                                        let (fx, fy, fz) = fiddles(seed, gqx, gqy, gqz)
+                                        fp.add(fi).write(fx)
+                                        fp.add(fi + 1usize).write(fy)
+                                        fp.add(fi + 2usize).write(fz)
+                                        okp.add(idx).write(1u8)
+                                        cfx[ci] = fx
+                                        cfy[ci] = fy
+                                        cfz[ci] = fz
+                                    } else {
+                                        cfx[ci] = fp.add(fi).read()
+                                        cfy[ci] = fp.add(fi + 1usize).read()
+                                        cfz[ci] = fp.add(fi + 2usize).read()
+                                    }
+                                }
+                                var x = x0
+                                while x <= x1 {
+                                    let fx = f64((x - 2) & 3) * 0.25
+                                    let fx1 = fx - 1.0
+                                    let sx0 = square(fx + cfx[0])
+                                    let sx1 = square(fx + cfx[1])
+                                    let sx2 = square(fx + cfx[2])
+                                    let sx3 = square(fx + cfx[3])
+                                    let sx4 = square(fx1 + cfx[4])
+                                    let sx5 = square(fx1 + cfx[5])
+                                    let sx6 = square(fx1 + cfx[6])
+                                    let sx7 = square(fx1 + cfx[7])
+                                    var z = z0
+                                    while z <= z1 {
+                                        let fz = f64((z - 2) & 3) * 0.25
+                                        let fz1 = fz - 1.0
+                                        let sz0 = square(fz + cfz[0])
+                                        let sz1 = square(fz1 + cfz[1])
+                                        let sz2 = square(fz + cfz[2])
+                                        let sz3 = square(fz1 + cfz[3])
+                                        let sz4 = square(fz + cfz[4])
+                                        let sz5 = square(fz1 + cfz[5])
+                                        let sz6 = square(fz + cfz[6])
+                                        let sz7 = square(fz1 + cfz[7])
+                                        let xz_idx = usize.wrap((z << 4) | x)
+                                        var y = y0
+                                        while y <= y1 {
+                                            let fy = f64((y - 2) & 3) * 0.25
+                                            let fy1 = fy - 1.0
+                                            var min_d = (sx0 + square(fy + cfy[0])) + sz0
+                                            var best = cb[0]
+                                            let d1 = (sx1 + square(fy + cfy[1])) + sz1
+                                            if min_d > d1 { min_d = d1; best = cb[1] }
+                                            let d2 = (sx2 + square(fy1 + cfy[2])) + sz2
+                                            if min_d > d2 { min_d = d2; best = cb[2] }
+                                            let d3 = (sx3 + square(fy1 + cfy[3])) + sz3
+                                            if min_d > d3 { min_d = d3; best = cb[3] }
+                                            let d4 = (sx4 + square(fy + cfy[4])) + sz4
+                                            if min_d > d4 { min_d = d4; best = cb[4] }
+                                            let d5 = (sx5 + square(fy + cfy[5])) + sz5
+                                            if min_d > d5 { min_d = d5; best = cb[5] }
+                                            let d6 = (sx6 + square(fy1 + cfy[6])) + sz6
+                                            if min_d > d6 { min_d = d6; best = cb[6] }
+                                            let d7 = (sx7 + square(fy1 + cfy[7])) + sz7
+                                            if min_d > d7 { best = cb[7] }
+                                            vp.add((usize.wrap(y) << 8) | xz_idx).write(best)
+                                            y += 1
+                                        }
+                                        z += 1
+                                    }
+                                    x += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(BiomeContainer.from_values(first, biome_count, values))
         }
         return out
     }

@@ -628,12 +628,25 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
                 unsafe {
                     let dp = dv.as_ptr()
                     var vi: usize = 0
-                    while vi + 4 <= dlen {
-                        if dp.add(vi).read() > 0.0f32 or dp.add(vi + 1).read() > 0.0f32 or dp.add(vi + 2).read() > 0.0f32 or dp.add(vi + 3).read() > 0.0f32 {
+                    while vi + 64usize <= dlen {
+                        var m: [f32; 8] = [0.0f32; 8]
+                        var off = vi
+                        let end = vi + 64usize
+                        while off < end {
+                            let q = dp.add(off)
+                            for lane in 0..8usize {
+                                let v = q.add(lane).read()
+                                if v > m[lane] {
+                                    m[lane] = v
+                                }
+                            }
+                            off += 8usize
+                        }
+                        if m[0] > 0.0f32 or m[1] > 0.0f32 or m[2] > 0.0f32 or m[3] > 0.0f32 or m[4] > 0.0f32 or m[5] > 0.0f32 or m[6] > 0.0f32 or m[7] > 0.0f32 {
                             any_pos = true
                             break
                         }
-                        vi += 4
+                        vi += 64usize
                     }
                     if not any_pos {
                         while vi < dlen {
@@ -641,7 +654,7 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
                                 any_pos = true
                                 break
                             }
-                            vi += 1
+                            vi += 1usize
                         }
                     }
                 }
@@ -909,6 +922,8 @@ struct Runs {
     made: List<u32>
     biomes: List<i32>
     asked: bool = false
+    asked_min: usize = 1000000usize
+    asked_max: usize = 0usize
     holds: List<bool>
     span_pool: List<List<Span>> = List<List<Span>>()
 }
@@ -927,6 +942,45 @@ impl Runs {
         return Runs { base: base, made: [NONE; n], biomes: [UNKNOWN_BIOME; n], holds: [false; n] }
     }
 
+    /// Lists for the `height` blocks of a column from `base` up, reusing buffers cached on `ctx`.
+    fn take_from(ctx: mut Context, base: i32, height: i32) -> Runs {
+        let n = usize.wrap(height)
+        let made = match ctx.surf_made.take() {
+            some(b) => if b.len() == n { b } else { [NONE; n] },
+            none => [NONE; n],
+        }
+        let biomes = match ctx.surf_biomes.take() {
+            some(b) => if b.len() == n { b } else { [UNKNOWN_BIOME; n] },
+            none => [UNKNOWN_BIOME; n],
+        }
+        let holds = match ctx.surf_holds.take() {
+            some(b) => if b.len() == n { b } else { [false; n] },
+            none => [false; n],
+        }
+        return Runs { base: base, made: made, biomes: biomes, holds: holds }
+    }
+
+    fn give_back(own self, ctx: mut Context) {
+        var r = self
+        if r.asked {
+            let hi = r.asked_max.min(r.biomes.len() - 1usize)
+            unsafe {
+                let bp = r.biomes.as_mut_ptr()
+                var i = r.asked_min
+                while i <= hi {
+                    bp.add(i).write(UNKNOWN_BIOME)
+                    i += 1usize
+                }
+            }
+            r.asked = false
+            r.asked_min = 1000000usize
+            r.asked_max = 0usize
+        }
+        ctx.surf_made = some(r.made)
+        ctx.surf_biomes = some(r.biomes)
+        ctx.surf_holds = some(r.holds)
+    }
+
     /// The column's stretches, every block's biome forgotten.
     fn clear(mut self) {
         self.top.clear()
@@ -935,10 +989,18 @@ impl Runs {
         self.above.clear()
         self.water.clear()
         if self.asked {
-            for i in 0..self.biomes.len() {
-                self.biomes[i] = UNKNOWN_BIOME
+            let hi = self.asked_max.min(self.biomes.len() - 1usize)
+            unsafe {
+                let bp = self.biomes.as_mut_ptr()
+                var i = self.asked_min
+                while i <= hi {
+                    bp.add(i).write(UNKNOWN_BIOME)
+                    i += 1usize
+                }
             }
             self.asked = false
+            self.asked_min = 1000000usize
+            self.asked_max = 0usize
         }
     }
 
@@ -995,6 +1057,12 @@ fn block_biome<B: BlockBiomes>(p: Program, biomes: mut B, cur: Cursor, col: mut 
     if b == UNKNOWN_BIOME {
         b = try biomes.biome(p, cur.bx, y, cur.bz)
         unsafe { col.biomes.as_mut_ptr().add(at).write(b) }
+        if at < col.asked_min {
+            col.asked_min = at
+        }
+        if at > col.asked_max {
+            col.asked_max = at
+        }
         col.asked = true
     }
     return b
@@ -1076,7 +1144,7 @@ fn unmade(col: Runs, s: Span, rest: mut List<Span>) {
 /// for the blocks that reach it, each at most once where it's asked again, as vanilla's are pure
 /// functions of the block and its column; one that holds over a stretch from a height up or down
 /// is worked out once for the span (D240).
-fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat: Materials, p: Program, biomes: mut B, cur: mut Cursor, col: mut Runs, ctx: mut Context, i: usize, spans: own List<Span>) -> List<Span> ! Thrown {
+fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat: Materials, p: Program, biomes: mut B, cur: mut Cursor, col: mut Runs, ctx: mut Context, i: usize, spans: mut List<Span>) ! Thrown {
     match tree[i] {
         Rule.Block(state) => {
             let base = col.base
@@ -1091,9 +1159,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     }
                 }
             }
-            var empty = spans
-            empty.clear()
-            return empty
+            spans.clear()
         },
         Rule.Bands => {
             var rest = col.take_spans()
@@ -1105,45 +1171,226 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                 }
                 unmade(col, s, mut rest)
             }
-            col.put_spans(spans)
-            return rest
+            spans.clear()
+            for s in rest {
+                spans.push(s)
+            }
+            col.put_spans(rest)
         },
         Rule.Sequence(list) => {
-            var rest = spans
             for r in list {
-                rest = try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, r, rest)
-                if rest.is_empty() {
+                try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, r, mut spans)
+                if spans.is_empty() {
                     break
                 }
             }
-            return rest
         },
         Rule.If { condition, then_run } => {
             // A condition the same at every block of the column passes the spans on whole.
             if spans.is_empty() {
-                return spans
+                return
             }
             let all = try uniform(rules, mut biomes, mut cur, condition)
             if all == NONE_HOLD {
-                return spans
+                return
+            }
+            if let Rule.Block(state) = tree[then_run] {
+                if all == ALL_HOLD {
+                    let base = col.base
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        for s in spans {
+                            var idx = usize.wrap(s.bottom - base)
+                            let end = usize.wrap(s.top - base)
+                            while idx <= end {
+                                mp.add(idx).write(state)
+                                idx += 1
+                            }
+                        }
+                    }
+                    spans.clear()
+                    return
+                }
+                // Fused Gradient + Rule.Block fast path (bedrock & deepslate on every column):
+                // writes directly into `col.made` without allocating `holding` or touching `col.holds`.
+                if let Condition.Gradient { random, true_at, false_at } = rules.conditions[condition] {
+                    let t = mat.gen.resolve(true_at)
+                    let f = mat.gen.resolve(false_at)
+                    let base = col.base
+                    var failing = col.take_spans()
+                    for s in spans {
+                        let hold_top = s.top.min(t)
+                        if hold_top >= s.bottom {
+                            unsafe {
+                                let mp = col.made.as_mut_ptr()
+                                var idx = usize.wrap(s.bottom - base)
+                                let end = usize.wrap(hold_top - base)
+                                while idx <= end {
+                                    mp.add(idx).write(state)
+                                    idx += 1
+                                }
+                            }
+                        }
+                        let fail_bottom = s.bottom.max(t + 1).max(f)
+                        if s.top >= fail_bottom {
+                            failing.push(Span { run: s.run, top: s.top, bottom: fail_bottom })
+                        }
+                        let high = s.top.min(f - 1)
+                        let low = s.bottom.max(t + 1)
+                        if high >= low {
+                            random.write_gradient_block(cur.bx, cur.bz, high, low, t, f, base, state, mut col.made)
+                            unmade(col, Span { run: s.run, top: high, bottom: low }, mut failing)
+                        }
+                    }
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
+                }
+                // Fused StoneDepth + Rule.Block fast path (grass/dirt/sand/gravel/sandstone):
+                // writes directly into `col.made` without `holding` list or `split` overhead.
+                if let Condition.StoneDepth { offset, add, range, ceiling } = rules.conditions[condition] {
+                    let surface = if add { cur.depth } else { 0 }
+                    var extra = 0
+                    if range != 0 {
+                        let v = secondary(mat, mut cur)
+                        extra = i32.saturate(0.0 + ((v - -1.0) / (1.0 - -1.0)) * (f64(range) - 0.0))
+                    }
+                    let most = 1 + offset + surface + extra
+                    let base = col.base
+                    var failing = col.take_spans()
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        let tp = col.top.as_ptr()
+                        let bp = col.ceiling_bottom.as_ptr()
+                        let ap = col.above.as_ptr()
+                        for s in spans {
+                            let r = usize(s.run)
+                            if ceiling {
+                                let cut = bp.add(r).read() + most
+                                let hold_top = s.top.min(cut - 1)
+                                if hold_top >= s.bottom {
+                                    var idx = usize.wrap(s.bottom - base)
+                                    let end = usize.wrap(hold_top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_bot = s.bottom.max(cut)
+                                if s.top >= fail_bot {
+                                    failing.push(Span { run: s.run, top: s.top, bottom: fail_bot })
+                                }
+                            } else {
+                                let cut = tp.add(r).read() + ap.add(r).read() - most
+                                let hold_bot = s.bottom.max(cut)
+                                if s.top >= hold_bot {
+                                    var idx = usize.wrap(hold_bot - base)
+                                    let end = usize.wrap(s.top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_top = s.top.min(cut - 1)
+                                if fail_top >= s.bottom {
+                                    failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                                }
+                            }
+                        }
+                    }
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
+                }
+                // Fused YAbove + Rule.Block fast path when `not add`.
+                if let Condition.YAbove { anchor, multiplier, add } = rules.conditions[condition] {
+                    if not add {
+                        let level = mat.gen.resolve(anchor) + cur.depth * multiplier
+                        let base = col.base
+                        var failing = col.take_spans()
+                        unsafe {
+                            let mp = col.made.as_mut_ptr()
+                            for s in spans {
+                                let hold_bot = s.bottom.max(level)
+                                if s.top >= hold_bot {
+                                    var idx = usize.wrap(hold_bot - base)
+                                    let end = usize.wrap(s.top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_top = s.top.min(level - 1)
+                                if fail_top >= s.bottom {
+                                    failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                                }
+                            }
+                        }
+                        spans.clear()
+                        for s in failing {
+                            spans.push(s)
+                        }
+                        col.put_spans(failing)
+                        return
+                    }
+                }
+                var holding = col.take_spans()
+                var failing = col.take_spans()
+                try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
+                if not holding.is_empty() {
+                    let base = col.base
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        for s in holding {
+                            var idx = usize.wrap(s.bottom - base)
+                            let end = usize.wrap(s.top - base)
+                            while idx <= end {
+                                mp.add(idx).write(state)
+                                idx += 1
+                            }
+                        }
+                    }
+                }
+                col.put_spans(holding)
+                spans.clear()
+                for s in failing {
+                    spans.push(s)
+                }
+                col.put_spans(failing)
+                return
             }
             if all == ALL_HOLD {
-                return try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, spans)
+                try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, mut spans)
+                return
             }
             var holding = col.take_spans()
             var failing = col.take_spans()
             try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
-            col.put_spans(spans)
             if holding.is_empty() {
                 col.put_spans(holding)
-                return failing
+                spans.clear()
+                for s in failing {
+                    spans.push(s)
+                }
+                col.put_spans(failing)
+                return
             }
-            let rest = try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, holding)
-            for s in rest {
-                failing.push(s)
+            try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, then_run, mut holding)
+            spans.clear()
+            for s in failing {
+                spans.push(s)
             }
-            col.put_spans(rest)
-            return failing
+            for s in holding {
+                spans.push(s)
+            }
+            col.put_spans(failing)
+            col.put_spans(holding)
         },
         Rule.Ore(k) => {
             // Where no block of the chunk's narrowed volume has a positive vein density, no block
@@ -1161,7 +1408,7 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     }
                 }
                 if all_in {
-                    return spans
+                    return
                 }
             }
             let first = if flat { nv.index(rx, 0, rz) } else { 0 }
@@ -1201,8 +1448,11 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     rest.push(s)
                 }
             }
-            col.put_spans(spans)
-            return rest
+            spans.clear()
+            for s in rest {
+                spans.push(s)
+            }
+            col.put_spans(rest)
         },
     }
 }
@@ -1436,14 +1686,7 @@ fn split<B: BlockBiomes>(rules: Rules, c: Compiled, mat: Materials, p: Program, 
                 let high = s.top.min(f - 1)
                 let low = s.bottom.max(t + 1)
                 if high >= low {
-                    var y = high
-                    while y >= low {
-                        // `Mth.map(y, t, f, 1, 0)`.
-                        let probability = 1.0 + ((f64(y) - f64(t)) / (f64(f) - f64(t))) * (0.0 - 1.0)
-                        var r = random.at(cur.bx, y, cur.bz)
-                        col.holds[usize.wrap(y - col.base)] = f64(r.next_float()) < probability
-                        y -= 1
-                    }
+                    random.fill_gradient(cur.bx, cur.bz, high, low, t, f, col.base, mut col.holds)
                     split_held(col, s.run, high, low, mut yes, mut no)
                 }
             }
@@ -1585,29 +1828,18 @@ fn density_at(v: Volume, values: List<f32>, s: usize, p: Program, ctx: mut Conte
 
 /// `MaterialSystem.buildSurface` without carvers (delegates to `build_surface_fused`).
 pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, cx: i32, cz: i32) ! Thrown {
-    var no_aquifer: Aquifer? = none
-    try build_surface_core(mut f, mut functions, none, mat, rules, states, mut ctx, mut biomes, mut no_aquifer, none, cx, cz)
+    var no_aquifer = Aquifer.empty()
+    try build_surface_core(mut f, mut functions, none, mat, rules, states, mut ctx, mut biomes, mut no_aquifer, false, none, cx, cz)
 }
 
 /// Vanilla 26.4 `ChunkTerrainBuilder.fillChunk`: fused terrain fill + eroded badlands + material
 /// rules + carving mask + carved top-block dirt re-evaluation + frozen ocean icebergs + final
 /// heightmap priming (`WORLD_SURFACE` -> `WORLD_SURFACE_WG`, `OCEAN_FLOOR` -> `OCEAN_FLOOR_WG`).
 pub fn build_surface_fused<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
-    var aq: Aquifer? = some(aquifer.copy())
-    var err_out: Thrown? = none
-    match build_surface_core(mut f, mut functions, some(shape), mat, rules, states, mut ctx, mut biomes, mut aq, carving, cx, cz) {
-        ok => {},
-        err(t) => err_out = some(t),
-    }
-    if let back = aq.take() {
-        aquifer = back
-    }
-    if let t = err_out {
-        fail t
-    }
+    try build_surface_core(mut f, mut functions, some(shape), mat, rules, states, mut ctx, mut biomes, mut aquifer, true, carving, cx, cz)
 }
 
-fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer_opt: mut Aquifer?, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
+fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
     let level_min = f.min_y
     let noise_low = if f.col_max_y.is_empty() { mat.low } else { f.noise_low }
     let noise_height = if f.col_max_y.is_empty() { f.height } else { f.noise_height }
@@ -1643,7 +1875,8 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
     cur.in_chunk = true
     cur.chunk_x = cx << 4
     cur.chunk_z = cz << 4
-    var col = Runs.new(level_min, f.height)
+    var col = Runs.take_from(mut ctx, level_min, f.height)
+    // The rule as the chunk's biomes leave it, made at the first column with blocks to give.
     var tree = List<Rule>()
     var root = NOTHING
     var pruned = false
@@ -1680,8 +1913,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             if surface_biome == mat.eroded_badlands {
                 eroded_badlands_264(mut f, mat, states, bx, bz, x, z, initial_height, noise_low, noise_max_y, mut top_idx)
             }
-            var dr = mat.noise_random.at(bx, 0, bz)
-            let d = i32.saturate(f64(depth_noise[usize.wrap(x * 16 + z)]) * 2.75 + 3.0 + dr.next_double() * 0.25)
+            let d = i32.saturate(f64(depth_noise[usize.wrap(x * 16 + z)]) * 2.75 + 3.0 + mat.noise_random.double_at(bx, 0, bz) * 0.25)
             cur.update_xz_depth(bx, bz, gx, gz, d)
             col.clear()
             if top_idx >= 0 {
@@ -1708,7 +1940,13 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                                 y -= 1
                                 idx = idx.wrapping_sub(256usize)
                             }
-                            while y >= noise_low and usize(sp.add(idx).read()) == last_solid {
+                            let last_s16 = u16.wrap(last_solid)
+                            while y >= noise_low + 3 and sp.add(idx).read() == last_s16 and sp.add(idx.wrapping_sub(256usize)).read() == last_s16 and sp.add(idx.wrapping_sub(512usize)).read() == last_s16 and sp.add(idx.wrapping_sub(768usize)).read() == last_s16 {
+                                above += 4
+                                y -= 4
+                                idx = idx.wrapping_sub(1024usize)
+                            }
+                            while y >= noise_low and sp.add(idx).read() == last_s16 {
                                 above += 1
                                 y -= 1
                                 idx = idx.wrapping_sub(256usize)
@@ -1724,6 +1962,10 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                             water = i32.MIN
                             y -= 1
                             idx = idx.wrapping_sub(256usize)
+                            while y >= noise_low + 3 and (sp.add(idx).read() | sp.add(idx.wrapping_sub(256usize)).read() | sp.add(idx.wrapping_sub(512usize)).read() | sp.add(idx.wrapping_sub(768usize)).read()) == 0u16 {
+                                y -= 4
+                                idx = idx.wrapping_sub(1024usize)
+                            }
                             while y >= noise_low and sp.add(idx).read() == 0u16 {
                                 y -= 1
                                 idx = idx.wrapping_sub(256usize)
@@ -1773,9 +2015,9 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             }
             if not has_carve {
                 if root != NOTHING and not col.top.is_empty() {
-                    let all = col.spans()
-                    let leftover = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
-                    col.put_spans(leftover)
+                    var all = col.spans()
+                    try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
+                    col.put_spans(all)
                 }
                 col_rule_marks.clear()
                 let col_xz = usize.wrap((z << 4) | x)
@@ -1788,19 +2030,33 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                     for r in 0..nruns_col {
                         var at_y = col.top[r]
                         let bot_y = col.bottom[r]
-                        while at_y >= bot_y {
+                        let fast_lo = bot_y.max(w_low)
+                        let fast_hi = at_y.min(w_high)
+                        while at_y > fast_hi and at_y >= bot_y {
+                            let at = usize.wrap(at_y - level_min)
+                            if mp.add(at).read() != NONE {
+                                mp.add(at).write(NONE)
+                            }
+                            at_y -= 1
+                        }
+                        while at_y >= fast_lo {
                             let at = usize.wrap(at_y - level_min)
                             let state = mp.add(at).read()
                             if state != NONE {
                                 mp.add(at).write(NONE)
-                                if at_y >= w_low and at_y <= w_high {
-                                    fsp.add((at << 8) | col_xz).write(u16.wrap(state))
-                                    if (ep.add(usize(state)).read() & FLUID) != 0 {
-                                        col_rule_marks.push(at_y)
-                                    }
+                                fsp.add((at << 8) | col_xz).write(u16.wrap(state))
+                                if (ep.add(usize(state)).read() & FLUID) != 0 {
+                                    col_rule_marks.push(at_y)
                                 }
-                            } else if at_y >= w_low and at_y <= w_high {
+                            } else {
                                 fsp.add((at << 8) | col_xz).write(air16)
+                            }
+                            at_y -= 1
+                        }
+                        while at_y >= bot_y {
+                            let at = usize.wrap(at_y - level_min)
+                            if mp.add(at).read() != NONE {
+                                mp.add(at).write(NONE)
                             }
                             at_y -= 1
                         }
@@ -1826,9 +2082,9 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             } else {
                 // Carved column: evaluate solid runs via `apply_spans`, then run exact `ChunkTerrainBuilder.fillColumn`.
                 if root != NOTHING and not col.top.is_empty() {
-                    let all = col.spans()
-                    let leftover = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, all)
-                    col.put_spans(leftover)
+                    var all = col.spans()
+                    try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
+                    col.put_spans(all)
                 }
                 if let cd = carving {
                 let col_xz = usize.wrap((z << 4) | x)
@@ -1885,11 +2141,9 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                             var skip_solid = false
                             if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
                                 if let shape = shape_opt {
-                                    if let aq_val = aquifer_opt.take() {
-                                        var aq_mut = aq_val
-                                        let sub = try aq_mut.carved(functions.program, mut ctx, shape, bx, by, bz)
-                                        let sched = aq_mut.schedules()
-                                        aquifer_opt = some(aq_mut)
+                                    if has_aquifer {
+                                        let sub = try aquifer.carved(functions.program, mut ctx, shape, bx, by, bz)
+                                        let sched = aquifer.schedules()
                                         if let aq_block = sub {
                                             carved_top = carved_top or (solid_above == 1)
                                             if aq_block != AIR_STATE {
@@ -1909,8 +2163,8 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                                         let ceil_bot = if run_i < nruns_col { col.ceiling_bottom[run_i] } else { by }
                                         var one_col = Runs.new(by, 1)
                                         one_col.add_with_ceiling(by, by, ceil_bot, 1, fluid_height)
-                                        let one_spans = one_col.spans()
-                                        _ = try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut one_col, mut ctx, root, one_spans)
+                                        var one_spans = one_col.spans()
+                                        try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut one_col, mut ctx, root, mut one_spans)
                                         block = one_col.made[0]
                                     }
                                     carved_top = false
@@ -1943,6 +2197,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             }
         }
     }
+    col.give_back(mut ctx)
     ctx.put_f32(depth_noise)
     if cur.preliminary_filled {
         ctx.put_f32(cur.preliminary)
@@ -2029,8 +2284,8 @@ pub fn top_material<B: BlockBiomes>(f: Filled, functions: mut Functions, mat: Ma
     cur.update_xz(mat, x, z, gx, gz)
     var col = Runs.new(y, 1)
     col.add(y, y, 1, if under_fluid { y + 1 } else { i32.MIN })
-    let all = col.spans()
-    _ = try apply_spans(rules, rules.rules, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, rules.root, all)
+    var all = col.spans()
+    try apply_spans(rules, rules.rules, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, rules.root, mut all)
     return col.made[0]
 }
 

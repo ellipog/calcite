@@ -1306,10 +1306,15 @@ pub struct Context {
     pub exact_zero_sign: bool = true
     // Reusable scratch buffer pools split by size to avoid per-node heap churn and reallocs.
     f32_small: List<List<f32>> = List<List<f32>>()
+    f32_med: List<List<f32>> = List<List<f32>>()
     f32_large: List<List<f32>> = List<List<f32>>()
     u8_small: List<List<u8>> = List<List<u8>>()
     u8_large: List<List<u8>> = List<List<u8>>()
     f64_pool: List<List<f64>> = List<List<f64>>()
+    // Reusable column scratch buffers for `worldgen.material.build_surface` (zero per-chunk allocs).
+    pub surf_made: List<u32>? = none
+    pub surf_biomes: List<i32>? = none
+    pub surf_holds: List<bool>? = none
     // Per-FindTop 2D XZ memoization across Y-bands and shared DAG edges.
     xz_memo_on: bool = false
     point_scale: bool = false
@@ -1387,6 +1392,11 @@ impl Context {
                 some(b) => b,
                 none => return [0.0f32; n],
             }
+        } else if n <= 2048usize {
+            match self.f32_med.pop() {
+                some(b) => b,
+                none => return [0.0f32; n],
+            }
         } else {
             match self.f32_large.pop() {
                 some(b) => b,
@@ -1413,6 +1423,10 @@ impl Context {
         if buf.len() <= 512usize {
             if self.f32_small.len() < 32 {
                 self.f32_small.push(buf)
+            }
+        } else if buf.len() <= 2048usize {
+            if self.f32_med.len() < 32 {
+                self.f32_med.push(buf)
             }
         } else if self.f32_large.len() < 32 {
             self.f32_large.push(buf)
@@ -2166,10 +2180,17 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
             if let w = ctx.cells[id].whole {
                 let i = w.index_of_block(bx, by, bz)
                 if i != -1 {
-                    var buf = try zeros(w.size())
+                    let sz = w.size()
+                    if sz < 0 {
+                        fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
+                    }
+                    let need = usize.wrap(sz)
+                    var buf = ctx.take_f32(need)
                     try fill(p, mut ctx, input, mut buf, w)
                     ctx.cells[id].volume = w
-                    ctx.cells[id].buffer = buf
+                    resize_f32(mut ctx.cells[id].buffer, need)
+                    copy_run(mut ctx.cells[id].buffer, 0, buf, 0, need)
+                    ctx.put_f32(buf)
                     ctx.cells[id].filled = true
                     ctx.cells[id].whole = none
                     return ctx.cells[id].buffer[usize.wrap(i)]
@@ -2312,14 +2333,24 @@ fn fill_from_cached_cell(p: Program, ctx: mut Context, id: usize, input: usize, 
         let ox = (v.min_x - cv.min_x) / cv.step_x
         let oy = (v.min_y - cv.min_y) / cv.step_y
         let oz = (v.min_z - cv.min_z) / cv.step_z
+        let ny = usize.wrap(v.size_y)
+        let total = usize.wrap(v.size_x * v.size_y * v.size_z)
+        if out.len() < total {
+            panic("cached cell output buffer too small")
+        }
         var i: usize = 0
-        for z in 0..v.size_z {
-            for x in 0..v.size_x {
-                var j = usize.wrap(cv.index(x + ox, oy, z + oz))
-                for _ in 0..v.size_y {
-                    out[i] = ctx.cells[id].buffer[j]
-                    i += 1
-                    j += 1
+        unsafe {
+            let sp = ctx.cells[id].buffer.as_ptr()
+            let dp = out.as_mut_ptr()
+            for z in 0..v.size_z {
+                for x in 0..v.size_x {
+                    let j = usize.wrap(cv.index(x + ox, oy, z + oz))
+                    let s = sp.add(j)
+                    let d = dp.add(i)
+                    for k in 0..ny {
+                        d.add(k).write(s.add(k).read())
+                    }
+                    i += ny
                 }
             }
         }
@@ -3795,14 +3826,18 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     let ox = (v.min_x - cv.min_x) / cv.step_x
                     let oy = (v.min_y - cv.min_y) / cv.step_y
                     let oz = (v.min_z - cv.min_z) / cv.step_z
+                    let ny_u = usize.wrap(v.size_y)
                     var i: usize = 0
-                    for z in 0..v.size_z {
-                        for x in 0..v.size_x {
-                            var j = usize.wrap(cv.index(x + ox, oy, z + oz))
-                            for _ in 0..v.size_y {
-                                out[i] = ctx.cells[id].buffer[j]
-                                i += 1
-                                j += 1
+                    unsafe {
+                        let dp = out.as_mut_ptr()
+                        let sp = ctx.cells[id].buffer.as_ptr()
+                        for z in 0..v.size_z {
+                            for x in 0..v.size_x {
+                                let j = usize.wrap(cv.index(x + ox, oy, z + oz))
+                                for k in 0..ny_u {
+                                    dp.add(i + k).write(sp.add(j + k).read())
+                                }
+                                i += ny_u
                             }
                         }
                     }
@@ -3826,6 +3861,14 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
                 }
                 let need = usize.wrap(sz)
+                if need == out.len() {
+                    try fill(p, mut ctx, input, mut out, v)
+                    resize_f32(mut ctx.cells[id].buffer, need)
+                    copy_run(mut ctx.cells[id].buffer, 0, out, 0, need)
+                    ctx.cells[id].filled = true
+                    ctx.cells[id].whole = keep
+                    return
+                }
                 var buf = ctx.take_f32(need)
                 try fill(p, mut ctx, input, mut buf, v)
                 resize_f32(mut ctx.cells[id].buffer, need)
@@ -7276,6 +7319,69 @@ fn corner_bounds(ctx: Context, s: usize, xz: i32, ys: i32, b: Boxes) -> Bounds {
     }
     var out = unbounded(n)
     let one_cell = b.sx == xz and b.sz == xz
+    if one_cell and xz == 4 and ys == 8 {
+        let gsx = gc.size_x
+        let gsy = gc.size_y
+        let gsz = gc.size_z
+        let gmx = gc.min_x
+        let gmy = gc.min_y
+        let gmz = gc.min_z
+        let stride_z = gsx * gsy
+        unsafe {
+            let vp = ctx.grids[g].values.as_ptr()
+            let lp = out.low.as_mut_ptr()
+            let hp = out.high.as_mut_ptr()
+            let bxp = b.x.as_ptr()
+            let byp = b.y.as_ptr()
+            let bzp = b.z.as_ptr()
+            let bsyp = b.sy.as_ptr()
+            for k in 0..n {
+                let bx = bxp.add(k).read()
+                let by = byp.add(k).read()
+                let bz = bzp.add(k).read()
+                let bsy = bsyp.add(k).read()
+                if bsy == 8 and (bx & 3) == 0 and (by & 7) == 0 and (bz & 3) == 0 {
+                    let cx = (bx - gmx) >> 2
+                    let cy = (by - gmy) >> 3
+                    let cz = (bz - gmz) >> 2
+                    if cx >= 0 and cy >= 0 and cz >= 0 and cx + 1 < gsx and cy + 1 < gsy and cz + 1 < gsz {
+                        let a = usize.wrap((cz * gsx + cx) * gsy + cy)
+                        let b_i = a + usize.wrap(gsy)
+                        let c_i = a + usize.wrap(stride_z)
+                        let d_i = b_i + usize.wrap(stride_z)
+                        let v0 = vp.add(a).read()
+                        let v1 = vp.add(a + 1).read()
+                        let v2 = vp.add(b_i).read()
+                        let v3 = vp.add(b_i + 1).read()
+                        let v4 = vp.add(c_i).read()
+                        let v5 = vp.add(c_i + 1).read()
+                        let v6 = vp.add(d_i).read()
+                        let v7 = vp.add(d_i + 1).read()
+                        let sum = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7)
+                        if sum == sum {
+                            let l01 = if v1 < v0 { v1 } else { v0 }
+                            let l23 = if v3 < v2 { v3 } else { v2 }
+                            let l45 = if v5 < v4 { v5 } else { v4 }
+                            let l67 = if v7 < v6 { v7 } else { v6 }
+                            let l03 = if l23 < l01 { l23 } else { l01 }
+                            let l47 = if l67 < l45 { l67 } else { l45 }
+                            let h01 = if v1 > v0 { v1 } else { v0 }
+                            let h23 = if v3 > v2 { v3 } else { v2 }
+                            let h45 = if v5 > v4 { v5 } else { v4 }
+                            let h67 = if v7 > v6 { v7 } else { v6 }
+                            let h03 = if h23 > h01 { h23 } else { h01 }
+                            let h47 = if h67 > h45 { h67 } else { h45 }
+                            lp.add(k).write(f64(if l47 < l03 { l47 } else { l03 }))
+                            hp.add(k).write(f64(if h47 > h03 { h47 } else { h03 }))
+                        }
+                    }
+                } else {
+                    corner_hull(ctx.grids[g].values, gc, xz, ys, bx, by, bz, b.sx, bsy, b.sz, mut out, k)
+                }
+            }
+        }
+        return out
+    }
     for k in 0..n {
         if one_cell and b.sy[k] == ys and b.x[k].floor_mod(xz) == 0 and b.y[k].floor_mod(ys) == 0 and b.z[k].floor_mod(xz) == 0 {
             cell_hull(ctx.grids[g].values, gc, (b.x[k] - gc.min_x) / xz, (b.y[k] - gc.min_y) / ys, (b.z[k] - gc.min_z) / xz, mut out, k)

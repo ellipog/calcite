@@ -1271,6 +1271,7 @@ struct LevelEntities {
     // The chunks that came to be full hidden and whose entities aren't asked for yet, in the
     // order they came, for a wait on the server's thread that needs them to ask for (CAL-1247).
     hidden: List<i64> = List<i64>()
+    hidden_set: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many entity chunks asked of the thread, or of a replay's log, haven't come back yet
     // (CAL-760).
     reading: i32 = 0
@@ -3128,7 +3129,7 @@ pub struct Network {
     // The entity chunks each dimension's entities' IO thread has read and handed back, in the
     // order it read them, which come in, made into their entities with their IDs, only as the
     // next tick starts, `entities_taken` (CAL-1267).
-    reads_waiting: List<(usize, ChunkPos, List<Entry>, ChunkRead)> = List<(usize, ChunkPos, List<Entry>, ChunkRead)>()
+    reads_waiting: Deque<(usize, ChunkPos, List<Entry>, ChunkRead)> = Deque<(usize, ChunkPos, List<Entry>, ChunkRead)>()
     // The hot restart asked for, and in a new process the players it readies (CAL-909).
     hot: HotRestart = HotRestart()
     // The last ID given an entity a chunk's generation made, from a count of its own, as the
@@ -3445,9 +3446,11 @@ pub struct Network {
     world_lent: Shared<LentWorld>? = none
     lent_scores_at: u64 = 0
     lent_storage_at: u64 = 0
-    // Each level's environment and biome attribute maps as its rolls were last lent them, with
-    // the game time then, `lent_environment`, made again once a tick (CAL-908).
-    envs_lent: List<(i64, Shared<Environment>, Shared<List<Tag>>)?> = List<(i64, Shared<Environment>, Shared<List<Tag>>)?>()
+    // Each level's environment and biome attribute maps as its rolls were last lent them,
+    // `lent_environment` (CAL-908). Both are immutable until `/reload`.
+    envs_lent: List<(Shared<Environment>, Shared<List<Tag>>)?> = List<(Shared<Environment>, Shared<List<Tag>>)?>()
+    // Cached `(entity_type_id, species)` table for `MobMaking`, cleared on `/reload`.
+    mob_kinds: List<(i32, i32)> = List<(i32, i32)>()
     // The scores sent every player while one's taken out of the connections, to be sent them
     // after, where they're being kept (CAL-164).
     held_scores: List<List<u8>>? = none
@@ -9483,6 +9486,15 @@ impl Network {
     // riding does, `positionRider`, or a teleport, has its radii sent then and there, as
     // `setPosRaw` moves it, `DynamicGameEventListener.move`, its level's entities put back for it.
     fn follow_listeners(mut self, d: usize, es: own LevelEntities, ticking: i32?) -> LevelEntities {
+        if self.levels[d].listening.is_empty() {
+            let need_ticking = match ticking {
+                some(t) => not es.list.hidden(t) and es.list.has_listener(t),
+                none => false,
+            }
+            if not need_ticking {
+                return es
+            }
+        }
         var all = es
         var kept = List<EntityListener>()
         var moved = List<(i32, List<i32>)>()
@@ -9491,7 +9503,7 @@ impl Network {
             ids.push(l.id)
         }
         if let t = ticking {
-            if not ids.contains(t) and all.list.is_mob(t) and not all.list.hidden(t) and all.list.mob(t).listener() != none {
+            if not ids.contains(t) and not all.list.hidden(t) and all.list.has_listener(t) {
                 ids.push(t)
             }
         }
@@ -10713,24 +10725,58 @@ impl Network {
                     moved.push(id)
                 }
             } else {
-                self.track_item(d, id)
+                var idle = false
+                if d < self.entities.len() {
+                    if let es_ref = self.entities[d] {
+                        if let tr_ref = es_ref.trackers.find(id) {
+                            if let (sx, sy, sz, dirty) = es_ref.list.track_state(id) {
+                                let (ox, oy, oz) = tr_ref.section
+                                if sx == ox and sy == oy and sz == oz and not dirty and not self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
+                                    idle = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if not idle {
+                    self.track_item(d, id)
+                }
             }
         }
         if moved.is_empty() {
             return
         }
+        var es_moved = self.take_entities(d)
         for (id, player) in order {
             if player {
+                self.put_entities(d, es_moved)
                 self.player_sees_moved(d, id, moved)
+                es_moved = self.take_entities(d)
                 continue
             }
             for p in moved {
                 let slot = self.slot_of_entity(p) else continue
                 var con = self.connections[slot].take() else continue
-                self.item_sees(d, id, mut con)
+                var unchanged = false
+                if let tr_ref = es_moved.trackers.find(id) {
+                    if self.sight_unchanged(tr_ref, es_moved.list, id, con) {
+                        unchanged = true
+                    }
+                }
+                if unchanged {
+                    es_moved.list.settle(id)
+                } else if let kept = es_moved.trackers.remove(id) {
+                    var tr = kept
+                    if tr.riders != 0 or es_moved.list.has_passengers(id) {
+                        tr.riders = riders_range(es_moved, id)
+                    }
+                    self.update_tracked_entity(d, mut es_moved, id, mut tr, mut con)
+                    es_moved.trackers.insert(id, tr)
+                }
                 self.connections[slot] = some(con)
             }
         }
+        self.put_entities(d, es_moved)
     }
 
     // `updatePlayers` of the player `id`'s tracker in the level `d` for the players who moved to
@@ -11259,97 +11305,37 @@ impl Network {
     // moved so, needs syncing or its chunk ticks entities, and what it says goes to those who
     // see it.
     fn track_item(mut self, d: usize, id: i32) {
+        let kind: u8 = if d < self.entities.len() {
+            match self.entities[d] {
+                some(es_ref) => es_ref.list.entity_kind(id),
+                none => 0u8,
+            }
+        } else {
+            0u8
+        }
+        match kind {
+            2u8 => { self.track_orb(d, id); return },
+            3u8 | 4u8 => { self.track_stand(d, id); return },
+            5u8 => { self.track_arrow(d, id); return },
+            6u8 => { self.track_thrown(d, id); return },
+            7u8 => { self.track_cloud(d, id); return },
+            8u8 => { self.track_crystal(d, id); return },
+            9u8 => { self.track_eye(d, id); return },
+            10u8 => { self.track_fireball(d, id); return },
+            11u8 => { self.track_tnt(d, id); return },
+            12u8 => { self.track_falling(d, id); return },
+            13u8 => { self.track_boat(d, id); return },
+            14u8 => { self.track_cart(d, id); return },
+            15u8 => { self.track_knot(d, id); return },
+            16u8 => { self.track_hanging(d, id); return },
+            17u8 => { self.track_fangs(d, id); return },
+            18u8 => { self.track_bolt(d, id); return },
+            19u8 => { self.track_omen(d, id); return },
+            20u8 => { self.track_prop(d, id); return },
+            1u8 => {},
+            _ => return,
+        }
         var es = self.take_entities(d)
-        if es.list.is_orb(id) {
-            self.put_entities(d, es)
-            self.track_orb(d, id)
-            return
-        }
-        if es.list.is_stand(id) or es.list.is_mob(id) {
-            self.put_entities(d, es)
-            self.track_stand(d, id)
-            return
-        }
-        if es.list.is_arrow(id) {
-            self.put_entities(d, es)
-            self.track_arrow(d, id)
-            return
-        }
-        if es.list.is_thrown(id) {
-            self.put_entities(d, es)
-            self.track_thrown(d, id)
-            return
-        }
-        if es.list.is_cloud(id) {
-            self.put_entities(d, es)
-            self.track_cloud(d, id)
-            return
-        }
-        if es.list.is_crystal(id) {
-            self.put_entities(d, es)
-            self.track_crystal(d, id)
-            return
-        }
-        if es.list.is_eye(id) {
-            self.put_entities(d, es)
-            self.track_eye(d, id)
-            return
-        }
-        if es.list.is_fireball(id) {
-            self.put_entities(d, es)
-            self.track_fireball(d, id)
-            return
-        }
-        if es.list.is_tnt(id) {
-            self.put_entities(d, es)
-            self.track_tnt(d, id)
-            return
-        }
-        if es.list.is_falling(id) {
-            self.put_entities(d, es)
-            self.track_falling(d, id)
-            return
-        }
-        if es.list.is_cart(id) {
-            self.put_entities(d, es)
-            self.track_cart(d, id)
-            return
-        }
-        if es.list.is_boat(id) {
-            self.put_entities(d, es)
-            self.track_boat(d, id)
-            return
-        }
-        if es.list.is_fangs(id) {
-            self.put_entities(d, es)
-            self.track_fangs(d, id)
-            return
-        }
-        if es.list.is_bolt(id) {
-            self.put_entities(d, es)
-            self.track_bolt(d, id)
-            return
-        }
-        if es.list.is_omen(id) {
-            self.put_entities(d, es)
-            self.track_omen(d, id)
-            return
-        }
-        if es.list.prop_kind(id) != none {
-            self.put_entities(d, es)
-            self.track_prop(d, id)
-            return
-        }
-        if es.list.is_knot(id) {
-            self.put_entities(d, es)
-            self.track_knot(d, id)
-            return
-        }
-        if es.list.is_hanging(id) {
-            self.put_entities(d, es)
-            self.track_hanging(d, id)
-            return
-        }
         let lent = es.list.lend(id)
         let kept = es.trackers.remove(id)
         self.put_entities(d, es)
@@ -13239,6 +13225,15 @@ impl Network {
         return state
     }
 
+    fn cached_mob_kinds(mut self) -> List<(i32, i32)> {
+        if self.mob_kinds.is_empty() {
+            for species in [MOOSHROOM, COW, PIG, CHICKEN, SHEEP, HORSE, DONKEY, MULE, CREEPER, ZOMBIE, SKELETON, SPIDER, SLIME, ENDERMAN, WITCH, ZOMBIE_VILLAGER, ZOMBIE_HORSE, SKELETON_HORSE, ENDERMITE, SILVERFISH, STRAY, HUSK, DROWNED, FROSTBITE, BEE, COD, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, MAGMA_CUBE, BLAZE, GHAST, HAPPY_GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, IRON_GOLEM, SNOW_GOLEM, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, ARMADILLO, TURTLE, BAT, SALMON, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, SULFUR_CUBE, WANDERING_TRADER, TRADER_LLAMA, STRIDER, NAUTILUS, ZOMBIE_NAUTILUS, GOAT, ALLAY, AXOLOTL, BREEZE, CAMEL, CAMEL_HUSK, COPPER_GOLEM, CREAKING, ENDER_DRAGON, EVOKER, FROG, SNIFFER, TADPOLE, VILLAGER, WARDEN, WITHER_BOSS, GIANT, ILLUSIONER, MANNEQUIN] {
+                self.mob_kinds.push((self.entity_type(type_name(species)), species))
+            }
+        }
+        return self.mob_kinds.copy()
+    }
+
     // Natural spawning's maker for the level `d` (CAL-156): what blocks building there as its
     // spawning begins, its mobs and armor stands but markers, and its players but spectators.
     fn mob_making(mut self, d: usize) -> MobMaking {
@@ -13252,13 +13247,19 @@ impl Network {
                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
             }
         }
-        var kinds = List<(i32, i32)>()
-        for species in [MOOSHROOM, COW, PIG, CHICKEN, SHEEP, HORSE, DONKEY, MULE, CREEPER, ZOMBIE, SKELETON, SPIDER, SLIME, ENDERMAN, WITCH, ZOMBIE_VILLAGER, ZOMBIE_HORSE, SKELETON_HORSE, ENDERMITE, SILVERFISH, STRAY, HUSK, DROWNED, FROSTBITE, BEE, COD, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, MAGMA_CUBE, BLAZE, GHAST, HAPPY_GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, IRON_GOLEM, SNOW_GOLEM, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, ARMADILLO, TURTLE, BAT, SALMON, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, SULFUR_CUBE, WANDERING_TRADER, TRADER_LLAMA, STRIDER, NAUTILUS, ZOMBIE_NAUTILUS, GOAT, ALLAY, AXOLOTL, BREEZE, CAMEL, CAMEL_HUSK, COPPER_GOLEM, CREAKING, ENDER_DRAGON, EVOKER, FROG, SNIFFER, TADPOLE, VILLAGER, WARDEN, WITHER_BOSS, GIANT, ILLUSIONER, MANNEQUIN] {
-            kinds.push((self.entity_type(type_name(species)), species))
-        }
+        let kinds = self.cached_mob_kinds()
         let loot = self.loot_of()
         let moon = self.moon_at(d)
         return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
+    }
+
+    // `mob_making` for chunk-generation spawning (`WorldGenRegion`), where no live entities block
+    // placement (`blocking` and `hard` are empty).
+    fn mob_making_region(mut self, d: usize) -> MobMaking {
+        let kinds = self.cached_mob_kinds()
+        let loot = self.loot_of()
+        let moon = self.moon_at(d)
+        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: List<Aabb>(), hard: List<Aabb>(), loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
     }
 
     // `SpawnContext.create(level, blockPosition())` of `mob`, made by `maker` in the level `d`, as
@@ -13369,20 +13370,50 @@ impl Network {
         // one that a random tick below has just grown into, sugar cane from 63 into 64, ticks in
         // this pass too (CAL-1394).
         var index: usize = 0
-        loop {
-            let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
-            index += 1
-            if not ticking {
-                continue
-            }
-            for _ in 0..speed {
-                let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
-                if let t = ticks {
-                    self.levels[d].random_tick(t, x, y, z)
+        if let (min_y, sec_count, initial_mask) = self.levels[d].ticking_chunk_mask(pos) {
+            var mask = initial_mask
+            while index < sec_count {
+                if (mask & (1u64 << u64(index))) == 0u64 {
+                    index += 1
+                    continue
                 }
-                self.flush_level_work(d)
-                if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                    self.portal_piglin(d, px, py, pz)
+                let bottom = min_y + 16 * i32.wrap(index)
+                index += 1
+                for _ in 0..speed {
+                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
+                    if let t = ticks {
+                        self.levels[d].random_tick(t, x, y, z)
+                    }
+                    self.flush_level_work(d)
+                    if let (px, py, pz) = self.levels[d].portal_spawned.take() {
+                        self.portal_piglin(d, px, py, pz)
+                    }
+                }
+                // Refresh mask in case a random tick grew into a higher section (CAL-1394).
+                if index < sec_count {
+                    if let (_, _, refreshed) = self.levels[d].ticking_chunk_mask(pos) {
+                        mask = refreshed
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else {
+            loop {
+                let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
+                index += 1
+                if not ticking {
+                    continue
+                }
+                for _ in 0..speed {
+                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
+                    if let t = ticks {
+                        self.levels[d].random_tick(t, x, y, z)
+                    }
+                    self.flush_level_work(d)
+                    if let (px, py, pz) = self.levels[d].portal_spawned.take() {
+                        self.portal_piglin(d, px, py, pz)
+                    }
                 }
             }
         }
@@ -22395,8 +22426,7 @@ impl Network {
                 // `FallingBlockEntity.fall` (CAL-243, CAL-1421): the entity's ID was reserved
                 // ahead of `setBlockAndUpdate`, and it's added once that's done.
                 let reserved = self.reserved_falling.pop()
-                let codecs = self.items.copy() else return none
-                let block = codecs.state_tag(state) ?? Tag.End
+                let block = if let codecs = self.items { codecs.state_tag(state) ?? Tag.End } else { return none }
                 let id = match reserved {
                     some(r) => r,
                     none => {
@@ -23957,7 +23987,14 @@ impl Network {
     // The level `d`'s players who got off something since (CAL-179), each put where they get
     // off, `player_off`.
     fn players_got_off(mut self, d: usize) {
-        if d >= self.entities.len() or self.entities[d] == none {
+        if d >= self.entities.len() {
+            return
+        }
+        if let es_ref = self.entities[d] {
+            if not es_ref.list.has_players_off() {
+                return
+            }
+        } else {
             return
         }
         var es = self.take_entities(d)
@@ -25395,7 +25432,7 @@ impl Network {
         if let id = ticking {
             let unfrozen = not coming.list.frozen or coming.list.carries_a_player(id)
             if unfrozen and (coming.list.is_mob(id) or coming.list.is_stand(id)) {
-                let riding = if coming.list.is_mob(id) { coming.list.mob(id).living.body.vehicle != none } else { coming.list.stand(id).living.body.vehicle != none }
+                let riding = coming.list.is_riding(id)
                 if not riding {
                     let (x, _, z) = coming.list.place(id) ?? (0.0, 0.0, 0.0)
                     if self.levels[d].ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) {
@@ -45797,15 +45834,19 @@ impl Network {
             ids.push((id, player))
         }
         for (id, player) in ids {
-            var tr = es.trackers.remove(id) else continue
-            // One the player neither comes into sight of nor goes out of sight of is left where it
-            // is, not lent out and given back: `updatePlayer` does nothing for it but the move to
-            // its section giving it back makes (CAL-570).
-            if not player and self.sight_unchanged(tr, es.list, id, con) {
-                es.list.settle(id)
-                es.trackers.insert(id, tr)
-                continue
+            if not player {
+                var unchanged = false
+                if let tr_ref = es.trackers.find(id) {
+                    if self.sight_unchanged(tr_ref, es.list, id, con) {
+                        unchanged = true
+                    }
+                }
+                if unchanged {
+                    es.list.settle(id)
+                    continue
+                }
             }
+            var tr = es.trackers.remove(id) else continue
             if player {
                 if id == con.player.entity_id {
                     if mine {
@@ -45822,73 +45863,141 @@ impl Network {
                         self.connections[slot] = some(target)
                     }
                 }
-            } else if let e = es.list.lend(id) {
-                self.item_seen(mut tr, e, mut con)
-                es.list.give_back(e)
-            } else if let o = es.list.lend_orb(id) {
-                self.orb_seen(mut tr, o, mut con)
-                es.list.give_back_orb(o)
-            } else if let a = es.list.lend_stand(id) {
-                self.living_seen(mut tr, a.living, mut con)
-                es.list.give_back_stand(a)
-            } else if let mb = es.list.lend_mob(id) {
-                self.living_seen(mut tr, mb.living, mut con)
-                es.list.give_back_mob(mb)
-            } else if let a = es.list.lend_arrow(id) {
-                let owner = self.owner_among(d, a.owner, es.list, con)
-                self.arrow_seen(mut tr, a, owner, mut con)
-                es.list.give_back_arrow(a)
-            } else if let thrown = es.list.lend_thrown(id) {
-                let owner = self.owner_among(d, thrown.owner, es.list, con)
-                self.thrown_seen(mut tr, thrown, owner, mut con)
-                es.list.give_back_thrown(thrown)
-            } else if let cloud = es.list.lend_cloud(id) {
-                self.cloud_seen(mut tr, cloud, mut con)
-                es.list.give_back_cloud(cloud)
-            } else if let crystal = es.list.lend_crystal(id) {
-                self.crystal_seen(mut tr, crystal, mut con)
-                es.list.give_back_crystal(crystal)
-            } else if let eye = es.list.lend_eye(id) {
-                self.eye_seen(mut tr, eye, mut con)
-                es.list.give_back_eye(eye)
-            } else if let fireball = es.list.lend_fireball(id) {
-                let owner = self.owner_among(d, fireball.owner, es.list, con)
-                self.fireball_seen(mut tr, fireball, owner, mut con)
-                es.list.give_back_fireball(fireball)
-            } else if let tnt = es.list.lend_tnt(id) {
-                self.tnt_seen(mut tr, tnt, mut con)
-                es.list.give_back_tnt(tnt)
-            } else if let falling = es.list.lend_falling(id) {
-                self.falling_seen(mut tr, falling, mut con)
-                es.list.give_back_falling(falling)
-            } else if let boat = es.list.lend_boat(id) {
-                self.boat_seen(mut tr, boat, mut con)
-                es.list.give_back_boat(boat)
-            } else if let cart = es.list.lend_cart(id) {
-                self.cart_seen(mut tr, cart, mut con)
-                es.list.give_back_cart(cart)
-            } else if let knot = es.list.lend_knot(id) {
-                self.knot_seen(mut tr, knot, mut con)
-                es.list.give_back_knot(knot)
-            } else if let hanging = es.list.lend_hanging(id) {
-                self.hanging_seen(mut tr, hanging, mut con)
-                es.list.give_back_hanging(hanging)
-            } else if let fangs = es.list.lend_fangs(id) {
-                self.fangs_seen(mut tr, fangs, mut con)
-                es.list.give_back_fangs(fangs)
-            } else if let bolt = es.list.lend_bolt(id) {
-                self.bolt_seen(mut tr, bolt, mut con)
-                es.list.give_back_bolt(bolt)
-            } else if let omen = es.list.lend_omen(id) {
-                self.omen_seen(mut tr, omen, mut con)
-                es.list.give_back_omen(omen)
-            } else if let prop = es.list.lend_prop(id) {
-                self.prop_seen(mut tr, prop, mut con)
-                es.list.give_back_prop(prop)
+            } else {
+                self.update_tracked_entity(d, mut es, id, mut tr, mut con)
             }
             es.trackers.insert(id, tr)
         }
         self.put_entities(d, es)
+    }
+
+    fn update_tracked_entity(mut self, d: usize, es: mut LevelEntities, id: i32, tr: mut Tracker, con: mut Connection) {
+        match es.list.entity_kind(id) {
+            1u8 => {
+                if let e = es.list.lend(id) {
+                    self.item_seen(mut tr, e, mut con)
+                    es.list.give_back(e)
+                }
+            },
+            2u8 => {
+                if let o = es.list.lend_orb(id) {
+                    self.orb_seen(mut tr, o, mut con)
+                    es.list.give_back_orb(o)
+                }
+            },
+            3u8 => {
+                if let a = es.list.lend_stand(id) {
+                    self.living_seen(mut tr, a.living, mut con)
+                    es.list.give_back_stand(a)
+                }
+            },
+            4u8 => {
+                if let mb = es.list.lend_mob(id) {
+                    self.living_seen(mut tr, mb.living, mut con)
+                    es.list.give_back_mob(mb)
+                }
+            },
+            5u8 => {
+                if let a = es.list.lend_arrow(id) {
+                    let owner = self.owner_among(d, a.owner, es.list, con)
+                    self.arrow_seen(mut tr, a, owner, mut con)
+                    es.list.give_back_arrow(a)
+                }
+            },
+            6u8 => {
+                if let thrown = es.list.lend_thrown(id) {
+                    let owner = self.owner_among(d, thrown.owner, es.list, con)
+                    self.thrown_seen(mut tr, thrown, owner, mut con)
+                    es.list.give_back_thrown(thrown)
+                }
+            },
+            7u8 => {
+                if let cloud = es.list.lend_cloud(id) {
+                    self.cloud_seen(mut tr, cloud, mut con)
+                    es.list.give_back_cloud(cloud)
+                }
+            },
+            8u8 => {
+                if let crystal = es.list.lend_crystal(id) {
+                    self.crystal_seen(mut tr, crystal, mut con)
+                    es.list.give_back_crystal(crystal)
+                }
+            },
+            9u8 => {
+                if let eye = es.list.lend_eye(id) {
+                    self.eye_seen(mut tr, eye, mut con)
+                    es.list.give_back_eye(eye)
+                }
+            },
+            10u8 => {
+                if let fireball = es.list.lend_fireball(id) {
+                    let owner = self.owner_among(d, fireball.owner, es.list, con)
+                    self.fireball_seen(mut tr, fireball, owner, mut con)
+                    es.list.give_back_fireball(fireball)
+                }
+            },
+            11u8 => {
+                if let tnt = es.list.lend_tnt(id) {
+                    self.tnt_seen(mut tr, tnt, mut con)
+                    es.list.give_back_tnt(tnt)
+                }
+            },
+            12u8 => {
+                if let falling = es.list.lend_falling(id) {
+                    self.falling_seen(mut tr, falling, mut con)
+                    es.list.give_back_falling(falling)
+                }
+            },
+            13u8 => {
+                if let boat = es.list.lend_boat(id) {
+                    self.boat_seen(mut tr, boat, mut con)
+                    es.list.give_back_boat(boat)
+                }
+            },
+            14u8 => {
+                if let cart = es.list.lend_cart(id) {
+                    self.cart_seen(mut tr, cart, mut con)
+                    es.list.give_back_cart(cart)
+                }
+            },
+            15u8 => {
+                if let knot = es.list.lend_knot(id) {
+                    self.knot_seen(mut tr, knot, mut con)
+                    es.list.give_back_knot(knot)
+                }
+            },
+            16u8 => {
+                if let hanging = es.list.lend_hanging(id) {
+                    self.hanging_seen(mut tr, hanging, mut con)
+                    es.list.give_back_hanging(hanging)
+                }
+            },
+            17u8 => {
+                if let fangs = es.list.lend_fangs(id) {
+                    self.fangs_seen(mut tr, fangs, mut con)
+                    es.list.give_back_fangs(fangs)
+                }
+            },
+            18u8 => {
+                if let bolt = es.list.lend_bolt(id) {
+                    self.bolt_seen(mut tr, bolt, mut con)
+                    es.list.give_back_bolt(bolt)
+                }
+            },
+            19u8 => {
+                if let omen = es.list.lend_omen(id) {
+                    self.omen_seen(mut tr, omen, mut con)
+                    es.list.give_back_omen(omen)
+                }
+            },
+            20u8 => {
+                if let prop = es.list.lend_prop(id) {
+                    self.prop_seen(mut tr, prop, mut con)
+                    es.list.give_back_prop(prop)
+                }
+            },
+            _ => {},
+        }
     }
 
     // The groups read together noted, `group_rider_ranges` (CAL-742).
@@ -45913,73 +46022,23 @@ impl Network {
     // `updatePlayer` of the item `id`'s tracker in the level `d` for the player `con`.
     fn item_sees(mut self, d: usize, id: i32, con: mut Connection) {
         var es = self.take_entities(d)
+        var unchanged = false
+        if let tr_ref = es.trackers.find(id) {
+            if tr_ref.riders == 0 and not es.list.has_passengers(id) and self.sight_unchanged(tr_ref, es.list, id, con) {
+                unchanged = true
+            }
+        }
+        if unchanged {
+            es.list.settle(id)
+            self.put_entities(d, es)
+            return
+        }
         if let kept = es.trackers.remove(id) {
             var tr = kept
-            tr.riders = riders_range(es, id)
-            if let e = es.list.lend(id) {
-                self.item_seen(mut tr, e, mut con)
-                es.list.give_back(e)
-            } else if let o = es.list.lend_orb(id) {
-                self.orb_seen(mut tr, o, mut con)
-                es.list.give_back_orb(o)
-            } else if let a = es.list.lend_stand(id) {
-                self.living_seen(mut tr, a.living, mut con)
-                es.list.give_back_stand(a)
-            } else if let mb = es.list.lend_mob(id) {
-                self.living_seen(mut tr, mb.living, mut con)
-                es.list.give_back_mob(mb)
-            } else if let a = es.list.lend_arrow(id) {
-                let owner = self.owner_among(d, a.owner, es.list, con)
-                self.arrow_seen(mut tr, a, owner, mut con)
-                es.list.give_back_arrow(a)
-            } else if let thrown = es.list.lend_thrown(id) {
-                let owner = self.owner_among(d, thrown.owner, es.list, con)
-                self.thrown_seen(mut tr, thrown, owner, mut con)
-                es.list.give_back_thrown(thrown)
-            } else if let cloud = es.list.lend_cloud(id) {
-                self.cloud_seen(mut tr, cloud, mut con)
-                es.list.give_back_cloud(cloud)
-            } else if let crystal = es.list.lend_crystal(id) {
-                self.crystal_seen(mut tr, crystal, mut con)
-                es.list.give_back_crystal(crystal)
-            } else if let eye = es.list.lend_eye(id) {
-                self.eye_seen(mut tr, eye, mut con)
-                es.list.give_back_eye(eye)
-            } else if let fireball = es.list.lend_fireball(id) {
-                let owner = self.owner_among(d, fireball.owner, es.list, con)
-                self.fireball_seen(mut tr, fireball, owner, mut con)
-                es.list.give_back_fireball(fireball)
-            } else if let tnt = es.list.lend_tnt(id) {
-                self.tnt_seen(mut tr, tnt, mut con)
-                es.list.give_back_tnt(tnt)
-            } else if let falling = es.list.lend_falling(id) {
-                self.falling_seen(mut tr, falling, mut con)
-                es.list.give_back_falling(falling)
-            } else if let boat = es.list.lend_boat(id) {
-                self.boat_seen(mut tr, boat, mut con)
-                es.list.give_back_boat(boat)
-            } else if let cart = es.list.lend_cart(id) {
-                self.cart_seen(mut tr, cart, mut con)
-                es.list.give_back_cart(cart)
-            } else if let knot = es.list.lend_knot(id) {
-                self.knot_seen(mut tr, knot, mut con)
-                es.list.give_back_knot(knot)
-            } else if let hanging = es.list.lend_hanging(id) {
-                self.hanging_seen(mut tr, hanging, mut con)
-                es.list.give_back_hanging(hanging)
-            } else if let fangs = es.list.lend_fangs(id) {
-                self.fangs_seen(mut tr, fangs, mut con)
-                es.list.give_back_fangs(fangs)
-            } else if let bolt = es.list.lend_bolt(id) {
-                self.bolt_seen(mut tr, bolt, mut con)
-                es.list.give_back_bolt(bolt)
-            } else if let omen = es.list.lend_omen(id) {
-                self.omen_seen(mut tr, omen, mut con)
-                es.list.give_back_omen(omen)
-            } else if let prop = es.list.lend_prop(id) {
-                self.prop_seen(mut tr, prop, mut con)
-                es.list.give_back_prop(prop)
+            if tr.riders != 0 or es.list.has_passengers(id) {
+                tr.riders = riders_range(es, id)
             }
+            self.update_tracked_entity(d, mut es, id, mut tr, mut con)
             es.trackers.insert(id, tr)
         }
         self.put_entities(d, es)
@@ -47122,20 +47181,22 @@ impl Network {
     // the server's loop hands it over (CAL-160).
     fn pois_read(mut self) {
         for d in 0..self.levels.len() {
-            self.pois_read_in(d)
+            _ = self.pois_read_in(d)
         }
     }
 
     // `pois_read` of the dimension `d` alone.
-    fn pois_read_in(mut self, d: usize) {
+    fn pois_read_in(mut self, d: usize) -> bool {
+        var got = false
         if d < self.levels.len() {
             var done = self.levels[d].take_poi_done()
             var any = false
             while let x = done.pop_first() {
+                got = true
                 match x {
-                    EntityDone.Read(pos, io, got) => {
-                        self.link.pois_read(d, pos, io, got)
-                        _ = self.levels[d].pois_read(pos, io, got)
+                    EntityDone.Read(pos, io, got_pois) => {
+                        self.link.pois_read(d, pos, io, got_pois)
+                        _ = self.levels[d].pois_read(pos, io, got_pois)
                         self.level_lines()
                         any = true
                     },
@@ -47161,6 +47222,7 @@ impl Network {
                 self.levels[d].dispatch()
             }
         }
+        return got
     }
 
     // Takes in what each dimension's entities' IO thread has done, as the server's loop hands it
@@ -47182,7 +47244,7 @@ impl Network {
             while let x = done.pop_first() {
                 match x {
                     EntityDone.Read(pos, io, got) => {
-                        self.reads_waiting.push((d, pos, io, got))
+                        self.reads_waiting.push_last((d, pos, io, got))
                         if self.halted {
                             self.entities_taken()
                         }
@@ -47213,8 +47275,7 @@ impl Network {
     // `entity_chunk_read`, in the order the IO thread read them (CAL-1267); a server stopping saves
     // what each brings, as each comes.
     fn entities_taken(mut self) {
-        while self.reads_waiting.len() > 0 {
-            let (d, pos, io, got) = self.reads_waiting.remove(0)
+        while let (d, pos, io, got) = self.reads_waiting.pop_first() {
             self.link.entities_read(d, pos, io, got)
             _ = self.entity_chunk_read(d, pos, io, got)
             if self.halted {
@@ -49066,8 +49127,7 @@ impl Network {
         let n = self.world.natural.take() else return out
         var place = self.spawn_place(d, List<SpawnerPlayer>(), [CREATURE])
         place.sky_darken = 0
-        var maker = self.mob_making(d)
-        maker.blocking = List<Aabb>()
+        var maker = self.mob_making_region(d)
         maker.region = true
         maker.ids = self.entity_ids
         maker.seeds = self.entity_seeds
@@ -49453,7 +49513,10 @@ impl Network {
         let k = pos.pack()
         var es = self.take_entities(d)
         let fresh = not es.loads.contains(k)
-        es.hidden = es.hidden.filter(|h| h != k)
+        es.hidden_set.remove(k)
+        if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
+            es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
+        }
         self.put_entities(d, es)
         if fresh {
             self.ask_entities(d, pos)
@@ -49647,10 +49710,14 @@ impl Network {
                 es.to_unload.insert(k)
             }
             // One that came hidden waits for its entities to be asked for, `hidden` (CAL-1247).
-            if change == FullChange.Hidden and fresh and not es.hidden.contains(k) {
+            if change == FullChange.Hidden and fresh and not es.hidden_set.contains(k) {
+                es.hidden_set.insert(k)
                 es.hidden.push(k)
-            } else if change != FullChange.Hidden and es.hidden.contains(k) {
-                es.hidden = es.hidden.filter(|h| h != k)
+            } else if change != FullChange.Hidden and es.hidden_set.contains(k) {
+                es.hidden_set.remove(k)
+                if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
+                    es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
+                }
             }
             // What's in it found again, or no longer, `startTracking` and `stopTracking`
             // (CAL-782). One that comes to be full in a pass is found once the main thread polls
@@ -50030,7 +50097,12 @@ impl Network {
         // hidden ones came, as vanilla's wait, `managedBlock`, runs the main thread's tasks, which
         // confirm it and ask for them, `updateChunkStatus` (CAL-1247).
         let held = self.take_entities(d)
-        let waiting = held.hidden.copy()
+        var waiting = List<i64>()
+        for k in held.hidden {
+            if held.hidden_set.contains(k) {
+                waiting.push(k)
+            }
+        }
         self.put_entities(d, held)
         for k in waiting {
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
@@ -77119,6 +77191,8 @@ impl Network {
         // What's made from the registries is made again from these: the commands, the item
         // codecs and the loot, which the levels share.
         self.commands = none
+        self.mob_kinds.clear()
+        self.envs_lent.clear()
         if self.items != none {
             var items = ItemCodecs.new(registries.copy())
             items.set_language(self.lang.copy())
@@ -84343,17 +84417,16 @@ impl Network {
         while self.envs_lent.len() <= d {
             self.envs_lent.push(none)
         }
-        let now = self.world.game_time
         var made: (Shared<Environment>, Shared<List<Tag>>)? = none
-        if let (at, env, biomes) = self.envs_lent[d] {
-            if at == now {
-                made = some((env.copy(), biomes.copy()))
-            }
+        if let (env, biomes) = self.envs_lent[d] {
+            made = some((env.copy(), biomes.copy()))
         }
         let (env, biomes) = made ?? {
             let biomes = if d < self.world.mobs.len() { self.world.mobs[d].attributes.copy() } else { List<Tag>() }
-            let fresh = (Shared(self.world.dims[d].environment.copy()), Shared(biomes))
-            self.envs_lent[d] = some((now, fresh.0.copy(), fresh.1.copy()))
+            var e = self.world.dims[d].environment.copy()
+            e.invalidate()
+            let fresh = (Shared(e), Shared(biomes))
+            self.envs_lent[d] = some((fresh.0.copy(), fresh.1.copy()))
             fresh
         }
         return Shared(LentEnvironment { env: env, biomes: biomes, clocks: self.world.clocks.copy(), rain: self.world.dims[d].weather.rain_level(), thunder: self.world.dims[d].weather.thunder_level() })
@@ -106255,19 +106328,31 @@ impl Network {
                 self.link.pass_end()
                 return false
             }
-            if unsafe { Instant.now() }.nanos_since(p.start) >= PASS_GIVES_UP_NANOS {
-                self.logs.push(Entry.warn(String("Gave up waiting on the server thread for chunks to load")).calcite(Look.Quiet))
-                self.link.pass_end()
-                return false
-            }
-            unsafe { thread.sleep(PASS_PARK_NANOS) }
-            for i in 0..self.levels.len() {
-                if p.takes(i) {
-                    self.pois_read_in(i)
-                    if not p.join {
-                        self.dimension_read(i)
-                        self.light_done_in(i)
+            loop {
+                if unsafe { Instant.now() }.nanos_since(p.start) >= PASS_GIVES_UP_NANOS {
+                    self.logs.push(Entry.warn(String("Gave up waiting on the server thread for chunks to load")).calcite(Look.Quiet))
+                    self.link.pass_end()
+                    return false
+                }
+                unsafe { thread.sleep(PASS_PARK_NANOS) }
+                var arrived = false
+                for i in 0..self.levels.len() {
+                    if p.takes(i) {
+                        if self.pois_read_in(i) {
+                            arrived = true
+                        }
+                        if not p.join {
+                            if self.dimension_read(i) {
+                                arrived = true
+                            }
+                            if self.light_done_in(i) {
+                                arrived = true
+                            }
+                        }
                     }
+                }
+                if arrived or self.link.recording() {
+                    break
                 }
             }
         }
@@ -107088,21 +107173,27 @@ impl Network {
     // read, as the server's loop hands it over, then what it comes to (D178).
     fn chunks_read(mut self) {
         for dim in 0..self.levels.len() {
-            self.dimension_read(dim)
+            _ = self.dimension_read(dim)
         }
     }
 
     // Takes in what the dimension's IO thread and chunk workers have done, as `chunks_read`, the
     // random sequences with it, as what it comes to may drop.
-    fn dimension_read(mut self, dim: usize) {
+    fn dimension_read(mut self, dim: usize) -> bool {
         var done = self.levels[dim].take_done()
         if done.is_empty() {
-            return
+            return false
         }
         self.sequences_to(dim)
+        let batch_pump = not self.link.recording() and not self.link.replaying()
+        var need_pump = false
         while let d = done.pop_first() {
             match d {
                 Done.Region(region, lines, presence) => {
+                    if need_pump {
+                        self.levels[dim].pump()
+                        need_pump = false
+                    }
                     self.link.region_read(dim, region, lines, presence)
                     _ = self.levels[dim].read_region(region, lines, presence)
                 },
@@ -107116,9 +107207,19 @@ impl Network {
                     }
                     self.link.chunk_read(dim, pos, io, bytes)
                     let given = self.fresh_ids(dim, pos, loaded)
-                    _ = self.levels[dim].read_chunk(pos, io, given, made)
+                    if batch_pump {
+                        if self.levels[dim].read_chunk_unpumped(pos, io, given, made) {
+                            need_pump = true
+                        }
+                    } else {
+                        _ = self.levels[dim].read_chunk(pos, io, given, made)
+                    }
                 },
                 Done.Withdrawn(pos, io, made) => {
+                    if need_pump {
+                        self.levels[dim].pump()
+                        need_pump = false
+                    }
                     self.link.chunk_withdrawn(dim, pos, io, made)
                     _ = self.levels[dim].withdrawn(pos, io, made)
                 },
@@ -107208,7 +107309,11 @@ impl Network {
             }
             self.level_lines()
         }
+        if need_pump {
+            self.levels[dim].pump()
+        }
         self.levels[dim].dispatch()
+        return true
     }
 
     // Takes in each step each dimension's light thread has done, recording it, as the server's
@@ -107220,14 +107325,14 @@ impl Network {
     // another order otherwise (D515).
     fn light_done(mut self) {
         for dim in 0..self.levels.len() {
-            self.light_done_in(dim)
+            _ = self.light_done_in(dim)
         }
     }
 
     // `light_done` of the dimension `dim` alone.
-    fn light_done_in(mut self, dim: usize) {
+    fn light_done_in(mut self, dim: usize) -> bool {
         if dim >= self.levels.len() {
-            return
+            return false
         }
         var any = false
         while let d = self.levels[dim].take_light() {
@@ -107247,6 +107352,7 @@ impl Network {
         if any {
             self.levels[dim].dispatch()
         }
+        return any
     }
 
     // Sends a packet, its ID and fields, to every player in the world but the one being handled.
@@ -114003,7 +114109,7 @@ fn riders_range(es: LevelEntities, id: i32) -> i32 {
 fn riders_ranges(es: mut LevelEntities) {
     var ranges = List<(i32, i32)>()
     for (id, tr) in es.trackers {
-        if tr.riders != 0 or not es.list.passengers_of(id).is_empty() {
+        if tr.riders != 0 or es.list.has_passengers(id) {
             ranges.push((id, riders_range(es, id)))
         }
     }

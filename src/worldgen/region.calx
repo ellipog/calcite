@@ -164,6 +164,9 @@ pub struct RegionChunk {
     pub block_entities: List<BlockEntity>
     pub block_ticks: List<Tick>
     pub fluid_ticks: List<Tick>
+    // Lazy O(1) dedup index for scheduled ticks once a chunk accumulates >= 8 entries.
+    block_tick_set: OpenHashSet<u64>? = none
+    fluid_tick_set: OpenHashSet<u64>? = none
     pub entities: List<Tag>
     /// Whether its `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG` heightmaps were read, `get_height`,
     /// which a running level's chunk holds from then on as they were primed (CAL-472, CAL-912).
@@ -860,6 +863,8 @@ impl RegionChunk {
         unsafe {
             let sp = f.states.as_ptr()
             let ep = facts.table.entries_ptr()
+            var solid_u16: u16 = 0u16
+            var has_solid = false
             for s in 0..sections {
                 var n = 0
                 var plain = true
@@ -868,24 +873,52 @@ impl RegionChunk {
                     var i = base
                     let end = base + 4096
                     while i < end {
-                        let b0 = sp.add(i).read()
-                        let b1 = sp.add(i + 1).read()
-                        let b2 = sp.add(i + 2).read()
-                        let b3 = sp.add(i + 3).read()
-                        if (b0 | b1 | b2 | b3) != 0u16 {
-                            plain = false
-                            if b0 == b1 and b0 == b2 and b0 == b3 {
-                                if (ep.add(usize(b0)).read() & AIR) == 0 {
-                                    n += 4
-                                }
-                            } else {
-                                if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
-                                if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
-                                if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
-                                if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                        let p = sp.add(i)
+                        var any: u16 = 0u16
+                        for k in 0..16usize {
+                            any = any | p.add(k).read()
+                        }
+                        if any == 0u16 {
+                            i += 16usize
+                            continue
+                        }
+                        plain = false
+                        if has_solid {
+                            var diff: u16 = 0u16
+                            for k in 0..16usize {
+                                diff = diff | (p.add(k).read() ^ solid_u16)
+                            }
+                            if diff == 0u16 {
+                                n += 16
+                                i += 16usize
+                                continue
                             }
                         }
-                        i += 4
+                        var j: usize = 0
+                        while j < 16usize {
+                            let b0 = p.add(j).read()
+                            let b1 = p.add(j + 1).read()
+                            let b2 = p.add(j + 2).read()
+                            let b3 = p.add(j + 3).read()
+                            if (b0 | b1 | b2 | b3) != 0u16 {
+                                if b0 == b1 and b0 == b2 and b0 == b3 {
+                                    if has_solid and b0 == solid_u16 {
+                                        n += 4
+                                    } else if (ep.add(usize(b0)).read() & AIR) == 0 {
+                                        n += 4
+                                        solid_u16 = b0
+                                        has_solid = true
+                                    }
+                                } else {
+                                    if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
+                                    if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
+                                    if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
+                                    if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                                }
+                            }
+                            j += 4usize
+                        }
+                        i += 16usize
                     }
                 } else {
                     for i in base..base + 4096 {
@@ -908,8 +941,7 @@ impl RegionChunk {
             }
         }
         if kept < sections {
-            let trimmed = first_states(f.states, kept * 4096)
-            f.states = trimmed
+            f.states.truncate(kept * 4096)
         }
         var finals = List<List<i32>>()
         var primed = List<bool>()
@@ -2098,24 +2130,6 @@ fn grown_states(states: List<u16>, n: usize, air: u16) -> List<u16> {
     return out
 }
 
-// The first `n` states, in a list just that long.
-fn first_states(states: List<u16>, n: usize) -> List<u16> {
-    var out = List<u16>()
-    if n == 0 {
-        return out
-    }
-    out.reserve(n)
-    unsafe {
-        let d = out.as_mut_ptr()
-        let s = states.as_ptr()
-        for k in 0..n {
-            d.add(k).write(s.add(k).read())
-        }
-        out.set_len(n)
-    }
-    return out
-}
-
 // Where a feature sets blocks as chunks generate (D595).
 impl FeatureAccess for Region {
     fn feature_set(mut self, facts: Facts, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
@@ -2226,10 +2240,44 @@ impl BlockAccess for Region {
         if self.chunks[c].imposter {
             return
         }
-        for t in self.chunks[c].block_ticks {
-            if t.kind == block and t.x == x and t.y == y and t.z == z {
-                return
+        let fast_key = y >= -4096 and y < 1044480 and block < 1048576u32
+        let k = if fast_key { ((u64(block) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15)) } else { 0u64 }
+        if fast_key and self.chunks[c].block_tick_set != none {
+            if let s = mut self.chunks[c].block_tick_set {
+                if s.contains(k) {
+                    return
+                }
+                s.insert(k)
             }
+        } else if fast_key and self.chunks[c].block_ticks.len() >= 8usize {
+            var s = OpenHashSet<u64>()
+            var all_fit = true
+            for t in self.chunks[c].block_ticks {
+                if t.kind == block and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+                if t.y >= -4096 and t.y < 1044480 and t.kind < 1048576u32 {
+                    s.insert(((u64(t.kind) & 0xFFFFFu64) << 28) | (u64.wrap(t.y + 4096) << 8) | u64.wrap(((t.z & 15) << 4) | (t.x & 15)))
+                } else {
+                    all_fit = false
+                }
+            }
+            if all_fit {
+                s.insert(k)
+                self.chunks[c].block_tick_set = some(s)
+            }
+        } else {
+            for t in self.chunks[c].block_ticks {
+                if t.kind == block and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+            }
+            if not fast_key {
+                self.chunks[c].block_tick_set = none
+            }
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         if c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
@@ -2247,10 +2295,44 @@ impl BlockAccess for Region {
         if self.chunks[c].imposter {
             return
         }
-        for t in self.chunks[c].fluid_ticks {
-            if t.kind == fluid and t.x == x and t.y == y and t.z == z {
-                return
+        let fast_key = y >= -4096 and y < 1044480 and fluid < 1048576u32
+        let k = if fast_key { ((u64(fluid) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15)) } else { 0u64 }
+        if fast_key and self.chunks[c].fluid_tick_set != none {
+            if let s = mut self.chunks[c].fluid_tick_set {
+                if s.contains(k) {
+                    return
+                }
+                s.insert(k)
             }
+        } else if fast_key and self.chunks[c].fluid_ticks.len() >= 8usize {
+            var s = OpenHashSet<u64>()
+            var all_fit = true
+            for t in self.chunks[c].fluid_ticks {
+                if t.kind == fluid and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+                if t.y >= -4096 and t.y < 1044480 and t.kind < 1048576u32 {
+                    s.insert(((u64(t.kind) & 0xFFFFFu64) << 28) | (u64.wrap(t.y + 4096) << 8) | u64.wrap(((t.z & 15) << 4) | (t.x & 15)))
+                } else {
+                    all_fit = false
+                }
+            }
+            if all_fit {
+                s.insert(k)
+                self.chunks[c].fluid_tick_set = some(s)
+            }
+        } else {
+            for t in self.chunks[c].fluid_ticks {
+                if t.kind == fluid and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+            }
+            if not fast_key {
+                self.chunks[c].fluid_tick_set = none
+            }
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         if c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
@@ -2261,6 +2343,12 @@ impl BlockAccess for Region {
     /// Whether the block has a tick of `block` scheduled: `hasScheduledTick`.
     fn has_block_tick(self, block: u32, x: i32, y: i32, z: i32) -> bool {
         let c = self.chunk_at(x, z) else return false
+        if y >= -4096 and y < 1044480 and block < 1048576u32 {
+            if let s = self.chunks[c].block_tick_set {
+                let k = ((u64(block) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15))
+                return s.contains(k)
+            }
+        }
         for t in self.chunks[c].block_ticks {
             if t.kind == block and t.x == x and t.y == y and t.z == z {
                 return true

@@ -4,7 +4,7 @@
 module world.chunk
 
 import protocol.play.{ChunkData, Heightmap as SentHeightmap}
-import std.palette.{BitStorage, PalettedContainer, Strategy}
+import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BiomeContainer}
 import world.block_facts.{poi_states}
 import world.block_flags.{AIR, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
@@ -108,6 +108,11 @@ impl BlockStates {
     /// Raw packed flags + heightmap bits entry for `state`.
     pub fn entry(self, state: u32) -> u32 {
         return self.entries[usize(state)]
+    }
+
+    /// True if `state` is a point-of-interest block state.
+    pub fn is_poi(self, state: u32) -> bool {
+        return self.entries[usize(state)] & POI != 0
     }
 
     /// Raw pointer to packed state flags entries for unchecked hot loops.
@@ -233,6 +238,7 @@ pub struct Section {
     ticking_fluid_count: i32
     light_count: i32 = 0
     poi_count: i32 = 0
+    packed_blocks: Shared<Packed>? = none
 }
 
 impl Section {
@@ -253,6 +259,16 @@ impl Section {
         return Section { block_container: states, biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi }
     }
 
+    /// A section with precomputed counts and a cached disk-packed representation of `states`
+    /// matching `PalettedContainer.pack()`, invalidated on any `set_block`.
+    pub fn from_counted_packed(states: own PalettedContainer, biomes: own BiomeContainer, packed_blocks: own Shared<Packed>?, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
+        return Section { block_container: states, biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, packed_blocks: packed_blocks }
+    }
+
+    pub fn packed_blocks_cached(self) -> Shared<Packed>? {
+        return self.packed_blocks.copy()
+    }
+
     /// The state at `x`, `y`, `z`, each from 0 to 15.
     @track_caller
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
@@ -263,6 +279,7 @@ impl Section {
     /// `LevelChunkSection.setBlockState` does.
     @track_caller
     pub fn set_block(mut self, table: BlockStates, x: i32, y: i32, z: i32, state: u32) -> u32 {
+        self.packed_blocks = none
         let old = self.block_container.get_and_set(x, y, z, state)
         self.count(table.flags(old), -1)
         self.count(table.flags(state), 1)
@@ -655,6 +672,17 @@ impl Chunk {
         }
     }
 
+    pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].packed_blocks_cached()
+        }
+        return match self.kept[index] {
+            some(s) => s.value.packed_blocks_cached(),
+            none => none,
+        }
+    }
+
     /// The 16 × 16 × 16 biomes of the section at `index`, from the bottom, as `section(index).biomes()`
     /// gives them, without copying its block states too.
     @track_caller
@@ -785,6 +813,27 @@ impl Chunk {
             some(s) => s.value.block(x, y, z),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
+    }
+
+    /// Bitmask of sections `0..min(section_count, 64)` that have a random-ticking block or fluid.
+    pub fn ticking_mask(self) -> u64 {
+        var mask = 0u64
+        let n = self.place.len().min(64usize)
+        for i in 0..n {
+            let p = self.place[i]
+            let ticks = if p != SHARED {
+                self.mine[usize(p)].ticking() > 0 or self.mine[usize(p)].ticking_fluids() > 0
+            } else {
+                match self.kept[i] {
+                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
+                    none => false,
+                }
+            }
+            if ticks {
+                mask |= 1u64 << u64(i)
+            }
+        }
+        return mask
     }
 
     /// Whether the section at `index`, from the bottom, has a block or fluid that ticks at
@@ -1281,6 +1330,42 @@ unsafe fn read_be_u64(ptr: *const u8, off: usize) -> u64 {
     }
 }
 
+fn packed_equal(a: Packed, b: Packed) -> bool {
+    let pn = a.palette.len()
+    if pn != b.palette.len() {
+        return false
+    }
+    unsafe {
+        let pa = a.palette.as_ptr()
+        let pb = b.palette.as_ptr()
+        for i in 0..pn {
+            if pa.add(i).read() != pb.add(i).read() {
+                return false
+            }
+        }
+    }
+    match a.data {
+        none => return b.data == none,
+        some(da) => {
+            let db = b.data else return false
+            let dn = da.len()
+            if dn != db.len() {
+                return false
+            }
+            unsafe {
+                let pa = da.as_ptr()
+                let pb = db.as_ptr()
+                for i in 0..dn {
+                    if pa.add(i).read() != pb.add(i).read() {
+                        return false
+                    }
+                }
+            }
+            return true
+        },
+    }
+}
+
 fn bytes_equal(a: List<u8>, b: List<u8>) -> bool {
     let n = a.len()
     if n != b.len() {
@@ -1442,6 +1527,13 @@ fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut 
             }
         }
         return
+    }
+    if let pa_pk = fresh.packed_blocks {
+        if let pb_pk = was.packed_blocks {
+            if packed_equal(pa_pk.value, pb_pk.value) {
+                return
+            }
+        }
     }
     wire_a.clear()
     fresh.block_container.write(mut wire_a)
