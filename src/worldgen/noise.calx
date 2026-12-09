@@ -612,15 +612,122 @@ impl Lattice {
             x_p0[ix] = self.permute(fx)
             x_p1[ix] = self.permute(fx + 1)
         }
-        var xy00_t: [u8; 512] = [0u8; 512]
-        var xy01_t: [u8; 512] = [0u8; 512]
-        var xy10_t: [u8; 512] = [0u8; 512]
-        var xy11_t: [u8; 512] = [0u8; 512]
         var d00: [f32; 16] = [0.0f32; 16]
         var d10: [f32; 16] = [0.0f32; 16]
         var d01: [f32; 16] = [0.0f32; 16]
         var d11: [f32; 16] = [0.0f32; 16]
         var index: usize = 0
+        // Ultra-compact path for low-frequency octaves (`nruns <= 4`): 128-byte XY table vs 2 KiB.
+        if nruns <= 4 and not (nruns == ny or (not masked and nruns * 4 >= ny and ny >= 8)) {
+            var xy00_s: [u8; 32] = [0u8; 32]
+            var xy01_s: [u8; 32] = [0u8; 32]
+            var xy10_s: [u8; 32] = [0u8; 32]
+            var xy11_s: [u8; 32] = [0u8; 32]
+            for ix in 0..nx {
+                let x0 = x_p0[ix]
+                let x1 = x_p1[ix]
+                let xbase = ix * nruns
+                for r in 0..nruns {
+                    let fy = cells[usize(run_start[r]) & 63usize]
+                    let m = (xbase + r) & 31usize
+                    xy00_s[m] = u8.wrap(self.permute(x0 + fy))
+                    xy01_s[m] = u8.wrap(self.permute(x0 + fy + 1))
+                    xy10_s[m] = u8.wrap(self.permute(x1 + fy))
+                    xy11_s[m] = u8.wrap(self.permute(x1 + fy + 1))
+                }
+            }
+            unsafe {
+                let bp_base = buffer.as_mut_ptr()
+                let mp_base = mask.as_ptr()
+                for iz in 0..v.size_z {
+                    let bz_f = f64(v.block_z(iz))
+                    let z = wrap(if point_scale { (bz_f * xz_scale) * freq } else { bz_f * xz_eff }) + self.z
+                    let fz = floor(z)
+                    let rz = f32.nearest(z - f64(fz))
+                    let rz1 = rz - 1.0f32
+                    let az = smoothstep(rz)
+                    for ix in 0..nx {
+                        let rx = x_rx[ix]
+                        let rx1 = rx - 1.0f32
+                        let ax = x_ax[ix]
+                        for g in 0..16usize {
+                            let gx = GRAD_X[g]
+                            let gz = GRAD_Z[g]
+                            d00[g] = gx * rx + gz * rz
+                            d10[g] = gx * rx1 + gz * rz
+                            d01[g] = gx * rx + gz * rz1
+                            d11[g] = gx * rx1 + gz * rz1
+                        }
+                        let xbase = ix * nruns
+                        let bp = bp_base.add(index)
+                        for r in 0..nruns {
+                            let iy = usize(run_start[r]).min(ny)
+                            let end = usize(run_end[r]).min(ny)
+                            if masked {
+                                var wanted = false
+                                for k in iy..end {
+                                    if mp_base.add(index + k).read() != 0u8 {
+                                        wanted = true
+                                        break
+                                    }
+                                }
+                                if not wanted {
+                                    continue
+                                }
+                            }
+                            let m = (xbase + r) & 31usize
+                            let g000 = self.grad(i32(xy00_s[m]) + fz)
+                            let g100 = self.grad(i32(xy10_s[m]) + fz)
+                            let g010 = self.grad(i32(xy01_s[m]) + fz)
+                            let g110 = self.grad(i32(xy11_s[m]) + fz)
+                            let g001 = self.grad(i32(xy00_s[m]) + fz + 1)
+                            let g101 = self.grad(i32(xy10_s[m]) + fz + 1)
+                            let g011 = self.grad(i32(xy01_s[m]) + fz + 1)
+                            let g111 = self.grad(i32(xy11_s[m]) + fz + 1)
+                            let d000 = d00[g000]
+                            let d100 = d10[g100]
+                            let d010 = d00[g010]
+                            let d110 = d10[g110]
+                            let d001 = d01[g001]
+                            let d101 = d11[g101]
+                            let d011 = d01[g011]
+                            let d111 = d11[g111]
+                            let y000 = GRAD_Y[g000]
+                            let y100 = GRAD_Y[g100]
+                            let y010 = GRAD_Y[g010]
+                            let y110 = GRAD_Y[g110]
+                            let y001 = GRAD_Y[g001]
+                            let y101 = GRAD_Y[g101]
+                            let y011 = GRAD_Y[g011]
+                            let y111 = GRAD_Y[g111]
+                            for k in iy..end {
+                                let ry = fractions[k]
+                                let ry1 = ry - 1.0f32
+                                let value = lerp3(
+                                    ax, steps[k], az,
+                                    d000 + y000 * ry,
+                                    d100 + y100 * ry,
+                                    d010 + y010 * ry1,
+                                    d110 + y110 * ry1,
+                                    d001 + y001 * ry,
+                                    d101 + y101 * ry,
+                                    d011 + y011 * ry1,
+                                    d111 + y111 * ry1,
+                                )
+                                let q = bp.add(k)
+                                q.write(q.read() + amplitude * value)
+                            }
+                        }
+                        index += ny
+                    }
+                }
+            }
+            return
+        }
+        var xy00_t: [u8; 512] = [0u8; 512]
+        var xy01_t: [u8; 512] = [0u8; 512]
+        var xy10_t: [u8; 512] = [0u8; 512]
+        var xy11_t: [u8; 512] = [0u8; 512]
         let use_dense = nruns == ny or (not masked and nruns * 4 >= ny and ny >= 8)
         unsafe {
             let bp_base = buffer.as_mut_ptr()
