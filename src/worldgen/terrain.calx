@@ -920,14 +920,18 @@ pub struct Aquifer {
     surfaces: SurfaceLevels
     // The grid cell the twelve near cells were found about, and each one's index and location,
     // in the order `computeSubstance` looks at them.
-    near_at: (i32, i32, i32)
+    near_xa: i32
+    near_ya: i32
+    near_za: i32
     near_index: [usize; 12]
     near_x: [i32; 12]
     near_y: [i32; 12]
     near_z: [i32; 12]
     // Horizontal squared distance `dx*dx + dz*dz` to the 12 near cells, hoisted across the up to
     // 12 vertical blocks of a column sharing `(x, ya, z)`.
-    xz_at: (i32, i32, i32)
+    xz_x: i32
+    xz_ya: i32
+    xz_z: i32
     near_xz2: [i32; 12]
     // Chunk-wide per-(xa, ya, za) band uniformity cache:
     // band_state: 0 = unchecked, 1 = non-uniform, 2 = uniform across all 12 near cells.
@@ -958,12 +962,16 @@ impl Aquifer {
             size_y: 0,
             size_z: 0,
             surfaces: levels,
-            near_at: (i32.MIN, i32.MIN, i32.MIN),
+            near_xa: i32.MIN,
+            near_ya: i32.MIN,
+            near_za: i32.MIN,
             near_index: [0; 12],
             near_x: [0; 12],
             near_y: [0; 12],
             near_z: [0; 12],
-            xz_at: (i32.MIN, i32.MIN, i32.MIN),
+            xz_x: i32.MIN,
+            xz_ya: i32.MIN,
+            xz_z: i32.MIN,
             near_xz2: [0; 12],
             pure_samplers: false,
             band_state: [],
@@ -1156,24 +1164,23 @@ impl Aquifer {
         let za = (z + -5) >> 4
         if self.band_in_bounds(xa, ya, za) {
             let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
-            let bs = self.band_state[bidx]
+            let bs = unsafe { self.band_state.as_ptr().add(bidx).read() }
             if bs == 2u8 {
-                let fluid = if y < self.band_level[bidx] { self.band_fluid[bidx] } else { AIR_STATE }
+                let bl = unsafe { self.band_level.as_ptr().add(bidx).read() }
+                let bf = unsafe { self.band_fluid.as_ptr().add(bidx).read() }
+                let fluid = if y < bl { bf } else { AIR_STATE }
                 if not (s.is_water(fluid) and (y - 1 < lava_below or (s.fluid_lava and y - 1 < s.sea_level))) {
                     self.schedule = false
                     return fluid
                 }
             } else if bs == 1u8 {
-                // Every cell in this band has level <= band_level[bidx], so at y >= max_level + 5
-                // every cell is AIR and pressure(a, b) <= -4.4 < 0 (barrier noise is never sampled
-                // and density + b <= 0 cannot become solid).
-                if y >= self.band_level[bidx] + 5 {
+                if y >= unsafe { self.band_level.as_ptr().add(bidx).read() } + 5 {
                     self.schedule = false
                     return AIR_STATE
                 }
             } else if self.pure_samplers {
-                let hits = self.band_hits[bidx] + 1u8
-                self.band_hits[bidx] = hits
+                let hits = unsafe { self.band_hits.as_ptr().add(bidx).read() } + 1u8
+                unsafe { self.band_hits.as_mut_ptr().add(bidx).write(hits) }
                 if hits == 2u8 {
                     if let st = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
                         let fluid = st.at(y)
@@ -1181,55 +1188,63 @@ impl Aquifer {
                             self.schedule = false
                             return fluid
                         }
-                    } else if self.band_state[bidx] == 1u8 and y >= self.band_level[bidx] + 5 {
+                    } else if unsafe { self.band_state.as_ptr().add(bidx).read() } == 1u8 and y >= unsafe { self.band_level.as_ptr().add(bidx).read() } + 5 {
                         self.schedule = false
                         return AIR_STATE
                     }
                 }
             }
         }
-        if self.near_at != (xa, ya, za) {
+        if self.near_xa != xa or self.near_ya != ya or self.near_za != za {
             try self.find_near(xa, ya, za)
-            self.xz_at = (i32.MIN, i32.MIN, i32.MIN)
+            self.xz_x = i32.MIN
         }
-        if self.xz_at != (x, ya, z) {
+        if self.xz_x != x or self.xz_ya != ya or self.xz_z != z {
             for k in 0..12usize {
                 let dx = self.near_x[k] - x
                 let dz = self.near_z[k] - z
                 self.near_xz2[k] = dx * dx + dz * dz
             }
-            self.xz_at = (x, ya, z)
+            self.xz_x = x
+            self.xz_ya = ya
+            self.xz_z = z
         }
-        // Vectorizable key computation + branchless min-tree for top-2 (zero branch mispredicts).
+        // Vectorizable key computation + inline branchless min-tree for top-2 (zero calls/mispredicts).
         var keys: [i32; 12] = [0; 12]
         for k in 0..12usize {
             let dy = self.near_y[k] - y
             keys[k] = ((self.near_xz2[k] + dy * dy) << 4) | (15 - i32.wrap(k))
         }
         let k1 = keys[0].min(keys[1]).min(keys[2].min(keys[3])).min(keys[4].min(keys[5])).min(keys[6].min(keys[7])).min(keys[8].min(keys[9])).min(keys[10].min(keys[11]))
-        let k2 = least_above(keys, k1)
+        let ka = (if keys[0] > k1 { keys[0] } else { i32.MAX }).min(if keys[1] > k1 { keys[1] } else { i32.MAX })
+        let kb = (if keys[2] > k1 { keys[2] } else { i32.MAX }).min(if keys[3] > k1 { keys[3] } else { i32.MAX })
+        let kc = (if keys[4] > k1 { keys[4] } else { i32.MAX }).min(if keys[5] > k1 { keys[5] } else { i32.MAX })
+        let kd = (if keys[6] > k1 { keys[6] } else { i32.MAX }).min(if keys[7] > k1 { keys[7] } else { i32.MAX })
+        let ke = (if keys[8] > k1 { keys[8] } else { i32.MAX }).min(if keys[9] > k1 { keys[9] } else { i32.MAX })
+        let kf = (if keys[10] > k1 { keys[10] } else { i32.MAX }).min(if keys[11] > k1 { keys[11] } else { i32.MAX })
+        let k2 = ka.min(kb).min(kc.min(kd)).min(ke.min(kf))
         let d1 = k1 >> 4
         let d2 = k2 >> 4
-        let c1 = self.near_index[usize.wrap(15 - (k1 & 15))]
-        if not self.known[c1] {
+        let c1 = self.near_index[usize.wrap((15 - (k1 & 15)).min(11))]
+        if not unsafe { self.known.as_ptr().add(c1).read() } {
             try self.learn(p, mut ctx, s, c1)
         }
-        let st1 = self.status(c1)
-        let fluid = st1.at(y)
+        let st1 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c1).read(), state: self.fluids.as_ptr().add(c1).read() } }
+        let fluid = if y < st1.level { st1.state } else { AIR_STATE }
         let diff12 = d2 - d1
         if diff12 >= 45 {
             self.schedule = false
             return fluid
         }
-        let c2 = self.near_index[usize.wrap(15 - (k2 & 15))]
+        let c2 = self.near_index[usize.wrap((15 - (k2 & 15)).min(11))]
         let sim12 = similarity(d1, d2)
         if diff12 >= 25 {
             if sim12 >= FLOWING {
-                if not self.known[c2] {
+                if not unsafe { self.known.as_ptr().add(c2).read() } {
                     try self.learn(p, mut ctx, s, c2)
                 }
-                let st2 = self.status(c2)
-                self.schedule = not st1.same(st2)
+                let st2 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c2).read(), state: self.fluids.as_ptr().add(c2).read() } }
+                self.schedule = st1.level != st2.level or st1.state != st2.state
             } else {
                 self.schedule = false
             }
@@ -1243,22 +1258,22 @@ impl Aquifer {
         let k4 = least_above(keys, k3)
         let d3 = k3 >> 4
         let d4 = k4 >> 4
-        let c3 = self.near_index[usize.wrap(15 - (k3 & 15))]
-        let c4 = self.near_index[usize.wrap(15 - (k4 & 15))]
+        let c3 = self.near_index[usize.wrap((15 - (k3 & 15)).min(11))]
+        let c4 = self.near_index[usize.wrap((15 - (k4 & 15)).min(11))]
         var barrier = f64.NAN
-        if not self.known[c2] {
+        if not unsafe { self.known.as_ptr().add(c2).read() } {
             try self.learn(p, mut ctx, s, c2)
         }
-        let st2 = self.status(c2)
+        let st2 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c2).read(), state: self.fluids.as_ptr().add(c2).read() } }
         let b12 = sim12 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st2)
         if density + b12 > 0.0 {
             self.schedule = false
             return SOLID
         }
-        if not self.known[c3] {
+        if not unsafe { self.known.as_ptr().add(c3).read() } {
             try self.learn(p, mut ctx, s, c3)
         }
-        let st3 = self.status(c3)
+        let st3 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c3).read(), state: self.fluids.as_ptr().add(c3).read() } }
         let sim13 = similarity(d1, d3)
         if sim13 > 0.0 {
             let b13 = sim12 * sim13 * try self.pressure(p, mut ctx, s, x, y, z, mut barrier, st1, st3)
@@ -1275,17 +1290,17 @@ impl Aquifer {
                 return SOLID
             }
         }
-        let flow12 = not st1.same(st2)
-        let flow23 = sim23 >= FLOWING and not st2.same(st3)
-        let flow13 = sim13 >= FLOWING and not st1.same(st3)
+        let flow12 = st1.level != st2.level or st1.state != st2.state
+        let flow23 = sim23 >= FLOWING and (st2.level != st3.level or st2.state != st3.state)
+        let flow13 = sim13 >= FLOWING and (st1.level != st3.level or st1.state != st3.state)
         if not flow12 and not flow23 and not flow13 {
             var schedule = false
             if sim13 >= FLOWING and similarity(d1, d4) >= FLOWING {
-                if not self.known[c4] {
+                if not unsafe { self.known.as_ptr().add(c4).read() } {
                     try self.learn(p, mut ctx, s, c4)
                 }
-                let st4 = self.status(c4)
-                schedule = not st1.same(st4)
+                let st4 = unsafe { FluidStatus { level: self.levels.as_ptr().add(c4).read(), state: self.fluids.as_ptr().add(c4).read() } }
+                schedule = st1.level != st4.level or st1.state != st4.state
             }
             self.schedule = schedule
         } else {
@@ -1415,7 +1430,9 @@ impl Aquifer {
                 }
             }
         }
-        self.near_at = (xa, ya, za)
+        self.near_xa = xa
+        self.near_ya = ya
+        self.near_za = za
     }
 
     /// `calculatePressure`: how much the barrier between two aquifers holds, sampling the
