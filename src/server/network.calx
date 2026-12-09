@@ -22813,9 +22813,9 @@ impl Network {
             if let (px, py, pz) = place {
                 self.post_unmade(d, "minecraft:shear", px, py, pz)
             }
-        }
-        if let (source, sx, sy, sz) = heard {
-            self.levels[d].play_sound_from_source(String("item.shears.snip"), sx, sy, sz, source, 1.0f32, 1.0f32)
+            if let (source, sx, sy, sz) = heard {
+                self.levels[d].play_sound_from_source(String("item.shears.snip"), sx, sy, sz, source, 1.0f32, 1.0f32)
+            }
         }
         self.send_level_events(d)
     }
@@ -23768,8 +23768,15 @@ impl Network {
         }
         if con.player.vehicle != none {
             es.list.unseat_player(pid)
-            let offs = es.list.take_players_off()
+            let offs = es.list.take_player_off(pid)
+            let said = es.list.take_said()
+            let synced = es.list.take_synced()
             self.put_entities(d, es)
+            let heard = not said.is_empty()
+            self.play_said_with(d, said, synced, mut con)
+            if heard {
+                self.send_level_events_with(d, mut con)
+            }
             for off in offs {
                 self.player_off(d, mut con, off.copy())
             }
@@ -23854,6 +23861,23 @@ impl Network {
         }
         var es = self.take_entities(d)
         let offs = es.list.take_players_off()
+        self.put_entities(d, es)
+        for off in offs {
+            let slot = self.slot_of_entity(off.rider) else continue
+            var con = self.connections[slot].take() else continue
+            self.player_off(d, mut con, off.copy())
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // The level `d`'s players who got off `vehicle` since, leaving other vehicles' dismounts
+    // queued for their own `Shown.PlayersOff` (CAL-1473).
+    fn players_got_off_vehicle(mut self, d: usize, vehicle: i32) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        var es = self.take_entities(d)
+        let offs = es.list.take_players_off_vehicle(vehicle)
         self.put_entities(d, es)
         for off in offs {
             let slot = self.slot_of_entity(off.rider) else continue
@@ -23953,13 +23977,31 @@ impl Network {
     // their vehicle seats them, `positionRider`, a boat turning them to within 105 degrees of its
     // own yaw, `clampRotation` (CAL-315), their fall forgotten, `LivingEntity.rideTick`, and how
     // far it took them counted, as a float rounded, `checkRidingStatistics`.
-    fn player_ride_tick(mut self, d: usize, _vehicle: i32, pid: i32) {
+    fn player_ride_tick(mut self, d: usize, vehicle: i32, pid: i32) {
         let slot = self.slot_of_entity(pid) else return
+        var riding = false
         var shift = false
         if let c = self.connections[slot] {
+            riding = not c.player.removed and c.player.dim == d and c.player.vehicle == some(vehicle)
             shift = c.player.shift
         }
+        if not riding {
+            return
+        }
         if shift {
+            // `ServerLevel.tickPassenger` runs `Entity.commonTick()` before `Player.rideTick()`
+            // checks `wantsToStopRiding()` and calls `stopRiding()` (CAL-1473).
+            if let held = self.connections[slot].take() {
+                var con = held
+                if con.player.invulnerable_time > 0 {
+                    con.player.invulnerable_time -= 1
+                }
+                con.player.own_ticks += 1
+                con.player.old_x = con.player.x
+                con.player.old_y = con.player.y
+                con.player.old_z = con.player.z
+                self.connections[slot] = some(con)
+            }
             self.unseat_player(d, pid)
             return
         }
@@ -25093,14 +25135,6 @@ impl Network {
             return
         }
         let fast = self.levels[d].fast_lava
-        var es = self.take_entities(d)
-        es.list.tnt_explodes = self.world.explosions.tnt_explodes
-        es.list.mob_griefing = self.world.mob_griefing
-        es.list.game_time = self.world.game_time
-        es.list.hard = self.world.settings.difficulty == Difficulty.Hard
-        es.list.difficulty = self.world.settings.difficulty.id()
-        var sounds = List<EntitySound>()
-        es.list.level_random = some(self.levels[d].lend_random())
         let now = self.levels[d].game_time
         for push in pushes {
             var lid: (Aabb, (f64, f64, f64))? = none
@@ -25128,11 +25162,6 @@ impl Network {
             if players {
                 // The players in its way moved first, the level's random and its entities theirs
                 // to read as they move (D705).
-                match es.list.level_random.take() {
-                    some(r) => self.levels[d].give_back_random(r),
-                    none => panic("the entities kept the level's random"),
-                }
-                self.put_entities(d, es)
                 if let (b, (dx, dy, dz)) = lid {
                     if let (lf, m, t) = self.lend_moving(f) {
                         self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, List<i32>())
@@ -25144,13 +25173,19 @@ impl Network {
                 if let p = pushed {
                     self.piston_push_players(d, f, p, boxes.copy(), top, now, fast)
                 }
-                es = self.take_entities(d)
-                es.list.level_random = some(self.levels[d].lend_random())
             }
             let (lf, m, t) = self.lend_moving(f) else continue
             // Its players, where those in the way are now, as a minecart it pushes finds them
             // (CAL-841).
             let followers = self.followers(d, lf, f)
+            var sounds = List<EntitySound>()
+            var es = self.take_entities(d)
+            es.list.tnt_explodes = self.world.explosions.tnt_explodes
+            es.list.mob_griefing = self.world.mob_griefing
+            es.list.game_time = self.world.game_time
+            es.list.hard = self.world.settings.difficulty == Difficulty.Hard
+            es.list.difficulty = self.world.settings.difficulty.id()
+            es.list.level_random = some(self.levels[d].lend_random())
             if let codecs = self.items.take() {
                 if let (b, (dx, dy, dz)) = lid {
                     es.list.lid_push(lf, f, m, t, codecs, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
@@ -25163,43 +25198,43 @@ impl Network {
             self.living_facts = some(lf)
             self.movement = some(m)
             self.item_facts = some(t)
-        }
-        match es.list.level_random.take() {
-            some(r) => self.levels[d].give_back_random(r),
-            none => panic("the entities kept the level's random"),
-        }
-        let after = es.list.gone_after.copy()
-        let gone_at = es.list.gone_shown.copy()
-        let gone = es.list.take_gone()
-        let shown_by = es.list.shown_by.copy()
-        let shown_after = es.list.shown_after.copy()
-        let shown = es.list.take_shown()
-        var k = 0usize
-        var n = 0usize
-        for g in 0..gone.len() {
-            while n < shown.len() and (shown_after[n] < after[g] or (shown_after[n] == after[g] and n < gone_at[g])) {
+            match es.list.level_random.take() {
+                some(r) => self.levels[d].give_back_random(r),
+                none => panic("the entities kept the level's random"),
+            }
+            let after = es.list.gone_after.copy()
+            let gone_at = es.list.gone_shown.copy()
+            let gone = es.list.take_gone()
+            let shown_by = es.list.shown_by.copy()
+            let shown_after = es.list.shown_after.copy()
+            let shown = es.list.take_shown()
+            var k = 0usize
+            var n = 0usize
+            for g in 0..gone.len() {
+                while n < shown.len() and (shown_after[n] < after[g] or (shown_after[n] == after[g] and n < gone_at[g])) {
+                    k = self.play_until(d, sounds, k, shown_after[n])
+                    es = self.show(es, d, shown_by[n], shown[n])
+                    n += 1
+                }
+                k = self.play_until(d, sounds, k, after[g])
+                self.send_level_events(d)
+                self.item_gone(mut es, d, gone[g])
+                if not es.list.unscored.is_empty() {
+                    self.unscore(mut es, some(gone[g]))
+                }
+                es = self.knots_away(es, d, some(gone[g]))
+            }
+            while n < shown.len() {
                 k = self.play_until(d, sounds, k, shown_after[n])
                 es = self.show(es, d, shown_by[n], shown[n])
                 n += 1
             }
-            k = self.play_until(d, sounds, k, after[g])
+            es = self.knots_away(es, d, none)
+            _ = self.play_until(d, sounds, k, sounds.len())
             self.send_level_events(d)
-            self.item_gone(mut es, d, gone[g])
-            if not es.list.unscored.is_empty() {
-                self.unscore(mut es, some(gone[g]))
-            }
-            es = self.knots_away(es, d, some(gone[g]))
+            self.put_entities(d, es)
+            self.players_got_off(d)
         }
-        while n < shown.len() {
-            k = self.play_until(d, sounds, k, shown_after[n])
-            es = self.show(es, d, shown_by[n], shown[n])
-            n += 1
-        }
-        es = self.knots_away(es, d, none)
-        _ = self.play_until(d, sounds, k, sounds.len())
-        self.send_level_events(d)
-        self.put_entities(d, es)
-        self.players_got_off(d)
     }
 
     // The players of the level `d` as entities read them, `followers`, with the living's facts
@@ -25283,16 +25318,6 @@ impl Network {
             if let s = es.list.ghast_tick_synced(id, sounds.len()) {
                 ghast_syncs.push(s)
             }
-        }
-        // What happy ghasts made as things got on or off them (CAL-384), and their places synced
-        // as a rider got off in the entities' tick, `removePassenger`, after what was heard before
-        // each (CAL-1008).
-        let said_from = sounds.len()
-        sounds.extend(es.list.take_said())
-        for s in es.list.take_synced() {
-            var at = s
-            at.heard_before = said_from + s.heard_before
-            ghast_syncs.push(at)
         }
         // A player's ride, ticked once the entities are back (CAL-179).
         let ride = es.list.player_ride.take()
@@ -25402,6 +25427,17 @@ impl Network {
             k = self.play_until(d, sounds, k, shown_after[n])
             es = self.show(es, d, shown_by[n], shown[n])
             n += 1
+        }
+        // What happy ghasts made as things got on or off them (CAL-384), and their places synced
+        // as a rider got off in the entities' tick, `removePassenger`, after what was heard before
+        // each (CAL-1008). Drained after `shown` so `Shown.Travel` -> `riders_off` flushes portal
+        // ejection syncs/sounds to departing riders before `player_off` and `item_gone` (CAL-1473).
+        let said_from = sounds.len()
+        sounds.extend(es.list.take_said())
+        for s in es.list.take_synced() {
+            var at = s
+            at.heard_before = said_from + s.heard_before
+            ghast_syncs.push(at)
         }
         es = self.knots_away(es, d, none)
         for (id, now) in held {
@@ -25999,10 +26035,11 @@ impl Network {
             },
             Shown.PlayersOff => {
                 // The players a boat's bubble column threw off, each told at once, before its
-                // event 71 (CAL-1191).
+                // event 71 (CAL-1191); drain only vehicle `id`'s queued dismounts so multi-vehicle
+                // push batches keep each vehicle's dismount in order (CAL-1473).
                 self.send_level_events(d)
                 self.put_entities(d, es)
-                self.players_got_off(d)
+                self.players_got_off_vehicle(d, id)
                 return self.take_entities(d)
             },
             Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
@@ -58030,10 +58067,18 @@ impl Network {
             k -= 1
             let r = riders[k]
             var es = self.take_entities(d)
+            let flush_said = k == 0 or es.list.place(vehicle) != none
             if es.list.place(r) == none {
                 es.list.unseat_player(r)
-                let offs = es.list.take_players_off()
+                let offs = es.list.take_player_off(r)
+                let said = if flush_said { es.list.take_said() } else { List<EntitySound>() }
+                let synced = if flush_said { es.list.take_synced() } else { List<GhastSync>() }
                 self.put_entities(d, es)
+                let heard = not said.is_empty()
+                self.play_said(d, said, synced)
+                if heard {
+                    self.send_level_events(d)
+                }
                 for off in offs {
                     let slot = self.slot_of_entity(off.rider) else continue
                     var con = self.connections[slot].take() else continue
@@ -58046,7 +58091,14 @@ impl Network {
             if es.list.vehicle_of(r) == some(vehicle) {
                 es.list.stop_riding(r)
             }
+            let said = if flush_said { es.list.take_said() } else { List<EntitySound>() }
+            let synced = if flush_said { es.list.take_synced() } else { List<GhastSync>() }
             self.put_entities(d, es)
+            let heard = not said.is_empty()
+            self.play_said(d, said, synced)
+            if heard {
+                self.send_level_events(d)
+            }
             self.post_by_entity(d, "minecraft:entity_dismount", at, by)
             self.seat_now(d)
         }
@@ -58130,7 +58182,14 @@ impl Network {
                 // it (CAL-950).
                 es.list.players_now = self.players_as_targets(d)
                 _ = es.list.start_riding(r, vehicle, true)
+                let said = es.list.take_said()
+                let synced = es.list.take_synced()
                 self.put_entities(d, es)
+                let heard = not said.is_empty()
+                self.play_said(d, said, synced)
+                if heard {
+                    self.send_level_events(d)
+                }
             }
         }
     }
@@ -105374,6 +105433,39 @@ impl Network {
         // client, `dropChunk` asking `isAlive`, as one alive whom the End's credits take out is
         // (D586).
         con.player.removed = true
+        // `Entity.setRemoved(KILLED)` calls `stopRiding()` when `reason.shouldDestroy()`,
+        // running `oldVehicle.removePassenger(this)`, `ENTITY_DISMOUNT`, `ClientboundSetPassengers`,
+        // and `LivingEntity.dismountVehicle` (`this.isRemoved()` -> `dismountTo(this.position())`)
+        // (CAL-1473).
+        if killed and con.player.vehicle != none {
+            if d < self.entities.len() and self.entities[d] != none {
+                var es = self.take_entities(d)
+                es.list.unseat_player(con.player.entity_id)
+                let offs = es.list.take_player_off(con.player.entity_id)
+                let said = es.list.take_said()
+                let synced = es.list.take_synced()
+                self.put_entities(d, es)
+                let heard = not said.is_empty()
+                self.play_said_with(d, said, synced, mut con)
+                if heard {
+                    self.send_level_events_with(d, mut con)
+                }
+                for off in offs {
+                    con.player.vehicle = none
+                    self.post_by_player_at(mut con, "minecraft:entity_dismount", (off.x, off.y, off.z))
+                    let es2 = self.take_entities(d)
+                    let effects = es2.list.effects_on(off.vehicle)
+                    self.put_entities(d, es2)
+                    for e in effects {
+                        self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: e.id }, State.Play)
+                    }
+                    self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+                    let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+                    self.teleport_by(mut con, px, py, pz, 0.0f32, 0.0f32, 8 | 16 | 32 | 64 | 128 | 256)
+                }
+            }
+            con.player.vehicle = none
+        }
         // The rockets stuck to them keep them as they are, gone (CAL-1383).
         self.rockets_let_go(con)
         // The wardens here told why, which a death's `KILLED` doesn't keep their anger at them by
