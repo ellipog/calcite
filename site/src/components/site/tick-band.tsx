@@ -4,12 +4,16 @@
 // Plain CSS, no script; the legend under it says the same in words.
 
 import { cn } from '@/lib/cn';
+import { t } from '@/lib/i18n/client-en';
+import { DEFAULT_LOCALE, type Locale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
 
 const TICK = 50;
 const at = (ms: number) => `${(ms / TICK) * 100}%`;
 
-export function TickBand({ mean, p99, max, runs, className }: { mean: number; p99: number; max: number; runs: number; className?: string }) {
+export function TickBand({ mean, p99, max, runs, locale = DEFAULT_LOCALE, className }: { mean: number; p99: number; max: number; runs: number; locale?: Locale; className?: string }) {
 	const ms = (v: number) => `${v.toFixed(2)} ms`;
+	const tb = getServerDict(locale).tickBand;
 	return (
 		<figure className={cn('m-0', className)}>
 			<div aria-hidden className="bleed">
@@ -28,27 +32,25 @@ export function TickBand({ mean, p99, max, runs, className }: { mean: number; p9
 							{v} ms
 						</span>
 					))}
-					<span className="absolute top-2 right-(--side)">50 ms, one tick</span>
+					<span className="absolute top-2 right-(--side)">{tb.oneTick}</span>
 				</div>
 			</div>
 			<figcaption className="mt-5 grid gap-4 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10">
-				<p className="max-w-[60ch] font-mono text-xs leading-normal">
-					A tick has 50 ms, here the window&apos;s width. At its left end is how much of it Calcite took with 100 players joining, walking outward and chatting, over {runs} runs. The rest of the band is time the tick had to spare.
-				</p>
+				<p className="max-w-[60ch] font-mono text-xs leading-normal">{t(tb.caption, { runs })}</p>
 				<ul className="grid gap-2 font-mono text-xs leading-none tabular-nums">
 					<li className="flex items-center gap-2.5">
 						<i className="inline-block h-3 w-5 bg-ink" />
-						{ms(mean)} on average
+						{t(tb.average, { ms: ms(mean) })}
 					</li>
 					<li className="flex items-center gap-2.5">
 						<i className="inline-block h-3 w-5 tint-50" />
-						{ms(p99)} at the 99th percentile
+						{t(tb.p99, { ms: ms(p99) })}
 					</li>
 					<li className="flex items-center gap-2.5">
 						<i className="inline-flex h-3 w-5 justify-center">
 							<i className="h-3 w-0.5 bg-ink" />
 						</i>
-						{ms(max)} the longest
+						{t(tb.longest, { ms: ms(max) })}
 					</li>
 				</ul>
 			</figcaption>

@@ -9,9 +9,11 @@
 // Where the window is too narrow for seven chunks at a readable size, the strip scrolls sideways.
 
 import { useEffect, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
 import { still } from '@/lib/dither/motion';
 import { drawSlab, H, D, Slab, Step, type View } from '@/lib/brand/slab';
+import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
 export interface GenStep {
@@ -75,6 +77,7 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 	const [lay, setLay] = useState<Layout | null>(null);
 	const [hover, setHover] = useState(-1);
 	const hoverRef = useRef(-1);
+	const { dict, intl } = useLocale();
 
 	// the layout, at once and whenever the window's width changes
 	useEffect(() => {
@@ -173,7 +176,7 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 					<canvas
 						ref={cv}
 						role="img"
-						aria-label="A strip of a world, each chunk a step further through vanilla's generation than the one before: structure starts, biomes, noise, surface, carvers, features and light"
+						aria-label={dict.genSteps.label}
 						className="block w-full"
 						style={{ height: v && lay ? v.rows * lay.cell : 'clamp(240px, 21vw, 460px)' }}
 						onPointerMove={point}
@@ -189,7 +192,7 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 								<span className={cn('label leading-none', hover === i && 'font-medium')}>
 									<span className="tabular-nums">{String(i + 1).padStart(2, '0')}</span> {st.name}
 								</span>
-								<span className="font-mono text-xs leading-none tabular-nums">{st.cases.toLocaleString('en-US')} cases</span>
+								<span className="font-mono text-xs leading-none tabular-nums">{t(dict.genSteps.cases, { n: st.cases.toLocaleString(intl) })}</span>
 							</li>
 						))}
 					</ol>

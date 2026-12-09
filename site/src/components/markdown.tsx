@@ -21,6 +21,7 @@ export interface MarkdownProps {
 	directives?: Record<string, ReactNode>;
 	/** Leaves out the first heading, which the page shows as its title. */
 	skipTitle?: boolean;
+	sectionLinkAria?: string;
 	className?: string;
 }
 
@@ -96,6 +97,7 @@ interface Ctx {
 	path: string;
 	routes: Record<string, string>;
 	directives: Record<string, ReactNode>;
+	sectionLinkAria: string;
 	/** Inside a link, where another link can't go. */
 	inLink?: boolean;
 }
@@ -119,7 +121,7 @@ function Blocks({ blocks, ctx, tight }: { blocks: Block[]; ctx: Ctx; tight?: boo
 						)}
 					>
 						<Runs c={b.c} ctx={ctx} />
-						<a href={`#${b.id}`} aria-label="Link to this section" className="ml-2 font-mono text-[0.7em] font-normal opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+						<a href={`#${b.id}`} aria-label={ctx.sectionLinkAria} className="ml-2 font-mono text-[0.7em] font-normal opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
 							#
 						</a>
 					</Tag>
@@ -173,10 +175,10 @@ function Blocks({ blocks, ctx, tight }: { blocks: Block[]; ctx: Ctx; tight?: boo
 
 /** One line of Markdown, such as a task in the plan, drawn inline. */
 export function MarkdownLine({ text, path, routes = {} }: { text: string; path: string; routes?: Record<string, string> }) {
-	return <Runs c={inline(text)} ctx={{ path, routes, directives: {} }} />;
+	return <Runs c={inline(text)} ctx={{ path, routes, directives: {}, sectionLinkAria: 'Link to this section' }} />;
 }
 
-export function Markdown({ source, path, routes = {}, directives = {}, skipTitle, className }: MarkdownProps) {
+export function Markdown({ source, path, routes = {}, directives = {}, skipTitle, sectionLinkAria = 'Link to this section', className }: MarkdownProps) {
 	let blocks = parse(source);
 	if (skipTitle) {
 		const i = blocks.findIndex((b) => b.t === 'h' && b.level === 1);
@@ -184,7 +186,7 @@ export function Markdown({ source, path, routes = {}, directives = {}, skipTitle
 	}
 	return (
 		<div className={className}>
-			<Blocks blocks={blocks} ctx={{ path, routes, directives }} />
+			<Blocks blocks={blocks} ctx={{ path, routes, directives, sectionLinkAria }} />
 		</div>
 	);
 }

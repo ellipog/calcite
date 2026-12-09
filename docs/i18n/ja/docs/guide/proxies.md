@@ -1,0 +1,36 @@
+---
+title: プロキシの背後での運用
+description: Paper と同様に、モダンフォワーディングを有効にした Velocity プロキシの背後で Calcite を運用する手順です。
+---
+
+# プロキシの背後での運用
+
+Calcite は Paper と同様に、モダンフォワーディングを有効にした [Velocity](https://papermc.io/software/velocity) プロキシからのプレイヤー接続を受け入れます。プロキシ側でプレイヤーのアカウントを認証し、双方で共有するシークレットで署名したプレイヤー情報を転送します。
+
+## セットアップ {#set-it-up}
+
+Velocity の `velocity.toml` に以下を設定します。
+
+```toml
+player-info-forwarding-mode = "modern"
+```
+
+Calcite の `calcite.properties` に、Velocity の `forwarding.secret` の内容を記述します。
+
+```properties
+velocity-forwarding=true
+velocity-secret=the text of forwarding.secret
+```
+
+その後、他のサーバーと同様に Velocity の `[servers]` にこのサーバーを追加します。Calcite のポートはプロキシ以外から接続できないように閉じておいてください。フォワーディング有効時はプロキシ経由のプレイヤーのみを受け入れます。
+
+## 動作の仕組み {#what-it-does}
+
+- プレイヤーのログイン開始後、Calcite は `velocity:player_info`（バージョン 4）でプロキシにプレイヤー情報を要求し、シークレットで署名を検証します。
+- プレイヤーにはプロキシから送られた IP アドレス、UUID、名前、スキンが割り当てられ、ログにもそのアドレスが記録されます。
+- アカウント認証はプロキシが行うため、`online-mode` は無視され、関連する警告ログも出力されません。
+- すべてのプレイヤーがプロキシのアドレスから接続するため、`login-throttle` も無視されます。
+
+プロキシを通さず直接サーバーに接続してきたクライアントには `This server only lets players in through its Velocity proxy` と表示して切断します。別のシークレットで署名されたデータや読み取れないデータは拒否され、理由がログに記録されます。
+
+`velocity-forwarding=true` で `velocity-secret` が空の場合、その旨をログに出力して起動時に停止します。

@@ -5,6 +5,7 @@
 // first while keeping all five targets one click away.
 
 import { useEffect, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { Button, buttonClass } from '@/components/ui/button';
 import { Table } from '@/components/ui/feedback';
 import { Segmented } from '@/components/ui/form';
@@ -15,32 +16,43 @@ import {
 	detectTarget,
 	mb,
 	OS_OPTIONS,
-	requirements,
 	startCommand,
 	TARGET_LIST,
 	targetFor,
 	TARGETS,
 	type Arch,
+	type BuildTarget,
 	type Nightly,
 	type Os,
 	type TargetId,
 } from '@/lib/downloads';
+import { t as tpl, type ClientDict } from '@/lib/i18n/client-en';
 import { SITE } from '@/lib/site';
 
 const OS_LABELS = OS_OPTIONS.map((o) => o.label);
+
+function localizedRequirements(target: BuildTarget, n: Nightly | null, d: ClientDict['downloads']): string {
+	if (target.id === 'windows-x64') return d.reqWin64;
+	if (target.id === 'windows-arm64') return d.reqWinArm;
+	if (target.id === 'macos-arm64') return d.reqMac;
+	const glibc = n?.glibc_by_arch?.[target.arch] ?? n?.glibc;
+	return glibc ? tpl(d.reqLinuxGlibc, { arch: target.archLabel, glibc }) : tpl(d.reqLinuxNoGlibc, { arch: target.archLabel });
+}
 
 export function Downloads({ nightly }: { nightly: Nightly | null }) {
 	const [selected, setSelected] = useState<TargetId>('windows-x64');
 	const [detected, setDetected] = useState<TargetId | null>(null);
 	const manual = useRef(false);
 	const toast = useToast();
+	const { dict } = useLocale();
+	const d = dict.downloads;
 
 	useEffect(() => {
 		let live = true;
-		detectTarget().then((d) => {
-			if (!live || !d.detected) return;
-			setDetected(d.target);
-			if (!manual.current) setSelected(d.target);
+		detectTarget().then((res) => {
+			if (!live || !res.detected) return;
+			setDetected(res.target);
+			if (!manual.current) setSelected(res.target);
 		});
 		return () => {
 			live = false;
@@ -54,9 +66,6 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 
 	const target = TARGETS[selected];
 	const asset = nightly?.assets.find((a) => a.name === target.file) ?? null;
-	// If nightly.json wasn't fetched, links stay live because release asset URLs never change.
-	// If nightly.json was fetched and an asset isn't listed yet, avoid a broken link before the
-	// first 5-platform nightly publishes.
 	const missing = nightly !== null && asset === null;
 
 	const pickOs = (label: string) => {
@@ -73,9 +82,9 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 	const copyHash = async (hash: string, file: string) => {
 		try {
 			await navigator.clipboard.writeText(hash);
-			toast(`Copied SHA-256 for ${file}`);
+			toast(tpl(d.copiedSha, { file }));
 		} catch {
-			toast('Couldn’t copy: the browser said no');
+			toast(d.copyFailed);
 		}
 	};
 
@@ -83,28 +92,19 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 
 	return (
 		<div className="grid gap-10">
-			<Panel label={detected === selected ? `${target.label} · this machine` : target.label}>
+			<Panel label={detected === selected ? `${target.label} · ${d.thisMachine}` : target.label}>
 				<div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-start">
 					<div className="grid content-start gap-5">
 						<div className="flex flex-wrap items-end gap-x-6 gap-y-4">
-							<Segmented
-								label="System"
-								name="dl-os"
-								options={OS_LABELS}
-								value={target.osLabel}
-								onChange={pickOs}
-								className="max-w-full!"
-							/>
+							<Segmented label={d.system} name="dl-os" options={OS_LABELS} value={target.osLabel} onChange={pickOs} className="max-w-full!" />
 							{target.os === 'macos' ? (
 								<div className="grid gap-1.5">
-									<span className="label">Architecture</span>
-									<span className="justify-self-start bg-ink px-3.5 py-[9px] font-mono text-[13px] leading-none text-paper">
-										Apple Silicon
-									</span>
+									<span className="label">{d.architecture}</span>
+									<span className="justify-self-start bg-ink px-3.5 py-[9px] font-mono text-[13px] leading-none text-paper">{d.appleSilicon}</span>
 								</div>
 							) : (
 								<Segmented
-									label="Architecture"
+									label={d.architecture}
 									name="dl-arch"
 									options={ARCH_OPTIONS[target.os].map((a) => a.label)}
 									value={target.archLabel}
@@ -114,17 +114,17 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 							)}
 						</div>
 
-						<p className="leading-normal">{requirements(target, nightly)}</p>
+						<p className="leading-normal">{localizedRequirements(target, nightly, d)}</p>
 
 						<div className="grid justify-items-start gap-2.5">
 							{missing ? (
 								<>
-									<Button disabled>Download for {target.label}</Button>
-									<p className="font-mono text-xs text-soft">Published with the next nightly build.</p>
+									<Button disabled>{tpl(d.downloadFor, { label: target.label })}</Button>
+									<p className="font-mono text-xs text-soft">{d.publishedNextNightly}</p>
 								</>
 							) : (
 								<a href={SITE.nightly + target.file} className={buttonClass()}>
-									Download for {target.label}
+									{tpl(d.downloadFor, { label: target.label })}
 									{asset && <span className="font-mono text-xs font-normal">{mb(asset.size)}</span>}
 								</a>
 							)}
@@ -132,13 +132,15 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 
 						{target.os === 'macos' && (
 							<p className="max-w-[54ch] text-sm leading-normal text-soft">
-								Signed ad hoc: clear quarantine with <code className="font-mono text-[0.9em] text-ink">xattr -dr com.apple.quarantine calcite</code> if downloaded in a browser.
+								{d.macosQuarantineBefore}
+								<code className="font-mono text-[0.9em] text-ink">xattr -dr com.apple.quarantine calcite</code>
+								{d.macosQuarantineAfter}
 							</p>
 						)}
 					</div>
 
 					<div className="grid min-w-0 content-start gap-4">
-						<span className="label">How to start it</span>
+						<span className="label">{d.howToStart}</span>
 						<CodeBlock code={startCommand(target)} lang={target.lang} comment={null} />
 						{asset && (
 							<div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono text-xs leading-normal">
@@ -151,36 +153,25 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 			</Panel>
 
 			<div className="grid gap-3">
-				<span className="label">All builds</span>
+				<span className="label">{d.allBuilds}</span>
 				<Table
 					stack
 					strong={activeIndex}
-					columns={[
-						{ label: 'System' },
-						{ label: 'Arch' },
-						{ label: 'Archive' },
-						{ label: 'Size', num: true },
-						{ label: 'SHA-256' },
-					]}
+					columns={[{ label: d.colSystem }, { label: d.colArch }, { label: d.colArchive }, { label: d.colSize, num: true }, { label: d.colSha }]}
 					rows={TARGET_LIST.map((t) => {
 						const a = nightly?.assets.find((x) => x.name === t.file) ?? null;
 						const unavailable = nightly !== null && a === null;
 						return [
-							<button
-								key="sys"
-								type="button"
-								onClick={() => choose(t.id)}
-								className="text-left text-ink hover:underline hover:decoration-2 hover:underline-offset-4"
-							>
+							<button key="sys" type="button" onClick={() => choose(t.id)} className="text-left text-ink hover:underline hover:decoration-2 hover:underline-offset-4">
 								{t.osLabel}
-								{detected === t.id && <span className="ml-2 font-mono text-xs font-normal text-soft">this machine</span>}
+								{detected === t.id && <span className="ml-2 font-mono text-xs font-normal text-soft">{d.thisMachine}</span>}
 							</button>,
 							<span key="arch" className="font-mono text-sm">
 								{t.archLabel}
 							</span>,
 							unavailable ? (
 								<span key="file" className="font-mono text-sm text-soft">
-									{t.file} <span className="text-xs">(next nightly)</span>
+									{t.file} <span className="text-xs">{d.nextNightlyTag}</span>
 								</span>
 							) : (
 								<a key="file" href={SITE.nightly + t.file} className="link font-mono text-sm">
@@ -192,7 +183,7 @@ export function Downloads({ nightly }: { nightly: Nightly | null }) {
 								<span key="sha" className="inline-flex items-center gap-2 font-mono text-xs">
 									<span className="text-soft">{a.sha256.slice(0, 12)}</span>
 									<Button variant="secondary" size="sm" onClick={() => copyHash(a.sha256, t.file)}>
-										copy
+										{d.copy}
 									</Button>
 								</span>
 							) : (

@@ -147,8 +147,15 @@ export function parse(md: string): Block[] {
 		}
 		const h = /^(#{1,6}) (.+)$/.exec(line);
 		if (h) {
-			const c = inline(h[2].trim());
-			blocks.push({ t: 'h', level: h[1].length, c, id: slugify(plain(c)) });
+			let raw = h[2].trim();
+			let explicitId: string | undefined;
+			const idMatch = /\s+\{#([a-z0-9-]+)\}\s*$/i.exec(raw);
+			if (idMatch) {
+				explicitId = idMatch[1];
+				raw = raw.slice(0, idMatch.index).trim();
+			}
+			const c = inline(raw);
+			blocks.push({ t: 'h', level: h[1].length, c, id: explicitId ?? slugify(plain(c)) });
 			i++;
 			continue;
 		}
