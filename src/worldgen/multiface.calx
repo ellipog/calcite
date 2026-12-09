@@ -9,6 +9,7 @@ import world.block_flags.{AIR}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.facts.{EMPTY_FLUID, FULL, Facts, WATER_FLUID, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
+import worldgen.region.{Region}
 import worldgen.survive.{attaches_at, sturdy_face}
 
 /// `Util.shuffle`: from the end, each element swapped with one at `nextInt` of its index and
@@ -232,6 +233,150 @@ pub fn spread_all<R: BlockAccess + FeatureAccess>(f: Facts, r: mut R, block: u32
                 if try spread_toward(f, mut r, block, state, x, y, z, from, d, same_only, post_process) {
                     n += 1
                 }
+            }
+        }
+    }
+    return n
+}
+
+fn rstate_fast(f: Facts, r: Region, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+    if r.chunk_reach == 1 {
+        let dx = u32.wrap((x >> 4) - r.cx + 1)
+        let dz = u32.wrap((z >> 4) - r.cz + 1)
+        if dx < 3u32 and dz < 3u32 {
+            let ry = y - r.min_y
+            if u32.wrap(ry) >= u32.wrap(r.height) {
+                return f.ids.void_air_state
+            }
+            let c = usize(dz * 3u32 + dx)
+            let sec = usize.wrap(ry >> 4)
+            let empty = if sec < 64usize {
+                (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+            } else {
+                r.chunks[c].non_air[sec] == 0
+            }
+            if empty {
+                return f.ids.air_state
+            }
+            let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+            return unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+        }
+    }
+    return try r.state(f, x, y, z)
+}
+
+fn multiface_valid_region(f: Facts, r: Region, block: u32, old: u32, x: i32, y: i32, z: i32, d: i32) -> bool ! Thrown {
+    if not ((unsafe { f.flag_bits_ptr().add(usize(old)).read() } & AIR) != 0u32 or f.is(old, block) or (f.is(old, f.ids.water) and f.is_source(old)) or (f.is_sculk_vein_block(block) and (unsafe { f.facts_ptr().add(usize(old)).read() } & REPLACEABLE) != 0u32)) {
+        return false
+    }
+    if f.is(old, block) and f.multiface_get_dir(old, d) {
+        return false
+    }
+    let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+    return attaches_at(f, r, try rstate_fast(f, r, nx, ny, nz), nx, ny, nz, d)
+}
+
+fn can_spread_into_region(f: Facts, r: Region, block: u32, sx: i32, sy: i32, sz: i32, x: i32, y: i32, z: i32, face: i32) -> bool ! Thrown {
+    let existing = try rstate_fast(f, r, x, y, z)
+    let is_air = (unsafe { f.flag_bits_ptr().add(usize(existing)).read() } & AIR) != 0u32
+    let ex_block = unsafe { u32(f.blocks_of_ptr().add(usize(existing)).read()) }
+    var replaceable = is_air or ex_block == block or (ex_block == f.ids.water and f.is_source(existing))
+    if f.is_sculk_vein_block(block) {
+        replaceable = replaceable or ((unsafe { f.facts_ptr().add(usize(existing)).read() } & REPLACEABLE) != 0u32)
+        if not replaceable {
+            return false
+        }
+        let fluid = (unsafe { u32(f.fluids_ptr().add(usize(existing)).read()) } >> 4) & 7u32
+        if fluid != EMPTY_FLUID and fluid != WATER_FLUID {
+            return false
+        }
+        if f.in_fire(existing) {
+            return false
+        }
+        let against = try rstate_fast(f, r, x + step_x(face), y + step_y(face), z + step_z(face))
+        let ab = unsafe { u32(f.blocks_of_ptr().add(usize(against)).read()) }
+        if ab == f.ids.sculk or ab == f.ids.sculk_catalyst or ab == f.ids.moving_piston {
+            return false
+        }
+        let manhattan = (sx - x).abs() + (sy - y).abs() + (sz - z).abs()
+        if manhattan == 2 {
+            let back = opposite(face)
+            let (nx, ny, nz) = (sx + step_x(back), sy + step_y(back), sz + step_z(back))
+            let n = try rstate_fast(f, r, nx, ny, nz)
+            if sturdy_face(f, r, n, nx, ny, nz, face, FULL) {
+                return false
+            }
+        }
+        return try multiface_valid_region(f, r, block, existing, x, y, z, face)
+    }
+    return replaceable and try multiface_valid_region(f, r, block, existing, x, y, z, face)
+}
+
+/// Concrete `Region` fast path for `spread_all` avoiding cross-module `BlockAccess.state` calls.
+pub fn spread_all_region(f: Facts, r: mut Region, block: u32, state: u32, x: i32, y: i32, z: i32, same_only: bool, post_process: bool) -> i64 ! Thrown {
+    var n: i64 = 0
+    let is_vein = f.is_sculk_vein_block(block)
+    let other = is_vein and not f.is(state, f.ids.sculk_vein)
+    for from in 0..6 {
+        if not (other or f.multiface_get_dir(state, from)) {
+            continue
+        }
+        let fax = face_axis(from)
+        let f_sx = step_x(from)
+        let f_sy = step_y(from)
+        let f_sz = step_z(from)
+        for d in 0..6 {
+            if face_axis(d) == fax {
+                continue
+            }
+            if not other and not (f.multiface_get_dir(state, from) and not f.multiface_get_dir(state, d)) {
+                continue
+            }
+            var px = x
+            var py = y
+            var pz = z
+            var face = d
+            if not try can_spread_into_region(f, r, block, x, y, z, x, y, z, d) {
+                if same_only {
+                    continue
+                }
+                let dx = step_x(d)
+                let dy = step_y(d)
+                let dz = step_z(d)
+                if try can_spread_into_region(f, r, block, x, y, z, x + dx, y + dy, z + dz, from) {
+                    px = x + dx
+                    py = y + dy
+                    pz = z + dz
+                    face = from
+                } else {
+                    let wx = x + dx + f_sx
+                    let wy = y + dy + f_sy
+                    let wz = z + dz + f_sz
+                    if not try can_spread_into_region(f, r, block, x, y, z, wx, wy, wz, opposite(d)) {
+                        continue
+                    }
+                    px = wx
+                    py = wy
+                    pz = wz
+                    face = opposite(d)
+                }
+            }
+            let old = try rstate_fast(f, r, px, py, pz)
+            if not try multiface_valid_region(f, r, block, old, px, py, pz, face) {
+                continue
+            }
+            var s = f.default_state(block)
+            if f.is(old, block) {
+                s = old
+            } else if ((unsafe { u32(f.fluids_ptr().add(usize(old)).read()) } >> 4) & 7u32) == WATER_FLUID {
+                s = f.multiface_set_wl(s, true)
+            }
+            s = f.multiface_set_dir(s, face, true)
+            if post_process {
+                r.feature_mark(px, py, pz)
+            }
+            if r.set_block(f, px, py, pz, s, 2) {
+                n += 1
             }
         }
     }
