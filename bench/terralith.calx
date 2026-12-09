@@ -1,0 +1,496 @@
+module bench.terralith
+
+// Runs the worldgen benchmark on Calcite with Terralith and Terratonic (CAL-92), set up as C2ME's
+// own but over smaller areas: a warm-up of a 512-block radius about the origin, then a measured
+// 1,024-block radius about 1,000,000, 1,000,000, all in one launch on a fresh world. It was
+// bench/terralith.py (CAL-253).
+//
+//     calx bench/terralith.calx [--threads 1,8,16,32] [--radius 1024] [--no-packs] [--record]
+//
+// With --no-packs, the same runs have no packs, so they time vanilla's own worldgen, recorded as
+// bench/results/worldgen-<platform>.json.
+
+import std.cli.{cli}
+import std.fs.{copy, exists, is_file, make_dir_all, read_text, remove_dir_all, write_text}
+import std.io.{flush}
+import std.json
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.regex.{Regex}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import bench.kit.{calx_info, commit, json_num, machine, parse_thread_list}
+import bench.packs.{SEED, fetch, pins}
+import tools.pyjson.{indented_ascii}
+import tools.repo.{die, exe, find_calx, platform, root, under}
+
+const PORT: i64 = 25641
+pub const WARMUP_X: i64 = 0
+pub const WARMUP_Z: i64 = 0
+pub const WARMUP_RADIUS: i64 = 512
+pub const MEASURED_X: i64 = 1000000
+pub const MEASURED_Z: i64 = 1000000
+pub const MEASURED_RADIUS: i64 = 1024
+
+// The generator writes its stage times when it's had no work for 5 seconds (`--stage-times`).
+const SETTLE_NS: u64 = 6500000000
+
+pub fn area_json(x: i64, z: i64, radius: i64) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("x"), Json.Int(x))
+    m.insert(String("z"), Json.Int(z))
+    m.insert(String("radius"), Json.Int(radius))
+    return Json.Object(m)
+}
+
+pub fn packs_meta_json(with_packs: bool) -> Json {
+    var out: List<Json> = []
+    if with_packs {
+        for pin in pins() {
+            var m = LinkedMap<String, Json>()
+            m.insert(String("name"), Json.Str(String(pin.name)))
+            m.insert(String("version"), Json.Str(String(pin.version)))
+            m.insert(String("sha512"), Json.Str(String(pin.sha512)))
+            out.push(Json.Object(m))
+        }
+    }
+    return Json.Array(out)
+}
+
+fn tail_lines(lines: List<String>, count: usize) -> String {
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+fn read_stage_times(file: String) -> LinkedMap<String, f64> {
+    var out = LinkedMap<String, f64>()
+    if not is_file(file.copy()) {
+        return out
+    }
+    let text = match read_text(file) {
+        ok(t) => t ?? String(""),
+        err(_) => String(""),
+    }
+    for part in text.trim().split_whitespace() {
+        if let at = part.find("=") {
+            let k = part[..at]
+            let v = f64.parse(part[at + 1..]) ?? 0.0
+            out.insert(k, v)
+        }
+    }
+    return out
+}
+
+fn map_to_json(m: LinkedMap<String, f64>) -> Json {
+    var obj = LinkedMap<String, Json>()
+    for (k, v) in m {
+        obj.insert(k.copy(), Json.Float(v))
+    }
+    return Json.Object(obj)
+}
+
+/// Builds Calcite's release binary into build/bench/<platform>/calcite[.exe].
+pub fn build_calcite(calx: String) -> String {
+    let dir = under("build/bench/{platform()}")
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => die("terralith: {dir}: {e}"),
+    }
+    let server = path.join(dir, "calcite{exe()}")
+    match Command.new(calx).args([String("build"), String("--release"), String("src/calcite.calx"), String("-o"), server.copy()]).dir(root()).run() {
+        ok => {},
+        err(e) => die("terralith: building Calcite: {e}"),
+    }
+    return server
+}
+
+fn prepare(folder: String, packs: List<String>, threads: i64) {
+    if exists(folder.copy()) {
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(e) => die("terralith: removing {folder}: {e}"),
+        }
+    }
+    let dp_dir = path.join(folder.copy(), "world/datapacks")
+    match make_dir_all(dp_dir.copy()) {
+        ok => {},
+        err(e) => die("terralith: {dp_dir}: {e}"),
+    }
+    for pack in packs {
+        let name = path.file_name(pack.copy()) ?? die("terralith: bad pack path {pack}")
+        match copy(pack.copy(), path.join(dp_dir.copy(), name)) {
+            ok => {},
+            err(e) => die("terralith: copying {pack}: {e}"),
+        }
+    }
+    // Elliot accepted Mojang's EULA for the rig's and the benchmarks' own scratch servers (CAL-42).
+    match write_text(path.join(folder.copy(), "eula.txt"), String("eula=true\n")) {
+        ok => {},
+        err(e) => die("terralith: eula.txt: {e}"),
+    }
+    let props = "online-mode=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nlevel-seed={SEED}\nview-distance=10\nsimulation-distance=10\nmotd=Calcite worldgen benchmark\n"
+    match write_text(path.join(folder.copy(), "server.properties"), props) {
+        ok => {},
+        err(e) => die("terralith: server.properties: {e}"),
+    }
+    let cfg = "console-dashboard=off\nrecord-inputs=false\nchunk-workers={threads}\n"
+    match write_text(path.join(folder, "calcite.properties"), cfg) {
+        ok => {},
+        err(e) => die("terralith: calcite.properties: {e}"),
+    }
+}
+
+fn pregen_area(p: Child, lines: mut List<String>, stages_file: String, x: i64, z: i64, radius: i64, done_rx: mut Regex, prog_rx: mut Regex) -> (i64, f64, f64?, LinkedMap<String, f64>) {
+    var progress: List<(f64, i64, i64)> = []
+    let began = unsafe { Instant.now() }
+    match p.write_text("pregen center {x} {z}\npregen radius {radius}\npregen start\n") {
+        ok => {},
+        err(e) => {
+            p.kill()
+            die("terralith: writing pregen command: {e}")
+        }
+    }
+    var done_chunks: i64 = -1
+    var took = 0.0
+    loop {
+        if let line = p.read_line(100) {
+            let now = unsafe { Instant.now() }.secs_since(began)
+            lines.push(line.copy())
+            if let pm = prog_rx.captures(line.copy()) {
+                let n = i64.parse(pm.get(1) ?? "0") ?? 0
+                let total = i64.parse(pm.get(2) ?? "0") ?? 0
+                progress.push((now, n, total))
+            }
+            if let dm = done_rx.captures(line) {
+                done_chunks = i64.parse(dm.get(1) ?? "0") ?? 0
+                took = now
+                break
+            }
+            continue
+        }
+        if let st = p.try_wait() {
+            while let line = p.read_line(1) {
+                let now = unsafe { Instant.now() }.secs_since(began)
+                lines.push(line.copy())
+                if let dm = done_rx.captures(line) {
+                    done_chunks = i64.parse(dm.get(1) ?? "0") ?? 0
+                    took = now
+                }
+            }
+            if done_chunks >= 0 {
+                break
+            }
+            die("terralith: the server ended ({st}) before pregeneration finished:\n{tail_lines(lines, 40)}")
+        }
+        if unsafe { Instant.now() }.secs_since(began) > 14400.0 {
+            p.kill()
+            die("terralith: the pregeneration didn't finish:\n{tail_lines(lines, 20)}")
+        }
+    }
+    var middle: List<(f64, i64)> = []
+    for (t, n, total) in progress {
+        let nf = f64.nearest(n)
+        let tf = f64.nearest(total)
+        if nf >= tf * 0.1 and nf <= tf * 0.9 {
+            middle.push((t, n))
+        }
+    }
+    var steady: f64? = none
+    if middle.len() >= 2 {
+        let (t0, n0) = middle[0]
+        let (t1, n1) = middle[middle.len() - 1]
+        if t1 > t0 {
+            steady = some(f64.nearest(n1 - n0) / (t1 - t0))
+        }
+    }
+    unsafe { sleep(SETTLE_NS) }
+    while let line = p.read_line(1) {
+        lines.push(line)
+    }
+    let stages = read_stage_times(stages_file)
+    return (done_chunks, took, steady, stages)
+}
+
+/// Runs one fresh Calcite worldgen launch (warm-up + measured) at `threads` workers.
+pub fn one_calcite_run(server: String, packs: List<String>, threads: i64, warmup_radius: i64, measured_radius: i64) -> Json {
+    let folder = under("build/bench/{platform()}/terralith")
+    prepare(folder.copy(), packs, threads)
+    let stages_file = path.join(folder.copy(), "stage-times.txt")
+    var done_rx = match Regex.new(#"Pregen \S+ done: (\d+) chunks in "#) {
+        ok(r) => r,
+        err(e) => die("terralith: regex: {e}"),
+    }
+    var prog_rx = match Regex.new(#"Pregen \S+: (\d+) of (\d+) chunks"#) {
+        ok(r) => r,
+        err(e) => die("terralith: regex: {e}"),
+    }
+    var lines: List<String> = []
+    var p = match Command.new(server).args([String("--stage-times"), stages_file.copy()]).dir(folder).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).measured().spawn() {
+        ok(c) => c,
+        err(e) => die("terralith: starting server: {e}"),
+    }
+    let ready_start = unsafe { Instant.now() }
+    var is_ready = false
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line.copy())
+            if line.contains("Done (") {
+                is_ready = true
+                break
+            }
+            continue
+        }
+        if let _ = p.try_wait() {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(ready_start) > 300.0 {
+            break
+        }
+    }
+    if not is_ready {
+        p.kill()
+        _ = p.wait()
+        die("terralith: the server didn't say it was ready:\n{tail_lines(lines, 20)}")
+    }
+
+    let (w_chunks, w_secs, w_steady, w_stages) = pregen_area(p, mut lines, stages_file.copy(), WARMUP_X, WARMUP_Z, warmup_radius, mut done_rx, mut prog_rx)
+    let w_cps = f64.nearest(w_chunks) / w_secs
+    println("  calcite, {threads} threads: warm-up {w_chunks} chunks, {w_cps:.1} a second")
+    flush()
+
+    let (m_chunks, m_secs, m_steady, m_stages) = pregen_area(p, mut lines, stages_file, MEASURED_X, MEASURED_Z, measured_radius, mut done_rx, mut prog_rx)
+    let m_cps = f64.nearest(m_chunks) / m_secs
+
+    _ = match p.write_text("stop\n") {
+        ok => 0,
+        err(_) => 1,
+    }
+    let stop_start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line)
+            continue
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line)
+            }
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(stop_start) > 600.0 {
+            p.kill()
+            break
+        }
+    }
+    let ended = p.wait()
+    let usage = unsafe { ended.status.usage() }
+    if not ended.status.success() {
+        die("terralith: the server ended with {ended.status}:\n{tail_lines(lines, 20)}")
+    }
+
+    var problems: List<Json> = []
+    for line in lines {
+        if line.contains("WARN]") or line.contains("ERROR]") {
+            if not line.contains("OFFLINE") and not line.contains("online-mode") and not line.contains("no attempt to authenticate") and not line.contains("hackers") {
+                if problems.len() < 50 {
+                    problems.push(Json.Str(line.copy()))
+                }
+            }
+        }
+    }
+
+    var stage_diff = LinkedMap<String, f64>()
+    var stage_total = 0.0
+    for (k, after_v) in m_stages {
+        let before_v = w_stages.get(k.copy()) ?? 0.0
+        let d = after_v - before_v
+        stage_diff.insert(k.copy(), d)
+        stage_total += d
+    }
+
+    let cpu_s = f64.nearest(usage.cpu_ns) / 1000000000.0
+    let peak_mib = f64.nearest(usage.peak_memory) / 1048576.0
+
+    var steady_str = String("")
+    if let s = m_steady {
+        steady_str = ", {s:.1} steady"
+    }
+    var warn_str = String("")
+    if not problems.is_empty() {
+        warn_str = ", {problems.len()} warnings"
+    }
+    println("  calcite, {threads} threads: {m_chunks} chunks in {m_secs:.1} s, {m_cps:.1} a second{steady_str}, peak {peak_mib:.0} MiB{warn_str}")
+    if not stage_diff.is_empty() {
+        let denom = if stage_total > 0.0 { stage_total } else { 1.0 }
+        var parts = String("")
+        for (k, v) in stage_diff {
+            if not parts.is_empty() {
+                parts.push_str(", ")
+            }
+            let pct = v / denom * 100.0
+            parts.push_str("{k} {pct:.0}%")
+        }
+        println("    the workers' time: {parts}")
+    }
+    flush()
+
+    var warm_obj = LinkedMap<String, Json>()
+    warm_obj.insert(String("chunks"), Json.Int(w_chunks))
+    warm_obj.insert(String("seconds"), Json.Float(w_secs))
+    warm_obj.insert(String("chunks_per_second"), Json.Float(w_cps))
+    warm_obj.insert(String("steady_chunks_per_second"), if let s = w_steady { Json.Float(s) } else { Json.Null })
+    warm_obj.insert(String("stages_total"), map_to_json(w_stages))
+
+    var out = LinkedMap<String, Json>()
+    out.insert(String("chunks"), Json.Int(m_chunks))
+    out.insert(String("seconds"), Json.Float(m_secs))
+    out.insert(String("chunks_per_second"), Json.Float(m_cps))
+    out.insert(String("steady_chunks_per_second"), if let s = m_steady { Json.Float(s) } else { Json.Null })
+    out.insert(String("stages_total"), map_to_json(m_stages))
+    out.insert(String("stage_seconds"), if stage_diff.is_empty() { Json.Null } else { map_to_json(stage_diff) })
+    out.insert(String("threads"), Json.Int(threads))
+    out.insert(String("warmup"), Json.Object(warm_obj))
+    out.insert(String("cpu_seconds"), Json.Float(cpu_s))
+    out.insert(String("peak_memory_mib"), Json.Float(peak_mib))
+    out.insert(String("problems"), Json.Array(problems))
+    return Json.Object(out)
+}
+
+@cli(name: "terralith")
+struct Args {
+    /// The thread counts, comma-separated.
+    threads: String = "1,8,16,32"
+    /// The measured run's radius in blocks.
+    radius: i64 = 1024
+    /// Write bench/results/terralith-<platform>.json (or worldgen-<platform>.json with --no-packs).
+    record: bool
+    /// Vanilla's own worldgen, without the packs.
+    no_packs: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.record and args.radius != MEASURED_RADIUS {
+        die("terralith: only the measured radius {MEASURED_RADIUS} is recorded")
+    }
+    let threads = parse_thread_list(args.threads, "terralith")
+    let packs: List<String> = if args.no_packs { [] } else { fetch() }
+    let calx = find_calx()
+    let server = build_calcite(calx.copy())
+
+    var runs: List<Json> = []
+    for t in threads {
+        runs.push(one_calcite_run(server.copy(), packs.copy(), t, WARMUP_RADIUS, args.radius))
+    }
+
+    let what = if args.no_packs { "Vanilla's worldgen" } else { "Terralith + Terratonic" }
+    println("\n{what}, seed {SEED}, {args.radius}-block radius about {MEASURED_X}, {MEASURED_Z}, chunks a second:")
+
+    let others_rel = if args.no_packs {
+        "bench/results/others-worldgen-{platform()}.json"
+    } else {
+        "bench/results/others-{platform()}.json"
+    }
+    let others_path = under(others_rel.copy())
+    var theirs = LinkedMap<String, LinkedMap<i64, f64>>()
+    if is_file(others_path.copy()) and args.radius == MEASURED_RADIUS {
+        if let ok(text_opt) = read_text(others_path.copy()) {
+            if let text = text_opt {
+                if let ok(parsed) = json.parse(text) {
+                    if let Json.Object(servers) = parsed.get(String("servers")) ?? Json.Null {
+                        for (sname, sdata) in servers {
+                            var by_t = LinkedMap<i64, f64>()
+                            if let Json.Array(sruns) = sdata.get(String("runs")) ?? Json.Null {
+                                for sr in sruns {
+                                    let st = i64.saturate(json_num(sr.get(String("threads")) ?? Json.Int(0)) ?? 0.0)
+                                    if let cps = json_num(sr.get(String("chunks_per_second")) ?? Json.Null) {
+                                        by_t.insert(st, cps)
+                                    }
+                                }
+                            }
+                            theirs.insert(sname.copy(), by_t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var other_names: List<(str, str)> = []
+    for (k, title) in [("c2me", "C2ME"), ("paper", "Paper"), ("vanilla", "Vanilla")] {
+        if theirs.contains(String(k)) {
+            other_names.push((k, title))
+        }
+    }
+
+    var hdr = String("| Threads | Calcite | Steady |")
+    var sep = String("| --- | --- | --- |")
+    for (_, title) in other_names {
+        hdr.push_str(" {title} |")
+        sep.push_str(" --- |")
+    }
+    println(hdr)
+    println(sep)
+    for r in runs {
+        let t = i64.saturate(json_num(r.get(String("threads")) ?? Json.Int(0)) ?? 0.0)
+        let cps = json_num(r.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+        let steady_s = if let s = json_num(r.get(String("steady_chunks_per_second")) ?? Json.Null) {
+            "{s:.1}"
+        } else {
+            String("")
+        }
+        var row = "| {t} | {cps:.1} | {steady_s} |"
+        for (k, _) in other_names {
+            var cell = String("")
+            if let tbl = theirs.find(String(k)) {
+                if let v = tbl.get(t) {
+                    cell = "{v:.1}"
+                }
+            }
+            row.push_str(" {cell} |")
+        }
+        println(row)
+    }
+    if not other_names.is_empty() {
+        println("\nThe Java servers' are from {others_rel}, recorded on this platform by bench/others.calx.")
+    }
+
+    if args.record {
+        var result = LinkedMap<String, Json>()
+        result.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+        result.insert(String("commit"), commit(root()))
+        result.insert(String("calx"), calx_info(calx))
+        result.insert(String("machine"), machine())
+        result.insert(String("packs"), packs_meta_json(not args.no_packs))
+        result.insert(String("seed"), Json.Str(String(SEED)))
+        result.insert(String("warmup"), area_json(WARMUP_X, WARMUP_Z, WARMUP_RADIUS))
+        result.insert(String("measured"), area_json(MEASURED_X, MEASURED_Z, args.radius))
+        result.insert(String("runs"), Json.Array(runs))
+
+        let out_rel = if args.no_packs {
+            "bench/results/worldgen-{platform()}.json"
+        } else {
+            "bench/results/terralith-{platform()}.json"
+        }
+        let out = under(out_rel)
+        match make_dir_all(under("bench/results")) {
+            ok => {},
+            err(e) => die("terralith: bench/results: {e}"),
+        }
+        match write_text(out.copy(), "{indented_ascii(Json.Object(result))}\n") {
+            ok => {},
+            err(e) => die("terralith: {out}: {e}"),
+        }
+        println("\nterralith: wrote {out}")
+    }
+}

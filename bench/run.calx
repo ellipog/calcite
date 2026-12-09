@@ -1,0 +1,475 @@
+module bench.run
+
+// Runs the bot benchmark (P4.10, D154): Calcite's release build, and a swarm of bots that join it,
+// walk and chat, measured from both sides. It was bench/run.py (CAL-253).
+//
+//     calx bench/run.calx [--runs 5] [--bots 100] [--rate 20] [--seconds 45] [--record]
+//
+// Each run starts the server fresh in build/bench/<platform>/world/, waits for it to say it's
+// ready, runs src/rig/swarm.calx against it, then types `stop` and waits for it to end. The
+// server's `--tick-times` file gives each tick's work, and the system gives its CPU time and peak
+// memory. A run's numbers are over its steady part, from 2 seconds after the last bot had all its
+// chunks to the end, and its joins. The result is the median of the runs. --record writes
+// bench/results/bots-<platform>.json, with the machine, the toolchain and the commit beside the
+// numbers (D34); with one already there, each number is compared with it.
+
+import std.cli.{cli}
+import std.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, remove_file, write_text}
+import std.io.{flush}
+import std.json
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant, Timestamp}
+import bench.kit.{calx_info, commit, fmt_fixed, json_num, machine, max_f64, mean_f64, median_f64, percentile_f64}
+import tools.pyjson.{indented_ascii}
+import tools.repo.{die, exe, find_calx, platform, root, under}
+
+const PORT: i64 = 25640
+const VIEW: i64 = 10
+const SCENARIO_BOTS: i64 = 100
+const SCENARIO_RATE: i64 = 20
+const SCENARIO_SECONDS: i64 = 45
+
+struct Measure {
+    key: str
+    label: str
+    decimals: i32
+    suffix: str
+    worse_up: bool
+}
+
+fn shown_measures() -> List<Measure> {
+    return [
+        Measure { key: "mspt_mean", label: "MSPT, mean", decimals: 3, suffix: " ms", worse_up: true },
+        Measure { key: "mspt_p99", label: "MSPT, p99", decimals: 3, suffix: " ms", worse_up: true },
+        Measure { key: "mspt_max", label: "MSPT, max", decimals: 3, suffix: " ms", worse_up: true },
+        Measure { key: "tps", label: "TPS", decimals: 2, suffix: "", worse_up: false },
+        Measure { key: "joining_mspt_mean", label: "MSPT while joining, mean", decimals: 3, suffix: " ms", worse_up: true },
+        Measure { key: "joining_mspt_max", label: "MSPT while joining, max", decimals: 3, suffix: " ms", worse_up: true },
+        Measure { key: "join_ms_median", label: "Join to all chunks, median", decimals: 0, suffix: " ms", worse_up: true },
+        Measure { key: "join_ms_max", label: "Join to all chunks, max", decimals: 0, suffix: " ms", worse_up: true },
+        Measure { key: "cpu_seconds", label: "CPU time", decimals: 2, suffix: " s", worse_up: true },
+        Measure { key: "peak_memory_mib", label: "Peak memory", decimals: 1, suffix: " MiB", worse_up: true },
+        Measure { key: "chunks_sent", label: "Chunks sent", decimals: 0, suffix: "", worse_up: false },
+        Measure { key: "mib_received", label: "Bytes to the bots", decimals: 1, suffix: " MiB", worse_up: false },
+    ]
+}
+
+fn tail_lines(lines: List<String>, count: usize) -> String {
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+fn build(calx: String) -> (String, String) {
+    let build_dir = under("build/bench/{platform()}")
+    match make_dir_all(build_dir.copy()) {
+        ok => {},
+        err(e) => die("run: {build_dir}: {e}"),
+    }
+    let server = path.join(build_dir.copy(), "calcite{exe()}")
+    let swarm = path.join(build_dir, "swarm{exe()}")
+    let pairs: List<(str, String)> = [
+        ("src/calcite.calx", server.copy()),
+        ("src/rig/swarm.calx", swarm.copy()),
+    ]
+    for (source, out_exe) in pairs {
+        match Command.new(calx.copy()).args([String("build"), String("--release"), String(source), String("-o"), out_exe.copy()]).dir(root()).run() {
+            ok => {},
+            err(e) => die("run: building {source}: {e}"),
+        }
+    }
+    return (server, swarm)
+}
+
+fn prepare(world: String) {
+    match make_dir_all(world.copy()) {
+        ok => {},
+        err(e) => die("run: {world}: {e}"),
+    }
+    let level = path.join(world.copy(), "world")
+    if exists(level.copy()) {
+        match remove_dir_all(level.copy()) {
+            ok => {},
+            err(e) => die("run: removing {level}: {e}"),
+        }
+    }
+    let props = "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nmax-players=1000\nview-distance={VIEW}\nsimulation-distance={VIEW}\nlevel-type=minecraft:flat\nmotd=Calcite bot benchmark\n"
+    match write_text(path.join(world.copy(), "server.properties"), props) {
+        ok => {},
+        err(e) => die("run: server.properties: {e}"),
+    }
+    match write_text(path.join(world.copy(), "calcite.properties"), String("console-dashboard=off\nrecord-inputs=false\n")) {
+        ok => {},
+        err(e) => die("run: calcite.properties: {e}"),
+    }
+    // Elliot accepted Mojang's EULA for the rig's and the benchmarks' own scratch servers (CAL-42),
+    // which Calcite reads as vanilla does (CAL-507).
+    match write_text(path.join(world, "eula.txt"), String("eula=true\n")) {
+        ok => {},
+        err(e) => die("run: eula.txt: {e}"),
+    }
+}
+
+fn wait_ready(p: Child, lines: mut List<String>, timeout_s: f64) -> bool {
+    let start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line.copy())
+            if line.contains("Done (") {
+                return true
+            }
+        }
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return false
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line.copy())
+                if line.contains("Done (") {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+fn drain_to_end(p: Child, lines: mut List<String>, timeout_s: f64) -> bool {
+    let start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(100) {
+            lines.push(line)
+            continue
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line)
+            }
+            return true
+        }
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return false
+        }
+    }
+}
+
+fn warm_up(server: String, world: String) {
+    prepare(world.copy())
+    var p = match Command.new(server).dir(world).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+        ok(c) => c,
+        err(e) => die("run: starting warm-up server: {e}"),
+    }
+    var lines: List<String> = []
+    if not wait_ready(p, mut lines, 120.0) {
+        p.kill()
+        die("run: the warm-up server didn't say it was ready:\n{tail_lines(lines, 20)}")
+    }
+    _ = match p.write_text("stop\n") {
+        ok => 0,
+        err(_) => 1,
+    }
+    if not drain_to_end(p, mut lines, 60.0) {
+        p.kill()
+    }
+    let ended = p.wait()
+    if not ended.status.success() {
+        die("run: the warm-up start ended with {ended.status}")
+    }
+}
+
+fn one_run(server: String, swarm: String, world: String, bots: i64, rate: i64, seconds: i64) -> Json {
+    prepare(world.copy())
+    let ticks_path = path.join(world.copy(), "tick-times.txt")
+    if is_file(ticks_path.copy()) {
+        match remove_file(ticks_path.copy()) {
+            ok => {},
+            err(e) => die("run: removing {ticks_path}: {e}"),
+        }
+    }
+    var lines: List<String> = []
+    let began = unsafe { Instant.now() }
+    var p = match Command.new(server).args([String("--tick-times"), ticks_path.copy()]).dir(world).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).measured().spawn() {
+        ok(c) => c,
+        err(e) => die("run: starting server: {e}"),
+    }
+    if not wait_ready(p, mut lines, 120.0) {
+        p.kill()
+        die("run: the server didn't say it was ready:\n{tail_lines(lines, 20)}")
+    }
+    let started = unsafe { Instant.now() }
+    var flock = match Command.new(swarm).args(["{PORT}", "{bots}", "{rate}", "{seconds}", "{VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn() {
+        ok(c) => c,
+        err(e) => {
+            p.kill()
+            die("run: starting swarm: {e}")
+        }
+    }
+    // Keep draining the server's stdout while the swarm runs so its pipe never fills.
+    loop {
+        if let _ = flock.try_wait() {
+            break
+        }
+        if let line = p.read_line(50) {
+            lines.push(line)
+        }
+    }
+    let got = flock.wait()
+    if not got.status.success() {
+        p.kill()
+        _ = p.wait()
+        die("run: the swarm failed with {got.status}:\n{got.text()}{got.error_text()}")
+    }
+    let swarm_out = got.text().trim()
+    let swarm_lines = swarm_out.split("\n")
+    if swarm_lines.is_empty() {
+        p.kill()
+        _ = p.wait()
+        die("run: the swarm wrote no JSON report")
+    }
+    let last_json = swarm_lines[swarm_lines.len() - 1].trim()
+    let result = match json.parse(last_json.copy()) {
+        ok(v) => v,
+        err(e) => {
+            p.kill()
+            _ = p.wait()
+            die("run: parsing swarm report ({e}): {last_json}")
+        }
+    }
+    _ = match p.write_text("stop\n") {
+        ok => 0,
+        err(_) => 1,
+    }
+    if not drain_to_end(p, mut lines, 60.0) {
+        p.kill()
+    }
+    let ended = p.wait()
+    let usage = unsafe { ended.status.usage() }
+    if not ended.status.success() {
+        die("run: the server ended with {ended.status}:\n{tail_lines(lines, 20)}")
+    }
+
+    let kicked = i64.saturate(json_num(result.get(String("kicked")) ?? Json.Int(0)) ?? 0.0)
+    let joined = i64.saturate(json_num(result.get(String("joined")) ?? Json.Int(0)) ?? 0.0)
+    let all_loaded_ms = json_num(result.get(String("all_loaded_ms")) ?? Json.Null)
+    let end_ms = json_num(result.get(String("end_ms")) ?? Json.Null) ?? 0.0
+    if kicked != 0 or joined != bots or all_loaded_ms == none {
+        die("run: not every bot joined and stayed: {last_json}")
+    }
+    let loaded_ms = all_loaded_ms ?? 0.0
+
+    let offset = started.secs_since(began) * 1000000000.0
+    let ticks_text = match read_text(ticks_path.copy()) {
+        ok(t) => t ?? String(""),
+        err(e) => die("run: reading {ticks_path}: {e}"),
+    }
+    let steady_from = loaded_ms * 1000000.0 + 2000000000.0
+    let steady_to = end_ms * 1000000.0
+    var steady: List<f64> = []
+    var joining: List<f64> = []
+    for line in ticks_text.lines() {
+        let parts = line.split_whitespace()
+        if parts.len() < 2 {
+            continue
+        }
+        let at_raw = f64.nearest(i64.parse(parts[0].copy()) ?? 0)
+        let busy = f64.nearest(i64.parse(parts[1].copy()) ?? 0)
+        let at = at_raw - offset
+        if at >= steady_from and at < steady_to {
+            steady.push(busy)
+        }
+        if at >= 0.0 and at < loaded_ms * 1000000.0 {
+            joining.push(busy)
+        }
+    }
+    if steady.len() < 100 {
+        die("run: only {steady.len()} ticks in the steady part; run longer")
+    }
+
+    var join_ms: List<f64> = []
+    if let Json.Array(arr) = result.get(String("join_ms")) ?? Json.Null {
+        for item in arr {
+            if let v = json_num(item) {
+                join_ms.push(v)
+            }
+        }
+    }
+    let span = (steady_to - steady_from) / 1000000000.0
+    let cpu = f64.nearest(usage.cpu_ns) / 1000000000.0
+    let peak_mib = f64.nearest(usage.peak_memory) / 1048576.0
+    let chunks_sent = json_num(result.get(String("chunks")) ?? Json.Int(0)) ?? 0.0
+    let chats_received = i64.saturate(json_num(result.get(String("chats_received")) ?? Json.Int(0)) ?? 0.0)
+    let bytes_received = json_num(result.get(String("bytes")) ?? Json.Int(0)) ?? 0.0
+
+    var m = LinkedMap<String, Json>()
+    m.insert(String("mspt_mean"), Json.Float(mean_f64(steady.copy()) / 1000000.0))
+    m.insert(String("mspt_p99"), Json.Float(percentile_f64(steady.copy(), 0.99) / 1000000.0))
+    m.insert(String("mspt_max"), Json.Float(max_f64(steady.copy()) / 1000000.0))
+    m.insert(String("tps"), Json.Float(f64.nearest(steady.len()) / span))
+    if joining.is_empty() {
+        m.insert(String("joining_mspt_mean"), Json.Null)
+        m.insert(String("joining_mspt_max"), Json.Null)
+    } else {
+        m.insert(String("joining_mspt_mean"), Json.Float(mean_f64(joining.copy()) / 1000000.0))
+        m.insert(String("joining_mspt_max"), Json.Float(max_f64(joining) / 1000000.0))
+    }
+    m.insert(String("join_ms_median"), Json.Float(median_f64(join_ms.copy())))
+    m.insert(String("join_ms_max"), Json.Float(max_f64(join_ms)))
+    m.insert(String("all_loaded_ms"), Json.Float(loaded_ms))
+    m.insert(String("cpu_seconds"), Json.Float(cpu))
+    m.insert(String("cpu_percent_of_one_core"), Json.Float(cpu / (f64.nearest(seconds) + started.secs_since(began)) * 100.0))
+    m.insert(String("peak_memory_mib"), Json.Float(peak_mib))
+    m.insert(String("chunks_sent"), Json.Int(i64.saturate(chunks_sent)))
+    m.insert(String("chats_received"), Json.Int(chats_received))
+    m.insert(String("mib_received"), Json.Float(bytes_received / 1048576.0))
+    return Json.Object(m)
+}
+
+@cli(name: "run")
+struct Args {
+    /// How many fresh runs to take the median over.
+    runs: i64 = 5
+    /// How many bots join the server.
+    bots: i64 = 100
+    /// How many bots join per second.
+    rate: i64 = 20
+    /// How many seconds the swarm runs.
+    seconds: i64 = 45
+    /// Write bench/results/bots-<platform>.json.
+    record: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let is_standard = args.bots == SCENARIO_BOTS and args.rate == SCENARIO_RATE and args.seconds == SCENARIO_SECONDS
+    if args.record and not is_standard {
+        die("run: only the scenario bots={SCENARIO_BOTS}, rate={SCENARIO_RATE}, seconds={SCENARIO_SECONDS} is recorded")
+    }
+    if args.runs <= 0 {
+        die("run: --runs must be positive")
+    }
+
+    let calx = find_calx()
+    let (server, swarm) = build(calx.copy())
+    let world = under("build/bench/{platform()}/world")
+    warm_up(server.copy(), world.copy())
+
+    var runs: List<Json> = []
+    var i: i64 = 0
+    while i < args.runs {
+        let r = one_run(server.copy(), swarm.copy(), world.copy(), args.bots, args.rate, args.seconds)
+        let mspt_mean = json_num(r.get(String("mspt_mean")) ?? Json.Null) ?? 0.0
+        let mspt_p99 = json_num(r.get(String("mspt_p99")) ?? Json.Null) ?? 0.0
+        let join_med = json_num(r.get(String("join_ms_median")) ?? Json.Null) ?? 0.0
+        let cpu = json_num(r.get(String("cpu_seconds")) ?? Json.Null) ?? 0.0
+        let peak = json_num(r.get(String("peak_memory_mib")) ?? Json.Null) ?? 0.0
+        let chats = i64.saturate(json_num(r.get(String("chats_received")) ?? Json.Null) ?? 0.0)
+        println("  run {i + 1}/{args.runs}: MSPT {mspt_mean:.3} ms mean, {mspt_p99:.3} ms p99, joins {join_med:.0} ms median, CPU {cpu:.2} s, peak {peak:.1} MiB, {chats} chats received")
+        flush()
+        runs.push(r)
+        i += 1
+    }
+
+    let measures = shown_measures()
+    var medians = LinkedMap<String, Json>()
+    for ms in measures {
+        var vals: List<f64> = []
+        for r in runs {
+            if let v = json_num(r.get(String(ms.key)) ?? Json.Null) {
+                vals.push(v)
+            }
+        }
+        medians.insert(String(ms.key), Json.Float(median_f64(vals)))
+    }
+    let medians_json = Json.Object(medians)
+
+    let out = under("bench/results/bots-{platform()}.json")
+    var before: Json? = none
+    if is_file(out.copy()) and is_standard {
+        if let ok(some_text) = read_text(out.copy()) {
+            if let text = some_text {
+                if let ok(parsed) = json.parse(text) {
+                    before = parsed.get(String("medians"))
+                }
+            }
+        }
+    }
+
+    println("\n{args.bots} bots joining {args.rate} a second, {args.seconds} s, view {VIEW}, {args.runs} runs, medians:")
+    if before != none {
+        println("| Measure | Median | Recorded | Change |")
+        println("| --- | --- | --- | --- |")
+    } else {
+        println("| Measure | Median |")
+        println("| --- | --- |")
+    }
+    var flagged: List<String> = []
+    for ms in measures {
+        let cur = json_num(medians_json.get(String(ms.key)) ?? Json.Null) ?? 0.0
+        var row = "| {ms.label} | {fmt_fixed(cur, ms.decimals)}{ms.suffix} |"
+        if let b = before {
+            if let prev = json_num(b.get(String(ms.key)) ?? Json.Null) {
+                if prev != 0.0 {
+                    let change = (cur - prev) / prev * 100.0
+                    let sign = if change >= 0.0 { "+" } else { "" }
+                    row.push_str(" {fmt_fixed(prev, ms.decimals)}{ms.suffix} | {sign}{change:.1}% |")
+                    if ms.worse_up and change > 5.0 {
+                        flagged.push(String(ms.label))
+                    }
+                }
+            }
+        }
+        println(row)
+    }
+    if not flagged.is_empty() {
+        var joined_flags = String("")
+        var idx: usize = 0
+        while idx < flagged.len() {
+            if idx > 0 {
+                joined_flags.push_str(", ")
+            }
+            joined_flags.push_str(flagged[idx])
+            idx += 1
+        }
+        println("\nrun: more than 5% worse than recorded, to look into before more work lands (D34): {joined_flags}")
+    }
+
+    if args.record {
+        var scen = LinkedMap<String, Json>()
+        scen.insert(String("bots"), Json.Int(args.bots))
+        scen.insert(String("rate"), Json.Int(args.rate))
+        scen.insert(String("seconds"), Json.Int(args.seconds))
+        scen.insert(String("view"), Json.Int(VIEW))
+        scen.insert(String("simulation"), Json.Int(VIEW))
+        scen.insert(String("compression"), Json.Int(256))
+
+        var result = LinkedMap<String, Json>()
+        result.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+        result.insert(String("commit"), commit(root()))
+        result.insert(String("calx"), calx_info(calx))
+        result.insert(String("machine"), machine())
+        result.insert(String("scenario"), Json.Object(scen))
+        result.insert(String("runs"), Json.Int(args.runs))
+        result.insert(String("medians"), medians_json)
+        result.insert(String("each_run"), Json.Array(runs))
+
+        match make_dir_all(under("bench/results")) {
+            ok => {},
+            err(e) => die("run: bench/results: {e}"),
+        }
+        match write_text(out.copy(), "{indented_ascii(Json.Object(result))}\n") {
+            ok => {},
+            err(e) => die("run: {out}: {e}"),
+        }
+        println("\nrun: wrote {out}")
+    }
+}

@@ -17,12 +17,12 @@ Four, each run on the server's release build:
 D34 tracks performance per commit, from the tick-loop benchmark in Phase 3 to a fixed bot scenario from Phase 4. This is that scenario (P4.10, [D154](../docs/decisions.md)): the real server, its release build, with players on it.
 
 ```sh
-py -I bench/run.py                       # 5 runs of the scenario, and the change from what's recorded
-py -I bench/run.py --record              # the same, written to bench/results/bots-<platform>.json
-py -I bench/run.py --runs 1 --bots 20 --seconds 20     # a quick look, not recorded
+calx bench/run.calx                       # 5 runs of the scenario, and the change from what's recorded
+calx bench/run.calx --record              # the same, written to bench/results/bots-<platform>.json
+calx bench/run.calx --runs 1 --bots 20 --seconds 20     # a quick look, not recorded
 ```
 
-On Linux, use `python3` for `py`. The runner builds the server and the bots with calx into `build/bench/<platform>/`, then runs each in `build/bench/<platform>/world/`, a fresh start each time. It needs nothing but Python.
+The runner builds the server and the bots with calx into `build/bench/<platform>/`, then runs each in `build/bench/<platform>/world/`, a fresh start each time.
 
 ### The scenario
 
@@ -87,15 +87,17 @@ The runs are noisy, from the system and the other threads: one run's mean MSPT i
 ## Worldgen benchmark
 
 ```sh
-py -I bench/terralith.py                      # Calcite at 1, 8, 16 and 32 workers, not recorded
-py -I bench/terralith.py --record             # the same, written to bench/results/terralith-<platform>.json
-py -I bench/terralith.py --threads 8 --radius 512     # a quick look, not recorded
-py -I bench/terralith.py --no-packs --record  # vanilla's own worldgen, the same runs, to bench/results/worldgen-<platform>.json
-py -I bench/others.py --record                # vanilla, Paper and C2ME, the same runs, to bench/results/others-<platform>.json
-py -I bench/others.py --servers c2me --threads 8 --radius 512     # a quick look at one, not recorded
+calx bench/terralith.calx                      # Calcite at 1, 8, 16 and 32 workers, not recorded
+calx bench/terralith.calx --record             # the same, written to bench/results/terralith-<platform>.json
+calx bench/terralith.calx --threads 8 --radius 512     # a quick look, not recorded
+calx bench/terralith.calx --no-packs --record  # vanilla's own worldgen, the same runs, to bench/results/worldgen-<platform>.json
+calx bench/others.calx --record                # vanilla, Paper and C2ME, the same runs, to bench/results/others-<platform>.json
+calx bench/others.calx --servers c2me --threads 8 --radius 512     # a quick look at one, not recorded
+calx bench/worldgen.calx --prepare-only        # fetch jars/packs, build Calcite, and first-boot Java servers
+calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record   # full rotating 3-pass median suite (one server at a time)
 ```
 
-[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.py`](terralith.py) runs it on Calcite (CAL-92), and [`others.py`](others.py) runs it on vanilla, Paper and C2ME, on the same machine ([D293](../docs/decisions.md)). Both are set up as C2ME's benchmark is, but over smaller areas, so the whole comparison takes about an hour and a half:
+[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.calx`](terralith.calx) runs it on Calcite (CAL-92), [`others.calx`](others.calx) runs it on vanilla, Paper and C2ME on the same machine ([D293](../docs/decisions.md)), and [`worldgen.calx`](worldgen.calx) runs both workloads across all four servers over multiple rotating passes (strictly one server process at a time, taking the median and supporting `--resume`). Both are set up as C2ME's benchmark is, but over smaller areas, so one full pass across 1, 8, 16 and 32 threads takes about an hour and a half:
 
 - **The packs** are the versions made for 26.3, Terralith 2.6.5+26.3 and Terratonic 3.0.31, fetched from Modrinth into `build/bench/packs/` and checked against their SHA-512s. They're Stardust Labs', so they're never committed.
 - **The seed** is C2ME's, 114862964781274189.
@@ -111,7 +113,7 @@ Calcite runs from the release build in `build/bench/<platform>/terralith/`, with
 
 Each runs on JDK 25.0.5 (Temurin) with C2ME's JVM flags: a 16 GiB ZGC heap, touched up front, with compact object headers. Large pages are left out, since Windows only gives them to a process with a privilege it doesn't have. The jars are fetched into `build/bench/jars/` and checked against their hashes, and Fabric and Paper fetch Mojang's server themselves.
 
-Vanilla with Chunky puts off unloading chunks while its ticks are behind, and its heap fills. At 8 threads over C2ME's area, its 16 GiB were full 120,000 chunks into the measured run. It then fell from 150 to 200 chunks a second to 21, with its ticks 2.3 s behind. C2ME's benchmark gives vanilla a patched Chunky that forces chunks to unload, and doesn't publish it. So `others.py` types vanilla's own `save-all flush` every 120 seconds instead, which unloads them. On a 1,536-block area at 8 threads:
+Vanilla with Chunky puts off unloading chunks while its ticks are behind, and its heap fills. At 8 threads over C2ME's area, its 16 GiB were full 120,000 chunks into the measured run. It then fell from 150 to 200 chunks a second to 21, with its ticks 2.3 s behind. C2ME's benchmark gives vanilla a patched Chunky that forces chunks to unload, and doesn't publish it. So `others.calx` types vanilla's own `save-all flush` every 120 seconds instead, which unloads them. On a 1,536-block area at 8 threads:
 
 - without it, vanilla's heap after each major collection grew past 14 GiB in 400 seconds;
 - with it, the heap stayed at 3 to 4.5 GiB;
@@ -128,7 +130,7 @@ Each reports the measured run's chunks a second, overall and steady, and the CPU
 
 The stage times come from the server: `--stage-times FILE` keeps the seconds its workers have spent on each kind of job in the file as they go ([D287](../docs/decisions.md)). The steady rate counts the chunks a second from the progress line at 10% done to the one at 90%. That leaves out the start, while the first starts and biomes fill the generator's pipeline, and the last chunks, which fewer workers share.
 
-With `--no-packs`, `terralith.py`'s runs have no packs, so they time vanilla's own worldgen, on the same seed and areas.
+With `--no-packs`, `terralith.calx`'s runs have no packs, so they time vanilla's own worldgen, on the same seed and areas.
 
 Whether what Calcite generates with the packs is vanilla's is checked by the rig's [`terragen.calx`](../rig/README.md#worldgen-with-packs), on a sample of chunks: every one of its 264 has what must be vanilla's.
 
@@ -167,7 +169,7 @@ calx bench/client.calx                # a join and flights at 25 and 100 times v
 calx bench/client.calx --record       # the same, written to bench/results/client-<platform>.json
 ```
 
-The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.3 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.py`](client.py) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
+The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.3 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.calx`](client.calx) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
 
 1. Its join is timed through the rig's relay: the chunks it's sent, and when it had 95% of them and all.
 2. Once the chunks have stopped coming for 3 seconds, and 15 more have passed, the server's memory is read as a still player's.
