@@ -97,17 +97,24 @@ pub fn gen_thread() -> String {
 // The most chunk workers/savers, whatever the processors.
 const MOST_WORKERS: usize = 16
 
+extern "C" fn cx_alloc_idle()
+
+fn release_thread_mem() {
+    unsafe { cx_alloc_idle() }
+    trim()
+}
+
 // The most chunks the IO thread holds to write together.
 const WRITE_BATCH: usize = 128
 
 // How long the generator's thread waits after its last work before it lets go of what its
 // scheduler keeps, in nanoseconds (D228, D260).
-const SETTLE_NANOS: u64 = 5000000000
+const SETTLE_NANOS: u64 = 2000000000
 
 // How long a generator worker that's handed nothing keeps its copy of the generator's worker, in
 // nanoseconds: then it lets go of it, with what it cached, and copies it again for its next job
 // (D226).
-const KEEP_COPY_NANOS: u64 = 5000000000
+const KEEP_COPY_NANOS: u64 = 2000000000
 /// How many terrain jobs next to each other a worker is handed at once when more is ready than
 /// the workers can take (D298).
 const TERRAIN_BATCH: usize = 4
@@ -118,15 +125,15 @@ const TERRAIN_BATCH: usize = 4
 // `RECENT_NANOS`. Every `CHECK_EVERY` wanted, if more than `MOST_FAR` chunks' terrain is kept
 // outside the marked cells, the scheduler starts again.
 const CELL_SHIFT: i32 = 4
-const REACH: i32 = 18
-const RECENT: usize = 8192
-const RECENT_NANOS: u64 = 30000000000
+const REACH: i32 = 10
+const RECENT: usize = 256
+const RECENT_NANOS: u64 = 3000000000
 // The most chunks kept as read again, a few at most.
-const MOST_REREAD: usize = 8192
+const MOST_REREAD: usize = 1024
 // The most chunks kept as let go before they came to the generator's thread (D243).
-const MOST_DROPPED: usize = 8192
-const CHECK_EVERY: usize = 1024
-const MOST_FAR: usize = 8192
+const MOST_DROPPED: usize = 1024
+const CHECK_EVERY: usize = 128
+const MOST_FAR: usize = 256
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -483,11 +490,28 @@ fn blocks_of(context: ChunkContext, data: own ChunkData) -> Chunk {
             }
         }
     }
-    var sections = List<Section>()
+    var sections = List<Section?>()
+    var empty_biomes = List<u32>()
+    sections.reserve(count)
+    empty_biomes.reserve(count)
     for i in 0..count {
-        sections.push(placed[i].take() ?? Section.new(context.table, context.format.plains))
+        match placed[i].take() {
+            some(sec) => {
+                if sec.only_air() and not sec.has_noise_biomes() and sec.biomes_bits() == 0 {
+                    sections.push(none)
+                    empty_biomes.push(sec.biome_at_0())
+                } else {
+                    sections.push(some(sec))
+                    empty_biomes.push(0u32)
+                }
+            },
+            none => {
+                sections.push(none)
+                empty_biomes.push(context.format.plains)
+            },
+        }
     }
-    return Chunk.of(context.min_section * 16, sections)
+    return Chunk.of_with_empty(context.min_section * 16, sections, empty_biomes, context.table)
 }
 
 /// A chunk the generator finished, with the rest of what it saves, as the server takes it: its
@@ -749,11 +773,28 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
             }
         }
     }
-    var sections = List<Section>()
+    var sections = List<Section?>()
+    var empty_biomes = List<u32>()
+    sections.reserve(count)
+    empty_biomes.reserve(count)
     for i in 0..count {
-        sections.push(placed[i].take() ?? Section.new(context.table, context.format.plains))
+        match placed[i].take() {
+            some(sec) => {
+                if sec.only_air() and not sec.has_noise_biomes() and sec.biomes_bits() == 0 {
+                    sections.push(none)
+                    empty_biomes.push(sec.biome_at_0())
+                } else {
+                    sections.push(some(sec))
+                    empty_biomes.push(0u32)
+                }
+            },
+            none => {
+                sections.push(none)
+                empty_biomes.push(context.format.plains)
+            },
+        }
     }
-    var chunk = Chunk.of(context.min_section * 16, sections)
+    var chunk = Chunk.of_with_empty(context.min_section * 16, sections, empty_biomes, context.table)
     var to_prime: List<i32> = [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES]
     for kind in [WORLD_SURFACE_WG, WORLD_SURFACE, OCEAN_FLOOR_WG, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
         let saved = data.heightmaps[usize.wrap(kind)].take() else continue
@@ -1154,6 +1195,7 @@ enum Ask {
     // A save encoded, with the place it was asked in among saves, which the newest of a chunk's
     // goes by.
     Saved(ChunkPos, u64, List<u8>?)
+    Trim
     Close
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
@@ -1212,11 +1254,11 @@ enum Work {
 // Bounded in-memory cache of recently saved full chunks on the IO thread so neighbor
 // `Ask.Proto`, `Ask.Chunk`, and `Ask.Peek` reloads during pregen/scrolling avoid forced disk flushes,
 // `cx_inflate`, NBT loading, and palette unpacking while still writing identical region files.
-const RECENT_FULL_MAX: usize = 512
+const RECENT_FULL_MAX: usize = 64
 // Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk) for recently saved
 // zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and `Ask.Peek`
 // never decompress from disk even across large pregen spirals.
-const RECENT_PROTO_MAX: usize = 8192
+const RECENT_PROTO_MAX: usize = 256
 
 struct RecentFull {
     chunk: Shared<Chunk>
@@ -1321,6 +1363,12 @@ impl Task for IoThread {
         var asks = self.asks
         var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
+            // Drain pending writes proactively when a large backlog builds up during rapid flight
+            // without interrupting normal 128-chunk bursts with synchronous fsyncs.
+            if not s.sealed and s.writes.len() >= WRITE_BATCH * 4 and s.ready() {
+                s.write_ready()
+                continue
+            }
             // What waited while the files were sealed goes first, in the order it was asked.
             var got: Ask? = none
             if not s.sealed {
@@ -1501,6 +1549,13 @@ impl Task for IoThread {
                     if s.close_asked and s.encoding.is_empty() {
                         s.close()
                     }
+                },
+                Ask.Trim => {
+                    s.recent.clear()
+                    s.recent_order.clear()
+                    s.recent_proto.clear()
+                    s.recent_proto_order.clear()
+                    release_thread_mem()
                 },
                 Ask.Close => {
                     s.recent.clear()
@@ -2244,7 +2299,22 @@ impl Task for ChunkWorker {
         // The context, shared with the jobs isolated with what they own.
         let shared = Shared(self.context)
         var save_cache = SaveCache.new()
-        while let w = work.wait() {
+        var dirty_mem = false
+        loop {
+            var next_w: Work? = none
+            if dirty_mem {
+                next_w = unsafe { work.wait_for(KEEP_COPY_NANOS) }
+                if next_w == none {
+                    save_cache = SaveCache.new()
+                    dirty_mem = false
+                    release_thread_mem()
+                    next_w = work.wait()
+                }
+            } else {
+                next_w = work.wait()
+            }
+            let w = next_w else return
+            dirty_mem = true
             match w {
                 Work.Save(pos, n, whole, light) => {
                     let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: save_cache }, saved_job) {
@@ -3094,6 +3164,7 @@ struct SampleAsk {
 struct GenWorker {
     worker: Shared<Worker>
     context: Shared<ChunkContext>
+    light: LightStates
     tasks: Receiver<GenGiven>
     out: Sender<GenIn>
     // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
@@ -3102,7 +3173,7 @@ struct GenWorker {
 
 impl Task for GenWorker {
     fn run(own self) {
-        let GenWorker { worker: worker, context: context, tasks: taken, out: sender, to_io: io } = self
+        let GenWorker { worker: worker, context: context, light: light, tasks: taken, out: sender, to_io: io } = self
         var tasks = taken
         var out = sender
         // The thread copies the worker for itself when it's first handed something, and lets go
@@ -3117,7 +3188,6 @@ impl Task for GenWorker {
         // How many times the generator had been made again with reloaded tags as the held copy
         // was made (CAL-880).
         var retags_in: usize = 0
-        let light = LightStates.new()
         // A job's panic is contained (CAL-1046).
         var budget = Budget.new(Site.ChunkGen)
         loop {
@@ -3128,6 +3198,7 @@ impl Task for GenWorker {
                 next = unsafe { tasks.wait_for(KEEP_COPY_NANOS) }
                 if next == none {
                     held.clear()
+                    release_thread_mem()
                     next = tasks.wait()
                 }
             }
@@ -3388,6 +3459,12 @@ struct GenState {
     epoch: u32 = 0
     // How many tasks of jobs are out, of whatever epoch: a batch of terrain jobs is one (D298).
     tasks_out: usize = 0
+    // Lazy GenWorker pool state: workers are spawned on demand up to `self.workers` so idle
+    // dimensions (e.g. Nether/End at boot) spawn zero GenWorker threads.
+    workers_spawned: usize = 0
+    task_rx: Receiver<GenGiven>? = none
+    to_inbox: Sender<GenIn>? = none
+    light_states: LightStates? = none
     // The chunks wanted lately, oldest first, each with when, in nanoseconds from when the
     // thread began; the cells about them each marks, by `chunk_key` of the cell, with how many
     // of them mark it; and how many have been wanted since the far terrain was last counted.
@@ -3537,59 +3614,25 @@ impl Task for GenThread {
         var out = GenOut { done: done, waker: waker }
         let shared_ctx = Shared(context)
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
-        match setup_data(setup, mut s.lines) {
-            ok(zip) => {
-                // One worker is made, and each thread gets a copy: reading vanilla's data on
-                // every thread at once took 40 MB each while it was read, which the allocator
-                // kept (D220).
-                match Worker.new(zip, setup) {
-                    ok(first) => {
-                        // The templates are loaded once, by a service every copy asks, the
-                        // server's one where it has one (CAL-1000).
-                        var made = first
-                        // What compiling its density functions warned, once (CAL-1074).
-                        for e in made.take_compile_lines() {
-                            s.lines.push(e.copy().on(gen_thread()))
-                        }
-                        s.mobs = made.mob_generation
-                        s.legacy = made.legacy
-                        s.spawn_y = made.spawn_height()
-                        s.to_templates = some(match shared_templates {
-                            some(link) => made.use_templates(link),
-                            none => made.serve_templates(),
-                        })
-                        var sched = Scheduler.new(made.structures(), made.ring_searches())
-                        sched.set_level(made.level())
-                        sched.set_blend_tables(made.blend_tables())
-                        sched.set_retained(made.retained_biomes())
-                        // A running server decorates its chunks as they're asked for (CAL-903).
-                        sched.by_asking = true
-                        s.sched = some(sched)
-                        // Each thread copies the one worker for itself, when it's first handed
-                        // something, so the copies are made at once; one after another, the last
-                        // worker started half a second later. The queue's sender is made first: a
-                        // worker that waits on a queue with none would end at once.
-                        let shared = Shared(made)
-                        s.made = some(shared.copy())
-                        let tasks = Receiver<GenGiven>()
-                        s.to_tasks = some(tasks.sender())
-                        for _ in 0..s.workers {
-                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: shared_ctx.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
-                        }
-                    },
-                    err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
-                }
-            },
-            err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
-        }
+        var pending_setup: GenSetup? = some(setup)
+        var pending_templates: Sender<TemplateAsk>? = shared_templates
         loop {
             var progressed = false
             // What's come, without waiting.
             while let m = inbox.next() {
+                let needs_init = match m {
+                    GenIn.Written(_, _) | GenIn.Time(_) => false,
+                    _ => true,
+                }
+                if needs_init {
+                    if let ps = pending_setup.take() {
+                        init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
+                    }
+                }
                 out.take_in(mut s, m)
                 progressed = true
             }
-            if out.step(mut s) {
+            if pending_setup == none and out.step(mut s) {
                 s.busy()
                 progressed = true
             }
@@ -3602,7 +3645,7 @@ impl Task for GenThread {
                 // isn't work, such as the IO thread's notes of what it wrote, which come as the
                 // server saves, doesn't put that off (D260).
                 var next: GenIn? = none
-                if not s.settled {
+                if pending_setup == none and not s.settled {
                     let quiet = unsafe { Instant.now() }.nanos_since(s.began) - s.busy_at
                     if quiet < SETTLE_NANOS {
                         next = unsafe { inbox.wait_for(SETTLE_NANOS - quiet) }
@@ -3617,6 +3660,15 @@ impl Task for GenThread {
                     next = inbox.wait()
                 }
                 let m = next else return
+                let needs_init = match m {
+                    GenIn.Written(_, _) | GenIn.Time(_) => false,
+                    _ => true,
+                }
+                if needs_init {
+                    if let ps = pending_setup.take() {
+                        init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
+                    }
+                }
                 out.take_in(mut s, m)
             }
         }
@@ -3731,6 +3783,7 @@ impl GenOut {
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
+                ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
                     tasks.send(GenGiven { task: GenTask.Place(ask), changes: s.changes.copy() })
@@ -3744,6 +3797,7 @@ impl GenOut {
             // A worker gives them their boxes as soon as one's free; where nothing generates,
             // they're as they were read (CAL-1213).
             GenIn.LoadStarts(ask) => {
+                ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
                     tasks.send(GenGiven { task: GenTask.LoadStarts(ask), changes: s.changes.copy() })
@@ -3756,6 +3810,7 @@ impl GenOut {
             },
             // A worker samples them as soon as one's free; where nothing generates, there are none.
             GenIn.Sample(ask) => {
+                ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
                     tasks.send(GenGiven { task: GenTask.Sample(ask), changes: s.changes.copy() })
@@ -3990,6 +4045,7 @@ impl GenOut {
             },
             GenIn.Spawn => {
                 s.spawn_wanted = true
+                ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
                     tasks.send(GenGiven { task: GenTask.Origin, changes: s.changes.copy() })
@@ -4087,6 +4143,7 @@ impl GenOut {
             if not sched.rings_whole() {
                 sched.hurry_rings()
             } else if let t = s.to_tasks.take() {
+                ensure_gen_workers(mut s, 1usize)
                 var tasks = t
                 while not s.locates.is_empty() {
                     tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
@@ -4180,6 +4237,8 @@ impl GenOut {
                 }
                 tasks.send(GenGiven { task: GenTask.Jobs(s.epoch, jobs), changes: s.changes.copy() })
                 s.tasks_out += 1
+                let need_workers = s.tasks_out
+                ensure_gen_workers(mut s, need_workers)
                 progressed = true
             }
             s.to_tasks = some(tasks)
@@ -4633,6 +4692,66 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
 // if it's needed, and the templates' service lets go of what it loaded (D220, D228). What the
 // busy while freed goes back to the system: what's free now, and the next time what's been freed
 // since, as the workers let go of their copies (CLX-114, D226).
+fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
+    match setup_data(setup, mut s.lines) {
+        ok(zip) => {
+            match Worker.new(zip, setup) {
+                ok(first) => {
+                    var made = first
+                    for e in made.take_compile_lines() {
+                        s.lines.push(e.copy().on(gen_thread()))
+                    }
+                    s.mobs = made.mob_generation
+                    s.legacy = made.legacy
+                    s.spawn_y = made.spawn_height()
+                    s.to_templates = some(match shared_templates {
+                        some(link) => made.use_templates(link),
+                        none => made.serve_templates(),
+                    })
+                    var sched = Scheduler.new(made.structures(), made.ring_searches())
+                    sched.set_level(made.level())
+                    sched.set_blend_tables(made.blend_tables())
+                    sched.set_retained(made.retained_biomes())
+                    sched.by_asking = true
+                    s.sched = some(sched)
+                    let shared = Shared(made)
+                    s.made = some(shared.copy())
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                    s.to_inbox = some(to_inbox)
+                    s.light_states = some(LightStates.new())
+                },
+                err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+            }
+        },
+        err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+    }
+}
+
+fn ensure_gen_workers(s: mut GenState, want: usize) {
+    let target = want.min(s.workers)
+    if s.workers_spawned >= target {
+        return
+    }
+    var spawned = s.workers_spawned
+    if let shared = s.made {
+        if let shared_ctx = s.context {
+            if let rx = s.task_rx {
+                if let back = s.to_inbox {
+                    if let ls = s.light_states {
+                        while spawned < target {
+                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: shared_ctx.copy(), light: ls.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share() }) }
+                            spawned += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.workers_spawned = spawned
+}
+
 fn settle(s: mut GenState) {
     if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() or not s.protos_now.is_empty() {
         return
@@ -4645,7 +4764,8 @@ fn settle(s: mut GenState) {
             s.sched = some(g)
         }
     }
-    trim()
+    s.to_io.send(Ask.Trim)
+    release_thread_mem()
 }
 
 // Saves what the scheduler keeps part-way, as vanilla saves the `ProtoChunk`s it lets go of
@@ -5089,6 +5209,10 @@ impl ChunkJobs {
     /// behind a tick's worth of saves.
     pub fn save_chunk(mut self, pos: ChunkPos, whole: own Whole, light: own LightData?) {
         self.start()
+        if self.savers < self.most {
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
+            self.savers += 1
+        }
         self.to_asks.send(Ask.Save(pos, whole, light))
     }
 
@@ -5335,8 +5459,8 @@ impl ChunkJobs {
             empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
         }
         _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
-        // The savers start with it, so what the generator saves has them too (D258).
-        while self.savers < self.most {
+        // Start 1 saver thread per dimension lazily; more spawn on demand in `save_chunk`.
+        if self.savers == 0 and self.most > 0 {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
             self.savers += 1
         }

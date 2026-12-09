@@ -18,6 +18,7 @@
 module server.saving
 
 import java.date.{to_string, zone_name}
+import std.memory.{trim}
 import java.properties.{Properties}
 import java.uuid.{Uuid}
 import json.tree.{Member}
@@ -124,12 +125,29 @@ struct Saver {
     failed: bool = false
 }
 
+extern "C" fn cx_alloc_idle()
+
+const SAVER_IDLE_NANOS: u64 = 2000000000
+
 impl Task for Saver {
     fn run(own self) {
         var me = self
-        while let first = me.asks.wait() {
+        loop {
+            var first: Ask? = none
+            if me.save_cache != none {
+                first = unsafe { me.asks.wait_for(SAVER_IDLE_NANOS) }
+                if first == none {
+                    me.save_cache = none
+                    unsafe { cx_alloc_idle() }
+                    trim()
+                    first = me.asks.wait()
+                }
+            } else {
+                first = me.asks.wait()
+            }
+            let head = first else return
             var group = Deque<Ask>()
-            group.push_last(first)
+            group.push_last(head)
             while let more = me.asks.next() {
                 group.push_last(more)
             }
@@ -262,12 +280,16 @@ impl Saver {
     // The batch written to the journal, synced, then each save held for it written to its file.
     fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
         var journal_lines = List<Entry>()
+        let entry_count = entries.len()
         if not entries.is_empty() {
             if let j = self.journal.take() {
                 var journal = j
                 journal.add(tick, entries, mut journal_lines)
                 self.journal = some(journal)
             }
+        }
+        if entry_count >= 32usize {
+            trim()
         }
         var waiting = held
         while let (ask, journaled) = waiting.pop_first() {
@@ -443,6 +465,12 @@ impl Saving {
         self.to.send(Ask.Open(setup))
         self.pending += 1
         self.journaling = true
+    }
+
+    /// Whether the saver already has 2 or more pending batches queued so the server should
+    /// defer additional chunk snapshots until it catches up.
+    pub fn busy(self) -> bool {
+        return self.pending >= 2usize
     }
 
     /// Hands the journal `saves`, what's to be saved as the tick `tick` left it, as one batch,

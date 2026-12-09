@@ -55,6 +55,7 @@ import server.log.{Entry}
 import std.bytes.{hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.fs.{File, is_dir, is_file, list, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, write_parts}
 import std.hash.{sha256}
+import std.memory.{trim}
 import std.path
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
@@ -1159,17 +1160,25 @@ enum Keep {
     All
 }
 
+// Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
+// tick, payload CRC32C, and payload byte length (16 bytes vs ~20 KB per chunk).
+struct LatestMeta {
+    tick: u64
+    sum: u32
+    len: usize
+}
+
 /// The journal the saver, or an entity thread, writes, as the module's top says.
 pub struct Journal {
     setup: JournalSetup
     world: String
     file: File?
+    current_path: String? = none
     size: u64
     seq: u64
-    // Each key's last record in this journal file, for compaction and to keep the chunks' through
-    // a full save, and its checksum, so a key whose bytes haven't changed isn't written again.
-    latest: Map<String, Latest>
-    sums: Map<String, u32>
+    // Per-key metadata (tick, CRC32C, byte length) for deduplication, pruning, and disk-backed
+    // compaction without pinning hundreds of MB of payloads in RAM.
+    meta: Map<String, LatestMeta>
     order: List<String>
     /// What it's written: bytes, syncs and batches.
     pub bytes: u64 = 0
@@ -1188,7 +1197,7 @@ impl Journal {
     /// that server may yet run on (CAL-909); its first full save removes them.
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
         let max_b = setup.max_bytes
-        var j = Journal { setup: setup, world: world, file: none, size: 0, seq: 0, latest: Map<String, Latest>(), sums: Map<String, u32>(), order: [], compact_at: max_b }
+        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b }
         j.start_file(Keep.Nothing, false, mut lines)
         return j
     }
@@ -1199,6 +1208,7 @@ impl Journal {
         if let f = self.file.take() {
             close_quietly(f)
         }
+        let prev_path = self.current_path.take()
         if let err(e) = make_dir_all(self.setup.folder.copy()) {
             lines.push(Entry.error("Couldn't make the rescue journal's folder {self.setup.folder}: {e}"))
             return
@@ -1213,29 +1223,56 @@ impl Journal {
         let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
         let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
         var bytes = file_start(header)
-        // What's kept, and the rest forgotten.
-        var records = List<Record>()
+        var want = Map<String, LatestMeta>()
         var order = List<String>()
         var most: u64 = 0
         for key in self.order {
-            let l = self.latest[key].copy()
+            if not self.meta.contains(key) {
+                continue
+            }
+            let m = self.meta[key]
             let kept = match keep {
                 Keep.Nothing => false,
-                Keep.Spatial(above) => spatial(key) and l.tick > above,
+                Keep.Spatial(above) => spatial(key) and m.tick > above,
                 Keep.All => true,
             }
             if kept {
-                if l.tick > most {
-                    most = l.tick
+                if m.tick > most {
+                    most = m.tick
                 }
-                records.push(Record { kind: KIND_FILE, tick: l.tick, key: key.copy(), payload: l.payload.copy() })
+                want.insert(key.copy(), m)
                 order.push(key.copy())
             } else {
-                _ = self.latest.remove(key)
-                _ = self.sums.remove(key)
+                _ = self.meta.remove(key)
             }
         }
-        self.order = order
+        var payloads = Map<String, (u64, List<u8>)>()
+        if not want.is_empty() {
+            if let p = prev_path {
+                if let ok(raw) = read(p) {
+                    let parsed = read_journal(raw)
+                    for b in parsed.batches {
+                        for r in b.records {
+                            if want.contains(r.key) {
+                                payloads.insert(r.key.copy(), (r.tick, r.payload.copy()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var records = List<Record>()
+        var kept_order = List<String>()
+        for key in order {
+            if let found = payloads.remove(key) {
+                let (t, payload) = found
+                records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: payload })
+                kept_order.push(key.copy())
+            } else {
+                _ = self.meta.remove(key)
+            }
+        }
+        self.order = kept_order
         self.seq = 0
         if not records.is_empty() {
             self.seq += 1
@@ -1259,7 +1296,10 @@ impl Journal {
         self.bytes += u64(bytes.len())
         self.syncs += 2
         match open(name.copy()) {
-            ok(f) => self.file = some(f),
+            ok(f) => {
+                self.file = some(f)
+                self.current_path = some(name.copy())
+            },
             err(e) => {
                 lines.push(Entry.error("Couldn't open the rescue journal {name}: {e}"))
                 forget(name)
@@ -1273,6 +1313,7 @@ impl Journal {
                 forget(file.copy())
             }
         }
+        trim()
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
@@ -1286,14 +1327,16 @@ impl Journal {
         var records = List<Record>()
         for (key, t, bytes) in entries {
             let sum = crc32c(bytes.copy())
-            if self.sums.contains(key) and self.sums[key] == sum and self.latest[key].payload == bytes {
-                continue
-            }
-            if not self.latest.contains(key) {
+            let len = bytes.len()
+            if self.meta.contains(key) {
+                let prev = self.meta[key]
+                if prev.sum == sum and prev.len == len {
+                    continue
+                }
+            } else {
                 self.order.push(key.copy())
             }
-            self.sums.insert(key.copy(), sum)
-            self.latest.insert(key.copy(), Latest { tick: t, payload: bytes.copy() })
+            self.meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -1335,7 +1378,7 @@ impl Journal {
     pub fn prune(mut self, tick: u64, lines: mut List<Entry>) {
         var any = false
         for key in self.order {
-            if self.latest[key].tick <= tick {
+            if self.meta.contains(key) and self.meta[key].tick <= tick {
                 any = true
                 break
             }
@@ -1355,14 +1398,15 @@ impl Journal {
         if let f = self.file.take() {
             close_quietly(f)
         }
+        self.current_path = none
         for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
             forget(file.copy())
         }
-        self.latest = Map<String, Latest>()
-        self.sums = Map<String, u32>()
+        self.meta = Map<String, LatestMeta>()
         self.order = []
         self.size = 0
         self.seq = 0
+        trim()
     }
 }
 

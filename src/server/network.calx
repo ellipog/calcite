@@ -7,6 +7,7 @@
 module server.network
 
 import server.profile_cache.{ProfileCache}
+import std.memory.{trim}
 import auth.profile.{GameProfile, is_valid_name}
 import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
 import auth.session.{Joined, SessionKeys, iv_pair, x25519_public_der}
@@ -280,6 +281,8 @@ import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trad
 import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MADE, LIVE_PASSENGERS, LIVE_RANDOM, LiveMobs, SEEDED_UUID, made_on, made_on_named, with_registry_structure_tags}
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
+
+extern "C" fn cx_alloc_idle()
 
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
@@ -6909,12 +6912,15 @@ impl Network {
         }
         self.journal_level_saves(mut saves)
         // The chunks changed in play and the entity chunks, the same tick's (CAL-1040).
+        let saver_busy = if let sv = self.saving { sv.busy() } else { false }
         let sweep = self.journal_batches % journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every) == 0
         for d in self.all_levels() {
             let folder = self.dim_folder(d)
-            var snapshots = self.levels[d].journal_snapshots()
-            while let (pos, whole) = snapshots.pop() {
-                saves.push(Save.Chunk("{folder}/region", pos, whole))
+            if not saver_busy {
+                var snapshots = self.levels[d].journal_snapshots()
+                while let (pos, whole) = snapshots.pop() {
+                    saves.push(Save.Chunk("{folder}/region", pos, whole))
+                }
             }
             self.journal_entities(d, sweep, "{folder}/entities", mut saves)
         }
@@ -7856,6 +7862,12 @@ impl Network {
         }
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         self.journal_tick()
+        // Periodically seal the main thread's cutting pages and punch freed 4 KiB slab holes
+        // every 100 ticks (~5s) so standing-still and sustained-flight RSS stay lean.
+        if self.world.game_time > 0 and self.world.game_time % 100 == 0 {
+            unsafe { cx_alloc_idle() }
+            trim()
+        }
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
@@ -8806,6 +8818,8 @@ impl Network {
         if self.empty_ticks == threshold {
             self.logs.push(Entry.info("Server empty for {self.pause_when_empty} seconds, pausing"))
             self.autosave()
+            unsafe { cx_alloc_idle() }
+            trim()
         }
         return true
     }

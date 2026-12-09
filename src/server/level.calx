@@ -142,7 +142,7 @@ import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
-import world.light.{LightStates, SkySources}
+import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, MobLight, bed_wake, held_name}
 import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
@@ -1182,9 +1182,9 @@ pub struct Level {
     // The holders light's been told are full.
     told_full: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose light is wanted, for their packets, each with the ask that wanted it, from
-    // which light gives it; and the light given, as it was last.
+    // which light gives it; and the light given, stored compactly (uniform 0xFF sky layers = 0 B).
     watching: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
-    light_data: OpenHashMap<i64, LightData> = OpenHashMap<i64, LightData>()
+    light_data: OpenHashMap<i64, CompactLight> = OpenHashMap<i64, CompactLight>()
     // The chunks that went to be saved once light gives the light they had, in the order they
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
@@ -1910,7 +1910,7 @@ impl Level {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
         if self.light_data.contains(k) {
-            return light_value(self.light_data[k], sky, self.min_section, self.sections, x, y, z)
+            return compact_light_value(self.light_data[k], sky, self.min_section, self.sections, x, y, z)
         }
         if self.flat_around(pos) {
             if let f = self.flat_light {
@@ -3858,7 +3858,7 @@ impl Level {
                 self.mark_again(k, bits)
                 continue
             }
-            out.push(LightChanges { chunk: pos, light: light_part(self.light_data[k], bits) })
+            out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k], bits) })
         }
         return out
     }
@@ -9660,7 +9660,7 @@ impl Level {
         if not self.light_data.contains(k) {
             return none
         }
-        return some(self.light_data[k].copy())
+        return some(self.light_data[k].to_wire())
     }
 
     /// Hands what's to be read to the IO thread, and what light's to be told to its thread.
@@ -10480,7 +10480,7 @@ impl Level {
                     }
                 }
                 if self.light_data.contains(k) {
-                    made.light = some(self.light_data[k].copy())
+                    made.light = some(self.light_data[k].to_wire())
                 } else if self.flat_around(ChunkPos { x: cx + dx, z: cz + dz }) {
                     if let fl = self.flat_light {
                         made.light = some(fl.copy())
@@ -11734,7 +11734,7 @@ impl Level {
                 }
             }
             if not forget_sections.is_empty() {
-                self.send_light(LightAsk.Swap { k: k, chunk: fresh, forget_sections: forget_sections, status_changes: status_changes, light_blocks: light_blocks })
+                self.send_light(LightAsk.Swap { k: k, chunk: fresh.value.without_packed().into_shared(), forget_sections: forget_sections, status_changes: status_changes, light_blocks: light_blocks })
             }
         }
         _ = self.columns.live.remove(k)
@@ -11746,6 +11746,9 @@ impl Level {
             self.marked_unsaved(k)
             return
         }
+        // `diff_section_states` is complete; drop duplicate disk-packed block sections immediately
+        // so resident loaded chunks never hold 2x block storage in RAM.
+        saved.chunk = saved.chunk.value.without_packed().into_shared()
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
@@ -12614,7 +12617,7 @@ impl Level {
             if (self.told_full.contains(n) or self.lit.contains(n)) and not self.watching.contains(n) {
                 if not self.light_data.contains(n) {
                     if let f = self.flat_light.copy() {
-                        self.light_data.insert(n, f)
+                        self.light_data.insert(n, CompactLight.of(f))
                     }
                 }
                 self.watch(n)
@@ -13009,9 +13012,30 @@ impl Level {
             self.unsaved.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
             self.save_lit(k, whole, false)
+            self.drop_packed_at(k)
             saved += 1
         }
         self.eager_order = left
+    }
+
+    // Drops cached disk-packed block sections from the resident chunk at `k` after its first save
+    // so loaded chunks don't keep duplicate block storage in RAM.
+    fn drop_packed_at(mut self, k: i64) {
+        if let live = mut self.columns.live.find(k) {
+            live.clear_packed()
+        }
+        if let slot_b = self.columns.slots.remove(k) {
+            match slot_b {
+                Body.Saved(s) => {
+                    var sv = s
+                    if not sv.init_only {
+                        sv.chunk = sv.chunk.value.without_packed().into_shared()
+                    }
+                    self.columns.slots.insert(k, Body.Saved(sv))
+                },
+                other => self.columns.slots.insert(k, other),
+            }
+        }
     }
 
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
@@ -13026,7 +13050,8 @@ impl Level {
     /// leaves it to its saves from then on.
     pub fn journal_snapshots(mut self) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
-        while let k = self.journal_order.pop_first() {
+        while out.len() < 256usize {
+            let k = self.journal_order.pop_first() else break
             if not self.saves_whole(k) {
                 // Gone, or not held whole: what was saved of it is what it is.
                 self.journal_dirty.remove(k)
@@ -13433,7 +13458,10 @@ impl Level {
                 let block = saved.block
                 saved.block = []
                 let sources = saved.sources.take() ?? SkySources.new(self.min_section * 16)
-                let shape = LightBody.Saved(saved.chunk.copy(), sources)
+                if not saved.init_only {
+                    saved.chunk = saved.chunk.value.without_packed().into_shared()
+                }
+                let shape = LightBody.Saved(saved.chunk.value.without_packed().into_shared(), sources)
                 let lighted = saved.lighted
                 self.columns.put(k, Body.Saved(saved))
                 self.set_waiting(k)
@@ -13765,10 +13793,10 @@ impl Level {
         }
         if self.light_data.contains(k) {
             if keep or self.kept_light.contains(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
-                return self.light_data[k].copy()
+                return self.light_data[k].to_wire()
             }
             if let l = self.light_data.remove(k) {
-                return l
+                return l.to_wire()
             }
         }
         return LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
@@ -15127,6 +15155,9 @@ impl Level {
             let proto = jobs.read_starts_now(pos)
             self.jobs = some(jobs)
             self.fetched_starts_read.push((pos, proto.starts.copy()))
+            if self.fetched_starts.len() >= 256usize {
+                self.fetched_starts.clear()
+            }
             self.fetched_starts.insert(key, proto.starts.copy())
             return proto.starts
         }
@@ -17815,9 +17846,41 @@ impl Level {
     }
 }
 
-// The light of the sections `bits` marks, as `data`, a chunk's light, has it:
+fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i32, y: i32, z: i32) -> i32 {
+    if not mask_has(mask, at) {
+        return 0
+    }
+    var layer_idx: usize = 0
+    for i in 0..at {
+        if mask_has(mask, i) {
+            layer_idx += 1
+        }
+    }
+    if layer_idx >= layers.len() {
+        return 0
+    }
+    let nib = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+    let byte = match layers[layer_idx] {
+        CompactLayer.Uniform(b) => i32(b),
+        CompactLayer.Data(s) => i32(s.value[usize.wrap(nib >> 1)]),
+    }
+    return if (nib & 1) == 0 { byte & 15 } else { (byte >> 4) & 15 }
+}
+
+fn compact_light_value(data: CompactLight, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
+    let at = (y >> 4) - (min_section - 1)
+    if at < 0 or at >= sections + 2 {
+        return if sky and y >= (min_section + sections) * 16 { 15 } else { 0 }
+    }
+    if sky {
+        return compact_layer_value(data.sky_mask, data.sky, at, x, y, z)
+    }
+    return compact_layer_value(data.block_mask, data.block, at, x, y, z)
+}
+
+// The light of the sections `bits` marks, as `data`, a chunk's compact light, has it:
 // `ClientboundLightUpdatePacketData` of those sections alone (D342).
-fn light_part(data: LightData, bits: LightBits) -> LightData {
+fn compact_light_part(data: CompactLight, bits: LightBits) -> LightData {
     var out = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
     var sky_at = 0usize
     var block_at = 0usize
@@ -17826,7 +17889,7 @@ fn light_part(data: LightData, bits: LightBits) -> LightData {
         if mask_has(data.sky_mask, i) {
             if mask_has(bits.sky, i) {
                 mask_set(mut out.sky_mask, i)
-                out.sky.push(data.sky[sky_at].copy())
+                out.sky.push(expand_compact_layer(data.sky[sky_at]))
             }
             sky_at += 1
         } else if mask_has(data.empty_sky_mask, i) and mask_has(bits.sky, i) {
@@ -17835,7 +17898,7 @@ fn light_part(data: LightData, bits: LightBits) -> LightData {
         if mask_has(data.block_mask, i) {
             if mask_has(bits.block, i) {
                 mask_set(mut out.block_mask, i)
-                out.block.push(data.block[block_at].copy())
+                out.block.push(expand_compact_layer(data.block[block_at]))
             }
             block_at += 1
         } else if mask_has(data.empty_block_mask, i) and mask_has(bits.block, i) {

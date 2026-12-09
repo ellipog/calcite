@@ -296,10 +296,7 @@ fn crossed_section_edge(direction: i32, x: i32, z: i32) -> bool {
     }
 }
 
-/// What light needs of each block state, by its ID: how much light it takes away and gives,
-/// and the faces light sees of it, from vanilla's state cache (`world.block_flags`,
-/// `world.light_faces`).
-pub struct LightStates {
+struct LightStatesData {
     // For each state: its dampening in the low four bits, its light from `EMISSION_SHIFT`, the
     // `EMPTY_SHAPE` and `USES_SHAPE` bits, and its faces' index in `faces` from `FACES_SHIFT`.
     props: List<u32>
@@ -309,6 +306,13 @@ pub struct LightStates {
     // empty shape, and the light it gives, for reading a section's at once (D244).
     bytes: List<u8>
     glows: List<u8>
+}
+
+/// What light needs of each block state, by its ID: how much light it takes away and gives,
+/// and the faces light sees of it, from vanilla's state cache (`world.block_flags`,
+/// `world.light_faces`).
+pub struct LightStates {
+    data: Shared<LightStatesData>
 }
 
 // In a state's byte of light properties, that light sees it as an empty shape.
@@ -345,12 +349,12 @@ impl LightStates {
             bytes.push(u8.wrap((p & 15) | (if p & EMPTY_SHAPE != 0 { 16u32 } else { 0u32 })))
             glows.push(u8.wrap((p >> EMISSION_SHIFT) & 15))
         }
-        return LightStates { props: props, faces: palette, occludes: face_occludes(), bytes: bytes, glows: glows }
+        return LightStates { data: Shared(LightStatesData { props: props, faces: palette, occludes: face_occludes(), bytes: bytes, glows: glows }) }
     }
 
     /// How much light the state takes away, `getLightDampening`.
     pub fn dampening(self, state: u32) -> i32 {
-        return i32.wrap(self.props[usize(state)] & 15)
+        return i32.wrap(self.data.value.props[usize(state)] & 15)
     }
 
 
@@ -367,13 +371,13 @@ impl LightStates {
 
     /// The light the state gives, `getLightEmission`.
     pub fn emission(self, state: u32) -> i32 {
-        return i32.wrap((self.props[usize(state)] >> EMISSION_SHIFT) & 15)
+        return i32.wrap((self.data.value.props[usize(state)] >> EMISSION_SHIFT) & 15)
     }
 
     /// Whether light sees no faces on the state, vanilla's `isEmptyShape`: it can't occlude, or
     /// doesn't use its shape for light.
     pub fn empty_shape(self, state: u32) -> bool {
-        return self.props[usize(state)] & EMPTY_SHAPE != 0
+        return self.data.value.props[usize(state)] & EMPTY_SHAPE != 0
     }
 
     /// Whether changing a block from `old` to `new` changes its light, vanilla's
@@ -382,26 +386,26 @@ impl LightStates {
         if old == new {
             return false
         }
-        let a = self.props[usize(old)]
-        let b = self.props[usize(new)]
+        let a = self.data.value.props[usize(old)]
+        let b = self.data.value.props[usize(new)]
         return a & 255 != b & 255 or a & USES_SHAPE != 0 or b & USES_SHAPE != 0
     }
 
     // The shape of the state's face in `direction`, as `LightEngine.getOcclusionShape`.
     fn face(self, state: u32, direction: i32) -> u32 {
-        let packed = self.faces[usize(self.props[usize(state)] >> FACES_SHIFT)]
+        let packed = self.data.value.faces[usize(self.data.value.props[usize(state)] >> FACES_SHIFT)]
         return u32.wrap((packed >> u64(FACE_BITS * u32.wrap(direction))) & 63)
     }
 
     fn faces_occlude(self, a: u32, b: u32) -> bool {
-        return (self.occludes[usize(a)] >> u64(b)) & 1 != 0
+        return (self.data.value.occludes[usize(a)] >> u64(b)) & 1 != 0
     }
 
     // Whether light can't go from `from` to `to` in `direction` for their faces, vanilla's
     // `shapeOccludes`.
     fn shape_occludes(self, from: u32, to: u32, direction: i32) -> bool {
         // Two empty shapes never occlude, as `faceShapeOccludes` of two empty faces (D244).
-        if self.props[usize(from)] & self.props[usize(to)] & EMPTY_SHAPE != 0 {
+        if self.data.value.props[usize(from)] & self.data.value.props[usize(to)] & EMPTY_SHAPE != 0 {
             return false
         }
         return self.faces_occlude(self.face(from, direction), self.face(to, direction ^ 1))
@@ -409,12 +413,12 @@ impl LightStates {
 
     // Whether sky light can't go down from `top` into `bottom`, `ChunkSkyLightSources.isEdgeOccluded`.
     fn edge_occluded(self, top: u32, bottom: u32) -> bool {
-        let below = self.props[usize(bottom)]
+        let below = self.data.value.props[usize(bottom)]
         if below & 15 != 0 {
             return true
         }
         // Two states light sees no faces on can't occlude, so their faces needn't be looked up.
-        if below & EMPTY_SHAPE != 0 and self.props[usize(top)] & EMPTY_SHAPE != 0 {
+        if below & EMPTY_SHAPE != 0 and self.data.value.props[usize(top)] & EMPTY_SHAPE != 0 {
             return false
         }
         return self.faces_occlude(self.face(top, DOWN), self.face(bottom, UP))
@@ -610,7 +614,7 @@ pub fn light_sources(chunk: Chunk, states: LightStates, chunk_x: i32, chunk_z: i
         }
         // A section that gives light isn't only air, so its states are `Chunk.block`'s. The light
         // each block gives is read at once, by index, `y`, then `z`, then `x` (D244).
-        let all = chunk.map_section(index, states.glows, mut glows)
+        let all = chunk.map_section(index, states.data.value.glows, mut glows)
         let bottom = chunk.min_y() + i32.wrap(index) * 16
         for i in 0..4096 {
             if (if all < 0 { i32(glows[usize.wrap(i)]) } else { all }) != 0 {
@@ -725,12 +729,111 @@ fn state_at<C: LightChunks>(chunks: C, node: i64) -> u32 {
     return chunks.light_state(node_x(node), node_y(node), node_z(node)) ?? BEDROCK
 }
 
+/// Compact representation of a section's 2048-byte light layer shared zero-copy between
+/// `LightService` and `Level.light_data`.
+pub enum CompactLayer {
+    Uniform(u8)
+    Data(Shared<List<u8>>)
+}
+
+/// Compact chunk light data matching `ClientboundLightUpdatePacketData` wire layout while storing
+/// uniform layers (all-0xFF sky, all-0x00 underground) in 0 bytes and sharing non-uniform 2048-byte
+/// layers via `Shared<List<u8>>`.
+pub struct CompactLight {
+    pub sky_mask: List<u8>
+    pub block_mask: List<u8>
+    pub empty_sky_mask: List<u8>
+    pub empty_block_mask: List<u8>
+    pub sky: List<CompactLayer>
+    pub block: List<CompactLayer>
+}
+
+fn uniform_light_byte(data: List<u8>) -> u8? {
+    if data.len() != 2048usize {
+        return none
+    }
+    unsafe {
+        let p = data.as_ptr()
+        let b = p.read()
+        for i in 1..2048usize {
+            if p.add(i).read() != b {
+                return none
+            }
+        }
+        return some(b)
+    }
+}
+
+fn compact_wire_layers(layers: own List<LightLayer>) -> List<CompactLayer> {
+    var out = List<CompactLayer>()
+    out.reserve(layers.len())
+    var src = layers
+    var rev = List<LightLayer>()
+    while let l = src.pop() {
+        rev.push(l)
+    }
+    while let l = rev.pop() {
+        if let b = uniform_light_byte(l.data) {
+            out.push(CompactLayer.Uniform(b))
+        } else {
+            out.push(CompactLayer.Data(Shared(l.data)))
+        }
+    }
+    return out
+}
+
+pub fn expand_compact_layer(layer: CompactLayer) -> LightLayer {
+    return match layer {
+        CompactLayer.Data(s) => LightLayer { data: s.value.copy() },
+        CompactLayer.Uniform(b) => LightLayer { data: [b; 2048] },
+    }
+}
+
+impl CompactLight {
+    pub fn of(data: own LightData) -> CompactLight {
+        let LightData { sky_mask: sm, block_mask: bm, empty_sky_mask: esm, empty_block_mask: ebm, sky: sk, block: bk } = data
+        return CompactLight {
+            sky_mask: sm,
+            block_mask: bm,
+            empty_sky_mask: esm,
+            empty_block_mask: ebm,
+            sky: compact_wire_layers(sk),
+            block: compact_wire_layers(bk),
+        }
+    }
+
+    pub fn to_wire(self) -> LightData {
+        var sky = List<LightLayer>()
+        sky.reserve(self.sky.len())
+        for l in self.sky {
+            sky.push(expand_compact_layer(l))
+        }
+        var block = List<LightLayer>()
+        block.reserve(self.block.len())
+        for l in self.block {
+            block.push(expand_compact_layer(l))
+        }
+        return LightData {
+            sky_mask: self.sky_mask.copy(),
+            block_mask: self.block_mask.copy(),
+            empty_sky_mask: self.empty_sky_mask.copy(),
+            empty_block_mask: self.empty_block_mask.copy(),
+            sky: sky,
+            block: block,
+        }
+    }
+}
+
 /// A section's light, vanilla's `DataLayer`: a nibble a block, two to a byte, the low one first,
 /// at `y << 8 | z << 4 | x`. A layer whose blocks were never set keeps no bytes, and has `fill`
 /// at every block.
 pub struct Layer {
     data: List<u8>
+    shared: Shared<List<u8>>? = none
     fill: i32
+    // True when `data` was explicitly allocated and compacted down from all-0x00 bytes so
+    // `is_empty()` remains false (matching vanilla `DataLayer(byte[2048])`, D247) at 0 bytes RAM.
+    zero_data: bool = false
 }
 
 impl Layer {
@@ -745,11 +848,22 @@ impl Layer {
         if data.len() != 2048 {
             panic("a layer of light is 2048 bytes, not {data.len()}")
         }
-        return Layer { data: data, fill: 0 }
+        var l = Layer { data: data, fill: 0 }
+        l.compact()
+        return l
+    }
+
+    fn ensure_owned(mut self) {
+        if let sh = self.shared.take() {
+            self.data = sh.value.copy()
+        }
     }
 
     /// The light of the block at `index`.
     pub fn get(self, index: i32) -> i32 {
+        if let sh = self.shared {
+            return (i32(sh.value[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15
+        }
         if self.data.is_empty() {
             return self.fill
         }
@@ -758,8 +872,10 @@ impl Layer {
 
     /// Sets the light of the block at `index`, keeping bytes from then on.
     pub fn set(mut self, index: i32, level: i32) {
+        self.ensure_owned()
         if self.data.is_empty() {
             self.data = [u8.wrap(self.fill * 17); 2048]
+            self.zero_data = false
         }
         let i = usize.wrap(index >> 1)
         let shift = (index & 1) * 4
@@ -768,8 +884,10 @@ impl Layer {
 
     // Sets the light of the 256 blocks at `y`, as `set` on each of them would.
     fn set_level_at(mut self, y: i32, level: i32) {
+        self.ensure_owned()
         if self.data.is_empty() {
             self.data = [u8.wrap(self.fill * 17); 2048]
+            self.zero_data = false
         }
         let both = u8.wrap((level & 15) * 17)
         let start = usize.wrap(y & 15) * 128
@@ -778,34 +896,77 @@ impl Layer {
         }
     }
 
-    // A layer whose bytes are all one level above 0 keeps none, and has that level at every
-    // block: it reads, sends and copies the same, and isn't empty either way. One of 0 keeps
-    // them, as vanilla's isn't empty and one of no bytes would be (D247).
+    // A layer whose bytes are all one level keeps none and stores `fill` (with `zero_data` for
+    // all-0 bytes so `is_empty()` stays false, preserving D247 parity at 0 bytes RAM).
     fn compact(mut self) {
         if self.data.is_empty() {
             return
         }
         let b = self.data[0]
-        if b == 0 or b != (b & 15) * 17 {
+        if b != (b & 15) * 17 {
             return
         }
-        for x in self.data {
-            if x != b {
-                return
+        unsafe {
+            let p = self.data.as_ptr()
+            for i in 1..2048usize {
+                if p.add(i).read() != b {
+                    return
+                }
             }
         }
         self.fill = i32(b & 15)
+        self.zero_data = b == 0u8
         self.data = []
+    }
+
+    fn to_compact(mut self) -> CompactLayer {
+        if let sh = self.shared {
+            return CompactLayer.Data(sh.copy())
+        }
+        if self.data.is_empty() {
+            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
+        }
+        self.compact()
+        if self.data.is_empty() {
+            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
+        }
+        let sh = Shared(self.data.copy())
+        self.data = []
+        self.shared = some(sh.copy())
+        return CompactLayer.Data(sh)
+    }
+
+    fn as_compact_view(self) -> CompactLayer {
+        if let sh = self.shared {
+            return CompactLayer.Data(sh.copy())
+        }
+        if self.data.is_empty() {
+            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
+        }
+        if let b = uniform_light_byte(self.data) {
+            return CompactLayer.Uniform(b)
+        }
+        return CompactLayer.Data(Shared(self.data.copy()))
     }
 
     /// Every block `level`, and no bytes kept, vanilla's `fill`.
     pub fn fill_with(mut self, level: i32) {
         self.fill = level
+        self.zero_data = false
+        self.shared = none
         self.data = []
     }
 
     /// Whether any block of the layer has light (CAL-1029).
     pub fn any_light(self) -> bool {
+        if let sh = self.shared {
+            for x in sh.value {
+                if x != 0 {
+                    return true
+                }
+            }
+            return false
+        }
         if self.data.is_empty() {
             return self.fill != 0
         }
@@ -821,15 +982,18 @@ impl Layer {
     /// such a section has no light rather than sending it. A layer of bytes that are all 0
     /// isn't empty.
     pub fn is_empty(self) -> bool {
-        return self.data.is_empty() and self.fill == 0
+        return self.shared == none and self.data.is_empty() and self.fill == 0 and not self.zero_data
     }
 
     fn copied(self) -> Layer {
-        return Layer { data: self.data.copy(), fill: self.fill }
+        return Layer { data: self.data.copy(), shared: self.shared.copy(), fill: self.fill, zero_data: self.zero_data }
     }
 
     /// Its 2048 bytes, as `copy().getData()` gives them for a packet.
     pub fn bytes(self) -> List<u8> {
+        if let sh = self.shared {
+            return sh.value.copy()
+        }
         if self.data.is_empty() {
             return [u8.wrap(self.fill * 17); 2048]
         }
@@ -839,6 +1003,16 @@ impl Layer {
     // The layer a section below the top of the sky's data starts with, vanilla's
     // `repeatFirstLayer`: the bottom layer of blocks of `self`, at every height.
     fn repeat_first(self) -> Layer {
+        if let sh = self.shared {
+            var out = List<u8>()
+            out.reserve(2048)
+            for _ in 0..16 {
+                for i in 0..128usize {
+                    out.push(sh.value[i])
+                }
+            }
+            return Layer { data: out, fill: 0 }
+        }
         if self.data.is_empty() {
             return Layer.filled(self.fill)
         }
@@ -1553,6 +1727,41 @@ impl Storage {
         return 2
     }
 
+    fn send_compact_layer(mut self, section: i64, out: mut List<CompactLayer>) -> i32 {
+        if not self.queued.is_empty() and self.queued.contains(section) {
+            if self.shared.contains(section) {
+                let at = self.slot_of(section)
+                if self.layers[at].is_empty() {
+                    return 1
+                }
+                out.push(self.layers[at].to_compact())
+                return 2
+            }
+            if self.queued[section].is_empty() {
+                return 1
+            }
+            out.push(self.queued[section].as_compact_view())
+            return 2
+        }
+        if not self.changed.is_empty() and self.changed.contains(section) {
+            if not self.before.contains(section) {
+                return 0
+            }
+            if self.before[section].is_empty() {
+                return 1
+            }
+            out.push(self.before[section].as_compact_view())
+            return 2
+        }
+        let slot = self.slots.get(section) else return 0
+        let at = usize(slot)
+        if self.layers[at].is_empty() {
+            return 1
+        }
+        out.push(self.layers[at].to_compact())
+        return 2
+    }
+
     // The light a packet sends for a section, `getDataLayerData`: what's queued for it, or what
     // the last run left it with, or `none`.
     fn kind(self, section: i64) -> i32 {
@@ -1738,9 +1947,9 @@ impl Engine {
             return
         }
         let at = self.spare_bytes()
-        let one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.bytes, mut self.bytes[usize(at)])
+        let one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut self.bytes[usize(at)])
         if one == NO_CHUNK {
-            self.bytes_of[slot] = ONE_BYTE + u32(states.bytes[usize(BEDROCK)])
+            self.bytes_of[slot] = ONE_BYTE + u32(states.data.value.bytes[usize(BEDROCK)])
             self.spare.push(at)
         } else if one >= 0 {
             self.bytes_of[slot] = ONE_BYTE + u32.wrap(one)
@@ -2170,6 +2379,7 @@ impl Engine {
             // The block's light, then which of its neighbours in its section are darker than
             // `level - 1`, read from the layer at once; a layer with no bytes has its fill
             // all through, so none of them is.
+            self.storage.layers[slot].ensure_owned()
             let lp = self.storage.layers[slot].data.as_mut_ptr()
             var inside = 0
             if lp.is_null() {
@@ -2754,6 +2964,28 @@ impl Light {
                 }
             }
             match self.block.storage.send_layer(section, mut data.block) {
+                1 => set_bit(mut data.empty_block_mask, i),
+                2 => set_bit(mut data.block_mask, i),
+                _ => {}
+            }
+        }
+        return data
+    }
+
+    /// Zero-copy compact light snapshot for `Level.light_data`: freezes non-uniform 2048-byte
+    /// layers into `Shared<List<u8>>` so `LightService` and `Level` share the exact same buffers.
+    pub fn compact_light_data(mut self, chunk_x: i32, chunk_z: i32) -> CompactLight {
+        var data = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+        for i in 0..self.sections + 2 {
+            let section = section_node(chunk_x, self.min_section - 1 + i, chunk_z)
+            if self.has_sky {
+                match self.sky.storage.send_compact_layer(section, mut data.sky) {
+                    1 => set_bit(mut data.empty_sky_mask, i),
+                    2 => set_bit(mut data.sky_mask, i),
+                    _ => {}
+                }
+            }
+            match self.block.storage.send_compact_layer(section, mut data.block) {
                 1 => set_bit(mut data.empty_block_mask, i),
                 2 => set_bit(mut data.block_mask, i),
                 _ => {}

@@ -325,10 +325,29 @@ impl Refs {
     }
 }
 
+fn kind_of_in(list: List<Codec>, at: usize, name: String) -> usize? {
+    if let Codec.Dispatch(k) = list[at] {
+        for (n, of) in k.kinds {
+            if n == name {
+                return some(of)
+            }
+        }
+    }
+    return none
+}
+
+// Frozen immutable codec graph shared across all copies of `Codecs` (ItemCodecs, Loot, Env,
+// and all GenWorkers) so copying `Codecs` is O(1) instead of duplicating hundreds of codecs.
+struct CodecDefs {
+    all: List<Codec>
+    names: Map<String, usize>
+}
+
 /// The codecs, each by its place, and what they need to read some values.
 pub struct Codecs {
     all: List<Codec>
     names: Map<String, usize>
+    defs: Shared<CodecDefs>? = none
     /// The block states, for the codecs that read them, or `none` where none do.
     pub states: StateCodec? = none
     /// The language vanilla's messages are given in where they're text, as an SNBT syntax
@@ -433,8 +452,24 @@ impl Codecs {
         self.names.insert(name.copy(), at)
     }
 
+    /// Freezes the codec definitions into a `Shared` graph so all subsequent copies of `Codecs`
+    /// share the codec table in O(1) without duplicating it across threads.
+    pub fn share_defs(mut self) {
+        if self.defs != none {
+            return
+        }
+        let all = self.all.copy()
+        self.all = List<Codec>()
+        let names = self.names.copy()
+        self.names = Map<String, usize>()
+        self.defs = some(Shared(CodecDefs { all: all, names: names }))
+    }
+
     /// The place of the codec `shared` or `named` made as `name`, if there is one.
     pub fn find(self, name: String) -> usize? {
+        if let d = self.defs {
+            return d.value.names.get(name)
+        }
         return self.names.get(name)
     }
 
@@ -584,18 +619,21 @@ impl Codecs {
     /// The record of the kind `name` of the dispatch at `at`, or none where it isn't a dispatch
     /// or has no such kind, as a particle's type's `codec()` reads its options alone (CAL-165).
     pub fn kind_of(self, at: usize, name: String) -> usize? {
-        if let Codec.Dispatch(k) = self.all[at] {
-            for (n, of) in k.kinds {
-                if n == name {
-                    return some(of)
-                }
-            }
+        if let d = self.defs {
+            return kind_of_in(d.value.all, at, name)
         }
-        return none
+        return kind_of_in(self.all, at, name)
     }
 
     pub fn read(self, at: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
-        match self.all[at] {
+        if let d = self.defs {
+            return self.read_in(d.value.all, at, value, r, mut refs)
+        }
+        return self.read_in(self.all, at, value, r, mut refs)
+    }
+
+    fn read_in(self, clist: List<Codec>, at: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        match clist[at] {
             Codec.Pending => return Read.bad(String("a codec that isn't made yet")),
             Codec.Bool => {
                 if self.nbt {
@@ -876,7 +914,14 @@ impl Codecs {
     /// only whether every field read: a value of `Tag.End` where they all did or gave a partial
     /// one, and the error.
     pub fn read_into(self, at: usize, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
-        match self.all[at] {
+        if let d = self.defs {
+            return self.read_into_in(d.value.all, at, value, members, r, mut refs, mut out)
+        }
+        return self.read_into_in(self.all, at, value, members, r, mut refs, mut out)
+    }
+
+    fn read_into_in(self, list: List<Codec>, at: usize, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        match list[at] {
             Codec.Record(fields) => return self.read_fields(fields, value, members, r, mut refs, mut out),
             Codec.Dispatch(kinds) => return self.read_kind(kinds, value, members, r, mut refs, mut out),
             Codec.Nested(f) => {
@@ -1290,7 +1335,14 @@ impl Codecs {
 
     // A value read with the `Then` at `at`, given `with` in place of its own.
     fn read_keyed(self, at: usize, value: Json, with: Tag, r: Registries, refs: mut Refs) -> Read {
-        match self.all[at] {
+        if let d = self.defs {
+            return self.read_keyed_in(d.value.all, at, value, with, r, mut refs)
+        }
+        return self.read_keyed_in(self.all, at, value, with, r, mut refs)
+    }
+
+    fn read_keyed_in(self, list: List<Codec>, at: usize, value: Json, with: Tag, r: Registries, refs: mut Refs) -> Read {
+        match list[at] {
             Codec.Then(t) => {
                 var got = self.read(t.of, value, r, mut refs)
                 if got.threw() {
@@ -1381,7 +1433,14 @@ impl Codecs {
     /// its codec writes, it too goes by its tags' types. The codecs must be reading NBT, as
     /// `nbt` has them, since an alternative is picked by reading the value back (CAL-136).
     pub fn hash(self, at: usize, value: Tag, r: Registries) -> u32 {
-        match self.all[at] {
+        if let d = self.defs {
+            return self.hash_in(d.value.all, at, value, r)
+        }
+        return self.hash_in(self.all, at, value, r)
+    }
+
+    fn hash_in(self, list: List<Codec>, at: usize, value: Tag, r: Registries) -> u32 {
+        match list[at] {
             Codec.Bool => {
                 return match value {
                     Tag.Byte(v) => hash_bool(v != 0),
@@ -1505,7 +1564,14 @@ impl Codecs {
     // The codec of the field `key` of the record at `at`, or of a record whose fields are its
     // own, `m` being the whole map, which names a dispatched kind.
     fn field_codec(self, at: usize, key: String, m: JavaHashMap<String, Tag>) -> usize? {
-        match self.all[at] {
+        if let d = self.defs {
+            return self.field_codec_in(d.value.all, at, key, m)
+        }
+        return self.field_codec_in(self.all, at, key, m)
+    }
+
+    fn field_codec_in(self, list: List<Codec>, at: usize, key: String, m: JavaHashMap<String, Tag>) -> usize? {
+        match list[at] {
             Codec.Record(fields) => {
                 for f in fields {
                     if f.name.len() == 0 {
@@ -1614,7 +1680,15 @@ impl Codecs {
     /// `Tag.to_json`. A compound keeps its order, without what only Calcite's memory holds. The
     /// codecs must be reading NBT, as for `hash`.
     pub fn write_json(self, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
-        match self.all[at] {
+        if let d = self.defs {
+            self.write_json_in(d.value.all, at, value, r, mut w)
+            return
+        }
+        self.write_json_in(self.all, at, value, r, mut w)
+    }
+
+    fn write_json_in(self, list: List<Codec>, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
+        match list[at] {
             Codec.Bool => {
                 if let Tag.Byte(v) = value {
                     w.bool(v != 0)
