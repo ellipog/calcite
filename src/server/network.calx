@@ -1257,6 +1257,8 @@ struct ActiveLocated {
 struct LevelEntities {
     list: Entities = Entities()
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
+    recording_adds: bool = false
+    recorded_adds: List<(i32, bool)> = List<(i32, bool)>()
     // What each chunk's coming to be full added, waiting for its promotion to be tracked, in the
     // order they came, as `promotion_order` has them tracked (CAL-1387).
     unpromoted: LinkedMap<i64, List<(i32, bool)>> = LinkedMap<i64, List<(i32, bool)>>()
@@ -1291,6 +1293,16 @@ struct LevelEntities {
     saved_all: bool = false
     closed: bool = false
     waypoints: Waypoints = Waypoints()
+}
+
+impl LevelEntities {
+    fn track_add(mut self, id: i32, player: bool) {
+        let existed = self.tracked.contains(id)
+        self.tracked.insert(id, player)
+        if self.recording_adds and not existed {
+            self.recorded_adds.push((id, player))
+        }
+    }
 }
 
 // A particle's options as its type writes them: a block state's ID, or nothing for a type
@@ -13532,10 +13544,15 @@ impl Network {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             list.cart_unpacked(cart, slots)
         }
-        self.levels[d].place.sitting_cats = list.sitting_cats()
-        self.levels[d].place.carts = list.cart_boxes()
-        if let shared = self.levels[d].shared_env() {
-            self.levels[d].place.cart_outputs = list.cart_outputs(shared.value.facts)
+        if let s = self.levels[d].shared_env() {
+            let (cats, carts, outputs) = list.place_snapshot(s.value.facts)
+            self.levels[d].place.sitting_cats = cats
+            self.levels[d].place.carts = carts
+            self.levels[d].place.cart_outputs = outputs
+        } else {
+            let (cats, carts) = list.place_snapshot_plain()
+            self.levels[d].place.sitting_cats = cats
+            self.levels[d].place.carts = carts
         }
     }
 
@@ -13547,24 +13564,25 @@ impl Network {
         if d >= self.entities.len() {
             return
         }
-        var cats: List<Aabb>? = none
-        var carts: List<Aabb>? = none
-        var outputs: List<CartOutput>? = none
-        if let es = self.entities[d] {
-            cats = some(es.list.sitting_cats())
-            carts = some(es.list.cart_boxes())
-            if let shared = self.levels[d].shared_env() {
-                outputs = some(es.list.cart_outputs(shared.value.facts))
+        if let s = self.levels[d].shared_env() {
+            var snap: (List<Aabb>, List<Aabb>, List<CartOutput>)? = none
+            if let es = self.entities[d] {
+                snap = some(es.list.place_snapshot(s.value.facts))
             }
-        }
-        if let found = cats {
-            self.levels[d].place.sitting_cats = found
-        }
-        if let found = carts {
-            self.levels[d].place.carts = found
-        }
-        if let found = outputs {
-            self.levels[d].place.cart_outputs = found
+            if let (cats, carts, outputs) = snap {
+                self.levels[d].place.sitting_cats = cats
+                self.levels[d].place.carts = carts
+                self.levels[d].place.cart_outputs = outputs
+            }
+        } else {
+            var snap: (List<Aabb>, List<Aabb>)? = none
+            if let es = self.entities[d] {
+                snap = some(es.list.place_snapshot_plain())
+            }
+            if let (cats, carts) = snap {
+                self.levels[d].place.sitting_cats = cats
+                self.levels[d].place.carts = carts
+            }
         }
     }
 
@@ -16695,7 +16713,7 @@ impl Network {
         con.player.entered = self.entries
         self.track(mut con, true)
         var es = self.take_entities(d)
-        es.tracked.insert(con.player.entity_id, true)
+        es.track_add(con.player.entity_id, true)
         es.trackers.insert(con.player.entity_id, tr)
         self.put_entities(d, es)
         self.items_see(mut con, false)
@@ -25431,7 +25449,7 @@ impl Network {
         let active_id = ticking ?? resuming
         if let id = ticking {
             let unfrozen = not coming.list.frozen or coming.list.carries_a_player(id)
-            if unfrozen and (coming.list.is_mob(id) or coming.list.is_stand(id)) {
+            if unfrozen and coming.list.has_equipment(id) and (coming.list.is_mob(id) or coming.list.is_stand(id)) {
                 let riding = coming.list.is_riding(id)
                 if not riding {
                     let (x, _, z) = coming.list.place(id) ?? (0.0, 0.0, 0.0)
@@ -25533,7 +25551,8 @@ impl Network {
             return (false, false)
         }
         // Its listeners, and its riders', where they are now, for what it showed (CAL-766).
-        let heard_before = self.levels[d].listening.copy()
+        let any_listeners = not self.levels[d].listening.is_empty()
+        let heard_before = if any_listeners { self.levels[d].listening.copy() } else { List<EntityListener>() }
         es = self.follow_listeners(d, es, ticking)
         let after = es.list.gone_after.copy()
         let gone_at = es.list.gone_shown.copy()
@@ -25545,7 +25564,11 @@ impl Network {
         // where it was, and what came after from where its move showed it went,
         // `EntityPositionSource` read as each game event comes (CAL-858); where it is now once
         // all of it is done.
-        let held = self.listeners_held(d, heard_before, shown_by.copy(), shown.copy())
+        let held = if any_listeners and not shown.is_empty() {
+            self.listeners_held(d, heard_before, shown_by.copy(), shown.copy())
+        } else {
+            List<(i32, ((f64, f64, f64), (i32, i32, i32)?))>()
+        }
         var attacked = false
         for w in shown {
             match w {
@@ -25707,6 +25730,16 @@ impl Network {
     // own, so the creaking lent isn't in a debug build's frame of `tick_one` while the level's
     // entities tick (CAL-1366).
     fn creaking_heart_asked(mut self, d: usize, id: i32) {
+        if d >= self.entities.len() {
+            return
+        }
+        if let es_ref = self.entities[d] {
+            if not es_ref.list.is_species(id, CREAKING) {
+                return
+            }
+        } else {
+            return
+        }
         var heard = self.take_entities(d)
         if heard.list.is_species(id, CREAKING) {
             if let lent = heard.list.lend_mob(id) {
@@ -49281,28 +49314,50 @@ impl Network {
         }
     }
 
+    fn begin_recording_adds(mut self, d: usize) {
+        var es = self.take_entities(d)
+        es.recording_adds = true
+        es.recorded_adds.clear()
+        self.put_entities(d, es)
+    }
+
+    fn finish_recording_adds(mut self, d: usize) -> List<(i32, bool)> {
+        var es = self.take_entities(d)
+        es.recording_adds = false
+        let out = es.recorded_adds.copy()
+        es.recorded_adds.clear()
+        self.put_entities(d, es)
+        return out
+    }
+
     // What the chunk at `pos` of the level `d` added as it came to be full, tracked since
-    // `before`, paired with the level's players, `updatePlayers`: section by section, and in each
-    // in the order they came into it, as `startTracking` goes over `getExistingSectionsInChunk`,
-    // not in the order they were added; what's left the chunk since after (CAL-1392).
-    fn pair_added(mut self, d: usize, pos: ChunkPos, before: OpenHashMap<i32, bool>) {
+    // `begin_recording_adds`, paired with the level's players, `updatePlayers`: section by section,
+    // and in each in the order they came into it, as `startTracking` goes over
+    // `getExistingSectionsInChunk`, not in the order they were added; what's left the chunk since
+    // after (CAL-1392).
+    fn pair_added_list(mut self, d: usize, pos: ChunkPos, recorded: List<(i32, bool)>) {
         let es = self.take_entities(d)
         var added = OpenHashSet<i32>()
-        for (id, player) in es.tracked {
-            if not player and not before.contains(id) and es.trackers.contains(id) {
+        for (id, player) in recorded {
+            if not player and es.tracked.contains(id) and es.trackers.contains(id) {
                 added.insert(id)
             }
         }
         var ids = List<i32>()
-        for id in es.list.in_chunk(pos) {
-            if added.contains(id) {
-                added.remove(id)
-                ids.push(id)
+        if not added.is_empty() {
+            for id in es.list.in_chunk(pos) {
+                if added.contains(id) {
+                    added.remove(id)
+                    ids.push(id)
+                }
             }
-        }
-        for (id, _) in es.tracked {
-            if added.contains(id) {
-                ids.push(id)
+            if not added.is_empty() {
+                for (id, _) in recorded {
+                    if added.contains(id) {
+                        added.remove(id)
+                        ids.push(id)
+                    }
+                }
             }
         }
         self.put_entities(d, es)
@@ -49315,48 +49370,21 @@ impl Network {
         }
     }
 
-    // The trackers of the level `d` in `entityMap`, as they are now.
-    fn tracked_now(mut self, d: usize) -> OpenHashMap<i32, bool> {
-        let es = self.take_entities(d)
-        let now = es.tracked.copy()
-        self.put_entities(d, es)
-        return now
-    }
-
-    // What the chunk at `k` of the level `d` added as it came to be full, tracked since `before`,
-    // held back to be tracked as it's promoted, `promote_run` (CAL-1387): `entityMap` goes back to
-    // `before`, but for what the adds took out or changed.
-    fn hold_unpromoted(mut self, d: usize, k: i64, before: own OpenHashMap<i32, bool>) {
+    // What the chunk at `k` of the level `d` added as it came to be full, held back to be tracked
+    // as it's promoted, `promote_run` (CAL-1387): O(added) removal from `es.tracked` instead of
+    // copying and scanning the full `entityMap`.
+    fn hold_unpromoted_list(mut self, d: usize, k: i64, recorded: List<(i32, bool)>) {
         var es = self.take_entities(d)
         var added = List<(i32, bool)>()
-        var changed = List<(i32, bool)>()
-        for (id, player) in es.tracked {
-            if let was = before.get(id) {
-                if was != player {
-                    changed.push((id, player))
-                }
-            } else {
-                added.push((id, player))
+        for (id, _) in recorded {
+            if let cur = es.tracked.remove(id) {
+                added.push((id, cur))
             }
         }
         if added.is_empty() {
             self.put_entities(d, es)
             return
         }
-        var taken = List<i32>()
-        for (id, _) in before {
-            if not es.tracked.contains(id) {
-                taken.push(id)
-            }
-        }
-        var back = before
-        for id in taken {
-            _ = back.remove(id)
-        }
-        for (id, player) in changed {
-            back.insert(id, player)
-        }
-        es.tracked = back
         if let held = mut es.unpromoted.find(k) {
             for a in added {
                 held.push(a)
@@ -49372,6 +49400,16 @@ impl Network {
     // each one's order, `getExistingSectionsInChunk`; what's left the chunk since after, if it's
     // still tracked (CAL-1387).
     fn track_unpromoted(mut self, d: usize, k: i64) {
+        if d >= self.entities.len() {
+            return
+        }
+        if let es_ref = self.entities[d] {
+            if not es_ref.unpromoted.contains(k) {
+                return
+            }
+        } else {
+            return
+        }
         var es = self.take_entities(d)
         let held = es.unpromoted.remove(k) else {
             self.put_entities(d, es)
@@ -49383,12 +49421,12 @@ impl Network {
         }
         for id in es.list.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
             if let player = left.remove(id) {
-                es.tracked.insert(id, player)
+                es.track_add(id, player)
             }
         }
         for (id, player) in held {
             if left.contains(id) and es.trackers.contains(id) {
-                es.tracked.insert(id, player)
+                es.track_add(id, player)
             }
         }
         self.put_entities(d, es)
@@ -49737,13 +49775,16 @@ impl Network {
                 // the order they go into `entityMap` is the order its tick sends their changes
                 // in, where their IDs share a place in its table (CAL-1387).
                 // They pair section by section, as `startTracking` goes over them (CAL-1392).
-                let before = self.tracked_now(d)
+                self.begin_recording_adds(d)
                 self.pairs_held = some(d)
                 self.add_world_entities(d, pos)
                 self.add_generated(d, pos)
                 self.pairs_held = none
-                self.pair_added(d, pos, before)
-                self.hold_unpromoted(d, k, before)
+                let added = self.finish_recording_adds(d)
+                if not added.is_empty() {
+                    self.pair_added_list(d, pos, added)
+                    self.hold_unpromoted_list(d, k, added)
+                }
                 self.coming_full = none
             } else if full {
                 // Its confirmation tracks what's in it, `updatePlayers`, the chunk ready to send
@@ -50035,13 +50076,13 @@ impl Network {
         if not es.trackers.contains(id) {
             if let tr = self.make_tracker(mut es, id) {
                 if not held_unpromoted {
-                    es.tracked.insert(id, false)
+                    es.track_add(id, false)
                 }
                 es.trackers.insert(id, tr)
             }
         } else {
             if not held_unpromoted and not es.tracked.contains(id) {
-                es.tracked.insert(id, false)
+                es.track_add(id, false)
             }
             if let now = sec {
                 es.trackers[id].section = now
@@ -50422,7 +50463,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add(item)
         self.put_entities(d, es)
@@ -50468,7 +50509,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_orb(orb)
         self.put_entities(d, es)
@@ -51229,7 +51270,7 @@ impl Network {
             self.arrow_seen(mut tr, arrow, owner, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_arrow(arrow)
         self.put_entities(d, es)
@@ -51256,7 +51297,7 @@ impl Network {
             self.thrown_seen(mut tr, thrown, owner, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_thrown(thrown)
         self.put_entities(d, es)
@@ -51326,7 +51367,7 @@ impl Network {
             self.cloud_seen(mut tr, cloud, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_cloud(cloud)
         self.put_entities(d, es)
@@ -51352,7 +51393,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_tnt(tnt)
         self.put_entities(d, es)
@@ -51378,7 +51419,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_falling(falling)
         self.put_entities(d, es)
@@ -51404,7 +51445,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_boat(boat)
         self.put_entities(d, es)
@@ -51432,7 +51473,7 @@ impl Network {
         }
         var es = self.take_entities(d)
         es.list.tnt_explodes = self.world.explosions.tnt_explodes
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_cart(boat)
         self.put_entities(d, es)
@@ -51478,7 +51519,7 @@ impl Network {
             self.eye_seen(mut tr, eye, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_eye(eye)
         self.put_entities(d, es)
@@ -51510,7 +51551,7 @@ impl Network {
             self.fireball_seen(mut tr, fireball, owner, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_fireball(fireball)
         self.put_entities(d, es)
@@ -51880,7 +51921,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_bolt(bolt)
         self.put_entities(d, es)
@@ -51980,7 +52021,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_omen(omen)
         self.put_entities(d, es)
@@ -52086,7 +52127,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_prop(prop)
         self.put_entities(d, es)
@@ -52805,7 +52846,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_fangs(fangs)
         self.put_entities(d, es)
@@ -52967,7 +53008,7 @@ impl Network {
             self.levels[d].set_frame(id, hanging.at, hanging.dir, hanging.analog_output())
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_hanging(hanging)
         self.put_entities(d, es)
@@ -52996,7 +53037,7 @@ impl Network {
             self.levels[d].set_frame(id, hanging.at, hanging.dir, hanging.analog_output())
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_hanging(hanging)
         self.put_entities(d, es)
@@ -54248,7 +54289,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_knot(knot)
         self.put_entities(d, es)
@@ -54275,7 +54316,7 @@ impl Network {
             self.knot_seen(mut tr, knot, mut con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_knot(knot)
         self.put_entities(d, es)
@@ -54753,7 +54794,7 @@ impl Network {
             self.crystal_seen(mut tr, crystal, mut con)
             self.connections[slot] = some(con)
         }
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_crystal(crystal)
         self.put_entities(d, es)
@@ -54779,7 +54820,7 @@ impl Network {
             self.crystal_seen(mut tr, crystal, mut con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_crystal(crystal)
         self.put_entities(d, es)
@@ -54802,7 +54843,7 @@ impl Network {
             self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.tracked.insert(id, false)
+        es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_stand(stand)
         self.put_entities(d, es)
@@ -54910,7 +54951,7 @@ impl Network {
         }
         var es = self.take_entities(d)
         if accessible or self.coming_full == some((d, mob_chunk)) {
-            es.tracked.insert(id, false)
+            es.track_add(id, false)
             es.trackers.insert(id, tr)
         }
         let here = self.mob_activities(d, mb)
@@ -55002,7 +55043,7 @@ impl Network {
         }
         var es = self.take_entities(d)
         if accessible or self.coming_full == some((d, mob_chunk)) {
-            es.tracked.insert(id, false)
+            es.track_add(id, false)
             es.trackers.insert(id, tr)
         }
         let here = self.mob_activities(d, mb)
@@ -95207,7 +95248,7 @@ impl Network {
     // `EnchantmentHelper.tickEffects` at the start of `LivingEntity.baseTick` for a mob
     // (CAL-218, CAL-1437).
     fn mob_tick_enchantments(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
-        if not es.list.is_mob(id) {
+        if not es.list.has_equipment(id) or not es.list.is_mob(id) {
             return es
         }
         let worn = es.list.mob(id).living.equipment.copy()
@@ -95697,7 +95738,7 @@ impl Network {
     // `EnchantmentHelper.tickEffects` at the start of `LivingEntity.baseTick` for an armor stand
     // (CAL-547, CAL-1437).
     fn stand_tick_enchantments(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
-        if not es.list.is_stand(id) {
+        if not es.list.has_equipment(id) or not es.list.is_stand(id) {
             return es
         }
         let worn = es.list.stand(id).living.equipment.copy()

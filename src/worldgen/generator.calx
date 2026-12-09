@@ -78,7 +78,7 @@ import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
-import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise, padded, read_shape}
+import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise_with, padded, read_shape}
 
 /// The Overworld's bottom and height, which a `GenSetup` has unless it's given another's.
 pub const MIN_Y: i32 = -64
@@ -689,6 +689,8 @@ pub struct Terrain {
     plains: i32
     // Reusable sampler context whose scratch buffer pools and analysis caches stay warm across chunks.
     ctx: Context
+    // Recycled 192 KiB Filled.states buffers from finished chunks (avoids large_alloc/mmap across 32 workers).
+    free_states: List<List<u16>> = List<List<u16>>()
 }
 
 impl Terrain {
@@ -748,7 +750,8 @@ impl Terrain {
                 none => CornerFaces.new(),
             })
         }
-        let (made, noise_aquifer) = try fill_noise(mut self.functions, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels)
+        let reused_states = self.free_states.pop()
+        let (made, noise_aquifer) = try fill_noise_with(mut self.functions, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states)
         if not blended {
             self.faces = self.ctx.faces.take()
         }
@@ -1167,7 +1170,7 @@ impl Worker {
                 var lines = List<Entry>()
                 var rest = rest_of(self.g.env.facts, self.placer.structures, made, refs, starts, x, z, mut lines)
                 rest.blending = blending
-                Made.Finished(x, z, to_chunk_with_lut(self.g.env.facts.table, made, biomes.value, true, mut self.pack_lut), rest, lines)
+                Made.Finished(x, z, to_chunk_with_lut_pool(self.g.env.facts.table, made, biomes.value, true, mut self.pack_lut, mut self.terrain.free_states), rest, lines)
             },
         }
     }
@@ -2416,6 +2419,11 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_
 }
 
 fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+    var unused_pool = List<List<u16>>()
+    return to_chunk_with_lut_pool(table, made, biomes, cache_disk, mut lut, mut unused_pool)
+}
+
+fn to_chunk_with_lut_pool(table: BlockStates, made: own RegionChunk, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>, pool: mut List<List<u16>>) -> Chunk {
     let f = made.filled
     let non_air = made.non_air
     let upscaled = made.upscaled_biomes
@@ -2741,6 +2749,9 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
     }
     var chunk = Chunk.of(f.min_y, sections)
     chunk.prime_finals_flat(table, f.states, non_air)
+    if pool.len() < 4usize and f.states.capacity() >= 65536usize {
+        pool.push(f.states)
+    }
     return chunk
 }
 

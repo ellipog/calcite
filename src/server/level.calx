@@ -142,7 +142,7 @@ import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
-import world.light.{SkySources}
+import world.light.{LightStates, SkySources}
 import world.mob.{ChestAt, MobLight, bed_wake, held_name}
 import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
@@ -1000,6 +1000,8 @@ pub struct Level {
     diff_vals_a: List<u32> = List<u32>()
     diff_vals_b: List<u32> = List<u32>()
     diff_out: List<(i32, u32)> = List<(i32, u32)>()
+    diff_states_out: List<(i32, u32, u32)> = List<(i32, u32, u32)>()
+    swap_light_states: LightStates? = none
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -3934,14 +3936,22 @@ impl Level {
     /// are once it's full here.
     pub fn take_block_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
-        let ticking = self.ticking_of(self.block_ticks.due(self.game_time))
+        let due = self.block_ticks.due(self.game_time)
+        if due.is_empty() {
+            return List<ScheduledTick>()
+        }
+        let ticking = self.ticking_of(due)
         return self.block_ticks.collect(self.game_time, MOST_TICKS, ticking)
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
     pub fn take_fluid_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
-        let ticking = self.ticking_of(self.fluid_ticks.due(self.game_time))
+        let due = self.fluid_ticks.due(self.game_time)
+        if due.is_empty() {
+            return List<ScheduledTick>()
+        }
+        let ticking = self.ticking_of(due)
         return self.fluid_ticks.collect(self.game_time, MOST_TICKS, ticking)
     }
 
@@ -11689,19 +11699,42 @@ impl Level {
             let at = unpacked(k)
             let fresh = saved.chunk.copy()
             let low = fresh.value.min_y()
+            if self.swap_light_states == none {
+                self.swap_light_states = some(LightStates.new())
+            }
+            var forget_sections = List<i32>()
+            var status_changes = List<(i32, bool)>()
+            var light_blocks = List<(i32, i32, i32)>()
             for i in 0..fresh.value.section_count() {
-                if i >= was.value.section_count() or (fresh.value.section_only_air(i) and was.value.section_only_air(i)) {
+                if i >= was.value.section_count() {
                     continue
                 }
-                self.diff_out.clear()
-                fresh.value.diff_section(was.value, i, mut self.diff_wire_a, mut self.diff_wire_b, mut self.diff_vals_a, mut self.diff_vals_b, mut self.diff_out)
-                if not self.diff_out.is_empty() {
+                let fresh_air = fresh.value.section_only_air(i)
+                let was_air = was.value.section_only_air(i)
+                if fresh_air and was_air {
+                    continue
+                }
+                self.diff_states_out.clear()
+                fresh.value.diff_section_states(was.value, i, mut self.diff_wire_a, mut self.diff_wire_b, mut self.diff_vals_a, mut self.diff_vals_b, mut self.diff_states_out)
+                if not self.diff_states_out.is_empty() {
                     let base = low + i32.wrap(i) * 16
-                    for di in 0..self.diff_out.len() {
-                        let (idx, state) = self.diff_out[di]
-                        self.send_light(LightAsk.Block { k: k, x: at.x * 16 + (idx & 15), y: base + (idx >> 8), z: at.z * 16 + ((idx >> 4) & 15), state: state })
+                    let sy = base >> 4
+                    forget_sections.push(sy)
+                    if fresh_air != was_air {
+                        status_changes.push((sy, fresh_air))
+                    }
+                    if let ls = self.swap_light_states {
+                        for di in 0..self.diff_states_out.len() {
+                            let (idx, old_st, new_st) = self.diff_states_out[di]
+                            if ls.differ(old_st, new_st) {
+                                light_blocks.push((at.x * 16 + (idx & 15), base + (idx >> 8), at.z * 16 + ((idx >> 4) & 15)))
+                            }
+                        }
                     }
                 }
+            }
+            if not forget_sections.is_empty() {
+                self.send_light(LightAsk.Swap { k: k, chunk: fresh, forget_sections: forget_sections, status_changes: status_changes, light_blocks: light_blocks })
             }
         }
         _ = self.columns.live.remove(k)
