@@ -1180,6 +1180,8 @@ pub struct SectionData {
     /// its light.
     pub blocks: PalettedContainer?
     pub biomes: PalettedContainer?
+    /// Cached disk-packed `blocks` matching `PalettedContainer.pack()`, avoiding re-packing on save.
+    pub packed_blocks: Shared<Packed>? = none
     /// Its light, 2,048 bytes of 4 bits each, if it's saved.
     pub block_light: List<i8>?
     pub sky_light: List<i8>?
@@ -1227,7 +1229,7 @@ impl ChunkData {
         let min_section = chunk.min_y() >> 4
         var sections = List<SectionData>()
         for i in 0..chunk.section_count() {
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(chunk.section_blocks(i)), biomes: some(chunk.section_biomes(i)), block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(chunk.section_blocks(i)), biomes: some(chunk.section_biomes(i)), packed_blocks: chunk.section_packed_blocks(i), block_light: none, sky_light: none, broken: none })
         }
         let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
@@ -1254,6 +1256,52 @@ impl ChunkData {
             block_entities: block_entities,
             structures: structures,
         }
+    }
+
+    /// Like `generated`, skipping `section_blocks(i)` copies whenever `section_packed_blocks(i)`
+    /// is cached, for `write_bytes_cached` save encoding.
+    pub fn generated_for_save(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest) -> ChunkData {
+        let min_section = chunk.min_y() >> 4
+        var sections = List<SectionData>()
+        sections.reserve(chunk.section_count())
+        for i in 0..chunk.section_count() {
+            let packed = chunk.section_packed_blocks(i)
+            let blocks: PalettedContainer? = if packed != none { none } else { some(chunk.section_blocks(i)) }
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), packed_blocks: packed, block_light: none, sky_light: none, broken: none })
+        }
+        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
+        var heightmaps = List<List<i64>?>()
+        for kind in 0..heightmap_names().len() {
+            let k = i32.wrap(kind)
+            heightmaps.push(if chunk.holds_heightmap(k) { some(chunk.heightmap_longs(k)) } else { none })
+        }
+        return ChunkData {
+            pos: pos,
+            min_section: min_section,
+            last_update: 0,
+            inhabited_time: 0,
+            status: format.full_status,
+            blending: blending,
+            retrogen: none,
+            upgrade: kept_upgrade,
+            heightmaps: heightmaps,
+            block_ticks: block_ticks,
+            fluid_ticks: fluid_ticks,
+            post_processing: post,
+            light_correct: false,
+            sections: sections,
+            entities: entities,
+            block_entities: block_entities,
+            structures: structures,
+        }
+    }
+
+    /// Like `lit`, using `generated_for_save` to avoid copying `PalettedContainer` when cached.
+    pub fn lit_for_save(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, sky: own List<List<u8>?>, block: own List<List<u8>?>) -> ChunkData {
+        var data = ChunkData.generated_for_save(format, pos, chunk, rest)
+        data.add_light(sky, block)
+        data.light_correct = true
+        return data
     }
 
     /// A chunk the server holds whole, once it's lit, as `SerializableChunkData.copyOf` saves
@@ -1495,14 +1543,18 @@ impl ChunkData {
             if not saves_something(me.sections[i]) {
                 continue
             }
-            if let blocks = me.sections[i].blocks.take() {
-                put_container_cached(mut out, format, true, "block_states", blocks.pack(), mut cache)
+            if let cached = me.sections[i].packed_blocks.take() {
+                put_container_cached(mut out, format, true, "block_states", cached.value, mut cache)
+            } else if let blocks = me.sections[i].blocks.take() {
+                let packed = blocks.pack()
+                put_container_cached(mut out, format, true, "block_states", packed, mut cache)
             }
             if let bytes = me.sections[i].sky_light.take() {
                 put_byte_array_entry(mut out, "SkyLight", bytes)
             }
             if let biomes = me.sections[i].biomes.take() {
-                put_container_cached(mut out, format, false, "biomes", biomes.pack(), mut cache)
+                let packed = biomes.pack()
+                put_container_cached(mut out, format, false, "biomes", packed, mut cache)
             }
             if let bytes = me.sections[i].block_light.take() {
                 put_byte_array_entry(mut out, "BlockLight", bytes)
@@ -1820,7 +1872,7 @@ fn recoverable(pos: ChunkPos, y: i32, message: String) -> String {
 // A container written as its codec writes it: the palette, then the data if there's any.
 // Whether `write` makes a compound of the section: whether it has anything but its height.
 fn saves_something(s: SectionData) -> bool {
-    return s.blocks != none or s.biomes != none or s.block_light != none or s.sky_light != none
+    return s.blocks != none or s.packed_blocks != none or s.biomes != none or s.block_light != none or s.sky_light != none
 }
 
 fn append_bytes(out: mut List<u8>, src: List<u8>, off: usize, n: usize) {
@@ -1838,10 +1890,9 @@ fn append_bytes(out: mut List<u8>, src: List<u8>, off: usize, n: usize) {
 
 // `container_tag`'s compound as an entry of `write_bytes`: `data`, then `palette`, the order
 // Java's `HashMap` keeps them in, using `SaveCache` to avoid per-entry `JavaHashMap` copies.
-fn put_container_cached(out: mut List<u8>, format: ChunkFormat, blocks: bool, name: str, packed: own Packed, cache: mut SaveCache) {
-    var p = packed
+fn put_container_cached(out: mut List<u8>, format: ChunkFormat, blocks: bool, name: str, p: Packed, cache: mut SaveCache) {
     put_key(mut out, 10, name)
-    if let longs = p.data.take() {
+    if let longs = p.data {
         put_long_array_entry(mut out, "data", longs)
     }
     put_key(mut out, 9, "palette")
