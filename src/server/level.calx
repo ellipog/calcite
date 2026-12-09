@@ -168,7 +168,7 @@ import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
-import worldgen.region.{Placing, RegionChunk, light_value as region_light_value}
+import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, direction_property}
@@ -8538,6 +8538,42 @@ impl Level {
         return self.full(pos) and self.dm.chunk_level(pos.pack(), false) <= ENTITY_TICKING
     }
 
+    // Live block entities of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
+    // `update_edges` reads live `OutputSignal` and other block entity state.
+    fn live_region_block_entities(self, k: i64) -> List<BlockEntity> {
+        var out = List<BlockEntity>()
+        var seen = OpenHashSet<BlockPos>()
+        for (pos, tag) in self.block_entities_of(k) {
+            seen.insert(pos)
+            if let be = live_block_entity(pos, tag) {
+                out.push(be)
+            }
+        }
+        if let pending = self.columns.pending.find(k) {
+            for (pos, _) in pending {
+                if not seen.contains(pos) {
+                    if let tag = self.block_entity_at(k, pos) {
+                        if let be = live_block_entity(pos, tag) {
+                            out.push(be)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // Live scheduled block ticks of chunk `k` for a runtime placement `RegionChunk` (CAL-1461), so
+    // `Region.has_block_tick` sees pending ticks such as falling speleothems.
+    fn live_region_block_ticks(self, k: i64) -> List<Tick> {
+        var out = List<Tick>()
+        let ticks = self.block_ticks.pack(k, self.game_time) else return out
+        for t in ticks {
+            out.push(Tick { kind: t.kind, x: t.x, y: t.y, z: t.z, priority: t.priority })
+        }
+        return out
+    }
+
     // The block entities of the chunk `k`, each with where it is (CAL-415).
     fn block_entities_of(self, k: i64) -> List<(BlockPos, Tag)> {
         var out = List<(BlockPos, Tag)>()
@@ -10178,7 +10214,11 @@ impl Level {
                 let k = ChunkPos { x: cx + dx, z: cz + dz }.pack()
                 // One that isn't full reads as air, and what's set in it is lost.
                 let full = self.made_live(k)
-                let (built, quarts) = if full { live_region_chunk(f, self.columns.live[k], self.min_section, self.sections) } else { air_region_chunk(f, self.min_section, self.sections) }
+                let (built, quarts) = if full {
+                    live_region_chunk(f, self.columns.live[k], self.min_section, self.sections, self.live_region_block_entities(k), self.live_region_block_ticks(k))
+                } else {
+                    air_region_chunk(f, self.min_section, self.sections)
+                }
                 var made = built
                 // A full chunk's `_WG` heightmaps as a placement first read them, or its save
                 // held them (CAL-472, CAL-912).
@@ -18076,10 +18116,35 @@ impl RandomSource for Level {
 }
 
 
+fn live_block_entity(pos: BlockPos, tag: Tag) -> BlockEntity? {
+    let Tag.Compound(m) = tag else return none
+    var kind = String()
+    if m.contains("id") {
+        if let Tag.Str(s) = m["id"] {
+            kind = s.copy()
+        }
+    }
+    if kind.is_empty() or kind == "DUMMY" {
+        return none
+    }
+    var components = JavaHashMap<String, Tag>()
+    if m.contains("components") {
+        if let Tag.Compound(c) = m["components"] {
+            components = c.copy()
+        }
+    }
+    var fields = m.copy()
+    for key in ["id", "x", "y", "z", "components", "keepPacked"] {
+        _ = fields.remove(key)
+    }
+    return some(BlockEntity { x: pos.x, y: pos.y, z: pos.z, tag: tag.copy(), real: true, kind: kind, fields: fields, components: components })
+}
+
 // A chunk of the level's as a region holds it for a placement (CAL-362): its blocks, section by
-// section from the bottom, and its biomes, each section's 64 quarts with `x` outermost and `z`
-// innermost, as `BiomeSource.chunk` gives them.
-fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32) -> (RegionChunk, List<i32>) {
+// section from the bottom, its biomes, each section's 64 quarts with `x` outermost and `z`
+// innermost, as `BiomeSource.chunk` gives them, and its live block entities and scheduled block
+// ticks (CAL-1461).
+fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32, block_entities: own List<BlockEntity>, block_ticks: own List<Tick>) -> (RegionChunk, List<i32>) {
     let count = usize.wrap(sections)
     let min_y = min_section * 16
     var states: List<u16> = [u16.wrap(f.ids.air_state); count * 4096]
@@ -18104,7 +18169,10 @@ fn live_region_chunk(f: Facts, chunk: Chunk, min_section: i32, sections: i32) ->
         }
     }
     let filled = Filled { min_y: min_y, height: sections * 16, states: states, ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
-    return (RegionChunk.live(f, filled), quarts)
+    var made = RegionChunk.live(f, filled)
+    made.block_entities = block_entities
+    made.block_ticks = block_ticks
+    return (made, quarts)
 }
 
 // A chunk of air as a region holds it for a placement, for one of the level's that isn't full

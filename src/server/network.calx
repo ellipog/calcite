@@ -20116,6 +20116,7 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
             self.broadcast_container(mut con)
             self.send_menu_data(mut con, false)
@@ -20133,6 +20134,8 @@ impl Network {
             },
         }
         self.maps_release(d, lent_maps)
+        self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         if let stack = book {
             let items = self.items.take() else return true
             let who = clicker(con)
@@ -21194,6 +21197,13 @@ impl Network {
                 return true
             }
         }
+        if open.opening.kind == LECTERN_MENU {
+            if let (x, y, z) = open.opening.at {
+                if self.levels[d].opened_id(x, y, z) != open.opening.at_id {
+                    return true
+                }
+            }
+        }
         return false
     }
 
@@ -21309,7 +21319,7 @@ impl Network {
             // A lectern's book, an ordinary slot of its `bookAccess` (CAL-496): taken out,
             // `removeItem`'s `onBookItemRemove`, the lectern reset; else only `setChanged`.
             let gone = had_book and (slots.container.is_empty() or slots.container[0] == none)
-            self.lectern_clicked(con.player.dim, open.opening, gone, changed)
+            self.lectern_clicked(mut con, open.opening, gone, changed)
         } else if changed {
             self.container_changed(mut con, open.opening, slots.container)
         }
@@ -21391,8 +21401,9 @@ impl Network {
     // book taken out, `gone`, `bookAccess.removeItem`'s `onBookItemRemove` then the slot's
     // `setChanged`, as `take_lectern_book` has them; else, where the slot was set or clicked,
     // `changed`, its `setChanged`, telling the comparators by it.
-    fn lectern_clicked(mut self, d: usize, o: Opening, gone: bool, changed: bool) {
+    fn lectern_clicked(mut self, con: mut Connection, o: Opening, gone: bool, changed: bool) {
         let (x, y, z) = o.at else return
+        let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         if gone {
@@ -21402,6 +21413,8 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.make_drops_for(mut con)
+            self.send_level_events_with(d, mut con)
             return
         }
         if changed {
@@ -21412,6 +21425,8 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
             self.maps_release(d, lent_maps)
+            self.make_drops_for(mut con)
+            self.send_level_events_with(d, mut con)
         }
     }
 
@@ -22425,10 +22440,8 @@ impl Network {
                     }
                 }
                 if lit_tnt(dropped) {
-                    while sent < heard.len() {
-                        self.send_heard_with(d, mut con, [heard[sent].copy()])
-                        sent += 1
-                    }
+                    // Send `entity.tnt.primed` immediately after `PrimedTnt` spawns, before any
+                    // trailing events recorded after priming (such as lectern event 1043, CAL-1461).
                     self.send_level_events_with(d, mut con)
                 }
             }
@@ -59022,7 +59035,7 @@ impl Network {
         }
         let items = self.items.take() else return
         let who = Clicker { infinite: con.player.abilities.instabuild, creative: con.player.mode == GameType.Creative, selected: con.player.selected, levels: con.player.status.xp_level }
-        var overflow = List<Tag>()
+        var overflow = List<(Tag, bool)>()
         var opening_now: Opening? = none
         var bed: (i32, i32, i32)? = none
         var anchor: (i32, i32, i32)? = none
@@ -59053,7 +59066,7 @@ impl Network {
                         } else {
                             set_held(mut con, hand, left)
                             if let rest = add_item(mut con.player.inventory, result, items, who) {
-                                overflow.push(rest)
+                                overflow.push((rest, false))
                             }
                         }
                     }
@@ -59066,7 +59079,7 @@ impl Network {
                         } else {
                             set_held(mut con, hand, left)
                             if let rest = add_item(mut con.player.inventory, result, items, who) {
-                                overflow.push(rest)
+                                overflow.push((rest, false))
                             }
                         }
                     }
@@ -59103,9 +59116,9 @@ impl Network {
                     }
                 },
                 Handed.Changed(s) => set_held(mut con, hand, some(s.copy())),
-                Handed.Added(s) => {
+                Handed.Added(s, server_only) => {
                     if let rest = add_item(mut con.player.inventory, s, items, who) {
-                        overflow.push(rest)
+                        overflow.push((rest, server_only))
                     }
                 },
                 Handed.Ate(nutrition, modifier) => con.player.status.eat(nutrition, modifier),
@@ -59137,10 +59150,21 @@ impl Network {
         }
         self.items = some(items)
         if wear > 0 {
+            // Flush queued drops and events (campfire douse 1009, PrimedTnt + prime sound, popped
+            // neighbors) before `hurtAndBreak` sends `EntityEvent(47/48)` (CAL-1461).
+            let dim = con.player.dim
+            self.make_drops_for(mut con)
+            self.send_level_events_with(dim, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
         }
-        for rest in overflow {
-            self.drop_unfit(mut con, rest)
+        for (rest, server_only) in overflow {
+            if server_only {
+                let dim = con.player.dim
+                self.send_level_events_with(dim, mut con)
+                self.drop_item(mut con, rest, false, true)
+            } else {
+                self.drop_unfit(mut con, rest)
+            }
         }
         if let o = opening_now {
             // A chest's, a barrel's, an ender chest's or a shulker box's angers the piglins
@@ -61885,7 +61909,7 @@ impl Network {
         let (x, y, z) = (hit.bx, hit.by, hit.bz)
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let name = f.codec.blocks.name(f.block(state)).copy()
-        let unseen: List<str> = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:barrier", "minecraft:light", "minecraft:structure_void", "minecraft:moving_piston", "minecraft:end_portal", "minecraft:end_gateway"]
+        let unseen: List<str> = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:barrier", "minecraft:light", "minecraft:structure_void", "minecraft:moving_piston", "minecraft:end_portal", "minecraft:end_gateway", "minecraft:water", "minecraft:lava", "minecraft:bubble_column"]
         var shows = true
         for u in unseen {
             if name == String(u) {
@@ -63952,32 +63976,46 @@ impl Network {
             con.player.selected = found
         } else if found >= 9 {
             con.player.selected = suitable_hotbar_slot(con)
-            let held = con.player.inventory.slot(con.player.selected, con.player.selected)
-            let other = con.player.inventory.slot(found, con.player.selected)
-            con.player.inventory.set_slot(con.player.selected, con.player.selected, other)
-            con.player.inventory.set_slot(found, con.player.selected, held)
+            let sel = con.player.selected
+            let sel_menu = usize.wrap(sel + 36)
+            let found_menu = usize.wrap(found)
+            let held = con.player.inventory.slot(sel, sel)
+            let other = con.player.inventory.slot(found, sel)
+            // Preserve `BundleContents.selectedItem` across slot swaps (CAL-1461).
+            let held_pick = con.player.inventory.bundle_pick(sel_menu)
+            let other_pick = con.player.inventory.bundle_pick(found_menu)
+            con.player.inventory.set_slot(sel, sel, other)
+            con.player.inventory.pick_bundle_item(sel_menu, other_pick)
+            con.player.inventory.set_slot(found, sel, held)
+            con.player.inventory.pick_bundle_item(found_menu, held_pick)
             // A riptide spin's trident goes with its stack (CAL-680).
-            con.player.spin_slot = spin_after_pick(con.player.spin_slot, con.player.selected, found, -1)
+            con.player.spin_slot = spin_after_pick(con.player.spin_slot, sel, found, -1)
         } else if con.player.abilities.instabuild {
             con.player.selected = suitable_hotbar_slot(con)
-            if let held = con.player.inventory.slot(con.player.selected, con.player.selected) {
+            let sel = con.player.selected
+            let sel_menu = usize.wrap(sel + 36)
+            if let held = con.player.inventory.slot(sel, sel) {
+                let held_pick = con.player.inventory.bundle_pick(sel_menu)
                 var free = -1
                 for i in 0..36 {
-                    if free < 0 and con.player.inventory.slot(i, con.player.selected) == none {
+                    if free < 0 and con.player.inventory.slot(i, sel) == none {
                         free = i
                     }
                 }
                 if free >= 0 {
-                    con.player.inventory.set_slot(free, con.player.selected, some(held.copy()))
+                    let free_menu = if free < 9 { usize.wrap(free + 36) } else { usize.wrap(free) }
+                    con.player.inventory.set_slot(free, sel, some(held.copy()))
+                    con.player.inventory.pick_bundle_item(free_menu, held_pick)
                 }
                 // A riptide spin's trident goes with its stack, or, with nowhere free, away
                 // (CAL-680).
                 if con.player.spin_item != none {
-                    let at = spin_after_pick(con.player.spin_slot, con.player.selected, -1, free)
+                    let at = spin_after_pick(con.player.spin_slot, sel, -1, free)
                     spin_to(mut con, at, some(held))
                 }
             }
-            con.player.inventory.set_slot(con.player.selected, con.player.selected, some(stack.copy()))
+            con.player.inventory.set_slot(sel, sel, some(stack.copy()))
+            con.player.inventory.pick_bundle_item(sel_menu, -1)
         }
         let held = con.player.selected
         self.send(mut con, ClientboundSetHeldSlot { slot: held }, State.Play)
@@ -64111,6 +64149,9 @@ impl Network {
                 if m.contains("front_text") {
                     for slot in self.level_slots(d) {
                         let c = self.connections[slot] else continue
+                        if c.player.removed {
+                            continue
+                        }
                         let mine = match c.profile {
                             some(prof) => (prof.id.most, prof.id.least) == uuid,
                             none => false,
@@ -64269,7 +64310,7 @@ impl Network {
             self.collisions = some(CollisionStates.new())
         }
         let states = self.collisions.copy() else return false
-        if con.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
+        if not con.player.removed and con.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
             return true
         }
         let es = self.take_entities(d)
@@ -64286,7 +64327,7 @@ impl Network {
                 continue
             }
             let other = self.connections[i].take() else continue
-            hit = other.player.dim == d and other.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(other.player.entity_data.number(POSE_ID), other.player.scale, other.player.x, other.player.y, other.player.z))
+            hit = other.player.dim == d and not other.player.removed and other.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(other.player.entity_data.number(POSE_ID), other.player.scale, other.player.x, other.player.y, other.player.z))
             self.connections[i] = some(other)
         }
         return hit
@@ -96586,6 +96627,10 @@ impl Network {
         if not self.place_block_item(mut con, hand, held.copy(), placement) {
             return
         }
+        // Flush synchronous neighbor drops and placement sound before `after_use`,
+        // `send_inventory`, and arm swing (CAL-1461).
+        self.make_drops_for(mut con)
+        self.send_level_events_with(d, mut con)
         self.use_swung = true
         // `ItemStack.use`'s, as it's used at once (CAL-495).
         self.after_use(mut con, hand, held)
