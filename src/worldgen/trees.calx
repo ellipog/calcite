@@ -9,7 +9,7 @@
 module worldgen.trees
 
 import json.tree.{Json, Member}
-import math.mth.{SinTable, floor}
+import math.mth.{SinTable}
 import pack.data.{Data}
 import random.source.{RandomSource}
 import std.java.math.{cos, sin}
@@ -26,6 +26,10 @@ import worldgen.survive.{Env}
 
 /// `Block.UPDATE_ALL | UPDATE_KNOWN_SHAPE`: how a tree sets its blocks.
 const TREE_FLAGS: i32 = 19
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
 
 /// A block position, hashed as `Vec3i.hashCode`.
 pub struct Pos {
@@ -2064,7 +2068,12 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
     let ys = max_y - min_y + 1
     let zs = max_z - min_z + 1
     var shape = Shape { min_x: min_x, min_y: min_y, min_z: min_z, xs: xs, ys: ys, zs: zs, full: [false; usize.wrap(xs * ys * zs)] }
-    // `updateLeaves`.
+    // 26.4 `TreeFeature.updateLeaves`: fill logs, decorations, roots into shape, then 2-list BFS.
+    for p in g.trunks {
+        if shape.inside(p.x, p.y, p.z) {
+            shape.fill(p.x, p.y, p.z)
+        }
+    }
     for p in g.decorations {
         if shape.inside(p.x, p.y, p.z) {
             shape.fill(p.x, p.y, p.z)
@@ -2075,60 +2084,59 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
             shape.fill(p.x, p.y, p.z)
         }
     }
-    var to_check = List<JavaHashSet<Pos>>()
-    for _ in 0..7 {
-        to_check.push(JavaHashSet<Pos>())
-    }
+    var blocks_to_check = List<Pos>()
     for p in g.trunks {
-        to_check[0].insert(p)
+        blocks_to_check.push(p)
     }
-    var smallest: usize = 0
-    loop {
-        while smallest >= 7 or not to_check[smallest].is_empty() {
-            if smallest >= 7 {
-                if r.in_level() {
-                    // Defer `updateShapeAtEdge` to live `Level` replay after all `flags = 19`
-                    // tree blocks have run `onPlace` and `neighborChanged` (CAL-1466).
-                    r.update_edges_later(shape.min_x, shape.min_y, shape.min_z, shape.xs, shape.ys, shape.zs, shape.full, 3)
-                    return true
-                }
-                try update_edges(e, mut r, shape, 3)
-                return true
+    var next_blocks_to_check = List<Pos>()
+    var distance: i32 = 0
+    while not blocks_to_check.is_empty() or not next_blocks_to_check.is_empty() {
+        if blocks_to_check.is_empty() {
+            for np in next_blocks_to_check {
+                blocks_to_check.push(np)
             }
-            var first = Pos { x: 0, y: 0, z: 0 }
-            for p in to_check[smallest] {
-                first = p
-                break
-            }
-            to_check[smallest].remove(first)
-            if not shape.inside(first.x, first.y, first.z) {
+            next_blocks_to_check.clear()
+            distance += 1
+        }
+        let pos = blocks_to_check.pop()!
+        let neighbor_distance = distance + 1
+        for d in 0..6 {
+            let nx = pos.x + step_x(d)
+            let ny = pos.y + step_y(d)
+            let nz = pos.z + step_z(d)
+            if not shape.inside(nx, ny, nz) {
                 continue
             }
-            if smallest != 0 {
-                let s = try r.state(f, first.x, first.y, first.z)
-                _ = try set_live_block(e, mut r, mut rand, first.x, first.y, first.z, try f.with_int(s, "distance", i32.wrap(smallest)), TREE_FLAGS)
+            if shape.full[shape.index(nx, ny, nz)] {
+                continue
             }
-            shape.fill(first.x, first.y, first.z)
-            for d in 0..6 {
-                let nx = first.x + step_x(d)
-                let ny = first.y + step_y(d)
-                let nz = first.z + step_z(d)
-                if not shape.inside(nx, ny, nz) {
-                    continue
-                }
-                if shape.full[shape.index(nx, ny, nz)] {
-                    continue
-                }
-                let cs = try r.state(f, nx, ny, nz)
-                if let dist = optional_distance(f, t, cs) {
-                    let nd = dist.min(i32.wrap(smallest) + 1)
-                    if nd < 7 {
-                        to_check[usize.wrap(nd)].insert(Pos { x: nx, y: ny, z: nz })
-                        smallest = smallest.min(usize.wrap(nd))
+            let cs = try r.state(f, nx, ny, nz)
+            if let existing = optional_distance(f, t, cs) {
+                if existing >= neighbor_distance {
+                    _ = try set_live_block(e, mut r, mut rand, nx, ny, nz, try f.with_int(cs, "distance", neighbor_distance), TREE_FLAGS)
+                    shape.fill(nx, ny, nz)
+                    if neighbor_distance + 1 < 7 {
+                        next_blocks_to_check.push(Pos { x: nx, y: ny, z: nz })
                     }
                 }
             }
         }
-        smallest += 1
     }
+    // 26.4 `TreeFeature.place`: mark all foliage cells full before `updateShapeAtEdge`.
+    for p in g.foliage {
+        if shape.inside(p.x, p.y, p.z) {
+            let idx = shape.index(p.x, p.y, p.z)
+            if not shape.full[idx] {
+                shape.full[idx] = true
+            }
+        }
+    }
+    if r.in_level() {
+        // Defer `updateShapeAtEdge` to live `Level` replay after all `flags = 19`
+        // tree blocks have run `onPlace` and `neighborChanged` (CAL-1466).
+        r.update_edges_later(shape.min_x, shape.min_y, shape.min_z, shape.xs, shape.ys, shape.zs, shape.full, 3)
+        return true
+    }
+    try update_edges(e, mut r, shape, 3)
+    return true
 }

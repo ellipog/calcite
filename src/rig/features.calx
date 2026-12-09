@@ -22,6 +22,7 @@ import registry.components.{ItemCodecs}
 import registry.registry.{Registry}
 import rig.frame.{Outcome}
 import rig.surface.{invalid, put_u32, rejected, write}
+import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.difficulty.{LocalDifficulty}
 import world.living.{LivingFacts}
@@ -31,15 +32,15 @@ import world.modes.{Difficulty}
 import world.structure_mobs.{WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
-import worldgen.biome_manager.{SourceBiomes, Zoom}
+import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom}
 import worldgen.biome_source.{climate_of, holder_set, read_source}
-import worldgen.carver.{Carvers, Corners, carve_chunk}
+import worldgen.carver.{Carvers, Corners, generate_carving_mask, recycle_carving_mask}
 import worldgen.density.{Functions, data_json, qualified}
 import worldgen.facts.{Facts}
 import worldgen.features.{Catalog, Decoration, Gen, decorate, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Pools}
-import worldgen.material.{Materials, Rules, build_surface, materials_with_temps, read_rules}
+import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused, materials_with_temps, read_rules}
 import worldgen.pieces.{Start}
 import worldgen.placing.{Placer, decorate_structured}
 import worldgen.pool_pieces.{ElementCache}
@@ -560,12 +561,20 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
     let height = w.level_height
     let seed = w.seed
     // The 5×5 chunks' biomes, from the lower corner, `x` fastest.
+    // 26.4 `FeaturesProbe.terrain`: chunks already in `world` have dropped `noiseBiomeChunk`,
+    // so `getNoiseBiome(qx, qy, qz)` falls back to `getBiome(qx * 4, qy * 4, qz * 4)`.
     var around = List<List<i32>>()
     for dz in -2..3 {
         for dx in -2..3 {
             let bx = op.cx + dx
             let bz = op.cz + dz
             let bk = chunk_key(bx, bz)
+            if shared {
+                if let kept = world.find(bk) {
+                    around.push(quarts_from_upscaled(kept.upscaled_biomes))
+                    continue
+                }
+            }
             if let cached = biome_cache.find(bk) {
                 around.push(cached.copy())
             } else {
@@ -615,8 +624,7 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
                     region_chunks.push(kept)
                     continue
                 }
-            }
-            if op.structured {
+            } else if op.structured {
                 if let cached = base_structured.find(ck) {
                     region_chunks.push(cached.copy())
                     continue
@@ -627,21 +635,29 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
                     continue
                 }
             }
-            var zoom = zoom_of(around, op.cx, op.cz, x, z, min_y, height, w.biomes.seed)
+            let zoom = zoom_of(around, op.cx, op.cz, x, z, min_y, height, w.biomes.seed)
+            let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, min_y, height, zoom.chunks, w.biomes.seed, states.biome_count())
+            var chunk_biomes = ChunkBiomes { min_y: min_y, height: height, sections: upscaled.copy() }
             let (made, noise_aquifer) = try fill_noise(mut w.functions, w.shape, states, mut ctx, x, z, min_y, height, SurfaceLevels.new())
             var f = made
             var aquifer = noise_aquifer
             let (_, noise_height) = clamped(w.shape, min_y, height)
             if noise_height > 0 {
-                try build_surface(mut f, mut w.functions, mat, rules, states, mut ctx, mut zoom, x, z)
                 var corners = Corners.new()
-                try carve_chunk(mut f, mut w.functions, w.shape, mat, rules, states, mut ctx, mut aquifer, mut w.biomes, mut corners, carvers, seed, x, z, false)
+                let cd_opt: CarvingData? = some(try generate_carving_mask(w.functions, mat, ctx, mut w.biomes, mut corners, carvers, seed, x, z, min_y, height, false))
+                try build_surface_fused(mut f, mut w.functions, w.shape, mat, rules, states, mut ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z)
+                if let cd = cd_opt {
+                    recycle_carving_mask(mut corners, cd)
+                }
             }
-            let rc = RegionChunk.of(g.env.facts, f)
-            if op.structured {
-                base_structured.insert(ck, rc.copy())
-            } else {
-                base_plain.insert(ck, rc.copy())
+            var rc = RegionChunk.of(g.env.facts, f)
+            rc.upscaled_biomes = upscaled
+            if not shared {
+                if op.structured {
+                    base_structured.insert(ck, rc.copy())
+                } else {
+                    base_plain.insert(ck, rc.copy())
+                }
             }
             region_chunks.push(rc)
         }
@@ -696,6 +712,23 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
             }
         }
     }
+}
+
+// Samples a chunk's upscaled 16×16×16 biomes at each quart's origin `(qx*4, qy*4, qz*4)`,
+// matching 26.4 `ChunkStatusTasks.makeNoiseBiomeResolver` when `noiseBiomeChunk == null`.
+fn quarts_from_upscaled(sections: List<BiomeContainer>) -> List<i32> {
+    var out = List<i32>()
+    out.reserve(sections.len() * 64)
+    for s in 0..sections.len() {
+        for qx in 0..4 {
+            for qy in 0..4 {
+                for qz in 0..4 {
+                    out.push(i32.wrap(sections[s].get(qx * 4, qy * 4, qz * 4)))
+                }
+            }
+        }
+    }
+    return out
 }
 
 // The biomes of the chunk at `x`, `z` and its eight neighbours, from the 5×5 around `cx`, `cz`.

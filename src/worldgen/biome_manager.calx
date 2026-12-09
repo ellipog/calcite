@@ -5,6 +5,7 @@
 module worldgen.biome_manager
 
 import std.hash.{sha256}
+import world.biome_palette.{BiomeContainer}
 import worldgen.biome_source.{BiomeSource, ClimateSampler}
 import worldgen.interval.{Thrown}
 import worldgen.sampler.{Context, Program}
@@ -275,7 +276,7 @@ impl Zoom {
                 self.fiddles[at + 1] = oy
                 self.fiddles[at + 2] = oz
             }
-            let next = square(dz + self.fiddles[at + 2]) + square(dy + self.fiddles[at + 1]) + square(dx + self.fiddles[at])
+            let next = square(dx + self.fiddles[at]) + square(dy + self.fiddles[at + 1]) + square(dz + self.fiddles[at + 2])
             if min > next {
                 min_i = i
                 min = next
@@ -402,10 +403,10 @@ pub fn corner(seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
 }
 
 /// `getFiddledDistance`: a corner's squared distance, each axis moved by up to 0.45 by the
-/// corner's random.
+/// corner's random (`CachedChunkBiomeResolver` X + Y + Z order).
 fn fiddled(seed: i64, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64) -> f64 {
     let (fx, fy, fz) = fiddles(seed, x, y, z)
-    return square(dz + fz) + square(dy + fy) + square(dx + fx)
+    return square(dx + fx) + square(dy + fy) + square(dz + fz)
 }
 
 /// The corner's fiddles, by axis.
@@ -465,4 +466,237 @@ fn uniform_in_section(chunk: List<i32>, base: usize, same_y: bool) -> i32 {
         return -1
     }
     return b0
+}
+
+// ---------------------------------------------------------------------------
+// 26.4 `CachedChunkBiomeResolver` & per-block `ChunkBiomes`
+// ---------------------------------------------------------------------------
+
+/// `CachedChunkBiomeResolver`: caches the 6 × (`sections * 4 + 2`) × 6 quart noise biomes and
+/// their Voronoi fiddles around one chunk (1-quart margin on every side), then upscales each
+/// section into a 16 × 16 × 16 `BiomeContainer` with the uniform 2 × 2 × 2 cell fast path.
+pub struct CachedChunkBiomes {
+    min_qx: i32
+    min_qy: i32
+    min_qz: i32
+    y_size: i32
+    noise_biomes: List<i32>
+    fiddles: List<f64>
+}
+
+impl CachedChunkBiomes {
+    /// Builds the 6 × (`sections * 4 + 2`) × 6 cache for chunk `(cx, cz)` from the 3 × 3
+    /// neighborhood's 4 × 4 × 4 quart biome arrays (`chunks`, X fastest, index 4 is center).
+    pub fn from_chunks(cx: i32, cz: i32, min_y: i32, height: i32, chunks: List<Shared<List<i32>>>, seed: i64) -> CachedChunkBiomes {
+        let min_qx = cx * 4 - 1
+        let min_qy = (min_y >> 2) - 1
+        let min_qz = cz * 4 - 1
+        let sections = height >> 4
+        let y_size = sections * 4 + 2
+        let low_q = min_y >> 2
+        let high_q = low_q + (height >> 2) - 1
+        let min_sec = min_y >> 4
+        let total = usize.wrap(6 * y_size * 6)
+        var nb: List<i32> = [0; total]
+        var fid: List<f64> = [0.0; total * 3]
+        for x in 0..6 {
+            let qx = min_qx + x
+            let dx = (qx >> 2) - cx + 1
+            for z in 0..6 {
+                let qz = min_qz + z
+                let dz = (qz >> 2) - cz + 1
+                let c = usize.wrap(dz * 3 + dx)
+                let col_base = (x * 6 + z) * y_size
+                for y in 0..y_size {
+                    let qy = min_qy + y
+                    let cy = if qy < low_q { low_q } else { qy.min(high_q) }
+                    let ci = ((((cy >> 2) - min_sec) * 4 + (qx & 3)) * 4 + (cy & 3)) * 4 + (qz & 3)
+                    let idx = usize.wrap(col_base + y)
+                    nb[idx] = chunks[c].value[usize.wrap(ci)]
+                    let (fx, fy, fz) = fiddles(seed, qx, qy, qz)
+                    let fi = idx * 3
+                    fid[fi] = fx
+                    fid[fi + 1] = fy
+                    fid[fi + 2] = fz
+                }
+            }
+        }
+        return CachedChunkBiomes { min_qx: min_qx, min_qy: min_qy, min_qz: min_qz, y_size: y_size, noise_biomes: nb, fiddles: fid }
+    }
+
+    fn nb_index(self, qx: i32, qy: i32, qz: i32) -> usize {
+        return usize.wrap((qx * 6 + qz) * self.y_size + qy)
+    }
+
+    fn is_uniform_cell(self, qx: i32, qy: i32, qz: i32) -> bool {
+        let b0 = self.noise_biomes[self.nb_index(qx, qy, qz)]
+        if self.noise_biomes[self.nb_index(qx, qy, qz + 1)] != b0 or self.noise_biomes[self.nb_index(qx, qy + 1, qz)] != b0 or self.noise_biomes[self.nb_index(qx, qy + 1, qz + 1)] != b0 {
+            return false
+        }
+        return self.noise_biomes[self.nb_index(qx + 1, qy, qz)] == b0 and self.noise_biomes[self.nb_index(qx + 1, qy, qz + 1)] == b0 and self.noise_biomes[self.nb_index(qx + 1, qy + 1, qz)] == b0 and self.noise_biomes[self.nb_index(qx + 1, qy + 1, qz + 1)] == b0
+    }
+
+    fn section_uniform(self, min_qy_in_sec: i32) -> bool {
+        let first = self.noise_biomes[self.nb_index(1, min_qy_in_sec, 1)]
+        for x in 0..6 {
+            for z in 0..6 {
+                let base = self.nb_index(x, min_qy_in_sec - 1, z)
+                for y in 0..6usize {
+                    if self.noise_biomes[base + y] != first {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// `CachedChunkBiomeResolver.getBiome`.
+    pub fn get_biome(self, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        let ax = i32.wrap(i64(x) - 2)
+        let ay = i32.wrap(i64(y) - 2)
+        let az = i32.wrap(i64(z) - 2)
+        let px = i32.wrap(i64(ax >> 2) - i64(self.min_qx))
+        let py = i32.wrap(i64(ay >> 2) - i64(self.min_qy))
+        let pz = i32.wrap(i64(az >> 2) - i64(self.min_qz))
+        let fx = f64(ax & 3) / 4.0
+        let fy = f64(ay & 3) / 4.0
+        let fz = f64(az & 3) / 4.0
+        var min_i = 0
+        var min_d = f64.INFINITY
+        let fid_len = i32.wrap(self.fiddles.len())
+        for i in 0..8 {
+            let x_even = (i & 4) == 0
+            let y_even = (i & 2) == 0
+            let z_even = (i & 1) == 0
+            let cx = if x_even { px } else { i32.wrap(i64(px) + 1) }
+            let cy = if y_even { py } else { i32.wrap(i64(py) + 1) }
+            let cz = if z_even { pz } else { i32.wrap(i64(pz) + 1) }
+            let dx = if x_even { fx } else { fx - 1.0 }
+            let dy = if y_even { fy } else { fy - 1.0 }
+            let dz = if z_even { fz } else { fz - 1.0 }
+            let idx = i32.wrap((i64(cx) * 6 + i64(cz)) * i64(self.y_size) + i64(cy))
+            let fi = i32.wrap(i64(idx) * 3)
+            if fi < 0 or fi + 2 >= fid_len {
+                fail Thrown { exception: "CompletionException", message: "java.lang.ArrayIndexOutOfBoundsException: Index {fi} out of bounds for length {fid_len}" }
+            }
+            let fiu = usize.wrap(fi)
+            let d = square(dx + self.fiddles[fiu]) + square(dy + self.fiddles[fiu + 1]) + square(dz + self.fiddles[fiu + 2])
+            if min_d > d {
+                min_i = i
+                min_d = d
+            }
+        }
+        let bx = if (min_i & 4) == 0 { px } else { i32.wrap(i64(px) + 1) }
+        let by = if (min_i & 2) == 0 { py } else { i32.wrap(i64(py) + 1) }
+        let bz = if (min_i & 1) == 0 { pz } else { i32.wrap(i64(pz) + 1) }
+        return self.noise_biomes[self.nb_index(bx, by, bz)]
+    }
+
+    /// `CachedChunkBiomeResolver.fillSection` for one 16 × 16 × 16 section at `(min_x, min_y, min_z)`.
+    pub fn fill_section(self, min_x: i32, min_y: i32, min_z: i32, biome_count: u32) -> BiomeContainer ! Thrown {
+        let min_qy_in_sec = (min_y >> 2) - self.min_qy
+        let first = u32.wrap(self.noise_biomes[self.nb_index(1, min_qy_in_sec, 1)])
+        if self.section_uniform(min_qy_in_sec) {
+            return BiomeContainer.new(first, biome_count)
+        }
+        let min_qy_below = min_qy_in_sec - 1
+        var values: List<u32> = [first; 4096]
+        for qx in 0..5 {
+            let x0 = (qx * 4 - 2).max(0)
+            let x1 = (qx * 4 + 2).min(16) - 1
+            for qz in 0..5 {
+                let z0 = (qz * 4 - 2).max(0)
+                let z1 = (qz * 4 + 2).min(16) - 1
+                for qy in 0..5 {
+                    let y0 = (qy * 4 - 2).max(0)
+                    let y1 = (qy * 4 + 2).min(16) - 1
+                    if self.is_uniform_cell(qx, min_qy_below + qy, qz) {
+                        let b = u32.wrap(self.noise_biomes[self.nb_index(qx, min_qy_below + qy, qz)])
+                        var y = y0
+                        while y <= y1 {
+                            var z = z0
+                            while z <= z1 {
+                                let row = usize.wrap(((y << 4) | z) << 4)
+                                var x = x0
+                                while x <= x1 {
+                                    values[row | usize.wrap(x)] = b
+                                    x += 1
+                                }
+                                z += 1
+                            }
+                            y += 1
+                        }
+                    } else {
+                        var x = x0
+                        while x <= x1 {
+                            var z = z0
+                            while z <= z1 {
+                                var y = y0
+                                while y <= y1 {
+                                    let b = u32.wrap(try self.get_biome(i32.wrap(i64(min_x) + i64(x)), i32.wrap(i64(min_y) + i64(y)), i32.wrap(i64(min_z) + i64(z))))
+                                    values[usize.wrap((((y << 4) | z) << 4) | x)] = b
+                                    y += 1
+                                }
+                                z += 1
+                            }
+                            x += 1
+                        }
+                    }
+                }
+            }
+        }
+        return BiomeContainer.from_values(first, biome_count, values)
+    }
+
+    /// Upscales all sections of chunk `(cx, cz)` into 16 × 16 × 16 `BiomeContainer`s.
+    pub fn upscale_chunk(cx: i32, cz: i32, min_y: i32, height: i32, chunks: List<Shared<List<i32>>>, seed: i64, biome_count: u32) -> List<BiomeContainer> ! Thrown {
+        let resolver = CachedChunkBiomes.from_chunks(cx, cz, min_y, height, chunks, seed)
+        let sections = height >> 4
+        let min_x = cx << 4
+        let min_z = cz << 4
+        var out = List<BiomeContainer>()
+        out.reserve(usize.wrap(sections))
+        for s in 0..sections {
+            out.push(try resolver.fill_section(min_x, min_y + (s << 4), min_z, biome_count))
+        }
+        return out
+    }
+}
+
+/// Per-block 16 × 16 × 16 biomes of a single chunk (after `ChunkStatus.BIOMES` upscale),
+/// implementing `BlockBiomes` directly with O(1) lookups and center-chunk-only `possible()`.
+pub struct ChunkBiomes {
+    pub min_y: i32
+    pub height: i32
+    pub sections: List<BiomeContainer>
+}
+
+impl ChunkBiomes {
+    pub fn at(self, x: i32, y: i32, z: i32) -> i32 {
+        let max_y = self.min_y + self.height - 1
+        let cy = if y < self.min_y { self.min_y } else { y.min(max_y) }
+        let s = usize.wrap((cy - self.min_y) >> 4)
+        return i32.wrap(self.sections[s].get(x & 15, cy & 15, z & 15))
+    }
+}
+
+impl BlockBiomes for ChunkBiomes {
+    fn biome(mut self, p: Program, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        _ = p
+        return self.at(x, y, z)
+    }
+
+    fn possible(mut self) -> List<i32> ! Thrown {
+        var out = List<i32>()
+        for sec in self.sections {
+            for b in sec.collect_palette() {
+                let bi = i32.wrap(b)
+                if not out.contains(bi) {
+                    out.push(bi)
+                }
+            }
+        }
+        return out
+    }
 }

@@ -9,7 +9,7 @@
 module worldgen.features
 
 import json.tree.{Json, Member, as_string, parse}
-import math.mth.{SinTable, floor}
+import math.mth.{SinTable}
 import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
@@ -17,8 +17,9 @@ import random.worldgen.{WorldgenRandom}
 import random.xoroshiro.{XoroshiroRandom}
 import resources.identifier.{Identifier}
 import std.java.math.{cos, sin}
+import world.block_flags.{AIR}
 import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE}
-import worldgen.caves.{Cluster, Geode, LargeDripstone, Speleothem, place_cluster, place_geode, place_large_dripstone, place_speleothem, read_cluster, read_geode, read_large_dripstone, read_speleothem}
+import worldgen.caves.{Cluster, Crevasse, Geode, LargeSpeleothem, Speleothem, place_cluster, place_crevasse, place_geode, place_large_speleothem, place_speleothem, read_cluster, read_crevasse, read_geode, read_large_speleothem, read_speleothem}
 import worldgen.codec.{bool_of, double_of, field, float_range, float_range_field, int_field, int_of, int_range_field, map_of, no_key, optional_bool_field, type_of}
 import worldgen.density.{data_json}
 import worldgen.end.{EndGateway, EndSpikes, place_chorus_plant, place_end_gateway, place_end_island, place_end_platform, place_end_podium, place_end_spikes, place_void_start_platform, read_end_gateway, read_end_podium, read_end_spikes}
@@ -28,7 +29,7 @@ import worldgen.multiface.{multiface_state, shuffle, spread_from_face}
 import worldgen.nether.{Delta, HugeFungus, NeighborSpread, ReplaceBlobs, SteppedColumns, place_delta, place_huge_fungus, place_neighbor_spread, place_replace_blobs, place_stepped_columns, read_delta, read_huge_fungus, read_neighbor_spread, read_replace_blobs, read_stepped_columns}
 import worldgen.noise.{Noise}
 import worldgen.overworld.{Spike, place_bamboo, place_iceberg, place_spike, read_bamboo, read_iceberg, read_spike}
-import worldgen.predicates.{Pred, Readers, Rule, list_of, read_block, read_blocks, read_direction, read_pred, read_rule, read_state, test, test_rule}
+import worldgen.predicates.{Pred, Readers, Rule, list_of, read_block, read_blocks, read_direction, read_pred, read_rule, read_state, test_region, test_rule}
 import worldgen.providers.{HeightProvider, IntProvider, int_provider_field, next_below, read_height}
 import worldgen.region.{Region}
 import worldgen.state_providers.{Providers, get_state, optional_state, pick}
@@ -41,6 +42,10 @@ import worldgen.trees.{Decorator, Grow, Pos, Tree, TreeTags, axis_name, axis_of,
 
 /// `GenerationStep.Decoration.values().length`: the steps a chunk is decorated in at least.
 const DECORATION_STEPS: i32 = 11
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
 /// `(float) Math.PI`.
 const PI_F32: f32 = 3.1415927f32
 
@@ -105,7 +110,8 @@ pub enum Feature {
     HugeMushroom { red: bool, cap: usize, stem: usize, radius: i32, can_place_on: Pred }
     Speleothem(Speleothem)
     SpeleothemCluster(Cluster)
-    LargeDripstone(LargeDripstone)
+    LargeSpeleothem(LargeSpeleothem)
+    Crevasse(Crevasse)
     Geode(Geode)
     Bamboo(f32)
     Spike(Spike)
@@ -431,8 +437,11 @@ impl Catalog {
         if kind == "minecraft:speleothem_cluster" {
             return Feature.SpeleothemCluster(try read_cluster(facts, rd, m))
         }
-        if kind == "minecraft:large_dripstone" {
-            return Feature.LargeDripstone(try read_large_dripstone(facts, rd, m))
+        if kind == "minecraft:large_speleothem" {
+            return Feature.LargeSpeleothem(try read_large_speleothem(facts, rd, m))
+        }
+        if kind == "minecraft:crevasse" {
+            return Feature.Crevasse(try read_crevasse(mut self.providers, zip, facts, rd, m))
         }
         if kind == "minecraft:sculk_patch" {
             return Feature.SculkPatch(try read_sculk_patch(m))
@@ -766,9 +775,9 @@ impl Catalog {
 fn is_feature_type(kind: String) -> bool {
     let names: List<String> = [
         "bamboo", "block_blob", "block_column", "block_pile", "blue_ice", "bonus_chest", "chorus_plant", "coral_claw",
-        "coral_tree", "delta_feature", "disk", "end_gateway", "end_island", "end_platform", "end_podium", "end_spike",
+        "coral_tree", "crevasse", "delta_feature", "disk", "end_gateway", "end_island", "end_platform", "end_podium", "end_spike",
         "fallen_tree", "fill_layer", "fossil", "freeze_top_layer", "geode", "huge_brown_mushroom", "huge_fungus",
-        "huge_red_mushroom", "iceberg", "lake", "large_dripstone", "monster_room", "multiface_growth",
+        "huge_red_mushroom", "iceberg", "lake", "large_speleothem", "monster_room", "multiface_growth",
         "netherrack_replace_blobs", "no_op", "ore", "overlay", "projected_random_patchy_square",
         "random_boolean_selector", "random_neighbor_spread", "random_selector", "replace_single_block", "root_system",
         "scattered_ore", "sculk_patch", "sequence", "simple_block", "simple_random_selector", "single_block_pillar",
@@ -1546,42 +1555,186 @@ pub fn place_placed<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: usiz
     if n == 0 {
         return try place_feature(g, mut r, mut rand, feature, x, y, z)
     }
+    let Env { facts: f, .. } = g.env
     var placed_any = false
     let pos_base = r.place_pos.len()
-    r.place_pos.push((x, y, z))
-    r.place_idx.push(0)
-    while r.place_pos.len() > pos_base {
-        let (px, py, pz) = r.place_pos.pop() ?? (0, 0, 0)
-        let mi = r.place_idx.pop() ?? 0
-        var out_mod = r.place_mod.take() ?? List<(i32, i32, i32)>()
-        let mod_base = out_mod.len()
-        try modify(g, mut r, mut rand, g.catalog.placed[p].placement[mi], p, top, px, py, pz, mut out_mod)
-        let mod_end = out_mod.len()
-        if mi + 1 < n {
-            var i = mod_end
-            while i > mod_base {
-                i -= 1
-                r.place_pos.push(out_mod[i])
-                r.place_idx.push(mi + 1)
+    var px = x
+    var py = y
+    var pz = z
+    var mi: usize = 0
+    var have_cur = true
+    loop {
+        if not have_cur {
+            if r.place_pos.len() <= pos_base {
+                break
             }
-            out_mod.truncate(mod_base)
-            r.place_mod = some(out_mod)
-        } else {
-            // Put `out_mod` back into `r.place_mod` before `place_feature` (which may call
-            // `place_placed` recursively and append above `mod_end`).
-            r.place_mod = some(out_mod)
-            for i in mod_base..mod_end {
-                let (mx, my, mz) = match r.place_mod {
-                    some(m) => m[i],
-                    none => (0, 0, 0),
+            let (sx, sy, sz) = r.place_pos.pop() ?? (0, 0, 0)
+            px = sx
+            py = sy
+            pz = sz
+            mi = r.place_idx.pop() ?? 0
+            have_cur = true
+        }
+        // Fast inline chain for 1-to-0 / 1-to-1 / Count modifiers keeping `(px, py, pz, mi)` in registers.
+        var advance = false
+        var drop_cur = false
+        match g.catalog.placed[p].placement[mi] {
+            Modifier.InSquare => {
+                px = rand.next_int_below(16) + px
+                pz = rand.next_int_below(16) + pz
+                advance = true
+            },
+            Modifier.Biome => {
+                if not top {
+                    fail Thrown { exception: "IllegalStateException", message: "Tried to biome check an unregistered feature, or a feature that should not restrict the biome" }
                 }
-                if try place_feature(g, mut r, mut rand, feature, mx, my, mz) {
+                let b = try r.biome(px, py, pz)
+                if g.decoration.has_in_biome(b, p) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Filter(pred) => {
+                if try test_region(g.env, r, pred, px, py, pz) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Rarity(chance) => {
+                if rand.next_float() < 1.0f32 / f32.nearest(chance) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.RandomChance(chance) => {
+                if rand.next_float() < chance {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.HeightRange(h) => {
+                py = try h.sample(mut rand, g.env.ctx)
+                advance = true
+            },
+            Modifier.Heightmap(kind) => {
+                let h = try r.get_height(f, kind, px, pz)
+                if h > r.min_y {
+                    py = h
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Offset { x: ox, y: oy, z: oz } => {
+                let dx = try ox.sample(mut rand)
+                let dy = try oy.sample(mut rand)
+                let dz = try oz.sample(mut rand)
+                px += dx
+                py += dy
+                pz += dz
+                advance = true
+            },
+            Modifier.SurfaceRelativeThreshold { heightmap, min, max } => {
+                let surface = i64(try r.get_height(f, heightmap, px, pz))
+                if surface + i64(min) <= i64(py) and i64(py) <= surface + i64(max) {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.SurfaceWaterDepth(max) => {
+                let ocean = try r.get_height(f, OCEAN_FLOOR, px, pz)
+                let surface = try r.get_height(f, WORLD_SURFACE, px, pz)
+                if surface - ocean <= max {
+                    advance = true
+                } else {
+                    drop_cur = true
+                }
+            },
+            Modifier.Count(count) => {
+                let cnt = try count.sample(mut rand)
+                if cnt <= 0 {
+                    drop_cur = true
+                } else if cnt == 1 {
+                    advance = true
+                } else if mi + 1 < n {
+                    for _ in 1..cnt {
+                        r.place_pos.push((px, py, pz))
+                        r.place_idx.push(mi + 1)
+                    }
+                    advance = true
+                } else {
+                    for _ in 0..cnt {
+                        if try place_feature(g, mut r, mut rand, feature, px, py, pz) {
+                            placed_any = true
+                        }
+                    }
+                    drop_cur = true
+                }
+            },
+            _ => {
+                var out_mod = r.place_mod.take() ?? List<(i32, i32, i32)>()
+                let mod_base = out_mod.len()
+                try modify(g, mut r, mut rand, g.catalog.placed[p].placement[mi], p, top, px, py, pz, mut out_mod)
+                let mod_end = out_mod.len()
+                if mod_end == mod_base {
+                    r.place_mod = some(out_mod)
+                    drop_cur = true
+                } else if mod_end == mod_base + 1 {
+                    let (nx, ny, nz) = out_mod[mod_base]
+                    out_mod.truncate(mod_base)
+                    r.place_mod = some(out_mod)
+                    px = nx
+                    py = ny
+                    pz = nz
+                    advance = true
+                } else if mi + 1 < n {
+                    var i = mod_end
+                    while i > mod_base + 1 {
+                        i -= 1
+                        r.place_pos.push(out_mod[i])
+                        r.place_idx.push(mi + 1)
+                    }
+                    let (nx, ny, nz) = out_mod[mod_base]
+                    out_mod.truncate(mod_base)
+                    r.place_mod = some(out_mod)
+                    px = nx
+                    py = ny
+                    pz = nz
+                    advance = true
+                } else {
+                    r.place_mod = some(out_mod)
+                    for i in mod_base..mod_end {
+                        let (mx, my, mz) = match r.place_mod {
+                            some(m) => m[i],
+                            none => (0, 0, 0),
+                        }
+                        if try place_feature(g, mut r, mut rand, feature, mx, my, mz) {
+                            placed_any = true
+                        }
+                    }
+                    var back = r.place_mod.take() ?? List<(i32, i32, i32)>()
+                    back.truncate(mod_base)
+                    r.place_mod = some(back)
+                    drop_cur = true
+                }
+            },
+        }
+        if drop_cur {
+            have_cur = false
+        } else if advance {
+            if mi + 1 < n {
+                mi += 1
+            } else {
+                if try place_feature(g, mut r, mut rand, feature, px, py, pz) {
                     placed_any = true
                 }
+                have_cur = false
             }
-            var back = r.place_mod.take() ?? List<(i32, i32, i32)>()
-            back.truncate(mod_base)
-            r.place_mod = some(back)
         }
     }
     return placed_any
@@ -1601,7 +1754,7 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
             }
         },
         Modifier.Filter(pred) => {
-            if try test(g.env, r, pred, x, y, z) {
+            if try test_region(g.env, r, pred, x, y, z) {
                 out.push((x, y, z))
             }
         },
@@ -1721,11 +1874,11 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
                 }
             }
             var py = y
-            if not try test(g.env, r, allowed, x, py, z) {
+            if not try test_region(g.env, r, allowed, x, py, z) {
                 return
             }
             for _ in 0..max_steps {
-                if try test(g.env, r, target, x, py, z) {
+                if try test_region(g.env, r, target, x, py, z) {
                     out.push((x, py, z))
                     return
                 }
@@ -1733,11 +1886,11 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
                 if r.outside(py) {
                     return
                 }
-                if not try test(g.env, r, allowed, x, py, z) {
+                if not try test_region(g.env, r, allowed, x, py, z) {
                     break
                 }
             }
-            if try test(g.env, r, target, x, py, z) {
+            if try test_region(g.env, r, target, x, py, z) {
                 out.push((x, py, z))
             }
         },
@@ -1819,16 +1972,15 @@ fn modify<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, m: Modifier, p: u
             let width = try xz.sample(mut rand)
             let length = try xz.sample(mut rand)
             var a = 0
-            while a <= width {
+            while a < width {
+                let x_face = a == 0 or a == width - 1
                 var b = 0
-                while b <= height {
+                while b < height {
+                    let y_face = b == 0 or b == height - 1
                     var c = 0
-                    while c <= length {
-                        let ea = a != 0 and a != width
-                        let eb = b != 0 and b != height
-                        let ec = c != 0 and c != length
-                        let shell = a == 0 or a == width or b == 0 or b == height or c == 0 or c == length
-                        if (edges or ea or eb) and (edges or ec or eb) and (edges or ea or ec) and (interior or shell) {
+                    while c < length {
+                        let z_face = c == 0 or c == length - 1
+                        if (edges or ((not x_face or not y_face) and (not z_face or not y_face) and (not x_face or not z_face))) and (interior or x_face or y_face or z_face) {
                             out.push((x + a, y + b, z + c))
                         }
                         c += 1
@@ -2024,7 +2176,8 @@ pub fn place_feature<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fi: us
         },
         Feature.Speleothem(s) => return try place_speleothem(g.env.facts, mut r, mut rand, s, x, y, z),
         Feature.SpeleothemCluster(c) => return try place_cluster(g.env.facts, mut r, mut rand, c, x, y, z),
-        Feature.LargeDripstone(l) => return try place_large_dripstone(g.env.facts, g.sin, mut r, mut rand, l, x, y, z),
+        Feature.LargeSpeleothem(l) => return try place_large_speleothem(g.env.facts, g.sin, mut r, mut rand, l, x, y, z),
+        Feature.Crevasse(cr) => return try place_crevasse(g.env, g.catalog.providers, mut r, mut rand, cr, x, y, z),
         Feature.Geode(geo) => return try place_geode(g.env, g.catalog.providers, mut r, mut rand, geo, x, y, z),
         Feature.SculkPatch(p) => return try place_sculk_patch(g.env.facts, mut r, mut rand, p, x, y, z),
         Feature.HugeFungus(h) => return try place_huge_fungus(g.env, g.env.gen_depth, mut r, mut rand, h, x, y, z),
@@ -2066,12 +2219,8 @@ pub fn place_feature<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fi: us
     }
 }
 
-// `AbstractOreFeature.canPlaceOre`: the rule first, then, unless the chance skips it, that no
-// neighbour is air, as `read` reads them.
-fn can_place_ore<T: RandomSource>(f: Facts, r: Region, rand: mut T, rule: Rule, state: u32, discard: f32, x: i32, y: i32, z: i32, bulk: bool) -> bool ! Thrown {
-    if not test_rule(f, rule, state, y, mut rand) {
-        return false
-    }
+// `AbstractOreFeature.checkAirExposure`: unless the chance skips it, that no neighbour is air.
+fn check_ore_air<T: RandomSource>(f: Facts, r: Region, rand: mut T, discard: f32, x: i32, y: i32, z: i32, bulk: bool) -> bool ! Thrown {
     // `shouldSkipAirCheck`.
     if discard <= 0.0f32 {
         return true
@@ -2119,7 +2268,7 @@ fn test_pure_ore_rule(f: Facts, rule: Rule, state: u32) -> bool {
 }
 
 // `OreFeature.place`: a vein along a line through the origin at a random angle, of spheres that
-// shrink toward its ends, set straight into the sections.
+// shrink toward its ends, merged into per-column Y intervals and set straight into the sections.
 fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<Replacement>, size: i32, discard: f32, ox: i32, oy: i32, oz: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
     let dir = rand.next_float() * PI_F32
@@ -2137,9 +2286,8 @@ fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<
     let y_start = oy - 2 - max_radius
     let z_start = oz - ceil_f32(spread) - max_radius
     let size_xz = 2 * (ceil_f32(spread) + max_radius)
-    let size_y = 2 * (2 + max_radius)
-    let x_end = x_start + size_xz
-    let z_end = z_start + size_xz
+    let x_end = x_start + size_xz - 1
+    let z_end = z_start + size_xz - 1
     let reach = r.chunk_reach
     let x_lo_chunk = r.cx - reach
     let x_hi_chunk = r.cx + reach
@@ -2164,7 +2312,7 @@ fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<
                         let xl = x2 & 15
                         for z2 in zp..zp_chunk_end + 1 {
                             if y_start <= r.chunks[cu].filled.ocean_floor[usize.wrap(xl + ((z2 & 15) << 4))] {
-                                return try ore_vein(g, mut r, mut rand, targets, size, discard, x0, x1, z0, z1, y0, y1, x_start, y_start, z_start, size_xz, size_y)
+                                return try ore_vein(g, mut r, mut rand, targets, size, discard, x0, x1, z0, z1, y0, y1, x_start, z_start, size_xz)
                             }
                         }
                     }
@@ -2175,24 +2323,53 @@ fn place_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<
         }
         return false
     }
-    for xp in x_start..x_start + size_xz + 1 {
-        for zp in z_start..z_start + size_xz + 1 {
+    for xp in x_start..x_end + 1 {
+        for zp in z_start..z_end + 1 {
             if y_start <= try r.get_height(f, OCEAN_FLOOR_WG, xp, zp) {
-                return try ore_vein(g, mut r, mut rand, targets, size, discard, x0, x1, z0, z1, y0, y1, x_start, y_start, z_start, size_xz, size_y)
+                return try ore_vein(g, mut r, mut rand, targets, size, discard, x0, x1, z0, z1, y0, y1, x_start, z_start, size_xz)
             }
         }
     }
     return false
 }
 
-// `OreFeature.doPlace`.
-fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<Replacement>, size: i32, discard: f32, x0: f64, x1: f64, z0: f64, z1: f64, y0: f64, y1: f64, x_start: i32, y_start: i32, z_start: i32, size_xz: i32, size_y: i32) -> bool ! Thrown {
+fn prune_ore_spheres(data: mut List<f64>, size: i32, step_dist: f64, max_radius: f64) {
+    unsafe {
+        let dp = data.as_mut_ptr()
+        for i1 in 0..size - 1 {
+            let a = usize.wrap(i1 * 4)
+            let ra = dp.add(a + 3).read()
+            if not (ra <= 0.0) {
+                for i2 in i1 + 1..size {
+                    let b = usize.wrap(i2 * 4)
+                    let rb = dp.add(b + 3).read()
+                    if not (rb <= 0.0) {
+                        let dist = f64(i2 - i1) * step_dist
+                        let dr = ra - rb
+                        if dr * dr > dist * dist {
+                            if not (dr > 0.0) {
+                                dp.add(a + 3).write(-1.0)
+                                break
+                            }
+                            dp.add(b + 3).write(-1.0)
+                        }
+                        if dist > max_radius {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `OreFeature.doPlace` (26.4 merged per-column Y intervals in (gridX, gridZ, y) order).
+fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<Replacement>, size: i32, discard: f32, x0: f64, x1: f64, z0: f64, z1: f64, y0: f64, y1: f64, x_start: i32, z_start: i32, size_xz: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
     var placed = 0
-    // Reuse scratch buffers on `Region` to avoid per-vein heap allocations.
     var data = r.ore_data.take() ?? List<f64>()
-    var y_squares = r.ore_y_sq.take() ?? List<f64>()
-    var z_squares = r.ore_z_sq.take() ?? List<f64>()
+    var col_min = r.ore_min_y.take() ?? List<i32>()
+    var col_max = r.ore_max_y.take() ?? List<i32>()
     let data_n = usize.wrap(size * 4)
     if data.len() < data_n {
         data.reserve(data_n - data.len())
@@ -2200,6 +2377,7 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
             data.push(0.0)
         }
     }
+    var max_radius = 0.0
     for i in 0..size {
         let step = f32.nearest(i) / f32.nearest(size)
         let xx = x0 + f64(step) * (x1 - x0)
@@ -2212,30 +2390,100 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
         data[at + 1] = yy
         data[at + 2] = zz
         data[at + 3] = radius
+        if radius > max_radius {
+            max_radius = radius
+        }
     }
-    for i1 in 0..size - 1 {
-        let a = usize.wrap(i1 * 4)
-        if not (data[a + 3] <= 0.0) {
-            for i2 in i1 + 1..size {
-                let b = usize.wrap(i2 * 4)
-                if not (data[b + 3] <= 0.0) {
-                    let dx = data[a] - data[b]
-                    let dy = data[a + 1] - data[b + 1]
-                    let dz = data[a + 2] - data[b + 2]
-                    let dr = data[a + 3] - data[b + 3]
-                    if dr * dr > dx * dx + dy * dy + dz * dz {
-                        if dr > 0.0 {
-                            data[b + 3] = -1.0
-                        } else {
-                            data[a + 3] = -1.0
+    let dx01 = x1 - x0
+    let dy01 = y1 - y0
+    let dz01 = z1 - z0
+    let step_dist = (dx01 * dx01 + dy01 * dy01 + dz01 * dz01).sqrt() / f64(size)
+    prune_ore_spheres(mut data, size, step_dist, max_radius)
+
+    let lowest_y = r.min_y
+    let highest_y = r.min_y + r.height - 1
+    let grid_max_x = x_start + size_xz - 1
+    let grid_max_z = z_start + size_xz - 1
+    let grid_n = usize.wrap(size_xz * size_xz)
+    if col_min.len() < grid_n {
+        col_min.reserve(grid_n - col_min.len())
+        while col_min.len() < grid_n {
+            col_min.push(i32.MAX)
+        }
+    }
+    if col_max.len() < grid_n {
+        col_max.reserve(grid_n - col_max.len())
+        while col_max.len() < grid_n {
+            col_max.push(i32.MIN)
+        }
+    }
+    unsafe {
+        let minp = col_min.as_mut_ptr()
+        let maxp = col_max.as_mut_ptr()
+        for k in 0usize..grid_n {
+            minp.add(k).write(i32.MAX)
+            maxp.add(k).write(i32.MIN)
+        }
+    }
+    var touched_min_x = size_xz
+    var touched_max_x = -1
+    var touched_min_z = size_xz
+    var touched_max_z = -1
+    unsafe {
+        let dp = data.as_ptr()
+        let minp = col_min.as_mut_ptr()
+        let maxp = col_max.as_mut_ptr()
+        for i in 0..size {
+            let at = usize.wrap(i * 4)
+            let rad = dp.add(at + 3).read()
+            if rad < 0.0 {
+                continue
+            }
+            let r_sq = rad * rad
+            let xx = dp.add(at).read()
+            let yy = dp.add(at + 1).read()
+            let zz = dp.add(at + 2).read()
+            let x_min = floor(xx - rad).max(x_start)
+            let z_min = floor(zz - rad).max(z_start)
+            let x_max = floor(xx + rad).max(x_min).min(grid_max_x)
+            let z_max = floor(zz + rad).max(z_min).min(grid_max_z)
+            if x_min - x_start < touched_min_x { touched_min_x = x_min - x_start }
+            if x_max - x_start > touched_max_x { touched_max_x = x_max - x_start }
+            if z_min - z_start < touched_min_z { touched_min_z = z_min - z_start }
+            if z_max - z_start > touched_max_z { touched_max_z = z_max - z_start }
+            var x = x_min
+            while x <= x_max {
+                let dx = f64(x) + 0.5 - xx
+                let rem_x = r_sq - dx * dx
+                if rem_x > 0.0 {
+                    let row_off = (x - x_start) * size_xz - z_start
+                    var z = z_min
+                    while z <= z_max {
+                        let dz = f64(z) + 0.5 - zz
+                        let rem = rem_x - dz * dz
+                        if rem > 0.0 {
+                            let half_span = rem.sqrt()
+                            let y_lo = (i32.saturate((yy - 0.5 - half_span).floor()) + 1).max(lowest_y)
+                            let y_hi = (i32.saturate((yy - 0.5 + half_span).ceil()) - 1).min(highest_y)
+                            if y_lo <= y_hi {
+                                let idx = usize.wrap(row_off + z)
+                                if y_lo < minp.add(idx).read() {
+                                    minp.add(idx).write(y_lo)
+                                }
+                                if y_hi > maxp.add(idx).read() {
+                                    maxp.add(idx).write(y_hi)
+                                }
+                            }
                         }
+                        z += 1
                     }
                 }
+                x += 1
             }
         }
     }
+
     var all_pure = true
-    var any_plain_air = false
     var any_air_target = false
     let plain_air = f.ids.air_state
     let cave_air = f.ids.cave_air_state
@@ -2245,795 +2493,124 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
             all_pure = false
             break
         }
-        if test_pure_ore_rule(f, t.rule, plain_air) {
-            any_plain_air = true
-            any_air_target = true
-        }
-        if test_pure_ore_rule(f, t.rule, cave_air) or test_pure_ore_rule(f, t.rule, void_air) {
+        if test_pure_ore_rule(f, t.rule, plain_air) or test_pure_ore_rule(f, t.rule, cave_air) or test_pure_ore_rule(f, t.rule, void_air) {
             any_air_target = true
         }
     }
     var last_state = u32.MAX
     var last_hit = -1
-    var last_multi = false
     var last_state_air = false
     var last_target_state = 0u32
     var last_target_air = false
-    let min_y = r.min_y
-    let max_y = min_y + r.height - 1
     let no_journal = r.journal == none
-    let reach = r.chunk_reach
-    let stride = 2 * reach + 1
-    let z_step = size_xz * size_y
-    // Check whether every surviving sphere stays strictly inside the [0..size_xz) x [0..size_y) x [0..size_xz)
-    // box (no `tested` bitset index aliasing possible).
-    var z_contig = size_xz > 0 and size_y > 0
-    if z_contig {
-        for i in 0..size {
-            let at = usize.wrap(i * 4)
-            let radius = data[at + 3]
-            if radius < 0.0 {
-                continue
-            }
-            let x_max = floor(data[at] + radius).max(floor(data[at] - radius).max(x_start))
-            let y_max = floor(data[at + 1] + radius).max(floor(data[at + 1] - radius).max(y_start))
-            let z_max = floor(data[at + 2] + radius).max(floor(data[at + 2] - radius).max(z_start))
-            if x_max - x_start >= size_xz or y_max - y_start >= size_y or z_max - z_start >= size_xz {
-                z_contig = false
-                break
-            }
-        }
-    }
-    // Fast idempotent Y->Z->X path: when there is no discard RNG, all rules are pure, there is no
-    // bitset aliasing, and replacing a block is idempotent (every target output either matches no
-    // rule or maps to itself), we can skip the `tested` bitset entirely and scan X contiguously.
-    var idempotent = all_pure and discard <= 0.0f32 and no_journal and z_contig
-    if idempotent {
-        for k in 0..targets.len() {
-            let out_st = targets[k].state
-            for j in 0..targets.len() {
-                if test_pure_ore_rule(f, targets[j].rule, out_st) {
-                    if targets[j].state != out_st {
-                        idempotent = false
-                    }
-                    break
-                }
-            }
-            if not idempotent {
-                break
-            }
-        }
-    }
-    if idempotent {
-        var x_squares_heap = List<f64>()
-        var x_sq_stack: [f64; 32] = [0.0; 32]
-        // Compute tight bounding box across all surviving spheres clamped to region bounds.
-        let rx_min = (r.cx - reach) << 4
-        let rx_max = ((r.cx + reach + 1) << 4) - 1
-        let rz_min = (r.cz - reach) << 4
-        let rz_max = ((r.cz + reach + 1) << 4) - 1
-        var bx_min = i32.MAX
-        var bx_max = i32.MIN
-        var by_min = i32.MAX
-        var by_max = i32.MIN
-        var bz_min = i32.MAX
-        var bz_max = i32.MIN
-        for i in 0..size {
-            let at = usize.wrap(i * 4)
-            let radius = data[at + 3]
-            if radius < 0.0 {
-                continue
-            }
-            let x_lo_s = floor(data[at] - radius).max(x_start)
-            let x_hi_s = floor(data[at] + radius).max(x_lo_s)
-            let y_lo_s = floor(data[at + 1] - radius).max(y_start)
-            let y_hi_s = floor(data[at + 1] + radius).max(y_lo_s)
-            let z_lo_s = floor(data[at + 2] - radius).max(z_start)
-            let z_hi_s = floor(data[at + 2] + radius).max(z_lo_s)
-            let xl = x_lo_s.max(rx_min)
-            let xh = x_hi_s.min(rx_max)
-            let yl = y_lo_s.max(min_y)
-            let yh = y_hi_s.min(max_y)
-            let zl = z_lo_s.max(rz_min)
-            let zh = z_hi_s.min(rz_max)
-            if xl <= xh and yl <= yh and zl <= zh {
-                bx_min = bx_min.min(xl)
-                bx_max = bx_max.max(xh)
-                by_min = by_min.min(yl)
-                by_max = by_max.max(yh)
-                bz_min = bz_min.min(zl)
-                bz_max = bz_max.max(zh)
-            }
-        }
-        if bx_min > bx_max {
-            r.ore_data = some(data)
-            r.ore_y_sq = some(y_squares)
-            r.ore_z_sq = some(z_squares)
-            return false
-        }
-        let x_span = bx_max - bx_min + 1
-        let y_span = by_max - by_min + 1
-        let z_span = bz_max - bz_min + 1
-        if x_span <= 64 and y_span * z_span <= 4096 {
-            // Fast 2-pass geometric union: OR every surviving sphere's X intervals into a
-            // per-(y, z) 64-bit mask so each unique block in overlapping spheres is visited once.
-            let n_rows = usize.wrap(y_span * z_span)
-            var row_masks = r.ore_tested.take() ?? List<u64>()
-            if row_masks.len() < n_rows {
-                row_masks.reserve(n_rows - row_masks.len())
-                while row_masks.len() < n_rows {
-                    row_masks.push(0u64)
-                }
-            }
-            unsafe {
-                let mp = row_masks.as_mut_ptr()
-                for ri in 0..n_rows {
-                    mp.add(ri).write(0u64)
-                }
-                for i in 0..size {
-                    let at = usize.wrap(i * 4)
-                    let radius = data[at + 3]
-                    if radius < 0.0 {
-                        continue
-                    }
-                    let xx = data[at]
-                    let yy = data[at + 1]
-                    let zz = data[at + 2]
-                    let x_min = floor(xx - radius).max(x_start)
-                    let y_min = floor(yy - radius).max(y_start)
-                    let z_min = floor(zz - radius).max(z_start)
-                    let x_max = floor(xx + radius).max(x_min)
-                    let y_max = floor(yy + radius).max(y_min)
-                    let z_max = floor(zz + radius).max(z_min)
-                    let y_lo = y_min.max(by_min)
-                    let y_hi = y_max.min(by_max)
-                    if y_lo > y_hi {
-                        continue
-                    }
-                    let nx_s = usize.wrap(x_max - x_min + 1)
-                    let use_stack = nx_s <= 32
-                    if use_stack {
-                        for xi in 0..nx_s {
-                            let xd = (f64(x_min + i32.wrap(xi)) + 0.5 - xx) / radius
-                            x_sq_stack[xi] = xd * xd
-                        }
-                    } else {
-                        x_squares_heap.clear()
-                        for x in x_min..x_max + 1 {
-                            let xd = (f64(x) + 0.5 - xx) / radius
-                            x_squares_heap.push(xd * xd)
-                        }
-                    }
-                    y_squares.clear()
-                    for y in y_min..y_max + 1 {
-                        let yd = (f64(y) + 0.5 - yy) / radius
-                        y_squares.push(yd * yd)
-                    }
-                    z_squares.clear()
-                    for z in z_min..z_max + 1 {
-                        let zd = (f64(z) + 0.5 - zz) / radius
-                        z_squares.push(zd * zd)
-                    }
-                    let z_sq_ptr = z_squares.as_ptr()
-                    for y in y_lo..y_hi + 1 {
-                        if r.below_zero_only and (y < -64 or y >= 0) {
+    let min_y = r.min_y
+
+    var grid_x = touched_min_x
+    while grid_x <= touched_max_x {
+        let x = x_start + grid_x
+        let xl = usize.wrap(x & 15)
+        let row_off = grid_x * size_xz
+        var grid_z = touched_min_z
+        while grid_z <= touched_max_z {
+            let idx = usize.wrap(row_off + grid_z)
+            let y_min = col_min[idx]
+            if y_min != i32.MAX {
+                let y_max = col_max[idx]
+                let z = z_start + grid_z
+                if let cu = r.chunk_at(x, z) {
+                    let zl = usize.wrap(z & 15)
+                    let xz_off = (zl << 4) | xl
+                    let can_write_whole = r.can_write(x, y_min, z) and (y_max == y_min or r.can_write(x, y_max, z))
+                    let can_direct = no_journal and not r.chunks[cu].imposter
+                    var y = y_min
+                    while y <= y_max {
+                        if not can_write_whole and not r.can_write(x, y, z) {
+                            y += 1
                             continue
                         }
-                        let y_sq = y_squares[usize.wrap(y - y_min)]
-                        if not (y_sq < 1.0) {
-                            continue
-                        }
-                        let y_row_base = usize.wrap((y - by_min) * z_span)
-                        let z_rem = radius * (1.0 - y_sq).sqrt()
-                        let z_lo = (floor(zz - z_rem - 0.5) - 1).max(z_min).max(bz_min)
-                        let z_hi = (floor(zz + z_rem - 0.5) + 1).min(z_max).min(bz_max)
-                        for z in z_lo..z_hi + 1 {
-                            let yz = y_sq + z_sq_ptr.add(usize.wrap(z - z_min)).read()
-                            if not (yz < 1.0) {
-                                continue
-                            }
-                            let x_rem = radius * (1.0 - yz).sqrt()
-                            var x_lo = (floor(xx - x_rem - 0.5) - 1).max(x_min).max(bx_min)
-                            var x_hi = (floor(xx + x_rem - 0.5) + 1).min(x_max).min(bx_max)
-                            if use_stack {
-                                while x_lo <= x_hi and not (yz + x_sq_stack[usize.wrap(x_lo - x_min)] < 1.0) {
-                                    x_lo += 1
-                                }
-                                while x_hi >= x_lo and not (yz + x_sq_stack[usize.wrap(x_hi - x_min)] < 1.0) {
-                                    x_hi -= 1
-                                }
+                        let ry = y - min_y
+                        let sec = usize.wrap(ry >> 4)
+                        if all_pure and not any_air_target {
+                            let sec_empty = if sec < 64usize {
+                                (r.chunks[cu].non_air_mask & (1u64 << u64(sec))) == 0u64
                             } else {
-                                while x_lo <= x_hi and not (yz + x_squares_heap[usize.wrap(x_lo - x_min)] < 1.0) {
-                                    x_lo += 1
-                                }
-                                while x_hi >= x_lo and not (yz + x_squares_heap[usize.wrap(x_hi - x_min)] < 1.0) {
-                                    x_hi -= 1
-                                }
+                                r.chunks[cu].non_air[sec] == 0
                             }
-                            if x_lo <= x_hi {
-                                let lo_b = u64.wrap(x_lo - bx_min)
-                                let len_b = u64.wrap(x_hi - x_lo + 1)
-                                let bits = if len_b >= 64u64 { 0xFFFFFFFFFFFFFFFFu64 } else { ((1u64 << len_b) - 1u64) << lo_b }
-                                let rm_idx = y_row_base + usize.wrap(z - bz_min)
-                                mp.add(rm_idx).write(mp.add(rm_idx).read() | bits)
+                            if sec_empty {
+                                let next_sec_y = min_y + ((ry >> 4) + 1) * 16
+                                y = next_sec_y
+                                continue
                             }
                         }
-                    }
-                }
-                // Pass 2: visit each unique block in the union once, with a 2-entry rule cache
-                // (one hit + one miss) so stone/granite alternation never re-tests rules.
-                var miss_state = u32.MAX
-                for y in by_min..by_max + 1 {
-                    let y_row_base = usize.wrap((y - by_min) * z_span)
-                    let y_off = usize.wrap((y - min_y) << 8)
-                    let sec = usize.wrap((y - min_y) >> 4)
-                    for z in bz_min..bz_max + 1 {
-                        var m = mp.add(y_row_base + usize.wrap(z - bz_min)).read()
-                        if m == 0u64 {
-                            continue
-                        }
-                        let cz_off = (z >> 4) - r.cz
-                        let row_off = y_off | (usize.wrap(z & 15) << 4)
-                        let cz_row = (cz_off + reach) * stride
-                        while m != 0u64 {
-                            let b0 = m.trailing_zeros()
-                            let shifted = m >> u64.wrap(b0)
-                            let run_len = (~shifted).trailing_zeros()
-                            let run_mask = if run_len >= 64 { 0xFFFFFFFFFFFFFFFFu64 } else { ((1u64 << u64.wrap(run_len)) - 1u64) << u64.wrap(b0) }
-                            m = m ^ run_mask
-                            var x = bx_min + b0
-                            let x_run_end = x + run_len - 1
-                            while x <= x_run_end {
-                                let cx = x >> 4
-                                let cx_off = cx - r.cx
-                                let x_end = x_run_end.min(((cx + 1) << 4) - 1)
-                                let cu = usize.wrap(cz_row + (cx_off + reach))
-                                if not any_air_target and r.chunks[cu].non_air[sec] == 0 {
-                                    x = x_end + 1
-                                    continue
-                                }
-                                let cur_len = r.chunks[cu].filled.states.len()
-                                if row_off + 16 <= cur_len and not r.chunks[cu].imposter {
-                                    let row_ptr = r.chunks[cu].filled.states.as_mut_ptr().add(row_off)
-                                    var delta_na = 0
-                                    let xl0 = usize.wrap(x & 15)
-                                    let xl1 = usize.wrap(x_end & 15) + 1
-                                    for xl in xl0..xl1 {
-                                        let st = u32(row_ptr.add(xl).read())
-                                        if st == plain_air and not any_plain_air {
-                                            continue
-                                        }
-                                        if st == miss_state {
-                                            continue
-                                        }
-                                        if st != last_state {
-                                            var hit = -1
-                                            var t_st = 0u32
-                                            for k in 0..targets.len() {
-                                                if test_pure_ore_rule(f, targets[k].rule, st) {
-                                                    hit = i32.wrap(k)
-                                                    t_st = targets[k].state
-                                                    break
-                                                }
-                                            }
-                                            if hit < 0 {
-                                                miss_state = st
-                                                continue
-                                            }
-                                            last_state = st
-                                            last_hit = hit
-                                            last_target_state = t_st
-                                            last_state_air = f.is_air(st)
-                                            last_target_air = f.is_air(t_st)
-                                        }
-                                        if last_hit >= 0 {
-                                            if last_target_state != st {
-                                                row_ptr.add(xl).write(u16.wrap(last_target_state))
-                                                if last_state_air and not last_target_air {
-                                                    delta_na += 1
-                                                } else if not last_state_air and last_target_air {
-                                                    delta_na -= 1
-                                                }
-                                            }
-                                            placed += 1
-                                        }
-                                    }
-                                    if delta_na != 0 {
-                                        r.chunks[cu].non_air[sec] += delta_na
-                                    }
-                                } else {
-                                    for bx in x..x_end + 1 {
-                                        let xl = usize.wrap(bx & 15)
-                                        let idx = row_off | xl
-                                        let st = if idx < r.chunks[cu].filled.states.len() {
-                                            u32(r.chunks[cu].filled.states[idx])
-                                        } else {
-                                            if not any_plain_air {
-                                                continue
-                                            }
-                                            plain_air
-                                        }
-                                        if st == plain_air and not any_plain_air {
-                                            continue
-                                        }
-                                        if st == miss_state {
-                                            continue
-                                        }
-                                        if st != last_state {
-                                            var hit = -1
-                                            var t_st = 0u32
-                                            for k in 0..targets.len() {
-                                                if test_pure_ore_rule(f, targets[k].rule, st) {
-                                                    hit = i32.wrap(k)
-                                                    t_st = targets[k].state
-                                                    break
-                                                }
-                                            }
-                                            if hit < 0 {
-                                                miss_state = st
-                                                continue
-                                            }
-                                            last_state = st
-                                            last_hit = hit
-                                            last_target_state = t_st
-                                            last_state_air = f.is_air(st)
-                                            last_target_air = f.is_air(t_st)
-                                        }
-                                        if last_hit >= 0 {
-                                            if last_target_state != st {
-                                                r.set_section(f, bx, y, z, last_target_state)
-                                            }
-                                            placed += 1
-                                        }
-                                    }
-                                }
-                                x = x_end + 1
-                            }
-                        }
-                    }
-                }
-            }
-            r.ore_tested = some(row_masks)
-            r.ore_data = some(data)
-            r.ore_y_sq = some(y_squares)
-            r.ore_z_sq = some(z_squares)
-            return placed > 0
-        }
-        for i in 0..size {
-            let at = usize.wrap(i * 4)
-            let radius = data[at + 3]
-            if radius < 0.0 {
-                continue
-            }
-            let xx = data[at]
-            let yy = data[at + 1]
-            let zz = data[at + 2]
-            let x_min = floor(xx - radius).max(x_start)
-            let y_min = floor(yy - radius).max(y_start)
-            let z_min = floor(zz - radius).max(z_start)
-            let x_max = floor(xx + radius).max(x_min)
-            let y_max = floor(yy + radius).max(y_min)
-            let z_max = floor(zz + radius).max(z_min)
-            let nx_s = usize.wrap(x_max - x_min + 1)
-            let use_stack = nx_s <= 32
-            if use_stack {
-                for xi in 0..nx_s {
-                    let xd = (f64(x_min + i32.wrap(xi)) + 0.5 - xx) / radius
-                    x_sq_stack[xi] = xd * xd
-                }
-            } else {
-                x_squares_heap.clear()
-                for x in x_min..x_max + 1 {
-                    let xd = (f64(x) + 0.5 - xx) / radius
-                    x_squares_heap.push(xd * xd)
-                }
-            }
-            y_squares.clear()
-            for y in y_min..y_max + 1 {
-                let yd = (f64(y) + 0.5 - yy) / radius
-                y_squares.push(yd * yd)
-            }
-            z_squares.clear()
-            for z in z_min..z_max + 1 {
-                let zd = (f64(z) + 0.5 - zz) / radius
-                z_squares.push(zd * zd)
-            }
-            let y_lo = y_min.max(min_y)
-            let y_hi = y_max.min(max_y)
-            if y_lo > y_hi {
-                continue
-            }
-            unsafe {
-                let z_sq_ptr = z_squares.as_ptr()
-                for y in y_lo..y_hi + 1 {
-                    if r.below_zero_only and (y < -64 or y >= 0) {
-                        continue
-                    }
-                    let y_sq = y_squares[usize.wrap(y - y_min)]
-                    if not (y_sq < 1.0) {
-                        continue
-                    }
-                    let y_off = usize.wrap((y - min_y) << 8)
-                    let sec = usize.wrap((y - min_y) >> 4)
-                    let z_rem = radius * (1.0 - y_sq).sqrt()
-                    let z_lo = (floor(zz - z_rem - 0.5) - 1).max(z_min)
-                    let z_hi = (floor(zz + z_rem - 0.5) + 1).min(z_max)
-                    for z in z_lo..z_hi + 1 {
-                        let yz = y_sq + z_sq_ptr.add(usize.wrap(z - z_min)).read()
-                        if not (yz < 1.0) {
-                            continue
-                        }
-                        let cz_off = (z >> 4) - r.cz
-                        if cz_off < -reach or cz_off > reach {
-                            continue
-                        }
-                        let x_rem = radius * (1.0 - yz).sqrt()
-                        var x_lo = (floor(xx - x_rem - 0.5) - 1).max(x_min)
-                        var x_hi = (floor(xx + x_rem - 0.5) + 1).min(x_max)
-                        if use_stack {
-                            while x_lo <= x_hi and not (yz + x_sq_stack[usize.wrap(x_lo - x_min)] < 1.0) {
-                                x_lo += 1
-                            }
-                            while x_hi >= x_lo and not (yz + x_sq_stack[usize.wrap(x_hi - x_min)] < 1.0) {
-                                x_hi -= 1
-                            }
+                        let y_off = usize.wrap(ry << 8)
+                        let s_idx = y_off | xz_off
+                        let cur_len = r.chunks[cu].filled.states.len()
+                        let state = if s_idx < cur_len {
+                            unsafe { u32(r.chunks[cu].filled.states.as_ptr().add(s_idx).read()) }
                         } else {
-                            while x_lo <= x_hi and not (yz + x_squares_heap[usize.wrap(x_lo - x_min)] < 1.0) {
-                                x_lo += 1
-                            }
-                            while x_hi >= x_lo and not (yz + x_squares_heap[usize.wrap(x_hi - x_min)] < 1.0) {
-                                x_hi -= 1
-                            }
-                        }
-                        if x_lo > x_hi {
-                            continue
-                        }
-                        let row_off = y_off | (usize.wrap(z & 15) << 4)
-                        let cz_row = (cz_off + reach) * stride
-                        var x = x_lo
-                        while x <= x_hi {
-                            let cx = x >> 4
-                            let cx_off = cx - r.cx
-                            let x_end = x_hi.min(((cx + 1) << 4) - 1)
-                            if cx_off < -reach or cx_off > reach {
-                                x = x_end + 1
-                                continue
-                            }
-                            let cu = usize.wrap(cz_row + (cx_off + reach))
-                            if not any_air_target and r.chunks[cu].non_air[sec] == 0 {
-                                x = x_end + 1
-                                continue
-                            }
-                            let cur_len = r.chunks[cu].filled.states.len()
-                            if row_off + 16 <= cur_len and not r.chunks[cu].imposter {
-                                let row_ptr = r.chunks[cu].filled.states.as_mut_ptr().add(row_off)
-                                var delta_na = 0
-                                let xl0 = usize.wrap(x & 15)
-                                let xl1 = usize.wrap(x_end & 15) + 1
-                                for xl in xl0..xl1 {
-                                    let st = u32(row_ptr.add(xl).read())
-                                    if st == plain_air and not any_plain_air {
-                                        continue
-                                    }
-                                    if st != last_state {
-                                        last_state = st
-                                        last_state_air = f.is_air(st)
-                                        last_hit = -1
-                                        for k in 0..targets.len() {
-                                            if test_pure_ore_rule(f, targets[k].rule, st) {
-                                                last_hit = i32.wrap(k)
-                                                last_target_state = targets[k].state
-                                                last_target_air = f.is_air(last_target_state)
-                                                break
-                                            }
-                                        }
-                                    }
-                                    if last_hit >= 0 {
-                                        row_ptr.add(xl).write(u16.wrap(last_target_state))
-                                        if last_state_air and not last_target_air {
-                                            delta_na += 1
-                                        } else if not last_state_air and last_target_air {
-                                            delta_na -= 1
-                                        }
-                                        placed += 1
-                                    }
-                                }
-                                if delta_na != 0 {
-                                    r.chunks[cu].non_air[sec] += delta_na
-                                }
-                            } else {
-                                for bx in x..x_end + 1 {
-                                    let xl = usize.wrap(bx & 15)
-                                    let idx = row_off | xl
-                                    let st = if idx < r.chunks[cu].filled.states.len() {
-                                        u32(r.chunks[cu].filled.states[idx])
-                                    } else {
-                                        if not any_plain_air {
-                                            continue
-                                        }
-                                        plain_air
-                                    }
-                                    if st == plain_air and not any_plain_air {
-                                        continue
-                                    }
-                                    if st != last_state {
-                                        last_state = st
-                                        last_state_air = f.is_air(st)
-                                        last_hit = -1
-                                        for k in 0..targets.len() {
-                                            if test_pure_ore_rule(f, targets[k].rule, st) {
-                                                last_hit = i32.wrap(k)
-                                                last_target_state = targets[k].state
-                                                last_target_air = f.is_air(last_target_state)
-                                                break
-                                            }
-                                        }
-                                    }
-                                    if last_hit >= 0 {
-                                        r.set_section(f, bx, y, z, last_target_state)
-                                        placed += 1
-                                    }
-                                }
-                            }
-                            x = x_end + 1
-                        }
-                    }
-                }
-            }
-        }
-        r.ore_data = some(data)
-        r.ore_y_sq = some(y_squares)
-        r.ore_z_sq = some(z_squares)
-        return placed > 0
-    }
-    let init_bits = usize.wrap(size_xz * size_y * size_xz + size_xz * size_y + size_xz + 1)
-    let init_words = (init_bits + 63) >> 6
-    var tested = r.ore_tested.take() ?? List<u64>()
-    if tested.len() < init_words {
-        tested.reserve(init_words - tested.len())
-        while tested.len() < init_words {
-            tested.push(0u64)
-        }
-    } else {
-        tested.truncate(init_words)
-    }
-    unsafe {
-        let tp = tested.as_mut_ptr()
-        for w in 0..init_words {
-            tp.add(w).write(0u64)
-        }
-    }
-    for i in 0..size {
-        let at = usize.wrap(i * 4)
-        let radius = data[at + 3]
-        if radius < 0.0 {
-            continue
-        }
-        let xx = data[at]
-        let yy = data[at + 1]
-        let zz = data[at + 2]
-        let x_min = floor(xx - radius).max(x_start)
-        let y_min = floor(yy - radius).max(y_start)
-        let z_min = floor(zz - radius).max(z_start)
-        let x_max = floor(xx + radius).max(x_min)
-        let y_max = floor(yy + radius).max(y_min)
-        let z_max = floor(zz + radius).max(z_min)
-        y_squares.clear()
-        for y in y_min..y_max + 1 {
-            let yd = (f64(y) + 0.5 - yy) / radius
-            y_squares.push(yd * yd)
-        }
-        z_squares.clear()
-        for z in z_min..z_max + 1 {
-            let zd = (f64(z) + 0.5 - zz) / radius
-            z_squares.push(zd * zd)
-        }
-        let last_bit = if z_contig {
-            usize.wrap((z_max - z_start) + ((y_max - y_start) + (x_max - x_start) * size_y) * size_xz)
-        } else {
-            usize.wrap(x_max - x_start + (y_max - y_start) * size_xz + (z_max - z_start) * z_step)
-        }
-        let need_words = (last_bit >> 6) + 1
-        while tested.len() < need_words {
-            tested.push(0u64)
-        }
-        let no_wrap = z_contig or ((x_max - x_start) < size_xz and (y_max - y_start) < size_y)
-        unsafe {
-            let tested_ptr = tested.as_mut_ptr()
-            let z_sq_ptr = z_squares.as_ptr()
-            for x in x_min..x_max + 1 {
-                let xd = (f64(x) + 0.5 - xx) / radius
-                let x_square = xd * xd
-                if not (x_square < 1.0) {
-                    continue
-                }
-                let cx_off = (x >> 4) - r.cx
-                if cx_off < -reach or cx_off > reach {
-                    continue
-                }
-                let x_local = usize.wrap(x & 15)
-                let x_inner = x_local >= 1 and x_local <= 14
-                for y in y_min..y_max + 1 {
-                    let xy = x_square + y_squares[usize.wrap(y - y_min)]
-                    if not (xy < 1.0) or y < min_y or y > max_y {
-                        continue
-                    }
-                    if r.below_zero_only and (y < -64 or y >= 0) {
-                        continue
-                    }
-                    let z_rem = radius * (1.0 - xy).sqrt()
-                    var z_lo = (floor(zz - z_rem - 0.5) - 1).max(z_min)
-                    var z_hi = (floor(zz + z_rem - 0.5) + 1).min(z_max)
-                    while z_lo <= z_hi and not (xy + z_sq_ptr.add(usize.wrap(z_lo - z_min)).read() < 1.0) {
-                        z_lo += 1
-                    }
-                    while z_hi >= z_lo and not (xy + z_sq_ptr.add(usize.wrap(z_hi - z_min)).read() < 1.0) {
-                        z_hi -= 1
-                    }
-                    if z_lo > z_hi {
-                        continue
-                    }
-                    let y_off = usize.wrap((y - min_y) << 8)
-                    let sec = usize.wrap((y - min_y) >> 4)
-                    let y_inner = y > min_y and y < max_y
-                    let row = if z_contig { ((x - x_start) * size_y + (y - y_start)) * size_xz } else { x - x_start + (y - y_start) * size_xz }
-                    var cur_cz = i32.MIN
-                    var cur_c: i32 = -1
-                    var cur_len: usize = 0
-                    var cur_fast_w = false
-                    var cur_empty_skip = false
-                    var cur_ptr = r.chunks[0].filled.states.as_mut_ptr()
-                    var cur_widx: usize = 0
-                    var cur_word: u64 = 0u64
-                    var has_word = false
-                    var cur_dirty = false
-                    var z = z_lo
-                    while z <= z_hi {
-                        let cz = z >> 4
-                        if cz != cur_cz {
-                            cur_cz = cz
-                            let cz_off = cz - r.cz
-                            if cz_off < -reach or cz_off > reach {
-                                cur_c = -1
-                                cur_empty_skip = false
-                            } else {
-                                cur_c = (cz_off + reach) * stride + (cx_off + reach)
-                                let cu = usize.wrap(cur_c)
-                                cur_len = r.chunks[cu].filled.states.len()
-                                cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
-                                cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
-                                cur_empty_skip = no_wrap and all_pure and not any_air_target and r.chunks[cu].non_air[sec] == 0
-                            }
-                        }
-                        if cur_c < 0 or cur_empty_skip {
-                            // Skip the rest of this chunk along Z.
-                            z = (cz + 1) << 4
-                            continue
-                        }
-                        let bit = if z_contig { usize.wrap(row + (z - z_start)) } else { usize.wrap(row + (z - z_start) * z_step) }
-                        let word_idx = bit >> 6
-                        let bit_mask = 1u64 << u64(bit & 63)
-                        if z_contig {
-                            if not has_word or word_idx != cur_widx {
-                                if cur_dirty {
-                                    tested_ptr.add(cur_widx).write(cur_word)
-                                    cur_dirty = false
-                                }
-                                cur_widx = word_idx
-                                cur_word = tested_ptr.add(word_idx).read()
-                                has_word = true
-                            }
-                            if (cur_word & bit_mask) != 0u64 {
-                                z += 1
-                                continue
-                            }
-                            cur_word = cur_word | bit_mask
-                            cur_dirty = true
-                        } else {
-                            let wp = tested_ptr.add(word_idx)
-                            let wv = wp.read()
-                            if (wv & bit_mask) != 0u64 {
-                                z += 1
-                                continue
-                            }
-                            wp.write(wv | bit_mask)
-                        }
-                        let cu = usize.wrap(cur_c)
-                        let z_local = usize.wrap(z & 15)
-                        let idx = y_off | (z_local << 4) | x_local
-                        let state = if idx < cur_len {
-                            u32(cur_ptr.add(idx).read())
-                        } else {
-                            if all_pure and not any_plain_air {
-                                z += 1
-                                continue
-                            }
                             plain_air
                         }
                         if all_pure {
                             if state != last_state {
                                 last_state = state
-                                last_state_air = f.is_air(state)
                                 last_hit = -1
-                                last_multi = false
-                                for k in 0..targets.len() {
-                                    if test_pure_ore_rule(f, targets[k].rule, state) {
-                                        if last_hit < 0 {
-                                            last_hit = i32.wrap(k)
-                                            last_target_state = targets[k].state
-                                            last_target_air = f.is_air(last_target_state)
-                                            if discard <= 0.0f32 {
-                                                break
-                                            }
-                                        } else {
-                                            last_multi = true
-                                            break
-                                        }
+                                for ti in 0usize..targets.len() {
+                                    if test_pure_ore_rule(f, targets[ti].rule, state) {
+                                        last_hit = i32.wrap(ti)
+                                        last_target_state = targets[ti].state
+                                        last_state_air = f.is_air(state)
+                                        last_target_air = f.is_air(last_target_state)
+                                        break
                                     }
                                 }
                             }
-                            if last_hit < 0 {
-                                z += 1
-                                continue
-                            }
-                            if not last_multi {
-                                var ok_place = true
-                                if discard > 0.0f32 {
-                                    if discard >= 1.0f32 or rand.next_float() < discard {
-                                        if x_inner and y_inner and z_local >= 1 and z_local <= 14 and y_off >= 256 and y_off + 512 <= cur_len {
-                                            if f.is_air(u32(cur_ptr.add(idx - 256).read())) or f.is_air(u32(cur_ptr.add(idx + 256).read())) or f.is_air(u32(cur_ptr.add(idx - 16).read())) or f.is_air(u32(cur_ptr.add(idx + 16).read())) or f.is_air(u32(cur_ptr.add(idx - 1).read())) or f.is_air(u32(cur_ptr.add(idx + 1).read())) {
-                                                ok_place = false
-                                            }
-                                        } else {
-                                            if f.is_air(try r.section_state(f, x, y - 1, z)) or f.is_air(try r.section_state(f, x, y + 1, z)) or f.is_air(try r.section_state(f, x, y, z - 1)) or f.is_air(try r.section_state(f, x, y, z + 1)) or f.is_air(try r.section_state(f, x - 1, y, z)) or f.is_air(try r.section_state(f, x + 1, y, z)) {
-                                                ok_place = false
-                                            }
+                            if last_hit >= 0 {
+                                if try check_ore_air(f, r, mut rand, discard, x, y, z, true) {
+                                    if can_direct and s_idx < cur_len {
+                                        unsafe { r.chunks[cu].filled.states.as_mut_ptr().add(s_idx).write(u16.wrap(last_target_state)) }
+                                        if cu < 16usize {
+                                            r.dirty_chunks = r.dirty_chunks | u16.wrap(1u32 << u32.wrap(cu))
                                         }
-                                    }
-                                }
-                                if ok_place {
-                                    if cur_fast_w {
-                                        cur_ptr.add(idx).write(u16.wrap(last_target_state))
                                         if last_state_air and not last_target_air {
                                             r.chunks[cu].non_air[sec] += 1
+                                            if sec < 64usize {
+                                                r.chunks[cu].non_air_mask = r.chunks[cu].non_air_mask | (1u64 << u64(sec))
+                                            }
                                         } else if not last_state_air and last_target_air {
-                                            r.chunks[cu].non_air[sec] -= 1
+                                            let rem = r.chunks[cu].non_air[sec] - 1
+                                            r.chunks[cu].non_air[sec] = rem
+                                            if rem == 0 and sec < 64usize {
+                                                r.chunks[cu].non_air_mask = r.chunks[cu].non_air_mask & ~(1u64 << u64(sec))
+                                            }
                                         }
                                     } else {
                                         r.set_section(f, x, y, z, last_target_state)
-                                        cur_len = r.chunks[cu].filled.states.len()
-                                        cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
-                                        cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
                                     }
                                     placed += 1
                                 }
-                                z += 1
-                                continue
+                            }
+                        } else {
+                            for t in targets {
+                                if test_rule(f, t.rule, state, y, mut rand) {
+                                    if try check_ore_air(f, r, mut rand, discard, x, y, z, true) {
+                                        r.set_section(f, x, y, z, t.state)
+                                        placed += 1
+                                    }
+                                    break
+                                }
                             }
                         }
-                        for t in targets {
-                            if try can_place_ore(f, r, mut rand, t.rule, state, discard, x, y, z, true) {
-                                r.set_section(f, x, y, z, t.state)
-                                cur_len = r.chunks[cu].filled.states.len()
-                                cur_ptr = r.chunks[cu].filled.states.as_mut_ptr()
-                                cur_fast_w = no_journal and not r.chunks[cu].imposter and y_off + 256 <= cur_len
-                                placed += 1
-                                break
-                            }
-                        }
-                        z += 1
-                    }
-                    if cur_dirty {
-                        tested_ptr.add(cur_widx).write(cur_word)
+                        y += 1
                     }
                 }
             }
+            grid_z += 1
         }
+        grid_x += 1
     }
-    r.ore_tested = some(tested)
     r.ore_data = some(data)
-    r.ore_y_sq = some(y_squares)
-    r.ore_z_sq = some(z_squares)
+    r.ore_min_y = some(col_min)
+    r.ore_max_y = some(col_max)
     return placed > 0
 }
 
@@ -3056,8 +2633,10 @@ fn place_scattered_ore<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targ
         let z = oz + dz
         let state = try r.state(f, x, y, z)
         for t in targets {
-            if try can_place_ore(f, r, mut rand, t.rule, state, discard, x, y, z, false) {
-                _ = r.set_block(f, x, y, z, t.state, 2)
+            if test_rule(f, t.rule, state, y, mut rand) {
+                if try check_ore_air(f, r, mut rand, discard, x, y, z, false) {
+                    _ = r.set_block(f, x, y, z, t.state, 2)
+                }
                 break
             }
         }
@@ -3477,7 +3056,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                     if yy < 4 and not f.is_solid(here) and here != fluid {
                         return false
                     }
-                    if not try test(g.env, r, can_place, ox + xx, oy + yy, oz + zz) {
+                    if not try test_region(g.env, r, can_place, ox + xx, oy + yy, oz + zz) {
                         return false
                     }
                 }
@@ -3491,7 +3070,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                     let px = ox + xx
                     let py = oy + yy
                     let pz = oz + zz
-                    if try test(g.env, r, air_or_fluid, px, py, pz) {
+                    if try test_region(g.env, r, air_or_fluid, px, py, pz) {
                         let air = yy >= 4
                         _ = r.set_block(f, px, py, pz, if air { f.ids.cave_air_state } else { fluid }, 2)
                         if air {
@@ -3512,7 +3091,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                         let px = ox + xx
                         let py = oy + yy
                         let pz = oz + zz
-                        if f.is_solid(try r.state(f, px, py, pz)) and try test(g.env, r, barrier_ok, px, py, pz) {
+                        if f.is_solid(try r.state(f, px, py, pz)) and try test_region(g.env, r, barrier_ok, px, py, pz) {
                             _ = r.set_block(f, px, py, pz, barrier, 2)
                             try mark_above(f, mut r, px, py, pz)
                         }
@@ -3527,7 +3106,7 @@ fn place_lake<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fluid_p: usiz
                 let px = ox + xx
                 let py = oy + 4
                 let pz = oz + zz
-                if try should_freeze(g, r, try r.biome(px, py, pz), px, py, pz) and try test(g.env, r, air_or_fluid, px, py, pz) {
+                if try should_freeze(g, r, try r.biome(px, py, pz), px, py, pz) and try test_region(g.env, r, air_or_fluid, px, py, pz) {
                     _ = r.set_block(f, px, py, pz, f.default_state(f.ids.ice), 2)
                 }
             }
@@ -3566,7 +3145,7 @@ fn disk_column<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, provider: us
     var above = false
     var y = top
     while y > bottom {
-        if try test(g.env, r, target, x, y, z) {
+        if try test_region(g.env, r, target, x, y, z) {
             if let s = try optional_state(g.env, g.catalog.providers, r, mut rand, provider, x, y, z) {
                 _ = r.set_block(f, x, y, z, s, 2)
                 if not above {
@@ -3840,9 +3419,30 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
     let Env { facts: f, .. } = g.env
     let inwards = surface_direction(p.ceiling)
     let outwards = opposite(inwards)
+    let in_dy = step_y(inwards)
+    let out_dy = step_y(outwards)
+    let min_y = r.min_y
+    let height = r.height
+    let air = f.ids.air_state
+    let void_air = f.ids.void_air_state
+    let reach1 = r.chunk_reach == 1
+    let row_nz = usize.wrap((2 * zr + 1).max(0))
+    let can_z_batch = row_nz <= 32usize and g.catalog.providers.is_noise_provider(p.ground)
+    var cand_zi: [usize; 32] = [0usize; 32]
+    var cand_pz: [i32; 32] = [0; 32]
+    var cand_by: [i32; 32] = [0; 32]
+    var cand_d: [i32; 32] = [0; 32]
+    var cand_bel: [u32; 32] = [0u32; 32]
+    var cand_st: [u32; 32] = [0u32; 32]
+    var cand_has: [u8; 32] = [0u8; 32]
+    var z_mask: [u8; 32] = [0u8; 32]
+    var z_out: [u32; 32] = [0u32; 32]
     var surface = JavaHashSet<Pos>()
     for dx in -xr..xr + 1 {
         let x_edge = dx == -xr or dx == xr
+        let px = x + dx
+        let c_dx = u32.wrap((px >> 4) - r.cx + 1)
+        var n_cand: usize = 0
         for dz in -zr..zr + 1 {
             let z_edge = dz == -zr or dz == zr
             let corner = x_edge and z_edge
@@ -3853,25 +3453,192 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
             if edge_not_corner and not (p.extra_edge != 0.0f32 and not (rand.next_float() > p.extra_edge)) {
                 continue
             }
-            let px = x + dx
             var py = y
             let pz = z + dz
-            var offset = 0
-            while f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
-                py += step_y(inwards)
-                offset += 1
+            let c_dz = u32.wrap((pz >> 4) - r.cz + 1)
+            var cur_st = air
+            var below_st = air
+            if reach1 and c_dx < 3u32 and c_dz < 3u32 {
+                let c = usize(c_dz * 3u32 + c_dx)
+                let xz_off = usize.wrap(((pz & 15) << 4) | (px & 15))
+                let mask = r.chunks[c].non_air_mask
+                let slen = r.chunks[c].filled.states.len()
+                unsafe {
+                    let ptr = r.chunks[c].filled.states.as_ptr()
+                    let fbp = f.table.entries_ptr()
+                    var offset = 0
+                    while offset < p.vertical {
+                        let ry = py - min_y
+                        if u32.wrap(ry) >= u32.wrap(height) {
+                            cur_st = void_air
+                        } else {
+                            let sec = usize.wrap(ry >> 4)
+                            let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                            if empty {
+                                cur_st = air
+                                let rem = p.vertical - offset
+                                let skip = if in_dy == -1 {
+                                    (py - (min_y + (i32.wrap(sec) << 4)) + 1).min(rem)
+                                } else {
+                                    (min_y + (i32.wrap(sec) << 4) + 16 - py).min(rem)
+                                }
+                                py += in_dy * skip
+                                offset += skip
+                                continue
+                            }
+                            let idx = usize.wrap(ry << 8) | xz_off
+                            cur_st = if idx < slen { u32(ptr.add(idx).read()) } else { air }
+                        }
+                        if (fbp.add(usize(cur_st)).read() & AIR) == 0u32 {
+                            break
+                        }
+                        py += in_dy
+                        offset += 1
+                    }
+                    offset = 0
+                    while offset < p.vertical {
+                        let ry = py - min_y
+                        if u32.wrap(ry) >= u32.wrap(height) {
+                            cur_st = void_air
+                        } else {
+                            let sec = usize.wrap(ry >> 4)
+                            let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                            if empty {
+                                cur_st = air
+                            } else {
+                                let idx = usize.wrap(ry << 8) | xz_off
+                                cur_st = if idx < slen { u32(ptr.add(idx).read()) } else { air }
+                            }
+                        }
+                        if (fbp.add(usize(cur_st)).read() & AIR) != 0u32 {
+                            break
+                        }
+                        py += out_dy
+                        offset += 1
+                    }
+                    let ry_top = py - min_y
+                    if u32.wrap(ry_top) >= u32.wrap(height) {
+                        cur_st = void_air
+                    } else {
+                        let sec = usize.wrap(ry_top >> 4)
+                        let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                        cur_st = if empty { air } else {
+                            let idx = usize.wrap(ry_top << 8) | xz_off
+                            if idx < slen { u32(ptr.add(idx).read()) } else { air }
+                        }
+                    }
+                    let by = py + in_dy
+                    let ry_b = by - min_y
+                    if u32.wrap(ry_b) >= u32.wrap(height) {
+                        below_st = void_air
+                    } else {
+                        let sec = usize.wrap(ry_b >> 4)
+                        let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
+                        below_st = if empty { air } else {
+                            let idx = usize.wrap(ry_b << 8) | xz_off
+                            if idx < slen { u32(ptr.add(idx).read()) } else { air }
+                        }
+                    }
+                }
+            } else {
+                var offset = 0
+                while f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
+                    py += in_dy
+                    offset += 1
+                }
+                offset = 0
+                while not f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
+                    py += out_dy
+                    offset += 1
+                }
+                let by = py + in_dy
+                below_st = try r.state(f, px, by, pz)
+                cur_st = try r.state(f, px, py, pz)
             }
-            offset = 0
-            while not f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
-                py += step_y(outwards)
-                offset += 1
-            }
-            let by = py + step_y(inwards)
-            let below = try r.state(f, px, by, pz)
-            if f.is_air(try r.state(f, px, py, pz)) and f.sturdy(below, outwards, FULL) {
+            let by = py + in_dy
+            if f.is_air(cur_st) and f.sturdy(below_st, outwards, FULL) {
                 let base = try p.depth.sample(mut rand)
                 let extra = if p.extra_bottom > 0.0f32 and rand.next_float() < p.extra_bottom { 1 } else { 0 }
-                if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, base + extra, inwards) {
+                let d_col = base + extra
+                if can_z_batch {
+                    cand_zi[n_cand] = usize.wrap(dz + zr)
+                    cand_pz[n_cand] = pz
+                    cand_by[n_cand] = by
+                    cand_d[n_cand] = d_col
+                    cand_bel[n_cand] = below_st
+                    cand_has[n_cand] = 0u8
+                    n_cand += 1
+                } else if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, d_col, inwards) {
+                    surface.insert(Pos { x: px, y: by, z: pz })
+                }
+            }
+        }
+        if can_z_batch and n_cand > 0 {
+            // Batch-evaluate depth==1 columns that share the same surface height `by` along Z.
+            var handled: [u8; 32] = [0u8; 32]
+            for ci in 0..n_cand {
+                if handled[ci] != 0u8 or cand_d[ci] != 1 {
+                    continue
+                }
+                let b0 = cand_bel[ci]
+                let bb0 = f.block(b0)
+                let (pure0, any0, all0) = g.catalog.providers.pure_ground_match(f, p.ground, bb0)
+                if pure0 and (all0 or (not any0 and not f.in_set(b0, p.replaceable))) {
+                    handled[ci] = 1u8
+                    continue
+                }
+                let y_ref = cand_by[ci]
+                var cnt: usize = 0
+                for k in 0..row_nz {
+                    z_mask[k] = 0u8
+                }
+                for cj in ci..n_cand {
+                    if handled[cj] == 0u8 and cand_d[cj] == 1 and cand_by[cj] == y_ref {
+                        let bj = cand_bel[cj]
+                        let bbj = f.block(bj)
+                        let (pj, aj, allj) = g.catalog.providers.pure_ground_match(f, p.ground, bbj)
+                        if pj and (allj or (not aj and not f.in_set(bj, p.replaceable))) {
+                            handled[cj] = 1u8
+                        } else {
+                            z_mask[cand_zi[cj]] = 1u8
+                            cnt += 1
+                        }
+                    }
+                }
+                if cnt >= 2usize {
+                    if g.catalog.providers.row_z_noise(p.ground, px, y_ref, z - zr, z_mask, row_nz, mut z_out) {
+                        for cj in ci..n_cand {
+                            let zi = cand_zi[cj]
+                            if handled[cj] == 0u8 and cand_d[cj] == 1 and cand_by[cj] == y_ref and z_mask[zi] != 0u8 {
+                                cand_st[cj] = z_out[zi]
+                                cand_has[cj] = 1u8
+                                handled[cj] = 1u8
+                            }
+                        }
+                    }
+                }
+                handled[ci] = 1u8
+            }
+            for ci in 0..n_cand {
+                let pz = cand_pz[ci]
+                let by = cand_by[ci]
+                let d_col = cand_d[ci]
+                if cand_has[ci] != 0u8 {
+                    let below = cand_bel[ci]
+                    let below_block = f.block(below)
+                    let s = cand_st[ci]
+                    var placed = true
+                    if not f.is(s, below_block) {
+                        if not f.in_set(below, p.replaceable) {
+                            placed = false
+                        } else {
+                            _ = r.set_block(f, px, by, pz, s, 2)
+                        }
+                    }
+                    if placed {
+                        surface.insert(Pos { x: px, y: by, z: pz })
+                    }
+                } else if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, d_col, inwards) {
                     surface.insert(Pos { x: px, y: by, z: pz })
                 }
             }
@@ -3884,16 +3651,82 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
 // a block it may not replace; a block already the ground's block is left and tried again.
 fn patch_place_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x: i32, y: i32, z: i32, depth: i32, inwards: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
+    let dy = step_y(inwards)
+    var col_states: [u32; 32] = [0u32; 32]
+    var have_col = false
+    var max_need: usize = 0
+    if depth >= 2 and depth <= 32 {
+        // Pre-scan the column to determine the exact prefix of blocks that could actually need
+        // noise evaluation, avoiding wasted work on 0-1 block early-exit columns.
+        var scan_y = y
+        let du = usize.wrap(depth)
+        for si in 0..du {
+            let b = try r.state(f, x, scan_y, z)
+            let bb = f.block(b)
+            let (pure_s, any_s, all_s) = g.catalog.providers.pure_ground_match(f, p.ground, bb)
+            if not pure_s {
+                max_need = 0
+                break
+            }
+            if all_s {
+                if si == 0 {
+                    return true
+                }
+                break
+            }
+            if not any_s and not f.in_set(b, p.replaceable) {
+                if si == 0 {
+                    return false
+                }
+                break
+            }
+            max_need += 1
+            if not f.in_set(b, p.replaceable) {
+                break
+            }
+            scan_y += dy
+        }
+        if max_need >= 2usize {
+            have_col = g.catalog.providers.ground_col_noise(p.ground, x, y, dy, z, max_need, mut col_states)
+        }
+    }
     var py = y
+    var col_i: usize = 0
     for i in 0..depth {
-        let s = try get_state(g.env, g.catalog.providers, r, mut rand, p.ground, x, py, z)
         let below = try r.state(f, x, py, z)
-        if not f.is(s, f.block(below)) {
+        let below_block = f.block(below)
+        if have_col and col_i < max_need {
+            let s = col_states[col_i]
+            if not f.is(s, below_block) {
+                if not f.in_set(below, p.replaceable) {
+                    return i != 0
+                }
+                _ = r.set_block(f, x, py, z, s, 2)
+                py += dy
+                col_i += 1
+            } else {
+                return true
+            }
+            continue
+        }
+        let (pure_p, any_match, all_match) = g.catalog.providers.pure_ground_match(f, p.ground, below_block)
+        if pure_p {
+            if all_match {
+                return true
+            }
+            if not any_match and not f.in_set(below, p.replaceable) {
+                return i != 0
+            }
+        }
+        let s = try get_state(g.env, g.catalog.providers, r, mut rand, p.ground, x, py, z)
+        if not f.is(s, below_block) {
             if not f.in_set(below, p.replaceable) {
                 return i != 0
             }
             _ = try set_live_block(g.env, mut r, mut rand, x, py, z, s, 2)
-            py += step_y(inwards)
+            py += dy
+        } else if pure_p {
+            return true
         }
     }
     return true
@@ -3928,7 +3761,7 @@ fn place_block_column<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, heigh
     var ny = y + step_y(d)
     var nz = z + step_z(d)
     for i in 0..total {
-        if not try test(g.env, r, allowed, nx, ny, nz) {
+        if not try test_region(g.env, r, allowed, nx, ny, nz) {
             // `truncate`.
             var remove = total - i
             let count = i32.wrap(layer_heights.len())
@@ -4158,7 +3991,7 @@ fn place_block_blob<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, state: 
     var ox = x
     var oy = y
     var oz = z
-    while oy > r.min_y + 3 and not try test(g.env, r, can_place_on, ox, oy - 1, oz) {
+    while oy > r.min_y + 3 and not try test_region(g.env, r, can_place_on, ox, oy - 1, oz) {
         oy -= 1
     }
     if oy <= r.min_y + 3 {
@@ -4209,7 +4042,7 @@ fn place_huge_mushroom<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, red:
     if y < r.min_y + 1 or y + height + 1 > r.min_y + r.height - 1 {
         return false
     }
-    if not try test(g.env, r, can_place_on, x, y - 1, z) {
+    if not try test_region(g.env, r, can_place_on, x, y - 1, z) {
         return false
     }
     let leaves = f.tag_or_empty("minecraft:leaves")
@@ -4455,7 +4288,7 @@ fn roots_dirt_and_tree<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, s: R
         if try r.get_height(f, WORLD_SURFACE, x, z) < wy {
             return false
         }
-        if try test(g.env, r, s.allowed, x, wy, z) and try roots_space(f, r, s, x, wy, z) {
+        if try test_region(g.env, r, s.allowed, x, wy, z) and try roots_space(f, r, s, x, wy, z) {
             let below = try r.state(f, x, wy - 1, z)
             if f.is_lava(below) or not f.is_solid(below) {
                 return false
@@ -4507,7 +4340,7 @@ fn roots_space(f: Facts, r: Region, s: Roots, x: i32, y: i32, z: i32) -> bool ! 
 fn place_pillar<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, block: usize, can_replace: Pred, direction: i32, chance: f32, cap: usize?, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
     var py = y
-    while try test(g.env, r, can_replace, x, py, z) and rand.next_float() < chance and not r.outside(py) {
+    while try test_region(g.env, r, can_replace, x, py, z) and rand.next_float() < chance and not r.outside(py) {
         let st = try get_state(g.env, g.catalog.providers, r, mut rand, block, x, py, z)
         _ = r.set_block(f, x, py, z, st, 2)
         py += step_y(direction)
@@ -4570,7 +4403,7 @@ fn place_patchy_square<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, bloc
             if try next_below(mut rand, bound) < bound - probability {
                 var by = y
                 var drop = max
-                while try test(g.env, r, through, x + dx, by - 1, z + dz) {
+                while try test_region(g.env, r, through, x + dx, by - 1, z + dz) {
                     by -= 1
                     drop -= 1
                     if drop <= 0 {

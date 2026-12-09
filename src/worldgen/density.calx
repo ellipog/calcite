@@ -17,7 +17,8 @@ import server.log.{Entry}
 import worldgen.interval.{Interval, Thrown}
 import worldgen.noise.{Noise, fbm, fbm_range}
 import worldgen.normal.{NormalNoise, Normalization, read_parameters}
-import worldgen.sampler.{Axis, ConstOp, Curve, Metric, Program, RoundOp, Sampler, Tiling, UnaryOp, round_to_integer, unary}
+import worldgen.providers.{Anchor, GenContext, read_anchor}
+import worldgen.sampler.{Axis, ConstOp, Curve, Metric, Program, RoundOp, Sampler, Tiling, UnaryOp, UpscaleMode, round_to_integer, unary, upscale_modify_range}
 
 /// A function a chunk generator binds to its own: blending's alpha and offset, and the
 /// beardifier. They read the chunk's blender and beardifier as a sampler's context has them, and
@@ -45,6 +46,12 @@ pub enum BinaryOp {
     Max
 }
 
+/// `GradientFunction.Coordinate`: an integer coordinate, or a `VerticalAnchor` (Y axis only).
+pub enum GradCoord {
+    Absolute(i32)
+    YAnchor(Anchor)
+}
+
 /// One density function. Fields that are functions are indices of nodes; `noise` indexes the
 /// noise holders, `Ref` the references, `Spline` the splines and `Prepared` the prepared caches.
 pub enum Df {
@@ -55,7 +62,7 @@ pub enum Df {
     Noise { noise: usize, xz: f64, ys: f64, sx: usize, sy: usize, sz: usize }
     EndIslands
     Distance { x: i32, y: i32, z: i32, metric: Metric }
-    Gradient { axis: Axis, tiling: Tiling, from: i32, to: i32, from_value: f32, to_value: f32 }
+    Gradient { axis: Axis, tiling: Tiling, from: GradCoord, to: GradCoord, from_value: f32, to_value: f32 }
     Shift { kind: ShiftKind, noise: usize }
     Unary { op: UnaryOp, input: usize }
     Round { op: RoundOp, input: usize, multiple: usize }
@@ -69,7 +76,8 @@ pub enum Df {
     Select { input: usize, thresholds: usize, functions: usize }
     Cache(usize)
     Blend(usize)
-    Interpolated { input: usize, xz: i32, ys: i32 }
+    Upscale { input: usize, xm: UpscaleMode, cx: i32, ym: UpscaleMode, cy: i32, zm: UpscaleMode, cz: i32 }
+    DomainWarp { input: usize, ox: usize, oy: usize, oz: usize }
     Slice { axis: Axis, at: i32, input: usize }
     FindTop { density: usize, upper: usize, lower: i32, cell: i32 }
     /// `BlendedNoise`, the `old_blended_noise` type.
@@ -132,6 +140,8 @@ pub struct Functions {
     legacy: bool
     seed: i64
     random: AnyPositional
+    /// `VerticalAnchor.Context` used to resolve Y anchors in `GradientFunction`.
+    anchors: GenContext = GenContext { min_y: -64, depth: 384, sea: 63 }
     /// The samplers compiled so far.
     pub program: Program
 }
@@ -141,6 +151,17 @@ impl Functions {
     pub fn new(legacy: bool, seed: i64) -> Functions {
         var r = AnyRandom.of(legacy, seed)
         return Functions { legacy: legacy, seed: seed, random: r.fork_positional(), program: Program.new() }
+    }
+
+    /// Functions with an explicit `VerticalAnchor.Context`.
+    pub fn with_anchors(legacy: bool, seed: i64, anchors: GenContext) -> Functions {
+        var r = AnyRandom.of(legacy, seed)
+        return Functions { legacy: legacy, seed: seed, random: r.fork_positional(), anchors: anchors, program: Program.new() }
+    }
+
+    /// Sets the `VerticalAnchor.Context` before compiling samplers.
+    pub fn set_anchors(mut self, anchors: GenContext) {
+        self.anchors = anchors
     }
 
     /// `RandomState.getOrCreateRandomFactory`: the positional factory named `name`, as the
@@ -231,12 +252,24 @@ impl Functions {
             if last_index(members, "tiling") != none {
                 tiling = try tiling_named(try string_of(members, "tiling"))
             }
-            let from = try int_of(members, "from_coordinate")
-            let to = try int_of(members, "to_coordinate")
+            let from = try grad_coord_of(members, "from_coordinate")
+            let to = try grad_coord_of(members, "to_coordinate")
             let from_value = try noise_value(members, "from_value")
             let to_value = try noise_value(members, "to_value")
-            if from == to {
+            if grad_coord_eq(from, to) {
                 fail "from_coordinate cannot be equal to to_coordinate"
+            }
+            let is_y = match axis {
+                Axis.Y => true,
+                _ => false,
+            }
+            if not is_y and (not grad_coord_is_abs(from) or not grad_coord_is_abs(to)) {
+                let ax_name = match axis {
+                    Axis.X => "x",
+                    Axis.Y => "y",
+                    Axis.Z => "z",
+                }
+                fail "Cannot use vertical anchor for {ax_name} axis"
             }
             return self.node(Df.Gradient { axis: axis, tiling: tiling, from: from, to: to, from_value: from_value, to_value: to_value })
         }
@@ -312,11 +345,23 @@ impl Functions {
             let input = try self.field_function(zip, members, "input")
             return self.node(Df.Blend(input))
         }
-        if kind == "interpolated" {
+        if kind == "upscale" {
             let input = try self.field_function(zip, members, "input")
-            let xz = try positive_of(members, "cell_size_xz")
-            let ys = try positive_of(members, "cell_size_y")
-            return self.node(Df.Interpolated { input: input, xz: xz, ys: ys })
+            let (xm, cx) = try upscale_axis_of(members, "x")
+            let (ym, cy) = try upscale_axis_of(members, "y")
+            let (zm, cz) = try upscale_axis_of(members, "z")
+            return self.node(Df.Upscale { input: input, xm: xm, cx: cx, ym: ym, cy: cy, zm: zm, cz: cz })
+        }
+        if kind == "domain_warp" {
+            let input = try self.field_function(zip, members, "input")
+            let ox = try self.optional(zip, members, "offset_x", 0.0f32)
+            let oy = try self.optional(zip, members, "offset_y", 0.0f32)
+            let oz = try self.optional(zip, members, "offset_z", 0.0f32)
+            let z0 = self.zero()
+            if ox == z0 and oy == z0 and oz == z0 {
+                fail "At least one of offset_x, offset_y, or offset_z must be specified"
+            }
+            return self.node(Df.DomainWarp { input: input, ox: ox, oy: oy, oz: oz })
         }
         if kind == "slice" {
             let axis = try axis_named(try string_of(members, "axis"))
@@ -497,7 +542,7 @@ impl Functions {
             Noise { noise, xz, ys, sx, sy, sz } => [4, u64(noise), double_key(xz), double_key(ys), u64(sx), u64(sy), u64(sz)],
             EndIslands => [5],
             Distance { x, y, z, metric } => [6, int_key(x), int_key(y), int_key(z), metric_code(metric)],
-            Gradient { axis, tiling, from, to, from_value, to_value } => [7, axis_code(axis), tiling_code(tiling), int_key(from), int_key(to), float_key(from_value), float_key(to_value)],
+            Gradient { axis, tiling, from, to, from_value, to_value } => [7, axis_code(axis), tiling_code(tiling), grad_coord_tag(from), int_key(grad_coord_val(from)), grad_coord_tag(to), int_key(grad_coord_val(to)), float_key(from_value), float_key(to_value)],
             Shift { kind, noise } => [8, shift_code(kind), u64(noise)],
             Unary { op, input } => [9, unary_code(op), u64(input)],
             Round { op, input, multiple } => [10, round_code(op), u64(input), u64(multiple)],
@@ -510,7 +555,8 @@ impl Functions {
             Select { input, thresholds, functions } => self.select_key(input, thresholds, functions),
             Cache(input) => [18, u64(input)],
             Blend(input) => [19, u64(input)],
-            Interpolated { input, xz, ys } => [20, u64(input), int_key(xz), int_key(ys)],
+            Upscale { input, xm, cx, ym, cy, zm, cz } => [20, u64(input), upscale_mode_code(xm), int_key(cx), upscale_mode_code(ym), int_key(cy), upscale_mode_code(zm), int_key(cz)],
+            DomainWarp { input, ox, oy, oz } => [25, u64(input), u64(ox), u64(oy), u64(oz)],
             Slice { axis, at, input } => [21, axis_code(axis), int_key(at), u64(input)],
             FindTop { density, upper, lower, cell } => [22, u64(density), u64(upper), int_key(lower), int_key(cell)],
             Blended { xz_scale, y_scale, xz_factor, y_factor, smear } => [23, double_key(xz_scale), double_key(y_scale), double_key(xz_factor), double_key(y_factor), double_key(smear)],
@@ -663,7 +709,13 @@ impl Functions {
             },
             Cache(input) => return try self.range(input),
             Blend(input) => return try self.range(input),
-            Interpolated { input, .. } => return try self.range(input),
+            Upscale { input, xm, cx, ym, cy, zm, cz } => {
+                var r = try self.range(input)
+                r = try upscale_modify_range(r, cz, zm)
+                r = try upscale_modify_range(r, cx, xm)
+                return try upscale_modify_range(r, cy, ym)
+            },
+            DomainWarp { input, .. } => return try self.range(input),
             Slice { input, .. } => return try self.range(input),
             FindTop { upper, lower, .. } => {
                 let u = try self.range(upper)
@@ -810,7 +862,8 @@ impl Functions {
             },
             Cache(input) => self.axes(input),
             Blend(input) => self.axes(input),
-            Interpolated { input, .. } => self.axes(input),
+            Upscale { input, .. } => self.axes(input),
+            DomainWarp { input, ox, oy, oz } => self.axes(input) | self.axes(ox) | self.axes(oy) | self.axes(oz),
             Slice { axis, input, .. } => self.axes(input) & ~axis_bit(axis),
             FindTop { density, upper, .. } => (self.axes(density) | self.axes(upper)) & -3,
             Blended { .. } => 7,
@@ -1021,9 +1074,16 @@ impl Functions {
                 let a = try self.rewrite(input, rule)
                 return self.node(Df.Blend(a))
             },
-            Interpolated { input, xz, ys } => {
+            Upscale { input, xm, cx, ym, cy, zm, cz } => {
                 let a = try self.rewrite(input, rule)
-                return self.node(Df.Interpolated { input: a, xz: xz, ys: ys })
+                return self.node(Df.Upscale { input: a, xm: xm, cx: cx, ym: ym, cy: cy, zm: zm, cz: cz })
+            },
+            DomainWarp { input, ox, oy, oz } => {
+                let a = try self.rewrite(input, rule)
+                let bx = try self.rewrite(ox, rule)
+                let by = try self.rewrite(oy, rule)
+                let bz = try self.rewrite(oz, rule)
+                return self.node(Df.DomainWarp { input: a, ox: bx, oy: by, oz: bz })
             },
             Slice { axis, at, input } => {
                 let a = try self.rewrite(input, rule)
@@ -1141,7 +1201,7 @@ impl Functions {
                     Tiling.Repeat => "REPEAT",
                     Tiling.Mirrored => "MIRRORED_REPEAT",
                 }
-                "GradientFunction[axis={axis_text(axis)}, tiling={t}, fromCoordinate={from}, toCoordinate={to}, fromValue={from_value}, toValue={to_value}]"
+                "GradientFunction[axis={axis_text(axis)}, tiling={t}, fromCoordinate={grad_coord_text(from)}, toCoordinate={grad_coord_text(to)}, fromValue={from_value}, toValue={to_value}]"
             },
             Shift { kind, noise } => {
                 let name = match kind {
@@ -1205,7 +1265,8 @@ impl Functions {
             },
             Cache(input) => "CacheFunction[input={self.java_text(input)}]",
             Blend(input) => "BlendDensityFunction[input={self.java_text(input)}]",
-            Interpolated { input, xz, ys } => "InterpolatedFunction[input={self.java_text(input)}, cellSizeXz={xz}, cellSizeY={ys}]",
+            Upscale { input, xm, cx, ym, cy, zm, cz } => "UpscaleFunction[input={self.java_text(input)}, x=Axis[mode={upscale_mode_text(xm)}, cellSize={cx}], y=Axis[mode={upscale_mode_text(ym)}, cellSize={cy}], z=Axis[mode={upscale_mode_text(zm)}, cellSize={cz}]]",
+            DomainWarp { input, ox, oy, oz } => "DomainWarpFunction[input={self.java_text(input)}, offsetX={self.java_text(ox)}, offsetY={self.java_text(oy)}, offsetZ={self.java_text(oz)}]",
             Slice { axis, at, input } => "SliceFunction[axis={axis_text(axis)}, coordinate={at}, input={self.java_text(input)}]",
             FindTop { density, upper, lower, cell } => "FindTopSurfaceFunction[density={self.java_text(density)}, upperBound={self.java_text(upper)}, lowerBound={lower}, cellHeight={cell}]",
             Blended { xz_scale, y_scale, xz_factor, y_factor, smear } => "BlendedNoise[xzScale={xz_scale}, yScale={y_scale}, xzFactor={xz_factor}, yFactor={y_factor}, smearScaleMultiplier={smear}]",
@@ -1287,10 +1348,15 @@ impl Functions {
             },
             Distance { x, y, z, metric } => return self.program.add(Sampler.Distance { px: x, py: y, pz: z, metric: metric }),
             Gradient { axis, tiling, from, to, from_value, to_value } => {
-                let span = to - from
+                let from_c = resolve_grad_coord(self.anchors, from)
+                var to_c = resolve_grad_coord(self.anchors, to)
+                if from_c == to_c {
+                    to_c = from_c + 1
+                }
+                let span = to_c - from_c
                 let factor = (to_value - from_value) / f32.nearest(span)
                 return self.program.add(Sampler.Gradient {
-                    axis: axis, tiling: tiling, from: from, low: from.min(to), high: from.max(to), span: span,
+                    axis: axis, tiling: tiling, from: from_c, low: from_c.min(to_c), high: from_c.max(to_c), span: span,
                     from_value: from_value, factor: factor,
                 })
             },
@@ -1375,11 +1441,44 @@ impl Functions {
                 let s = try self.compile(input)
                 return self.program.add(Sampler.BlendDensity { input: s })
             },
-            Interpolated { input, xz, ys } => {
+            Upscale { input, xm, cx, ym, cy, zm, cz } => {
                 let s = try self.compile(input)
-                return self.program.add(Sampler.Interpolated {
-                    input: s, xz: xz, ys: ys, xz_inv: 1.0f32 / f32.nearest(xz), y_inv: 1.0f32 / f32.nearest(ys),
-                })
+                let all_nearest = match (xm, ym, zm) {
+                    (UpscaleMode.Nearest, UpscaleMode.Nearest, UpscaleMode.Nearest) => true,
+                    _ => false,
+                }
+                if all_nearest {
+                    return self.program.add(Sampler.UpscaleNearest { input: s, cx: cx, cy: cy, cz: cz })
+                }
+                let all_linear = match (xm, ym, zm) {
+                    (UpscaleMode.Linear, UpscaleMode.Linear, UpscaleMode.Linear) => true,
+                    _ => false,
+                }
+                if all_linear and cx == cz {
+                    return self.program.add(Sampler.Interpolated {
+                        input: s, xz: cx, ys: cy, xz_inv: 1.0f32 / f32.nearest(cx), y_inv: 1.0f32 / f32.nearest(cy),
+                    })
+                }
+                return self.program.add(Sampler.Upscale { input: s, xm: xm, ym: ym, zm: zm, cx: cx, cy: cy, cz: cz })
+            },
+            DomainWarp { input, ox, oy, oz } => {
+                let s = try self.compile(input)
+                if let vx = self.constant_of(ox) {
+                    if let vy = self.constant_of(oy) {
+                        if let vz = self.constant_of(oz) {
+                            return self.program.add(Sampler.DomainWarpConst {
+                                input: s, dx: i32.saturate(vx), dy: i32.saturate(vy), dz: i32.saturate(vz),
+                            })
+                        }
+                    }
+                }
+                let sx = try self.compile(ox)
+                let sz = try self.compile(oz)
+                if (self.axes(input) & 2) == 0 {
+                    return self.program.add(Sampler.DomainWarpFlatXz { input: s, ox: sx, oz: sz })
+                }
+                let sy = try self.compile(oy)
+                return self.program.add(Sampler.DomainWarp { input: s, ox: sx, oy: sy, oz: sz })
             },
             Slice { axis, at, input } => return try self.compile_slice(axis, at, input),
             FindTop { density, upper, lower, cell } => {
@@ -2040,5 +2139,116 @@ fn axis_text(a: Axis) -> String {
         Axis.X => "x",
         Axis.Y => "y",
         Axis.Z => "z",
+    })
+}
+
+fn grad_coord_of(members: List<Member>, key: str) -> GradCoord ! String {
+    let i = last_index(members, key) else fail "No key {key} in MapLike"
+    let v = members[i].value.copy()
+    if let n = as_i32(v) {
+        return GradCoord.Absolute(n)
+    }
+    let a = try read_anchor(v)
+    return GradCoord.YAnchor(a)
+}
+
+fn grad_coord_tag(c: GradCoord) -> u64 {
+    return match c {
+        GradCoord.Absolute(_) => 0,
+        GradCoord.YAnchor(Anchor.Absolute(_)) => 1,
+        GradCoord.YAnchor(Anchor.AboveBottom(_)) => 2,
+        GradCoord.YAnchor(Anchor.BelowTop(_)) => 3,
+        GradCoord.YAnchor(Anchor.Sea(_)) => 4,
+    }
+}
+
+fn grad_coord_val(c: GradCoord) -> i32 {
+    return match c {
+        GradCoord.Absolute(v) => v,
+        GradCoord.YAnchor(Anchor.Absolute(v)) => v,
+        GradCoord.YAnchor(Anchor.AboveBottom(v)) => v,
+        GradCoord.YAnchor(Anchor.BelowTop(v)) => v,
+        GradCoord.YAnchor(Anchor.Sea(v)) => v,
+    }
+}
+
+fn grad_coord_eq(a: GradCoord, b: GradCoord) -> bool {
+    return grad_coord_tag(a) == grad_coord_tag(b) and grad_coord_val(a) == grad_coord_val(b)
+}
+
+fn grad_coord_is_abs(c: GradCoord) -> bool {
+    return match c {
+        GradCoord.Absolute(_) => true,
+        _ => false,
+    }
+}
+
+fn resolve_grad_coord(ctx: GenContext, c: GradCoord) -> i32 {
+    return match c {
+        GradCoord.Absolute(v) => v,
+        GradCoord.YAnchor(a) => ctx.resolve(a),
+    }
+}
+
+fn grad_coord_text(c: GradCoord) -> String {
+    return match c {
+        GradCoord.Absolute(v) => "Absolute[coordinate={v}]",
+        GradCoord.YAnchor(Anchor.Absolute(v)) => "YAnchor[anchor={v} absolute]",
+        GradCoord.YAnchor(Anchor.AboveBottom(v)) => "YAnchor[anchor={v} above_bottom]",
+        GradCoord.YAnchor(Anchor.BelowTop(v)) => "YAnchor[anchor={v} below_top]",
+        GradCoord.YAnchor(Anchor.Sea(v)) => "YAnchor[anchor={v} relative_to_sea_level]",
+    }
+}
+
+fn upscale_mode_named(name: String) -> UpscaleMode ! String {
+    if name == "nearest_neighbor" {
+        return UpscaleMode.Nearest
+    }
+    if name == "interpolate_linear" {
+        return UpscaleMode.Linear
+    }
+    if name == "interpolate_cosine" {
+        return UpscaleMode.Cosine
+    }
+    if name == "interpolate_cubic" {
+        return UpscaleMode.Cubic
+    }
+    if name == "b_spline_cubic" {
+        return UpscaleMode.BSpline
+    }
+    fail "Unknown upscale mode: {name}"
+}
+
+fn upscale_axis_of(members: List<Member>, key: str) -> (UpscaleMode, i32) ! String {
+    let i = last_index(members, key) else fail "No key {key} in MapLike"
+    let ax = match members[i].value {
+        Json.Object(m) => m.copy(),
+        _ => fail "`{key}` must be an object",
+    }
+    let mode = try upscale_mode_named(try string_of(ax, "mode"))
+    let sz = try int_of(ax, "cell_size")
+    if sz < 1 or sz > 64 {
+        fail "Value {sz} outside of range [1:64]"
+    }
+    return (mode, sz)
+}
+
+fn upscale_mode_code(m: UpscaleMode) -> u64 {
+    return match m {
+        Nearest => 0,
+        Linear => 1,
+        Cosine => 2,
+        Cubic => 3,
+        BSpline => 4,
+    }
+}
+
+fn upscale_mode_text(m: UpscaleMode) -> String {
+    return String(match m {
+        Nearest => "NEAREST_NEIGHBOR",
+        Linear => "INTERPOLATE_LINEAR",
+        Cosine => "INTERPOLATE_COSINE",
+        Cubic => "INTERPOLATE_CUBIC",
+        BSpline => "B_SPLINE_CUBIC",
     })
 }

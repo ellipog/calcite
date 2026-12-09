@@ -6,9 +6,10 @@
 /// throws, sampling fails with the same exception and message.
 module worldgen.sampler
 
+import math.mth.{table_cos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.blending.{Blender}
-import worldgen.interval.{Thrown, java_log, java_pow, signum}
+import worldgen.interval.{Interval, Thrown, java_log, java_pow, signum}
 import worldgen.noise.{Noise, Volume}
 
 /// An axis, as `Direction.Axis`.
@@ -65,6 +66,95 @@ pub enum ConstOp {
     Div
     Min
     Max
+}
+
+/// `UpscaleFunction.Mode`.
+pub enum UpscaleMode {
+    Nearest
+    Linear
+    Cosine
+    Cubic
+    BSpline
+}
+
+pub fn upscale_samples_before(m: UpscaleMode) -> i32 {
+    return match m {
+        Nearest => 0,
+        Linear => 0,
+        Cosine => 0,
+        Cubic => 1,
+        BSpline => 1,
+    }
+}
+
+pub fn upscale_samples_after(m: UpscaleMode) -> i32 {
+    return match m {
+        Nearest => 0,
+        Linear => 1,
+        Cosine => 1,
+        Cubic => 2,
+        BSpline => 2,
+    }
+}
+
+pub fn upscale_sample_count(m: UpscaleMode) -> i32 {
+    return upscale_samples_before(m) + 1 + upscale_samples_after(m)
+}
+
+pub fn upscale_exact_on_vertex(m: UpscaleMode) -> bool {
+    return match m {
+        BSpline => false,
+        _ => true,
+    }
+}
+
+pub fn upscale_coeffs(m: UpscaleMode, alpha: f32) -> (i32, [f32; 4]) {
+    match m {
+        Nearest => return (1, [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        Linear => return (2, [1.0f32 - alpha, alpha, 0.0f32, 0.0f32]),
+        Cosine => {
+            // `Ease.inOutSine(alpha) = -(Mth.cos((float) Math.PI * alpha) - 1.0F) / 2.0F`
+            let a = -(table_cos(f64(3.1415927f32 * alpha)) - 1.0f32) / 2.0f32
+            return (2, [1.0f32 - a, a, 0.0f32, 0.0f32])
+        },
+        Cubic => {
+            let a2 = alpha * alpha
+            let a3 = alpha * alpha * alpha
+            return (4, [
+                -0.5f32 * a3 + a2 - 0.5f32 * alpha,
+                1.5f32 * a3 - 2.5f32 * a2 + 1.0f32,
+                -1.5f32 * a3 + 2.0f32 * a2 + 0.5f32 * alpha,
+                0.5f32 * a3 - 0.5f32 * a2,
+            ])
+        },
+        BSpline => {
+            let om = 1.0f32 - alpha
+            let om3 = om * om * om
+            let a2 = alpha * alpha
+            let a3 = alpha * alpha * alpha
+            return (4, [
+                om3 / 6.0f32,
+                (3.0f32 * a3 - 6.0f32 * a2 + 4.0f32) / 6.0f32,
+                (-3.0f32 * a3 + 3.0f32 * a2 + 3.0f32 * alpha + 1.0f32) / 6.0f32,
+                a3 / 6.0f32,
+            ])
+        },
+    }
+}
+
+/// `Upscaler.Coefficients.modifyRange(input, cellSize, mode)`.
+pub fn upscale_modify_range(input: Interval, cell_size: i32, mode: UpscaleMode) -> Interval ! Thrown {
+    var parts = List<Interval>()
+    for i in 0..cell_size {
+        let alpha = f32.nearest(i) / f32.nearest(cell_size)
+        let (cnt, c) = upscale_coeffs(mode, alpha)
+        var sum = try Interval.exact(0.0f32)
+        for k in 0..usize.wrap(cnt) {
+            sum = try sum.add(try (try Interval.exact(c[k])).mul(input))
+        }
+        parts.push(sum)
+    }
+    return try Interval.encapsulating(parts)
 }
 
 /// One of vanilla's samplers. Fields that are samplers are indices into `Program.samplers`.
@@ -133,6 +223,16 @@ pub enum Sampler {
     BlendOffset
     /// `BlendDensityFunction.Sampler`: the input, drawn by the context's blender where it has one.
     BlendDensity { input: usize }
+    /// `UpscaleFunction.NearestNeighborSampler`.
+    UpscaleNearest { input: usize, cx: i32, cy: i32, cz: i32 }
+    /// General `UpscaleFunction.Sampler` (`PolymorphicUpscaler`).
+    Upscale { input: usize, xm: UpscaleMode, ym: UpscaleMode, zm: UpscaleMode, cx: i32, cy: i32, cz: i32 }
+    /// `DomainWarpFunction.ConstOffsetSampler`.
+    DomainWarpConst { input: usize, dx: i32, dy: i32, dz: i32 }
+    /// `DomainWarpFunction.FlatXzSampler`.
+    DomainWarpFlatXz { input: usize, ox: usize, oz: usize }
+    /// `DomainWarpFunction.Sampler`.
+    DomainWarp { input: usize, ox: usize, oy: usize, oz: usize }
 }
 
 /// A cubic spline as a spline sampler holds it, `CubicSpline` with its coordinates compiled.
@@ -796,6 +896,44 @@ impl Program {
                 fl = (self.flags[input] & (FLAG_HAS_CACHE | FLAG_CAN_THROW)) | FLAG_CONTEXT_DEP
                 c = self.cost[input]
             },
+            UpscaleNearest { input, .. } => {
+                self.bump_use(input)
+                lo = self.range_lo[input]
+                hi = self.range_hi[input]
+                fl = self.flags[input] & (FLAG_FINITE | FLAG_NON_NEG | FLAG_HAS_CACHE | FLAG_CAN_THROW | FLAG_CONTEXT_DEP)
+                c = self.cost[input]
+            },
+            Upscale { input, .. } => {
+                self.bump_use(input)
+                fl = self.flags[input] & (FLAG_HAS_CACHE | FLAG_CAN_THROW | FLAG_CONTEXT_DEP)
+                c = self.cost[input]
+            },
+            DomainWarpConst { input, .. } => {
+                self.bump_use(input)
+                lo = self.range_lo[input]
+                hi = self.range_hi[input]
+                fl = self.flags[input] & (FLAG_FINITE | FLAG_NON_NEG | FLAG_HAS_CACHE | FLAG_Y_ONLY | FLAG_XZ_ONLY | FLAG_CAN_THROW | FLAG_CONTEXT_DEP)
+                c = self.cost[input]
+            },
+            DomainWarpFlatXz { input, ox, oz } => {
+                self.bump_use(input)
+                self.bump_use(ox)
+                self.bump_use(oz)
+                lo = self.range_lo[input]
+                hi = self.range_hi[input]
+                fl = (self.flags[input] & (FLAG_FINITE | FLAG_NON_NEG)) | ((self.flags[input] | self.flags[ox] | self.flags[oz]) & (FLAG_HAS_CACHE | FLAG_CAN_THROW | FLAG_CONTEXT_DEP))
+                c = sat_add_u32(self.cost[input], sat_add_u32(self.cost[ox], self.cost[oz]))
+            },
+            DomainWarp { input, ox, oy, oz } => {
+                self.bump_use(input)
+                self.bump_use(ox)
+                self.bump_use(oy)
+                self.bump_use(oz)
+                lo = self.range_lo[input]
+                hi = self.range_hi[input]
+                fl = (self.flags[input] & (FLAG_FINITE | FLAG_NON_NEG)) | ((self.flags[input] | self.flags[ox] | self.flags[oy] | self.flags[oz]) & (FLAG_HAS_CACHE | FLAG_CAN_THROW | FLAG_CONTEXT_DEP))
+                c = sat_add_u32(self.cost[input], sat_add_u32(self.cost[ox], sat_add_u32(self.cost[oy], self.cost[oz])))
+            },
         }
         self.range_lo.push(lo)
         self.range_hi.push(hi)
@@ -1424,6 +1562,9 @@ pub fn volume(sx: i32, sy: i32, sz: i32, mx: i32, my: i32, mz: i32, tx: i32, ty:
     if not (tx > 0 and ty > 0 and tz > 0) {
         fail illegal_argument("Step must be positive, was: {tx}; {ty}; {tz}")
     }
+    if i64(sx) * i64(sy) * i64(sz) > 2147483647 {
+        fail illegal_argument("Volume too large, was: {sx}x{sy}x{sz}")
+    }
     return Volume { size_x: sx, size_y: sy, size_z: sz, min_x: mx, min_y: my, min_z: mz, step_x: tx, step_y: ty, step_z: tz }
 }
 
@@ -1435,17 +1576,24 @@ pub fn zeros(size: i32) -> List<f32> ! Thrown {
     return [0.0f32; usize.wrap(size)]
 }
 
-fn at(i: i32) -> usize {
-    return usize.wrap(i)
-}
-
 /// `Arrays.fill(values, from, from + count, value)`.
 fn set_range(out: mut List<f32>, from: i32, count: i32, value: f32) {
-    var i = from
-    let end = from + count
-    while i < end {
-        out[at(i)] = value
-        i += 1
+    let start = usize.wrap(from)
+    let n = usize.wrap(count)
+    if n == 0 or start + n > out.len() {
+        var i = from
+        let end = from + count
+        while i < end {
+            out[usize.wrap(i)] = value
+            i += 1
+        }
+        return
+    }
+    unsafe {
+        let op = out.as_mut_ptr().add(start)
+        for i in 0..n {
+            op.add(i).write(value)
+        }
     }
 }
 
@@ -1495,109 +1643,27 @@ fn same_length(a: usize, b: usize) {
     }
 }
 
-/// `unary` of each value, the function picked once.
-fn unary_all(op: UnaryOp, out: mut List<f32>) {
-    let n = out.len()
-    match op {
-        Abs => {
-            for i in 0..n {
-                out[i] = out[i].abs()
-            }
-        },
-        Square => {
-            for i in 0..n {
-                let x = out[i]
-                out[i] = x * x
-            }
-        },
-        Cube => {
-            for i in 0..n {
-                let x = out[i]
-                out[i] = x * x * x
-            }
-        },
-        Negate => {
-            for i in 0..n {
-                out[i] = -out[i]
-            }
-        },
-        HalfNegative => {
-            for i in 0..n {
-                let x = out[i]
-                out[i] = if x > 0.0f32 { x } else { x * 0.5f32 }
-            }
-        },
-        QuarterNegative => {
-            for i in 0..n {
-                let x = out[i]
-                out[i] = if x > 0.0f32 { x } else { x * 0.25f32 }
-            }
-        },
-        Squeeze => {
-            for i in 0..n {
-                let c = clamp(out[i], -1.0f32, 1.0f32)
-                out[i] = c / 2.0f32 - c * c * c / 24.0f32
-            }
-        },
-        _ => {
-            for i in 0..n {
-                out[i] = unary(op, out[i])
-            }
-        },
-    }
-}
-
 fn add_all(out: mut List<f32>, r: List<f32>) {
     same_length(out.len(), r.len())
     let n = out.len().min(r.len())
-    for i in 0..n {
-        out[i] = out[i] + r[i]
-    }
-}
-
-fn sub_all(out: mut List<f32>, r: List<f32>) {
-    same_length(out.len(), r.len())
-    let n = out.len().min(r.len())
-    for i in 0..n {
-        out[i] = out[i] + -r[i]
-    }
-}
-
-fn mul_all(out: mut List<f32>, r: List<f32>) {
-    same_length(out.len(), r.len())
-    let n = out.len().min(r.len())
-    for i in 0..n {
-        out[i] = out[i] * r[i]
+    unsafe {
+        let op = out.as_mut_ptr()
+        let rp = r.as_ptr()
+        for i in 0..n {
+            op.add(i).write(op.add(i).read() + rp.add(i).read())
+        }
     }
 }
 
 fn div_all(out: mut List<f32>, r: List<f32>) {
     same_length(out.len(), r.len())
     let n = out.len().min(r.len())
-    for i in 0..n {
-        out[i] = out[i] / r[i]
-    }
-}
-
-/// `r` where it's less than `out`, as `MinSampler` keeps the right where `right < left`.
-fn min_all(out: mut List<f32>, r: List<f32>) {
-    same_length(out.len(), r.len())
-    let n = out.len().min(r.len())
-    for i in 0..n {
-        let a = out[i]
-        let b = r[i]
-        out[i] = if b < a { b } else { a }
-    }
-}
-
-/// `r` where it's more than `out`.
-fn max_all(out: mut List<f32>, r: List<f32>) {
-    same_length(out.len(), r.len())
-    let n = out.len().min(r.len())
-    for i in 0..n {
-        let a = out[i]
-        let b = r[i]
-        out[i] = if b > a { b } else { a }
+    unsafe {
+        let op = out.as_mut_ptr()
+        let rp = r.as_ptr()
+        for i in 0..n {
+            op.add(i).write(op.add(i).read() / rp.add(i).read())
+        }
     }
 }
 
@@ -1690,9 +1756,11 @@ fn island_value(noise: Noise, x: i32, z: i32) -> f32 {
 /// needed (`BufferSplineInput`).
 struct SplineInput {
     point: bool
+    use_pt_arr: bool = false
     x: i32
     y: i32
     z: i32
+    pt_vals: [f32; 16] = [f32.NAN; 16]
     values: List<f32>
     filled: List<bool>
     buffers: List<List<f32>>
@@ -1704,26 +1772,24 @@ struct SplineInput {
     wide: bool = false
 }
 
-fn coordinate(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usize, k: usize) -> f32 ! Thrown {
+fn coordinate_slow(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usize, k: usize) -> f32 ! Thrown {
     if input.point {
-        let cached = input.values[k]
-        if not cached.is_nan() {
-            return cached
-        }
         let v = try sample(p, mut ctx, sampler, input.x, input.y, input.z)
-        input.values[k] = v
+        if input.use_pt_arr {
+            input.pt_vals[k] = v
+        } else {
+            input.values[k] = v
+        }
         return v
     }
-    if not input.filled[k] {
-        let sz = input.volume.size()
-        if sz < 0 {
-            fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
-        }
-        var buffer = ctx.take_f32(usize.wrap(sz))
-        try fill(p, mut ctx, sampler, mut buffer, input.volume)
-        input.buffers[k] = buffer
-        input.filled[k] = true
+    let sz = input.volume.size()
+    if sz < 0 {
+        fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
     }
+    var buffer = ctx.take_f32(usize.wrap(sz))
+    try fill(p, mut ctx, sampler, mut buffer, input.volume)
+    input.buffers[k] = buffer
+    input.filled[k] = true
     if k < 64 {
         input.reads = input.reads | (1u64 << u64(k))
     } else {
@@ -1732,83 +1798,82 @@ fn coordinate(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usi
     return input.buffers[k][input.index]
 }
 
-// Whether each coordinate of `reads` is the same, to the bit, at the volume's points `a` and `b`.
-fn same_reads(input: SplineInput, reads: u64, a: usize, b: usize) -> bool {
-    var left = reads
-    var k: usize = 0
-    while left != 0 {
-        if (left & 1) != 0 and input.buffers[k][a].to_bits() != input.buffers[k][b].to_bits() {
-            return false
-        }
-        left = left >> 1
-        k += 1
-    }
-    return true
-}
-
-/// `Mth.binarySearch(0, n, i -> x < locations[i])`: the first location above `x`.
-fn search(locations: List<f32>, x: f32) -> i32 {
-    var from: i32 = 0
-    var len = i32.wrap(locations.len())
-    while len > 0 {
-        let half = len / 2
-        let mid = from + half
-        if x < locations[at(mid)] {
-            len = half
-        } else {
-            from = mid + 1
-            len -= half + 1
-        }
-    }
-    return from
-}
-
-fn extend(x: f32, location: f32, value: f32, derivative: f32) -> f32 {
-    return if derivative == 0.0f32 { value } else { value + derivative * (x - location) }
-}
-
-/// `CubicSpline.Multipoint.sample`.
+/// `CubicSpline.Multipoint.sample`: fully inlined coordinate fast path, binary search,
+/// endpoint extension, and Hermite interpolation to avoid cross-shard calls.
 fn curve(p: Program, ctx: mut Context, input: mut SplineInput, c: usize) -> f32 ! Thrown {
     match p.curves[c] {
         Constant(v) => return v,
         Points { coordinate: k, sampler, locations, derivatives, values, constants } => {
-            let x = try coordinate(p, mut ctx, mut input, sampler, k)
-            return try points(p, mut ctx, mut input, x, p.floats[locations], p.floats[derivatives], p.lists[values], p.floats[constants])
+            var x = 0.0f32
+            if input.point {
+                let cached = if input.use_pt_arr { input.pt_vals[k] } else { input.values[k] }
+                if not cached.is_nan() {
+                    x = cached
+                } else {
+                    x = try coordinate_slow(p, mut ctx, mut input, sampler, k)
+                }
+            } else if input.filled[k] {
+                if k < 64 {
+                    input.reads = input.reads | (1u64 << u64(k))
+                } else {
+                    input.wide = true
+                }
+                x = input.buffers[k][input.index]
+            } else {
+                x = try coordinate_slow(p, mut ctx, mut input, sampler, k)
+            }
+            let nlocs = p.floats[locations].len()
+            var from: i32 = 0
+            var len = i32.wrap(nlocs)
+            unsafe {
+                let lp = p.floats[locations].as_ptr()
+                while len > 0 {
+                    let half = len >> 1
+                    let mid = from + half
+                    if x < lp.add(usize.wrap(mid)).read() {
+                        len = half
+                    } else {
+                        from = mid + 1
+                        len -= half + 1
+                    }
+                }
+                let start = from - 1
+                let last = nlocs - 1
+                let cp = p.floats[constants].as_ptr()
+                let dp = p.floats[derivatives].as_ptr()
+                let vp = p.lists[values].as_ptr()
+                if start < 0 {
+                    let c0 = cp.read()
+                    let y = if not c0.is_nan() { c0 } else { try curve(p, mut ctx, mut input, vp.read()) }
+                    let d0 = dp.read()
+                    return if d0 == 0.0f32 { y } else { y + d0 * (x - lp.read()) }
+                }
+                let s = usize.wrap(start)
+                if s == last {
+                    let cl = cp.add(last).read()
+                    let y = if not cl.is_nan() { cl } else { try curve(p, mut ctx, mut input, vp.add(last).read()) }
+                    let dl = dp.add(last).read()
+                    return if dl == 0.0f32 { y } else { y + dl * (x - lp.add(last).read()) }
+                }
+                let x1 = lp.add(s).read()
+                let x2 = lp.add(s + 1).read()
+                let dx = x2 - x1
+                let t = (x - x1) / dx
+                let d1 = dp.add(s).read()
+                let d2 = dp.add(s + 1).read()
+                let c1 = cp.add(s).read()
+                let y1 = if not c1.is_nan() { c1 } else { try curve(p, mut ctx, mut input, vp.add(s).read()) }
+                let c2 = cp.add(s + 1).read()
+                let y2 = if not c2.is_nan() { c2 } else { try curve(p, mut ctx, mut input, vp.add(s + 1).read()) }
+                let dy = y2 - y1
+                let a = d1 * dx - dy
+                let b = -d2 * dx + dy
+                let l1 = y1 + t * dy
+                let l2 = a + t * (b - a)
+                return l1 + t * (1.0f32 - t) * l2
+            }
         },
     }
-}
-
-/// The curve's value `i`: its constant where it's one, as most are, else its curve's value.
-fn value_at(p: Program, ctx: mut Context, input: mut SplineInput, vs: List<usize>, cs: List<f32>, i: usize) -> f32 ! Thrown {
-    let c = cs[i]
-    if not c.is_nan() {
-        return c
-    }
-    return try curve(p, mut ctx, mut input, vs[i])
-}
-
-fn points(p: Program, ctx: mut Context, input: mut SplineInput, x: f32, locs: List<f32>, ds: List<f32>, vs: List<usize>, cs: List<f32>) -> f32 ! Thrown {
-    let start = search(locs, x) - 1
-    let last = locs.len() - 1
-    if start < 0 {
-        let y = try value_at(p, mut ctx, mut input, vs, cs, 0)
-        return extend(x, locs[0], y, ds[0])
-    }
-    let s = at(start)
-    if s == last {
-        let y = try value_at(p, mut ctx, mut input, vs, cs, last)
-        return extend(x, locs[last], y, ds[last])
-    }
-    let x1 = locs[s]
-    let x2 = locs[s + 1]
-    let t = (x - x1) / (x2 - x1)
-    let d1 = ds[s]
-    let d2 = ds[s + 1]
-    let y1 = try value_at(p, mut ctx, mut input, vs, cs, s)
-    let y2 = try value_at(p, mut ctx, mut input, vs, cs, s + 1)
-    let a = d1 * (x2 - x1) - (y2 - y1)
-    let b = -d2 * (x2 - x1) + (y2 - y1)
-    return lerp(t, y1, y2) + t * (1.0f32 - t) * lerp(t, a, b)
 }
 
 /// The first of `functions` whose threshold is above `x`, or the last if none is.
@@ -1873,6 +1938,29 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                 return b.density(bx, by, bz, v)
             }
             return v
+        },
+        UpscaleNearest { input, cx, cy, cz } => {
+            let cell_x = bx.floor_div(cx)
+            let cell_y = by.floor_div(cy)
+            let cell_z = bz.floor_div(cz)
+            return try sample(p, mut ctx, input, cell_x * cx, cell_y * cy, cell_z * cz)
+        },
+        Upscale { input, xm, ym, zm, cx, cy, cz } => {
+            return try upscale_sample_value(p, mut ctx, input, xm, ym, zm, cx, cy, cz, bx, by, bz)
+        },
+        DomainWarpConst { input, dx, dy, dz } => {
+            return try sample(p, mut ctx, input, bx + dx, by + dy, bz + dz)
+        },
+        DomainWarpFlatXz { input, ox, oz } => {
+            let dx = i32.saturate(try sample(p, mut ctx, ox, bx, by, bz))
+            let dz = i32.saturate(try sample(p, mut ctx, oz, bx, by, bz))
+            return try sample(p, mut ctx, input, bx + dx, 0, bz + dz)
+        },
+        DomainWarp { input, ox, oy, oz } => {
+            let dx = i32.saturate(try sample(p, mut ctx, ox, bx, by, bz))
+            let dy = i32.saturate(try sample(p, mut ctx, oy, bx, by, bz))
+            let dz = i32.saturate(try sample(p, mut ctx, oz, bx, by, bz))
+            return try sample(p, mut ctx, input, bx + dx, by + dy, bz + dz)
         },
         Noise { noise, xz, ys } => return p.noises[noise].get(f64(bx) * xz, f64(by) * ys, f64(bz) * xz),
         ShiftedXz { sx, sz, noise, xz, ys } => {
@@ -2048,12 +2136,14 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
             return try sample(p, mut ctx, select(v, p.floats[thresholds], p.lists[functions]), bx, by, bz)
         },
         Spline { curve: c, count } => {
+            let use_arr = count <= 16usize
             var input = SplineInput {
                 point: true,
+                use_pt_arr: use_arr,
                 x: bx,
                 y: by,
                 z: bz,
-                values: [f32.NAN; count],
+                values: if use_arr { List<f32>() } else { [f32.NAN; count] },
                 filled: [],
                 buffers: [],
                 volume: Volume { size_x: 0, size_y: 0, size_z: 0, min_x: 0, min_y: 0, min_z: 0 },
@@ -2074,7 +2164,7 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
             if ctx.cells[id].filled {
                 let i = ctx.cells[id].volume.index_of_block(bx, by, bz)
                 if i != -1 {
-                    return ctx.cells[id].buffer[at(i)]
+                    return ctx.cells[id].buffer[usize.wrap(i)]
                 }
             }
             // Inside the whole vanilla's cell holds, where this one holds a part or none: the
@@ -2088,7 +2178,7 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                     ctx.cells[id].buffer = buf
                     ctx.cells[id].filled = true
                     ctx.cells[id].whole = none
-                    return ctx.cells[id].buffer[at(i)]
+                    return ctx.cells[id].buffer[usize.wrap(i)]
                 }
             }
             let v = try sample(p, mut ctx, input, bx, by, bz)
@@ -2104,16 +2194,24 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                 return try sample(p, mut ctx, input, bx, by, bz)
             }
             let v = try volume(2, 2, 2, bx - xi, by - yi, bz - zi, xz, ys, xz)
-            var buf = try zeros(v.size())
+            var buf = ctx.take_f32(8usize)
             try fill(p, mut ctx, input, mut buf, v)
-            let a1 = f32.nearest(xi) / f32.nearest(xz)
-            let a2 = f32.nearest(yi) / f32.nearest(ys)
-            let a3 = f32.nearest(zi) / f32.nearest(xz)
-            let x00 = lerp(a1, buf[at(v.index(0, 0, 0))], buf[at(v.index(1, 0, 0))])
-            let x10 = lerp(a1, buf[at(v.index(0, 1, 0))], buf[at(v.index(1, 1, 0))])
-            let x01 = lerp(a1, buf[at(v.index(0, 0, 1))], buf[at(v.index(1, 0, 1))])
-            let x11 = lerp(a1, buf[at(v.index(0, 1, 1))], buf[at(v.index(1, 1, 1))])
-            return lerp(a3, lerp(a2, x00, x10), lerp(a2, x01, x11))
+            let ax = f32.nearest(xi) / f32.nearest(xz)
+            let ay = f32.nearest(yi) / f32.nearest(ys)
+            let az = f32.nearest(zi) / f32.nearest(xz)
+            let cx0 = 1.0f32 - ax
+            let cy0 = 1.0f32 - ay
+            let cz0 = 1.0f32 - az
+            // v is 2x2x2: index(x, y, z) = (z * 2 + x) * 2 + y
+            // PolymorphicUpscaler.upscaleValue order: X first, then Z, then Y.
+            let x00 = cx0 * buf[0] + ax * buf[2]
+            let x10 = cx0 * buf[1] + ax * buf[3]
+            let x01 = cx0 * buf[4] + ax * buf[6]
+            let x11 = cx0 * buf[5] + ax * buf[7]
+            ctx.put_f32(buf)
+            let z0 = cz0 * x00 + az * x01
+            let z1 = cz0 * x10 + az * x11
+            return cy0 * z0 + ay * z1
         },
         SliceX { input, at: c } => return try sample(p, mut ctx, input, c, by, bz),
         SliceY { input, at: c } => return try sample(p, mut ctx, input, bx, c, bz),
@@ -2223,7 +2321,7 @@ fn fill_from_cached_cell(p: Program, ctx: mut Context, id: usize, input: usize, 
         var i: usize = 0
         for z in 0..v.size_z {
             for x in 0..v.size_x {
-                var j = at(cv.index(x + ox, oy, z + oz))
+                var j = usize.wrap(cv.index(x + ox, oy, z + oz))
                 for _ in 0..v.size_y {
                     out[i] = ctx.cells[id].buffer[j]
                     i += 1
@@ -2254,7 +2352,7 @@ fn fill_from_cached_cell(p: Program, ctx: mut Context, id: usize, input: usize, 
                 if not has_mask or mask[idx] != 0u8 {
                     let ci = cv.index_of_block(bx, v.block_y(y), bz)
                     if ci != -1 {
-                        out[idx] = ctx.cells[id].buffer[at(ci)]
+                        out[idx] = ctx.cells[id].buffer[usize.wrap(ci)]
                         rem[idx] = 0u8
                     } else {
                         rem[idx] = 1u8
@@ -2517,16 +2615,24 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
 fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volume) ! Thrown {
     match p.samplers[s] {
         Constant(c) => {
-            for i in 0..out.len() {
-                out[i] = c
+            let n = out.len()
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    op.add(i).write(c)
+                }
             }
         },
         Beard => {
             if let b = ctx.beard {
                 b.fill(mut out, v)
             } else {
-                for i in 0..out.len() {
-                    out[i] = 0.0f32
+                let n = out.len()
+                unsafe {
+                    let op = out.as_mut_ptr()
+                    for i in 0..n {
+                        op.add(i).write(0.0f32)
+                    }
                 }
             }
         },
@@ -2573,9 +2679,29 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 }
             }
         },
+        UpscaleNearest { input, cx, cy, cz } => {
+            try upscale_nearest_fill(p, mut ctx, input, cx, cy, cz, mut out, v)
+        },
+        Upscale { input, xm, ym, zm, cx, cy, cz } => {
+            try upscale_fill(p, mut ctx, input, xm, ym, zm, cx, cy, cz, mut out, v)
+        },
+        DomainWarpConst { input, dx, dy, dz } => {
+            let shifted = try volume(v.size_x, v.size_y, v.size_z, v.min_x + dx, v.min_y + dy, v.min_z + dz, v.step_x, v.step_y, v.step_z)
+            try fill(p, mut ctx, input, mut out, shifted)
+        },
+        DomainWarpFlatXz { input, ox, oz } => {
+            try domain_warp_flat_xz_fill(p, mut ctx, input, ox, oz, mut out, v)
+        },
+        DomainWarp { input, ox, oy, oz } => {
+            try domain_warp_fill(p, mut ctx, input, ox, oy, oz, mut out, v)
+        },
         Noise { noise, xz, ys } => {
-            for i in 0..out.len() {
-                out[i] = 0.0f32
+            let n = out.len()
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    op.add(i).write(0.0f32)
+                }
             }
             if ctx.point_scale {
                 p.noises[noise].add_where_point_scale(mut out, v, xz, ys, 1.0f32, List<u8>())
@@ -2726,7 +2852,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             p.noises[noise].add_to_volume(mut buf, tv, 0.25, 0.25, 4.0f32)
             for z in 0..v.size_z {
                 for x in 0..v.size_x {
-                    let value = buf[at(tv.index(z, x, 0))]
+                    let value = buf[usize.wrap(tv.index(z, x, 0))]
                     set_range(mut out, v.index(x, 0, z), v.size_y, value)
                 }
             }
@@ -2770,7 +2896,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                         let g = try gradient(tiling, v.block_y(y), from, low, high, span, from_value, factor)
                         for z in 0..v.size_z {
                             for x in 0..v.size_x {
-                                out[at(v.index(x, y, z))] = g
+                                out[usize.wrap(v.index(x, y, z))] = g
                             }
                         }
                     }
@@ -2785,7 +2911,58 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
         },
         Unary { op, input } => {
             try fill(p, mut ctx, input, mut out, v)
-            unary_all(op, mut out)
+            let n = out.len()
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                match op {
+                    Abs => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(op_ptr.add(i).read().abs())
+                        }
+                    },
+                    Square => {
+                        for i in 0..n {
+                            let x = op_ptr.add(i).read()
+                            op_ptr.add(i).write(x * x)
+                        }
+                    },
+                    Cube => {
+                        for i in 0..n {
+                            let x = op_ptr.add(i).read()
+                            op_ptr.add(i).write(x * x * x)
+                        }
+                    },
+                    Negate => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(-op_ptr.add(i).read())
+                        }
+                    },
+                    HalfNegative => {
+                        for i in 0..n {
+                            let x = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if x > 0.0f32 { x } else { x * 0.5f32 })
+                        }
+                    },
+                    QuarterNegative => {
+                        for i in 0..n {
+                            let x = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if x > 0.0f32 { x } else { x * 0.25f32 })
+                        }
+                    },
+                    Squeeze => {
+                        for i in 0..n {
+                            let x = op_ptr.add(i).read()
+                            let c = if x < -1.0f32 { -1.0f32 } else { x.min(1.0f32) }
+                            op_ptr.add(i).write(c / 2.0f32 - c * c * c / 24.0f32)
+                        }
+                    },
+                    _ => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(unary(op, op_ptr.add(i).read()))
+                        }
+                    },
+                }
+            }
         },
         Add { left, right } => {
             if is_beard(p, right) {
@@ -2822,13 +2999,33 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             }
             try fill(p, mut ctx, left, mut out, v)
             let r = try sampled(p, mut ctx, right, v)
-            add_all(mut out, r)
+            let n = out.len()
+            if n != r.len() {
+                same_length(n, r.len())
+            }
+            unsafe {
+                let op = out.as_mut_ptr()
+                let rp = r.as_ptr()
+                for i in 0..n {
+                    op.add(i).write(op.add(i).read() + rp.add(i).read())
+                }
+            }
             ctx.put_f32(r)
         },
         Sub { left, right } => {
             try fill(p, mut ctx, left, mut out, v)
             let r = try sampled(p, mut ctx, right, v)
-            sub_all(mut out, r)
+            let n = out.len()
+            if n != r.len() {
+                same_length(n, r.len())
+            }
+            unsafe {
+                let op = out.as_mut_ptr()
+                let rp = r.as_ptr()
+                for i in 0..n {
+                    op.add(i).write(op.add(i).read() + -rp.add(i).read())
+                }
+            }
             ctx.put_f32(r)
         },
         Mul { left, right } => {
@@ -2839,34 +3036,58 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 let n = out.len()
                 var any_nz = false
                 var all_nz = true
-                for i in 0..n {
-                    if out[i] == 0.0f32 {
-                        all_nz = false
-                    } else {
-                        any_nz = true
+                unsafe {
+                    let op = out.as_ptr()
+                    for i in 0..n {
+                        if op.add(i).read() == 0.0f32 {
+                            all_nz = false
+                        } else {
+                            any_nz = true
+                        }
                     }
                 }
                 if not any_nz {
                     skipped_whole(p, mut ctx, right, v)
                     if ctx.point_scale or not ctx.exact_zero_sign {
-                        for i in 0..n {
-                            out[i] = 0.0f32
+                        unsafe {
+                            let op = out.as_mut_ptr()
+                            for i in 0..n {
+                                op.add(i).write(0.0f32)
+                            }
                         }
                     }
                     return
                 }
                 if not all_nz and (ctx.point_scale or (rf & FLAG_HAS_CACHE) == 0) {
                     var mask = ctx.take_u8(n)
-                    for i in 0..n {
-                        mask[i] = if out[i] != 0.0f32 { 1u8 } else { 0u8 }
+                    unsafe {
+                        let op = out.as_ptr()
+                        let mp = mask.as_mut_ptr()
+                        for i in 0..n {
+                            mp.add(i).write(if op.add(i).read() != 0.0f32 { 1u8 } else { 0u8 })
+                        }
                     }
                     var r = ctx.take_f32(n)
                     try fill_masked(p, mut ctx, right, mut r, v, mask)
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            out[i] = out[i] * r[i]
-                        } else if ctx.point_scale or not ctx.exact_zero_sign {
-                            out[i] = 0.0f32
+                    let clear_zero = ctx.point_scale or not ctx.exact_zero_sign
+                    unsafe {
+                        let op = out.as_mut_ptr()
+                        let mp = mask.as_ptr()
+                        let rp = r.as_ptr()
+                        if clear_zero {
+                            for i in 0..n {
+                                if mp.add(i).read() != 0u8 {
+                                    op.add(i).write(op.add(i).read() * rp.add(i).read())
+                                } else {
+                                    op.add(i).write(0.0f32)
+                                }
+                            }
+                        } else {
+                            for i in 0..n {
+                                if mp.add(i).read() != 0u8 {
+                                    op.add(i).write(op.add(i).read() * rp.add(i).read())
+                                }
+                            }
                         }
                     }
                     ctx.put_f32(r)
@@ -2875,16 +3096,27 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 }
             }
             let r = try sampled(p, mut ctx, right, v)
+            let n = out.len()
+            if n != r.len() {
+                same_length(n, r.len())
+            }
             if ctx.point_scale {
-                for i in 0..out.len() {
-                    if out[i] == 0.0f32 {
-                        out[i] = 0.0f32
-                    } else {
-                        out[i] = out[i] * r[i]
+                unsafe {
+                    let op = out.as_mut_ptr()
+                    let rp = r.as_ptr()
+                    for i in 0..n {
+                        let a = op.add(i).read()
+                        op.add(i).write(if a == 0.0f32 { 0.0f32 } else { a * rp.add(i).read() })
                     }
                 }
             } else {
-                mul_all(mut out, r)
+                unsafe {
+                    let op = out.as_mut_ptr()
+                    let rp = r.as_ptr()
+                    for i in 0..n {
+                        op.add(i).write(op.add(i).read() * rp.add(i).read())
+                    }
+                }
             }
             ctx.put_f32(r)
         },
@@ -2913,11 +3145,14 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 let n = out.len()
                 var any_above = false
                 var all_above = true
-                for i in 0..n {
-                    if out[i] > eff {
-                        any_above = true
-                    } else {
-                        all_above = false
+                unsafe {
+                    let op = out.as_ptr()
+                    for i in 0..n {
+                        if op.add(i).read() > eff {
+                            any_above = true
+                        } else {
+                            all_above = false
+                        }
                     }
                 }
                 if not any_above {
@@ -2927,23 +3162,30 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     if v.size_y >= 16 {
                         let ny = usize.wrap(v.size_y)
                         var wanted = ctx.take_u8(ny)
-                        for y in 0..ny {
-                            wanted[y] = 0u8
-                        }
-                        let cols = n / ny
-                        for c in 0..cols {
-                            let base = c * ny
+                        unsafe {
+                            let wp = wanted.as_mut_ptr()
                             for y in 0..ny {
-                                if out[base + y] > eff {
-                                    wanted[y] = 1u8
+                                wp.add(y).write(0u8)
+                            }
+                            let op = out.as_ptr()
+                            let cols = n / ny
+                            for c in 0..cols {
+                                let base = c * ny
+                                for y in 0..ny {
+                                    if op.add(base + y).read() > eff {
+                                        wp.add(y).write(1u8)
+                                    }
                                 }
                             }
                         }
                         var any_skip = false
-                        for y in 0..ny {
-                            if wanted[y] == 0u8 {
-                                any_skip = true
-                                break
+                        unsafe {
+                            let wp = wanted.as_ptr()
+                            for y in 0..ny {
+                                if wp.add(y).read() == 0u8 {
+                                    any_skip = true
+                                    break
+                                }
                             }
                         }
                         if any_skip {
@@ -2957,14 +3199,26 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     }
                     if (rf & FLAG_HAS_CACHE) == 0 and p.cost[right] > 0u32 {
                         var mask = ctx.take_u8(n)
-                        for i in 0..n {
-                            mask[i] = if out[i] > eff { 1u8 } else { 0u8 }
+                        unsafe {
+                            let op = out.as_ptr()
+                            let mp = mask.as_mut_ptr()
+                            for i in 0..n {
+                                mp.add(i).write(if op.add(i).read() > eff { 1u8 } else { 0u8 })
+                            }
                         }
                         var r = ctx.take_f32(n)
                         try fill_masked(p, mut ctx, right, mut r, v, mask)
-                        for i in 0..n {
-                            if mask[i] != 0u8 and r[i] < out[i] {
-                                out[i] = r[i]
+                        unsafe {
+                            let mp = mask.as_ptr()
+                            let rp = r.as_ptr()
+                            let op = out.as_mut_ptr()
+                            for i in 0..n {
+                                if mp.add(i).read() != 0u8 {
+                                    let rv = rp.add(i).read()
+                                    if rv < op.add(i).read() {
+                                        op.add(i).write(rv)
+                                    }
+                                }
                             }
                         }
                         ctx.put_f32(r)
@@ -2974,7 +3228,19 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 }
             }
             let r = try sampled(p, mut ctx, right, v)
-            min_all(mut out, r)
+            let n = out.len()
+            if n != r.len() {
+                same_length(n, r.len())
+            }
+            unsafe {
+                let op = out.as_mut_ptr()
+                let rp = r.as_ptr()
+                for i in 0..n {
+                    let a = op.add(i).read()
+                    let b = rp.add(i).read()
+                    op.add(i).write(if b < a { b } else { a })
+                }
+            }
             ctx.put_f32(r)
         },
         Max { left, right, bound } => {
@@ -2986,11 +3252,14 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 let n = out.len()
                 var any_below = false
                 var all_below = true
-                for i in 0..n {
-                    if out[i] < eff {
-                        any_below = true
-                    } else {
-                        all_below = false
+                unsafe {
+                    let op = out.as_ptr()
+                    for i in 0..n {
+                        if op.add(i).read() < eff {
+                            any_below = true
+                        } else {
+                            all_below = false
+                        }
                     }
                 }
                 if not any_below {
@@ -3000,23 +3269,30 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     if v.size_y >= 16 {
                         let ny = usize.wrap(v.size_y)
                         var wanted = ctx.take_u8(ny)
-                        for y in 0..ny {
-                            wanted[y] = 0u8
-                        }
-                        let cols = n / ny
-                        for c in 0..cols {
-                            let base = c * ny
+                        unsafe {
+                            let wp = wanted.as_mut_ptr()
                             for y in 0..ny {
-                                if out[base + y] < eff {
-                                    wanted[y] = 1u8
+                                wp.add(y).write(0u8)
+                            }
+                            let op = out.as_ptr()
+                            let cols = n / ny
+                            for c in 0..cols {
+                                let base = c * ny
+                                for y in 0..ny {
+                                    if op.add(base + y).read() < eff {
+                                        wp.add(y).write(1u8)
+                                    }
                                 }
                             }
                         }
                         var any_skip = false
-                        for y in 0..ny {
-                            if wanted[y] == 0u8 {
-                                any_skip = true
-                                break
+                        unsafe {
+                            let wp = wanted.as_ptr()
+                            for y in 0..ny {
+                                if wp.add(y).read() == 0u8 {
+                                    any_skip = true
+                                    break
+                                }
                             }
                         }
                         if any_skip {
@@ -3030,14 +3306,26 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     }
                     if (rf & FLAG_HAS_CACHE) == 0 and p.cost[right] > 0u32 {
                         var mask = ctx.take_u8(n)
-                        for i in 0..n {
-                            mask[i] = if out[i] < eff { 1u8 } else { 0u8 }
+                        unsafe {
+                            let op = out.as_ptr()
+                            let mp = mask.as_mut_ptr()
+                            for i in 0..n {
+                                mp.add(i).write(if op.add(i).read() < eff { 1u8 } else { 0u8 })
+                            }
                         }
                         var r = ctx.take_f32(n)
                         try fill_masked(p, mut ctx, right, mut r, v, mask)
-                        for i in 0..n {
-                            if mask[i] != 0u8 and r[i] > out[i] {
-                                out[i] = r[i]
+                        unsafe {
+                            let mp = mask.as_ptr()
+                            let rp = r.as_ptr()
+                            let op = out.as_mut_ptr()
+                            for i in 0..n {
+                                if mp.add(i).read() != 0u8 {
+                                    let rv = rp.add(i).read()
+                                    if rv > op.add(i).read() {
+                                        op.add(i).write(rv)
+                                    }
+                                }
                             }
                         }
                         ctx.put_f32(r)
@@ -3047,44 +3335,60 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 }
             }
             let r = try sampled(p, mut ctx, right, v)
-            max_all(mut out, r)
+            let n = out.len()
+            if n != r.len() {
+                same_length(n, r.len())
+            }
+            unsafe {
+                let op = out.as_mut_ptr()
+                let rp = r.as_ptr()
+                for i in 0..n {
+                    let a = op.add(i).read()
+                    let b = rp.add(i).read()
+                    op.add(i).write(if b > a { b } else { a })
+                }
+            }
             ctx.put_f32(r)
         },
         Const { op, input, value: c } => {
             try fill(p, mut ctx, input, mut out, v)
-            match op {
-                Add => {
-                    for i in 0..out.len() {
-                        out[i] = out[i] + c
-                    }
-                },
-                Sub => {
-                    for i in 0..out.len() {
-                        out[i] = c - out[i]
-                    }
-                },
-                Mul => {
-                    for i in 0..out.len() {
-                        out[i] = out[i] * c
-                    }
-                },
-                Div => {
-                    for i in 0..out.len() {
-                        out[i] = c / out[i]
-                    }
-                },
-                Min => {
-                    for i in 0..out.len() {
-                        let a = out[i]
-                        out[i] = if c < a { c } else { a }
-                    }
-                },
-                Max => {
-                    for i in 0..out.len() {
-                        let a = out[i]
-                        out[i] = if c > a { c } else { a }
-                    }
-                },
+            let n = out.len()
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                match op {
+                    Add => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(op_ptr.add(i).read() + c)
+                        }
+                    },
+                    Sub => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(c - op_ptr.add(i).read())
+                        }
+                    },
+                    Mul => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(op_ptr.add(i).read() * c)
+                        }
+                    },
+                    Div => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(c / op_ptr.add(i).read())
+                        }
+                    },
+                    Min => {
+                        for i in 0..n {
+                            let a = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if c < a { c } else { a })
+                        }
+                    },
+                    Max => {
+                        for i in 0..n {
+                            let a = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if c > a { c } else { a })
+                        }
+                    },
+                }
             }
         },
         ConstBasePow { base, exponent } => {
@@ -3134,7 +3438,9 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             same_length(out.len(), s2.len())
             for i in 0..out.len().min(f.len()).min(s2.len()) {
                 let a = out[i]
-                out[i] = if a == 0.0f32 { f[i] } else if a == 1.0f32 { s2[i] } else { lerp(a, f[i], s2[i]) }
+                let f0 = f[i]
+                let s0 = s2[i]
+                out[i] = if a == 0.0f32 { f0 } else if a == 1.0f32 { s0 } else { f0 + a * (s0 - f0) }
             }
             ctx.put_f32(f)
             ctx.put_f32(s2)
@@ -3149,7 +3455,8 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             same_length(out.len(), s2.len())
             for i in 0..out.len().min(s2.len()) {
                 let a = out[i]
-                out[i] = if a == 0.0f32 { first } else if a == 1.0f32 { s2[i] } else { lerp(a, first, s2[i]) }
+                let s0 = s2[i]
+                out[i] = if a == 0.0f32 { first } else if a == 1.0f32 { s0 } else { first + a * (s0 - first) }
             }
             ctx.put_f32(s2)
         },
@@ -3163,21 +3470,30 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             same_length(out.len(), f.len())
             for i in 0..out.len().min(f.len()) {
                 let a = out[i]
-                out[i] = if a == 0.0f32 { f[i] } else if a == 1.0f32 { second } else { lerp(a, f[i], second) }
+                let f0 = f[i]
+                out[i] = if a == 0.0f32 { f0 } else if a == 1.0f32 { second } else { f0 + a * (second - f0) }
             }
             ctx.put_f32(f)
         },
         Clamp { input, low, high } => {
             try fill(p, mut ctx, input, mut out, v)
-            for i in 0..out.len() {
-                out[i] = clamp(out[i], low, high)
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..out.len() {
+                    let x = op.add(i).read()
+                    op.add(i).write(if x < low { low } else { x.min(high) })
+                }
             }
         },
         ChoiceConst { input, low, high, inside, outside } => {
             try fill(p, mut ctx, input, mut out, v)
-            for i in 0..out.len() {
-                let x = out[i]
-                out[i] = if x >= low and x < high { inside } else { outside }
+            let n = out.len()
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    let x = op.add(i).read()
+                    op.add(i).write(if x >= low and x < high { inside } else { outside })
+                }
             }
         },
         Choice { input, low, high, inside, outside } => {
@@ -3231,11 +3547,14 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let n = out.len()
             var any_lo = false
             var any_hi = false
-            for i in 0..n {
-                if out[i] < threshold {
-                    any_lo = true
-                } else {
-                    any_hi = true
+            unsafe {
+                let op = out.as_ptr()
+                for i in 0..n {
+                    if op.add(i).read() < threshold {
+                        any_lo = true
+                    } else {
+                        any_hi = true
+                    }
                 }
             }
             if not any_hi {
@@ -3249,18 +3568,31 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 return
             }
             var mask = ctx.take_u8(n)
-            for i in 0..n {
-                mask[i] = if out[i] < threshold { 1u8 } else { 0u8 }
+            unsafe {
+                let op = out.as_ptr()
+                let mp = mask.as_mut_ptr()
+                for i in 0..n {
+                    mp.add(i).write(if op.add(i).read() < threshold { 1u8 } else { 0u8 })
+                }
             }
             var lo = ctx.take_f32(n)
             try fill_masked(p, mut ctx, below, mut lo, v, mask)
-            for i in 0..n {
-                mask[i] = 1u8 - mask[i]
+            unsafe {
+                let mp = mask.as_mut_ptr()
+                for i in 0..n {
+                    mp.add(i).write(1u8 - mp.add(i).read())
+                }
             }
             var hi = ctx.take_f32(n)
             try fill_masked(p, mut ctx, above, mut hi, v, mask)
-            for i in 0..n {
-                out[i] = if mask[i] == 0u8 { lo[i] } else { hi[i] }
+            unsafe {
+                let mp = mask.as_ptr()
+                let lop = lo.as_ptr()
+                let hip = hi.as_ptr()
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    op.add(i).write(if mp.add(i).read() == 0u8 { lop.add(i).read() } else { hip.add(i).read() })
+                }
             }
             ctx.put_f32(lo)
             ctx.put_f32(hi)
@@ -3272,22 +3604,38 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let nf = p.lists[functions].len()
             let nt = p.floats[thresholds].len()
             var chosen = ctx.take_u8(n)
-            var counts: List<usize> = [0; nf]
-            for i in 0..n {
-                let x = out[i]
-                var k = nf - 1
-                for j in 0..nt {
-                    if x < p.floats[thresholds][j] {
-                        k = j
-                        break
+            var counts_s: [usize; 32] = [0; 32]
+            var counts_h = List<usize>()
+            if nf > 32usize {
+                while counts_h.len() < nf {
+                    counts_h.push(0usize)
+                }
+            }
+            unsafe {
+                let op = out.as_ptr()
+                let cp = chosen.as_mut_ptr()
+                let tp = p.floats[thresholds].as_ptr()
+                for i in 0..n {
+                    let x = op.add(i).read()
+                    var k = nf - 1
+                    for j in 0..nt {
+                        if x < tp.add(j).read() {
+                            k = j
+                            break
+                        }
+                    }
+                    cp.add(i).write(u8.wrap(k))
+                    if nf <= 32usize {
+                        counts_s[k] += 1
+                    } else {
+                        counts_h[k] += 1
                     }
                 }
-                chosen[i] = u8.wrap(k)
-                counts[k] += 1
             }
             // Fast path when all points select a single branch.
             for k in 0..nf {
-                if counts[k] == n {
+                let ck = if nf <= 32usize { counts_s[k] } else { counts_h[k] }
+                if ck == n {
                     for j in 0..nf {
                         if j != k {
                             skipped_whole(p, mut ctx, p.lists[functions][j], v)
@@ -3301,18 +3649,28 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             var mask = ctx.take_u8(n)
             var tmp = ctx.take_f32(n)
             for k in 0..nf {
-                if counts[k] == 0 {
+                let ck = if nf <= 32usize { counts_s[k] } else { counts_h[k] }
+                if ck == 0 {
                     skipped_whole(p, mut ctx, p.lists[functions][k], v)
                     continue
                 }
                 let kb = u8.wrap(k)
-                for i in 0..n {
-                    mask[i] = if chosen[i] == kb { 1u8 } else { 0u8 }
+                unsafe {
+                    let cp = chosen.as_ptr()
+                    let mp = mask.as_mut_ptr()
+                    for i in 0..n {
+                        mp.add(i).write(if cp.add(i).read() == kb { 1u8 } else { 0u8 })
+                    }
                 }
                 try fill_masked(p, mut ctx, p.lists[functions][k], mut tmp, v, mask)
-                for i in 0..n {
-                    if chosen[i] == kb {
-                        out[i] = tmp[i]
+                unsafe {
+                    let cp = chosen.as_ptr()
+                    let op = out.as_mut_ptr()
+                    let tp = tmp.as_ptr()
+                    for i in 0..n {
+                        if cp.add(i).read() == kb {
+                            op.add(i).write(tp.add(i).read())
+                        }
                     }
                 }
             }
@@ -3342,27 +3700,80 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             // it reads only what's of the column. `reads` is what each height's last value
             // read, and `below` what the point below's did (D302).
             let ny = usize.wrap(v.size_y)
-            var reads: List<u64> = [0; ny]
+            let use_reads_s = ny <= 384usize
+            var reads_s: [u64; 384] = [0u64; 384]
+            var reads_h = List<u64>()
+            if not use_reads_s {
+                while reads_h.len() < ny {
+                    reads_h.push(0u64)
+                }
+            }
             var below: u64 = 0
-            for i in 0..out.len() {
-                let y = i % ny
+            var y: usize = 0
+            let out_n = out.len()
+            for i in 0..out_n {
                 if not input.wide {
-                    if i >= ny and reads[y] != 0 and same_reads(input, reads[y], i - ny, i) {
-                        out[i] = out[i - ny]
-                        below = reads[y]
-                        continue
+                    let ry_bits = if use_reads_s { reads_s[y] } else { reads_h[y] }
+                    if i >= ny and ry_bits != 0u64 {
+                        var left = ry_bits
+                        var same = true
+                        while left != 0u64 {
+                            let k = usize.wrap(left.trailing_zeros())
+                            if input.buffers[k][i - ny].to_bits() != input.buffers[k][i].to_bits() {
+                                same = false
+                                break
+                            }
+                            left = left & (left - 1u64)
+                        }
+                        if same {
+                            out[i] = out[i - ny]
+                            below = ry_bits
+                            y += 1
+                            if y == ny {
+                                y = 0
+                            }
+                            continue
+                        }
                     }
-                    if y > 0 and below != 0 and same_reads(input, below, i - 1, i) {
-                        out[i] = out[i - 1]
-                        reads[y] = below
-                        continue
+                    if y > 0 and below != 0u64 {
+                        var left = below
+                        var same = true
+                        while left != 0u64 {
+                            let k = usize.wrap(left.trailing_zeros())
+                            if input.buffers[k][i - 1].to_bits() != input.buffers[k][i].to_bits() {
+                                same = false
+                                break
+                            }
+                            left = left & (left - 1u64)
+                        }
+                        if same {
+                            out[i] = out[i - 1]
+                            if use_reads_s {
+                                reads_s[y] = below
+                            } else {
+                                reads_h[y] = below
+                            }
+                            y += 1
+                            if y == ny {
+                                y = 0
+                            }
+                            continue
+                        }
                     }
                 }
                 input.index = i
                 input.reads = 0
                 out[i] = try curve(p, mut ctx, mut input, c)
-                reads[y] = input.reads
+                if use_reads_s {
+                    reads_s[y] = input.reads
+                } else {
+                    reads_h[y] = input.reads
+                }
                 below = input.reads
+                y += 1
+                if y == ny {
+                    y = 0
+                }
             }
             while let b = input.buffers.pop() {
                 if not b.is_empty() {
@@ -3395,7 +3806,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     var i: usize = 0
                     for z in 0..v.size_z {
                         for x in 0..v.size_x {
-                            var j = at(cv.index(x + ox, oy, z + oz))
+                            var j = usize.wrap(cv.index(x + ox, oy, z + oz))
                             for _ in 0..v.size_y {
                                 out[i] = ctx.cells[id].buffer[j]
                                 i += 1
@@ -3438,27 +3849,12 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             copy_run(mut out, 0, ctx.cells[id].buffer, 0, n)
         },
         Interpolated { input, xz, ys, xz_inv, y_inv } => {
-            let steps = (v.step_x == xz or v.size_x == 1) and (v.step_y == ys or v.size_y == 1) and (v.step_z == xz or v.size_z == 1)
-            if steps and v.min_x.floor_mod(xz) == 0 and v.min_y.floor_mod(ys) == 0 and v.min_z.floor_mod(xz) == 0 {
+            if v.fits_on_grid(xz, ys, xz) {
                 try fill(p, mut ctx, input, mut out, v)
-            } else if v.step_x == 1 and v.step_y == 1 and v.step_z == 1 {
+            } else if v.step_x == 1 and v.step_y == 1 and v.step_z == 1 and v.size_x > 1 and v.size_y > 1 and v.size_z > 1 {
                 try interpolate(p, mut ctx, s, input, xz, ys, xz_inv, y_inv, mut out, v)
             } else {
-                let bv = try volume(v.size_x * v.step_x, v.size_y * v.step_y, v.size_z * v.step_z, v.min_x, v.min_y, v.min_z, 1, 1, 1)
-                let bsz = bv.size()
-                if bsz < 0 {
-                    fail Thrown { exception: "NegativeArraySizeException", message: "{bsz}" }
-                }
-                var buf = ctx.take_f32(usize.wrap(bsz))
-                try interpolate(p, mut ctx, s, input, xz, ys, xz_inv, y_inv, mut buf, bv)
-                for z in 0..v.size_z {
-                    for x in 0..v.size_x {
-                        for y in 0..v.size_y {
-                            out[at(v.index(x, y, z))] = buf[at(bv.index(x * v.step_x, y * v.step_y, z * v.step_z))]
-                        }
-                    }
-                }
-                ctx.put_f32(buf)
+                try upscale_fill(p, mut ctx, input, UpscaleMode.Linear, UpscaleMode.Linear, UpscaleMode.Linear, xz, ys, xz, mut out, v)
             }
         },
         SliceX { input, at: c } => {
@@ -3472,7 +3868,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             for z in 0..v.size_z {
                 for _ in 0..v.size_x {
                     for y in 0..v.size_y {
-                        out[i] = buf[at(iv.index(0, y, z))]
+                        out[i] = buf[usize.wrap(iv.index(0, y, z))]
                         i += 1
                     }
                 }
@@ -3488,7 +3884,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let buf = try sampled(p, mut ctx, input, iv)
             for z in 0..v.size_z {
                 for x in 0..v.size_x {
-                    set_range(mut out, v.index(x, 0, z), v.size_y, buf[at(iv.index(x, 0, z))])
+                    set_range(mut out, v.index(x, 0, z), v.size_y, buf[usize.wrap(iv.index(x, 0, z))])
                 }
             }
             ctx.put_f32(buf)
@@ -3504,7 +3900,7 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             for _ in 0..v.size_z {
                 for x in 0..v.size_x {
                     for y in 0..v.size_y {
-                        out[i] = buf[at(iv.index(x, y, 0))]
+                        out[i] = buf[usize.wrap(iv.index(x, y, 0))]
                         i += 1
                     }
                 }
@@ -3519,11 +3915,11 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let iv = try volume(1, v.size_y, 1, x_at, v.min_y, z_at, v.step_x, v.step_y, v.step_z)
             let buf = try sampled(p, mut ctx, input, iv)
             for y in 0..v.size_y {
-                let value = buf[at(iv.index(0, y, 0))]
+                let value = buf[usize.wrap(iv.index(0, y, 0))]
                 var i = v.index(0, y, 0)
                 for _ in 0..v.size_z {
                     for _ in 0..v.size_x {
-                        out[at(i)] = value
+                        out[usize.wrap(i)] = value
                         i += v.size_y
                     }
                 }
@@ -3676,6 +4072,20 @@ pub fn reads_beardifier(p: Program, s: usize) -> bool {
             Spline { curve: c, .. } => curves.push(c),
             Caching { input, .. } => samplers.push(input),
             Interpolated { input, .. } => samplers.push(input),
+            UpscaleNearest { input, .. } => samplers.push(input),
+            Upscale { input, .. } => samplers.push(input),
+            DomainWarpConst { input, .. } => samplers.push(input),
+            DomainWarpFlatXz { input, ox, oz } => {
+                samplers.push(input)
+                samplers.push(ox)
+                samplers.push(oz)
+            },
+            DomainWarp { input, ox, oy, oz } => {
+                samplers.push(input)
+                samplers.push(ox)
+                samplers.push(oy)
+                samplers.push(oz)
+            },
             SliceX { input, .. } => samplers.push(input),
             SliceY { input, .. } => samplers.push(input),
             SliceZ { input, .. } => samplers.push(input),
@@ -3793,6 +4203,11 @@ fn skipped_whole(p: Program, ctx: mut Context, s: usize, v: Volume) {
                     samplers.push(input)
                 },
                 Interpolated { .. } => {},
+                UpscaleNearest { .. } => {},
+                Upscale { .. } => {},
+                DomainWarpConst { .. } => {},
+                DomainWarpFlatXz { .. } => {},
+                DomainWarp { .. } => {},
                 SliceX { .. } => {},
                 SliceY { .. } => {},
                 SliceZ { .. } => {},
@@ -3857,6 +4272,9 @@ fn find_top_differs(p: Program, s: usize) -> bool {
         seen[next] = true
         match p.samplers[next] {
             Interpolated { .. } => return true,
+            Upscale { .. } => return true,
+            DomainWarpFlatXz { .. } => return true,
+            DomainWarp { .. } => return true,
             _ => {},
         }
         children_of(p, next, mut samplers, mut curves)
@@ -3886,6 +4304,9 @@ fn point_differs(p: Program, s: usize) -> bool {
         seen[next] = true
         match p.samplers[next] {
             Interpolated { .. } => return true,
+            Upscale { .. } => return true,
+            DomainWarpFlatXz { .. } => return true,
+            DomainWarp { .. } => return true,
             Noise { xz, ys, .. } => {
                 if not power_of_two(xz) or not power_of_two(ys) {
                     return true
@@ -4019,6 +4440,20 @@ fn children_of(p: Program, s: usize, samplers: mut List<usize>, curves: mut List
         Spline { curve: c, .. } => curves.push(c),
         Caching { input, .. } => samplers.push(input),
         Interpolated { input, .. } => samplers.push(input),
+        UpscaleNearest { input, .. } => samplers.push(input),
+        Upscale { input, .. } => samplers.push(input),
+        DomainWarpConst { input, .. } => samplers.push(input),
+        DomainWarpFlatXz { input, ox, oz } => {
+            samplers.push(input)
+            samplers.push(ox)
+            samplers.push(oz)
+        },
+        DomainWarp { input, ox, oy, oz } => {
+            samplers.push(input)
+            samplers.push(ox)
+            samplers.push(oy)
+            samplers.push(oz)
+        },
         SliceX { input, .. } => samplers.push(input),
         SliceY { input, .. } => samplers.push(input),
         SliceZ { input, .. } => samplers.push(input),
@@ -4066,13 +4501,19 @@ fn fill_masked(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Vo
             try fill(p, mut ctx, s, mut out, v)
         },
         Constant(c) => {
-            for i in 0..n {
-                out[i] = c
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    op.add(i).write(c)
+                }
             }
         },
         Noise { noise, xz, ys } => {
-            for i in 0..n {
-                out[i] = 0.0f32
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0..n {
+                    op.add(i).write(0.0f32)
+                }
             }
             if ctx.point_scale {
                 p.noises[noise].add_where_point_scale(mut out, v, xz, ys, 1.0f32, mask)
@@ -4082,75 +4523,92 @@ fn fill_masked(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Vo
         },
         Const { op, input, value: c } => {
             try fill_masked(p, mut ctx, input, mut out, v, mask)
-            match op {
-                Add => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            out[i] = out[i] + c
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                let mp = mask.as_ptr()
+                match op {
+                    Add => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                op_ptr.add(i).write(op_ptr.add(i).read() + c)
+                            }
                         }
-                    }
-                },
-                Sub => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            out[i] = c - out[i]
+                    },
+                    Sub => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                op_ptr.add(i).write(c - op_ptr.add(i).read())
+                            }
                         }
-                    }
-                },
-                Mul => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            out[i] = out[i] * c
+                    },
+                    Mul => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                op_ptr.add(i).write(op_ptr.add(i).read() * c)
+                            }
                         }
-                    }
-                },
-                Div => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            out[i] = c / out[i]
+                    },
+                    Div => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                op_ptr.add(i).write(c / op_ptr.add(i).read())
+                            }
                         }
-                    }
-                },
-                Min => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            let a = out[i]
-                            out[i] = if c < a { c } else { a }
+                    },
+                    Min => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                let a = op_ptr.add(i).read()
+                                op_ptr.add(i).write(if c < a { c } else { a })
+                            }
                         }
-                    }
-                },
-                Max => {
-                    for i in 0..n {
-                        if mask[i] != 0u8 {
-                            let a = out[i]
-                            out[i] = if c > a { c } else { a }
+                    },
+                    Max => {
+                        for i in 0..n {
+                            if mp.add(i).read() != 0u8 {
+                                let a = op_ptr.add(i).read()
+                                op_ptr.add(i).write(if c > a { c } else { a })
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
         },
         Unary { op, input } => {
             try fill_masked(p, mut ctx, input, mut out, v, mask)
-            for i in 0..n {
-                if mask[i] != 0u8 {
-                    out[i] = unary(op, out[i])
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                let mp = mask.as_ptr()
+                for i in 0..n {
+                    if mp.add(i).read() != 0u8 {
+                        op_ptr.add(i).write(unary(op, op_ptr.add(i).read()))
+                    }
                 }
             }
         },
         Clamp { input, low, high } => {
             try fill_masked(p, mut ctx, input, mut out, v, mask)
-            for i in 0..n {
-                if mask[i] != 0u8 {
-                    out[i] = clamp(out[i], low, high)
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                let mp = mask.as_ptr()
+                for i in 0..n {
+                    if mp.add(i).read() != 0u8 {
+                        let x = op_ptr.add(i).read()
+                        op_ptr.add(i).write(if x < low { low } else { x.min(high) })
+                    }
                 }
             }
         },
         ChoiceConst { input, low, high, inside, outside } => {
             try fill_masked(p, mut ctx, input, mut out, v, mask)
-            for i in 0..n {
-                if mask[i] != 0u8 {
-                    let x = out[i]
-                    out[i] = if x >= low and x < high { inside } else { outside }
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                let mp = mask.as_ptr()
+                for i in 0..n {
+                    if mp.add(i).read() != 0u8 {
+                        let x = op_ptr.add(i).read()
+                        op_ptr.add(i).write(if x >= low and x < high { inside } else { outside })
+                    }
                 }
             }
         },
@@ -4422,7 +4880,7 @@ fn fill_runs_min_max(p: Program, ctx: mut Context, s: usize, out: mut List<f32>,
     let ny = v.size_y
     var y = 0
     while y < ny {
-        if wanted[at(y)] == 0u8 {
+        if wanted[usize.wrap(y)] == 0u8 {
             y += 1
             continue
         }
@@ -4432,7 +4890,7 @@ fn fill_runs_min_max(p: Program, ctx: mut Context, s: usize, out: mut List<f32>,
             let next = aligned_up(v, cell, to + 1)
             var any = false
             for k in to..next {
-                if wanted[at(k)] != 0u8 {
+                if wanted[usize.wrap(k)] != 0u8 {
                     any = true
                 }
             }
@@ -4451,8 +4909,8 @@ fn fill_runs_min_max(p: Program, ctx: mut Context, s: usize, out: mut List<f32>,
         let run_len = usize.wrap(to - from)
         for z in 0..v.size_z {
             for x in 0..v.size_x {
-                let dst_base = at(v.index(x, from, z))
-                let src_base = at(part.index(x, 0, z))
+                let dst_base = usize.wrap(v.index(x, from, z))
+                let src_base = usize.wrap(part.index(x, 0, z))
                 if is_min {
                     for k in 0..run_len {
                         let b = tmp[src_base + k]
@@ -4511,7 +4969,7 @@ fn choose_by_y(p: Program, ctx: mut Context, input: usize, low: f32, high: f32, 
     var first = -1
     var last = -1
     for y in 0..ny {
-        let x = g[at(y)]
+        let x = g[usize.wrap(y)]
         if x >= low and x < high {
             if first == -1 {
                 first = y
@@ -4533,13 +4991,13 @@ fn choose_by_y(p: Program, ctx: mut Context, input: usize, low: f32, high: f32, 
     }
     // A gradient's in-range layers are one run; any others are filled whole.
     for y in first..last + 1 {
-        let x = g[at(y)]
+        let x = g[usize.wrap(y)]
         if not (x >= low and x < high) {
             try fill(p, mut ctx, inside, mut out, v)
             let outs = try sampled(p, mut ctx, outside, v)
             for i in 0..out.len() {
                 let yi = i32.wrap(i % usize.wrap(ny))
-                let gy = g[at(yi)]
+                let gy = g[usize.wrap(yi)]
                 if not (gy >= low and gy < high) {
                     out[i] = outs[i]
                 }
@@ -4615,29 +5073,32 @@ fn choose_by_cells(p: Program, ctx: mut Context, choice_s: usize, input: usize, 
                     var clo = f64.INFINITY
                     var chi = f64.NEG_INFINITY
                     var has_nan = false
-                    for cz in 0..cv.size_z {
-                        for cx in 0..cv.size_x {
-                            var idx = usize.wrap(gc.index(cx + ox_c, oy_c, cz + oz_c))
-                            for _ in 0..cv.size_y {
-                                let val = f64(ctx.grids[g].values[idx])
-                                if val != val {
-                                    has_nan = true
+                    unsafe {
+                        let gp = ctx.grids[g].values.as_ptr()
+                        for cz in 0..cv.size_z {
+                            for cx in 0..cv.size_x {
+                                var idx = usize.wrap(gc.index(cx + ox_c, oy_c, cz + oz_c))
+                                for _ in 0..cv.size_y {
+                                    let val = f64(gp.add(idx).read())
+                                    if val != val {
+                                        has_nan = true
+                                        break
+                                    }
+                                    if val < clo {
+                                        clo = val
+                                    }
+                                    if val > chi {
+                                        chi = val
+                                    }
+                                    idx += 1
+                                }
+                                if has_nan {
                                     break
                                 }
-                                if val < clo {
-                                    clo = val
-                                }
-                                if val > chi {
-                                    chi = val
-                                }
-                                idx += 1
                             }
                             if has_nan {
                                 break
                             }
-                        }
-                        if has_nan {
-                            break
                         }
                     }
                     if not has_nan {
@@ -4649,8 +5110,12 @@ fn choose_by_cells(p: Program, ctx: mut Context, choice_s: usize, input: usize, 
                             skipped_whole(p, mut ctx, input, v)
                             skipped_whole(p, mut ctx, outside, v)
                             if let ic = const_value(p, inside) {
-                                for i in 0..out.len() {
-                                    out[i] = ic
+                                let n = out.len()
+                                unsafe {
+                                    let op = out.as_mut_ptr()
+                                    for i in 0..n {
+                                        op.add(i).write(ic)
+                                    }
                                 }
                             } else {
                                 try fill(p, mut ctx, inside, mut out, v)
@@ -4937,7 +5402,7 @@ fn fill_runs(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
         return
     }
     while y < ny {
-        if wanted[at(y)] == 0 {
+        if wanted[usize.wrap(y)] == 0 {
             y += 1
             continue
         }
@@ -4949,7 +5414,7 @@ fn fill_runs(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let next = aligned_up(v, cell, to + 1)
             var any = false
             for k in to..next {
-                if wanted[at(k)] != 0 {
+                if wanted[usize.wrap(k)] != 0 {
                     any = true
                 }
             }
@@ -4962,7 +5427,7 @@ fn fill_runs(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
         let buf = try sampled_part(p, mut ctx, s, part, v)
         for z in 0..v.size_z {
             for x in 0..v.size_x {
-                copy_run(mut out, at(v.index(x, from, z)), buf, at(part.index(x, 0, z)), at(to - from))
+                copy_run(mut out, usize.wrap(v.index(x, from, z)), buf, usize.wrap(part.index(x, 0, z)), usize.wrap(to - from))
             }
         }
         ctx.put_f32(buf)
@@ -4979,7 +5444,7 @@ struct Side {
 
 impl Side {
     fn at(self, x: i32, y: i32, z: i32) -> f32 {
-        return self.values[at(self.part.index(x, y - self.from, z))]
+        return self.values[usize.wrap(self.part.index(x, y - self.from, z))]
     }
 }
 
@@ -5011,7 +5476,7 @@ fn lerp_by_y(p: Program, ctx: mut Context, alpha: usize, first: usize?, first_va
     var s_first = -1
     var s_last = -1
     for y in 0..ny {
-        let a = g[at(y)]
+        let a = g[usize.wrap(y)]
         if a != 1.0f32 {
             if f_first == -1 {
                 f_first = y
@@ -5029,14 +5494,14 @@ fn lerp_by_y(p: Program, ctx: mut Context, alpha: usize, first: usize?, first_va
     var s_whole = false
     if f_first != -1 {
         for y in f_first..f_last + 1 {
-            if g[at(y)] == 1.0f32 {
+            if g[usize.wrap(y)] == 1.0f32 {
                 f_whole = true
             }
         }
     }
     if s_first != -1 {
         for y in s_first..s_last + 1 {
-            if g[at(y)] == 0.0f32 {
+            if g[usize.wrap(y)] == 0.0f32 {
                 s_whole = true
             }
         }
@@ -5054,7 +5519,7 @@ fn lerp_by_y(p: Program, ctx: mut Context, alpha: usize, first: usize?, first_va
     for z in 0..v.size_z {
         for x in 0..v.size_x {
             for y in 0..ny {
-                let a = g[at(y)]
+                let a = g[usize.wrap(y)]
                 var value: f32 = 0.0
                 if a == 0.0f32 {
                     value = if let f = fs { f.at(x, y, z) } else { first_value }
@@ -5098,8 +5563,8 @@ fn fill_layers(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Vo
     let n = keep_to - keep_from
     for z in 0..v.size_z {
         for x in 0..v.size_x {
-            var i = at(v.index(x, keep_from, z))
-            var j = at(part.index(x, keep_from - from, z))
+            var i = usize.wrap(v.index(x, keep_from, z))
+            var j = usize.wrap(part.index(x, keep_from - from, z))
             for _ in 0..n {
                 out[i] = buf[j]
                 i += 1
@@ -5301,35 +5766,54 @@ fn sampled_sides(p: Program, ctx: mut Context, s: usize, input: usize, xz: i32, 
 }
 
 // Trilinear interpolation loop over `cells` with layout `gc` starting at `(ox, oy, oz)`.
-fn interpolate_from(cells: List<f32>, gc: Volume, ox_c: i32, oy_c: i32, oz_c: i32, cv: Volume, count_x: i32, count_y: i32, count_z: i32, xz: i32, ys: i32, xz_inv: f32, y_inv: f32, out: mut List<f32>, v: Volume) {
-    if out.len() < usize.wrap(v.size()) {
+fn interpolate_from(cells: List<f32>, gc: Volume, ox_c: i32, oy_c: i32, oz_c: i32, cv: Volume, count_x: i32, count_y: i32, count_z: i32, xz: i32, ys: i32, _: f32, y_inv: f32, out: mut List<f32>, v: Volume) {
+    let v_size = v.size_x * v.size_y * v.size_z
+    if out.len() < usize.wrap(v_size) {
         panic("interpolate output buffer too small")
     }
-    let max_cell_idx = usize.wrap(gc.index(ox_c + cv.size_x - 1, oy_c + cv.size_y - 1, oz_c + cv.size_z - 1))
+    let gc_sx = gc.size_x
+    let gc_sy = gc.size_y
+    let max_cell_idx = usize.wrap(((oz_c + cv.size_z - 1) * gc_sx + (ox_c + cv.size_x - 1)) * gc_sy + (oy_c + cv.size_y - 1))
     if max_cell_idx >= cells.len() {
         panic("interpolate corner buffer too small")
     }
+    let v_sx = v.size_x
+    let v_sy = v.size_y
+    let sy = usize.wrap(v_sy)
+    let sxy = usize.wrap(v_sx) * sy
+    let cv_min_x = cv.min_x
+    let cv_min_y = cv.min_y
+    let cv_min_z = cv.min_z
+    let cv_step_x = cv.step_x
+    let cv_step_y = cv.step_y
+    let cv_step_z = cv.step_z
+    let v_min_x = v.min_x
+    let v_min_y = v.min_y
+    let v_min_z = v.min_z
     unsafe {
         let cp = cells.as_ptr()
         let op = out.as_mut_ptr()
         for cz in 0..count_z {
             let nz = (cz + 1).min(cv.size_z - 1)
+            let z0_row = (cz + oz_c) * gc_sx
+            let z1_row = (nz + oz_c) * gc_sx
+            let oz = cv_min_z + cz * cv_step_z - v_min_z
+            let z0 = (0).max(-oz)
+            let z1 = xz.min(v.size_z - oz) - 1
             for cx in 0..count_x {
                 let nx = (cx + 1).min(cv.size_x - 1)
-                let i00 = usize.wrap(gc.index(cx + ox_c, oy_c, cz + oz_c))
-                let i10 = usize.wrap(gc.index(nx + ox_c, oy_c, cz + oz_c))
-                let i01 = usize.wrap(gc.index(cx + ox_c, oy_c, nz + oz_c))
-                let i11 = usize.wrap(gc.index(nx + ox_c, oy_c, nz + oz_c))
+                let i00 = usize.wrap((z0_row + (cx + ox_c)) * gc_sy + oy_c)
+                let i10 = usize.wrap((z0_row + (nx + ox_c)) * gc_sy + oy_c)
+                let i01 = usize.wrap((z1_row + (cx + ox_c)) * gc_sy + oy_c)
+                let i11 = usize.wrap((z1_row + (nx + ox_c)) * gc_sy + oy_c)
                 var v000 = cp.add(i00).read()
                 var v100 = cp.add(i10).read()
                 var v001 = cp.add(i01).read()
                 var v101 = cp.add(i11).read()
-                let ox = cv.block_x(cx) - v.min_x
-                let oz = cv.block_z(cz) - v.min_z
+                let ox = cv_min_x + cx * cv_step_x - v_min_x
                 let x0 = (0).max(-ox)
-                let z0 = (0).max(-oz)
-                let x1 = xz.min(v.size_x - ox) - 1
-                let z1 = xz.min(v.size_z - oz) - 1
+                let x1 = xz.min(v_sx - ox) - 1
+                let fast_xz = xz == 4 and ys == 8 and x0 == 0 and x1 == 3 and z0 == 0 and z1 == 3
                 for cy in 0..count_y {
                     let ny = (cy + 1).min(cv.size_y - 1)
                     let ny_u = usize.wrap(ny)
@@ -5337,78 +5821,85 @@ fn interpolate_from(cells: List<f32>, gc: Volume, ox_c: i32, oy_c: i32, oz_c: i3
                     let v110 = cp.add(i10 + ny_u).read()
                     let v011 = cp.add(i01 + ny_u).read()
                     let v111 = cp.add(i11 + ny_u).read()
-                    let oy = cv.block_y(cy) - v.min_y
+                    let oy = cv_min_y + cy * cv_step_y - v_min_y
                     let y0 = (0).max(-oy)
-                    let y1 = ys.min(v.size_y - oy) - 1
-                    if xz == 4 and ys == 8 and x0 == 0 and x1 == 3 and y0 == 0 and y1 == 7 and z0 == 0 and z1 == 3 {
-                        let sy = usize.wrap(v.size_y)
-                        let sxy = usize.wrap(v.size_x) * sy
-                        var p_z = op.add(usize.wrap(v.index(ox, oy, oz)))
+                    let y1 = ys.min(v_sy - oy) - 1
+                    if fast_xz and y0 == 0 and y1 == 7 {
+                        var p_z = op.add(usize.wrap((oz * v_sx + ox) * v_sy + oy))
+                        // PolymorphicUpscaler exact float order: X first (1-ax)*v0 + ax*v1,
+                        // Z second (1-az)*v0 + az*v1, Y third w0 + ((w1 - w0) * y_inv) * y.
+                        let x0_00 = v000
+                        let x0_01 = v010
+                        let x0_10 = v001
+                        let x0_11 = v011
+                        let x1_00 = 0.75f32 * v000 + 0.25f32 * v100
+                        let x1_01 = 0.75f32 * v010 + 0.25f32 * v110
+                        let x1_10 = 0.75f32 * v001 + 0.25f32 * v101
+                        let x1_11 = 0.75f32 * v011 + 0.25f32 * v111
+                        let x2_00 = 0.5f32 * v000 + 0.5f32 * v100
+                        let x2_01 = 0.5f32 * v010 + 0.5f32 * v110
+                        let x2_10 = 0.5f32 * v001 + 0.5f32 * v101
+                        let x2_11 = 0.5f32 * v011 + 0.5f32 * v111
+                        let x3_00 = 0.25f32 * v000 + 0.75f32 * v100
+                        let x3_01 = 0.25f32 * v010 + 0.75f32 * v110
+                        let x3_10 = 0.25f32 * v001 + 0.75f32 * v101
+                        let x3_11 = 0.25f32 * v011 + 0.75f32 * v111
                         for z in 0..4 {
-                            let az = f32.nearest(z) * xz_inv
-                            let v00 = lerp(az, v000, v001)
-                            let v01 = lerp(az, v010, v011)
-                            let v10 = lerp(az, v100, v101)
-                            let v11 = lerp(az, v110, v111)
-                            let w0_0 = lerp(0.0f32, v00, v10)
-                            let w1_0 = lerp(0.0f32, v01, v11)
-                            let w0_1 = lerp(0.25f32, v00, v10)
-                            let w1_1 = lerp(0.25f32, v01, v11)
-                            let w0_2 = lerp(0.5f32, v00, v10)
-                            let w1_2 = lerp(0.5f32, v01, v11)
-                            let w0_3 = lerp(0.75f32, v00, v10)
-                            let w1_3 = lerp(0.75f32, v01, v11)
+                            let az = f32.nearest(z) * 0.25f32
+                            let cz0 = 1.0f32 - az
+                            let w0_0 = cz0 * x0_00 + az * x0_10
+                            let w1_0 = cz0 * x0_01 + az * x0_11
+                            let w0_1 = cz0 * x1_00 + az * x1_10
+                            let w1_1 = cz0 * x1_01 + az * x1_11
+                            let w0_2 = cz0 * x2_00 + az * x2_10
+                            let w1_2 = cz0 * x2_01 + az * x2_11
+                            let w0_3 = cz0 * x3_00 + az * x3_10
+                            let w1_3 = cz0 * x3_01 + az * x3_11
                             let st0 = (w1_0 - w0_0) * y_inv
                             let st1 = (w1_1 - w0_1) * y_inv
                             let st2 = (w1_2 - w0_2) * y_inv
                             let st3 = (w1_3 - w0_3) * y_inv
-                            var a0 = w0_0
-                            var a1 = w0_1
-                            var a2 = w0_2
-                            var a3 = w0_3
                             let p0 = p_z
                             let p1 = p_z.add(sy)
                             let p2 = p1.add(sy)
                             let p3 = p2.add(sy)
                             for y in 0..8usize {
-                                p0.add(y).write(a0)
-                                p1.add(y).write(a1)
-                                p2.add(y).write(a2)
-                                p3.add(y).write(a3)
-                                a0 += st0
-                                a1 += st1
-                                a2 += st2
-                                a3 += st3
+                                let yf = f32.nearest(y)
+                                p0.add(y).write(w0_0 + st0 * yf)
+                                p1.add(y).write(w0_1 + st1 * yf)
+                                p2.add(y).write(w0_2 + st2 * yf)
+                                p3.add(y).write(w0_3 + st3 * yf)
                             }
                             p_z = p_z.add(sxy)
                         }
                     } else {
-                        var z = z0
-                        while z <= z1 {
-                            let out_z = oz + z
-                            let az = f32.nearest(z) * xz_inv
-                            let v00 = lerp(az, v000, v001)
-                            let v01 = lerp(az, v010, v011)
-                            let v10 = lerp(az, v100, v101)
-                            let v11 = lerp(az, v110, v111)
-                            var x = x0
-                            while x <= x1 {
-                                let ax = f32.nearest(x) * xz_inv
-                                let w0 = lerp(ax, v00, v10)
-                                let w1 = lerp(ax, v01, v11)
+                        let xzf = f32.nearest(xz)
+                        var x = x0
+                        while x <= x1 {
+                            let ax = f32.nearest(x) / xzf
+                            let cx0 = 1.0f32 - ax
+                            let sx00 = cx0 * v000 + ax * v100
+                            let sx01 = cx0 * v010 + ax * v110
+                            let sx10 = cx0 * v001 + ax * v101
+                            let sx11 = cx0 * v011 + ax * v111
+                            var z = z0
+                            while z <= z1 {
+                                let out_z = oz + z
+                                let az = f32.nearest(z) / xzf
+                                let cz0 = 1.0f32 - az
+                                let w0 = cz0 * sx00 + az * sx10
+                                let w1 = cz0 * sx01 + az * sx11
                                 let step = (w1 - w0) * y_inv
-                                var value = w0 + step * f32.nearest(y0)
-                                var p_out = op.add(usize.wrap(v.index(ox + x, oy + y0, out_z)))
+                                var p_out = op.add(usize.wrap((out_z * v_sx + (ox + x)) * v_sy + (oy + y0)))
                                 var y = y0
                                 while y <= y1 {
-                                    p_out.write(value)
+                                    p_out.write(w0 + step * f32.nearest(y))
                                     p_out = p_out.add(1)
-                                    value += step
                                     y += 1
                                 }
-                                x += 1
+                                z += 1
                             }
-                            z += 1
+                            x += 1
                         }
                     }
                     v000 = v010
@@ -5972,8 +6463,14 @@ fn fb_from_bounds(b: own Bounds) -> FastBound {
 
 fn fb_add(a: FastBound, b: FastBound, n: usize) -> FastBound {
     if a.scalar and b.scalar {
-        let (lo, hi) = widen_pair(a.s_lo + b.s_lo, a.s_hi + b.s_hi)
-        return fb_scalar(lo, hi)
+        let lo = a.s_lo + b.s_lo
+        let hi = a.s_hi + b.s_hi
+        let m = lo.abs().max(hi.abs())
+        if lo != lo or hi != hi or m > 1e30 {
+            return fb_scalar(f64.NEG_INFINITY, f64.INFINITY)
+        }
+        let e = m * 1e-5 + 1e-6
+        return fb_scalar(lo - e, hi + e)
     }
     if fb_is_unbounded(a) or fb_is_unbounded(b) {
         return fb_unbounded()
@@ -5983,10 +6480,60 @@ fn fb_add(a: FastBound, b: FastBound, n: usize) -> FastBound {
     unsafe {
         let lp = low.as_mut_ptr()
         let hp = high.as_mut_ptr()
-        for i in 0..n {
-            let (lo, hi) = widen_pair(fb_lo(a, i) + fb_lo(b, i), fb_hi(a, i) + fb_hi(b, i))
-            lp.add(i).write(lo)
-            hp.add(i).write(hi)
+        if a.scalar {
+            let alo = a.s_lo
+            let ahi = a.s_hi
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let lo = alo + blp.add(i).read()
+                let hi = ahi + bhp.add(i).read()
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else if b.scalar {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blo = b.s_lo
+            let bhi = b.s_hi
+            for i in 0..n {
+                let lo = alp.add(i).read() + blo
+                let hi = ahp.add(i).read() + bhi
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let lo = alp.add(i).read() + blp.add(i).read()
+                let hi = ahp.add(i).read() + bhp.add(i).read()
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -5994,8 +6541,14 @@ fn fb_add(a: FastBound, b: FastBound, n: usize) -> FastBound {
 
 fn fb_sub(a: FastBound, b: FastBound, n: usize) -> FastBound {
     if a.scalar and b.scalar {
-        let (lo, hi) = widen_pair(a.s_lo - b.s_hi, a.s_hi - b.s_lo)
-        return fb_scalar(lo, hi)
+        let lo = a.s_lo - b.s_hi
+        let hi = a.s_hi - b.s_lo
+        let m = lo.abs().max(hi.abs())
+        if lo != lo or hi != hi or m > 1e30 {
+            return fb_scalar(f64.NEG_INFINITY, f64.INFINITY)
+        }
+        let e = m * 1e-5 + 1e-6
+        return fb_scalar(lo - e, hi + e)
     }
     if fb_is_unbounded(a) or fb_is_unbounded(b) {
         return fb_unbounded()
@@ -6005,10 +6558,60 @@ fn fb_sub(a: FastBound, b: FastBound, n: usize) -> FastBound {
     unsafe {
         let lp = low.as_mut_ptr()
         let hp = high.as_mut_ptr()
-        for i in 0..n {
-            let (lo, hi) = widen_pair(fb_lo(a, i) - fb_hi(b, i), fb_hi(a, i) - fb_lo(b, i))
-            lp.add(i).write(lo)
-            hp.add(i).write(hi)
+        if a.scalar {
+            let alo = a.s_lo
+            let ahi = a.s_hi
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let lo = alo - bhp.add(i).read()
+                let hi = ahi - blp.add(i).read()
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else if b.scalar {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blo = b.s_lo
+            let bhi = b.s_hi
+            for i in 0..n {
+                let lo = alp.add(i).read() - bhi
+                let hi = ahp.add(i).read() - blo
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let lo = alp.add(i).read() - bhp.add(i).read()
+                let hi = ahp.add(i).read() - blp.add(i).read()
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -6016,8 +6619,18 @@ fn fb_sub(a: FastBound, b: FastBound, n: usize) -> FastBound {
 
 fn fb_mul(a: FastBound, b: FastBound, n: usize) -> FastBound {
     if a.scalar and b.scalar {
-        let (lo, hi) = prod_pair(a.s_lo, a.s_hi, b.s_lo, b.s_hi)
-        return fb_scalar(lo, hi)
+        let p = a.s_lo * b.s_lo
+        let q = a.s_lo * b.s_hi
+        let r = a.s_hi * b.s_lo
+        let s = a.s_hi * b.s_hi
+        let lo = p.min(q).min(r).min(s)
+        let hi = p.max(q).max(r).max(s)
+        let m = lo.abs().max(hi.abs())
+        if lo != lo or hi != hi or m > 1e30 {
+            return fb_scalar(f64.NEG_INFINITY, f64.INFINITY)
+        }
+        let e = m * 1e-5 + 1e-6
+        return fb_scalar(lo - e, hi + e)
     }
     if (fb_is_unbounded(a) and b.scalar and (b.s_lo != 0.0 or b.s_hi != 0.0)) or (fb_is_unbounded(b) and a.scalar and (a.s_lo != 0.0 or a.s_hi != 0.0)) {
         return fb_unbounded()
@@ -6027,10 +6640,80 @@ fn fb_mul(a: FastBound, b: FastBound, n: usize) -> FastBound {
     unsafe {
         let lp = low.as_mut_ptr()
         let hp = high.as_mut_ptr()
-        for i in 0..n {
-            let (lo, hi) = prod_pair(fb_lo(a, i), fb_hi(a, i), fb_lo(b, i), fb_hi(b, i))
-            lp.add(i).write(lo)
-            hp.add(i).write(hi)
+        if a.scalar {
+            let alo = a.s_lo
+            let ahi = a.s_hi
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let blo = blp.add(i).read()
+                let bhi = bhp.add(i).read()
+                let p = alo * blo
+                let q = alo * bhi
+                let r = ahi * blo
+                let s = ahi * bhi
+                let lo = p.min(q).min(r).min(s)
+                let hi = p.max(q).max(r).max(s)
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else if b.scalar {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blo = b.s_lo
+            let bhi = b.s_hi
+            for i in 0..n {
+                let alo = alp.add(i).read()
+                let ahi = ahp.add(i).read()
+                let p = alo * blo
+                let q = alo * bhi
+                let r = ahi * blo
+                let s = ahi * bhi
+                let lo = p.min(q).min(r).min(s)
+                let hi = p.max(q).max(r).max(s)
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
+        } else {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                let alo = alp.add(i).read()
+                let ahi = ahp.add(i).read()
+                let blo = blp.add(i).read()
+                let bhi = bhp.add(i).read()
+                let p = alo * blo
+                let q = alo * bhi
+                let r = ahi * blo
+                let s = ahi * bhi
+                let lo = p.min(q).min(r).min(s)
+                let hi = p.max(q).max(r).max(s)
+                let m = lo.abs().max(hi.abs())
+                if lo != lo or hi != hi or m > 1e30 {
+                    lp.add(i).write(f64.NEG_INFINITY)
+                    hp.add(i).write(f64.INFINITY)
+                } else {
+                    let e = m * 1e-5 + 1e-6
+                    lp.add(i).write(lo - e)
+                    hp.add(i).write(hi + e)
+                }
+            }
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -6045,9 +6728,33 @@ fn fb_min(a: FastBound, b: FastBound, n: usize) -> FastBound {
     unsafe {
         let lp = low.as_mut_ptr()
         let hp = high.as_mut_ptr()
-        for i in 0..n {
-            lp.add(i).write(fb_lo(a, i).min(fb_lo(b, i)))
-            hp.add(i).write(fb_hi(a, i).min(fb_hi(b, i)))
+        if a.scalar {
+            let alo = a.s_lo
+            let ahi = a.s_hi
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                lp.add(i).write(alo.min(blp.add(i).read()))
+                hp.add(i).write(ahi.min(bhp.add(i).read()))
+            }
+        } else if b.scalar {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blo = b.s_lo
+            let bhi = b.s_hi
+            for i in 0..n {
+                lp.add(i).write(alp.add(i).read().min(blo))
+                hp.add(i).write(ahp.add(i).read().min(bhi))
+            }
+        } else {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                lp.add(i).write(alp.add(i).read().min(blp.add(i).read()))
+                hp.add(i).write(ahp.add(i).read().min(bhp.add(i).read()))
+            }
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -6069,9 +6776,33 @@ fn fb_max(a: FastBound, b: FastBound, n: usize) -> FastBound {
     unsafe {
         let lp = low.as_mut_ptr()
         let hp = high.as_mut_ptr()
-        for i in 0..n {
-            lp.add(i).write(fb_lo(a, i).max(fb_lo(b, i)))
-            hp.add(i).write(fb_hi(a, i).max(fb_hi(b, i)))
+        if a.scalar {
+            let alo = a.s_lo
+            let ahi = a.s_hi
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                lp.add(i).write(alo.max(blp.add(i).read()))
+                hp.add(i).write(ahi.max(bhp.add(i).read()))
+            }
+        } else if b.scalar {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blo = b.s_lo
+            let bhi = b.s_hi
+            for i in 0..n {
+                lp.add(i).write(alp.add(i).read().max(blo))
+                hp.add(i).write(ahp.add(i).read().max(bhi))
+            }
+        } else {
+            let alp = a.low.as_ptr()
+            let ahp = a.high.as_ptr()
+            let blp = b.low.as_ptr()
+            let bhp = b.high.as_ptr()
+            for i in 0..n {
+                lp.add(i).write(alp.add(i).read().max(blp.add(i).read()))
+                hp.add(i).write(ahp.add(i).read().max(bhp.add(i).read()))
+            }
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -6099,19 +6830,69 @@ fn fb_const(op: ConstOp, a: FastBound, v: f64, n: usize) -> FastBound {
         let hp = high.as_mut_ptr()
         let alp = a.low.as_ptr()
         let ahp = a.high.as_ptr()
-        for i in 0..n {
-            let lo0 = alp.add(i).read()
-            let hi0 = ahp.add(i).read()
-            let (lo, hi) = match op {
-                ConstOp.Add => widen_pair(lo0 + v, hi0 + v),
-                ConstOp.Sub => widen_pair(v - hi0, v - lo0),
-                ConstOp.Mul => prod_pair(lo0, hi0, v, v),
-                ConstOp.Min => (lo0.min(v), hi0.min(v)),
-                ConstOp.Max => (lo0.max(v), hi0.max(v)),
-                ConstOp.Div => (f64.NEG_INFINITY, f64.INFINITY),
-            }
-            lp.add(i).write(lo)
-            hp.add(i).write(hi)
+        match op {
+            ConstOp.Add => {
+                for i in 0..n {
+                    let lo = alp.add(i).read() + v
+                    let hi = ahp.add(i).read() + v
+                    let m = lo.abs().max(hi.abs())
+                    if lo != lo or hi != hi or m > 1e30 {
+                        lp.add(i).write(f64.NEG_INFINITY)
+                        hp.add(i).write(f64.INFINITY)
+                    } else {
+                        let e = m * 1e-5 + 1e-6
+                        lp.add(i).write(lo - e)
+                        hp.add(i).write(hi + e)
+                    }
+                }
+            },
+            ConstOp.Sub => {
+                for i in 0..n {
+                    let lo = v - ahp.add(i).read()
+                    let hi = v - alp.add(i).read()
+                    let m = lo.abs().max(hi.abs())
+                    if lo != lo or hi != hi or m > 1e30 {
+                        lp.add(i).write(f64.NEG_INFINITY)
+                        hp.add(i).write(f64.INFINITY)
+                    } else {
+                        let e = m * 1e-5 + 1e-6
+                        lp.add(i).write(lo - e)
+                        hp.add(i).write(hi + e)
+                    }
+                }
+            },
+            ConstOp.Mul => {
+                for i in 0..n {
+                    let lo0 = alp.add(i).read()
+                    let hi0 = ahp.add(i).read()
+                    let p = lo0 * v
+                    let r = hi0 * v
+                    let lo = p.min(r)
+                    let hi = p.max(r)
+                    let m = lo.abs().max(hi.abs())
+                    if lo != lo or hi != hi or m > 1e30 {
+                        lp.add(i).write(f64.NEG_INFINITY)
+                        hp.add(i).write(f64.INFINITY)
+                    } else {
+                        let e = m * 1e-5 + 1e-6
+                        lp.add(i).write(lo - e)
+                        hp.add(i).write(hi + e)
+                    }
+                }
+            },
+            ConstOp.Min => {
+                for i in 0..n {
+                    lp.add(i).write(alp.add(i).read().min(v))
+                    hp.add(i).write(ahp.add(i).read().min(v))
+                }
+            },
+            ConstOp.Max => {
+                for i in 0..n {
+                    lp.add(i).write(alp.add(i).read().max(v))
+                    hp.add(i).write(ahp.add(i).read().max(v))
+                }
+            },
+            ConstOp.Div => {},
         }
     }
     return FastBound { scalar: false, s_lo: 0.0, s_hi: 0.0, low: low, high: high }
@@ -6913,10 +7694,10 @@ fn cheap_bounds_slot(p: Program, ctx: mut Context, s: usize, v: Volume, memo: mu
                         let shp = slice_memo.items[sbi].high.as_ptr()
                         for z in 0..v.size_z {
                             for x in 0..v.size_x {
-                                let k = at(iv.index(x, 0, z))
+                                let k = usize.wrap(iv.index(x, 0, z))
                                 let lo = slp.add(k).read()
                                 let hi = shp.add(k).read()
-                                let base = at(v.index(x, 0, z))
+                                let base = usize.wrap(v.index(x, 0, z))
                                 for y in 0..ny {
                                     lp.add(base + y).write(lo)
                                     hp.add(base + y).write(hi)
@@ -7170,5 +7951,525 @@ fn is_cheap_2d_cache(p: Program, s: usize) -> bool {
         LerpConstFirst { second, .. } => is_cheap_2d_cache(p, second),
         LerpConstSecond { first, .. } => is_cheap_2d_cache(p, first),
         _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 26.4 `UpscaleFunction` & `PolymorphicUpscaler`
+// ---------------------------------------------------------------------------
+
+struct AxisPlan {
+    mode: UpscaleMode
+    exactly_aligned: bool
+    cell_sample_count: i32
+    cell_sample_min_block: i32
+    cell_sample_step: i32
+    cell_output_count: i32
+    min_cell_output: i32
+    cell_size: i32
+}
+
+fn plan_upsample(mode: UpscaleMode, cell_size: i32, output_min: i32, output_size: i32, step_in: i32) -> AxisPlan? {
+    let output_step = if output_size == 1 { cell_size } else { step_in }
+    let output_max = output_min + (output_size - 1) * output_step
+    let min_aligned = output_min.floor_mod(cell_size) == 0
+    let max_aligned = output_max.floor_mod(cell_size) == 0
+    let cell_divides_output = output_step.floor_mod(cell_size) == 0
+    if cell_divides_output and min_aligned and upscale_exact_on_vertex(mode) {
+        return some(AxisPlan {
+            mode: UpscaleMode.Nearest,
+            exactly_aligned: true,
+            cell_sample_count: output_size,
+            cell_sample_min_block: output_min,
+            cell_sample_step: output_step,
+            cell_output_count: output_size,
+            min_cell_output: 0,
+            cell_size: 1,
+        })
+    }
+    if cell_size.floor_mod(output_step) != 0 {
+        return none
+    }
+    let min_cell = output_min.floor_div(cell_size)
+    let max_cell = output_max.floor_div(cell_size)
+    let min_sample_cell = min_cell - upscale_samples_before(mode)
+    let after_trim = if upscale_exact_on_vertex(mode) and max_aligned { 1 } else { 0 }
+    let max_sample_cell = max_cell + (upscale_samples_after(mode) - after_trim).max(0)
+    let min_cell_rel = min_cell * cell_size - output_min
+    var min_cell_out = min_cell_rel
+    var cell_size_out = cell_size
+    if output_step != 1 and output_size != 1 {
+        if min_cell_rel.floor_mod(output_step) != 0 {
+            return none
+        }
+        min_cell_out = min_cell_rel / output_step
+        cell_size_out = cell_size / output_step
+    }
+    return some(AxisPlan {
+        mode: mode,
+        exactly_aligned: false,
+        cell_sample_count: max_sample_cell - min_sample_cell + 1,
+        cell_sample_min_block: min_sample_cell * cell_size,
+        cell_sample_step: cell_size,
+        cell_output_count: max_cell - min_cell + 1,
+        min_cell_output: min_cell_out,
+        cell_size: cell_size_out,
+    })
+}
+
+fn coeff_dot(cnt: i32, c: [f32; 4], samples: List<f32>, start: usize, stride: usize) -> f32 {
+    if cnt == 1 {
+        return samples[start]
+    }
+    if cnt == 2 {
+        return c[0] * samples[start] + c[1] * samples[start + stride]
+    }
+    return c[0] * samples[start] + c[1] * samples[start + stride] + c[2] * samples[start + 2 * stride] + c[3] * samples[start + 3 * stride]
+}
+
+fn upscale_nearest_fill(p: Program, ctx: mut Context, input: usize, cx: i32, cy: i32, cz: i32, out: mut List<f32>, v: Volume) ! Thrown {
+    if v.fits_on_grid(cx, cy, cz) {
+        try fill(p, mut ctx, input, mut out, v)
+        return
+    }
+    let min_cx = v.min_x.floor_div(cx)
+    let min_cy = v.min_y.floor_div(cy)
+    let min_cz = v.min_z.floor_div(cz)
+    let max_cx = v.max_block_x().floor_div(cx)
+    let max_cy = v.max_block_y().floor_div(cy)
+    let max_cz = v.max_block_z().floor_div(cz)
+    let cv = try volume(max_cx - min_cx + 1, max_cy - min_cy + 1, max_cz - min_cz + 1, min_cx * cx, min_cy * cy, min_cz * cz, cx, cy, cz)
+    let cells = try sampled(p, mut ctx, input, cv)
+    let first_x = v.min_x.floor_mod(cx)
+    let first_y = v.min_y.floor_mod(cy)
+    let first_z = v.min_z.floor_mod(cz)
+    var cell_x = 0
+    var x_in = first_x
+    for x in 0..v.size_x {
+        var cell_z = 0
+        var z_in = first_z
+        for z in 0..v.size_z {
+            var y_in = first_y
+            var cell_y = 0
+            var val = cells[usize.wrap(cv.index(cell_x, 0, cell_z))]
+            let out_base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                if y_in >= cy {
+                    let step = y_in / cy
+                    cell_y += step
+                    y_in -= step * cy
+                    val = cells[usize.wrap(cv.index(cell_x, cell_y, cell_z))]
+                }
+                out[out_base + usize.wrap(y)] = val
+                y_in += v.step_y
+            }
+            z_in += v.step_z
+            if z_in >= cz {
+                let step = z_in / cz
+                cell_z += step
+                z_in -= step * cz
+            }
+        }
+        x_in += v.step_x
+        if x_in >= cx {
+            let step = x_in / cx
+            cell_x += step
+            x_in -= step * cx
+        }
+    }
+    ctx.put_f32(cells)
+}
+
+fn upscale_sample_value(p: Program, ctx: mut Context, input: usize, xm: UpscaleMode, ym: UpscaleMode, zm: UpscaleMode, cx: i32, cy: i32, cz: i32, bx: i32, by: i32, bz: i32) -> f32 ! Thrown {
+    let xi = bx.floor_mod(cx)
+    let yi = by.floor_mod(cy)
+    let zi = bz.floor_mod(cz)
+    if xi == 0 and upscale_exact_on_vertex(xm) and yi == 0 and upscale_exact_on_vertex(ym) and zi == 0 and upscale_exact_on_vertex(zm) {
+        return try sample(p, mut ctx, input, bx, by, bz)
+    }
+    let sx = upscale_sample_count(xm)
+    let sy = upscale_sample_count(ym)
+    let sz = upscale_sample_count(zm)
+    let cv = try volume(
+        sx, sy, sz,
+        bx - xi - upscale_samples_before(xm) * cx,
+        by - yi - upscale_samples_before(ym) * cy,
+        bz - zi - upscale_samples_before(zm) * cz,
+        cx, cy, cz,
+    )
+    let raw = try sampled(p, mut ctx, input, cv)
+    // Reorder into X-Z-Y local array matching `PolymorphicUpscaler.upscaleValue`.
+    let stride_y = 1usize
+    let stride_z = usize.wrap(sy)
+    let stride_x = usize.wrap(sz * sy)
+    var samples: List<f32> = [0.0f32; usize.wrap(sx * sy * sz)]
+    for ox in 0..sx {
+        for oz in 0..sz {
+            for oy in 0..sy {
+                let dst = usize.wrap(ox) * stride_x + usize.wrap(oz) * stride_z + usize.wrap(oy)
+                samples[dst] = raw[usize.wrap(cv.index(ox, oy, oz))]
+            }
+        }
+    }
+    ctx.put_f32(raw)
+    let (cnt_x, coeff_x) = upscale_coeffs(xm, f32.nearest(xi) / f32.nearest(cx))
+    var sx_buf: List<f32> = [0.0f32; stride_x]
+    for i in 0..stride_x {
+        sx_buf[i] = coeff_dot(cnt_x, coeff_x, samples, i, stride_x)
+    }
+    let (cnt_z, coeff_z) = upscale_coeffs(zm, f32.nearest(zi) / f32.nearest(cz))
+    var sz_buf: List<f32> = [0.0f32; stride_z]
+    for i in 0..stride_z {
+        sz_buf[i] = coeff_dot(cnt_z, coeff_z, sx_buf, i, stride_z)
+    }
+    let (cnt_y, coeff_y) = upscale_coeffs(ym, f32.nearest(yi) / f32.nearest(cy))
+    return coeff_dot(cnt_y, coeff_y, sz_buf, 0, stride_y)
+}
+
+fn upscale_fill(p: Program, ctx: mut Context, input: usize, xm: UpscaleMode, ym: UpscaleMode, zm: UpscaleMode, cx: i32, cy: i32, cz: i32, out: mut List<f32>, v: Volume) ! Thrown {
+    if let px = plan_upsample(xm, cx, v.min_x, v.size_x, v.step_x) {
+        if let py = plan_upsample(ym, cy, v.min_y, v.size_y, v.step_y) {
+            if let pz = plan_upsample(zm, cz, v.min_z, v.size_z, v.step_z) {
+                try upscale_with_plans(p, mut ctx, input, px, py, pz, mut out, v)
+                return
+            }
+        }
+    }
+    // `sampleAndUpscaleFallback`: upsample dense block-step volume then subsample.
+    let bv = try volume(
+        (v.size_x - 1) * v.step_x + 1,
+        (v.size_y - 1) * v.step_y + 1,
+        (v.size_z - 1) * v.step_z + 1,
+        v.min_x, v.min_y, v.min_z, 1, 1, 1,
+    )
+    let bsz = bv.size()
+    if bsz < 0 {
+        fail Thrown { exception: "NegativeArraySizeException", message: "{bsz}" }
+    }
+    var buf = ctx.take_f32(usize.wrap(bsz))
+    let px = plan_upsample(xm, cx, bv.min_x, bv.size_x, 1) else fail illegal_argument("upscale plan X failed")
+    let py = plan_upsample(ym, cy, bv.min_y, bv.size_y, 1) else fail illegal_argument("upscale plan Y failed")
+    let pz = plan_upsample(zm, cz, bv.min_z, bv.size_z, 1) else fail illegal_argument("upscale plan Z failed")
+    try upscale_with_plans(p, mut ctx, input, px, py, pz, mut buf, bv)
+    for x in 0..v.size_x {
+        for z in 0..v.size_z {
+            for y in 0..v.size_y {
+                out[usize.wrap(v.index(x, y, z))] = buf[usize.wrap(bv.index(x * v.step_x, y * v.step_y, z * v.step_z))]
+            }
+        }
+    }
+    ctx.put_f32(buf)
+}
+
+fn upscale_with_plans(p: Program, ctx: mut Context, input: usize, px: AxisPlan, py: AxisPlan, pz: AxisPlan, out: mut List<f32>, v: Volume) ! Thrown {
+    if px.exactly_aligned and py.exactly_aligned and pz.exactly_aligned {
+        try fill(p, mut ctx, input, mut out, v)
+        return
+    }
+    let cv = try volume(
+        px.cell_sample_count, py.cell_sample_count, pz.cell_sample_count,
+        px.cell_sample_min_block, py.cell_sample_min_block, pz.cell_sample_min_block,
+        px.cell_sample_step, py.cell_sample_step, pz.cell_sample_step,
+    )
+    let cells = try sampled(p, mut ctx, input, cv)
+    polymorphic_upscale(px, py, pz, mut out, v, cells, cv)
+    ctx.put_f32(cells)
+}
+
+fn polymorphic_upscale(px: AxisPlan, py: AxisPlan, pz: AxisPlan, out: mut List<f32>, v: Volume, cells: List<f32>, cv: Volume) {
+    let sc_x = upscale_sample_count(px.mode)
+    let sc_y = upscale_sample_count(py.mode)
+    let sc_z = upscale_sample_count(pz.mode)
+    let stride_y = 1usize
+    let stride_z = usize.wrap(sc_y)
+    let stride_x = usize.wrap(sc_z * sc_y)
+    let cs_x = px.cell_size
+    let cs_y = py.cell_size
+    let cs_z = pz.cell_size
+    let y_inv = 1.0f32 / f32.nearest(cs_y)
+    let z_inv = 1.0f32 / f32.nearest(cs_z)
+    var tab_x_cnt = List<i32>()
+    var tab_x_c = List<[f32; 4]>()
+    for i in 0..cs_x {
+        let (cnt, c) = upscale_coeffs(px.mode, f32.nearest(i) / f32.nearest(cs_x))
+        tab_x_cnt.push(cnt)
+        tab_x_c.push(c)
+    }
+    var tab_y_cnt = List<i32>()
+    var tab_y_c = List<[f32; 4]>()
+    for i in 0..cs_y {
+        let (cnt, c) = upscale_coeffs(py.mode, f32.nearest(i) / f32.nearest(cs_y))
+        tab_y_cnt.push(cnt)
+        tab_y_c.push(c)
+    }
+    var tab_z_cnt = List<i32>()
+    var tab_z_c = List<[f32; 4]>()
+    for i in 0..cs_z {
+        let (cnt, c) = upscale_coeffs(pz.mode, f32.nearest(i) / f32.nearest(cs_z))
+        tab_z_cnt.push(cnt)
+        tab_z_c.push(c)
+    }
+    var samples: List<f32> = [0.0f32; usize.wrap(sc_x * sc_y * sc_z)]
+    var scratch_x: List<f32> = [0.0f32; stride_x]
+    var scratch_z: List<f32> = [0.0f32; stride_z]
+    for cell_z in 0..pz.cell_output_count {
+        let cell_out_z = pz.min_cell_output + cell_z * cs_z
+        for cell_x in 0..px.cell_output_count {
+            let cell_out_x = px.min_cell_output + cell_x * cs_x
+            for ox in 0..sc_x {
+                let sx = (cell_x + ox).min(cv.size_x - 1)
+                for oz in 0..sc_z {
+                    let sz = (cell_z + oz).min(cv.size_z - 1)
+                    for oy in 0..sc_y {
+                        let sy = oy.min(cv.size_y - 1)
+                        let idx = usize.wrap(ox) * stride_x + usize.wrap(oz) * stride_z + usize.wrap(oy)
+                        samples[idx] = cells[usize.wrap(cv.index(sx, sy, sz))]
+                    }
+                }
+            }
+            poly_fill_cell(px.mode, py.mode, pz.mode, cs_x, cs_y, cs_z, y_inv, z_inv, stride_x, stride_z, stride_y, tab_x_cnt, tab_x_c, tab_y_cnt, tab_y_c, tab_z_cnt, tab_z_c, mut out, v, cell_out_x, py.min_cell_output, cell_out_z, samples, mut scratch_x, mut scratch_z)
+            for cell_y in 1..py.cell_output_count {
+                let cell_out_y = py.min_cell_output + cell_y * cs_y
+                let new_oy = sc_y - 1
+                let new_sy = (cell_y + new_oy).min(cv.size_y - 1)
+                for ox in 0..sc_x {
+                    let sx = (cell_x + ox).min(cv.size_x - 1)
+                    for oz in 0..sc_z {
+                        let sz = (cell_z + oz).min(cv.size_z - 1)
+                        let col = usize.wrap(ox) * stride_x + usize.wrap(oz) * stride_z
+                        for oy in 1..sc_y {
+                            samples[col + usize.wrap(oy - 1)] = samples[col + usize.wrap(oy)]
+                        }
+                        samples[col + usize.wrap(new_oy)] = cells[usize.wrap(cv.index(sx, new_sy, sz))]
+                    }
+                }
+                poly_fill_cell(px.mode, py.mode, pz.mode, cs_x, cs_y, cs_z, y_inv, z_inv, stride_x, stride_z, stride_y, tab_x_cnt, tab_x_c, tab_y_cnt, tab_y_c, tab_z_cnt, tab_z_c, mut out, v, cell_out_x, cell_out_y, cell_out_z, samples, mut scratch_x, mut scratch_z)
+            }
+        }
+    }
+}
+
+fn poly_fill_cell(
+    _: UpscaleMode, ym: UpscaleMode, zm: UpscaleMode,
+    cs_x: i32, cs_y: i32, cs_z: i32, y_inv: f32, z_inv: f32,
+    stride_x: usize, stride_z: usize, stride_y: usize,
+    tab_x_cnt: List<i32>, tab_x_c: List<[f32; 4]>,
+    tab_y_cnt: List<i32>, tab_y_c: List<[f32; 4]>,
+    tab_z_cnt: List<i32>, tab_z_c: List<[f32; 4]>,
+    out: mut List<f32>, v: Volume,
+    cell_out_x: i32, cell_out_y: i32, cell_out_z: i32,
+    samples: List<f32>, scratch_x: mut List<f32>, scratch_z: mut List<f32>,
+) {
+    let x0 = if cs_x == 1 { 0 } else { (0).max(-cell_out_x) }
+    let y0 = if cs_y == 1 { 0 } else { (0).max(-cell_out_y) }
+    let z0 = if cs_z == 1 { 0 } else { (0).max(-cell_out_z) }
+    let x1 = if cs_x == 1 { 0 } else { cs_x.min(v.size_x - cell_out_x) - 1 }
+    let y1 = if cs_y == 1 { 0 } else { cs_y.min(v.size_y - cell_out_y) - 1 }
+    let z1 = if cs_z == 1 { 0 } else { cs_z.min(v.size_z - cell_out_z) - 1 }
+    let z_linear_y_nearest = match (zm, ym) {
+        (UpscaleMode.Linear, UpscaleMode.Nearest) => true,
+        _ => false,
+    }
+    var x = x0
+    while x <= x1 {
+        let xu = usize.wrap(x)
+        let cnt_x = tab_x_cnt[xu]
+        let cx = tab_x_c[xu]
+        for i in 0..stride_x {
+            scratch_x[i] = coeff_dot(cnt_x, cx, samples, i, stride_x)
+        }
+        if z_linear_y_nearest {
+            let v0 = scratch_x[0]
+            let v1 = scratch_x[1]
+            let vstep = (v1 - v0) * z_inv
+            var z = z0
+            while z <= z1 {
+                let val = v0 + vstep * f32.nearest(z)
+                let base = usize.wrap(v.index(cell_out_x + x, cell_out_y + y0, cell_out_z + z))
+                var y = y0
+                while y <= y1 {
+                    out[base + usize.wrap(y - y0)] = val
+                    y += 1
+                }
+                z += 1
+            }
+        } else {
+            var z = z0
+            while z <= z1 {
+                let zu = usize.wrap(z)
+                let cnt_z = tab_z_cnt[zu]
+                let cz = tab_z_c[zu]
+                for i in 0..stride_z {
+                    scratch_z[i] = coeff_dot(cnt_z, cz, scratch_x, i, stride_z)
+                }
+                let base = usize.wrap(v.index(cell_out_x + x, cell_out_y + y0, cell_out_z + z))
+                match ym {
+                    UpscaleMode.Nearest => {
+                        let val = scratch_z[0]
+                        var y = y0
+                        while y <= y1 {
+                            out[base + usize.wrap(y - y0)] = val
+                            y += 1
+                        }
+                    },
+                    UpscaleMode.Linear => {
+                        let v0 = scratch_z[0]
+                        let v1 = scratch_z[stride_y]
+                        let vstep = (v1 - v0) * y_inv
+                        var y = y0
+                        while y <= y1 {
+                            out[base + usize.wrap(y - y0)] = v0 + vstep * f32.nearest(y)
+                            y += 1
+                        }
+                    },
+                    _ => {
+                        var y = y0
+                        while y <= y1 {
+                            let yu = usize.wrap(y)
+                            out[base + usize.wrap(y - y0)] = coeff_dot(tab_y_cnt[yu], tab_y_c[yu], scratch_z, 0, stride_y)
+                            y += 1
+                        }
+                    },
+                }
+                z += 1
+            }
+        }
+        x += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 26.4 `DomainWarpFunction`
+// ---------------------------------------------------------------------------
+
+fn should_warp_naively(v: Volume, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> bool {
+    let sx = i64(max_x) - i64(min_x) + 1
+    let sy = i64(max_y) - i64(min_y) + 1
+    let sz = i64(max_z) - i64(min_z) + 1
+    // Matches Java `Math.multiplyExact`: overflow returns false (falls into `volume(...)` check).
+    if sx > 0 and sy > 0 and sx > i64.MAX / sy {
+        return false
+    }
+    let sxy = sx * sy
+    if sxy > 0 and sz > 0 and sxy > i64.MAX / sz {
+        return false
+    }
+    let count = sxy * sz
+    return count > 2147483647 or count > i64(v.size()) * 16
+}
+
+fn domain_warp_flat_xz_fill(p: Program, ctx: mut Context, input: usize, ox: usize, oz: usize, out: mut List<f32>, v: Volume) ! Thrown {
+    let n = usize.wrap(v.size())
+    var coords_x: List<i32> = [0; n]
+    var coords_z: List<i32> = [0; n]
+    var min_ix = i32.MAX
+    var min_iz = i32.MAX
+    var max_ix = i32.MIN
+    var max_iz = i32.MIN
+    try fill(p, mut ctx, ox, mut out, v)
+    for z in 0..v.size_z {
+        for x in 0..v.size_x {
+            let bx = v.block_x(x)
+            let base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                let i = base + usize.wrap(y)
+                let ix = bx + i32.saturate(out[i])
+                if ix < min_ix { min_ix = ix }
+                if ix > max_ix { max_ix = ix }
+                coords_x[i] = ix
+            }
+        }
+    }
+    try fill(p, mut ctx, oz, mut out, v)
+    for z in 0..v.size_z {
+        let bz = v.block_z(z)
+        for x in 0..v.size_x {
+            let base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                let i = base + usize.wrap(y)
+                let iz = bz + i32.saturate(out[i])
+                if iz < min_iz { min_iz = iz }
+                if iz > max_iz { max_iz = iz }
+                coords_z[i] = iz
+            }
+        }
+    }
+    if should_warp_naively(v, min_ix, 0, min_iz, max_ix, 0, max_iz) {
+        for i in 0..n {
+            out[i] = try sample(p, mut ctx, input, coords_x[i], 0, coords_z[i])
+        }
+    } else {
+        let iv = try volume(max_ix - min_ix + 1, 1, max_iz - min_iz + 1, min_ix, 0, min_iz, 1, 1, 1)
+        let buf = try sampled(p, mut ctx, input, iv)
+        for i in 0..n {
+            out[i] = buf[usize.wrap(iv.index(coords_x[i] - min_ix, 0, coords_z[i] - min_iz))]
+        }
+        ctx.put_f32(buf)
+    }
+}
+
+fn domain_warp_fill(p: Program, ctx: mut Context, input: usize, ox: usize, oy: usize, oz: usize, out: mut List<f32>, v: Volume) ! Thrown {
+    let n = usize.wrap(v.size())
+    var coords_x: List<i32> = [0; n]
+    var coords_y: List<i32> = [0; n]
+    var coords_z: List<i32> = [0; n]
+    var min_ix = i32.MAX
+    var min_iy = i32.MAX
+    var min_iz = i32.MAX
+    var max_ix = i32.MIN
+    var max_iy = i32.MIN
+    var max_iz = i32.MIN
+    try fill(p, mut ctx, ox, mut out, v)
+    for z in 0..v.size_z {
+        for x in 0..v.size_x {
+            let bx = v.block_x(x)
+            let base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                let i = base + usize.wrap(y)
+                let ix = bx + i32.saturate(out[i])
+                if ix < min_ix { min_ix = ix }
+                if ix > max_ix { max_ix = ix }
+                coords_x[i] = ix
+            }
+        }
+    }
+    try fill(p, mut ctx, oy, mut out, v)
+    for z in 0..v.size_z {
+        for x in 0..v.size_x {
+            let base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                let i = base + usize.wrap(y)
+                let iy = v.block_y(y) + i32.saturate(out[i])
+                if iy < min_iy { min_iy = iy }
+                if iy > max_iy { max_iy = iy }
+                coords_y[i] = iy
+            }
+        }
+    }
+    try fill(p, mut ctx, oz, mut out, v)
+    for z in 0..v.size_z {
+        let bz = v.block_z(z)
+        for x in 0..v.size_x {
+            let base = usize.wrap(v.index(x, 0, z))
+            for y in 0..v.size_y {
+                let i = base + usize.wrap(y)
+                let iz = bz + i32.saturate(out[i])
+                if iz < min_iz { min_iz = iz }
+                if iz > max_iz { max_iz = iz }
+                coords_z[i] = iz
+            }
+        }
+    }
+    if should_warp_naively(v, min_ix, min_iy, min_iz, max_ix, max_iy, max_iz) {
+        for i in 0..n {
+            out[i] = try sample(p, mut ctx, input, coords_x[i], coords_y[i], coords_z[i])
+        }
+    } else {
+        let iv = try volume(max_ix - min_ix + 1, max_iy - min_iy + 1, max_iz - min_iz + 1, min_ix, min_iy, min_iz, 1, 1, 1)
+        let buf = try sampled(p, mut ctx, input, iv)
+        for i in 0..n {
+            out[i] = buf[usize.wrap(iv.index(coords_x[i] - min_ix, coords_y[i] - min_iy, coords_z[i] - min_iz))]
+        }
+        ctx.put_f32(buf)
     }
 }

@@ -22,6 +22,7 @@ import registry.songs.{JukeboxSong, Songs}
 import server.log.{Entry}
 import std.palette.{BitStorage}
 import storage.chunk.{ChunkData, Upgrade}
+import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
 import world.chunk.{HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.pos.{BlockPos}
@@ -193,6 +194,8 @@ pub struct RegionChunk {
     pub pending_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
     /// Live light data for a chunk of the running level (CAL-1456); none during worldgen.
     pub light: LightData? = none
+    /// Per-block 16 × 16 × 16 biomes upscaled at `ChunkStatus.BIOMES` via `CachedChunkBiomeResolver`.
+    pub upscaled_biomes: List<BiomeContainer> = List<BiomeContainer>()
 }
 
 impl RegionChunk {
@@ -664,12 +667,19 @@ impl RegionChunk {
         let min_section = min_y >> 4
         var states: List<u16> = [u16.wrap(facts.ids.air_state); count * 4096]
         var placed: List<bool> = [false; count]
+        var saved_biomes = List<BiomeContainer?>()
+        for _ in 0..count {
+            saved_biomes.push(none)
+        }
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
             let i = section.y - min_section
             if i < 0 or usize.wrap(i) >= count or placed[usize.wrap(i)] {
                 continue
+            }
+            if let b = section.biomes.take() {
+                saved_biomes[usize.wrap(i)] = some(b)
             }
             let blocks = section.blocks.take() else continue
             placed[usize.wrap(i)] = true
@@ -692,6 +702,23 @@ impl RegionChunk {
         }
         let filled = Filled { min_y: min_y, height: height, states: states, ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
         var c = RegionChunk.of(facts, filled)
+        var all_biomes = true
+        for sb in saved_biomes {
+            if sb == none {
+                all_biomes = false
+                break
+            }
+        }
+        if all_biomes {
+            var ub = List<BiomeContainer>()
+            ub.reserve(count)
+            for sb in saved_biomes {
+                if let b = sb {
+                    ub.push(b.copy())
+                }
+            }
+            c.upscaled_biomes = ub
+        }
         for kind in [WORLD_SURFACE_WG, OCEAN_FLOOR_WG, WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
             let k = usize.wrap(kind)
             let longs = maps[k].take() ?? List<i64>()
@@ -773,7 +800,7 @@ impl RegionChunk {
     /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
     /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
     pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
-        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, .. } = old
+        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
         var f = padded(made ?? old_filled)
         let air = facts.ids.air_state
         var bedrock = air
@@ -796,6 +823,7 @@ impl RegionChunk {
         c.entities = entities
         c.upgrade = upgrade
         c.upgrading = upgrading
+        c.upscaled_biomes = old_biomes
         return c
     }
 
@@ -846,10 +874,16 @@ impl RegionChunk {
                         let b3 = sp.add(i + 3).read()
                         if (b0 | b1 | b2 | b3) != 0u16 {
                             plain = false
-                            if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
-                            if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
-                            if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
-                            if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                            if b0 == b1 and b0 == b2 and b0 == b3 {
+                                if (ep.add(usize(b0)).read() & AIR) == 0 {
+                                    n += 4
+                                }
+                            } else {
+                                if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
+                                if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
+                                if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
+                                if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                            }
                         }
                         i += 4
                     }
@@ -964,6 +998,8 @@ pub struct Region {
     pub ore_data: List<f64>? = none
     pub ore_y_sq: List<f64>? = none
     pub ore_z_sq: List<f64>? = none
+    pub ore_min_y: List<i32>? = none
+    pub ore_max_y: List<i32>? = none
     pub place_pos: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     pub place_idx: List<usize> = List<usize>()
     pub place_mod: List<(i32, i32, i32)>? = none
@@ -998,6 +1034,8 @@ pub struct Region {
     /// imposter, each place once, in order, which vanilla changes in the live chunk, for the level
     /// to take as they're left, `imposter_block_entities` (CAL-1245).
     pub imposter_data: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    /// Bitmask of chunks `0..15` modified during decoration (used to skip unmodified neighbor snapshots).
+    pub dirty_chunks: u16 = 0u16
 }
 
 /// A structure's piece, its structure's name and its box's corners, least and most.
@@ -1107,7 +1145,7 @@ impl Region {
     }
 
     /// The index of the chunk holding `x`, `z` among the nine, or `none` past them.
-    fn chunk_at(self, x: i32, z: i32) -> usize? {
+    pub fn chunk_at(self, x: i32, z: i32) -> usize? {
         let r = self.chunk_reach
         if r == 1 {
             let dx = u32.wrap((x >> 4) - self.cx + 1)
@@ -1211,6 +1249,9 @@ impl Region {
             return
         }
         let c = self.chunk_at(x, z) else return
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         self.note(Placing.Section(x, y, z, state))
         let i = index(self.min_y, x, y, z)
         // Into the full chunk an imposter wraps, whose sections it gives, noted for the level to
@@ -1489,6 +1530,9 @@ impl Region {
         self.reach(c, i, facts.ids.air_state)
         let old = u32(self.chunks[c].filled.states[i])
         self.chunks[c].filled.states[i] = u16.wrap(state)
+        if old != state and c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
             if section < 64usize {
@@ -1644,13 +1688,23 @@ impl Region {
         if self.outside(y) or self.chunks[c].imposter {
             return
         }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         let packed = (x & 15) | ((y & 15) << 4) | ((z & 15) << 8)
         self.chunks[c].filled.marked[usize.wrap((y - self.min_y) >> 4)].push(u16.wrap(packed))
     }
 
-    /// `getBiome`: the biome the biome manager zooms to at the block, from the nine chunks.
-    /// Past the nine, the region throws as `getChunk` does: their biomes may not be read.
+    /// `getBiome`: in 26.4 reads directly from the chunk's upscaled 16 × 16 × 16 `BiomeContainer`
+    /// when populated (falling back to `zoom.at` otherwise). Past the region, throws as `getChunk`.
     pub fn biome(self, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        let c = self.chunk_at(x, z) else fail Thrown { exception: "ReportedException", message: "Exception generating new chunk" }
+        if not self.chunks[c].upscaled_biomes.is_empty() {
+            let max_y = self.min_y + self.height - 1
+            let cy = if y < self.min_y { self.min_y } else { y.min(max_y) }
+            let sec = usize.wrap((cy - self.min_y) >> 4)
+            return i32.wrap(self.chunks[c].upscaled_biomes[sec].get(x & 15, cy & 15, z & 15))
+        }
         return match self.zoom.at(x, y, z) {
             ok(b) => b,
             err(_) => fail Thrown { exception: "ReportedException", message: "Exception generating new chunk" },
@@ -1705,6 +1759,9 @@ impl Region {
         // An imposter's `addEntity` drops it (CAL-1185).
         if self.chunks[c].imposter {
             return
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         self.chunks[c].entities.push(tag)
     }
@@ -1846,6 +1903,9 @@ impl Region {
     fn data_changed(mut self, x: i32, y: i32, z: i32) {
         self.note(Placing.Data(x, y, z))
         let c = self.chunk_at(x, z) else return
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         if self.chunks[c].imposter and not self.imposter_data.contains((x, y, z)) {
             self.imposter_data.push((x, y, z))
         }
@@ -2093,9 +2153,21 @@ impl BlockAccess for Region {
     /// `getBlockState`: void air outside the world, air in a section of only air and in the
     /// empty chunks past the nine.
     fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
-        let c = self.chunk_at(x, z) else {
-            try self.check_far(x, z)
-            return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+        var c: usize = 0
+        if self.chunk_reach == 1 {
+            let dx = u32.wrap((x >> 4) - self.cx + 1)
+            let dz = u32.wrap((z >> 4) - self.cz + 1)
+            if dx >= 3u32 or dz >= 3u32 {
+                try self.check_far(x, z)
+                return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+            }
+            c = usize(dz * 3u32 + dx)
+        } else {
+            let cc = self.chunk_at(x, z) else {
+                try self.check_far(x, z)
+                return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+            }
+            c = cc
         }
         let ry = y - self.min_y
         if u32.wrap(ry) >= u32.wrap(self.height) {
@@ -2159,6 +2231,9 @@ impl BlockAccess for Region {
                 return
             }
         }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         self.chunks[c].block_ticks.push(Tick { kind: block, x: x, y: y, z: z, priority: priority })
     }
 
@@ -2176,6 +2251,9 @@ impl BlockAccess for Region {
             if t.kind == fluid and t.x == x and t.y == y and t.z == z {
                 return
             }
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         self.chunks[c].fluid_ticks.push(Tick { kind: fluid, x: x, y: y, z: z, priority: 0 })
     }

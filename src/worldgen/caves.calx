@@ -2,22 +2,22 @@
 /// large dripstone, and geodes, read as their codecs read them and placed as 26.3 places them.
 module worldgen.caves
 
-import json.tree.{Member}
+import json.tree.{Member, as_string}
 import math.mth.{SinTable}
 import pack.data.{Data}
 import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
-import std.java.math.{log, pow}
+import std.java.math.{cos, log, pow, sin}
 import world.chunk.{WORLD_SURFACE_WG}
-import worldgen.codec.{bool_of, double_of, field, float_range, float_range_field, int_of, int_range_field, map_of, no_key}
+import worldgen.codec.{bool_field, bool_of, double_of, field, float_range, float_range_field, int_of, int_range_field, map_of, no_key}
 import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, Facts, UP, direction_name, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.normal.{parity}
-import worldgen.predicates.{Readers, list_of, read_blocks, read_state}
+import worldgen.predicates.{Pred, Readers, list_of, read_blocks, read_pred, read_state, test_region}
 import worldgen.providers.{FloatProvider, IntProvider, between_inclusive, clamp_float, float_between, float_provider_field, gaussian, int_provider_field, read_int_range}
 import worldgen.region.{Region}
-import worldgen.state_providers.{Providers, get_state}
+import worldgen.state_providers.{Providers, get_state, optional_state}
 import worldgen.survive.{Env}
 
 /// `(float) (Math.PI * 2)`.
@@ -36,6 +36,11 @@ pub struct Speleothem {
     radius3: f32
 }
 
+/// `SpeleothemClusterFeature.PlacementMode`.
+const MODE_FLOOR_AND_CEILING: u8 = 0u8
+const MODE_FLOOR_ONLY: u8 = 1u8
+const MODE_CEILING_ONLY: u8 = 2u8
+
 /// A `speleothem_cluster`: columns of pointed blocks from floor and ceiling, with pools.
 pub struct Cluster {
     base: u32
@@ -52,10 +57,14 @@ pub struct Cluster {
     edge_chance: f32
     edge_distance: i32
     center_distance: i32
+    placement_mode: u8
+    set_attached: bool
+    allow_water: bool
 }
 
-/// A `large_dripstone`: a thick stalactite and stalagmite, perhaps bent by wind.
-pub struct LargeDripstone {
+/// A `large_speleothem`: a thick stalactite and stalagmite, perhaps bent by wind.
+pub struct LargeSpeleothem {
+    base: u32
     replaceable: BlockSet
     search: i32
     radius: IntProvider
@@ -66,6 +75,24 @@ pub struct LargeDripstone {
     wind: FloatProvider
     wind_radius: i32
     wind_bluntness: f32
+}
+
+/// A `crevasse`: a tapered two-branch crack carved into a surface, filled at the bottom, and capped.
+pub struct Crevasse {
+    max_width: i32
+    max_length: i32
+    min_footprint: i32
+    cursor_search: i32
+    column_search: i32
+    twistiness: f32
+    tapering: f32
+    turn_factor: f32
+    carve_depth: IntProvider
+    fill_depth: IntProvider
+    surface_block: usize
+    fill_block: usize
+    carvable_blocks: Pred
+    acceptable_barrier: Pred
 }
 
 /// A `geode`: shells of blocks around points, a crack, and crystals inside.
@@ -161,6 +188,33 @@ pub fn read_speleothem(f: Facts, rd: Readers, m: List<Member>) -> Speleothem ! S
 }
 
 pub fn read_cluster(f: Facts, rd: Readers, m: List<Member>) -> Cluster ! String {
+    var placement_mode = MODE_FLOOR_AND_CEILING
+    var set_attached = false
+    var allow_water = true
+    if let ov = field(m, "placement_options") {
+        let om = try map_of(ov)
+        let pmv = field(om, "placement_mode") else fail no_key("placement_mode", om)
+        let pms = as_string(pmv) else fail "Not a string: {pmv}"
+        if pms == "floor_and_ceiling" {
+            placement_mode = MODE_FLOOR_AND_CEILING
+        } else if pms == "floor_only" {
+            placement_mode = MODE_FLOOR_ONLY
+        } else if pms == "ceiling_only" {
+            placement_mode = MODE_CEILING_ONLY
+        } else {
+            fail "Unknown element name:{pms}"
+        }
+        let btv = field(om, "base_block_transformer") else fail no_key("base_block_transformer", om)
+        let bts = as_string(btv) else fail "Not a string: {btv}"
+        if bts == "none" {
+            set_attached = false
+        } else if bts == "set_attached" {
+            set_attached = true
+        } else {
+            fail "Unknown element name:{bts}"
+        }
+        allow_water = try bool_field(om, "allow_water_placement")
+    }
     return Cluster {
         base: try block_field(f, m, "base_block"),
         pointed: try block_field(f, m, "pointed_block"),
@@ -176,11 +230,15 @@ pub fn read_cluster(f: Facts, rd: Readers, m: List<Member>) -> Cluster ! String 
         edge_chance: try float_range_field(m, "chance_of_speleothem_at_max_distance_from_center", 0.0f32, 1.0f32),
         edge_distance: try int_range_field(m, "max_distance_from_edge_affecting_chance_of_speleothem", 1, 64),
         center_distance: try int_range_field(m, "max_distance_from_center_affecting_height_bias", 1, 64),
+        placement_mode: placement_mode,
+        set_attached: set_attached,
+        allow_water: allow_water,
     }
 }
 
-pub fn read_large_dripstone(f: Facts, rd: Readers, m: List<Member>) -> LargeDripstone ! String {
-    return LargeDripstone {
+pub fn read_large_speleothem(f: Facts, rd: Readers, m: List<Member>) -> LargeSpeleothem ! String {
+    return LargeSpeleothem {
+        base: try block_field(f, m, "base_block"),
         replaceable: try blocks_field(f, rd, m, "replaceable_blocks"),
         search: try optional_int(m, "floor_to_ceiling_search_range", 1, 512, 30),
         radius: try int_provider_field(m, "column_radius", 1, 16),
@@ -191,6 +249,27 @@ pub fn read_large_dripstone(f: Facts, rd: Readers, m: List<Member>) -> LargeDrip
         wind: try float_provider_field(m, "wind_speed", some(0.0f32), some(2.0f32)),
         wind_radius: try int_range_field(m, "min_radius_for_wind", 0, 100),
         wind_bluntness: try float_range_field(m, "min_bluntness_for_wind", 0.0f32, 5.0f32),
+    }
+}
+
+pub fn read_crevasse(ps: mut Providers, zip: Data, f: Facts, rd: Readers, m: List<Member>) -> Crevasse ! String {
+    let cbv = field(m, "carvable_blocks") else fail no_key("carvable_blocks", m)
+    let abv = field(m, "acceptable_barrier") else fail no_key("acceptable_barrier", m)
+    return Crevasse {
+        max_width: try int_range_field(m, "max_width", 2, 8),
+        max_length: try int_range_field(m, "max_length", 4, 16),
+        min_footprint: try int_range_field(m, "min_footprint", 1, 32),
+        cursor_search: try int_range_field(m, "cursor_surface_search_range", 1, i32.MAX),
+        column_search: try int_range_field(m, "column_surface_search_range", 1, i32.MAX),
+        twistiness: try float_range_field(m, "twistiness", 0.0f32, 16.0f32),
+        tapering: try float_range_field(m, "tapering", 0.0f32, 1.0f32),
+        turn_factor: try float_range_field(m, "turn_factor", 0.0f32, 1.0f32),
+        carve_depth: try int_provider_field(m, "carve_depth", 1, i32.MAX),
+        fill_depth: try int_provider_field(m, "fill_depth", 1, i32.MAX),
+        surface_block: try provider_field(mut ps, zip, f, rd, m, "surface_block"),
+        fill_block: try provider_field(mut ps, zip, f, rd, m, "fill_block"),
+        carvable_blocks: try read_pred(f, rd, cbv),
+        acceptable_barrier: try read_pred(f, rd, abv),
     }
 }
 
@@ -280,36 +359,38 @@ fn place_base(f: Facts, r: mut Region, x: i32, y: i32, z: i32, base: u32, replac
 }
 
 // `growSpeleothem`: from the start toward the tip, base, middles, frustum and tip, where the
-// block behind the start is a base.
-fn grow_speleothem(f: Facts, r: mut Region, x: i32, y: i32, z: i32, tip: i32, height: i32, merged: bool, base: u32, pointed: u32, replaceable: BlockSet) ! Thrown {
+// block behind the start is a base, optionally setting `attached=true` on the base block.
+fn grow_speleothem(f: Facts, r: mut Region, x: i32, y: i32, z: i32, tip: i32, height: i32, merged: bool, base: u32, pointed: u32, replaceable: BlockSet, set_attached: bool) ! Thrown {
     let back = opposite(tip)
     if not is_base(f, try r.state(f, x + step_x(back), y + step_y(back), z + step_z(back)), base, replaceable) {
         return
     }
-    var parts = List<String>()
-    if height >= 3 {
-        parts.push(String("base"))
-        for _ in 0..height - 3 {
-            parts.push(String("middle"))
-        }
-    }
-    if height >= 2 {
-        parts.push(String("frustum"))
-    }
-    if height >= 1 {
-        parts.push(if merged { String("tip_merge") } else { String("tip") })
-    }
     var px = x
     var py = y
     var pz = z
-    for part in parts {
+    var rem = height
+    while rem > 0 {
+        let is_base_block = rem == height
+        let part = if rem == 2 {
+            String("frustum")
+        } else if rem == 1 {
+            if merged { String("tip_merge") } else { String("tip") }
+        } else if is_base_block {
+            String("base")
+        } else {
+            String("middle")
+        }
         var state = try f.with_name(f.default_state(pointed), "vertical_direction", direction_name(tip))
         state = try f.with_name(state, "thickness", part)
+        if is_base_block and set_attached {
+            state = f.try_bool(state, String("attached"), true)
+        }
         state = try f.with_bool(state, "waterlogged", f.is_water(try r.state(f, px, py, pz)))
         _ = r.set_block(f, px, py, pz, state, 2)
         px += step_x(tip)
         py += step_y(tip)
         pz += step_z(tip)
+        rem -= 1
     }
 }
 
@@ -354,7 +435,7 @@ pub fn place_speleothem<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, s
     if rand.next_float() < s.taller and empty_or_water(f, try r.state(f, x + step_x(tip), y + step_y(tip), z + step_z(tip))) {
         height = 2
     }
-    try grow_speleothem(f, mut r, x, y, z, tip, height, false, s.base, s.pointed, s.replaceable)
+    try grow_speleothem(f, mut r, x, y, z, tip, height, false, s.base, s.pointed, s.replaceable, false)
     return true
 }
 
@@ -372,31 +453,46 @@ impl Column {
     }
 }
 
-// `Column.scan`, inside where it's empty or water: the edge as a block neither, or, for large
-// dripstone, a base or lava.
-fn scan(f: Facts, r: Region, x: i32, y: i32, z: i32, range: i32, large: bool, replaceable: BlockSet) -> Column? ! Thrown {
-    if not empty_or_water(f, try r.state(f, x, y, z)) {
+fn can_place_at(f: Facts, s: u32, allow_water: bool) -> bool {
+    return if allow_water { empty_or_water(f, s) } else { f.is_air(s) }
+}
+
+// `Column.scan`, inside where `can_place_at` holds: the edge as a block neither empty nor water,
+// or, for large speleothem, a base or lava.
+fn scan(f: Facts, r: Region, x: i32, y: i32, z: i32, range: i32, large: bool, base: u32, replaceable: BlockSet, allow_water: bool) -> Column? ! Thrown {
+    if not can_place_at(f, try r.state(f, x, y, z), allow_water) {
         return none
     }
-    let ceiling = try scan_toward(f, r, x, y, z, range, large, replaceable, 1)
-    let floor = try scan_toward(f, r, x, y, z, range, large, replaceable, -1)
+    let ceiling = try scan_toward(f, r, x, y, z, range, large, base, replaceable, allow_water, 1)
+    let floor = try scan_toward(f, r, x, y, z, range, large, base, replaceable, allow_water, -1)
     return some(Column { floor: floor, ceiling: ceiling })
 }
 
-fn scan_toward(f: Facts, r: Region, x: i32, y: i32, z: i32, range: i32, large: bool, replaceable: BlockSet, step: i32) -> i32? ! Thrown {
+fn scan_toward(f: Facts, r: Region, x: i32, y: i32, z: i32, range: i32, large: bool, base: u32, replaceable: BlockSet, allow_water: bool, step: i32) -> i32? ! Thrown {
     var py = y
     var i = 1
-    while i < range and empty_or_water(f, try r.state(f, x, py, z)) {
+    while i < range and can_place_at(f, try r.state(f, x, py, z), allow_water) {
         py += step
         i += 1
     }
     let s = try r.state(f, x, py, z)
     let edge = if large {
-        is_base(f, s, f.ids.dripstone_block, replaceable) or f.is(s, f.ids.lava)
+        is_base(f, s, base, replaceable) or f.is(s, f.ids.lava)
     } else {
         not f.is_air(s) and not f.is(s, f.ids.water)
     }
     return if edge { some(py) } else { none }
+}
+
+// `SpeleothemClusterFeature.getAvailableSpeleothemHeight`.
+fn available_speleothem_height(f: Facts, r: Region, x: i32, y: i32, z: i32, step: i32, desired: i32, allow_water: bool) -> i32 ! Thrown {
+    var py = y
+    var avail = 0
+    while avail < desired and can_place_at(f, try r.state(f, x, py, z), allow_water) {
+        avail += 1
+        py += step
+    }
+    return avail
 }
 
 // `Mth.clampedMap` of floats.
@@ -445,15 +541,16 @@ pub fn place_cluster<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: C
 
 // `SpeleothemClusterFeature.placeColumn`.
 fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Cluster, x: i32, y: i32, z: i32, dx: i32, dz: i32, wetness: f32, chance: f64, cluster_height: i32, density: f32) ! Thrown {
-    let base = try scan(f, r, x, y, z, c.search, false, c.replaceable) else return
-    let ceiling = base.ceiling
-    if ceiling == none and base.floor == none {
+    let scanned = try scan(f, r, x, y, z, c.search, false, c.base, c.replaceable, c.allow_water) else return
+    let ceiling = if c.placement_mode != MODE_FLOOR_ONLY { scanned.ceiling } else { none }
+    let base_floor = if c.placement_mode != MODE_CEILING_ONLY { scanned.floor } else { none }
+    if ceiling == none and base_floor == none {
         return
     }
     let want_pool = rand.next_float() < wetness
-    var floor = base.floor
+    var floor = base_floor
     if want_pool {
-        if let fy = base.floor {
+        if let fy = base_floor {
             if try can_place_pool(f, r, c, x, fy, z) {
                 floor = some(fy - 1)
                 _ = r.set_block(f, x, fy, z, f.ids.water_state, 2)
@@ -461,15 +558,25 @@ fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Clus
         }
     }
     let column = Column { floor: floor, ceiling: ceiling }
+    let col_max_height = if c.placement_mode != MODE_FLOOR_AND_CEILING {
+        match scanned.height() {
+            some(h) => cluster_height.min(h),
+            none => cluster_height,
+        }
+    } else {
+        cluster_height
+    }
     let want_stalactite = rand.next_double() < chance
     var stalactite = 0
     if let cy = ceiling {
         if want_stalactite and not f.is(try r.state(f, x, cy, z), f.ids.lava) {
             let thickness = try c.thickness.sample(mut rand)
             try replace_with_base(f, mut r, x, cy, z, thickness, 1, c.base, c.replaceable)
-            var max_height = cluster_height
-            if let fy = floor {
-                max_height = cluster_height.min(cy - fy)
+            var max_height = col_max_height
+            if c.placement_mode == MODE_FLOOR_AND_CEILING {
+                if let fy = floor {
+                    max_height = cluster_height.min(cy - fy)
+                }
             }
             stalactite = speleothem_height(mut rand, c, dx, dz, density, max_height)
         }
@@ -484,7 +591,7 @@ fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Clus
                 let diff = try between_inclusive(mut rand, -c.height_diff, c.height_diff)
                 stalagmite = (stalactite + diff).max(0)
             } else {
-                stalagmite = speleothem_height(mut rand, c, dx, dz, density, cluster_height)
+                stalagmite = speleothem_height(mut rand, c, dx, dz, density, col_max_height)
             }
         }
     }
@@ -501,6 +608,12 @@ fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Clus
             }
         }
     }
+    if let cy = ceiling {
+        actual_stalactite = try available_speleothem_height(f, r, x, cy - 1, z, -1, actual_stalactite, c.allow_water)
+    }
+    if let fy = floor {
+        actual_stalagmite = try available_speleothem_height(f, r, x, fy + 1, z, 1, actual_stalagmite, c.allow_water)
+    }
     var merge = rand.next_boolean() and actual_stalactite > 0 and actual_stalagmite > 0
     if merge {
         merge = match column.height() {
@@ -509,10 +622,10 @@ fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Clus
         }
     }
     if let cy = ceiling {
-        try grow_speleothem(f, mut r, x, cy - 1, z, DOWN, actual_stalactite, merge, c.base, c.pointed, c.replaceable)
+        try grow_speleothem(f, mut r, x, cy - 1, z, DOWN, actual_stalactite, merge, c.base, c.pointed, c.replaceable, c.set_attached)
     }
     if let fy = floor {
-        try grow_speleothem(f, mut r, x, fy + 1, z, UP, actual_stalagmite, merge, c.base, c.pointed, c.replaceable)
+        try grow_speleothem(f, mut r, x, fy + 1, z, UP, actual_stalagmite, merge, c.base, c.pointed, c.replaceable, c.set_attached)
     }
 }
 
@@ -631,12 +744,12 @@ fn spike_height(distance: f64, radius: f64, scale: f64, bluntness: f64) -> f64 {
     return h / 0.384 * radius
 }
 
-/// `LargeDripstoneFeature.place`.
-pub fn place_large_dripstone<T: RandomSource>(f: Facts, sin: SinTable, r: mut Region, rand: mut T, l: LargeDripstone, x: i32, y: i32, z: i32) -> bool ! Thrown {
+/// `LargeSpeleothemFeature.place`.
+pub fn place_large_speleothem<T: RandomSource>(f: Facts, sin_tbl: SinTable, r: mut Region, rand: mut T, l: LargeSpeleothem, x: i32, y: i32, z: i32) -> bool ! Thrown {
     if not empty_or_water(f, try r.state(f, x, y, z)) {
         return false
     }
-    let column = try scan(f, r, x, y, z, l.search, true, l.replaceable) else return false
+    let column = try scan(f, r, x, y, z, l.search, true, l.base, l.replaceable, true) else return false
     let fy = column.floor else return false
     let cy = column.ceiling else return false
     let height = cy - fy - 1
@@ -656,24 +769,24 @@ pub fn place_large_dripstone<T: RandomSource>(f: Facts, sin: SinTable, r: mut Re
         wind = Wind {
             on: true,
             origin_y: y,
-            x: f64(sin.cos(f64(direction)) * speed),
-            z: f64(sin.sin(f64(direction)) * speed),
+            x: f64(sin_tbl.cos(f64(direction)) * speed),
+            z: f64(sin_tbl.sin(f64(direction)) * speed),
             max: 16 - radius,
         }
     }
-    let stalactite_ok = try move_back(f, sin, r, mut stalactite, wind)
-    let stalagmite_ok = try move_back(f, sin, r, mut stalagmite, wind)
+    let stalactite_ok = try move_back(f, sin_tbl, r, mut stalactite, wind)
+    let stalagmite_ok = try move_back(f, sin_tbl, r, mut stalagmite, wind)
     if stalactite_ok {
-        try place_drip(f, mut r, mut rand, stalactite, wind)
+        try place_drip(f, mut r, mut rand, stalactite, wind, l.base)
     }
     if stalagmite_ok {
-        try place_drip(f, mut r, mut rand, stalagmite, wind)
+        try place_drip(f, mut r, mut rand, stalagmite, wind, l.base)
     }
     return true
 }
 
 // `moveBackUntilBaseIsInsideStoneAndShrinkRadiusIfNecessary`.
-fn move_back(f: Facts, sin: SinTable, r: Region, d: mut Drip, wind: Wind) -> bool ! Thrown {
+fn move_back(f: Facts, sin_tbl: SinTable, r: Region, d: mut Drip, wind: Wind) -> bool ! Thrown {
     while d.radius > 1 {
         var ny = d.y
         let tries = 10.min(d.height_at(0.0f32))
@@ -681,7 +794,7 @@ fn move_back(f: Facts, sin: SinTable, r: Region, d: mut Drip, wind: Wind) -> boo
             if f.is(try r.state(f, d.x, ny, d.z), f.ids.lava) {
                 return false
             }
-            if try embedded(f, sin, r, d.x + wind.offset_x(ny), ny, d.z + wind.offset_z(ny), d.radius) {
+            if try embedded(f, sin_tbl, r, d.x + wind.offset_x(ny), ny, d.z + wind.offset_z(ny), d.radius) {
                 d.y = ny
                 return true
             }
@@ -693,15 +806,15 @@ fn move_back(f: Facts, sin: SinTable, r: Region, d: mut Drip, wind: Wind) -> boo
 }
 
 // `SpeleothemUtils.isCircleMostlyEmbeddedInStone`.
-fn embedded(f: Facts, sin: SinTable, r: Region, x: i32, y: i32, z: i32, radius: i32) -> bool ! Thrown {
+fn embedded(f: Facts, sin_tbl: SinTable, r: Region, x: i32, y: i32, z: i32, radius: i32) -> bool ! Thrown {
     if empty_water_or_lava(f, try r.state(f, x, y, z)) {
         return false
     }
     let increment = 6.0f32 / f32.nearest(radius)
     var angle = 0.0f32
     while angle < TWO_PI_F32 {
-        let dx = i32.saturate(sin.cos(f64(angle)) * f32.nearest(radius))
-        let dz = i32.saturate(sin.sin(f64(angle)) * f32.nearest(radius))
+        let dx = i32.saturate(sin_tbl.cos(f64(angle)) * f32.nearest(radius))
+        let dz = i32.saturate(sin_tbl.sin(f64(angle)) * f32.nearest(radius))
         if empty_water_or_lava(f, try r.state(f, x + dx, y, z + dz)) {
             return false
         }
@@ -710,9 +823,9 @@ fn embedded(f: Facts, sin: SinTable, r: Region, x: i32, y: i32, z: i32, radius: 
     return true
 }
 
-// `LargeDripstone.placeBlocks`.
-fn place_drip<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, d: Drip, wind: Wind) ! Thrown {
-    let block = f.default_state(f.ids.dripstone_block)
+// `LargeSpeleothem.placeBlocks`.
+fn place_drip<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, d: Drip, wind: Wind, base: u32) ! Thrown {
+    let block = f.default_state(base)
     let stone = f.tag("minecraft:base_stone_overworld")
     for dx in -d.radius..d.radius + 1 {
         for dz in -d.radius..d.radius + 1 {
@@ -802,22 +915,213 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
     var potential = List<i32>()
     let lo = g.min_offset
     let hi = g.max_offset
+    let n_pts = px.len()
+    let max_noise_mag = if noise.range.is_nai() {
+        f64.INFINITY
+    } else {
+        f64(noise.range.min.abs().max(noise.range.max.abs())) * g.noise_multiplier.abs() * 1.0001 + 1.0e-6
+    }
+    let noise_margin = f64(i32.wrap(n_pts)) * max_noise_mag
+    let can_bound = n_pts > 0 and max_noise_mag.is_finite()
+    // Coarse per-point distance-squared threshold above which `sum(1/sqrt(d2_i)) + noise_margin < outer_crust`.
+    let gap = outer_crust - noise_margin
+    let coarse_d2 = if can_bound and gap > 1.0e-9 {
+        let ratio = f64(i32.wrap(n_pts)) / gap
+        ratio * ratio
+    } else {
+        f64.INFINITY
+    }
+    let use_stack_pts = n_pts <= 16
+    var px_s: [i32; 16] = [0; 16]
+    var py_s: [i32; 16] = [0; 16]
+    var pz_s: [i32; 16] = [0; 16]
+    var off_s: [f64; 16] = [0.0; 16]
+    if use_stack_pts {
+        for i in 0..n_pts {
+            px_s[i] = px[i]
+            py_s[i] = py[i]
+            pz_s[i] = pz[i]
+            off_s[i] = f64(offsets[i])
+        }
+    }
+    var yz2_s: [f64; 16] = [0.0; 16]
+    let row_n = usize.wrap((hi - lo + 1).max(0))
+    let use_row_batch = use_stack_pts and can_bound and row_n <= 64
+    let batch_fill = use_row_batch and ps.is_noise_provider(g.filling)
+    let batch_inner = use_row_batch and ps.is_noise_provider(g.inner)
+    let batch_mid = use_row_batch and ps.is_noise_provider(g.middle)
+    let batch_out = use_row_batch and ps.is_noise_provider(g.outer)
+    let any_prov_batch = batch_fill or batch_inner or batch_mid or batch_out
+    var row_mask: [u8; 64] = [0u8; 64]
+    var row_noise: [f32; 64] = [0.0f32; 64]
+    var row_inv: [f64; 1024] = [0.0; 1024]
+    var row_shell: [f64; 64] = [0.0; 64]
+    var row_noff: [f64; 64] = [0.0; 64]
+    var row_kind: [u8; 64] = [0u8; 64]
+    var fill_mask: [u8; 64] = [0u8; 64]
+    var in_mask: [u8; 64] = [0u8; 64]
+    var mid_mask: [u8; 64] = [0u8; 64]
+    var out_mask: [u8; 64] = [0u8; 64]
+    var fill_st: [u32; 64] = [0u32; 64]
+    var in_st: [u32; 64] = [0u32; 64]
+    var mid_st: [u32; 64] = [0u32; 64]
+    var out_st: [u32; 64] = [0u32; 64]
     for bz in z + lo..z + hi + 1 {
         for by in y + lo..y + hi + 1 {
-            for bx in x + lo..x + hi + 1 {
-                let noise_offset = f64(noise.get(f64(bx), f64(by), f64(bz))) * g.noise_multiplier
+            if use_stack_pts {
+                var min_yz2 = f64.INFINITY
+                for i in 0..n_pts {
+                    let ddy = f64(by - py_s[i])
+                    let ddz = f64(bz - pz_s[i])
+                    let v = ddy * ddy + ddz * ddz + off_s[i]
+                    yz2_s[i] = v
+                    if v < min_yz2 {
+                        min_yz2 = v
+                    }
+                }
+                if can_bound and min_yz2 > coarse_d2 {
+                    continue
+                }
+            }
+            var did_fill = false
+            var did_in = false
+            var did_mid = false
+            var did_out = false
+            if use_row_batch {
+                var any_cand = false
+                for xi in 0..row_n {
+                    let bx = x + lo + i32.wrap(xi)
+                    var min_d2 = f64.INFINITY
+                    for i in 0..n_pts {
+                        let ddx = f64(bx - px_s[i])
+                        let d2 = ddx * ddx + yz2_s[i]
+                        if d2 < min_d2 {
+                            min_d2 = d2
+                        }
+                    }
+                    if min_d2 > coarse_d2 {
+                        row_mask[xi] = 0u8
+                        continue
+                    }
+                    var base_shell = 0.0
+                    let rbase = xi * 16usize
+                    for i in 0..n_pts {
+                        let ddx = f64(bx - px_s[i])
+                        let inv = 1.0 / (ddx * ddx + yz2_s[i]).sqrt()
+                        row_inv[rbase + i] = inv
+                        base_shell += inv
+                    }
+                    if base_shell + noise_margin < outer_crust {
+                        row_mask[xi] = 0u8
+                        continue
+                    }
+                    row_mask[xi] = 1u8
+                    any_cand = true
+                }
+                if not any_cand {
+                    continue
+                }
+                noise.eval_row_x_masked(x + lo, by, bz, 1.0, row_mask, row_n, mut row_noise)
+                if any_prov_batch {
+                    var n_fill: usize = 0
+                    var n_in: usize = 0
+                    var n_mid: usize = 0
+                    var n_out: usize = 0
+                    for xi in 0..row_n {
+                        row_kind[xi] = 0u8
+                        fill_mask[xi] = 0u8
+                        in_mask[xi] = 0u8
+                        mid_mask[xi] = 0u8
+                        out_mask[xi] = 0u8
+                        if row_mask[xi] == 0u8 {
+                            continue
+                        }
+                        let noff = f64(row_noise[xi]) * g.noise_multiplier
+                        var sh = 0.0
+                        let rbase = xi * 16usize
+                        for i in 0..n_pts {
+                            sh += row_inv[rbase + i] + noff
+                        }
+                        row_shell[xi] = sh
+                        row_noff[xi] = noff
+                        if sh < outer_crust {
+                            continue
+                        }
+                        if sh >= inner_air {
+                            row_kind[xi] = 1u8
+                            if batch_fill {
+                                fill_mask[xi] = 1u8
+                                n_fill += 1
+                            }
+                        } else if sh >= innermost {
+                            row_kind[xi] = 3u8
+                            if batch_inner {
+                                in_mask[xi] = 1u8
+                                n_in += 1
+                            }
+                        } else if sh >= inner_crust {
+                            row_kind[xi] = 4u8
+                            if batch_mid {
+                                mid_mask[xi] = 1u8
+                                n_mid += 1
+                            }
+                        } else {
+                            row_kind[xi] = 5u8
+                            if batch_out {
+                                out_mask[xi] = 1u8
+                                n_out += 1
+                            }
+                        }
+                    }
+                    if n_fill >= 2usize {
+                        did_fill = ps.row_x_noise(g.filling, x + lo, by, bz, fill_mask, row_n, mut fill_st)
+                    }
+                    if n_in >= 2usize {
+                        did_in = ps.row_x_noise(g.inner, x + lo, by, bz, in_mask, row_n, mut in_st)
+                    }
+                    if n_mid >= 2usize {
+                        did_mid = ps.row_x_noise(g.middle, x + lo, by, bz, mid_mask, row_n, mut mid_st)
+                    }
+                    if n_out >= 2usize {
+                        did_out = ps.row_x_noise(g.outer, x + lo, by, bz, out_mask, row_n, mut out_st)
+                    }
+                }
+            }
+            for xi in 0..row_n {
+                let bx = x + lo + i32.wrap(xi)
+                var noise_offset = 0.0
                 var shell = 0.0
-                for i in 0..px.len() {
-                    let ddx = f64(bx - px[i])
-                    let ddy = f64(by - py[i])
-                    let ddz = f64(bz - pz[i])
-                    shell += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(offsets[i])).sqrt() + noise_offset
+                if use_row_batch {
+                    if row_mask[xi] == 0u8 {
+                        continue
+                    }
+                    if any_prov_batch {
+                        if row_kind[xi] == 0u8 {
+                            continue
+                        }
+                        noise_offset = row_noff[xi]
+                        shell = row_shell[xi]
+                    } else {
+                        noise_offset = f64(row_noise[xi]) * g.noise_multiplier
+                        let rbase = xi * 16usize
+                        for i in 0..n_pts {
+                            shell += row_inv[rbase + i] + noise_offset
+                        }
+                    }
+                } else {
+                    noise_offset = f64(noise.get(f64(bx), f64(by), f64(bz))) * g.noise_multiplier
+                    for i in 0..n_pts {
+                        let ddx = f64(bx - px[i])
+                        let ddy = f64(by - py[i])
+                        let ddz = f64(bz - pz[i])
+                        shell += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(offsets[i])).sqrt() + noise_offset
+                    }
                 }
                 if shell < outer_crust {
                     continue
                 }
                 if shell >= inner_air {
-                    let s = try get_state(e, ps, r, mut rand, g.filling, bx, by, bz)
+                    let s = if did_fill { fill_st[xi] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                     continue
                 }
@@ -841,7 +1145,11 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                     }
                 } else if shell >= innermost {
                     let alternate = f64(rand.next_float()) < g.alternate_chance
-                    let s = try get_state(e, ps, r, mut rand, if alternate { g.alternate } else { g.inner }, bx, by, bz)
+                    let s = if not alternate and did_in {
+                        in_st[xi]
+                    } else {
+                        try get_state(e, ps, r, mut rand, if alternate { g.alternate } else { g.inner }, bx, by, bz)
+                    }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                     if (not g.require_alternate or alternate) and f64(rand.next_float()) < g.potential_chance {
                         potential.push(bx)
@@ -849,10 +1157,10 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
                         potential.push(bz)
                     }
                 } else if shell >= inner_crust {
-                    let s = try get_state(e, ps, r, mut rand, g.middle, bx, by, bz)
+                    let s = if did_mid { mid_st[xi] } else { try get_state(e, ps, r, mut rand, g.middle, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                 } else if shell >= outer_crust {
-                    let s = try get_state(e, ps, r, mut rand, g.outer, bx, by, bz)
+                    let s = if did_out { out_st[xi] } else { try get_state(e, ps, r, mut rand, g.outer, bx, by, bz) }
                     try safe_set(f, mut r, g, bx, by, bz, s)
                 }
             }
@@ -891,4 +1199,260 @@ fn safe_set(f: Facts, r: mut Region, g: Geode, x: i32, y: i32, z: i32, state: u3
     if not f.in_set(try r.state(f, x, y, z), g.cannot_replace) {
         _ = r.set_block(f, x, y, z, state, 2)
     }
+}
+
+// `CrevasseFeature`.
+
+struct CarveColumn {
+    x: i32
+    y: i32
+    z: i32
+    original: u32
+    depth: i32
+}
+
+impl CarveColumn {
+    fn bottom_y(self) -> i32 {
+        return self.y - self.depth
+    }
+
+    fn contains_y(self, y: i32) -> bool {
+        return y >= self.bottom_y() and y <= self.y
+    }
+}
+
+fn pack_xz(x: i32, z: i32) -> u64 {
+    return ((u64.wrap(i64(z)) & 0xFFFFFFFFu64) << 32) | (u64.wrap(i64(x)) & 0xFFFFFFFFu64)
+}
+
+fn crevasse_would_expose_liquid(f: Facts, r: Region, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    for i in 0..4 {
+        let d = horizontal(i)
+        if f.fluid(try r.state(f, x + step_x(d), y, z + step_z(d))) != EMPTY_FLUID {
+            return true
+        }
+    }
+    return false
+}
+
+fn crevasse_find_surface(e: Env, r: Region, c: Crevasse, cx: i32, cy: i32, cz: i32, search: i32) -> (i32, u32)? ! Thrown {
+    let Env { facts: f, .. } = e
+    let start_y = cy + search / 2
+    var above_air = f.is_air(try r.state(f, cx, start_y + 1, cz))
+    let min_y = r.min_y.max(start_y - search)
+    var py = start_y
+    while py >= min_y {
+        let st = try r.state(f, cx, py, cz)
+        if try test_region(e, r, c.carvable_blocks, cx, py, cz) and above_air {
+            return some((py, st))
+        }
+        above_air = f.is_air(st)
+        py -= 1
+    }
+    return none
+}
+
+fn crevasse_has_steep(cols: Map<u64, CarveColumn>, col: CarveColumn) -> bool {
+    for i in 0..4 {
+        let d = horizontal(i)
+        if let n = cols.get(pack_xz(col.x + step_x(d), col.z + step_z(d))) {
+            if (col.y - n.y).abs() > 1 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn crevasse_append_branch<T: RandomSource>(e: Env, r: Region, cols: mut Map<u64, CarveColumn>, c: Crevasse, ox: i32, oy: i32, oz: i32, branch_len: i32, carve_depth: i32, start_yaw: f32, rand: mut T) ! Thrown {
+    var cursor_x = f64(ox)
+    var cursor_z = f64(oz)
+    var prev_y = oy
+    var yaw = start_yaw
+    var yaw_acc = 0.0f32
+    var step = 0
+    while step < branch_len {
+        cursor_x += cos(f64(yaw))
+        cursor_z += sin(f64(yaw))
+        let turn_dir = f32.nearest(rand.next_gaussian())
+        let turn_mag = rand.next_float()
+        yaw_acc = yaw_acc * 0.5f32 + turn_dir * turn_mag * c.twistiness
+        yaw += yaw_acc * c.turn_factor
+        let bx = i32.saturate(cursor_x.floor())
+        let bz = i32.saturate(cursor_z.floor())
+        if let (sy, _) = try crevasse_find_surface(e, r, c, bx, prev_y, bz, c.cursor_search) {
+            let progress = f32.nearest(step) / f32.nearest(branch_len)
+            let taper = 1.0f32 - progress * c.tapering
+            let radius = (f32.nearest(c.max_width) * 0.5f32 * taper).max(0.5f32)
+            let radius_sq = f64(radius * radius)
+            let max_depth = i32.saturate(f32.nearest(carve_depth) * taper).max(1)
+            let exp_r = i32.saturate(f64(radius).ceil())
+            for x in bx - exp_r..bx + exp_r + 1 {
+                for z in bz - exp_r..bz + exp_r + 1 {
+                    let dx = x - bx
+                    let dz = z - bz
+                    if not (f64(dx * dx + dz * dz) > radius_sq) {
+                        let key = pack_xz(x, z)
+                        if not cols.contains(key) {
+                            if let (csy, cst) = try crevasse_find_surface(e, r, c, x, sy, z, c.column_search) {
+                                var depth = 1
+                                var ty = csy - 1
+                                while depth < max_depth and try test_region(e, r, c.carvable_blocks, x, ty, z) {
+                                    depth += 1
+                                    ty -= 1
+                                }
+                                cols.insert(key, CarveColumn { x: x, y: csy, z: z, original: cst, depth: depth - 1 })
+                            }
+                        }
+                    }
+                }
+            }
+            prev_y = sy
+        }
+        step += 1
+    }
+}
+
+fn crevasse_remove_disconnected(cols: mut Map<u64, CarveColumn>, ox: i32, oz: i32) {
+    let origin_key = pack_xz(ox, oz)
+    let origin = cols.get(origin_key) else {
+        cols.clear()
+        return
+    }
+    if crevasse_has_steep(cols, origin) {
+        cols.clear()
+        return
+    }
+    var connected = List<CarveColumn>()
+    var seen = Set<u64>()
+    connected.push(origin)
+    seen.insert(origin_key)
+    var idx = 0usize
+    while idx < connected.len() {
+        let col = connected[idx]
+        for i in 0..4 {
+            let d = horizontal(i)
+            let nx = col.x + step_x(d)
+            let nz = col.z + step_z(d)
+            let nkey = pack_xz(nx, nz)
+            if let neighbor = cols.get(nkey) {
+                if not seen.contains(nkey) and not crevasse_has_steep(cols, neighbor) {
+                    connected.push(neighbor)
+                    seen.insert(nkey)
+                }
+            }
+        }
+        idx += 1
+    }
+    cols.clear()
+    for col in connected {
+        cols.insert(pack_xz(col.x, col.z), col)
+    }
+}
+
+fn crevasse_seal_sides(e: Env, r: mut Region, c: Crevasse, cols: Map<u64, CarveColumn>, col: CarveColumn, py: i32, placement_block: u32) ! Thrown {
+    let Env { facts: f, .. } = e
+    for i in 0..4 {
+        let d = horizontal(i)
+        let nx = col.x + step_x(d)
+        let nz = col.z + step_z(d)
+        if not try test_region(e, r, c.acceptable_barrier, nx, py, nz) {
+            var inside_neighbor = false
+            if let nc = cols.get(pack_xz(nx, nz)) {
+                inside_neighbor = nc.contains_y(py)
+            }
+            if not inside_neighbor {
+                if not f.is(try r.state(f, nx, py, nz), placement_block) {
+                    _ = r.set_block(f, nx, py, nz, col.original, 2)
+                }
+            }
+        }
+    }
+}
+
+fn crevasse_seal_bottom(e: Env, r: mut Region, c: Crevasse, col: CarveColumn, py: i32, fill_block: u32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let by = py - 1
+    if not try test_region(e, r, c.acceptable_barrier, col.x, by, col.z) {
+        if not f.is(try r.state(f, col.x, by, col.z), fill_block) {
+            _ = r.set_block(f, col.x, by, col.z, col.original, 2)
+        }
+    }
+}
+
+/// `CrevasseFeature.place`.
+pub fn place_crevasse<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, c: Crevasse, ox: i32, oy: i32, oz: i32) -> bool ! Thrown {
+    let Env { facts: f, .. } = e
+    let carve_depth = try c.carve_depth.sample(mut rand)
+    if oy <= r.min_y + carve_depth {
+        return false
+    }
+    let branch_len = c.max_length / 2
+    let yaw = rand.next_float() * TWO_PI_F32
+    let fill_depth = try c.fill_depth.sample(mut rand)
+    var cols = Map<u64, CarveColumn>()
+    try crevasse_append_branch(e, r, mut cols, c, ox, oy, oz, branch_len, carve_depth, yaw, mut rand)
+    try crevasse_append_branch(e, r, mut cols, c, ox, oy, oz, branch_len, carve_depth, yaw + PI_F32, mut rand)
+    crevasse_remove_disconnected(mut cols, ox, oz)
+    if i32.wrap(cols.len()) < c.min_footprint {
+        return false
+    }
+    var lowest_y = i32.MAX
+    var sorted = List<CarveColumn>()
+    for (_, col) in cols {
+        if col.y < lowest_y {
+            lowest_y = col.y
+        }
+        sorted.push(col)
+    }
+    let fill_level = (oy - fill_depth).min(lowest_y - 1)
+    // Insertion sort by (x, z) ascending, matching `CarveColumn.compareTo`.
+    for i in 1..sorted.len() {
+        var j = i
+        while j > 0 {
+            let a = sorted[j - 1]
+            let b = sorted[j]
+            if a.x > b.x or (a.x == b.x and a.z > b.z) {
+                sorted.swap(j - 1, j)
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    let air = f.ids.air_state
+    let air_block = f.ids.air
+    for col in sorted {
+        let min_y = col.bottom_y()
+        var carved_any = false
+        var py = col.y
+        while py >= min_y {
+            let fill_opt = try optional_state(e, ps, r, mut rand, c.fill_block, col.x, py, col.z)
+            var should_fill = false
+            var fill_state = air
+            if let fs = fill_opt {
+                if py <= fill_level {
+                    should_fill = true
+                    fill_state = fs
+                }
+            }
+            if not should_fill and try crevasse_would_expose_liquid(f, r, col.x, py, col.z) {
+                break
+            }
+            let placement_block = if should_fill { f.block(fill_state) } else { air_block }
+            try crevasse_seal_sides(e, mut r, c, cols, col, py, placement_block)
+            _ = r.set_block(f, col.x, py, col.z, if should_fill { fill_state } else { air }, 2)
+            if should_fill and py == min_y {
+                try crevasse_seal_bottom(e, mut r, c, col, py, placement_block)
+            }
+            carved_any = true
+            py -= 1
+        }
+        if carved_any {
+            if let surface_state = try optional_state(e, ps, r, mut rand, c.surface_block, col.x, col.y, col.z) {
+                _ = r.set_block(f, col.x, col.y, col.z, surface_state, 2)
+            }
+        }
+    }
+    return true
 }

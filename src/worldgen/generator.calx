@@ -52,10 +52,10 @@ import world.pos.{ChunkPos}
 import world.structure_mobs.{LiveMobs, Seeding, WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
-import worldgen.biome_manager.{SourceBiomes, Zoom, share_chunks}
+import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom, share_chunks}
 import worldgen.blending.{BlendTables, Blender, Border}
 import worldgen.biome_source.{BiomeSource, climate_of, holder_set, read_parameter, read_source}
-import worldgen.carver.{Carvers, Corners, carve_chunk, retrogen_terrain}
+import worldgen.carver.{Carvers, Corners, generate_carving_mask, recycle_carving_mask, retrogen_terrain}
 import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
 import worldgen.facts.{BlockSet, Facts}
@@ -64,7 +64,7 @@ import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Alias, JigsawConfig, Pools, box_of, box_thrown, element_of_tag, jigsaw_from, read_saved_element}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, nearest_biome, nearest_map_structure, nearest_structure, wanted_structures}
-import worldgen.material.{Materials, Rules, build_surface, materials, read_rules}
+import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused, materials, read_rules}
 import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, random_horizontal, reloaded_start, start_of_tag, template_id}
 import worldgen.providers.{Anchor, GenContext, HeightProvider}
 import worldgen.placing.{Placer, decorate_structured, place_in_area}
@@ -328,6 +328,8 @@ pub struct DecorateJob {
     /// imposter, its place and data as it left it, which vanilla changes in the live chunk
     /// (CAL-1245).
     pub block_entities: List<(i32, i32, i32, Tag)> = List<(i32, i32, i32, Tag)>()
+    /// Bitmask of the 9 chunks in the region modified by this decoration (`0x1FF` = all).
+    pub changed_mask: u16 = 0x1FFu16
 }
 
 /// What a decoration finalizes its structures' mobs at, as the running level has it,
@@ -709,11 +711,13 @@ impl Terrain {
         return Terrain { functions: functions, shape: shape, biomes: SourceBiomes.new(source, climate, setup.seed), mat: mat, rules: rules, carvers: carvers, table: facts.table.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: Context.new(true) }
     }
 
-    /// The chunk's terrain: filled, with its beardifier, then its materials, then carved.
-    pub fn make(mut self, job: own TerrainJob) -> Filled ! Thrown {
+    /// The chunk's terrain: upscaled per-block 16 × 16 × 16 biomes, filled with its beardifier,
+    /// carving mask generated + filtered by blender, then fused `ChunkTerrainBuilder`.
+    pub fn make(mut self, job: own TerrainJob) -> (Filled, List<BiomeContainer>) ! Thrown {
         let x = job.x
         let z = job.z
-        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes, imposters: job.imposters, plains: self.plains }
+        let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
         self.ctx.reset()
         self.ctx.beard = job.beard
         // A chunk with a blender, `blendOffsetAndFactor` worked out for its volume as its
@@ -752,25 +756,36 @@ impl Terrain {
         var aquifer = noise_aquifer
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
         if noise_height > 0 {
-            try build_surface(mut f, mut self.functions, self.mat, self.rules, self.table, mut self.ctx, mut zoom, x, z)
-            try carve_chunk(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut self.ctx, mut aquifer, mut self.biomes, mut self.corners, self.carvers, self.seed, x, z, false)
+            let cd_opt: CarvingData? = some(try generate_carving_mask(self.functions, self.mat, self.ctx, mut self.biomes, mut self.corners, self.carvers, self.seed, x, z, self.min_y, self.height, false))
+            var err_out: Thrown? = none
+            match build_surface_fused(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
+                ok => {},
+                err(t) => err_out = some(t),
+            }
+            if let cd = cd_opt {
+                recycle_carving_mask(mut self.corners, cd)
+            }
+            if let t = err_out {
+                fail t
+            }
         }
         if blended {
             self.levels = kept_levels
         } else {
             self.levels = some(aquifer.give_back())
         }
-        return f
+        return (f, upscaled)
     }
 
     /// The terrain of a chunk saved before the world grew down, `old` holding what was saved of
     /// it: made again from -64 to -1 over what's there, by `retrogen_terrain` (CAL-74). Its
     /// samplers keep nothing for the chunks beside it, nor take what they kept, as the noise is
     /// only that high.
-    pub fn make_retro(mut self, job: own TerrainJob, old: own Filled) -> Filled ! Thrown {
+    pub fn make_retro(mut self, job: own TerrainJob, old: own Filled) -> (Filled, List<BiomeContainer>) ! Thrown {
         let x = job.x
         let z = job.z
-        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes, imposters: job.imposters, plains: self.plains }
+        let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
+        var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
         var ctx = Context.new(true)
         ctx.beard = job.beard
         let job_blend = job.blend
@@ -783,8 +798,8 @@ impl Terrain {
             none => {}
         }
         var f = old
-        try retrogen_terrain(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut zoom, mut self.biomes, mut self.corners, self.carvers, true, self.seed, x, z)
-        return f
+        try retrogen_terrain(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut chunk_biomes, mut self.biomes, mut self.corners, self.carvers, true, self.seed, x, z)
+        return (f, upscaled)
     }
 }
 
@@ -1372,12 +1387,26 @@ impl Worker {
         }
         // The debug world's is air (CAL-499).
         if self.debug {
-            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), List<Entry>())
+            var rc = RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height))
+            if j.biomes.len() == 9 {
+                match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
+                    ok(u) => rc.upscaled_biomes = u,
+                    err(_) => {},
+                }
+            }
+            return Made.Terrain(x, z, rc, List<Entry>())
         }
         // A flat level's is its layers, as they are when the job went out (CAL-500).
         if let full = self.flat_layers {
             let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
-            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)), List<Entry>())
+            var rc = RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height))
+            if j.biomes.len() == 9 {
+                match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
+                    ok(u) => rc.upscaled_biomes = u,
+                    err(_) => {},
+                }
+            }
+            return Made.Terrain(x, z, rc, List<Entry>())
         }
         if let b = j.beard.take() {
             var beard = b
@@ -1397,12 +1426,22 @@ impl Worker {
             let upgrade = data.upgrade.take()
             let old = RegionChunk.saved(self.g.env.facts, data, self.w.level_min, self.w.level_height)
             return match self.terrain.make_retro(j, padded(old.filled.copy())) {
-                ok(f) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, some(f), old, missing, upgrade, upgrading), List<Entry>()),
+                ok(res) => {
+                    let (f, upscaled) = res
+                    var rc = RegionChunk.retrogen(self.g.env.facts, some(f), old, missing, upgrade, upgrading)
+                    rc.upscaled_biomes = upscaled
+                    Made.Terrain(x, z, rc, List<Entry>())
+                },
                 err(t) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, none, old, missing, upgrade, upgrading), [Entry.warn("Couldn't make the terrain of chunk [{x}, {z}] below zero, so it's air there: {t.exception}: {t.message}")]),
             }
         }
         return match self.terrain.make(j) {
-            ok(f) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, f), List<Entry>()),
+            ok(res) => {
+                let (f, upscaled) = res
+                var rc = RegionChunk.of(self.g.env.facts, f)
+                rc.upscaled_biomes = upscaled
+                Made.Terrain(x, z, rc, List<Entry>())
+            },
             err(t) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), [Entry.warn("Couldn't make the terrain of chunk [{x}, {z}], so it's air: {t.exception}: {t.message}")]),
         }
     }
@@ -1450,6 +1489,7 @@ impl Worker {
         }
         // What it changed in the full chunks' block entities, as it left them (CAL-1245).
         let changed_data = r.imposter_block_entities()
+        let changed_mask = r.dirty_chunks | 16u16
         let Region { chunks: given_back, poi: changes, imposter_sets: sets, .. } = r
         var back = given_back
         if let b = border {
@@ -1457,7 +1497,7 @@ impl Worker {
                 border_ticks(self.g.env.facts, mut back[4], b)
             }
         }
-        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: List<Shared<List<i32>>>(), refs: refs, starts: starts, time: time, pois: changes, sets: sets, block_entities: changed_data }, lines)
+        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: List<Shared<List<i32>>>(), refs: refs, starts: starts, time: time, pois: changes, sets: sets, block_entities: changed_data, changed_mask: changed_mask }, lines)
     }
 
     /// Places what the job says into the running level (CAL-362), in a region of the job's
@@ -2160,7 +2200,7 @@ pub fn biomes_data(format: ChunkFormat, table: BlockStates, x: i32, z: i32, min_
     var rest = ChunkRest.empty(usize.wrap(count))
     rest.structures = structures
     var data = ChunkData.generated(format, ChunkPos { x: x, z: z }, Chunk.of(min_section * 16, sections), rest)
-    data.status = format.biomes_only_status()
+    data.status = format.noise_biomes_status()
     for i in 0..data.heightmaps.len() {
         data.heightmaps[i] = none
     }
@@ -2359,6 +2399,7 @@ pub fn blended_biomes(blend: mut Blender, x: i32, z: i32, min_y: i32, height: i3
 fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chunk {
     let f = made.filled
     let non_air = made.non_air
+    let upscaled = made.upscaled_biomes
     // The sections above the last the chunk kept are only air.
     let count = usize.wrap(f.height) / 16
     let stored = f.states.len() / 4096
@@ -2370,7 +2411,7 @@ fn to_chunk(table: BlockStates, made: own RegionChunk, biomes: List<i32>) -> Chu
     sections.reserve(count)
     for s in 0..count {
         let quarts = s * 64
-        let b = biome_container_from_quarts(biomes, quarts, bcount)
+        let b = if s < upscaled.len() { upscaled[s].copy() } else { biome_container_from_quarts(biomes, quarts, bcount) }
         if s >= stored {
             sections.push(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0))
             continue

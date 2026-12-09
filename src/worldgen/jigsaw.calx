@@ -14,7 +14,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.chunk.{field_error}
 import world.chunk.{WORLD_SURFACE_WG}
-import worldgen.codec.{bool_field, field, int_of, int_range_field, map_of, no_key, type_of}
+import worldgen.codec.{bool_field, double_of, field, int_of, int_range_field, map_of, no_key, type_of}
 import worldgen.density.{data_json}
 import worldgen.facts.{DOWN, SOUTH, UP, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.features.{read_heightmap}
@@ -22,6 +22,7 @@ import worldgen.interval.{Thrown}
 import worldgen.pieces.{JigsawPiece, Junction, Piece, PieceData, PieceLoads, Start, TemplatePiece}
 import worldgen.predicates.{list_of}
 import worldgen.providers.{HeightProvider, read_height}
+import worldgen.sampler.{Context, sample}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.template.{Bounds, Settings, block_pos, rotate_direction, transform}
 
@@ -40,6 +41,22 @@ pub enum ElementKind {
     Empty
 }
 
+/// `CornersToCheck`: which corners of a padded bounding box a `CornerConstraint` samples.
+pub const CORNERS_ALL: u8 = 0u8
+pub const CORNERS_TOP: u8 = 1u8
+pub const CORNERS_BOTTOM: u8 = 2u8
+
+/// `CornerConstraint.DensityPredicate`.
+pub struct CornerPredicate {
+    pub density_function: String
+    pub min_density: f64
+    pub max_density: f64
+    pub padding: i32
+    pub corners: u8
+    pub min_corners: i32
+    pub max_corners: i32
+}
+
 /// A `StructurePoolElement`.
 pub struct Element {
     pub kind: ElementKind
@@ -51,6 +68,8 @@ pub struct Element {
     /// `override_liquid_settings`: -1 for none, 0 to ignore waterlogging, 1 to apply it.
     pub liquid: i32
     pub children: List<Element>
+    /// `corner_constraint`: empty when omitted.
+    pub corner_constraint: List<CornerPredicate> = List<CornerPredicate>()
 }
 
 /// A `StructureTemplatePool`.
@@ -264,6 +283,10 @@ fn read_element(value: Json) -> Element ! String {
         fail "Unknown element name:{projection}"
     }
     let rigid = projection == "rigid"
+    var corner_constraint = List<CornerPredicate>()
+    if let cv = field(m, "corner_constraint") {
+        corner_constraint = try read_corner_constraint(cv)
+    }
     if kind == "minecraft:single_pool_element" or kind == "minecraft:legacy_single_pool_element" {
         let lv = field(m, "location") else fail no_key("location", m)
         let lt = as_string(lv) else fail "Not a string: {lv}"
@@ -276,7 +299,7 @@ fn read_element(value: Json) -> Element ! String {
             liquid = if name == "ignore_waterlogging" { 0 } else if name == "apply_waterlogging" { 1 } else { fail "Unknown element name:{name}" }
         }
         let k = if kind == "minecraft:single_pool_element" { ElementKind.Single } else { ElementKind.Legacy }
-        return Element { kind: k, location: location, processors: processors, rigid: rigid, liquid: liquid, children: List<Element>() }
+        return Element { kind: k, location: location, processors: processors, rigid: rigid, liquid: liquid, children: List<Element>(), corner_constraint: corner_constraint }
     }
     if kind == "minecraft:feature_pool_element" {
         let fv = field(m, "feature") else fail no_key("feature", m)
@@ -289,7 +312,7 @@ fn read_element(value: Json) -> Element ! String {
                 direct_ref(fv)
             },
         }
-        return Element { kind: ElementKind.Feature, location: feature, processors: Tag.End, rigid: rigid, liquid: -1, children: List<Element>() }
+        return Element { kind: ElementKind.Feature, location: feature, processors: Tag.End, rigid: rigid, liquid: -1, children: List<Element>(), corner_constraint: corner_constraint }
     }
     if kind == "minecraft:list_pool_element" {
         let ev = field(m, "elements") else fail no_key("elements", m)
@@ -302,9 +325,128 @@ fn read_element(value: Json) -> Element ! String {
         if children.is_empty() {
             fail "Elements are empty"
         }
-        return Element { kind: ElementKind.List, location: String(), processors: Tag.End, rigid: rigid, liquid: -1, children: children }
+        return Element { kind: ElementKind.List, location: String(), processors: Tag.End, rigid: rigid, liquid: -1, children: children, corner_constraint: corner_constraint }
     }
     fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:worldgen/structure_pool_element]: {kind}"
+}
+
+// `CornerConstraint.CODEC`: list of 1..10 `DensityPredicate`s.
+fn read_corner_constraint(value: Json) -> List<CornerPredicate> ! String {
+    let items = try list_of(value)
+    if items.is_empty() or items.len() > 10usize {
+        fail "List must have between 1 and 10 elements, got {items.len()}"
+    }
+    var out = List<CornerPredicate>()
+    for item in items {
+        let pm = try map_of(item)
+        let dfv = field(pm, "density_function") else fail no_key("density_function", pm)
+        let df_id = try id_of(dfv)
+        let adv = field(pm, "acceptable_density") else fail no_key("acceptable_density", pm)
+        let (min_d, max_d) = try read_double_range(adv)
+        var padding = 0
+        if let pv = field(pm, "padding") {
+            padding = try int_of(pv)
+            if padding < 0 or padding > 8 {
+                fail "Value {padding} outside of range [0:8]"
+            }
+        }
+        var corners = CORNERS_ALL
+        var corners_name = "ALL"
+        if let cv = field(pm, "corners") {
+            let cs = as_string(cv) else fail "Not a string: {cv}"
+            if cs == "all" {
+                corners = CORNERS_ALL
+                corners_name = "ALL"
+            } else if cs == "top" {
+                corners = CORNERS_TOP
+                corners_name = "TOP"
+            } else if cs == "bottom" {
+                corners = CORNERS_BOTTOM
+                corners_name = "BOTTOM"
+            } else {
+                fail "Unknown element name:{cs}"
+            }
+        }
+        let rcv = field(pm, "required_corners") else fail no_key("required_corners", pm)
+        let (min_c, max_c) = try read_int_inclusive_range(rcv, 1, 8)
+        if corners != CORNERS_ALL and max_c > 4 {
+            fail "The number of required corners must be at most 4 when corners is {corners_name}"
+        }
+        out.push(CornerPredicate {
+            density_function: df_id,
+            min_density: min_d,
+            max_density: max_d,
+            padding: padding,
+            corners: corners,
+            min_corners: min_c,
+            max_corners: max_c,
+        })
+    }
+    return out
+}
+
+fn read_double_range(value: Json) -> (f64, f64) ! String {
+    match value {
+        Json.Array(a) => {
+            if a.len() != 2usize {
+                fail "Input is not a list of 2 doubles"
+            }
+            let lo = try double_of(a[0])
+            let hi = try double_of(a[1])
+            if lo > hi {
+                fail "min_inclusive must be less than or equal to max_inclusive"
+            }
+            return (lo, hi)
+        },
+        Json.Object(m) => {
+            let lov = field(m, "min_inclusive") else fail no_key("min_inclusive", m)
+            let hiv = field(m, "max_inclusive") else fail no_key("max_inclusive", m)
+            let lo = try double_of(lov)
+            let hi = try double_of(hiv)
+            if lo > hi {
+                fail "min_inclusive must be less than or equal to max_inclusive"
+            }
+            return (lo, hi)
+        },
+        _ => {
+            let v = try double_of(value)
+            return (v, v)
+        },
+    }
+}
+
+fn read_int_inclusive_range(value: Json, low: i32, high: i32) -> (i32, i32) ! String {
+    var lo = 0
+    var hi = 0
+    match value {
+        Json.Array(a) => {
+            if a.len() != 2usize {
+                fail "Input is not a list of 2 ints"
+            }
+            lo = try int_of(a[0])
+            hi = try int_of(a[1])
+        },
+        Json.Object(m) => {
+            let lov = field(m, "min_inclusive") else fail no_key("min_inclusive", m)
+            let hiv = field(m, "max_inclusive") else fail no_key("max_inclusive", m)
+            lo = try int_of(lov)
+            hi = try int_of(hiv)
+        },
+        _ => {
+            lo = try int_of(value)
+            hi = lo
+        },
+    }
+    if lo < low or lo > high {
+        fail "Value {lo} outside of range [{low}:{high}]"
+    }
+    if hi < low or hi > high {
+        fail "Value {hi} outside of range [{low}:{high}]"
+    }
+    if lo > hi {
+        fail "min_inclusive must be less than or equal to max_inclusive"
+    }
+    return (lo, hi)
 }
 
 // `ListPoolElement.setProjectionOnEachElement`.
@@ -441,6 +583,29 @@ pub fn element_tag(e: Element) -> Tag {
             t.insert("projection", projection)
         },
         ElementKind.Empty => {},
+    }
+    if not e.corner_constraint.is_empty() and e.kind != ElementKind.Empty {
+        var list = List<Tag>()
+        for cp in e.corner_constraint {
+            var m = JavaHashMap<String, Tag>()
+            m.insert("density_function", Tag.Str(cp.density_function.copy()))
+            var ad = JavaHashMap<String, Tag>()
+            ad.insert("min_inclusive", Tag.Double(cp.min_density))
+            ad.insert("max_inclusive", Tag.Double(cp.max_density))
+            m.insert("acceptable_density", Tag.Compound(ad))
+            if cp.padding != 0 {
+                m.insert("padding", Tag.Int(cp.padding))
+            }
+            if cp.corners != CORNERS_ALL {
+                m.insert("corners", Tag.Str(String(if cp.corners == CORNERS_TOP { "top" } else { "bottom" })))
+            }
+            var rc = JavaHashMap<String, Tag>()
+            rc.insert("min_inclusive", Tag.Int(cp.min_corners))
+            rc.insert("max_inclusive", Tag.Int(cp.max_corners))
+            m.insert("required_corners", Tag.Compound(rc))
+            list.push(Tag.Compound(m))
+        }
+        t.insert("corner_constraint", Tag.List(list))
     }
     t.insert("element_type", Tag.Str(String(kind)))
     return Tag.Compound(t)
@@ -848,6 +1013,9 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
             return List<Piece>()
         }
     }
+    if not try test_corner_constraint(mut w, zip, pools.list[center_pool].elements[center_index].corner_constraint, bb) {
+        return List<Piece>()
+    }
     let center_y = bottom + ly
     if not try w.valid_biome(center_x, center_y, center_z, allowed) {
         return List<Piece>()
@@ -895,6 +1063,66 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
 
 fn moved(b: Bounds, dy: i32) -> Bounds {
     return Bounds { min_x: b.min_x, min_y: b.min_y + dy, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y + dy, max_z: b.max_z }
+}
+
+// `CornerConstraint.test`: evaluates every `DensityPredicate` against the padded corners of `bb`
+// using `SamplerContext.EMPTY_UNCACHED` (`Context.new(false)`).
+fn test_corner_constraint(w: mut StructureWorld, zip: Data, preds: List<CornerPredicate>, bb: Bounds) -> bool ! Thrown {
+    if preds.is_empty() {
+        return true
+    }
+    for cp in preds {
+        let df = match w.functions.read(zip, Json.Str(cp.density_function.copy())) {
+            ok(i) => i,
+            err(e) => fail Thrown { exception: "IllegalStateException", message: e },
+        }
+        let sampler = try w.functions.sampler(df)
+        let min_x = bb.min_x - cp.padding
+        let min_y = bb.min_y - cp.padding
+        let min_z = bb.min_z - cp.padding
+        let max_x = bb.max_x + cp.padding
+        let max_y = bb.max_y + cp.padding
+        let max_z = bb.max_z + cp.padding
+        var corners = List<(i32, i32, i32)>()
+        if cp.corners == CORNERS_BOTTOM {
+            corners.push((max_x, min_y, max_z))
+            corners.push((min_x, min_y, max_z))
+            corners.push((max_x, min_y, min_z))
+            corners.push((min_x, min_y, min_z))
+        } else if cp.corners == CORNERS_TOP {
+            corners.push((max_x, max_y, max_z))
+            corners.push((min_x, max_y, max_z))
+            corners.push((max_x, max_y, min_z))
+            corners.push((min_x, max_y, min_z))
+        } else {
+            corners.push((max_x, max_y, max_z))
+            corners.push((min_x, max_y, max_z))
+            corners.push((max_x, min_y, max_z))
+            corners.push((min_x, min_y, max_z))
+            corners.push((max_x, max_y, min_z))
+            corners.push((min_x, max_y, min_z))
+            corners.push((max_x, min_y, min_z))
+            corners.push((min_x, min_y, min_z))
+        }
+        let total = i32.wrap(corners.len())
+        var checked = 0
+        var accepted = 0
+        var ctx = Context.new(false)
+        for (cx, cy, cz) in corners {
+            let density = f64(try sample(w.functions.program, mut ctx, sampler, cx, cy, cz))
+            checked += 1
+            if density >= cp.min_density and density <= cp.max_density {
+                accepted += 1
+                if accepted > cp.max_corners {
+                    return false
+                }
+            }
+            if accepted + (total - checked) < cp.min_corners {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // `Placer.tryPlacingChildren`.
@@ -998,6 +1226,9 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
                         target_bb.max_y = target_bb.max_y.max(target_bb.min_y + new_size)
                     }
                     if not p.frees[children_free].fits(target_bb) {
+                        continue
+                    }
+                    if not try test_corner_constraint(mut w, zip, pools.list[tp].elements[ti].corner_constraint, target_bb) {
                         continue
                     }
                     p.frees[children_free].taken.push(target_bb)
