@@ -2383,22 +2383,6 @@ fn is_game_event(s: Shown) -> bool {
     }
 }
 
-// Whether what's shown is a shulker's split, `Shown.ShulkerSplit`.
-fn is_split(s: Shown) -> bool {
-    return match s {
-        Shown.ShulkerSplit(_) => true,
-        _ => false,
-    }
-}
-
-// Whether what's shown is a level event, `Shown.Level`, a shulker's teleport's (CAL-467).
-fn is_level(s: Shown) -> bool {
-    return match s {
-        Shown.Level(_) => true,
-        _ => false,
-    }
-}
-
 // Whether what's shown is a random teleport's, its entity event 46 or its level event 2017, as a
 // totem's death effects show them while it's hurt, `DeathProtection.applyEffects` (CAL-495).
 fn is_teleport_shown(s: Shown) -> bool {
@@ -3539,9 +3523,6 @@ pub struct Network {
     // which that player's rod reels in, `retrieve`, each time they use it, `hook_went`
     // (CAL-1363).
     gone_hooks: List<(usize, ThrownItem)> = List<(usize, ThrownItem)>()
-    // How many of `held_grants` a player's attack held as far as the death of the mob it killed,
-    // which vanilla's `die` gives before the mob's drops, the rest after them (CAL-1240).
-    kill_grants: usize? = none
     // A display being read, not in its level yet, as `@s` finds it and names it while its text is
     // resolved, `createCommandSourceStackForNameResolution` (CAL-515).
     pending_pick: Picking? = none
@@ -38500,10 +38481,9 @@ impl Network {
             for (cart, slots) in self.levels[d].take_carts_unpacked() {
                 out.list.cart_unpacked(cart, slots)
             }
-            if self.levels[d].has_drops() {
+            if self.levels[d].has_drops() or self.levels[d].has_events() {
                 self.put_entities(d, out)
-                self.make_drops(d)
-                self.send_level_events(d)
+                self.flush_level_work(d)
                 out = self.take_entities(d)
             }
             if let by = self.shooter_of(d, out.list, s.owner) {
@@ -39169,51 +39149,20 @@ impl Network {
         if let who = source.player {
             self.dealt_by(who, h)
         }
-        var dodged = false
-        var dodge_shown = List<Shown>()
-        var dodge_after = List<usize>()
-        if mob.species == SHULKER and (mob.teleport_due or mob.split_due) {
-            // A shulker's teleport and split as its hurt ends, `teleportSomewhere` and
-            // `hitByShulkerBullet` (CAL-467), as its level's blocks are here.
-            if let held = self.movement.take() {
-                if let env = self.levels[d].shared_env() {
-                    let Env { facts: f, .. } = env.value
-                    mob.border = some(self.border_of(d))
-                    // The boats and shulkers about it, which it finds no room in (CAL-489).
-                    mob.living.body.others = all.list.hard_boxes_about(mob)
-                    mob.hurt_teleport(lf, f, held, self.levels[d], mut sounds)
-                    mob.living.body.others.clear()
-                }
-                self.movement = some(held)
-            }
-        }
-        // Where its hurt's sounds end, before a dodge's.
+        // Where its hurt's sounds end, before any post-`super.hurtServer` sounds or teleport.
         let hurt_end = sounds.len()
         let enderman = mob.species == ENDERMAN
-        if mob.dodge_due {
-            if let held = self.movement.take() {
-                if let env = self.levels[d].shared_env() {
-                    let Env { facts: f, .. } = env.value
-                    mob.border = some(self.border_of(d))
-                    let min_y = self.world.dims[d].min_y
-                    dodged = mob.dodge(lf, f, held, self.levels[d], min_y, mut sounds)
-                }
-                self.movement = some(held)
-            }
-            dodge_shown = mob.living.shown.copy()
-            dodge_after = mob.living.shown_after.copy()
-            mob.living.shown.clear()
-            mob.living.shown_after.clear()
-        }
         var deaths = List<Death>()
         var call: i32? = none
-        // A squid's ink where its hurt killed it, its squirt the sound before the first, heard and
-        // shown after its death, as `Squid.hurtServer` inks once `super.hurtServer` is done
-        // (CAL-465).
+        // Subclass `hurtServer` post-`super.hurtServer` sounds and particles: an iron golem's
+        // crack sound (`IronGolem.hurtServer`) and a squid/glow squid's squirt sound + 30 ink
+        // particles (`Squid.hurtServer` -> `spawnInk`), flushed after `die()` and
+        // `PLAYER_HURT_ENTITY` (CAL-465, CAL-1487).
         var late = List<Shown>()
-        var late_from = after_death_from(mob.species, h.dies, sounds, hurt_end)
+        let late_from = after_death_from(mob.species, sounds, hurt_end)
         var killed_events = List<Shown>()
         var killed_after = List<usize>()
+        var infested = List<Shown>()
         let reported = h.hurt and not h.returned_false
         if h.hurt {
             if h.dies {
@@ -39240,13 +39189,12 @@ impl Network {
                         dead.direct_attacker = projectile.copy() ?? attacker.copy()
                         dead.direct = projectile == none
                         deaths.push(dead)
+                    } else if let Shown.Infested(_) = w {
+                        infested.push(w)
                     } else if n >= shown_before and is_game_event(w) {
                         killed_events.push(w)
                         killed_after.push(mob.living.shown_after[n])
                     } else if n >= shown_before and squid_kind(mob.species) and is_spread(w) {
-                        if late.is_empty() and mob.living.shown_after[n] > 0 {
-                            late_from = mob.living.shown_after[n] - 1
-                        }
                         late.push(w)
                     }
                 }
@@ -39338,39 +39286,48 @@ impl Network {
         // The silverfish its infested effect let out, as `hurtServer` ends, `onMobHurt`, shown
         // now rather than with the rest of what it shows on its tick (CAL-274); and a creaking's
         // heart hurt, `creakingHurt`, in turn with its sounds, as `hurtServer` has it (CAL-412);
-        // and a squid's ink, `spawnInk`, as its hurt ends (CAL-465).
-        var infested = List<Shown>()
+        // and a squid's ink, `spawnInk`, after `super.hurtServer` (`die` and `PLAYER_HURT_ENTITY`,
+        // CAL-465, CAL-1487).
         var hearts = List<Shown>()
         var hearts_after = List<usize>()
         var kept = List<Shown>()
         var kept_after = List<usize>()
         // A creaking's hurt, its event 66 and game event before its heart's, all at once.
         let creaking = mob.species == CREAKING and h.hurt
+        var took_shown = false
         for n in 0..mob.living.shown.len() {
             if let Shown.Infested(_) = mob.living.shown[n] {
                 infested.push(mob.living.shown[n].copy())
+                took_shown = true
             } else if creaking {
                 hearts.push(mob.living.shown[n].copy())
                 hearts_after.push(mob.living.shown_after[n])
+                took_shown = true
             } else if let Shown.HeartHurt(_) = mob.living.shown[n] {
                 hearts.push(mob.living.shown[n].copy())
                 hearts_after.push(mob.living.shown_after[n])
-            } else if n >= shown_before and h.hurt and ((squid_kind(mob.species) and is_spread(mob.living.shown[n])) or is_split(mob.living.shown[n]) or (mob.species == SHULKER and is_level(mob.living.shown[n])) or (h.totem and is_teleport_shown(mob.living.shown[n]))) {
+                took_shown = true
+            } else if n >= shown_before and h.hurt and squid_kind(mob.species) and is_spread(mob.living.shown[n]) {
+                late.push(mob.living.shown[n].copy())
+                took_shown = true
+            } else if n >= shown_before and h.hurt and h.totem and is_teleport_shown(mob.living.shown[n]) {
                 // A totem's teleport too, before its event 35 (CAL-495).
                 hearts.push(mob.living.shown[n].copy())
                 hearts_after.push(mob.living.shown_after[n])
+                took_shown = true
             } else {
                 kept.push(mob.living.shown[n].copy())
                 kept_after.push(mob.living.shown_after[n])
             }
         }
-        if not infested.is_empty() or not hearts.is_empty() {
+        if took_shown {
             mob.living.shown = kept
             mob.living.shown_after = kept_after
         }
         let victim = mob.loot_entity()
         let quench = mob.take_quench()
         let offered = if h.repriced { some((mob.offers(), mob.villager_level(), mob.villager_xp)) } else { none }
+        let tp_needed = mob.dodge_due or mob.teleport_due or mob.split_due
         all.list.give_back_mob(mob)
         var next_posted = 0usize
         if h.hurt {
@@ -39417,27 +39374,9 @@ impl Network {
             if let cloud = quench {
                 all = self.show_one(all, d, target, Shown.Quenched(cloud))
             }
-            for w in infested {
-                all = self.show(all, d, target, w)
-            }
         }
         for i in next_posted..posted.len() {
             all = self.show(all, d, target, posted[i].copy())
-        }
-        if dodged {
-            // An enderman's dodge, after a thrown potion of water's hurt where that hurt it,
-            // `hurtWithCleanWater` (CAL-465).
-            var k = if h.hurt { hurt_end } else { 0usize }
-            for n in 0..dodge_shown.len() {
-                k = self.play_until(d, sounds, k, dodge_after[n])
-                all = self.show(all, d, target, dodge_shown[n].copy())
-            }
-            _ = self.play_until(d, sounds, k, sounds.len())
-            self.send_level_events(d)
-            for what in missing {
-                self.levels[d].unimplemented(what)
-            }
-            return (all, reported, enderman and not h.hurt)
         }
         for what in missing {
             self.levels[d].unimplemented(what)
@@ -39447,12 +39386,8 @@ impl Network {
             self.died(d, target, death)
             all = self.take_entities(d)
         }
-        if late_from < hurt_end {
-            _ = self.play_until(d, sounds, late_from, hurt_end)
-            for w in late {
-                all = self.show(all, d, target, w)
-            }
-            self.send_level_events(d)
+        for w in infested {
+            all = self.show(all, d, target, w)
         }
         if h.hurt {
             if let who = source.player {
@@ -39460,6 +39395,69 @@ impl Network {
                 self.shot_by_player(who, victim, projectile, h.dealt, h.taken, hit_tags, hit_kind)
                 all = self.take_entities(d)
             }
+        }
+        // Subclass `hurtServer` post-`super.hurtServer` sounds/particles: `IronGolem.hurtServer`
+        // (`entity.iron_golem.damage`) and `Squid.hurtServer` (`spawnInk`: squirt sound + 30 ink
+        // particles), after `die()` and `PLAYER_HURT_ENTITY` (CAL-465, CAL-1487).
+        if late_from < hurt_end or not late.is_empty() {
+            _ = self.play_until(d, sounds, late_from, hurt_end)
+            for w in late {
+                all = self.show(all, d, target, w)
+            }
+            self.send_level_events(d)
+        }
+        // Subclass `hurtServer` post-`super.hurtServer` teleports: `Enderman.hurtServer`
+        // (`repeatedlyTryToTeleport` on projectile dodge or after `hurtWithCleanWater`, and
+        // `teleport` on non-living damage) and `Shulker.hurtServer` (`teleportSomewhere` and
+        // `hitByShulkerBullet`), synchronously after `die()` and `PLAYER_HURT_ENTITY` (CAL-467,
+        // CAL-1487).
+        if tp_needed {
+            var tp_sounds = List<EntitySound>()
+            var tp_shown = List<Shown>()
+            var tp_after = List<usize>()
+            if let lent_tp = all.list.lend_mob(target) {
+                var tp_mob = lent_tp
+                if let tp_lf = self.living_facts.take() {
+                    if let held = self.movement.take() {
+                        if let env = self.levels[d].shared_env() {
+                            let Env { facts: f, .. } = env.value
+                            tp_mob.floor_y = self.world.dims[d].min_y
+                            tp_mob.border = some(self.border_of(d))
+                            if tp_mob.species == SHULKER {
+                                // The boats and shulkers about it, which it finds no room in (CAL-489).
+                                tp_mob.living.body.others = all.list.hard_boxes_about(tp_mob)
+                            }
+                            let tp_from = tp_mob.living.shown.len()
+                            tp_mob.hurt_teleport(tp_lf, f, held, self.levels[d], mut tp_sounds)
+                            tp_mob.living.body.others.clear()
+                            var kept_tp = List<Shown>()
+                            var kept_tp_after = List<usize>()
+                            for n in 0..tp_mob.living.shown.len() {
+                                if n >= tp_from {
+                                    tp_shown.push(tp_mob.living.shown[n].copy())
+                                    tp_after.push(tp_mob.living.shown_after[n])
+                                } else {
+                                    kept_tp.push(tp_mob.living.shown[n].copy())
+                                    kept_tp_after.push(tp_mob.living.shown_after[n])
+                                }
+                            }
+                            tp_mob.living.shown = kept_tp
+                            tp_mob.living.shown_after = kept_tp_after
+                        }
+                        self.movement = some(held)
+                    }
+                    self.living_facts = some(tp_lf)
+                }
+                all.list.give_back_mob(tp_mob)
+            }
+            var tk = 0usize
+            for n in 0..tp_shown.len() {
+                tk = self.play_until(d, tp_sounds, tk, tp_after[n])
+                self.send_level_events(d)
+                all = self.show(all, d, target, tp_shown[n].copy())
+            }
+            _ = self.play_until(d, tp_sounds, tk, tp_sounds.len())
+            self.send_level_events(d)
         }
         // The reinforcements it called, after its death, as `Zombie.hurtServer` calls them.
         if let t = call {
@@ -55556,31 +55554,15 @@ impl Network {
         var m = mob
         let id = m.living.body.id
         let lf = self.living_facts.take() else return m
+        let kind = lf.damage.id_named(name)
+        self.living_facts = some(lf)
         let who = player_id(con)
         let me = con.player.entity_id
-        let source = Damage { kind: lf.damage.id_named(name), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
+        let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
         var es = self.take_entities(d)
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, lf, source, amount, none, mut infested, mut missing)
+        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, source, amount, none, mut missing)
         es = es_back
         m = m_back
-        self.living_facts = some(lf)
-        if h.dies {
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            self.after_kill(mut con, d, id)
-            if not infested.is_empty() {
-                self.let_out_infested_now(d, infested, mut con)
-            }
-            es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("a mob thorns killed went missing")
-        } else if not infested.is_empty() {
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            self.let_out_infested_now(d, infested, mut con)
-            es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("an infested mob thorns hurt went missing")
-        }
         if let t = h.reinforce {
             es.list.give_back_mob(m)
             self.put_entities(d, es)
@@ -67466,7 +67448,6 @@ impl Network {
     // in place of `player_attack`, and its knockback, `stab_knockback`, in place of
     // `extra_knockback`.
     fn mob_struck_by(mut self, con: mut Connection, d: usize, id: i32, stab: (Stab, i32)?) -> (Struck, Aabb, f32, (f64, f64, f64))? {
-        self.kill_grants = none
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -67482,29 +67463,6 @@ impl Network {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             return none
-        }
-        if s.dies {
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            // What the kill granted the player, with the level's entities back, as vanilla's
-            // `die` grants it before its drops; then, after them and its entity event 3, what the
-            // rest of the hurt granted, as `hurtServer` goes on after `die` (CAL-1240).
-            let killed = self.kill_grants.take() ?? self.held_grants.len()
-            self.grants_due_first(mut con, killed)
-            self.after_kill(mut con, d, id)
-            if not s.infested.is_empty() {
-                self.let_out_infested_now(d, s.infested.copy(), mut con)
-            }
-            self.grants_due(mut con)
-            es = self.take_entities(d)
-            mob = es.list.lend_mob(id) ?? panic("a mob killed went missing")
-        } else if not s.infested.is_empty() {
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            self.let_out_infested_now(d, s.infested.copy(), mut con)
-            self.grants_due(mut con)
-            es = self.take_entities(d)
-            mob = es.list.lend_mob(id) ?? panic("an infested mob went missing")
         }
         // The reinforcements a zombie called, after its death, as `Zombie.hurtServer` calls them,
         // the attacker among the level's players while their connection's out.
@@ -69180,17 +69138,13 @@ impl Network {
         var mob = mob_in
         let this = self.mob_brief_in_by(d, es.list, mob, con)
         var s = self.swing(mut con, d, mut mob.living, this) else return (es, mob, none)
-        let lf = self.living_facts.take() else return (es, mob, none)
         var missing = List<String>()
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf, s.source, s.base + s.magic, none, mut infested, mut missing)
+        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, s.source, s.base + s.magic, none, mut missing)
         es = es_back
         mob = mob_back
-        self.living_facts = some(lf)
         s.hurt = h.hurt
         s.dies = h.dies
         s.reinforce = h.reinforce
-        s.infested = infested
         self.swung(mut con, d, mut s)
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -70495,18 +70449,10 @@ impl Network {
             return
         }
         s.living = false
-        let lf = self.living_facts.take() else {
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            self.connections[slot] = some(con)
-            return
-        }
         var missing = List<String>()
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, lf, s.source, s.base + s.magic, some(part), mut infested, mut missing)
+        let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, s.source, s.base + s.magic, some(part), mut missing)
         es = es_back
         mob = mob_back
-        self.living_facts = some(lf)
         // Its breath's cloud the hurt ended, discarded as its `setPhase` follows `reallyHurt`,
         // before the rest of the attack (CAL-465).
         if let cloud = mob.take_quench() {
@@ -70521,22 +70467,6 @@ impl Network {
         self.swung(mut con, d, mut s)
         for m in missing {
             self.levels[d].unimplemented(m)
-        }
-        if s.dies {
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            self.after_kill(mut con, d, owner)
-            if not infested.is_empty() {
-                self.let_out_infested_now(d, infested, mut con)
-            }
-            es = self.take_entities(d)
-            mob = es.list.lend_mob(owner) ?? panic("an ender dragon killed went missing")
-        } else if not infested.is_empty() {
-            es.list.give_back_mob(mob)
-            self.put_entities(d, es)
-            self.let_out_infested_now(d, infested, mut con)
-            es = self.take_entities(d)
-            mob = es.list.lend_mob(owner) ?? panic("an infested ender dragon went missing")
         }
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
@@ -70626,21 +70556,19 @@ impl Network {
     fn part_hurt(mut self, con: mut Connection, d: usize, dragon: i32, part: usize, name: String, amount: f32, missing: mut List<String>) {
         let lf = self.living_facts.take() else return
         let kind = lf.damage.id_named(name)
+        self.living_facts = some(lf)
         var es = self.take_entities(d)
         let lent = if kind >= 0 { es.list.lend_mob(dragon) } else { none }
         var mob = lent else {
             self.put_entities(d, es)
-            self.living_facts = some(lf)
             return
         }
         let who = player_id(con)
         let me = con.player.entity_id
         let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf, source, amount, some(part), mut infested, mut missing)
+        let (es_back, mob_back, _) = self.hurt_mob(mut con, d, es, mob, source, amount, some(part), mut missing)
         es = es_back
         mob = mob_back
-        self.living_facts = some(lf)
         let slot = con.conn.slot()
         if let cloud = mob.take_quench() {
             es.list.give_back_mob(mob)
@@ -70651,12 +70579,6 @@ impl Network {
         }
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
-        if h.dies {
-            self.after_kill(mut con, d, dragon)
-        }
-        if not infested.is_empty() {
-            self.let_out_infested_now(d, infested, mut con)
-        }
     }
 
     // What a post-attack effect `what` at its level `lv` of the player `con`'s weapon does to the
@@ -71103,9 +71025,11 @@ impl Network {
     // it as the level works it out, `Mob.ward` (D439), and the armor effectiveness of the player's
     // weapon, breach's, `weapon_armor` (D443). An ender dragon hurt through its part `part`,
     // `EnderDragonPart.hurtServer`, as `hurt_part` hurts it, else as the mob it is (CAL-167).
-    fn hurt_mob(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, lf: LivingFacts, source: Damage, amount: f32, part: usize?, infested: mut List<((f64, f64, f64), (f32, f32, f32))>, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
+    fn hurt_mob(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
         var es = es_in
         var mob = mob_in
+        let lf_in = self.living_facts.take() else return (es, mob, Hurt())
+        var lf = lf_in
         if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
             // A guardian's spikes, before it's hurt, `Guardian.hurtServer` (CAL-200): the player
             // hurt by its thorns, 2, `thorns(this)`, caused and dealt by it where it is, with
@@ -71128,7 +71052,10 @@ impl Network {
             es = self.take_entities(d)
             mob = es.list.lend_mob(gid) ?? panic("a guardian spiking a player went missing")
         }
-        let items = self.items.take() else return (es, mob, Hurt())
+        let items = self.items.take() else {
+            self.living_facts = some(lf)
+            return (es, mob, Hurt())
+        }
         var sounds = List<EntitySound>()
         let now = self.world.game_time
         let me = self.brief_of(con)
@@ -71291,13 +71218,14 @@ impl Network {
         }
         if not h.hurt {
             self.items = some(items)
+            self.living_facts = some(lf)
             return (es, mob, h)
         }
-        // A squid's ink, `spawnInk`, as `Squid.hurtServer` ends, after its squirt, the last of its
-        // sounds: sent then, or after its death where the hurt killed it, not with the rest of
-        // what it shows (CAL-530).
+        // A squid's ink, `spawnInk`, as `Squid.hurtServer` ends, after `super.hurtServer` (`die`
+        // and `PLAYER_HURT_ENTITY`, CAL-530, CAL-1487).
         // So too the random teleport of a totem that saved it, before the totem's event 35, as
         // `DeathProtection.applyEffects` shows it (CAL-495).
+        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
         var ink = List<Shown>()
         var saved = List<Shown>()
         var saved_after = List<usize>()
@@ -71375,7 +71303,7 @@ impl Network {
             let packet = ClientboundDamageEvent { entity_id: id, source_type: source.kind, source_cause: attacker + 1, source_direct: attacker + 1, source_position: at }
             self.send_to_seen_with(seen, encode_play(packet), mut con)
         }
-        let late = after_death_from(mob.species, h.dies, sounds, sounds.len())
+        let late = after_death_from(mob.species, sounds, sounds.len())
         // Its totem's random teleport, its event 46 and level event 2017, each in turn with the
         // sounds (CAL-495).
         for n in 0..saved.len() {
@@ -71394,9 +71322,6 @@ impl Network {
             }
         }
         _ = self.play_until(d, sounds, k, late)
-        if not h.dies {
-            self.spread_ink(d, ink.copy())
-        }
         self.send_level_events_with(d, mut con)
         // Then the totem's save, `broadcastEntityEvent` 35, after what it played (D518).
         if h.totem and es.trackers.contains(id) {
@@ -71407,6 +71332,7 @@ impl Network {
         // (CAL-1462).
         self.items = some(items)
         var in_raid = mob.raid != none
+        var die_quench: i32? = none
         if h.dies {
             // A tame animal's death message told its owner first, `TamableAnimal.die`, and a
             // named mob's kept for its log, `LivingEntity.die` (CAL-701).
@@ -71427,23 +71353,118 @@ impl Network {
             let logged = if named { message } else { none }
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed }
             in_raid = self.mob_dies(mut con, d, mut es, lf, mut mob, source, lf.damage.tags_of(source.kind), died_as, logged)
-            // The grants its death held, which vanilla's `die` gives before its drops, those
-            // after them the hurt's (CAL-1240).
-            self.kill_grants = some(self.held_grants.len())
+            die_quench = mob.take_quench()
         }
-        if late < sounds.len() or (h.dies and not ink.is_empty()) {
-            _ = self.play_until(d, sounds, late, sounds.len())
-            if h.dies {
-                self.spread_ink(d, ink)
+        let hurt_victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, mob.living.body.x, mob.living.body.y, mob.living.body.z) ?? mob.loot_entity()
+        let hit_tags = lf.damage.tags_of(source.kind)
+        // Return `mob`, `es`, and `lf` so `die()`'s held grants, `after_kill` (drops, XP orbs,
+        // Sculk Catalyst bloom, `EntityEvent(3)`), `onMobHurt` (`INFESTED`), and
+        // `PLAYER_HURT_ENTITY` (`adventure/overoverkill`) all run in exact `LivingEntity.hurtServer`
+        // order before subclass post-`super.hurtServer` effects (CAL-1240, CAL-1487).
+        if let cloud = die_quench {
+            if let lent_cloud = es.list.lend_cloud(cloud) {
+                let gone = lent_cloud.body.removed
+                es.list.give_back_cloud(lent_cloud)
+                if not gone {
+                    es.list.remove(cloud)
+                    _ = es.list.take_gone()
+                    _ = es.tracked.remove(cloud)
+                    let seen = match es.trackers.remove(cloud) {
+                        some(tr) => tr.seen_by.copy(),
+                        none => List<i32>(),
+                    }
+                    self.send_level_events_with(d, mut con)
+                    self.send_to_seen_with(seen, encode_play(ClientboundRemoveEntities { entity_ids: [cloud] }), mut con)
+                }
             }
+        }
+        es.list.give_back_mob(mob)
+        self.put_entities(d, es)
+        self.living_facts = some(lf)
+        if h.dies {
+            if not self.holding_grants {
+                self.grants_due(mut con)
+            }
+            self.after_kill(mut con, d, id)
+        }
+        if not infested.is_empty() {
+            self.let_out_infested_now(d, infested, mut con)
+        }
+        // `PLAYER_HURT_ENTITY` as `LivingEntity.hurtServer` ends, after `die()` and `onMobHurt`,
+        // the player both what caused it and what dealt it (CAL-164, CAL-1487).
+        if let me_looted = self.looted(con) {
+            let hit = Hit { attacker: some(me_looted.copy()), direct: some(me_looted), is_direct: true, tags: hit_tags, kind: source.kind }
+            self.player_hurt_entity(mut con, hurt_victim, h.dealt, h.taken, false, hit)
+        }
+        if not self.holding_grants {
+            self.grants_due(mut con)
+        }
+        // Subclass `hurtServer` post-`super.hurtServer` sounds and particles: `IronGolem.hurtServer`
+        // (`entity.iron_golem.damage`) and `Squid.hurtServer` (`spawnInk`: squirt sound + 30 ink
+        // particles), after `die()` and `PLAYER_HURT_ENTITY` (CAL-1487).
+        if late < sounds.len() or not ink.is_empty() {
+            _ = self.play_until(d, sounds, late, sounds.len())
+            self.spread_ink(d, ink)
             self.send_level_events_with(d, mut con)
         }
-        // `PLAYER_HURT_ENTITY` as its `hurtServer` ends, the player both what caused it and what
-        // dealt it (CAL-164).
-        if let me_looted = self.looted(con) {
-            let hit = Hit { attacker: some(me_looted.copy()), direct: some(me_looted), is_direct: true, tags: lf.damage.tags_of(source.kind), kind: source.kind }
-            let hurt_victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, mob.living.body.x, mob.living.body.y, mob.living.body.z) ?? mob.loot_entity()
-            self.player_hurt_entity(mut con, hurt_victim, h.dealt, h.taken, false, hit)
+        es = self.take_entities(d)
+        mob = es.list.lend_mob(id) ?? panic("a mob hurt went missing")
+        lf = self.living_facts.take() ?? panic("living_facts went missing during hurt_mob")
+        if mob.species == SHULKER and (mob.teleport_due or mob.split_due) {
+            // `Shulker.hurtServer`: `teleportSomewhere` synchronously after `super.hurtServer`
+            // when health drops below 50% and `random.nextInt(4) == 0`, before `Player.attack`
+            // continues with sweep/post-attack/damage hearts (CAL-1487).
+            var tp_sounds = List<EntitySound>()
+            var tp_shown = List<Shown>()
+            var tp_after = List<usize>()
+            if let held = self.movement.take() {
+                if let env = self.levels[d].shared_env() {
+                    let Env { facts: f, .. } = env.value
+                    mob.floor_y = self.world.dims[d].min_y
+                    mob.border = some(self.border_of(d))
+                    mob.living.body.others = es.list.hard_boxes_about(mob)
+                    let tp_from = mob.living.shown.len()
+                    mob.hurt_teleport(lf, f, held, self.levels[d], mut tp_sounds)
+                    mob.living.body.others.clear()
+                    var kept_tp = List<Shown>()
+                    var kept_tp_after = List<usize>()
+                    for n in 0..mob.living.shown.len() {
+                        if n >= tp_from {
+                            tp_shown.push(mob.living.shown[n].copy())
+                            tp_after.push(mob.living.shown_after[n])
+                        } else {
+                            kept_tp.push(mob.living.shown[n].copy())
+                            kept_tp_after.push(mob.living.shown_after[n])
+                        }
+                    }
+                    mob.living.shown = kept_tp
+                    mob.living.shown_after = kept_tp_after
+                }
+                self.movement = some(held)
+            }
+            var tk = 0usize
+            for n in 0..tp_shown.len() {
+                tk = self.play_until(d, tp_sounds, tk, tp_after[n])
+                self.send_level_events_with(d, mut con)
+                match tp_shown[n].copy() {
+                    Shown.Unride(from) => {
+                        es.list.give_back_mob(mob)
+                        es = self.shown_unride(es, d, id, from)
+                        mob = es.list.lend_mob(id) ?? panic("a teleporting shulker went missing")
+                    },
+                    Shown.GameEvent(g) => {
+                        self.post_shown(d, [g])
+                        self.send_level_events_with(d, mut con)
+                    },
+                    Shown.Level((kind, x, y, z, data)) => {
+                        self.levels[d].level_event(kind, x, y, z, data)
+                        self.send_level_events_with(d, mut con)
+                    },
+                    _ => {},
+                }
+            }
+            _ = self.play_until(d, tp_sounds, tk, tp_sounds.len())
+            self.send_level_events_with(d, mut con)
         }
         if mob.species == HOGLIN or mob.species == ZOGLIN {
             // `Hoglin.hurtServer`'s end, `HoglinAi.wasHurtBy` of the player, and a zoglin's (CAL-200).
@@ -71507,6 +71528,7 @@ impl Network {
         if h.returned_false {
             out.hurt = false
         }
+        self.living_facts = some(lf)
         return (es, mob, out)
     }
 
@@ -71954,33 +71976,10 @@ impl Network {
             }
         }
         amount = amount * s.strength
-        let lf = self.living_facts.take() else {
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            return
-        }
         var missing = List<String>()
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, lf, s.source, amount, none, mut infested, mut missing)
+        let (es_back, m_back, h) = self.hurt_mob(mut con, d, es, m, s.source, amount, none, mut missing)
         es = es_back
         m = m_back
-        self.living_facts = some(lf)
-        if h.dies {
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            self.after_kill(mut con, d, id)
-            if not infested.is_empty() {
-                self.let_out_infested_now(d, infested, mut con)
-            }
-            es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("a mob swept killed went missing")
-        } else if not infested.is_empty() {
-            es.list.give_back_mob(m)
-            self.put_entities(d, es)
-            self.let_out_infested_now(d, infested, mut con)
-            es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("an infested mob swept went missing")
-        }
         // Reinforcements a zombie called on a sweep hit, inside `Zombie.hurtServer` (CAL-1419).
         if let t = h.reinforce {
             es.list.give_back_mob(m)
@@ -96636,6 +96635,9 @@ impl Network {
             if thorny {
                 self.levels[d].play_sound_from_source(String("enchant.thorns.hit"), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
             }
+            // Flush hurt and Thorns sounds before `onMobHurt` / `ENTITY_HURT_PLAYER` /
+            // `PLAYER_HURT_ENTITY` (CAL-1487).
+            self.send_level_events_with(d, mut con)
         }
         // `lastDamageSource` and its game time where it wasn't all blocked (CAL-201, CAL-214),
         // after `die`, so a catalyst told of their death reads the hurt before (CAL-1386).
@@ -96658,7 +96660,9 @@ impl Network {
         }
         // `ENTITY_HURT_PLAYER`, then the `PLAYER_HURT_ENTITY` of the player who caused it, as
         // `hurtServer` ends (CAL-164), whether it was blocked with them, and what was blocked,
-        // `DAMAGE_BLOCKED_BY_SHIELD` (CAL-214).
+        // `DAMAGE_BLOCKED_BY_SHIELD` (CAL-214). Flush any remaining level events/sounds first
+        // (e.g. totem consume sounds) so they precede advancement chat (CAL-1487).
+        self.send_level_events_with(d, mut con)
         let hit = self.hit_of(d, lf.damage, source, con)
         self.entity_hurt_player(mut con, dealt, damage, blocked, hit.copy())
         // `DAMAGE_BLOCKED_BY_SHIELD`, a tenth of a heart a point, rounded (CAL-214).
@@ -102247,17 +102251,10 @@ impl Network {
                 self.put_entities(d, es)
                 return false
             }
-            let lf = self.living_facts.take() else {
-                es.list.give_back_mob(mob)
-                self.put_entities(d, es)
-                return false
-            }
             var missing = List<String>()
-            var infested = List<((f64, f64, f64), (f32, f32, f32))>()
-            let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, lf, source, base + magic, some(at), mut infested, mut missing)
+            let (es_back, mob_back, hurt) = self.hurt_mob(mut con, d, es, mob, source, base + magic, some(at), mut missing)
             es = es_back
             mob = mob_back
-            self.living_facts = some(lf)
             // Its breath's cloud the hurt ended, as `attack_part` has it.
             if let cloud = mob.take_quench() {
                 es.list.give_back_mob(mob)
@@ -102273,12 +102270,6 @@ impl Network {
             }
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
-            if st.dies {
-                self.after_kill(mut con, d, owner)
-            }
-            if not infested.is_empty() {
-                self.let_out_infested_now(d, infested, mut con)
-            }
         }
         if s.knocks {
             slowed(mut con)
@@ -103553,19 +103544,15 @@ impl Network {
         if not st.hurts {
             return (es, mob, some(s))
         }
-        let lf2 = self.living_facts.take() else return (es, mob, none)
         var missing = List<String>()
-        var infested = List<((f64, f64, f64), (f32, f32, f32))>()
         // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
         let body_part = if mob.species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
-        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, lf2, source, base + magic, body_part, mut infested, mut missing)
+        let (es_back, mob_back, h) = self.hurt_mob(mut con, d, es, mob, source, base + magic, body_part, mut missing)
         es = es_back
         mob = mob_back
-        self.living_facts = some(lf2)
         s.hurt = h.hurt
         s.dies = h.dies
         s.reinforce = h.reinforce
-        s.infested = infested
         for miss in missing {
             self.levels[d].unimplemented(miss)
         }
@@ -110370,7 +110357,6 @@ struct Struck {
     magic: f32
     armored: bool
     reinforce: i32? = none
-    infested: List<((f64, f64, f64), (f32, f32, f32))> = List<((f64, f64, f64), (f32, f32, f32))>()
     // Whether what it struck is living, which an ender dragon's part isn't, so its damage isn't
     // counted dealt nor its hearts shown, `damageStatsAndHearts` (CAL-167).
     living: bool = true
@@ -111603,13 +111589,18 @@ fn rule_shown(number: bool, v: i32) -> String {
     return String(if v != 0 { "true" } else { "false" })
 }
 
-// Where the sounds of a mob's hurt, those of `sounds` before `end`, that come after its death
-// begin: an iron golem's crack, the last of them, where it dies, as `IronGolem.hurtServer` plays
-// it once `super.hurtServer`, which ran its death, its drops and its event 3, is done; else at
-// `end`, none (CAL-530).
-fn after_death_from(species: i32, dies: bool, sounds: List<EntitySound>, end: usize) -> usize {
-    if species == IRON_GOLEM and dies and end > 0 and sounds[end - 1].sound == "entity.iron_golem.damage" {
-        return end - 1
+// Where the sounds of a mob's hurt, those of `sounds` before `end`, that come after
+// `super.hurtServer` (`die` and `PLAYER_HURT_ENTITY`) begin: an iron golem's crack sound
+// (`IronGolem.hurtServer`) and a squid or glow squid's squirt sound (`Squid.hurtServer` ->
+// `spawnInk`), both lethal and non-lethal; else at `end`, none (CAL-530, CAL-1487).
+fn after_death_from(species: i32, sounds: List<EntitySound>, end: usize) -> usize {
+    if end > 0 {
+        if species == IRON_GOLEM and sounds[end - 1].sound == "entity.iron_golem.damage" {
+            return end - 1
+        }
+        if squid_kind(species) and (sounds[end - 1].sound == "entity.squid.squirt" or sounds[end - 1].sound == "entity.glow_squid.squirt") {
+            return end - 1
+        }
     }
     return end
 }
