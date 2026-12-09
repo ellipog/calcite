@@ -1667,9 +1667,11 @@ fn island_value(noise: Noise, x: i32, z: i32) -> f32 {
 /// needed (`BufferSplineInput`).
 struct SplineInput {
     point: bool
+    use_pt_arr: bool = false
     x: i32
     y: i32
     z: i32
+    pt_vals: [f32; 16] = [f32.NAN; 16]
     values: List<f32>
     filled: List<bool>
     buffers: List<List<f32>>
@@ -1681,26 +1683,24 @@ struct SplineInput {
     wide: bool = false
 }
 
-fn coordinate(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usize, k: usize) -> f32 ! Thrown {
+fn coordinate_slow(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usize, k: usize) -> f32 ! Thrown {
     if input.point {
-        let cached = input.values[k]
-        if not cached.is_nan() {
-            return cached
-        }
         let v = try sample(p, mut ctx, sampler, input.x, input.y, input.z)
-        input.values[k] = v
+        if input.use_pt_arr {
+            input.pt_vals[k] = v
+        } else {
+            input.values[k] = v
+        }
         return v
     }
-    if not input.filled[k] {
-        let sz = input.volume.size()
-        if sz < 0 {
-            fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
-        }
-        var buffer = ctx.take_f32(usize.wrap(sz))
-        try fill(p, mut ctx, sampler, mut buffer, input.volume)
-        input.buffers[k] = buffer
-        input.filled[k] = true
+    let sz = input.volume.size()
+    if sz < 0 {
+        fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
     }
+    var buffer = ctx.take_f32(usize.wrap(sz))
+    try fill(p, mut ctx, sampler, mut buffer, input.volume)
+    input.buffers[k] = buffer
+    input.filled[k] = true
     if k < 64 {
         input.reads = input.reads | (1u64 << u64(k))
     } else {
@@ -1709,69 +1709,79 @@ fn coordinate(p: Program, ctx: mut Context, input: mut SplineInput, sampler: usi
     return input.buffers[k][input.index]
 }
 
-/// `Mth.binarySearch(0, n, i -> x < locations[i])`: the first location above `x`.
-fn search(locations: List<f32>, x: f32) -> i32 {
-    var from: i32 = 0
-    var len = i32.wrap(locations.len())
-    while len > 0 {
-        let half = len / 2
-        let mid = from + half
-        if x < locations[usize.wrap(mid)] {
-            len = half
-        } else {
-            from = mid + 1
-            len -= half + 1
-        }
-    }
-    return from
-}
-
-fn extend(x: f32, location: f32, value: f32, derivative: f32) -> f32 {
-    return if derivative == 0.0f32 { value } else { value + derivative * (x - location) }
-}
-
-/// `CubicSpline.Multipoint.sample`.
+/// `CubicSpline.Multipoint.sample`: fully inlined coordinate fast path, binary search,
+/// endpoint extension, and Hermite interpolation to avoid cross-shard calls.
 fn curve(p: Program, ctx: mut Context, input: mut SplineInput, c: usize) -> f32 ! Thrown {
     match p.curves[c] {
         Constant(v) => return v,
         Points { coordinate: k, sampler, locations, derivatives, values, constants } => {
-            let x = try coordinate(p, mut ctx, mut input, sampler, k)
-            return try points(p, mut ctx, mut input, x, p.floats[locations], p.floats[derivatives], p.lists[values], p.floats[constants])
+            var x = 0.0f32
+            if input.point {
+                let cached = if input.use_pt_arr { input.pt_vals[k] } else { input.values[k] }
+                if not cached.is_nan() {
+                    x = cached
+                } else {
+                    x = try coordinate_slow(p, mut ctx, mut input, sampler, k)
+                }
+            } else if input.filled[k] {
+                if k < 64 {
+                    input.reads = input.reads | (1u64 << u64(k))
+                } else {
+                    input.wide = true
+                }
+                x = input.buffers[k][input.index]
+            } else {
+                x = try coordinate_slow(p, mut ctx, mut input, sampler, k)
+            }
+            let nlocs = p.floats[locations].len()
+            var from: i32 = 0
+            var len = i32.wrap(nlocs)
+            unsafe {
+                let lp = p.floats[locations].as_ptr()
+                while len > 0 {
+                    let half = len >> 1
+                    let mid = from + half
+                    if x < lp.add(usize.wrap(mid)).read() {
+                        len = half
+                    } else {
+                        from = mid + 1
+                        len -= half + 1
+                    }
+                }
+            }
+            let start = from - 1
+            let last = nlocs - 1
+            if start < 0 {
+                let c0 = p.floats[constants][0]
+                let y = if not c0.is_nan() { c0 } else { try curve(p, mut ctx, mut input, p.lists[values][0]) }
+                let d0 = p.floats[derivatives][0]
+                return if d0 == 0.0f32 { y } else { y + d0 * (x - p.floats[locations][0]) }
+            }
+            let s = usize.wrap(start)
+            if s == last {
+                let cl = p.floats[constants][last]
+                let y = if not cl.is_nan() { cl } else { try curve(p, mut ctx, mut input, p.lists[values][last]) }
+                let dl = p.floats[derivatives][last]
+                return if dl == 0.0f32 { y } else { y + dl * (x - p.floats[locations][last]) }
+            }
+            let x1 = p.floats[locations][s]
+            let x2 = p.floats[locations][s + 1]
+            let dx = x2 - x1
+            let t = (x - x1) / dx
+            let d1 = p.floats[derivatives][s]
+            let d2 = p.floats[derivatives][s + 1]
+            let c1 = p.floats[constants][s]
+            let y1 = if not c1.is_nan() { c1 } else { try curve(p, mut ctx, mut input, p.lists[values][s]) }
+            let c2 = p.floats[constants][s + 1]
+            let y2 = if not c2.is_nan() { c2 } else { try curve(p, mut ctx, mut input, p.lists[values][s + 1]) }
+            let dy = y2 - y1
+            let a = d1 * dx - dy
+            let b = -d2 * dx + dy
+            let l1 = y1 + t * dy
+            let l2 = a + t * (b - a)
+            return l1 + t * (1.0f32 - t) * l2
         },
     }
-}
-
-/// The curve's value `i`: its constant where it's one, as most are, else its curve's value.
-fn value_at(p: Program, ctx: mut Context, input: mut SplineInput, vs: List<usize>, cs: List<f32>, i: usize) -> f32 ! Thrown {
-    let c = cs[i]
-    if not c.is_nan() {
-        return c
-    }
-    return try curve(p, mut ctx, mut input, vs[i])
-}
-
-fn points(p: Program, ctx: mut Context, input: mut SplineInput, x: f32, locs: List<f32>, ds: List<f32>, vs: List<usize>, cs: List<f32>) -> f32 ! Thrown {
-    let start = search(locs, x) - 1
-    let last = locs.len() - 1
-    if start < 0 {
-        let y = try value_at(p, mut ctx, mut input, vs, cs, 0)
-        return extend(x, locs[0], y, ds[0])
-    }
-    let s = usize.wrap(start)
-    if s == last {
-        let y = try value_at(p, mut ctx, mut input, vs, cs, last)
-        return extend(x, locs[last], y, ds[last])
-    }
-    let x1 = locs[s]
-    let x2 = locs[s + 1]
-    let t = (x - x1) / (x2 - x1)
-    let d1 = ds[s]
-    let d2 = ds[s + 1]
-    let y1 = try value_at(p, mut ctx, mut input, vs, cs, s)
-    let y2 = try value_at(p, mut ctx, mut input, vs, cs, s + 1)
-    let a = d1 * (x2 - x1) - (y2 - y1)
-    let b = -d2 * (x2 - x1) + (y2 - y1)
-    return lerp(t, y1, y2) + t * (1.0f32 - t) * lerp(t, a, b)
 }
 
 /// The first of `functions` whose threshold is above `x`, or the last if none is.
@@ -2011,12 +2021,14 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
             return try sample(p, mut ctx, select(v, p.floats[thresholds], p.lists[functions]), bx, by, bz)
         },
         Spline { curve: c, count } => {
+            let use_arr = count <= 16usize
             var input = SplineInput {
                 point: true,
+                use_pt_arr: use_arr,
                 x: bx,
                 y: by,
                 z: bz,
-                values: [f32.NAN; count],
+                values: if use_arr { List<f32>() } else { [f32.NAN; count] },
                 filled: [],
                 buffers: [],
                 volume: Volume { size_x: 0, size_y: 0, size_z: 0, min_x: 0, min_y: 0, min_z: 0 },
@@ -2067,16 +2079,20 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                 return try sample(p, mut ctx, input, bx, by, bz)
             }
             let v = try volume(2, 2, 2, bx - xi, by - yi, bz - zi, xz, ys, xz)
-            var buf = try zeros(v.size())
+            var buf = ctx.take_f32(8usize)
             try fill(p, mut ctx, input, mut buf, v)
             let a1 = f32.nearest(xi) / f32.nearest(xz)
             let a2 = f32.nearest(yi) / f32.nearest(ys)
             let a3 = f32.nearest(zi) / f32.nearest(xz)
-            let x00 = lerp(a1, buf[usize.wrap(v.index(0, 0, 0))], buf[usize.wrap(v.index(1, 0, 0))])
-            let x10 = lerp(a1, buf[usize.wrap(v.index(0, 1, 0))], buf[usize.wrap(v.index(1, 1, 0))])
-            let x01 = lerp(a1, buf[usize.wrap(v.index(0, 0, 1))], buf[usize.wrap(v.index(1, 0, 1))])
-            let x11 = lerp(a1, buf[usize.wrap(v.index(0, 1, 1))], buf[usize.wrap(v.index(1, 1, 1))])
-            return lerp(a3, lerp(a2, x00, x10), lerp(a2, x01, x11))
+            // v is 2x2x2: index(x, y, z) = (z * 2 + x) * 2 + y
+            let x00 = buf[0] + a1 * (buf[2] - buf[0])
+            let x10 = buf[1] + a1 * (buf[3] - buf[1])
+            let x01 = buf[4] + a1 * (buf[6] - buf[4])
+            let x11 = buf[5] + a1 * (buf[7] - buf[5])
+            ctx.put_f32(buf)
+            let y0 = x00 + a2 * (x10 - x00)
+            let y1 = x01 + a2 * (x11 - x01)
+            return y0 + a3 * (y1 - y0)
         },
         SliceX { input, at: c } => return try sample(p, mut ctx, input, c, by, bz),
         SliceY { input, at: c } => return try sample(p, mut ctx, input, bx, c, bz),
@@ -3070,39 +3086,43 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
         },
         Const { op, input, value: c } => {
             try fill(p, mut ctx, input, mut out, v)
-            match op {
-                Add => {
-                    for i in 0..out.len() {
-                        out[i] = out[i] + c
-                    }
-                },
-                Sub => {
-                    for i in 0..out.len() {
-                        out[i] = c - out[i]
-                    }
-                },
-                Mul => {
-                    for i in 0..out.len() {
-                        out[i] = out[i] * c
-                    }
-                },
-                Div => {
-                    for i in 0..out.len() {
-                        out[i] = c / out[i]
-                    }
-                },
-                Min => {
-                    for i in 0..out.len() {
-                        let a = out[i]
-                        out[i] = if c < a { c } else { a }
-                    }
-                },
-                Max => {
-                    for i in 0..out.len() {
-                        let a = out[i]
-                        out[i] = if c > a { c } else { a }
-                    }
-                },
+            let n = out.len()
+            unsafe {
+                let op_ptr = out.as_mut_ptr()
+                match op {
+                    Add => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(op_ptr.add(i).read() + c)
+                        }
+                    },
+                    Sub => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(c - op_ptr.add(i).read())
+                        }
+                    },
+                    Mul => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(op_ptr.add(i).read() * c)
+                        }
+                    },
+                    Div => {
+                        for i in 0..n {
+                            op_ptr.add(i).write(c / op_ptr.add(i).read())
+                        }
+                    },
+                    Min => {
+                        for i in 0..n {
+                            let a = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if c < a { c } else { a })
+                        }
+                    },
+                    Max => {
+                        for i in 0..n {
+                            let a = op_ptr.add(i).read()
+                            op_ptr.add(i).write(if c > a { c } else { a })
+                        }
+                    },
+                }
             }
         },
         ConstBasePow { base, exponent } => {
@@ -3298,22 +3318,38 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let nf = p.lists[functions].len()
             let nt = p.floats[thresholds].len()
             var chosen = ctx.take_u8(n)
-            var counts: List<usize> = [0; nf]
-            for i in 0..n {
-                let x = out[i]
-                var k = nf - 1
-                for j in 0..nt {
-                    if x < p.floats[thresholds][j] {
-                        k = j
-                        break
+            var counts_s: [usize; 32] = [0; 32]
+            var counts_h = List<usize>()
+            if nf > 32usize {
+                while counts_h.len() < nf {
+                    counts_h.push(0usize)
+                }
+            }
+            unsafe {
+                let op = out.as_ptr()
+                let cp = chosen.as_mut_ptr()
+                let tp = p.floats[thresholds].as_ptr()
+                for i in 0..n {
+                    let x = op.add(i).read()
+                    var k = nf - 1
+                    for j in 0..nt {
+                        if x < tp.add(j).read() {
+                            k = j
+                            break
+                        }
+                    }
+                    cp.add(i).write(u8.wrap(k))
+                    if nf <= 32usize {
+                        counts_s[k] += 1
+                    } else {
+                        counts_h[k] += 1
                     }
                 }
-                chosen[i] = u8.wrap(k)
-                counts[k] += 1
             }
             // Fast path when all points select a single branch.
             for k in 0..nf {
-                if counts[k] == n {
+                let ck = if nf <= 32usize { counts_s[k] } else { counts_h[k] }
+                if ck == n {
                     for j in 0..nf {
                         if j != k {
                             skipped_whole(p, mut ctx, p.lists[functions][j], v)
@@ -3327,18 +3363,28 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             var mask = ctx.take_u8(n)
             var tmp = ctx.take_f32(n)
             for k in 0..nf {
-                if counts[k] == 0 {
+                let ck = if nf <= 32usize { counts_s[k] } else { counts_h[k] }
+                if ck == 0 {
                     skipped_whole(p, mut ctx, p.lists[functions][k], v)
                     continue
                 }
                 let kb = u8.wrap(k)
-                for i in 0..n {
-                    mask[i] = if chosen[i] == kb { 1u8 } else { 0u8 }
+                unsafe {
+                    let cp = chosen.as_ptr()
+                    let mp = mask.as_mut_ptr()
+                    for i in 0..n {
+                        mp.add(i).write(if cp.add(i).read() == kb { 1u8 } else { 0u8 })
+                    }
                 }
                 try fill_masked(p, mut ctx, p.lists[functions][k], mut tmp, v, mask)
-                for i in 0..n {
-                    if chosen[i] == kb {
-                        out[i] = tmp[i]
+                unsafe {
+                    let cp = chosen.as_ptr()
+                    let op = out.as_mut_ptr()
+                    let tp = tmp.as_ptr()
+                    for i in 0..n {
+                        if cp.add(i).read() == kb {
+                            op.add(i).write(tp.add(i).read())
+                        }
                     }
                 }
             }
