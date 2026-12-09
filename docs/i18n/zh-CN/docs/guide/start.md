@@ -9,13 +9,13 @@ Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自
 
 ## 下载每夜构建 {#download-a-nightly}
 
-每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）版本。可在 [calcitemc.com/download](https://calcitemc.com/download) 或 GitHub 的 [`nightly` 发布页](https://github.com/ellipog/calcite/releases/tag/nightly)下载，发布页同时附带各构建对应的提交记录与校验和。压缩包下载地址固定不变：
+每晚系统都会将 `main` 分支上最新通过测试的提交构建为 Windows、Linux 与 macOS（x86-64 与 ARM64）带日期预发布版本（`nightly-YYYY-MM-DD`，保留 30 天）并附带自动生成的变更日志。可在 [calcitemc.com/download](https://calcitemc.com/download) 查看最新与近期构建，或在 [GitHub Releases](https://github.com/ellipog/calcite/releases) 查看每次构建的提交记录、变更日志与校验和。最新每夜构建的固定下载地址保持不变：
 
-- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
-- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
+- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
 每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、`LICENSE`、`NOTICE` 及简短说明。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
 
@@ -132,7 +132,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
  && rm -rf /var/lib/apt/lists/* \
  && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
- && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+ && curl -fsSL "https://calcitemc.com/download/archive/calcite-linux-$arch.tar.gz" \
     | tar -xz -C /opt
 WORKDIR /data
 EXPOSE 25565

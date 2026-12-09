@@ -27,7 +27,7 @@ Tablero de Acta: aaen-studios/calcite ([abrir](https://acta.aaenz.no/aaen-studio
 
 ## Descarga
 
-Todavía no hay una versión estable. Cada noche se compila el último commit cuyas pruebas han pasado para Windows, Linux y macOS (x86-64 y ARM64): [calcitemc.com/download](https://calcitemc.com/download) o la [compilación `nightly`](https://github.com/ellipog/calcite/releases/tag/nightly). Son compilaciones de desarrollo, así que haz una copia de seguridad de tus mundos antes de abrirlos con una. En Linux, el servidor necesita glibc y libcurl con certificados CA, que las imágenes mínimas de contenedor suelen omitir ([qué instalar](../guide/start.md#download-a-nightly)). [Primeros pasos](../guide/start.md) explica cómo iniciarlo o compilarlo por tu cuenta.
+Todavía no hay una versión estable. Cada noche se compila el último commit cuyas pruebas han pasado para Windows, Linux y macOS (x86-64 y ARM64): [calcitemc.com/download](https://calcitemc.com/download) o [GitHub Releases](https://github.com/ellipog/calcite/releases). Son compilaciones de desarrollo, así que haz una copia de seguridad de tus mundos antes de abrirlos con una. En Linux, el servidor necesita glibc y libcurl con certificados CA, que las imágenes mínimas de contenedor suelen omitir ([qué instalar](../guide/start.md#download-a-nightly)). [Primeros pasos](../guide/start.md) explica cómo iniciarlo o compilarlo por tu cuenta.
 
 ## Documentación
 

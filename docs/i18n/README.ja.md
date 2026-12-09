@@ -27,7 +27,7 @@ Acta ボード：aaen-studios/calcite（[開く](https://acta.aaenz.no/aaen-stud
 
 ## ダウンロード
 
-正式リリースはまだありません。テストを通過した最新コミットが毎晩 Windows、Linux、macOS（x86-64 および ARM64）向けにビルドされます：[calcitemc.com/download](https://calcitemc.com/download) または [`nightly` リリース](https://github.com/ellipog/calcite/releases/tag/nightly)。開発版ビルドのため、既存のワールドを開く前に必ずバックアップを取ってください。Linux では glibc と CA 証明書付きの libcurl が必要です（最小限のコンテナイメージには含まれていない場合があります。[必要なパッケージ](../guide/start.md#download-a-nightly)）。起動方法や自前ビルドの手順は[スタートガイド](../guide/start.md)を参照してください。
+正式リリースはまだありません。テストを通過した最新コミットが毎晩 Windows、Linux、macOS（x86-64 および ARM64）向けにビルドされます：[calcitemc.com/download](https://calcitemc.com/download) または [GitHub Releases](https://github.com/ellipog/calcite/releases)。開発版ビルドのため、既存のワールドを開く前に必ずバックアップを取ってください。Linux では glibc と CA 証明書付きの libcurl が必要です（最小限のコンテナイメージには含まれていない場合があります。[必要なパッケージ](../guide/start.md#download-a-nightly)）。起動方法や自前ビルドの手順は[スタートガイド](../guide/start.md)を参照してください。
 
 ## ドキュメント
 

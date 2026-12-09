@@ -5,11 +5,11 @@ import { DownloadSections } from '@/components/site/download-sections';
 import { Band, PageHead, SectionHead } from '@/components/site/parts';
 import { Callout } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
-import { RELEASE_LINES, releaseDownloadBase, type Nightly } from '@/lib/downloads';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
+import { fetchReleaseCatalog } from '@/lib/releases';
 import { SITE } from '@/lib/site';
 
 export const revalidate = 3600;
@@ -21,30 +21,16 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	return meta({ title: p.title, description: p.description, path: '/download', locale });
 }
 
-async function fetchNightly(tag: string): Promise<Nightly | null> {
-	try {
-		const r = await fetch(`${releaseDownloadBase(tag)}nightly.json`, { next: { revalidate: 3600 }, signal: AbortSignal.timeout(5000) });
-		if (!r.ok) return null;
-		return (await r.json()) as Nightly;
-	} catch {
-		return null;
-	}
-}
-
 export default async function Download({ params }: { params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
 	if (!isLocale(locale)) notFound();
 	const sd = getServerDict(locale);
 	const dl = sd.download;
 	const lp = (p: string) => localePath(locale, p);
-	const day = (iso: string) => new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+	const day = (iso: string) =>
+		iso ? new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
 
-	const entries = await Promise.all(RELEASE_LINES.map(async (line) => [line.tag, await fetchNightly(line.tag)] as const));
-	const releases: Record<string, Nightly | null> = Object.fromEntries(entries);
-	const committedDates: Record<string, string> = {};
-	for (const [tag, n] of entries) {
-		if (n) committedDates[tag] = day(n.committed);
-	}
+	const lines = await fetchReleaseCatalog(day);
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.download.title, '/download']], locale)]} />
@@ -72,8 +58,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 			</PageHead>
 
 			<DownloadSections
-				releases={releases}
-				committedDates={committedDates}
+				lines={lines}
 				defaults={DATA.calciteProperties}
 				metaText={{
 					builtFrom: dl.builtFrom,
@@ -112,7 +97,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 					<a href={`${SITE.blob}LICENSE`} className="link">
 						{dl.mitLicense}
 					</a>
-					<a href={SITE.nightlyRelease} className="link">
+					<a href={SITE.releases} className="link">
 						{dl.nightlyOnGithub}
 					</a>
 				</div>

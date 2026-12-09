@@ -30,7 +30,7 @@ export default async function Docs({ params }: { params: Promise<{ locale: strin
 					STUDIO,
 				]}
 			/>
-			<DocPage doc={d} kicker={p.kicker} locale={locale} />
+			<DocPage doc={d} locale={locale} />
 		</>
 	);
 }

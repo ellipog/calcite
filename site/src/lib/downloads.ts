@@ -12,16 +12,48 @@ export interface ReleaseLine {
 	version: string;
 	tag: string;
 	latest?: boolean;
+	kind?: 'nightly' | 'maintenance';
 }
 
 export const RELEASE_LINES: readonly ReleaseLine[] = [
-	{ version: '26.4', tag: 'nightly', latest: true },
-	{ version: '26.3', tag: 'nightly-26.3' },
+	{ version: '26.4', tag: 'nightly', latest: true, kind: 'nightly' },
+	{ version: '26.3', tag: 'nightly-26.3', kind: 'maintenance' },
 ] as const;
 
 export const DEFAULT_RELEASE_LINE: ReleaseLine = RELEASE_LINES.find((r) => r.latest) ?? RELEASE_LINES[0];
 
-export const ALLOWED_RELEASE_TAGS: ReadonlySet<string> = new Set(RELEASE_LINES.map((r) => r.tag));
+const RELEASE_TAG_RE = /^(?:nightly(?:-(?:\d{4}-\d{2}-\d{2}|\d+\.\d+(?:\.\d+)?))?|\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?)$/;
+const DATED_NIGHTLY_RE = /^nightly-\d{4}-\d{2}-\d{2}$/;
+
+export function isValidReleaseTag(tag: string): boolean {
+	return RELEASE_TAG_RE.test(tag);
+}
+
+export function isNightlyTag(tag: string): boolean {
+	return tag === 'nightly' || DATED_NIGHTLY_RE.test(tag);
+}
+
+export function parseVersionFromRelease(tag: string, title: string, nightly: Nightly | null): string | null {
+	if (nightly?.minecraft) return nightly.minecraft;
+	const legacy = /^nightly-(\d+\.\d+(?:\.\d+)?)$/.exec(tag);
+	if (legacy) return legacy[1];
+	const maint = /^(\d+\.\d+(?:\.\d+)?)(?:-|$)/.exec(tag);
+	if (maint) return maint[1];
+	const fromTitle = /Minecraft\s+(\d+\.\d+(?:\.\d+)?)/i.exec(title) ?? /Calcite\s+(\d+\.\d+(?:\.\d+)?)\b/i.exec(title);
+	if (fromTitle) return fromTitle[1];
+	return null;
+}
+
+export function compareVersionsDesc(a: string, b: string): number {
+	const pa = a.split('.').map((n) => Number.parseInt(n, 10) || 0);
+	const pb = b.split('.').map((n) => Number.parseInt(n, 10) || 0);
+	const len = Math.max(pa.length, pb.length);
+	for (let i = 0; i < len; i++) {
+		const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	return b.localeCompare(a);
+}
 
 export function releaseDownloadBase(tag: string): string {
 	return `${SITE.github}/releases/download/${tag}/`;
@@ -37,7 +69,25 @@ export interface NightlyAsset {
 	sha256: string;
 }
 
+export type ChangeCategory = 'performance' | 'feature' | 'fix' | 'other';
+
+export interface NightlyChange {
+	sha: string;
+	title: string;
+	category: ChangeCategory;
+	pr?: number;
+	task?: string;
+}
+
+export interface NightlyPrevious {
+	tag: string | null;
+	commit: string | null;
+	calx: string | null;
+}
+
 export interface Nightly {
+	tag?: string;
+	kind?: 'nightly' | 'maintenance' | 'custom';
 	minecraft?: string;
 	branch?: string;
 	commit: string;
@@ -47,7 +97,28 @@ export interface Nightly {
 	built: string;
 	glibc: string;
 	glibc_by_arch?: Partial<Record<Arch, string>>;
+	previous?: NightlyPrevious | null;
+	changes?: NightlyChange[];
 	assets: NightlyAsset[];
+}
+
+export interface ReleaseBuild {
+	tag: string;
+	title: string;
+	minecraft: string;
+	kind: 'nightly' | 'maintenance';
+	publishedAt: string;
+	committedDate: string;
+	htmlUrl: string;
+	nightly: Nightly | null;
+}
+
+export interface VersionLine {
+	version: string;
+	tag: string;
+	kind: 'nightly' | 'maintenance';
+	latest?: boolean;
+	builds: ReleaseBuild[];
 }
 
 export interface BuildTarget {

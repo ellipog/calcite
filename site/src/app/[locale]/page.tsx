@@ -4,7 +4,7 @@ import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { Flyover } from '@/components/flyover';
 import { GenSteps } from '@/components/site/gen-steps';
-import { Band, Kicker, SectionHead, Stats, type Stat } from '@/components/site/parts';
+import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
 import { TickBand } from '@/components/site/tick-band';
 import { buttonClass, ButtonLink } from '@/components/ui/button';
 import { Disclosure, Tag } from '@/components/ui/feedback';
@@ -140,7 +140,6 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col pt-8 md:pt-[min(3.5rem,5svh)]">
 				<div className="wrap grid grid-cols-1 items-end gap-6 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10">
 					<div>
-						<Kicker>Minecraft: Java Edition</Kicker>
 						<h1 className="font-display text-[clamp(64px,min(13vw,20svh),240px)] leading-[0.8] font-extrabold tracking-display">
 							calcite<span className="sr-only">{h.srSubtitle}</span>
 						</h1>

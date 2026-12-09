@@ -33,7 +33,6 @@ import {
 import { t as tpl, type ClientDict } from '@/lib/i18n/client-en';
 
 const OS_LABELS = OS_OPTIONS.map((o) => o.label);
-const RELEASE_OPTIONS = RELEASE_LINES.map((r) => ({ value: r.tag, label: r.version }));
 
 function localizedRequirements(target: BuildTarget, n: Nightly | null, d: ClientDict['downloads']): string {
 	if (target.id === 'windows-x64') return d.reqWin64;
@@ -46,11 +45,15 @@ function localizedRequirements(target: BuildTarget, n: Nightly | null, d: Client
 export function Downloads({
 	nightly,
 	release = DEFAULT_RELEASE_LINE,
+	releaseLines = RELEASE_LINES,
 	onReleaseChange,
+	onTargetChange,
 }: {
 	nightly: Nightly | null;
 	release?: ReleaseLine;
+	releaseLines?: readonly ReleaseLine[];
 	onReleaseChange?: (tag: string) => void;
+	onTargetChange?: (id: TargetId) => void;
 }) {
 	const [selected, setSelected] = useState<TargetId>('windows-x64');
 	const [detected, setDetected] = useState<TargetId | null>(null);
@@ -58,22 +61,27 @@ export function Downloads({
 	const toast = useToast();
 	const { dict } = useLocale();
 	const d = dict.downloads;
+	const releaseOptions = releaseLines.map((r) => ({ value: r.tag, label: r.version }));
 
 	useEffect(() => {
 		let live = true;
 		detectTarget().then((res) => {
 			if (!live || !res.detected) return;
 			setDetected(res.target);
-			if (!manual.current) setSelected(res.target);
+			if (!manual.current) {
+				setSelected(res.target);
+				onTargetChange?.(res.target);
+			}
 		});
 		return () => {
 			live = false;
 		};
-	}, []);
+	}, [onTargetChange]);
 
 	const choose = (id: TargetId) => {
 		manual.current = true;
 		setSelected(id);
+		onTargetChange?.(id);
 	};
 
 	const target = TARGETS[selected];
@@ -109,7 +117,7 @@ export function Downloads({
 				<div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-start">
 					<div className="grid content-start gap-5">
 						<div className="flex flex-wrap items-end gap-x-6 gap-y-4">
-							<Segmented label={d.minecraft} name="dl-mc" options={RELEASE_OPTIONS} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
+							<Segmented label={d.minecraft} name="dl-mc" options={releaseOptions} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
 							<Segmented label={d.system} name="dl-os" options={OS_LABELS} value={target.osLabel} onChange={pickOs} className="max-w-full!" />
 							{target.os === 'macos' ? (
 								<div className="grid gap-1.5">

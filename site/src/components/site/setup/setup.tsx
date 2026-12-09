@@ -61,7 +61,6 @@ import { IconPicker, ServerRow, toIcon, type Fit } from './parts';
 import { Players } from './players';
 
 const OS_LABELS = OS_OPTIONS.map((o) => o.label);
-const RELEASE_OPTIONS = RELEASE_LINES.map((r) => ({ value: r.tag, label: r.version }));
 
 interface Job {
 	label: string;
@@ -104,14 +103,17 @@ export function Setup({
 	sizes,
 	available,
 	release = DEFAULT_RELEASE_LINE,
+	releaseLines = RELEASE_LINES,
 	onReleaseChange,
 }: {
 	defaults: string;
 	sizes: Partial<Record<TargetId, number>>;
 	available?: TargetId[];
 	release?: ReleaseLine;
+	releaseLines?: readonly ReleaseLine[];
 	onReleaseChange?: (tag: string) => void;
 }) {
+	const releaseOptions = useMemo(() => releaseLines.map((r) => ({ value: r.tag, label: r.version })), [releaseLines]);
 	const [s, setS] = useState<SetupT>(DEFAULTS);
 	const set = useCallback((f: (s: SetupT) => SetupT) => setS(f), []);
 	const put = <K extends keyof SetupT>(k: K, v: SetupT[K]) => setS((x) => ({ ...x, [k]: v }));
@@ -272,7 +274,7 @@ export function Setup({
 	const downloads = (scope: 'main' | 'side') => (
 		<div className="grid justify-items-start gap-4">
 			<div className="flex flex-wrap items-end gap-x-5 gap-y-3">
-				<Segmented label={dl.minecraft} name={`setup-mc-${scope}`} options={RELEASE_OPTIONS} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
+				<Segmented label={dl.minecraft} name={`setup-mc-${scope}`} options={releaseOptions} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
 				<Segmented label={dl.system} name={`setup-os-${scope}`} options={OS_LABELS} value={current.osLabel} onChange={pickOs} className="max-w-full!" />
 				{current.os === 'macos' ? (
 					<div className="grid gap-1.5">

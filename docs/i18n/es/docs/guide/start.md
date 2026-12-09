@@ -9,13 +9,13 @@ Todavía no hay una versión estable de Calcite. Puedes descargar una compilaci�
 
 ## Descargar una compilación nightly {#download-a-nightly}
 
-Cada noche se compila el commit más reciente de `main` cuyas pruebas pasaron, para Windows, Linux y macOS (x86-64 y ARM64). [calcitemc.com/download](https://calcitemc.com/download) tiene las descargas, al igual que el [lanzamiento `nightly`](https://github.com/ellipog/calcite/releases/tag/nightly) en GitHub, con el commit y las sumas de verificación de cada compilación. Las direcciones de los archivos no cambian de una noche a otra:
+Cada noche se compila el commit más reciente de `main` cuyas pruebas pasaron, para Windows, Linux y macOS (x86-64 y ARM64), como prelanzamiento con fecha (`nightly-YYYY-MM-DD`, conservado 30 días) y registro de cambios automático. [calcitemc.com/download](https://calcitemc.com/download) tiene las compilaciones recientes, y [GitHub Releases](https://github.com/ellipog/calcite/releases) guarda el commit, los cambios y las sumas de verificación de cada lanzamiento. Las direcciones estables de la nightly más reciente no cambian de una noche a otra:
 
-- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
-- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
+- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
 Una compilación nightly solo ha pasado las pruebas de Calcite y nada más, así que haz una copia de seguridad de cualquier mundo antes de abrirlo con una. Cada archivo comprimido se descomprime en una carpeta `calcite`, con el servidor, su `LICENSE`, `NOTICE` y un breve archivo léeme. Inicia el servidor en esa carpeta o cópialo a la carpeta donde quieras los archivos del servidor, y continúa en [Iniciarlo](#start-it).
 
@@ -132,7 +132,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
  && rm -rf /var/lib/apt/lists/* \
  && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
- && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+ && curl -fsSL "https://calcitemc.com/download/archive/calcite-linux-$arch.tar.gz" \
     | tar -xz -C /opt
 WORKDIR /data
 EXPOSE 25565

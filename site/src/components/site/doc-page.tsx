@@ -4,7 +4,6 @@
 import Link from 'next/link';
 import { Markdown } from '@/components/markdown';
 import { Accordion, Table } from '@/components/ui/feedback';
-import { Kicker } from '@/components/site/parts';
 import { docHref, routes } from '@/lib/docs';
 import { DEFAULT_LOCALE, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
@@ -56,7 +55,7 @@ function Differences({ locale }: { locale: Locale }) {
 	);
 }
 
-export function DocPage({ doc, kicker, locale = DEFAULT_LOCALE }: { doc: Doc; kicker?: string; locale?: Locale }) {
+export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: Locale }) {
 	const all = docs(locale), i = all.findIndex((d) => d.slug === doc.slug);
 	const prev = doc.slug ? (i > 0 ? all[i - 1] : null) : null, next = doc.slug ? all[i + 1] : all[0];
 	const toc = headings(parse(doc.body)).filter((h) => h.level === 2);
@@ -64,7 +63,6 @@ export function DocPage({ doc, kicker, locale = DEFAULT_LOCALE }: { doc: Doc; ki
 	return (
 		<div className="grid grid-cols-1 gap-x-14 xl:grid-cols-[minmax(0,1fr)_200px]">
 			<article className="min-w-0 pt-8 lg:pt-0">
-				<Kicker>{kicker ?? doc.group}</Kicker>
 				<h1 className="font-display text-[clamp(40px,6vw,68px)] leading-[0.92] font-extrabold tracking-title text-balance">{doc.title}</h1>
 				<p className="mt-5 mb-12 max-w-[60ch] text-lg leading-normal md:text-xl">{doc.description}</p>
 				<Markdown

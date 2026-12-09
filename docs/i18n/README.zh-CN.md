@@ -27,7 +27,7 @@ Acta 看板：aaen-studios/calcite（[打开](https://acta.aaenz.no/aaen-studios
 
 ## 下载
 
-目前尚未发布正式版本。每晚都会为测试通过的最新提交构建 Windows、Linux 和 macOS（x86-64 与 ARM64）版本：[calcitemc.com/download](https://calcitemc.com/download) 或 [`nightly` 发布页](https://github.com/ellipog/calcite/releases/tag/nightly)。这些属于开发构建，用它们打开存档前请先备份世界。在 Linux 上，服务端需要 glibc 和带 CA 证书的 libcurl，精简容器镜像默认通常不包含这些依赖（[安装说明](../guide/start.md#download-a-nightly)）。[快速开始](../guide/start.md)介绍了如何启动服务端或自行从源码构建。
+目前尚未发布正式版本。每晚都会为测试通过的最新提交构建 Windows、Linux 和 macOS（x86-64 与 ARM64）版本：[calcitemc.com/download](https://calcitemc.com/download) 或 [GitHub Releases](https://github.com/ellipog/calcite/releases)。这些属于开发构建，用它们打开存档前请先备份世界。在 Linux 上，服务端需要 glibc 和带 CA 证书的 libcurl，精简容器镜像默认通常不包含这些依赖（[安装说明](../guide/start.md#download-a-nightly)）。[快速开始](../guide/start.md)介绍了如何启动服务端或自行从源码构建。
 
 ## 文档
 

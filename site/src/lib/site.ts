@@ -8,10 +8,11 @@ export const SITE = {
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',
 	github: 'https://github.com/ellipog/calcite',
-	/** The nightly build's files, whose addresses stay the same as each night's replaces the last
-	 *  (.github/workflows/nightly.yml). */
-	nightly: 'https://github.com/ellipog/calcite/releases/download/nightly/',
-	nightlyRelease: 'https://github.com/ellipog/calcite/releases/tag/nightly',
+	/** GitHub Releases page holding dated nightlies (last 30 days) and maintenance builds. */
+	releases: 'https://github.com/ellipog/calcite/releases',
+	/** Stable latest-nightly archive proxy served by this site. */
+	nightly: 'https://calcitemc.com/download/archive/',
+	nightlyRelease: 'https://github.com/ellipog/calcite/releases',
 	blob: 'https://github.com/ellipog/calcite/blob/main/',
 	tree: 'https://github.com/ellipog/calcite/tree/main/',
 	calx: 'https://calxlang.com',

@@ -118,6 +118,15 @@ export interface ClientDict {
 		reqMac: string;
 		reqLinuxGlibc: string;
 		reqLinuxNoGlibc: string;
+		recentBuilds: string;
+		releaseNotes: string;
+		compareDiff: string;
+		commitsOne: string;
+		commitsMany: string;
+		catPerf: string;
+		catFeature: string;
+		catFix: string;
+		catOther: string;
 	};
 	setup: {
 		startFrom: string;
@@ -375,6 +384,15 @@ export const CLIENT_EN: ClientDict = {
 		reqMac: 'macOS 11 or later, on Apple Silicon.',
 		reqLinuxGlibc: 'Linux on {arch}, with glibc {glibc} or later, libcurl and CA certificates.',
 		reqLinuxNoGlibc: 'Linux on {arch}, with libcurl and CA certificates.',
+		recentBuilds: 'Recent builds',
+		releaseNotes: 'GitHub release',
+		compareDiff: 'diff',
+		commitsOne: '{n} commit',
+		commitsMany: '{n} commits',
+		catPerf: 'Performance',
+		catFeature: 'Features',
+		catFix: 'Fixes',
+		catOther: 'Tests, tooling & docs ({n})',
 	},
 	setup: {
 		startFrom: 'Start from',
