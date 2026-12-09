@@ -4659,6 +4659,28 @@ impl Entities {
         return b.passengers.copy()
     }
 
+    // Every passenger riding `id`, directly or through nested vehicles (e.g. a boat-in-minecart's
+    // riders), used to skip departing portal passengers in post-removal vehicle pushes (CAL-1497).
+    fn recursive_passengers(self, id: i32) -> List<i32> {
+        var out = List<i32>()
+        var queue = self.passengers_of(id)
+        var head = 0usize
+        while head < queue.len() {
+            let r = queue[head]
+            head += 1
+            if out.contains(r) {
+                continue
+            }
+            out.push(r)
+            for sub in self.passengers_of(r) {
+                if not out.contains(sub) {
+                    queue.push(sub)
+                }
+            }
+        }
+        return out
+    }
+
     // Whether a player who hasn't seen the credits, `credits_unseen`, rides the entity `id`
     // directly, which keeps it from an end portal out of the End, `canTeleport` (CAL-492).
     fn carries_unseen(self, id: i32) -> bool {
@@ -4937,16 +4959,18 @@ impl Entities {
         return self.known_speed_of(id)
     }
 
-    // The player among `players` who steers the entity `id`, alive, `getControllingPassenger` a
-    // player (CAL-1013): a mob's, `player_controller`; a boat's first passenger.
-    fn steering_player(self, id: i32, players: List<Follower>) -> Follower? {
+    // The player among `players` who controls the entity `id`, `getControllingPassenger` a player,
+    // making `isClientAuthoritative()` true and `isLocalInstanceAuthoritative()` /
+    // `canSimulateMovement()` false even while a mob is dying (`Entity.java:3723-3747`, CAL-1497):
+    // a mob's `player_controller`, or a boat's first passenger.
+    fn client_steered(self, id: i32, players: List<Follower>) -> Follower? {
         if id < 0 or not self.at.contains(id) {
             return none
         }
         let e = self.all[self.at[id]] else return none
         match e {
             Entity.Mob(m) => {
-                if not m.living.alive() or m.living.body.removed {
+                if m.living.body.removed {
                     return none
                 }
                 return m.player_controller(players)
@@ -4965,6 +4989,21 @@ impl Entities {
             },
             _ => return none,
         }
+    }
+
+    // The player among `players` who steers the entity `id`, alive, `getControllingPassenger` a
+    // player && `isAlive()` (`Entity.getKnownSpeed`, CAL-1013, CAL-1497).
+    fn steering_player(self, id: i32, players: List<Follower>) -> Follower? {
+        if id < 0 or not self.at.contains(id) {
+            return none
+        }
+        let e = self.all[self.at[id]] else return none
+        if let Entity.Mob(m) = e {
+            if not m.living.alive() {
+                return none
+            }
+        }
+        return self.client_steered(id, players)
     }
 
     /// `KineticWeapon.getMotion` of the entity `id`, no player, that rides `vehicle`, a tick's
@@ -10494,6 +10533,7 @@ impl Entities {
         self.all[i] = some(Entity.Boat(b))
         if removed {
             let mine_team = self.thing_team(id)
+            let departing = if moved_away { self.recursive_passengers(id) } else { List<i32>() }
             let (rem_act, rem_sound) = removed_at ?? (b_acted.len(), sounds.len())
             let (early, early_after) = slice_acted(b_acted, b_acted_after, 0, rem_act)
             let (late, late_after) = slice_acted(b_acted, b_acted_after, rem_act, b_acted.len())
@@ -10512,7 +10552,7 @@ impl Entities {
                 self.shown_after.push(bubbled_after)
             }
             self.heard = sounds.len()
-            self.boat_pushes_removed(id, b_body_after, near, mine_team, lf, f, m, blocks, players)
+            self.boat_pushes_removed(id, b_body_after, near, mine_team, departing, lf, f, m, blocks, players)
             self.boat_ejected.clear()
             return
         }
@@ -10695,6 +10735,7 @@ impl Entities {
         }
         if removed {
             let mine_team = self.thing_team(id)
+            let departing = if moved_away { self.recursive_passengers(id) } else { List<i32>() }
             if not blew {
                 let (ra, rsnd) = removed_at ?? (c_acted.len(), heard_before_end)
                 let split = if ra < act_pos { act_pos } else { ra }
@@ -10731,7 +10772,7 @@ impl Entities {
                 var after_c = held_c
                 if ticked.push and not self.carts_experimental {
                     self.thrown_off = thrown
-                    self.cart_pushes_removed(mut after_c, mine_team, lf, f, m, blocks, players)
+                    self.cart_pushes_removed(mut after_c, mine_team, departing, lf, f, m, blocks, players)
                     self.thrown_off.clear()
                 }
                 after_c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
@@ -11181,13 +11222,18 @@ impl Entities {
     // `OldMinecartBehavior.pushAndPickupEntities` for a minecart `c` removed earlier in its own
     // tick (CAL-1488): Vanilla does not guard `pushAndPickupEntities` with `!isRemoved()`, so
     // overlapping pushable minecarts (both branches) and overlapping players, iron golems, and
-    // passengers when rideable with `horizontalDistanceSqr >= 0.01` still get pushed.
-    fn cart_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, c: mut Minecart, mine: i32?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
+    // passengers when rideable with `horizontalDistanceSqr >= 0.01` still get pushed. When the
+    // cart crossed a portal (`departing` non-empty), its departing passengers (including nested
+    // passengers) were already removed from `oldLevel` by `teleportCrossDimension` (CAL-1497).
+    fn cart_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, c: mut Minecart, mine: i32?, departing: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
         let id = c.body.id
         let bb = c.body.bounding_box()
         let hit = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y, min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y, max_z: bb.max_z + f64(0.2f32) }
         if c.rideable() and c.body.vx * c.body.vx + c.body.vz * c.body.vz >= 0.01 {
             for other in self.found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
+                if departing.contains(other) {
+                    continue
+                }
                 if self.players_in.contains(other) {
                     for p in players {
                         if p.id != other {
@@ -11217,6 +11263,9 @@ impl Entities {
             return
         }
         for other in self.found(hit, id, CARTS) {
+            if departing.contains(other) {
+                continue
+            }
             let ob = self.body_at(other) else continue
             self.pushed_off_removed_cart(other, mut c, ob.x, ob.z, lf, f, blocks)
         }
@@ -11917,9 +11966,14 @@ impl Entities {
     // `AbstractBoat.tick`'s end push loop for a boat `id` removed earlier in its own tick
     // (`on_fire`, below-world, cactus, fire, or lava, CAL-1488): Vanilla runs the loop even when
     // `isRemoved()`, pushing overlapping boats, minecarts, players (including a just-dismounted
-    // player), `#cannot_be_pushed_onto_boats` mobs, wide mobs, and riding mobs.
-    fn boat_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, id: i32, me: Body, near: Aabb, mine: i32?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
+    // player), `#cannot_be_pushed_onto_boats` mobs, wide mobs, and riding mobs. When the boat
+    // crossed a portal (`departing` non-empty), its departing passengers (including nested
+    // passengers) were already removed from `oldLevel` by `teleportCrossDimension` (CAL-1497).
+    fn boat_pushes_removed<B: CollisionBlocks + EntityTicking>(mut self, id: i32, me: Body, near: Aabb, mine: i32?, departing: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) {
         for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
+            if departing.contains(other) {
+                continue
+            }
             if self.players_in.contains(other) {
                 if self.boat_ejected.contains(other) {
                     continue
@@ -17888,9 +17942,9 @@ impl Entities {
                 }
                 var body = had
                 // Bounced only where the server moves it, `canSimulateMovement`: not a vehicle a
-                // player steers, whose client does (CAL-1407), and not a shulker (`body.still`),
-                // whose `setDeltaMovement` is a no-op (CAL-1488).
-                if p.bounce and body.owned and not body.still and self.steering_player(id, players) == none {
+                // player controls (alive or dying), whose client does (CAL-1407, CAL-1497), and
+                // not a shulker (`body.still`), whose `setDeltaMovement` is a no-op (CAL-1488).
+                if p.bounce and body.owned and not body.still and self.client_steered(id, players) == none {
                     let (sx, sy, sz) = (step_x(p.movement), step_y(p.movement), step_z(p.movement))
                     if p.movement == EAST or p.movement == WEST {
                         body.vx = f64(sx)
@@ -18240,9 +18294,10 @@ impl Entities {
         if not self.at.contains(id) {
             return
         }
-        // Whether a player steers this vehicle (`isLocalInstanceAuthoritative` / `canSimulateMovement`
-        // false on the server, CAL-1464); checked before `self.all[i].take()`.
-        let steered = self.steering_player(id, players) != none
+        // Whether a player controls this vehicle (`isLocalInstanceAuthoritative` /
+        // `canSimulateMovement` false on the server, even while dying, CAL-1464, CAL-1497);
+        // checked before `self.all[i].take()`.
+        let steered = self.client_steered(id, players) != none
         // What it collides with as it's pushed, `collide`'s `getEntityCollisions` (CAL-852).
         let others = self.pushed_others(lf, f, blocks, id, dx, dy, dz, players)
         let has_others = not others.is_empty()
