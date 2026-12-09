@@ -2422,6 +2422,8 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                 let sp = f.states.as_ptr().add(base)
                 let lp = longs.as_mut_ptr()
                 let lut_p = lut.as_mut_ptr()
+                let pal_p = pal.as_mut_ptr()
+                let pcnt_p = pcnt.as_mut_ptr()
                 lut_p.add(usize(air16)).write(0u8)
                 for w in 0..256usize {
                     let rptr = sp.add(w << 4)
@@ -2435,7 +2437,7 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                         if idx == 255u8 {
                             if plen < 16 {
                                 idx = u8.wrap(plen)
-                                pal[plen] = r0
+                                pal_p.add(plen).write(r0)
                                 lut_p.add(usize(r0)).write(idx)
                                 plen += 1
                             } else {
@@ -2444,7 +2446,8 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                             }
                         }
                         lp.add(w).write(i64.wrap(u64(idx) * 0x1111111111111111u64))
-                        pcnt[usize(idx)] += 16
+                        let cp = pcnt_p.add(usize(idx))
+                        cp.write(cp.read() + 16)
                         continue
                     }
                     var word: u64 = 0
@@ -2454,7 +2457,7 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                         if idx == 255u8 {
                             if plen < 16 {
                                 idx = u8.wrap(plen)
-                                pal[plen] = v
+                                pal_p.add(plen).write(v)
                                 lut_p.add(usize(v)).write(idx)
                                 plen += 1
                             } else {
@@ -2463,7 +2466,8 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                             }
                         }
                         word = word | (u64(idx) << u64(k << 2))
-                        pcnt[usize(idx)] += 1
+                        let cp = pcnt_p.add(usize(idx))
+                        cp.write(cp.read() + 1)
                     }
                     if overflow {
                         break
@@ -2471,7 +2475,7 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                     lp.add(w).write(i64.wrap(word))
                 }
                 for p in 0..plen {
-                    lut_p.add(usize(pal[p])).write(255u8)
+                    lut_p.add(usize(pal_p.add(p).read())).write(255u8)
                 }
             }
         } else {
@@ -2671,7 +2675,7 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
                 err(_) => {},
             }
         }
-        sections.push(pack_section_wide(table, f.states, base, v0, air16, cache_disk, b, mut row))
+        sections.push(pack_section_wide(table, f.states, base, v0, air16, cache_disk, use_lut, mut lut, b, mut row))
     }
     var chunk = Chunk.of(f.min_y, sections)
     chunk.prime_finals_flat(table, f.states, non_air)
@@ -2679,58 +2683,93 @@ fn to_chunk_with_lut(table: BlockStates, made: own RegionChunk, biomes: List<i32
 }
 
 // Out-of-line 5..8-bit and global fallback section packer so `to_chunk_with_lut`'s hot 4-bit path
-// never allocates or zero-fills the 8 KiB stack hash table and index buffers on every section.
-fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0: u16, air16: u16, cache_disk: bool, b: own PalettedContainer, row: mut List<u32>) -> Section {
+// never allocates or zero-fills the wide palette buffers on every section. Reuses `lut` directly
+// for O(1) zero-hash indexing up to 255 distinct states whenever available.
+fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0: u16, air16: u16, cache_disk: bool, use_lut: bool, lut: mut List<u8>, b: own PalettedContainer, row: mut List<u32>) -> Section {
     let strategy = table.block_strategy()
     var pal256: [u16; 256] = [0u16; 256]
     var pcnt256: [i32; 256] = [0; 256]
-    var ht_key: [u32; 512] = [0u32; 512]
-    var ht_val: [u8; 512] = [0u8; 512]
     var idx4096: [u8; 4096] = [0u8; 4096]
     pal256[0] = air16
-    let h0 = usize.wrap(((u64(air16) * 2654435761u64) >> 23) & 511u64)
-    ht_key[h0] = u32(air16) + 1u32
-    ht_val[h0] = 0u8
     var plen256: usize = 1
-    var last_v2 = air16
-    var last_idx2: u8 = 0u8
     var overflow256 = false
-    unsafe {
-        let sp = states_flat.as_ptr().add(base)
-        for i in 0..4096usize {
-            let v = sp.add(i).read()
-            var idx = last_idx2
-            if v != last_v2 {
-                let key = u32(v) + 1u32
-                var slot = usize.wrap(((u64(v) * 2654435761u64) >> 23) & 511u64)
-                loop {
-                    let k = ht_key[slot]
-                    if k == key {
-                        idx = ht_val[slot]
+    if use_lut {
+        unsafe {
+            let sp = states_flat.as_ptr().add(base)
+            let lut_p = lut.as_mut_ptr()
+            let pal_p = pal256.as_mut_ptr()
+            let pcnt_p = pcnt256.as_mut_ptr()
+            let idx_p = idx4096.as_mut_ptr()
+            lut_p.add(usize(air16)).write(0u8)
+            for i in 0..4096usize {
+                let v = sp.add(i).read()
+                var idx = lut_p.add(usize(v)).read()
+                if idx == 255u8 {
+                    if plen256 >= 255usize {
+                        overflow256 = true
                         break
                     }
-                    if k == 0u32 {
-                        if plen256 >= 256 {
-                            overflow256 = true
+                    idx = u8.wrap(plen256)
+                    pal_p.add(plen256).write(v)
+                    lut_p.add(usize(v)).write(idx)
+                    plen256 += 1
+                }
+                idx_p.add(i).write(idx)
+                let cp = pcnt_p.add(usize(idx))
+                cp.write(cp.read() + 1)
+            }
+            for p in 0..plen256 {
+                lut_p.add(usize(pal_p.add(p).read())).write(255u8)
+            }
+        }
+    } else {
+        var ht_key: [u32; 512] = [0u32; 512]
+        var ht_val: [u8; 512] = [0u8; 512]
+        let h0 = usize.wrap(((u64(air16) * 2654435761u64) >> 23) & 511u64)
+        ht_key[h0] = u32(air16) + 1u32
+        ht_val[h0] = 0u8
+        var last_v2 = air16
+        var last_idx2: u8 = 0u8
+        unsafe {
+            let sp = states_flat.as_ptr().add(base)
+            let idx_p = idx4096.as_mut_ptr()
+            let pcnt_p = pcnt256.as_mut_ptr()
+            for i in 0..4096usize {
+                let v = sp.add(i).read()
+                var idx = last_idx2
+                if v != last_v2 {
+                    let key = u32(v) + 1u32
+                    var slot = usize.wrap(((u64(v) * 2654435761u64) >> 23) & 511u64)
+                    loop {
+                        let k = ht_key[slot]
+                        if k == key {
+                            idx = ht_val[slot]
                             break
                         }
-                        idx = u8.wrap(plen256)
-                        pal256[plen256] = v
-                        ht_key[slot] = key
-                        ht_val[slot] = idx
-                        plen256 += 1
+                        if k == 0u32 {
+                            if plen256 >= 256 {
+                                overflow256 = true
+                                break
+                            }
+                            idx = u8.wrap(plen256)
+                            pal256[plen256] = v
+                            ht_key[slot] = key
+                            ht_val[slot] = idx
+                            plen256 += 1
+                            break
+                        }
+                        slot = (slot + 1) & 511usize
+                    }
+                    if overflow256 {
                         break
                     }
-                    slot = (slot + 1) & 511usize
+                    last_v2 = v
+                    last_idx2 = idx
                 }
-                if overflow256 {
-                    break
-                }
-                last_v2 = v
-                last_idx2 = idx
+                idx_p.add(i).write(idx)
+                let cp = pcnt_p.add(usize(idx))
+                cp.write(cp.read() + 1)
             }
-            idx4096[i] = idx
-            pcnt256[usize(idx)] += 1
         }
     }
     if not overflow256 {
@@ -2740,17 +2779,47 @@ fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0
         var longs2: List<i64> = [0; nlongs]
         unsafe {
             let lp = longs2.as_mut_ptr()
-            var src: usize = 0
-            for w in 0..nlongs {
-                var word: u64 = 0
-                var shift: u64 = 0
-                let take = if src + per_long <= 4096 { per_long } else { 4096 - src }
-                for _ in 0..take {
-                    word = word | (u64(idx4096[src]) << shift)
-                    shift += u64(bits)
-                    src += 1
+            let ip = idx4096.as_ptr()
+            if bits == 5usize {
+                var src: usize = 0
+                for w in 0..341usize {
+                    let q = ip.add(src)
+                    var word = u64(q.read()) | (u64(q.add(1).read()) << 5) | (u64(q.add(2).read()) << 10) | (u64(q.add(3).read()) << 15)
+                    word = word | (u64(q.add(4).read()) << 20) | (u64(q.add(5).read()) << 25) | (u64(q.add(6).read()) << 30) | (u64(q.add(7).read()) << 35)
+                    word = word | (u64(q.add(8).read()) << 40) | (u64(q.add(9).read()) << 45) | (u64(q.add(10).read()) << 50) | (u64(q.add(11).read()) << 55)
+                    lp.add(w).write(i64.wrap(word))
+                    src += 12usize
                 }
-                lp.add(w).write(i64.wrap(word))
+                let q = ip.add(4092usize)
+                let tail = u64(q.read()) | (u64(q.add(1).read()) << 5) | (u64(q.add(2).read()) << 10) | (u64(q.add(3).read()) << 15)
+                lp.add(341usize).write(i64.wrap(tail))
+            } else if bits == 6usize {
+                var src: usize = 0
+                for w in 0..409usize {
+                    let q = ip.add(src)
+                    var word = u64(q.read()) | (u64(q.add(1).read()) << 6) | (u64(q.add(2).read()) << 12) | (u64(q.add(3).read()) << 18)
+                    word = word | (u64(q.add(4).read()) << 24) | (u64(q.add(5).read()) << 30) | (u64(q.add(6).read()) << 36) | (u64(q.add(7).read()) << 42)
+                    word = word | (u64(q.add(8).read()) << 48) | (u64(q.add(9).read()) << 54)
+                    lp.add(w).write(i64.wrap(word))
+                    src += 10usize
+                }
+                let q = ip.add(4090usize)
+                var tail = u64(q.read()) | (u64(q.add(1).read()) << 6) | (u64(q.add(2).read()) << 12) | (u64(q.add(3).read()) << 18)
+                tail = tail | (u64(q.add(4).read()) << 24) | (u64(q.add(5).read()) << 30)
+                lp.add(409usize).write(i64.wrap(tail))
+            } else {
+                var src: usize = 0
+                for w in 0..nlongs {
+                    var word: u64 = 0
+                    var shift: u64 = 0
+                    let take = if src + per_long <= 4096 { per_long } else { 4096 - src }
+                    for _ in 0..take {
+                        word = word | (u64(ip.add(src).read()) << shift)
+                        shift += u64(bits)
+                        src += 1
+                    }
+                    lp.add(w).write(i64.wrap(word))
+                }
             }
         }
         var entries = List<u32>()
