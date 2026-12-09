@@ -7,12 +7,12 @@ import json.tree.{Member}
 import pack.data.{Data}
 import random.source.{RandomSource}
 import worldgen.codec.{bool_of, field, no_key}
-import worldgen.facts.{BlockSet, DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, Facts, UP, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.predicates.{Pred, Readers, read_blocks, read_pred, read_state, test}
 import worldgen.providers.{IntProvider, int_provider_field, next_in}
 import worldgen.region.{Region}
-import worldgen.shapes.{update_shape}
+import worldgen.shapes.{cascade_destroy_shapes, set_live_block}
 import worldgen.state_providers.{Providers, get_state}
 import worldgen.survive.{Env}
 
@@ -166,13 +166,13 @@ pub fn place_huge_fungus<T: RandomSource>(e: Env, gen_depth: i32, r: mut Region,
                 if try fungus_replaceable(e, r, h, px, py, pz, true) {
                     if h.planted {
                         try destroy(e, mut r, mut rand, px, py, pz)
-                        _ = r.set_block(f, px, py, pz, h.stem, 3)
+                        _ = try set_live_block(e, mut r, mut rand, px, py, pz, h.stem, 3)
                     } else if corner {
                         if rand.next_float() < 0.1f32 {
-                            _ = r.set_block(f, px, py, pz, h.stem, 3)
+                            _ = try set_live_block(e, mut r, mut rand, px, py, pz, h.stem, 3)
                         }
                     } else {
-                        _ = r.set_block(f, px, py, pz, h.stem, 3)
+                        _ = try set_live_block(e, mut r, mut rand, px, py, pz, h.stem, 3)
                     }
                 }
             }
@@ -208,20 +208,20 @@ pub fn place_huge_fungus<T: RandomSource>(e: Env, gen_depth: i32, r: mut Region,
                         if not inside {
                             // `placeHatDropBlock`.
                             if f.is(try r.state(f, px, py - 1, pz), f.block(h.hat)) {
-                                _ = r.set_block(f, px, py, pz, h.hat, 3)
+                                _ = try set_live_block(e, mut r, mut rand, px, py, pz, h.hat, 3)
                             } else if f64(rand.next_float()) < 0.15 {
-                                _ = r.set_block(f, px, py, pz, h.hat, 3)
+                                _ = try set_live_block(e, mut r, mut rand, px, py, pz, h.hat, 3)
                                 if vines and rand.next_int_below(11) == 0 {
                                     try weeping_vines(f, mut r, mut rand, px, py, pz)
                                 }
                             }
                         }
                     } else if inside {
-                        try hat_block(f, mut r, mut rand, h, px, py, pz, 0.1f32, 0.2f32, if vines { 0.1f32 } else { 0.0f32 })
+                        try hat_block(e, mut r, mut rand, h, px, py, pz, 0.1f32, 0.2f32, if vines { 0.1f32 } else { 0.0f32 })
                     } else if corner {
-                        try hat_block(f, mut r, mut rand, h, px, py, pz, 0.01f32, 0.7f32, if vines { 0.083f32 } else { 0.0f32 })
+                        try hat_block(e, mut r, mut rand, h, px, py, pz, 0.01f32, 0.7f32, if vines { 0.083f32 } else { 0.0f32 })
                     } else {
-                        try hat_block(f, mut r, mut rand, h, px, py, pz, 0.0005f32, 0.98f32, if vines { 0.07f32 } else { 0.0f32 })
+                        try hat_block(e, mut r, mut rand, h, px, py, pz, 0.0005f32, 0.98f32, if vines { 0.07f32 } else { 0.0f32 })
                     }
                 }
             }
@@ -247,58 +247,33 @@ fn fungus_replaceable(e: Env, r: Region, h: HugeFungus, x: i32, y: i32, z: i32, 
 // dependent breaks (such as stacked carpets or double plants) into the region snapshot (CAL-1466).
 fn destroy<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32) ! Thrown {
     let Env { facts: f, .. } = e
+    let before = try r.state(f, x, y, z)
     let broke = try r.destroy_block(f, x, y, z, mut rand)
     if broke and r.in_level() {
         let after = try r.state(f, x, y, z)
-        let prev = r.suppress_ticks
-        r.suppress_ticks = true
-        var failed: Thrown? = none
-        match cascade_destroy_shapes(e, mut r, mut rand, x, y, z, after, 511) {
-            ok => {},
-            err(thrown) => failed = some(thrown),
-        }
-        r.suppress_ticks = prev
-        if let thrown = failed {
-            fail thrown
-        }
-    }
-}
-
-// Simulates `Level.setBlock(..., 3)` -> `updateNeighbourShapes` (`UPDATE_SHAPE_ORDER`) ->
-// `Block.updateOrDestroy` on a runtime `Region` after a planted `destroy_block` so dependent
-// blocks break synchronously with planned `popResource` RNG draws and leave `AIR` before later
-// `HugeFungusFeature` iterations inspect them (CAL-1466).
-fn cascade_destroy_shapes<T: RandomSource>(e: Env, r: mut Region, rand: mut T, x: i32, y: i32, z: i32, state: u32, limit: i32) ! Thrown {
-    if limit <= 0 {
-        return
-    }
-    let Env { facts: f, .. } = e
-    let order: List<i32> = [WEST, EAST, NORTH, SOUTH, DOWN, UP]
-    for d in order {
-        let nx = x + step_x(d)
-        let ny = y + step_y(d)
-        let nz = z + step_z(d)
-        let nb = try r.state(f, nx, ny, nz)
-        let made = try update_shape(e, mut r, nb, nx, ny, nz, opposite(d), state)
-        if made == nb {
-            continue
-        }
-        if f.is_air(made) {
-            if let legacy = try r.cascade_destroy(f, nx, ny, nz, mut rand) {
-                try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, legacy, limit - 1)
+        if after != before {
+            let prev = r.suppress_ticks
+            r.suppress_ticks = true
+            var failed: Thrown? = none
+            match cascade_destroy_shapes(e, mut r, mut rand, x, y, z, after, 511) {
+                ok => {},
+                err(thrown) => failed = some(thrown),
             }
-        } else if r.put_silent(f, nx, ny, nz, made, 1) {
-            try cascade_destroy_shapes(e, mut r, mut rand, nx, ny, nz, made, limit - 1)
+            r.suppress_ticks = prev
+            if let thrown = failed {
+                fail thrown
+            }
         }
     }
 }
 
 // `placeHatBlock`.
-fn hat_block<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, h: HugeFungus, x: i32, y: i32, z: i32, decor: f32, hat: f32, vines: f32) ! Thrown {
+fn hat_block<T: RandomSource>(e: Env, r: mut Region, rand: mut T, h: HugeFungus, x: i32, y: i32, z: i32, decor: f32, hat: f32, vines: f32) ! Thrown {
+    let Env { facts: f, .. } = e
     if rand.next_float() < decor {
-        _ = r.set_block(f, x, y, z, h.decor, 3)
+        _ = try set_live_block(e, mut r, mut rand, x, y, z, h.decor, 3)
     } else if rand.next_float() < hat {
-        _ = r.set_block(f, x, y, z, h.hat, 3)
+        _ = try set_live_block(e, mut r, mut rand, x, y, z, h.hat, 3)
         if rand.next_float() < vines {
             try weeping_vines(f, mut r, mut rand, x, y, z)
         }
