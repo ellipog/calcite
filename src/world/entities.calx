@@ -568,7 +568,7 @@ pub struct Entities {
     // kept 40 ticks: where a brain memory holding one as an object reads it until its sensor next
     // finds it gone, as a villager's `VillagerCalmDown` reads the `HURT_BY_ENTITY` that went
     // through a portal or was unloaded (CAL-1352).
-    living_went: List<(i64, Near)> = List<(i64, Near)>()
+    living_went: Deque<(i64, Near)> = Deque<(i64, Near)>()
     /// What the living entities showed since it was last taken, `Living.shown`, in the order they
     /// showed it, the ID of each that showed it, and how many of the sounds of the tick going on
     /// had been played as it did.
@@ -3921,19 +3921,14 @@ impl Entities {
     // The mob or armor stand `n` gone, where it was as it went, kept 40 ticks (CAL-1352). Those
     // kept longer are forgotten only once the first is, so a chunk's many going is no slower.
     fn living_gone(mut self, n: own Near) {
-        if not self.living_went.is_empty() {
-            let (first, _) = self.living_went[0]
-            if first + 40 < self.game_time {
-                var kept = List<(i64, Near)>()
-                for (at, o) in self.living_went {
-                    if at + 40 >= self.game_time {
-                        kept.push((at, o))
-                    }
-                }
-                self.living_went = kept
+        while let front = self.living_went.first() {
+            if front.0 + 40 < self.game_time {
+                _ = self.living_went.pop_first()
+            } else {
+                break
             }
         }
-        self.living_went.push((self.game_time, n))
+        self.living_went.push_last((self.game_time, n))
     }
 
     // Where the mob or armor stand `id` was as it went, as `living_gone` keeps it, none past its
@@ -4740,6 +4735,33 @@ impl Entities {
         }
         let b = self.part_body(id) else return false
         return not b.passengers.is_empty()
+    }
+
+    /// Zero-copy check whether entity `id` might need `portal_ways_read` before its tick
+    /// (currently inside a portal, or an arrow/thrown projectile/fireball that can enter one).
+    pub fn may_enter_portal(self, id: i32) -> bool {
+        let idx = self.at.get(id) else return false
+        let e = self.all[idx] else return false
+        return match e {
+            Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) => true,
+            Entity.Item(i) => i.body.portal_process != none,
+            Entity.Orb(o) => o.body.portal_process != none,
+            Entity.Stand(a) => a.living.body.portal_process != none,
+            Entity.Mob(m) => m.living.body.portal_process != none,
+            Entity.Cloud(c) => c.body.portal_process != none,
+            Entity.Crystal(c) => c.body.portal_process != none,
+            Entity.Eye(eye) => eye.body.portal_process != none,
+            Entity.Tnt(p) => p.body.portal_process != none,
+            Entity.Falling(p) => p.body.portal_process != none,
+            Entity.Boat(p) => p.body.portal_process != none,
+            Entity.Cart(p) => p.body.portal_process != none,
+            Entity.Knot(p) => p.body.portal_process != none,
+            Entity.Hanging(p) => p.body.portal_process != none,
+            Entity.Fangs(p) => p.body.portal_process != none,
+            Entity.Bolt(p) => p.body.portal_process != none,
+            Entity.Omen(p) => p.body.portal_process != none,
+            Entity.Prop(p) => p.body.portal_process != none,
+        }
     }
 
     /// Zero-copy section coordinates `(sx, sy, sz)` and whether the entity needs tracker sync
@@ -9788,10 +9810,54 @@ impl Entities {
             return true
         }
         while self.cursor < self.end {
-            match self.tick_list[self.cursor] {
-                some(_) => break,
-                none => self.cursor += 1,
+            let cand_id = match self.tick_list[self.cursor] {
+                some(cid) => cid,
+                none => {
+                    self.cursor += 1
+                    continue
+                },
             }
+            if self.crash_test == none {
+                let ci = self.at[cand_id]
+                var can_skip = false
+                var stop_now = false
+                if let e_ref = self.all[ci] {
+                    if entered_of(e_ref) >= before {
+                        stop_now = true
+                    } else {
+                        let (cx_p, _, cz_p) = place_of(e_ref)
+                        let ccx = i32.saturate(cx_p.floor()) >> 4
+                        let ccz = i32.saturate(cz_p.floor()) >> 4
+                        let clisted = blocks.listed(ccx, ccz)
+                        let cticks = clisted and blocks.ticks_entities(ccx, ccz)
+                        let (_, crides, _) = riding_of(e_ref)
+                        if self.frozen and not self.carries_a_player(cand_id) {
+                            can_skip = true
+                        } else if crides == none {
+                            if idle_at(e_ref, clisted, cticks, self.peaceful) {
+                                can_skip = true
+                            } else if clisted and not cticks {
+                                if let Entity.Mob(m_ref) = e_ref {
+                                    if m_ref.check_despawn_noop(self.peaceful, nearest_to(m_ref, players)) {
+                                        can_skip = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if stop_now {
+                    return false
+                }
+                if can_skip {
+                    if self.stuck == some(cand_id) {
+                        self.stuck = none
+                    }
+                    self.cursor += 1
+                    continue
+                }
+            }
+            break
         }
         if self.cursor >= self.end {
             return false
@@ -17117,15 +17183,28 @@ impl Entities {
 
     // `push_entities` from where the mob `id` is now.
     fn push_entities_from<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var me = self.lend_mob(id) else return
         // A shulker's box from before its peek moved it, `push_box` (CAL-1003).
-        let b = me.push_box.take() ?? me.living.body.bounding_box()
-        // A bat's pushes none, `Bat.pushEntities` (CAL-201).
-        let bat = me.species == BAT
-        // Its team, whose collision rule with theirs says what it may push, `pushableBy`
-        // (CAL-517).
-        let mine = me.get_team()
-        self.give_back_mob(me)
+        let idx = self.at.get(id) else return
+        var has_push_box = false
+        var bat = false
+        var mine: i32? = none
+        var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+        if let Entity.Mob(me_ref) = self.all[idx] {
+            bat = me_ref.species == BAT
+            has_push_box = me_ref.push_box != none
+            if not has_push_box {
+                b = me_ref.living.body.bounding_box()
+                mine = me_ref.get_team()
+            }
+        } else {
+            return
+        }
+        if has_push_box {
+            var me = self.lend_mob(id) else return
+            b = me.push_box.take() ?? me.living.body.bounding_box()
+            mine = me.get_team()
+            self.give_back_mob(me)
+        }
         if bat {
             return
         }
@@ -17192,8 +17271,9 @@ impl Entities {
         // A vex has no physics through its tick, its push among it, `Vex.tick`, so it pushes and
         // is pushed by none of them then, `Entity.push` (CAL-200).
         let ghost = self.ghost(id, true)
+        let is_warden = self.is_species(id, WARDEN)
         for (other, player, px, pz) in order {
-            if self.mob(id).species == WARDEN {
+            if is_warden {
                 self.warden_push(id, other, mut sounds)
             }
             if not player and self.is_cart(other) {
@@ -17459,14 +17539,15 @@ impl Entities {
 
     // How many of the mobs `mobs` and the players, less the `riders` of them riding, aren't riding
     // anything, `isPassenger`, as cramming counts them (CAL-189). `people` is how many players.
-    fn not_riding(mut self, mobs: List<i32>, people: usize, riders: usize) -> usize {
+    fn not_riding(self, mobs: List<i32>, people: usize, riders: usize) -> usize {
         var n = people - riders
         for id in mobs {
-            if let m = self.lend_mob(id) {
-                if m.living.body.vehicle == none {
-                    n += 1
+            if let idx = self.at.get(id) {
+                if let Entity.Mob(m) = self.all[idx] {
+                    if m.living.body.vehicle == none {
+                        n += 1
+                    }
                 }
-                self.give_back_mob(m)
             }
         }
         return n
@@ -17475,9 +17556,21 @@ impl Entities {
     // Whether the mob `id` may be pushed, `isPushable`, as `getPushableEntities` asks, by what's
     // on the team `by`, as their teams' collision rules have it, `pushableBy` (CAL-517).
     fn mob_pushable<B: CollisionBlocks + EntityTicking>(mut self, id: i32, by: i32?, lf: LivingFacts, f: Facts, blocks: B) -> bool {
+        let idx = self.at.get(id) else return false
+        var ticks = false
+        if let Entity.Mob(m_ref) = self.all[idx] {
+            if not m_ref.living.alive() or not self.team_lets_push(by, m_ref.get_team()) {
+                return false
+            }
+            ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
+            if not ticks {
+                return false
+            }
+        } else {
+            return false
+        }
         var m = self.lend_mob(id) else return false
-        let ticks = ticking_at(blocks, m.living.body.x, m.living.body.z)
-        let p = m.pushable(lf, f, blocks, ticks) and self.team_lets_push(by, m.get_team())
+        let p = m.pushable(lf, f, blocks, ticks)
         self.give_back_mob(m)
         return p
     }

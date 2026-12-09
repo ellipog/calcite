@@ -25451,7 +25451,9 @@ impl Network {
         // stopped ticking, as its last player left, or that is frozen or riding, has none here.
         let ticking = coming.list.next_up(before)
         let active_id = ticking ?? resuming
+        var need_pre_read = false
         if let id = ticking {
+            need_pre_read = coming.list.may_enter_portal(id) or coming.list.is_species(id, CREAKING)
             let unfrozen = not coming.list.frozen or coming.list.carries_a_player(id)
             if unfrozen and coming.list.has_equipment(id) and (coming.list.is_mob(id) or coming.list.is_stand(id)) {
                 let riding = coming.list.is_riding(id)
@@ -25464,27 +25466,47 @@ impl Network {
                 }
             }
         }
-        self.put_entities(d, coming)
         // Its way through a portal read before its step, on the server's thread there and then,
         // with the level's entities in, so a main-thread pass may wait for what it reads
         // (CAL-527, CAL-686): an end gateway's, an exit made where it has none in the End (D595);
         // an end portal's within the End (CAL-687); a nether portal's, which leaves it be where
         // it leads nowhere (CAL-687).
-        if let id = ticking {
-            self.portal_ways_read(d, id)
-            self.creaking_heart_asked(d, id)
+        var es_opt: LevelEntities? = none
+        if need_pre_read {
+            self.put_entities(d, coming)
+            if let id = ticking {
+                self.portal_ways_read(d, id)
+                self.creaking_heart_asked(d, id)
+            }
+        } else {
+            self.portal_known_of.clear()
+            es_opt = some(coming)
         }
-        let m = self.movement.take() else return (false, false)
+        let m = self.movement.take() else {
+            if let held = es_opt.take() {
+                self.put_entities(d, held)
+            }
+            return (false, false)
+        }
         let t = self.item_facts.take() else {
+            if let held = es_opt.take() {
+                self.put_entities(d, held)
+            }
             self.movement = some(m)
             return (false, false)
         }
         let codecs = self.items.take() else {
+            if let held = es_opt.take() {
+                self.put_entities(d, held)
+            }
             self.movement = some(m)
             self.item_facts = some(t)
             return (false, false)
         }
         let lf = self.living_facts.take() else {
+            if let held = es_opt.take() {
+                self.put_entities(d, held)
+            }
             self.movement = some(m)
             self.item_facts = some(t)
             self.items = some(codecs)
@@ -25492,7 +25514,7 @@ impl Network {
         }
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
-        var es = self.take_entities(d)
+        var es = es_opt.take() ?? self.take_entities(d)
         var sounds = List<EntitySound>()
         es.list.tracing = self.tracing
         es.list.trace_controls = self.trace_controls
@@ -26559,26 +26581,38 @@ impl Network {
                 cur = self.take_entities(d)
             }
         }
-        let f = self.block_facts(d) else return cur
         let (x, y, z) = at
         let by = if source.id == -1 and source.uuid != none { self.levels[d].live_source_of(source.uuid) } else { source }
-        // A projectile's `PROJECTILE_LAND` on a block carries the block as it is now,
-        // after what the hit made of it, `onHitBlock`'s `onProjectileHit`, which its
-        // level dealt first, `Shown.Struck`: a target's power, a chorus flower broken
-        // (CAL-543).
-        var landed_on = state
-        if event == "minecraft:projectile_land" and state != none {
-            landed_on = match self.levels[d].state(f, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor())) {
-                ok(s) => some(s),
-                err(_) => state,
+        if let shared = self.levels[d].shared_env() {
+            var landed_on = state
+            if event == "minecraft:projectile_land" and state != none {
+                landed_on = match self.levels[d].state(shared.value.facts, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor())) {
+                    ok(s) => some(s),
+                    err(_) => state,
+                }
             }
+            self.levels[d].post_asked = asked
+            match post(shared.value.facts, mut self.levels[d], event.copy(), x, y, z, by, landed_on) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+            self.levels[d].post_asked = false
+        } else {
+            let f = self.block_facts(d) else return cur
+            var landed_on = state
+            if event == "minecraft:projectile_land" and state != none {
+                landed_on = match self.levels[d].state(f, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor())) {
+                    ok(s) => some(s),
+                    err(_) => state,
+                }
+            }
+            self.levels[d].post_asked = asked
+            match post(f, mut self.levels[d], event.copy(), x, y, z, by, landed_on) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+            self.levels[d].post_asked = false
         }
-        self.levels[d].post_asked = asked
-        match post(f, mut self.levels[d], event.copy(), x, y, z, by, landed_on) {
-            ok => {},
-            err(thrown) => self.levels[d].unimplemented(thrown.message),
-        }
-        self.levels[d].post_asked = false
         if not self.levels[d].avoided.is_empty() {
             self.put_entities(d, cur)
             self.drain_avoided(d)
@@ -45786,12 +45820,17 @@ impl Network {
         if self.navigations_told(d) {
             return
         }
-        let f = self.block_facts(d) else return
         let lf = self.living_facts.take() else return
         if let m = self.movement.take() {
-            var all = self.take_entities(d)
-            all.list.renavigate(lf, f, m, self.levels[d], self.world.dims[d].min_y)
-            self.put_entities(d, all)
+            if let shared = self.levels[d].shared_env() {
+                var all = self.take_entities(d)
+                all.list.renavigate(lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y)
+                self.put_entities(d, all)
+            } else if let f = self.block_facts(d) {
+                var all = self.take_entities(d)
+                all.list.renavigate(lf, f, m, self.levels[d], self.world.dims[d].min_y)
+                self.put_entities(d, all)
+            }
             self.movement = some(m)
         }
         self.living_facts = some(lf)
@@ -49656,21 +49695,55 @@ impl Network {
     fn tick_entity_chunks(mut self, d: usize) {
         self.entity_visibility(d)
         _ = self.take_in_entities(d)
-        let es = self.take_entities(d)
+        if d >= self.entities.len() {
+            return
+        }
+        if let es_ref = self.entities[d] {
+            if es_ref.to_unload.is_empty() {
+                return
+            }
+        } else {
+            return
+        }
+        var es = self.take_entities(d)
         var keys = List<i64>()
         for k in es.to_unload {
             keys.push(k)
         }
-        self.put_entities(d, es)
+        var to_ask = List<ChunkPos>()
+        var unloaded_ks = List<i64>()
         for k in keys {
-            let now = self.take_entities(d)
-            let visible = now.visible.contains(k)
-            self.put_entities(d, now)
-            if visible or self.unload_entity_chunk(d, k) {
-                var after = self.take_entities(d)
-                after.to_unload.remove(k)
-                self.put_entities(d, after)
+            if es.visible.contains(k) {
+                es.to_unload.remove(k)
+                continue
             }
+            let (stored, ask_pos) = self.store_entity_chunk_in(mut es, k)
+            if let pos = ask_pos {
+                to_ask.push(pos)
+            }
+            if let ids = stored {
+                for id in ids {
+                    if id < 0 {
+                        es.list.remove_kept(id)
+                        _ = es.kept.remove(id)
+                        _ = es.kept_mobs.remove(id)
+                        continue
+                    }
+                    es.list.unload(id)
+                    _ = es.list.take_gone()
+                    self.item_gone(mut es, d, id)
+                }
+                _ = es.loads.remove(k)
+                es.to_unload.remove(k)
+                unloaded_ks.push(k)
+            }
+        }
+        self.put_entities(d, es)
+        for pos in to_ask {
+            self.ask_entities(d, pos)
+        }
+        for k in unloaded_ks {
+            self.levels[d].entities_loaded(k, false)
         }
     }
 
@@ -50217,20 +50290,15 @@ impl Network {
     // whose entities weren't read, which are asked for. Those saved, by ID, or `none` if it wasn't:
     // what rides something is saved with it, not by itself, `shouldBeSaved`, and goes with it,
     // before it, as `getPassengersAndSelf` has them (D708).
-    fn store_entity_chunk(mut self, d: usize, k: i64) -> List<i32>? {
-        var es = self.take_entities(d)
+    fn store_entity_chunk_in(self, es: mut LevelEntities, k: i64) -> (List<i32>?, ChunkPos?) {
         let fresh = not es.loads.contains(k)
         if not fresh and not es.loads[k] {
-            self.put_entities(d, es)
-            return none
+            return (none, none)
         }
         let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
         let found = es.list.in_chunk(pos)
         var ids = List<i32>()
         var tags = List<Tag>()
-        // Those `shouldBeSaved` keeps for the chunk, `rootEntitiesToSave`, which a leash knot, a
-        // fishing bobber and a lightning bolt are among, though `save` writes nothing of them
-        // (CAL-1287).
         var counted = 0
         for id in found {
             if id < 0 {
@@ -50244,11 +50312,6 @@ impl Network {
                     ids.push(rider)
                 }
                 ids.push(id)
-                // A vehicle exactly one player rides is saved with them, not `shouldBeSaved`
-                // (CAL-328). A leash knot goes with its chunk but isn't saved, `noSave`
-                // (CAL-179), nor is a lightning bolt (CAL-326) nor a fishing bobber, though each
-                // counts for it, so a chunk of only those is written with no entities, or its
-                // entities asked for where they haven't been read (CAL-1287).
                 if not es.list.one_player_rides(id) {
                     counted += 1
                     if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) {
@@ -50266,13 +50329,10 @@ impl Network {
                     es.jobs = some(jobs)
                 }
             }
-            self.put_entities(d, es)
-            return some(ids)
+            return (some(ids), none)
         }
         if fresh {
-            self.put_entities(d, es)
-            self.ask_entities(d, pos)
-            return none
+            return (none, some(pos))
         }
         es.empty.remove(k)
         if let held = es.jobs.take() {
@@ -50280,8 +50340,17 @@ impl Network {
             jobs.write_at(pos, write_entities(pos, some(tags)), u64.wrap(self.world.game_time))
             es.jobs = some(jobs)
         }
+        return (some(ids), none)
+    }
+
+    fn store_entity_chunk(mut self, d: usize, k: i64) -> List<i32>? {
+        var es = self.take_entities(d)
+        let (ids, ask_pos) = self.store_entity_chunk_in(mut es, k)
         self.put_entities(d, es)
-        return some(ids)
+        if let pos = ask_pos {
+            self.ask_entities(d, pos)
+        }
+        return ids
     }
 
     // `processChunkUnload` of the chunk at `k` of the level `d`: its entities saved, then its

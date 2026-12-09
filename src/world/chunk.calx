@@ -32,14 +32,18 @@ const HEIGHTMAP_SHIFT: i32 = 24
 // The bit in a state's entry for a state that's a point of interest, `PoiTypes.hasPoi` (CAL-160).
 const POI: u32 = 1073741824
 
-/// What chunks need to know of each block state: its flags (`world.block_flags`), and which
-/// heightmaps count it, which depends on the data pack's block tags. It's built once, when the
-/// registries are loaded.
-pub struct BlockStates {
+struct BlockStatesData {
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
     firsts: List<u32>
     biomes: u32
+}
+
+/// What chunks need to know of each block state: its flags (`world.block_flags`), and which
+/// heightmaps count it, which depends on the data pack's block tags. It's built once, when the
+/// registries are loaded.
+pub struct BlockStates {
+    data: Shared<BlockStatesData>
 }
 
 impl BlockStates {
@@ -79,45 +83,45 @@ impl BlockStates {
         let firsts = first_states()
         mark(mut flags, firsts, motion, heightmap_bit(OCEAN_FLOOR_WG) | heightmap_bit(OCEAN_FLOOR) | heightmap_bit(MOTION_BLOCKING))
         mark(mut flags, firsts, motion_no_leaves, heightmap_bit(MOTION_BLOCKING_NO_LEAVES))
-        return BlockStates { entries: flags, firsts: firsts, biomes: biomes }
+        return BlockStates { data: Shared(BlockStatesData { entries: flags, firsts: firsts, biomes: biomes }) }
     }
 
     /// How many block states there are.
     pub fn len(self) -> u32 {
-        return u32.wrap(self.entries.len())
+        return u32.wrap(self.data.value.entries.len())
     }
 
     /// The state's flags, as `world.block_flags` names them. Panics past the last state.
     @track_caller
     pub fn flags(self, state: u32) -> u32 {
-        return self.entries[usize(state)] & ((1u32 << HEIGHTMAP_SHIFT) - 1)
+        return self.data.value.entries[usize(state)] & ((1u32 << HEIGHTMAP_SHIFT) - 1)
     }
 
     /// Whether the state is air, cave air or void air: `isAir`.
     @track_caller
     pub fn is_air(self, state: u32) -> bool {
-        return self.entries[usize(state)] & AIR != 0
+        return self.data.value.entries[usize(state)] & AIR != 0
     }
 
     /// Whether heightmap `kind` counts the state.
     @track_caller
     pub fn counts_in(self, kind: i32, state: u32) -> bool {
-        return self.entries[usize(state)] & heightmap_bit(kind) != 0
+        return self.data.value.entries[usize(state)] & heightmap_bit(kind) != 0
     }
 
     /// Raw packed flags + heightmap bits entry for `state`.
     pub fn entry(self, state: u32) -> u32 {
-        return self.entries[usize(state)]
+        return self.data.value.entries[usize(state)]
     }
 
     /// True if `state` is a point-of-interest block state.
     pub fn is_poi(self, state: u32) -> bool {
-        return self.entries[usize(state)] & POI != 0
+        return self.data.value.entries[usize(state)] & POI != 0
     }
 
     /// Raw pointer to packed state flags entries for unchecked hot loops.
     pub unsafe fn entries_ptr(self) -> *const u32 {
-        unsafe { return self.entries.as_ptr() }
+        unsafe { return self.data.value.entries.as_ptr() }
     }
 
     /// Computes `(non_empty, ticking, fluid, ticking_fluid, light, poi)` counts for a section
@@ -134,7 +138,7 @@ impl BlockStates {
             if n == 0 {
                 continue
             }
-            let flags = self.entries[usize(palette[p])]
+            let flags = self.data.value.entries[usize(palette[p])]
             if flags & AIR != 0 {
                 continue
             }
@@ -166,10 +170,10 @@ impl BlockStates {
         }
         // The last block whose first state isn't past `state`.
         var low: usize = 0
-        var high = self.firsts.len()
+        var high = self.data.value.firsts.len()
         while high - low > 1 {
             let mid = (low + high) / 2
-            if self.firsts[mid] <= state {
+            if self.data.value.firsts[mid] <= state {
                 low = mid
             } else {
                 high = mid
@@ -185,11 +189,11 @@ impl BlockStates {
     }
 
     pub fn noise_biome_strategy(self) -> Strategy {
-        return Strategy.biomes(self.biomes)
+        return Strategy.biomes(self.data.value.biomes)
     }
 
     pub fn biome_count(self) -> u32 {
-        return self.biomes
+        return self.data.value.biomes
     }
 }
 
@@ -948,6 +952,33 @@ impl Chunk {
         return usize.wrap(i)
     }
 
+    /// Moves any chunk-owned (`mine`) sections into `kept` as `Shared<Section>` so subsequent
+    /// `Chunk.copy()` snapshots ref-count bump all 24 sections in O(1) without deep-copying
+    /// `PalettedContainer`s. Future `set_block` calls copy-on-write any modified section as usual.
+    pub fn share_own(mut self) {
+        if self.mine.is_empty() {
+            return
+        }
+        // Build reverse map from mine index -> section index so we can `pop()` each `Section`
+        // out of `self.mine` by value with zero copies.
+        let sentinel = self.kept.len()
+        var mine_to_sec: List<usize> = [sentinel; self.mine.len()]
+        for idx in 0..self.place.len() {
+            let p = self.place[idx]
+            if p != SHARED {
+                mine_to_sec[usize(p)] = idx
+                self.place[idx] = SHARED
+            }
+        }
+        while let sec = self.mine.pop() {
+            let m = self.mine.len()
+            let idx = mine_to_sec[m]
+            if idx < self.kept.len() {
+                self.kept[idx] = some(Shared(sec))
+            }
+        }
+    }
+
     /// The state at `x`, `y`, `z`, as `LevelChunk.getBlockState`: air outside the chunk, and in
     /// a section of only air, where cave and void air read as air too.
     @track_caller
@@ -1111,7 +1142,7 @@ impl Chunk {
                 if single >= 0 {
                     let state = u32.wrap(single)
                     if state != AIR_STATE {
-                        let bits = table.entries[usize(state)]
+                        let bits = table.data.value.entries[usize(state)]
                         if (bits & all) != 0 {
                             let h = u32.wrap(sec_base + 16 - self.bottom)
                             for col in 0..256usize {
@@ -1139,7 +1170,7 @@ impl Chunk {
                 } else {
                     unsafe {
                         let vp = vals.as_ptr()
-                        let ep = table.entries.as_ptr()
+                        let ep = table.data.value.entries.as_ptr()
                         for col in 0..256usize {
                             var rem = left[col]
                             if rem == 0 {
@@ -1184,7 +1215,7 @@ impl Chunk {
         let m_mb = heightmap_bit(MOTION_BLOCKING)
         let m_mn = heightmap_bit(MOTION_BLOCKING_NO_LEAVES)
         let want = m_ws | m_of | m_mb | m_mn
-        if (table.entries[usize(AIR_STATE)] & want) != 0 {
+        if (table.data.value.entries[usize(AIR_STATE)] & want) != 0 {
             self.prime_heightmaps(table, [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES])
             return
         }
@@ -1204,7 +1235,7 @@ impl Chunk {
         let idx_mn = usize.wrap(MOTION_BLOCKING_NO_LEAVES)
         unsafe {
             let sp = states.as_ptr()
-            let ep = table.entries.as_ptr()
+            let ep = table.data.value.entries.as_ptr()
             for col in 0..256usize {
                 var rem = want
                 var y = max_y

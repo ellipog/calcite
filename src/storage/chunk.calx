@@ -418,6 +418,13 @@ impl ChunkRest {
 /// without reading the rest (D588).
 pub struct PackedRest {
     bytes: List<u8>
+    // Precomputed on background workers inside `PackedRest.of` so `RestStore.put`, `fresh_waiting`,
+    // and `removed_on_unload` avoid re-parsing ticks/marks/block-entities/structures on `Server thread`.
+    entities_off: u32 = 0
+    has_marks_cached: bool = false
+    has_be_cached: bool = false
+    meta_ready: bool = false
+    cached_index: StructureIndex? = none
 }
 
 impl PackedRest {
@@ -427,8 +434,12 @@ impl PackedRest {
         put_ticks(mut out, rest.block_ticks)
         put_ticks(mut out, rest.fluid_ticks)
         put_var(mut out, u32.wrap(rest.post_processing.len()))
+        var any_marks = false
         for p in rest.post_processing {
             if let marks = p {
+                if not marks.is_empty() {
+                    any_marks = true
+                }
                 put_var(mut out, u32.wrap(marks.len()) + 1)
                 for m in marks {
                     put_var(mut out, u32(u16.wrap(m)))
@@ -437,20 +448,32 @@ impl PackedRest {
                 put_var(mut out, 0)
             }
         }
+        let ent_off = u32.wrap(out.len())
+        let any_be = not rest.block_entities.is_empty()
         put_var(mut out, u32.wrap(rest.block_entities.len()))
         for t in rest.block_entities {
             t.write_unnamed(mut out)
         }
+        let struct_off = out.len()
         rest.structures.write_unnamed(mut out)
         put_blending(mut out, rest.blending)
         put_entities(mut out, rest.entities)
-        // A copy holds as many bytes as there are, where the list grew to as many as twice.
-        return PackedRest { bytes: out.copy() }
+        let bytes = out.copy()
+        let idx = StructureIndex.of(rest.structures)
+        let cached_idx: StructureIndex? = if idx.is_empty() { none } else { some(idx) }
+        _ = struct_off
+        return PackedRest { bytes: bytes, entities_off: ent_off, has_marks_cached: any_marks, has_be_cached: any_be, meta_ready: true, cached_index: cached_idx }
     }
 
     /// What its `structures` hold, read as `RestStore.put` reads them, without unpacking the rest
     /// (CAL-1190).
     pub fn structure_index(self) -> StructureIndex {
+        if self.meta_ready {
+            if let idx = self.cached_index {
+                return idx.copy()
+            }
+            return StructureIndex {}
+        }
         return structure_index_at(self.bytes, 0)
     }
 
@@ -488,6 +511,12 @@ impl PackedRest {
 
     /// The block entities it saved, as `RestStore.block_entities` gives a held chunk's.
     pub fn block_entities(self) -> List<Tag> {
+        if self.meta_ready {
+            if not self.has_be_cached {
+                return List<Tag>()
+            }
+            return read_block_entities_from(self.bytes, usize(self.entities_off))
+        }
         return block_entities_at(self.bytes, 0)
     }
 
@@ -552,6 +581,10 @@ pub struct RestStore {
     taken: OpenHashSet<i64> = OpenHashSet<i64>()
     // Chunks currently holding at least one post-processing mark, for O(1) `marked(k)`.
     marked_keys: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Relative byte offset of block entities inside each chunk's span when precomputed, and
+    // whether the chunk has any block entities at all (O(1) fast path for empty chunks).
+    be_offs: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    no_be_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     /// What each chunk's saved `structures` hold that spawning looks up, read as its rest is kept,
     /// for those whose aren't empty (CAL-570). Natural spawning asks for the starts at each step of
     /// a pack, twice, and reading them from the packed rest each time, every block entity before
@@ -576,18 +609,33 @@ impl RestStore {
     /// Keeps `rest` for the chunk at `k`, in place of any it had.
     pub fn put(mut self, k: i64, rest: own PackedRest) {
         self.forget(k)
-        let index = structure_index_at(rest.bytes, 0)
-        if not index.is_empty() {
-            self.index.insert(k, index)
-        }
-        if rest_has_marks(rest.bytes, 0) {
-            self.marked_keys.insert(k)
+        var r = rest
+        if r.meta_ready {
+            if let idx = r.cached_index.take() {
+                self.index.insert(k, idx)
+            }
+            if r.has_marks_cached {
+                self.marked_keys.insert(k)
+            }
+            if r.has_be_cached {
+                self.be_offs.insert(k, r.entities_off)
+            } else {
+                self.no_be_keys.insert(k)
+            }
+        } else {
+            let index = structure_index_at(r.bytes, 0)
+            if not index.is_empty() {
+                self.index.insert(k, index)
+            }
+            if rest_has_marks(r.bytes, 0) {
+                self.marked_keys.insert(k)
+            }
         }
         let start = self.bytes.len()
-        for b in rest.bytes {
+        for b in r.bytes {
             self.bytes.push(b)
         }
-        self.spans.insert(k, (u64(start) << 32) | u64(rest.bytes.len()))
+        self.spans.insert(k, (u64(start) << 32) | u64(r.bytes.len()))
     }
 
     /// Whether it keeps a rest for the chunk at `k`.
@@ -599,6 +647,8 @@ impl RestStore {
     pub fn take(mut self, k: i64) -> PackedRest? {
         let span = self.spans.remove(k) else return none
         self.marked_keys.remove(k)
+        _ = self.be_offs.remove(k)
+        self.no_be_keys.remove(k)
         _ = self.index.remove(k)
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & 0xFFFFFFFF)
@@ -669,8 +719,15 @@ impl RestStore {
     /// The block entities the chunk at `k`'s rest saved, as they were saved, which come after
     /// its ticks and marks, none if it has no rest (CAL-115).
     pub fn block_entities(self, k: i64) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
         let span = self.spans.get(k) else return List<Tag>()
-        return block_entities_at(self.bytes, usize.wrap(span >> 32))
+        let start = usize.wrap(span >> 32)
+        if let off = self.be_offs.get(k) {
+            return read_block_entities_from(self.bytes, start + usize(off))
+        }
+        return block_entities_at(self.bytes, start)
     }
 
     /// The structures' starts and references the chunk at `k`'s rest saved, as they were saved,
@@ -734,6 +791,8 @@ impl RestStore {
     fn forget(mut self, k: i64) {
         self.taken.remove(k)
         self.marked_keys.remove(k)
+        _ = self.be_offs.remove(k)
+        self.no_be_keys.remove(k)
         _ = self.index.remove(k)
         let span = self.spans.remove(k) else return
         self.loose += usize.wrap(span & 0xFFFFFFFF)
@@ -1153,7 +1212,11 @@ fn structure_index_at(b: List<u8>, start: usize) -> StructureIndex {
 
 // The block entities of the rest packed in `b` from `start`.
 fn block_entities_at(b: List<u8>, start: usize) -> List<Tag> {
-    var at = entities_start(b, start)
+    return read_block_entities_from(b, entities_start(b, start))
+}
+
+fn read_block_entities_from(b: List<u8>, from: usize) -> List<Tag> {
+    var at = from
     var accounter = Accounter.unlimited()
     let count = usize(var_at(b, mut at))
     var out = List<Tag>()
