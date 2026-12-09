@@ -24728,10 +24728,14 @@ impl Network {
             return
         }
         body.body.noclip = noclip
+        let mine = body.body.bounding_box()
+        let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.body.step), max_z: mine.max_z }
+        body.body.others = self.boats_by(d, con, stepped, gx, gy, gz, 1.0e-7)
         var sounds = List<EntitySound>()
         body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], gx, gy, gz, fast, mut sounds)
         body.body.predicting = false
+        body.body.others.clear()
         body.body.noclip = -1
         let posted = body.take_game_events()
         body_back(mut con, body)
@@ -24753,7 +24757,7 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.dim == d and c.player.mode != GameType.Spectator and not skip.contains(c.player.entity_id) {
+            if c.player.dim == d and c.player.mode != GameType.Spectator and not c.player.removed and not skip.contains(c.player.entity_id) {
                 let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
                 if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     return true
@@ -24790,13 +24794,19 @@ impl Network {
             }
             var con = self.connections[slot].take() else continue
             let pb = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-            if con.player.dim == d and con.player.mode != GameType.Spectator and not skip.contains(con.player.entity_id) and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+            if con.player.dim == d and con.player.mode != GameType.Spectator and not con.player.removed and not skip.contains(con.player.entity_id) and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 let was = (con.player.x, con.player.y, con.player.z)
                 var body = body_of(mut con, lf, self.world.portal_delay == 0)
+                let mine = body.body.bounding_box()
+                let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.body.step), max_z: mine.max_z }
+                body.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
                 var sounds = List<EntitySound>()
+                body.body.no_back_off = true
                 body.body.predicting = true
                 body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, fast, mut sounds)
                 body.body.predicting = false
+                body.body.no_back_off = false
+                body.body.others.clear()
                 let posted = body.take_game_events()
                 body_back(mut con, body)
                 self.moved_from(mut con, was)
@@ -24829,6 +24839,11 @@ impl Network {
         }
         let fast = self.levels[d].fast_lava
         var es = self.take_entities(d)
+        es.list.tnt_explodes = self.world.explosions.tnt_explodes
+        es.list.mob_griefing = self.world.mob_griefing
+        es.list.game_time = self.world.game_time
+        es.list.hard = self.world.settings.difficulty == Difficulty.Hard
+        es.list.difficulty = self.world.settings.difficulty.id()
         var sounds = List<EntitySound>()
         es.list.level_random = some(self.levels[d].lend_random())
         let now = self.levels[d].game_time
@@ -24881,14 +24896,14 @@ impl Network {
             // Its players, where those in the way are now, as a minecart it pushes finds them
             // (CAL-841).
             let followers = self.followers(d, lf, f)
-            if let (b, (dx, dy, dz)) = lid {
-                es.list.lid_push(lf, f, m, t, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
-            }
-            if let p = pushed {
-                if let codecs = self.items.take() {
-                    es.list.piston_push(lf, f, m, t, codecs, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
-                    self.items = some(codecs)
+            if let codecs = self.items.take() {
+                if let (b, (dx, dy, dz)) = lid {
+                    es.list.lid_push(lf, f, m, t, codecs, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
                 }
+                if let p = pushed {
+                    es.list.piston_push(lf, f, m, t, codecs, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
+                }
+                self.items = some(codecs)
             }
             self.living_facts = some(lf)
             self.movement = some(m)
@@ -24898,14 +24913,33 @@ impl Network {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
         }
+        let after = es.list.gone_after.copy()
+        let gone = es.list.take_gone()
         let shown_by = es.list.shown_by.copy()
         let shown_after = es.list.shown_after.copy()
         let shown = es.list.take_shown()
         var k = 0usize
-        for n in 0..shown.len() {
+        var n = 0usize
+        for g in 0..gone.len() {
+            while n < shown.len() and shown_after[n] <= after[g] {
+                k = self.play_until(d, sounds, k, shown_after[n])
+                es = self.show(es, d, shown_by[n], shown[n])
+                n += 1
+            }
+            k = self.play_until(d, sounds, k, after[g])
+            self.send_level_events(d)
+            self.item_gone(mut es, gone[g])
+            if not es.list.unscored.is_empty() {
+                self.unscore(mut es, some(gone[g]))
+            }
+            es = self.knots_away(es, d, some(gone[g]))
+        }
+        while n < shown.len() {
             k = self.play_until(d, sounds, k, shown_after[n])
             es = self.show(es, d, shown_by[n], shown[n])
+            n += 1
         }
+        es = self.knots_away(es, d, none)
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
         self.put_entities(d, es)
@@ -28501,10 +28535,18 @@ impl Network {
             all = self.take_entities(d)
         }
         var sounds = List<EntitySound>()
+        all.list.tnt_explodes = self.world.explosions.tnt_explodes
+        all.list.mob_griefing = self.world.mob_griefing
+        all.list.game_time = self.world.game_time
+        all.list.hard = self.world.settings.difficulty == Difficulty.Hard
+        all.list.difficulty = self.world.settings.difficulty.id()
         all.list.level_random = some(self.levels[d].lend_random())
         // Its players as a minecart it pushes finds them (CAL-841).
         let players = self.followers(d, lf, f)
-        all.list.peek_push(lf, f, m, t, self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds)
+        if let codecs = self.items.take() {
+            all.list.peek_push(lf, f, m, t, codecs, self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds)
+            self.items = some(codecs)
+        }
         match all.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -28512,14 +28554,33 @@ impl Network {
         self.movement = some(m)
         self.item_facts = some(t)
         self.living_facts = some(lf)
+        let after = all.list.gone_after.copy()
+        let gone = all.list.take_gone()
         let shown_by = all.list.shown_by.copy()
         let shown_after = all.list.shown_after.copy()
         let shown = all.list.take_shown()
         var k = 0usize
-        for n in 0..shown.len() {
+        var n = 0usize
+        for g in 0..gone.len() {
+            while n < shown.len() and shown_after[n] <= after[g] {
+                k = self.play_until(d, sounds, k, shown_after[n])
+                all = self.show(all, d, shown_by[n], shown[n])
+                n += 1
+            }
+            k = self.play_until(d, sounds, k, after[g])
+            self.send_level_events(d)
+            self.item_gone(mut all, gone[g])
+            if not all.list.unscored.is_empty() {
+                self.unscore(mut all, some(gone[g]))
+            }
+            all = self.knots_away(all, d, some(gone[g]))
+        }
+        while n < shown.len() {
             k = self.play_until(d, sounds, k, shown_after[n])
             all = self.show(all, d, shown_by[n], shown[n])
+            n += 1
         }
+        all = self.knots_away(all, d, none)
         _ = self.play_until(d, sounds, k, sounds.len())
         return all
     }
@@ -92014,11 +92075,13 @@ impl Network {
             self.send_support(mut con, f)
         }
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
-        // The boats about the move, which they collide with, `getEntityCollisions` (CAL-315), and
-        // those as high above it as they step, which their step up does, `expandTowards(0,
-        // maxUpStep, 0)` (CAL-1106).
+        // The boats about the move, which they collide with, `getEntityCollisions` (CAL-315),
+        // those as high above it as they step, `expandTowards(0, maxUpStep, 0)` (CAL-1106), and
+        // those as far below their feet as `Player.canFallAtLeast` checks (`maxDownStep + 1e-7`,
+        // CAL-1464).
         let mine = body.body.bounding_box()
-        let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.body.step), max_z: mine.max_z }
+        let step = f64(body.body.step)
+        let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y - step - 1.0e-7, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + step, max_z: mine.max_z }
         body.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
         var sounds = List<EntitySound>()
         let lava_fast = self.levels[d].fast_lava
