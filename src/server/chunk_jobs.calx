@@ -2758,7 +2758,7 @@ impl Task for GenWorker {
         // of the copy, with the templates, pools, features and noise it cached, once it's been
         // handed nothing for a while; the next job copies it again. What a chunk comes to doesn't
         // depend on which worker makes it, or what it made before (D226).
-        var held: Worker? = none
+        var held = List<Worker>()
         // How many reloads the held copy has taken in, and of the templates structure blocks
         // saved since, how many (CAL-833, CAL-826). A new copy is the generator as it was made.
         var reloads_in: usize = 0
@@ -2771,12 +2771,12 @@ impl Task for GenWorker {
         var budget = Budget.new(Site.ChunkGen)
         loop {
             var next: GenGiven? = none
-            if held == none {
+            if held.is_empty() {
                 next = tasks.wait()
             } else {
                 next = unsafe { tasks.wait_for(KEEP_COPY_NANOS) }
                 if next == none {
-                    held = none
+                    held.clear()
                     next = tasks.wait()
                 }
             }
@@ -2785,29 +2785,29 @@ impl Task for GenWorker {
             // A copy of a generator made before the tags were last reloaded is let go of, and
             // the one made with them copied (CAL-880).
             if changes.value.retags != retags_in {
-                held = none
+                held.clear()
             }
-            if held == none {
+            if held.is_empty() {
                 reloads_in = 0
                 taken_in = 0
                 retags_in = changes.value.retags
+                held.push((changes.value.base.copy() ?? worker.copy()).value.copy())
             }
-            var w = held.take() ?? (changes.value.base.copy() ?? worker.copy()).value.copy()
             if changes.value.reloads != reloads_in {
                 if let data = changes.value.data {
-                    w.templates_reloaded(data.copy(), changes.value.reloads)
+                    held[0].templates_reloaded(data.copy(), changes.value.reloads)
                 }
                 reloads_in = changes.value.reloads
                 taken_in = 0
             }
             while taken_in < changes.value.saved.len() {
                 let (id, t) = changes.value.saved[taken_in]
-                w.template_saved(id.copy(), t.copy())
+                held[0].template_saved(id.copy(), t.copy())
                 taken_in += 1
             }
             match task {
                 GenTask.Origin => {
-                    match w.origin() {
+                    match held[0].origin() {
                         ok(o) => {
                             let (x, z) = o
                             out.send(GenIn.Origin(x, z, none))
@@ -2824,32 +2824,32 @@ impl Task for GenWorker {
                     var saved_look = SavedLook.new(known, IoSaved { to_io: io.share(), context: context.copy() })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
-                    var found = w.locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
+                    var found = held[0].locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
                     found.nanos = unsafe { Instant.now() }.nanos_since(began)
                     reply.send(found)
                     // Then the chunks vanilla's search reads, which don't hold up the answer
                     // (CAL-831).
                     if more {
-                        let reads = w.locate_reads(rings, sought, x, y, z, mut saved_look)
+                        let reads = held[0].locate_reads(rings, sought, x, y, z, mut saved_look)
                         reply.send(Nearest { reads: reads, scans: saved_look.take_scans() })
                     }
                 },
                 GenTask.Place(ask) => {
                     let PlaceAsk { job: job, reply: back } = ask
                     var reply = back
-                    reply.send(w.place(job))
+                    reply.send(held[0].place(job))
                 },
                 GenTask.LoadStarts(ask) => {
                     let StartsAsk { pos: pos, structures: structures, reply: back } = ask
                     var reply = back
                     var logged = List<Entry>()
-                    let t = w.reloaded_structures(structures, pos, mut logged)
+                    let t = held[0].reloaded_structures(structures, pos, mut logged)
                     reply.send(StartsBack { structures: t, logged: logged })
                 },
                 GenTask.Sample(ask) => {
                     let SampleAsk { quarts: quarts, reply: back } = ask
                     var reply = back
-                    reply.send(w.noise_biomes(quarts))
+                    reply.send(held[0].noise_biomes(quarts))
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
@@ -2864,11 +2864,11 @@ impl Task for GenWorker {
                         // never saved (CAL-1046).
                         let kind = job.kind()
                         let again = job.retry_copy()
-                        let (kept, result) = match isolate_owned(GenRun { worker: w, job: job, test: context.value.contain_test, attempt: 0 }, run_job) {
+                        let (kept, result) = match isolate_owned(GenRun { worker: held, job: job, test: context.value.contain_test, attempt: 0 }, run_job) {
                             ok(back) => back,
                             err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.value.contain_test, mut budget, mut out),
                         }
-                        w = kept
+                        held = kept
                         let finished = match result {
                             Made.Finished(_, _, _, _, _) => true,
                             _ => false,
@@ -2877,8 +2877,8 @@ impl Task for GenWorker {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
                                     var saved = generated(chunk, rest, light, context.value.sections)
-                                    saved.spawn_due = w.mob_generation and not saved.upgrading
-                                    saved.legacy = w.legacy
+                                    saved.spawn_due = held[0].mob_generation and not saved.upgrading
+                                    saved.legacy = held[0].legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
                                 _ => {},
@@ -2890,21 +2890,22 @@ impl Task for GenWorker {
                     out.send(GenIn.Free)
                 },
             }
-            held = some(w)
         }
     }
 }
 
 // A generation job and the worker's copy it runs on, for `isolate_owned` (CAL-1046), with what
 // `--contain-test` panics on and which try it is.
+// `worker` is a 1-element `List<Worker>` so moving it in and out of `isolate_owned` moves a
+// 24-byte header instead of copying the multi-kilobyte `Worker` struct on every job.
 struct GenRun {
-    worker: Worker
+    worker: List<Worker>
     job: Job
     test: ContainTest
     attempt: u32
 }
 
-fn run_job(r: own GenRun) -> (Worker, Made) {
+fn run_job(r: own GenRun) -> (List<Worker>, Made) {
     let GenRun { worker: given, job: job, test: test, attempt: attempt } = r
     let hit = match job.kind() {
         JobKind.Terrain(x, z) => attempt == 0 and ContainTest.is(test.gen_once, x, z),
@@ -2915,7 +2916,7 @@ fn run_job(r: own GenRun) -> (Worker, Made) {
         panic("--contain-test: {job.kind().describe()} panics, try {attempt + 1}")
     }
     var w = given
-    let made = w.run(job)
+    let made = w[0].run(job)
     return (w, made)
 }
 
@@ -2923,14 +2924,14 @@ fn run_job(r: own GenRun) -> (Worker, Made) {
 // `changes` have it (CAL-1046): tried again, once, where it was copied to be, `again`, and
 // otherwise, or if that panics too, what one that went wrong makes, whose chunks the IO thread
 // is told never to write. Each panic is reported.
-fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (Worker, Made) {
+fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (List<Worker>, Made) {
     budget.spend(p)
     let lines = contained_report(Site.ChunkGen, p, [(String("Job"), kind.describe()), (String("Try"), String("1"))], String("Worker-Main"))
     var fresh = base.value.copy()
     caught_up(mut fresh, changes)
     if let retry = again {
         out.send(GenIn.Failed(List<(i32, i32)>(), lines))
-        match isolate_owned(GenRun { worker: fresh, job: retry, test: test, attempt: 1 }, run_job) {
+        match isolate_owned(GenRun { worker: [fresh], job: retry, test: test, attempt: 1 }, run_job) {
             ok(back) => return back,
             err(second) => {
                 budget.spend(second)
@@ -2939,13 +2940,13 @@ fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, cha
                 caught_up(mut last, changes)
                 out.send(GenIn.Failed(kind.chunks(), more))
                 let made = last.failed(kind, second.message.copy())
-                return (last, made)
+                return ([last], made)
             },
         }
     }
     out.send(GenIn.Failed(kind.chunks(), lines))
     let made = fresh.failed(kind, p.message.copy())
-    return (fresh, made)
+    return ([fresh], made)
 }
 
 // Has a new copy of the generator's worker take in what's changed of the templates since it was
