@@ -124,6 +124,10 @@ pub struct SurfaceLevels {
     aq_band_hits: List<u8>? = none
     aq_band_level: List<i32>? = none
     aq_band_fluid: List<u32>? = none
+    aq_sub_state: List<u8>? = none
+    aq_sub_hits: List<u8>? = none
+    aq_sub_level: List<i32>? = none
+    aq_sub_fluid: List<u32>? = none
     fn_density: List<f32>? = none
     fn_part: List<f32>? = none
     fn_marks: List<u64>? = none
@@ -1064,6 +1068,15 @@ pub struct Aquifer {
     band_hits: List<u8>
     band_level: List<i32>
     band_fluid: List<u32>
+    // Per-(4x8x4) chunk sub-cell Voronoi-pruned uniformity cache (covers UNKNOWN_CELL caves too).
+    sub_min_x: i32
+    sub_min_y: i32
+    sub_min_z: i32
+    sub_ny: i32
+    sub_state: List<u8>
+    sub_hits: List<u8>
+    sub_level: List<i32>
+    sub_fluid: List<u32>
 }
 
 impl Aquifer {
@@ -1107,6 +1120,14 @@ impl Aquifer {
             band_hits: [],
             band_level: [],
             band_fluid: [],
+            sub_min_x: 0,
+            sub_min_y: 0,
+            sub_min_z: 0,
+            sub_ny: 0,
+            sub_state: [],
+            sub_hits: [],
+            sub_level: [],
+            sub_fluid: [],
         }
     }
 
@@ -1148,6 +1169,18 @@ impl Aquifer {
         a.band_hits = take_u8_buf(a.surfaces.aq_band_hits.take(), cells, 0u8)
         a.band_level = take_i32_buf(a.surfaces.aq_band_level.take(), cells, 0)
         a.band_fluid = take_u32_buf(a.surfaces.aq_band_fluid.take(), cells, 0u32)
+        if v.size_x == 16 and v.size_z == 16 and v.size_y > 0 and v.size_y <= 512 {
+            let sny = (v.size_y + 7) >> 3
+            let stot = usize.wrap(16 * sny)
+            a.sub_min_x = v.min_x
+            a.sub_min_y = v.min_y
+            a.sub_min_z = v.min_z
+            a.sub_ny = sny
+            a.sub_state = take_u8_buf(a.surfaces.aq_sub_state.take(), stot, 0u8)
+            a.sub_hits = take_u8_buf(a.surfaces.aq_sub_hits.take(), stot, 0u8)
+            a.sub_level = take_i32_buf(a.surfaces.aq_sub_level.take(), stot, 0)
+            a.sub_fluid = take_u32_buf(a.surfaces.aq_sub_fluid.take(), stot, 0u32)
+        }
         let min_x = a.min_gx << 4
         let min_z = a.min_gz << 4
         let max_surface = try a.max_surface_level(functions.program, mut ctx, min_x, min_z, (max_gx << 4) + 9, (max_gz << 4) + 9)
@@ -1231,6 +1264,12 @@ impl Aquifer {
             s.aq_band_hits = some(self.band_hits)
             s.aq_band_level = some(self.band_level)
             s.aq_band_fluid = some(self.band_fluid)
+            if self.sub_ny > 0 {
+                s.aq_sub_state = some(self.sub_state)
+                s.aq_sub_hits = some(self.sub_hits)
+                s.aq_sub_level = some(self.sub_level)
+                s.aq_sub_fluid = some(self.sub_fluid)
+            }
         }
         return s
     }
@@ -1361,6 +1400,101 @@ impl Aquifer {
                             }
                             self.schedule = false
                             return AIR_STATE
+                        }
+                    }
+                }
+            }
+        }
+        // Per-(4x8x4) sub-cell Voronoi-pruned uniformity cache (fires inside non-uniform bands & UNKNOWN_CELL caves).
+        if self.sub_ny > 0 and self.pure_samplers {
+            let lx = x - self.sub_min_x
+            let ly = y - self.sub_min_y
+            let lz = z - self.sub_min_z
+            if u32.wrap(lx) < 16u32 and u32.wrap(lz) < 16u32 and ly >= 0 {
+                let sy = ly >> 3
+                if sy < self.sub_ny {
+                    let sidx = usize.wrap((((lz >> 2) << 2) | (lx >> 2)) * self.sub_ny + sy)
+                    let ss = unsafe { self.sub_state.as_ptr().add(sidx).read() }
+                    let sub_y0 = self.sub_min_y + (sy << 3)
+                    let sub_y_lo = sub_y0.max(lava_guard)
+                    if ss == 2u8 {
+                        let sl = unsafe { self.sub_level.as_ptr().add(sidx).read() }
+                        let sf = unsafe { self.sub_fluid.as_ptr().add(sidx).read() }
+                        let fluid = if y < sl { sf } else { AIR_STATE }
+                        if not (s.is_water(fluid) and y - 1 < lava_guard) {
+                            let y_safe = if s.is_water(sf) { sub_y_lo.max(lava_guard + 1) } else { sub_y_lo }
+                            if y_safe < y {
+                                self.safe_x = x
+                                self.safe_z = z
+                                self.safe_y_lo = y_safe
+                                self.safe_y_hi = y
+                                self.safe_level = sl
+                                self.safe_fluid = sf
+                            }
+                            self.schedule = false
+                            return fluid
+                        }
+                    } else if ss == 1u8 {
+                        let sl = unsafe { self.sub_level.as_ptr().add(sidx).read() }
+                        if y >= sl + 5 {
+                            let y_safe = sub_y_lo.max(sl + 5)
+                            if y_safe < y {
+                                self.safe_x = x
+                                self.safe_z = z
+                                self.safe_y_lo = y_safe
+                                self.safe_y_hi = y
+                                self.safe_level = i32.MIN
+                                self.safe_fluid = AIR_STATE
+                            }
+                            self.schedule = false
+                            return AIR_STATE
+                        }
+                    } else {
+                        let sh = unsafe { self.sub_hits.as_ptr().add(sidx).read() } + 1u8
+                        unsafe { self.sub_hits.as_mut_ptr().add(sidx).write(sh) }
+                        if sh == 2u8 {
+                            let sx0 = self.sub_min_x + ((lx >> 2) << 2)
+                            let sz0 = self.sub_min_z + ((lz >> 2) << 2)
+                            let (kind, sl, sf) = try self.box_voronoi_pruned(p, mut ctx, s, sx0, sub_y0, sz0, sx0 + 3, sub_y0 + 7, sz0 + 3)
+                            if kind == 2u8 {
+                                unsafe {
+                                    self.sub_state.as_mut_ptr().add(sidx).write(2u8)
+                                    self.sub_level.as_mut_ptr().add(sidx).write(sl)
+                                    self.sub_fluid.as_mut_ptr().add(sidx).write(sf)
+                                }
+                                let fluid = if y < sl { sf } else { AIR_STATE }
+                                if not (s.is_water(fluid) and y - 1 < lava_guard) {
+                                    let y_safe = if s.is_water(sf) { sub_y_lo.max(lava_guard + 1) } else { sub_y_lo }
+                                    if y_safe < y {
+                                        self.safe_x = x
+                                        self.safe_z = z
+                                        self.safe_y_lo = y_safe
+                                        self.safe_y_hi = y
+                                        self.safe_level = sl
+                                        self.safe_fluid = sf
+                                    }
+                                    self.schedule = false
+                                    return fluid
+                                }
+                            } else if kind == 1u8 {
+                                unsafe {
+                                    self.sub_state.as_mut_ptr().add(sidx).write(1u8)
+                                    self.sub_level.as_mut_ptr().add(sidx).write(sl)
+                                }
+                                if y >= sl + 5 {
+                                    let y_safe = sub_y_lo.max(sl + 5)
+                                    if y_safe < y {
+                                        self.safe_x = x
+                                        self.safe_z = z
+                                        self.safe_y_lo = y_safe
+                                        self.safe_y_hi = y
+                                        self.safe_level = i32.MIN
+                                        self.safe_fluid = AIR_STATE
+                                    }
+                                    self.schedule = false
+                                    return AIR_STATE
+                                }
+                            }
                         }
                     }
                 }
@@ -1594,8 +1728,103 @@ impl Aquifer {
         return some(st0)
     }
 
-    // Returns the shared `FluidStatus` if every `(xa, ya, za)` band overlapping the block box
-    // `[x0..x1] x [y0..y1] x [z0..z1]` is uniform with the exact same status.
+    // Exact box-Voronoi pruning over `[x0..x1] x [y0..y1] x [z0..z1]`:
+    // Computes `m_box` = min of `max_d` over cells in the intersection of all overlapping bands'
+    // 12-cell neighborhoods, then only checks union cells with `min_d < m_box + 70`.
+    // Returns `(2u8, level, fluid)` if all surviving cells share one `FluidStatus`,
+    // `(1u8, max_level, AIR_STATE)` if non-uniform, or `(0u8, 0, 0)` if out of bounds.
+    fn box_voronoi_pruned(mut self, p: Program, ctx: mut Context, s: Shape, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> (u8, i32, u32) ! Thrown {
+        let xa0 = (x0 + -5) >> 4
+        let xa1 = (x1 + -5) >> 4
+        let ya0 = (y0 + 1).floor_div(12)
+        let ya1 = (y1 + 1).floor_div(12)
+        let za0 = (z0 + -5) >> 4
+        let za1 = (z1 + -5) >> 4
+        if xa1 - xa0 > 1 or ya1 - ya0 > 1 or za1 - za0 > 1 {
+            return (0u8, 0, 0u32)
+        }
+        if xa0 < self.min_gx or xa1 + 1 >= self.min_gx + self.size_x or ya0 - 1 < self.min_gy or ya1 + 1 >= self.min_gy + self.size_y or za0 < self.min_gz or za1 + 1 >= self.min_gz + self.size_z {
+            return (0u8, 0, 0u32)
+        }
+        var c_idx: [usize; 36] = [0usize; 36]
+        var c_min_d: [i32; 36] = [0; 36]
+        var n_cells: usize = 0
+        var m_box = i32.MAX
+        for gx in xa0..xa1 + 2 {
+            let in_x = gx >= xa1 and gx <= xa0 + 1
+            for gy in ya0 - 1..ya1 + 2 {
+                let in_xy = in_x and gy >= ya1 - 1 and gy <= ya0 + 1
+                for gz in za0..za1 + 2 {
+                    let idx = usize.wrap(((gy - self.min_gy) * self.size_z + (gz - self.min_gz)) * self.size_x + (gx - self.min_gx))
+                    var loc = unsafe { self.locations.as_ptr().add(idx).read() }
+                    if loc == NO_LOCATION {
+                        var r = self.random.at(gx, gy, gz)
+                        let ox = r.next_int_below(10)
+                        let oy = r.next_int_below(9)
+                        let oz = r.next_int_below(10)
+                        loc = block_pack((gx << 4) + ox, gy * 12 + oy, (gz << 4) + oz)
+                        unsafe { self.locations.as_mut_ptr().add(idx).write(loc) }
+                    }
+                    let cx = block_x(loc)
+                    let cy = block_y(loc)
+                    let cz = block_z(loc)
+                    let dx_min = if cx < x0 { x0 - cx } else if cx > x1 { cx - x1 } else { 0 }
+                    let dy_min = if cy < y0 { y0 - cy } else if cy > y1 { cy - y1 } else { 0 }
+                    let dz_min = if cz < z0 { z0 - cz } else if cz > z1 { cz - z1 } else { 0 }
+                    c_idx[n_cells] = idx
+                    c_min_d[n_cells] = dx_min * dx_min + dy_min * dy_min + dz_min * dz_min
+                    n_cells += 1
+                    if in_xy and gz >= za1 and gz <= za0 + 1 {
+                        let dx_max = (cx - x0).abs().max((cx - x1).abs())
+                        let dy_max = (cy - y0).abs().max((cy - y1).abs())
+                        let dz_max = (cz - z0).abs().max((cz - z1).abs())
+                        let max_d = dx_max * dx_max + dy_max * dy_max + dz_max * dz_max
+                        if max_d < m_box {
+                            m_box = max_d
+                        }
+                    }
+                }
+            }
+        }
+        if m_box == i32.MAX {
+            return (0u8, 0, 0u32)
+        }
+        let cutoff = m_box + 70
+        var have = false
+        var raw0: u64 = 0u64
+        var uniform = true
+        var max_lvl = WAY_BELOW_MIN_Y
+        for k in 0..n_cells {
+            if c_min_d[k] < cutoff {
+                let idx = c_idx[k]
+                var raw = unsafe { self.cell_status.as_ptr().add(idx).read() }
+                if raw == 0u64 {
+                    raw = try self.learn(p, mut ctx, s, idx)
+                }
+                let lvl = i32.wrap(raw)
+                if lvl > max_lvl {
+                    max_lvl = lvl
+                }
+                if not have {
+                    raw0 = raw
+                    have = true
+                } else if raw != raw0 {
+                    uniform = false
+                }
+            }
+        }
+        if not have {
+            return (0u8, 0, 0u32)
+        }
+        if uniform {
+            let st = unpack_status(raw0)
+            return (2u8, st.level, st.state)
+        }
+        return (1u8, max_lvl, AIR_STATE)
+    }
+
+    // Returns the shared `FluidStatus` if every block in `[x0..x1] x [y0..y1] x [z0..z1]` is
+    // proven uniform (either via full band uniformity or exact box-Voronoi active-cell pruning).
     fn box_uniform_status(mut self, p: Program, ctx: mut Context, s: Shape, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> FluidStatus? ! Thrown {
         let xa0 = (x0 + -5) >> 4
         let xa1 = (x1 + -5) >> 4
@@ -1604,6 +1833,7 @@ impl Aquifer {
         let za0 = (z0 + -5) >> 4
         let za1 = (z1 + -5) >> 4
         var have = false
+        var band_ok = true
         var st0 = FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE }
         for ya in ya0..ya1 + 1 {
             for za in za0..za1 + 1 {
@@ -1615,23 +1845,42 @@ impl Aquifer {
                     let bs = self.band_state[bidx]
                     var st = FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE }
                     if bs == 1u8 {
-                        return none
+                        band_ok = false
+                        break
                     } else if bs == 2u8 {
                         st = FluidStatus { level: self.band_level[bidx], state: self.band_fluid[bidx] }
                     } else {
-                        let found = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) else return none
-                        st = found
+                        if let found = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
+                            st = found
+                        } else {
+                            band_ok = false
+                            break
+                        }
                     }
                     if not have {
                         st0 = st
                         have = true
                     } else if not st0.same(st) {
-                        return none
+                        band_ok = false
+                        break
                     }
                 }
+                if not band_ok {
+                    break
+                }
+            }
+            if not band_ok {
+                break
             }
         }
-        return if have { some(st0) } else { none }
+        if band_ok and have {
+            return some(st0)
+        }
+        let (kind, lv, fl) = try self.box_voronoi_pruned(p, mut ctx, s, x0, y0, z0, x1, y1, z1)
+        if kind == 2u8 {
+            return some(FluidStatus { level: lv, state: fl })
+        }
+        return none
     }
 
     // The twelve cells about the grid cell, each's location worked out the first time it's
