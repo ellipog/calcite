@@ -1164,6 +1164,94 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     empty.clear()
                     return empty
                 }
+                // Fused Gradient + Rule.Block fast path (bedrock & deepslate on every column):
+                // writes directly into `col.made` without allocating `holding` or touching `col.holds`.
+                if let Condition.Gradient { random, true_at, false_at } = rules.conditions[condition] {
+                    let t = mat.gen.resolve(true_at)
+                    let f = mat.gen.resolve(false_at)
+                    let base = col.base
+                    var failing = col.take_spans()
+                    for s in spans {
+                        let hold_top = s.top.min(t)
+                        if hold_top >= s.bottom {
+                            unsafe {
+                                let mp = col.made.as_mut_ptr()
+                                var idx = usize.wrap(s.bottom - base)
+                                let end = usize.wrap(hold_top - base)
+                                while idx <= end {
+                                    mp.add(idx).write(state)
+                                    idx += 1
+                                }
+                            }
+                        }
+                        let fail_bottom = s.bottom.max(t + 1).max(f)
+                        if s.top >= fail_bottom {
+                            failing.push(Span { run: s.run, top: s.top, bottom: fail_bottom })
+                        }
+                        let high = s.top.min(f - 1)
+                        let low = s.bottom.max(t + 1)
+                        if high >= low {
+                            random.write_gradient_block(cur.bx, cur.bz, high, low, t, f, base, state, mut col.made)
+                            unmade(col, Span { run: s.run, top: high, bottom: low }, mut failing)
+                        }
+                    }
+                    col.put_spans(spans)
+                    return failing
+                }
+                // Fused StoneDepth + Rule.Block fast path (grass/dirt/sand/gravel/sandstone):
+                // writes directly into `col.made` without `holding` list or `split` overhead.
+                if let Condition.StoneDepth { offset, add, range, ceiling } = rules.conditions[condition] {
+                    let surface = if add { cur.depth } else { 0 }
+                    var extra = 0
+                    if range != 0 {
+                        let v = secondary(mat, mut cur)
+                        extra = i32.saturate(0.0 + ((v - -1.0) / (1.0 - -1.0)) * (f64(range) - 0.0))
+                    }
+                    let most = 1 + offset + surface + extra
+                    let base = col.base
+                    var failing = col.take_spans()
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        for s in spans {
+                            let r = usize(s.run)
+                            if ceiling {
+                                let cut = col.bottom[r] + most
+                                // `[s.bottom .. cut - 1]` holds; `[cut .. s.top]` fails.
+                                let hold_top = s.top.min(cut - 1)
+                                if hold_top >= s.bottom {
+                                    var idx = usize.wrap(s.bottom - base)
+                                    let end = usize.wrap(hold_top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_bot = s.bottom.max(cut)
+                                if s.top >= fail_bot {
+                                    failing.push(Span { run: s.run, top: s.top, bottom: fail_bot })
+                                }
+                            } else {
+                                let cut = col.top[r] + col.above[r] - most
+                                // `[cut .. s.top]` holds; `[s.bottom .. cut - 1]` fails.
+                                let hold_bot = s.bottom.max(cut)
+                                if s.top >= hold_bot {
+                                    var idx = usize.wrap(hold_bot - base)
+                                    let end = usize.wrap(s.top - base)
+                                    while idx <= end {
+                                        mp.add(idx).write(state)
+                                        idx += 1
+                                    }
+                                }
+                                let fail_top = s.top.min(cut - 1)
+                                if fail_top >= s.bottom {
+                                    failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                                }
+                            }
+                        }
+                    }
+                    col.put_spans(spans)
+                    return failing
+                }
                 var holding = col.take_spans()
                 var failing = col.take_spans()
                 try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
