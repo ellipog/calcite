@@ -4056,11 +4056,23 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
     let air = f.ids.air_state
     let void_air = f.ids.void_air_state
     let reach1 = r.chunk_reach == 1
+    let row_nz = usize.wrap((2 * zr + 1).max(0))
+    let can_z_batch = row_nz <= 32usize and g.catalog.providers.is_noise_provider(p.ground)
+    var cand_zi: [usize; 32] = [0usize; 32]
+    var cand_pz: [i32; 32] = [0; 32]
+    var cand_by: [i32; 32] = [0; 32]
+    var cand_d: [i32; 32] = [0; 32]
+    var cand_bel: [u32; 32] = [0u32; 32]
+    var cand_st: [u32; 32] = [0u32; 32]
+    var cand_has: [u8; 32] = [0u8; 32]
+    var z_mask: [u8; 32] = [0u8; 32]
+    var z_out: [u32; 32] = [0u32; 32]
     var surface = JavaHashSet<Pos>()
     for dx in -xr..xr + 1 {
         let x_edge = dx == -xr or dx == xr
         let px = x + dx
         let c_dx = u32.wrap((px >> 4) - r.cx + 1)
+        var n_cand: usize = 0
         for dz in -zr..zr + 1 {
             let z_edge = dz == -zr or dz == zr
             let corner = x_edge and z_edge
@@ -4074,13 +4086,13 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
             var py = y
             let pz = z + dz
             let c_dz = u32.wrap((pz >> 4) - r.cz + 1)
+            var cur_st = air
+            var below_st = air
             if reach1 and c_dx < 3u32 and c_dz < 3u32 {
                 let c = usize(c_dz * 3u32 + c_dx)
                 let xz_off = usize.wrap(((pz & 15) << 4) | (px & 15))
                 let mask = r.chunks[c].non_air_mask
                 let slen = r.chunks[c].filled.states.len()
-                var cur_st = air
-                var below_st = air
                 unsafe {
                     let ptr = r.chunks[c].filled.states.as_ptr()
                     var offset = 0
@@ -4093,7 +4105,6 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
                             let empty = if sec < 64usize { (mask & (1u64 << u64(sec))) == 0u64 } else { r.chunks[c].non_air[sec] == 0 }
                             if empty {
                                 cur_st = air
-                                // Skip remaining blocks in this empty section in one jump.
                                 let rem = p.vertical - offset
                                 let skip = if in_dy == -1 {
                                     (py - (min_y + (i32.wrap(sec) << 4)) + 1).min(rem)
@@ -4158,32 +4169,105 @@ fn patch_ground<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, p: Patch, x
                         }
                     }
                 }
-                let by = py + in_dy
-                if f.is_air(cur_st) and f.sturdy(below_st, outwards, FULL) {
-                    let base = try p.depth.sample(mut rand)
-                    let extra = if p.extra_bottom > 0.0f32 and rand.next_float() < p.extra_bottom { 1 } else { 0 }
-                    if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, base + extra, inwards) {
-                        surface.insert(Pos { x: px, y: by, z: pz })
-                    }
+            } else {
+                var offset = 0
+                while f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
+                    py += in_dy
+                    offset += 1
                 }
-                continue
-            }
-            var offset = 0
-            while f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
-                py += in_dy
-                offset += 1
-            }
-            offset = 0
-            while not f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
-                py += out_dy
-                offset += 1
+                offset = 0
+                while not f.is_air(try r.state(f, px, py, pz)) and offset < p.vertical {
+                    py += out_dy
+                    offset += 1
+                }
+                let by = py + in_dy
+                below_st = try r.state(f, px, by, pz)
+                cur_st = try r.state(f, px, py, pz)
             }
             let by = py + in_dy
-            let below = try r.state(f, px, by, pz)
-            if f.is_air(try r.state(f, px, py, pz)) and f.sturdy(below, outwards, FULL) {
+            if f.is_air(cur_st) and f.sturdy(below_st, outwards, FULL) {
                 let base = try p.depth.sample(mut rand)
                 let extra = if p.extra_bottom > 0.0f32 and rand.next_float() < p.extra_bottom { 1 } else { 0 }
-                if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, base + extra, inwards) {
+                let d_col = base + extra
+                if can_z_batch {
+                    cand_zi[n_cand] = usize.wrap(dz + zr)
+                    cand_pz[n_cand] = pz
+                    cand_by[n_cand] = by
+                    cand_d[n_cand] = d_col
+                    cand_bel[n_cand] = below_st
+                    cand_has[n_cand] = 0u8
+                    n_cand += 1
+                } else if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, d_col, inwards) {
+                    surface.insert(Pos { x: px, y: by, z: pz })
+                }
+            }
+        }
+        if can_z_batch and n_cand > 0 {
+            // Batch-evaluate depth==1 columns that share the same surface height `by` along Z.
+            var handled: [u8; 32] = [0u8; 32]
+            for ci in 0..n_cand {
+                if handled[ci] != 0u8 or cand_d[ci] != 1 {
+                    continue
+                }
+                let b0 = cand_bel[ci]
+                let bb0 = f.block(b0)
+                let (pure0, any0, all0) = g.catalog.providers.pure_ground_match(f, p.ground, bb0)
+                if pure0 and (all0 or (not any0 and not f.in_set(b0, p.replaceable))) {
+                    handled[ci] = 1u8
+                    continue
+                }
+                let y_ref = cand_by[ci]
+                var cnt: usize = 0
+                for k in 0..row_nz {
+                    z_mask[k] = 0u8
+                }
+                for cj in ci..n_cand {
+                    if handled[cj] == 0u8 and cand_d[cj] == 1 and cand_by[cj] == y_ref {
+                        let bj = cand_bel[cj]
+                        let bbj = f.block(bj)
+                        let (pj, aj, allj) = g.catalog.providers.pure_ground_match(f, p.ground, bbj)
+                        if pj and (allj or (not aj and not f.in_set(bj, p.replaceable))) {
+                            handled[cj] = 1u8
+                        } else {
+                            z_mask[cand_zi[cj]] = 1u8
+                            cnt += 1
+                        }
+                    }
+                }
+                if cnt >= 2usize {
+                    if g.catalog.providers.row_z_noise(p.ground, px, y_ref, z - zr, z_mask, row_nz, mut z_out) {
+                        for cj in ci..n_cand {
+                            let zi = cand_zi[cj]
+                            if handled[cj] == 0u8 and cand_d[cj] == 1 and cand_by[cj] == y_ref and z_mask[zi] != 0u8 {
+                                cand_st[cj] = z_out[zi]
+                                cand_has[cj] = 1u8
+                                handled[cj] = 1u8
+                            }
+                        }
+                    }
+                }
+                handled[ci] = 1u8
+            }
+            for ci in 0..n_cand {
+                let pz = cand_pz[ci]
+                let by = cand_by[ci]
+                let d_col = cand_d[ci]
+                if cand_has[ci] != 0u8 {
+                    let below = cand_bel[ci]
+                    let below_block = f.block(below)
+                    let s = cand_st[ci]
+                    var placed = true
+                    if not f.is(s, below_block) {
+                        if not f.in_set(below, p.replaceable) {
+                            placed = false
+                        } else {
+                            _ = r.set_block(f, px, by, pz, s, 2)
+                        }
+                    }
+                    if placed {
+                        surface.insert(Pos { x: px, y: by, z: pz })
+                    }
+                } else if try patch_place_ground(g, mut r, mut rand, p, px, by, pz, d_col, inwards) {
                     surface.insert(Pos { x: px, y: by, z: pz })
                 }
             }
