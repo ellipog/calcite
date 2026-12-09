@@ -1,0 +1,714 @@
+/// Unit tests for CAL-1480 (Round 37 normal-play gaps across `animals` #1-#4, `villagers` #1,
+/// `mining-placing` #1, `items-inventory` #1, and `worldgen-spawning` #1):
+///  1. `animals` #1: `Network.mount_equip` flushes `es.list.take_game_events_of(horse)` via
+///     `post_shown` immediately on the click tick so `minecraft:equip` / `minecraft:unequip` reach
+///     Sculk Sensors without a 1-tick delay.
+///  2. `animals` #2: Beehive `release_occupant`, Frog `find_land`/`find_land_near`, and Rabbit/Fox
+///     `ClimbOnTopOfPowderSnowGoal` evaluate live `moving_piston` collision via `collision_empty_at`.
+///  3. `animals` #3: `Network.offspring` filters Fox `Bred.trusted` (`LoveCause`) against live
+///     connected non-removed players (`playing_slot_of(t) != none`), matching `Animal.getLoveCause`.
+///  4. `animals` #4: `CopperGolem.turnToStatue` discards and untracks the golem first
+///     (`ClientboundRemoveEntities`), then plays `entity.copper_golem_become_statue` and drops the
+///     lead without sending `ClientboundSetEntityLink`.
+///  5. `villagers` #1: `Entities.mob_follower` passes live `Entities.game_time` into
+///     `Mob.follower_at` -> `wants_golem_at` instead of cached `Mob.game_time`.
+///  6. `mining-placing` #1: `update_sign_text` wraps `set_sign_side` with `refresh_entity_place`,
+///     `maps_acquire`/`maps_release`, and `make_drops_for` (`give_carts_loot`).
+///  7. `items-inventory` #1: `CRAFTER_MENU` lazy-loads saved maps on open, click, and external
+///     hopper insertion, and `ready_menu_maps` scans offhand (`equipment[1]`) and recursively
+///     scans `minecraft:bundle_contents`.
+///  8. `worldgen-spawning` #1: `Network.bolt_strikes` / `bolt_fire` refresh `Level.place` via
+///     `refresh_entity_place_from` before `bolt_fire` (strike and flash) and drain
+///     `take_carts_unpacked()` after `bolt_fire` and `scrape_copper`.
+module test.cal_1480
+
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClick, ServerboundContainerClose, ServerboundInteract, ServerboundSignUpdate, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import std.net.{Net}
+import std.crypto.{RsaKey}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, check_before, load_vanilla_data, one_player, open_server, packet, stopped}
+import world.block_level.{MovingPiston}
+import world.brain.{MEMORY_LAST_SLEPT, Memo}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks, collision_empty_at}
+import world.entities.{Entities}
+import world.living.{LivingFacts}
+import world.maps.{collect_map_ids}
+import world.mob.{VILLAGER, Mob}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{EAST, Facts}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn entity_type_id(registries: Registries, name: str) -> i32 {
+    let ei = registries.find_builtin(String("entity_type"))!
+    return registries.builtin[ei].id(Identifier { namespace: "minecraft", path: String(name) })!
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn first_index(heard: List<String>, name: str) -> usize? {
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+fn last_index(heard: List<String>, name: str) -> usize? {
+    var found: usize? = none
+    for i in 0..heard.len() {
+        if heard[i] == name {
+            found = some(i)
+        }
+    }
+    return found
+}
+
+fn use_block(rig: mut Rig, c: usize, x: i32, y: i32, z: i32, seq: i32) {
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: seq }, State.Play))
+}
+
+fn click_container(rig: mut Rig, c: usize, cid: i32, sid: i32, slot: i16, button: i8, input: i32) {
+    rig.send(c, packet(ServerboundContainerClick { container_id: cid, state_id: sid, slot: slot, button: button, input: input, rest: [0u8, 0u8] }, State.Play))
+}
+
+fn close_container(rig: mut Rig, c: usize, cid: i32) {
+    rig.send(c, packet(ServerboundContainerClose { container_id: cid }, State.Play))
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    fix1_mount_gui_equip_unequip_game_event(v, rsa)
+    fix2_beehive_and_animal_ai_live_collision_empty(v, rsa)
+    fix3_fox_breeding_live_love_cause(v, rsa)
+    fix4_copper_golem_turn_to_statue_packet_order(v, rsa)
+    fix5_golem_random_stroll_live_wants_golem(v)
+    fix6_update_sign_text_place_maps_and_cart_loot(v, rsa)
+    fix7_lazy_map_load_crafter_bundle_and_offhand(v, rsa)
+    fix8_bolt_strikes_refresh_and_carts_unpacked(v, rsa)
+    println("ok")
+}
+
+// Fix 1 (`animals` #1): `Network.mount_equip` flushes `minecraft:equip` / `minecraft:unequip`
+// immediately on the click tick so a nearby Sculk Sensor picks up the vibration on tick T without
+// a 1-tick delay.
+fn fix1_mount_gui_equip_unequip_game_event(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1480-fix1"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Rider"))
+    rig.console(String("tp Rider 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("setblock 0 -60 2 minecraft:sculk_sensor"))
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:horse 0.5 -60 0.5 \{NoAI:1b,Tame:1b,Tags:[\"h1480\"]\}"))
+    rig.console(String("item replace entity Rider hotbar.0 with minecraft:saddle"))
+    // Wait until the sculk sensor settles inactive (clear any summon/placement cooldown).
+    for _ in 0..45 {
+        rig.tick()
+    }
+    assert(rig.clients[a].seen.len() > seen_before, "Fix 1: horse must be seen by client")
+    let horse_id = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    // Open the horse's mount GUI via sneak-interact (`rest = [0u8, 1u8]`: LpVec3 zero + sneaking=true).
+    rig.send(a, packet(ServerboundInteract { entity_id: horse_id, hand: 0, rest: [0u8, 1u8] }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    // Wait for any sneak-interact vibration to clear.
+    for _ in 0..45 {
+        rig.tick()
+    }
+    let inactive_before = answer(mut rig, String("execute if block 0 -60 2 minecraft:sculk_sensor[sculk_sensor_phase=inactive]"))
+    assert(inactive_before.contains("Test passed"), "Fix 1: sensor must start inactive: {inactive_before}")
+
+    // Shift-click hotbar slot 0 (mount menu slot 29) into saddle slot 0 on tick T.
+    // Because `mount_equip` flushes `minecraft:equip` synchronously during packet handling (at
+    // gameTime = T-1), tick T's SculkSensorBlockEntity immediately selects it into `listener.event`!
+    click_container(mut rig, a, 1, 0, 29i16, 0i8, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let eq_event = answer(mut rig, String("data get block 0 -60 2 listener.event"))
+    assert(eq_event.contains("distance"), "Fix 1: equip vibration must be selected on click tick T (not delayed to T+1): {eq_event}")
+    // Wait 3 more ticks (distance=2 travel) and confirm active with last_vibration_frequency=5 (`minecraft:equip`).
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let eq_freq = answer(mut rig, String("data get block 0 -60 2 last_vibration_frequency"))
+    assert(eq_freq.ends_with(": 5"), "Fix 1: sensor must record frequency 5 for equip: {eq_freq}")
+
+    // Wait for sensor to return inactive, then SWAP saddle slot 0 with empty hotbar.0
+    // (`input=2, button=0`) -> emits `minecraft:unequip` (frequency=4) immediately on click tick T.
+    for _ in 0..45 {
+        rig.tick()
+    }
+    click_container(mut rig, a, 1, 0, 0i16, 0i8, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let uneq_event = answer(mut rig, String("data get block 0 -60 2 listener.event"))
+    assert(uneq_event.contains("distance"), "Fix 1: SWAP unequip vibration must be selected on click tick T: {uneq_event}")
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    let uneq_freq = answer(mut rig, String("data get block 0 -60 2 last_vibration_frequency"))
+    assert(uneq_freq.ends_with(": 4"), "Fix 1: sensor must record frequency 4 for unequip: {uneq_freq}")
+
+    // Re-equip via shift-click, settle, then shift-click unequip (`input=1`) -> Vanilla
+    // `AbstractMountInventoryMenu.quickMoveStack` calls 1-arg `setByPlayer(EMPTY)` after emptying
+    // the live stack, so no `minecraft:unequip` vibration fires.
+    for _ in 0..45 {
+        rig.tick()
+    }
+    click_container(mut rig, a, 1, 0, 29i16, 0i8, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    for _ in 0..45 {
+        rig.tick()
+    }
+    click_container(mut rig, a, 1, 0, 0i16, 0i8, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let qm_event = answer(mut rig, String("data get block 0 -60 2 listener.event"))
+    assert(not qm_event.contains("distance"), "Fix 1: quick-move unequip from mount slot must not emit unequip vibration: {qm_event}")
+
+    close_container(mut rig, a, 1)
+    stopped(mut rig)
+    println("ok fix1_mount_gui_equip_unequip_game_event")
+}
+
+// Stub `CollisionBlocks` with a live `moving_piston` at a single coordinate for direct Fix 2 checks.
+struct MovingBlockStub {
+    moving_state: u32
+    moved_state: u32
+    pos: (i32, i32, i32)
+    f: Facts
+}
+
+impl CollisionBlocks for MovingBlockStub {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if (x, y, z) == self.pos {
+            return some(self.moving_state)
+        }
+        return some(0u32)
+    }
+
+    fn has_moving(self) -> bool {
+        return true
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        if (x, y, z) != self.pos {
+            return none
+        }
+        let mp = MovingPiston { moved: self.moved_state, facing: EAST, extending: true, source: false, progress: 0.5f32 }
+        return some(moving_pieces(self.f, mp, -1)!)
+    }
+}
+
+// Fix 2 (`animals` #2): Beehive `release_occupant` and animal AI (`collision_empty_at`) evaluate
+// live `moving_piston` collision shapes instead of static `f.collision_empty`.
+fn fix2_beehive_and_animal_ai_live_collision_empty(v: Vanilla, rsa: RsaKey) {
+    // Part 2a: Direct `world.collision.collision_empty_at` verification for moving solid vs air.
+    let f = facts_from_registries(v.registries.value)
+    let moving_state = f.default_state(f.ids.moving_piston)
+    let stone_state = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let grass_state = f.default_state(f.block_named(String("minecraft:short_grass"))!)
+    let solid_stub = MovingBlockStub { moving_state: moving_state, moved_state: stone_state, pos: (5, 10, 5), f: f.copy() }
+    let empty_stub = MovingBlockStub { moving_state: moving_state, moved_state: grass_state, pos: (5, 10, 5), f: f.copy() }
+    assert(not collision_empty_at(f, solid_stub, moving_state, 5, 10, 5), "Fix 2a: moving_piston carrying stone must NOT be collision-empty")
+    assert(collision_empty_at(f, empty_stub, moving_state, 5, 10, 5), "Fix 2a: moving_piston carrying short_grass must be collision-empty")
+    // When queried at a position without a moving_piston BE (e.g. Vanilla `TryFindLandNearLiquid.java:36`
+    // passing `pos` for `pos.below()`), `moving_shape` is none -> empty.
+    assert(collision_empty_at(f, solid_stub, moving_state, 5, 11, 5), "Fix 2a: moving_piston without BE at queried pos is empty")
+
+    // Part 2b: In-world Beehive `release_occupant` blocked by live `moving_piston` carrying stone.
+    let (made, a) = one_player(v, rsa, String("cal1480-fix2"), String("Keeper"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("time set 1000"))
+    rig.console(String("weather clear 10000"))
+    rig.console(String("gamemode creative Keeper"))
+    rig.console(String("tp Keeper 0.5 -58 4.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Beehive at (0,-60,0) facing south; piston at (-2,-60,1) facing east with stone at (-1,-60,1)
+    // so powering the piston puts a live `moving_piston` carrying stone at (0,-60,1) on tick T
+    // before block entity ticks run!
+    rig.console(String("setblock -2 -60 1 minecraft:piston[facing=east]"))
+    rig.console(String("setblock -1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 0 minecraft:beehive[facing=south]\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:1,ticks_in_hive:10\}]\}"))
+    rig.tick()
+    // Clear (0,-60,1) and immediately power the piston at (-2,-60,1) in the same tick so block
+    // events turn (0,-60,1) into `moving_piston` (carrying stone) before the beehive ticks.
+    rig.console(String("setblock 0 -60 1 minecraft:air"))
+    rig.console(String("setblock -3 -60 1 minecraft:redstone_block"))
+    rig.tick()
+    let bee_during_move = answer(mut rig, String("execute if entity @e[type=minecraft:bee]"))
+    assert(not bee_during_move.contains("Test passed"), "Fix 2b: bee must NOT release through live moving_piston carrying stone: {bee_during_move}")
+    // Now remove the stone in front of the hive and verify the bee releases cleanly.
+    rig.tick()
+    rig.console(String("setblock 0 -60 1 minecraft:air"))
+    rig.tick()
+    let bee_after = answer(mut rig, String("execute if entity @e[type=minecraft:bee]"))
+    assert(bee_after.contains("Test passed"), "Fix 2b: bee must release once front is air: {bee_after}")
+
+    // Part 2c: Rabbit in powder snow with live `moving_piston` carrying stone directly above must
+    // NOT jump on `ClimbOnTopOfPowderSnowGoal`.
+    rig.console(String("setblock 10 -60 0 minecraft:powder_snow"))
+    rig.console(String("setblock 8 -59 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 9 -59 0 minecraft:stone"))
+    rig.console(String("setblock 10 -59 0 minecraft:stone"))
+    rig.console(String("summon minecraft:rabbit 10.5 -60.0 0.5 \{Tags:[\"rab1480\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 10 -59 0 minecraft:air"))
+    rig.console(String("setblock 7 -59 0 minecraft:redstone_block"))
+    rig.tick()
+    let rab_pos = answer(mut rig, String("data get entity @e[tag=rab1480,limit=1] Pos"))
+    assert(rab_pos.contains("-60.0"), "Fix 2c: rabbit must not jump while moving_piston carrying stone is above powder snow: {rab_pos}")
+
+    stopped(mut rig)
+    println("ok fix2_beehive_and_animal_ai_live_collision_empty")
+}
+
+// Fix 3 (`animals` #3): `Network.offspring` filters Fox `LoveCause` UUIDs against live connected
+// non-removed players (`playing_slot_of(t) != none`), matching Vanilla `Animal.getLoveCause()`.
+fn fix3_fox_breeding_live_love_cause(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1480-fix3"), String("GhostOwner"))
+    var rig = made
+    let b = rig.join(String("LiveOwner"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival GhostOwner"))
+    rig.console(String("gamemode creative LiveOwner"))
+    rig.console(String("tp GhostOwner 10.5 -60 0.5 0 0"))
+    rig.console(String("tp LiveOwner 0.5 -60 4.5 180 0"))
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Summon two NoAI foxes first and assign LoveCause: fox1 = GhostOwner, fox2 = offline UUID.
+    rig.console(String("summon minecraft:fox 0.5 -60 0.5 \{NoAI:1b,Tags:[\"f1480_a\"]\}"))
+    rig.console(String("summon minecraft:fox 0.8 -60 0.5 \{NoAI:1b,Tags:[\"f1480_b\"]\}"))
+    rig.console(String("data modify entity @e[tag=f1480_a,limit=1] LoveCause set from entity GhostOwner UUID"))
+    rig.console(String("data merge entity @e[tag=f1480_b,limit=1] \{LoveCause:[I;111,222,333,444]\}"))
+    // Kill GhostOwner and tick 25 ticks so GhostOwner.removed == true (past 20-tick death animation).
+    rig.console(String("damage GhostOwner 40 minecraft:generic"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    // Enable AI and put both foxes in love; neither GhostOwner (removed) nor [111,222,333,444]
+    // (offline) is live, so the baby fox must have an empty Trusted list.
+    rig.console(String("data merge entity @e[tag=f1480_a,limit=1] \{NoAI:0b,InLove:600\}"))
+    rig.console(String("data merge entity @e[tag=f1480_b,limit=1] \{NoAI:0b,InLove:600\}"))
+    var born1 = false
+    for _ in 0..120 {
+        rig.tick()
+        let chk = answer(mut rig, String("execute if entity @e[type=minecraft:fox,nbt=\{Age:-24000\}]"))
+        if chk.contains("Test passed") {
+            born1 = true
+            break
+        }
+    }
+    assert(born1, "Fix 3a: first fox pair must breed")
+    let trusted1 = answer(mut rig, String("data get entity @e[type=minecraft:fox,nbt=\{Age:-24000\},limit=1] Trusted"))
+    assert(trusted1.contains("[]"), "Fix 3a: baby fox must NOT trust removed/offline LoveCause players: {trusted1}")
+    rig.console(String("kill @e[type=minecraft:fox]"))
+    rig.tick()
+
+    // Second pair: fox1 = GhostOwner (removed), fox2 = LiveOwner (connected & alive).
+    // Baby fox must trust ONLY LiveOwner (1 entry).
+    rig.console(String("summon minecraft:fox 0.5 -60 0.5 \{InLove:600,Tags:[\"f1480_c\"]\}"))
+    rig.console(String("summon minecraft:fox 0.8 -60 0.5 \{InLove:600,Tags:[\"f1480_d\"]\}"))
+    rig.console(String("data modify entity @e[tag=f1480_c,limit=1] LoveCause set from entity GhostOwner UUID"))
+    rig.console(String("data modify entity @e[tag=f1480_d,limit=1] LoveCause set from entity LiveOwner UUID"))
+    var born2 = false
+    for _ in 0..120 {
+        rig.tick()
+        let chk = answer(mut rig, String("execute if entity @e[type=minecraft:fox,nbt=\{Age:-24000\}]"))
+        if chk.contains("Test passed") {
+            born2 = true
+            break
+        }
+    }
+    assert(born2, "Fix 3b: second fox pair must breed")
+    let live_uuid = answer(mut rig, String("data get entity LiveOwner UUID"))
+    let trusted2 = answer(mut rig, String("data get entity @e[type=minecraft:fox,nbt=\{Age:-24000\},limit=1] Trusted"))
+    let idx = live_uuid.find("[I;") ?? panic("expected UUID array in: {live_uuid}")
+    let expected = live_uuid[idx..live_uuid.len()].trim()
+    assert(trusted2.contains(expected), "Fix 3b: baby fox must trust LiveOwner ({expected}): {trusted2}")
+    assert(trusted2.ends_with("[{expected}]"), "Fix 3b: baby fox must trust ONLY LiveOwner (not removed GhostOwner): {trusted2}")
+
+    stopped(mut rig)
+    println("ok fix3_fox_breeding_live_love_cause")
+}
+
+// Fix 4 (`animals` #4): `CopperGolem.turnToStatue` discards and untracks first
+// (`remove_entities`), then plays `entity.copper_golem_become_statue` (`sound`) and drops its
+// lead (`add_entity`) without emitting `set_entity_link`.
+fn fix4_copper_golem_turn_to_statue_packet_order(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1480-fix4"), String("Sculptor"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Sculptor"))
+    rig.console(String("tp Sculptor 2.5 -58 5.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Place a fence at (0,-60,2) and summon an oxidized Copper Golem at (2.5,-60,2.5) leashed to
+    // the fence and holding a diamond (preserved equipment).
+    rig.console(String("setblock 0 -60 2 minecraft:oak_fence"))
+    rig.console(String("summon minecraft:copper_golem 2.5 -60.0 2.5 \{NoAI:1b,Tags:[\"cg1480\"],weather_state:\"oxidized\",next_weather_age:0L,leash:[0,-60,2],drop_chances:\{mainhand:2.0f\},equipment:\{mainhand:\{id:\"minecraft:diamond\",count:1\}\}\}"))
+    rig.tick()
+
+    var turned = false
+    var statue_heard = List<String>()
+    for _ in 0..1000 {
+        rig.clients[a].heard = List<String>()
+        rig.clients[a].listening = true
+        rig.tick()
+        rig.clients[a].listening = false
+        let chk = answer(mut rig, String("execute if block 2 -60 2 minecraft:oxidized_copper_golem_statue"))
+        if chk.contains("Test passed") {
+            turned = true
+            statue_heard = rig.clients[a].heard.copy()
+            break
+        }
+    }
+    assert(turned, "Fix 4: oxidized Copper Golem must turn into statue within 1000 ticks")
+    assert(count_heard(statue_heard, "set_entity_link") == 0, "Fix 4: must NOT emit ClientboundSetEntityLink after discard: {statue_heard}")
+    check_before(statue_heard, "remove_entities", "sound")
+    // Two items drop: preserved diamond (BEFORE remove_entities) and lead (AFTER remove_entities and sound).
+    let rem_i = first_index(statue_heard, "remove_entities") ?? panic("Fix 4: missing remove_entities")
+    let snd_i = first_index(statue_heard, "sound") ?? panic("Fix 4: missing sound")
+    let first_add = first_index(statue_heard, "add_entity") ?? panic("Fix 4: missing first add_entity")
+    let last_add = last_index(statue_heard, "add_entity") ?? panic("Fix 4: missing last add_entity")
+    assert(first_add < rem_i, "Fix 4: preserved diamond drop must precede remove_entities (first_add={first_add}, rem={rem_i})")
+    assert(rem_i < snd_i, "Fix 4: remove_entities must precede become_statue sound (rem={rem_i}, snd={snd_i})")
+    assert(snd_i < last_add, "Fix 4: become_statue sound must precede dropped lead add_entity (snd={snd_i}, last_add={last_add})")
+
+    let lead_dropped = answer(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:lead\"\}\}]"))
+    assert(lead_dropped.contains("Test passed"), "Fix 4: leashed Copper Golem must still drop lead: {lead_dropped}")
+
+    stopped(mut rig)
+    println("ok fix4_copper_golem_turn_to_statue_packet_order")
+}
+
+// Fix 5 (`villagers` #1): `Entities.mob_follower` passes live `Entities.game_time` into
+// `Mob.follower_at` -> `wants_golem_at` instead of cached `Mob.game_time`.
+fn fix5_golem_random_stroll_live_wants_golem(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    let vil_kind = u32.wrap(entity_type_id(v.registries.value, "villager"))
+    var vil = Mob.made(lf, mf, VILLAGER, vil_kind, 1, 1001, 0.5, 1.0, 0.5)
+    // Villager slept at gameTime = 0, cached Mob.game_time = 23999 (so `23999 - 0 < 24000` is true).
+    vil.game_time = 23999
+    var brain = vil.brain.take() ?? panic("Fix 5: villager must have brain")
+    brain.set(MEMORY_LAST_SLEPT, Memo.Long(0))
+    vil.brain = some(brain)
+
+    var entities = Entities.new()
+    entities.game_time = 23999
+    assert(entities.mob_follower(vil).wants_golem, "Fix 5: villager wants golem at game_time 23999")
+    // Advance live level game_time to 24000 without updating cached `vil.game_time` (stays 23999).
+    entities.game_time = 24000
+    assert(vil.wants_golem(), "Fix 5: cached Mob.game_time is still 23999")
+    assert(not entities.mob_follower(vil).wants_golem, "Fix 5: Entities.mob_follower must evaluate wants_golem against live Entities.game_time (24000)")
+    println("ok fix5_golem_random_stroll_live_wants_golem")
+}
+
+// Fix 6 (`mining-placing` #1): `update_sign_text` wraps `set_sign_side` with
+// `refresh_entity_place`, `maps_acquire`/`maps_release`, and `make_drops_for` (`give_carts_loot`).
+fn fix6_update_sign_text_place_maps_and_cart_loot(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1480-fix6"), String("Signer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Signer"))
+    rig.console(String("tp Signer 0.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 6a: Sign at (0,-60,0) adjacent to Comparator at (1,-60,0) facing north (rear at (1,-60,-1))
+    // reading powered detector_rail + unlooted mineshaft chest_minecart.
+    rig.console(String("setblock 0 -60 0 minecraft:oak_sign[rotation=0]"))
+    rig.console(String("setblock 1 -60 0 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("setblock 1 -60 -1 minecraft:detector_rail[powered=true]"))
+    rig.console(String("summon minecraft:chest_minecart 1.5 -59.9 -0.5 \{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:12345L,Tags:[\"sign_cart\"]\}"))
+    // Part 6b: Sign at (5,-60,0) adjacent to Comparator at (6,-60,0) facing north reading unlooted
+    // buried_treasure/shipwreck_map chest (rolls `minecraft:exploration_map` via `maps_acquire`).
+    rig.console(String("setblock 5 -60 0 minecraft:oak_sign[rotation=0]"))
+    rig.console(String("setblock 6 -60 0 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("setblock 6 -60 -1 minecraft:chest\{LootTable:\"minecraft:chests/shipwreck_map\",LootTableSeed:12345L\}"))
+    rig.tick()
+
+    // Right-click sign 1 to become its allowed editor, then send `ServerboundSignUpdate`.
+    use_block(mut rig, a, 0, -60, 0, 1)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundSignUpdate { pos: BlockPos { x: 0, y: -60, z: 0 }, line0: String("hello"), line1: String(""), line2: String(""), line3: String(""), slot: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    let cart_loot = answer(mut rig, String("data get entity @e[tag=sign_cart,limit=1] LootTable"))
+    assert(not cart_loot.contains("abandoned_mineshaft"), "Fix 6a: sign edit comparator read must flush unpacked cart loot back to entity: {cart_loot}")
+    let cart_items = answer(mut rig, String("data get entity @e[tag=sign_cart,limit=1] Items"))
+    assert(cart_items.contains("id:"), "Fix 6a: unpacked cart must hold generated items: {cart_items}")
+
+    // Move near sign 2, open editor, and send `ServerboundSignUpdate`.
+    rig.console(String("tp Signer 5.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    use_block(mut rig, a, 5, -60, 0, 2)
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundSignUpdate { pos: BlockPos { x: 5, y: -60, z: 0 }, line0: String("map"), line1: String(""), line2: String(""), line3: String(""), slot: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+
+    let chest_loot = answer(mut rig, String("data get block 6 -60 -1 LootTable"))
+    assert(not chest_loot.contains("shipwreck_map"), "Fix 6b: sign edit comparator read must unpack shipwreck_map chest: {chest_loot}")
+    let logs = rig.server.take_logs()
+    var missing_loans = List<String>()
+    for e in logs {
+        if e.message.contains("can't make one") {
+            missing_loans.push(e.message.copy())
+        }
+    }
+    assert(missing_loans.is_empty(), "Fix 6b: sign edit comparator read must lend maps via maps_acquire (zero missing map-loan warnings), got: {missing_loans.join(" | ")}")
+
+    stopped(mut rig)
+    println("ok fix6_update_sign_text_place_maps_and_cart_loot")
+}
+
+// Fix 7 (`items-inventory` #1): Lazy map loading (`ready_map`) for `CRAFTER_MENU` (open, click,
+// external hopper insertion) and `ready_menu_maps` offhand (`equipment[1]`) + recursive
+// `minecraft:bundle_contents`.
+fn fix7_lazy_map_load_crafter_bundle_and_offhand(v: Vanilla, rsa: RsaKey) {
+    // Part 7a: Direct `collect_map_ids` recursion test on nested bundles.
+    var inner_map_comp = JavaHashMap<String, Tag>()
+    inner_map_comp.insert(String("minecraft:map_id"), Tag.Int(42))
+    var inner_map = JavaHashMap<String, Tag>()
+    inner_map.insert(String("id"), Tag.Str(String("minecraft:filled_map")))
+    inner_map.insert(String("components"), Tag.Compound(inner_map_comp))
+    var inner_bundle_comp = JavaHashMap<String, Tag>()
+    inner_bundle_comp.insert(String("minecraft:bundle_contents"), Tag.List([Tag.Compound(inner_map)]))
+    var inner_bundle = JavaHashMap<String, Tag>()
+    inner_bundle.insert(String("id"), Tag.Str(String("minecraft:bundle")))
+    inner_bundle.insert(String("components"), Tag.Compound(inner_bundle_comp))
+    var outer_bundle_comp = JavaHashMap<String, Tag>()
+    outer_bundle_comp.insert(String("minecraft:bundle_contents"), Tag.List([Tag.Compound(inner_bundle)]))
+    var outer_bundle = JavaHashMap<String, Tag>()
+    outer_bundle.insert(String("id"), Tag.Str(String("minecraft:bundle")))
+    outer_bundle.insert(String("components"), Tag.Compound(outer_bundle_comp))
+    var collected = List<i32>()
+    collect_map_ids(some(Tag.Compound(outer_bundle)), mut collected)
+    assert(collected.len() == 1 and collected[0] == 42, "Fix 7a: collect_map_ids must find nested bundle map_id 42, got {collected}")
+
+    // Part 7b: Full server round-trip: create 4 saved maps (IDs 0, 1, 2, 3), save-all flush, and
+    // reopen the same world folder so `self.world.maps` starts unloaded!
+    let folder = "{WORLDS}/cal1480-fix7"
+    let net1 = Net.new()!
+    var server1 = open_server(v, net1, rsa, folder.copy(), true)
+    server1.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port1 = server1.listen("127.0.0.1", 0)!
+    var rig1 = Rig { net: net1, server: server1, port: port1, clients: [], now: 0, loud: false }
+    let a1 = rig1.join(String("Mapper"))
+    rig1.console(String("gamerule spawn_mobs false"))
+    rig1.console(String("gamemode survival Mapper"))
+    rig1.console(String("tp Mapper 3.5 -60 2.5 180 0"))
+    rig1.accept_pending(a1)
+    rig1.tick()
+
+    // Use 4 empty maps to allocate and populate saved maps 0, 1, 2, 3 on disk.
+    for k in 0..4 {
+        rig1.console(String("item replace entity Mapper hotbar.0 with minecraft:map"))
+        rig1.send(a1, packet(ServerboundUseItem { hand: 0, sequence: k + 1, y_rot: 180.0f32, x_rot: 0.0f32 }, State.Play))
+        rig1.send(a1, packet(ServerboundClientTickEnd {}, State.Play))
+        rig1.tick()
+    }
+    rig1.console(String("clear Mapper"))
+    // Crafter 1 at (0,-60,0): pre-filled with 8 paper + saved map 0 in slot 4.
+    rig1.console(String("setblock 0 -60 0 minecraft:crafter\{Items:[\{Slot:0b,id:\"minecraft:paper\",count:1\},\{Slot:1b,id:\"minecraft:paper\",count:1\},\{Slot:2b,id:\"minecraft:paper\",count:1\},\{Slot:3b,id:\"minecraft:paper\",count:1\},\{Slot:4b,id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":0\}\},\{Slot:5b,id:\"minecraft:paper\",count:1\},\{Slot:6b,id:\"minecraft:paper\",count:1\},\{Slot:7b,id:\"minecraft:paper\",count:1\},\{Slot:8b,id:\"minecraft:paper\",count:1\}]\}"))
+    // Crafter 2 at (3,-60,0): 8 paper with slot 4 empty; locked hopper above holding saved map 1.
+    rig1.console(String("setblock 3 -60 0 minecraft:crafter\{Items:[\{Slot:0b,id:\"minecraft:paper\",count:1\},\{Slot:1b,id:\"minecraft:paper\",count:1\},\{Slot:2b,id:\"minecraft:paper\",count:1\},\{Slot:3b,id:\"minecraft:paper\",count:1\},\{Slot:5b,id:\"minecraft:paper\",count:1\},\{Slot:6b,id:\"minecraft:paper\",count:1\},\{Slot:7b,id:\"minecraft:paper\",count:1\},\{Slot:8b,id:\"minecraft:paper\",count:1\}]\}"))
+    rig1.console(String("setblock 4 -59 0 minecraft:redstone_block"))
+    rig1.console(String("setblock 3 -59 0 minecraft:hopper[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":1\}\}]\}"))
+    // Cartography table at (6,-60,0).
+    rig1.console(String("setblock 6 -60 0 minecraft:cartography_table"))
+    // Put a bundle holding saved map 3 in hotbar.0 and glass_pane in hotbar.1 (keep offhand empty
+    // until Cartography Table is open so `equipment_tick` does not preload map 2).
+    rig1.console(String("item replace entity Mapper hotbar.0 with minecraft:bundle[minecraft:bundle_contents=[\{id:\"minecraft:filled_map\",components:\{\"minecraft:map_id\":3\}\}]]"))
+    rig1.console(String("item replace entity Mapper hotbar.1 with minecraft:glass_pane 4"))
+    rig1.tick()
+    rig1.console(String("save-all flush"))
+    rig1.tick()
+    stopped(mut rig1)
+
+    // Reopen the saved world so `self.world.maps` has 0 loaded maps!
+    let net2 = Net.new()!
+    var server2 = open_server(v, net2, rsa, folder.copy(), false)
+    server2.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder)
+    let port2 = server2.listen("127.0.0.1", 0)!
+    var rig2 = Rig { net: net2, server: server2, port: port2, clients: [], now: 0, loud: false }
+    let a2 = rig2.join(String("Mapper"))
+    rig2.accept_pending(a2)
+    rig2.tick()
+
+    // 7b-i: Open Crafter 1 (8 paper + unloaded saved map 0) -> `crafter_refreshed` must lazy-load
+    // map 0 on open so slot 45 initially holds the extended map preview; then picking up slot 4
+    // clears slot 45 too (triggering >= 2 `container_set_slot` updates: slot 4 and slot 45).
+    use_block(mut rig2, a2, 0, -60, 0, 10)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    let cid1 = rig2.clients[a2].container
+    let sid1 = rig2.clients[a2].state_id
+    rig2.clients[a2].heard = List<String>()
+    rig2.clients[a2].listening = true
+    click_container(mut rig2, a2, cid1, sid1, 4i16, 0i8, 0)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    rig2.clients[a2].listening = false
+    assert(count_heard(rig2.clients[a2].heard, "container_set_slot") >= 2, "Fix 7b-i: opening Crafter 1 must compute extended map preview on open so removing slot 4 updates slot 45 too: {rig2.clients[a2].heard}")
+    // Put map 0 back in slot 4 and close.
+    let sid1b = rig2.clients[a2].state_id
+    click_container(mut rig2, a2, cid1, sid1b, 4i16, 0i8, 0)
+    close_container(mut rig2, a2, cid1)
+    rig2.tick()
+
+    // 7b-ii: Open Crafter 2 (map 1 still in locked hopper), then unlock hopper -> external hopper
+    // insertion triggers `broadcast_container` -> `crafter_refreshed`, lazy-loading map 1 and
+    // syncing BOTH slot 4 (map 1) and slot 45 (extended map result preview).
+    use_block(mut rig2, a2, 3, -60, 0, 11)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    rig2.clients[a2].heard = List<String>()
+    rig2.clients[a2].listening = true
+    rig2.console(String("setblock 4 -59 0 minecraft:air"))
+    for _ in 0..10 {
+        rig2.tick()
+    }
+    rig2.clients[a2].listening = false
+    assert(count_heard(rig2.clients[a2].heard, "container_set_slot") >= 2, "Fix 7b-ii: external hopper insertion of unloaded map 1 into open Crafter must sync both slot 4 and result preview slot 45: {rig2.clients[a2].heard}")
+    let cid2 = rig2.clients[a2].container
+    close_container(mut rig2, a2, cid2)
+    rig2.tick()
+
+    // 7b-iii: Open Cartography Table -> test (1) right-clicking a bundle holding unloaded map 3
+    // onto slot 0, and (2) SWAP-ing unloaded offhand map 2 into slot 0, locking each with
+    // glass_pane in slot 1 and shift-clicking the result out of slot 2!
+    rig2.console(String("tp Mapper 5.5 -60 2.5 180 0"))
+    rig2.accept_pending(a2)
+    rig2.console(String("item replace entity Mapper hotbar.0 with minecraft:bundle[minecraft:bundle_contents=[\{id:\"minecraft:filled_map\",components:\{\"minecraft:map_id\":3\}\}]]"))
+    rig2.console(String("item replace entity Mapper hotbar.1 with minecraft:glass_pane 4"))
+    rig2.tick()
+    use_block(mut rig2, a2, 6, -60, 0, 12)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    let cid3 = rig2.clients[a2].container
+    let sid3 = rig2.clients[a2].state_id
+    // Put glass_pane from hotbar.1 (slot 31 = 3 + 27 + 1) into Cartography slot 1.
+    click_container(mut rig2, a2, cid3, sid3, 31i16, 0i8, 1)
+    // Pick up bundle (holding unloaded map 3) from hotbar.0 (slot 30), right-click onto slot 0 to
+    // unload map 3 via `overrideStackedOnOther` -> `safe_insert`, then put bundle back in slot 30.
+    click_container(mut rig2, a2, cid3, sid3, 30i16, 0i8, 0)
+    click_container(mut rig2, a2, cid3, sid3, 0i16, 1i8, 0)
+    click_container(mut rig2, a2, cid3, sid3, 30i16, 0i8, 0)
+    // Shift-click result slot 2 to craft locked map (new map_id 4).
+    click_container(mut rig2, a2, cid3, sid3, 2i16, 0i8, 1)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    let inv_bundle = answer(mut rig2, String("data get entity Mapper Inventory"))
+    assert(inv_bundle.contains("\"minecraft:map_id\": 4"), "Fix 7b-iii: unloading map 3 from bundle into Cartography Table must lazy-load map 3 and produce locked map 4: {inv_bundle}")
+
+    // Now put unloaded map 2 into Mapper's offhand and immediately SWAP (input=2, button=40) it
+    // into Cartography slot 0 on the SAME tick before `equipment_tick` runs, then shift-click
+    // result slot 2 to craft locked map (new map_id 5).
+    let sid3b = rig2.clients[a2].state_id
+    rig2.console(String("item replace entity Mapper weapon.offhand with minecraft:filled_map[minecraft:map_id=2]"))
+    click_container(mut rig2, a2, cid3, sid3b, 0i16, 40i8, 2)
+    click_container(mut rig2, a2, cid3, sid3b, 2i16, 0i8, 1)
+    rig2.send(a2, packet(ServerboundClientTickEnd {}, State.Play))
+    rig2.tick()
+    let inv_offhand = answer(mut rig2, String("data get entity Mapper Inventory"))
+    assert(inv_offhand.contains("\"minecraft:map_id\": 5"), "Fix 7b-iii: SWAP-ing unloaded offhand map 2 into Cartography Table must lazy-load map 2 and produce locked map 5: {inv_offhand}")
+    close_container(mut rig2, a2, cid3)
+    rig2.tick()
+
+    stopped(mut rig2)
+    println("ok fix7_lazy_map_load_crafter_bundle_and_offhand")
+}
+
+// Fix 8 (`worldgen-spawning` #1): `Network.bolt_strikes` / `bolt_fire` refresh `Level.place` via
+// `refresh_entity_place_from` before `bolt_fire` and drain `take_carts_unpacked()` after
+// `bolt_fire` and `scrape_copper`.
+fn fix8_bolt_strikes_refresh_and_carts_unpacked(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1480-fix8"), String("Stormer"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Stormer"))
+    rig.console(String("tp Stormer 3.5 -56 5.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Part 8a (`bolt_fire` normal strike):
+    // Powered detector rail at (0,-60,0) with unlooted chest_minecart; comparator at (0,-60,1)
+    // facing north (reading (0,-60,0)); stone floor at (1,-61,1); lightning_bolt summoned at
+    // (1.5,-60.0,1.5) spawns fire at (1,-60,1) adjacent to comparator -> unpacks cart via `bolt_fire`.
+    // Keep cart >3 blocks away from bolt's hurt box? No, (0.5,-59.9,0.5) is inside 3-block box
+    // so `bolt_hits` will hurt/burn it on the SAME tick — and if `take_carts_unpacked` wasn't
+    // drained after `bolt_fire`, breaking/destroying it in `bolt_hits` would unpack a second time!
+    // Put cart at (0.5,-59.9,-1.5) -> detector_rail at (0,-60,-1), comparator at (0,-60,0) facing
+    // north, bolt at (1.5,-60.0,0.5) so fire at (1,-60,0) notifies comparator at (0,-60,0)!
+    rig.console(String("setblock 0 -60 -1 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 0 -60 0 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -59.9 -0.5 \{Invulnerable:1b,LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:777L,Tags:[\"bolt_cart_a\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:lightning_bolt 1.5 -60.0 0.5"))
+    rig.tick()
+    let loot_a = answer(mut rig, String("data get entity @e[tag=bolt_cart_a,limit=1] LootTable"))
+    assert(not loot_a.contains("abandoned_mineshaft"), "Fix 8a: bolt_fire must unpack cart and drain take_carts_unpacked: {loot_a}")
+    let items_a = answer(mut rig, String("data get entity @e[tag=bolt_cart_a,limit=1] Items"))
+    assert(items_a.contains("id:"), "Fix 8a: bolt_fire unpacked cart must hold items: {items_a}")
+
+    // Now test Part 8b (`scrape_copper` on `difficulty easy` so `bolt_fire` doesn't run).
+    rig.console(String("difficulty easy"))
+    rig.console(String("setblock 10 -60 -1 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 10 -60 0 minecraft:comparator[facing=north,powered=false]"))
+    rig.console(String("setblock 11 -60 0 minecraft:exposed_copper"))
+    rig.console(String("summon minecraft:chest_minecart 10.5 -59.9 -0.5 \{Invulnerable:1b,LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:888L,Tags:[\"bolt_cart_b\"]\}"))
+    rig.tick()
+    rig.console(String("summon minecraft:lightning_bolt 11.5 -59.0 0.5"))
+    rig.tick()
+    let scraped = answer(mut rig, String("execute if block 11 -60 0 minecraft:copper_block"))
+    assert(scraped.contains("Test passed"), "Fix 8b: lightning must scrape exposed_copper to copper_block: {scraped}")
+    let loot_b = answer(mut rig, String("data get entity @e[tag=bolt_cart_b,limit=1] LootTable"))
+    assert(not loot_b.contains("abandoned_mineshaft"), "Fix 8b: scrape_copper must unpack cart and drain take_carts_unpacked: {loot_b}")
+    let items_b = answer(mut rig, String("data get entity @e[tag=bolt_cart_b,limit=1] Items"))
+    assert(items_b.contains("id:"), "Fix 8b: scrape_copper unpacked cart must hold items: {items_b}")
+
+    stopped(mut rig)
+    println("ok fix8_bolt_strikes_refresh_and_carts_unpacked")
+}

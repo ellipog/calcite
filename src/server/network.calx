@@ -264,7 +264,7 @@ import world.natural.{spawn_creaking, MobMaker, SpawnPlace, cats_spawn_in, Spawn
 import world.random_sequences.{RandomSequences, SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
-import world.maps.{Carrier, MapData, MapLoan, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of}
+import world.maps.{Carrier, MapData, MapLoan, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
@@ -19868,9 +19868,12 @@ impl Network {
         var sounds = List<EntitySound>()
         es.list.mount_equip_sound(horse, taken, slot, old, stack, mut sounds)
         self.items = some(taken)
+        let posted = es.list.take_game_events_of(horse)
         self.put_entities(d, es)
         _ = self.play_until(d, sounds, 0, sounds.len())
         self.send_level_events_with(d, mut con)
+        // `LivingEntity.onEquipItem` posts `EQUIP`/`UNEQUIP` synchronously on the click tick (CAL-1480).
+        self.post_shown(d, posted)
     }
 
     // `START_RIDING_JUMP` from the player of `con` with the strength `data` (CAL-179): what they
@@ -20958,32 +20961,38 @@ impl Network {
         }
     }
 
-    // The maps a cartography table's or a crafting table's menu may read, read the first time
-    // (CAL-338): each filled map in its slots, the player's and on their cursor, and the index,
-    // as a result they take may need a new map ID.
+    // The maps a cartography table's, crafting table's, or crafter's menu may read, read the first
+    // time (CAL-338, CAL-1480): each filled map in its slots, the player's inventory and offhand,
+    // on their cursor, and nested inside bundles, plus the index for cartography/crafting results.
     fn ready_menu_maps(mut self, con: Connection) {
         let open = con.player.container else return
-        if open.opening.kind != CARTOGRAPHY_MENU and open.opening.kind != CRAFTING_MENU {
+        let kind = open.opening.kind
+        if kind != CARTOGRAPHY_MENU and kind != CRAFTING_MENU and kind != CRAFTER_MENU {
             return
         }
         var ids = List<i32>()
-        for s in open.held {
-            if let id = map_of(s.copy()) {
-                ids.push(id)
+        if kind == CRAFTER_MENU {
+            for s in items_of(self.levels[con.player.dim], open.opening) {
+                collect_map_ids(s.copy(), mut ids)
+            }
+        } else {
+            for s in open.held {
+                collect_map_ids(s.copy(), mut ids)
             }
         }
         for s in con.player.inventory.items {
-            if let id = map_of(s.copy()) {
-                ids.push(id)
-            }
+            collect_map_ids(s.copy(), mut ids)
         }
-        if let id = map_of(open.menu.carried.copy()) {
-            ids.push(id)
+        if con.player.inventory.equipment.len() > 1 {
+            collect_map_ids(con.player.inventory.equipment[1].copy(), mut ids)
         }
+        collect_map_ids(open.menu.carried.copy(), mut ids)
         for id in ids {
             self.ready_map(id)
         }
-        self.ready_map_index()
+        if kind != CRAFTER_MENU {
+            self.ready_map_index()
+        }
     }
 
     // The maps a menu's results made as they were taken, `lockMap` and `scaleMap` (CAL-338): each
@@ -21177,12 +21186,16 @@ impl Network {
     // result is `container_slots`'s, made as it's read; this is the looking and its warnings, as
     // often as vanilla's menu looks. Nothing for any other menu.
     fn crafter_refreshed(mut self, con: Connection) {
-        let kind = match con.player.container {
-            some(open) => open.opening.kind,
-            none => return,
-        }
-        if kind != CRAFTER_MENU {
+        let open = con.player.container else return
+        if open.opening.kind != CRAFTER_MENU {
             return
+        }
+        // Lazy-load any saved maps in the crafter grid so `MapExtendingRecipe.matches` sees them on
+        // open, click, and external hopper insertion (CAL-1480).
+        for s in items_of(self.levels[con.player.dim], open.opening) {
+            if let id = map_of(s.copy()) {
+                self.ready_map(id)
+            }
         }
         let r = self.world.recipes.copy() else return
         let items = self.items.copy() else return
@@ -44532,9 +44545,12 @@ impl Network {
         if b.species == SULFUR_CUBE {
             baby.set_slime_size(1, true)
         }
-        // A fox's, `FoxBreedGoal.breed` (CAL-201): trusting its parents' love causes, in turn.
+        // A fox's, `FoxBreedGoal.breed` (CAL-201, CAL-1480): trusting its parents' live love causes
+        // (`getLoveCause` -> `EntityReference.get`), skipping offline or removed players.
         for t in b.trusted {
-            baby.fox_trust(t)
+            if self.playing_slot_of(t) != none {
+                baby.fox_trust(t)
+            }
         }
         let start_age = baby.baby_start_age()
         baby.set_age(start_age)
@@ -51962,6 +51978,9 @@ impl Network {
                 all = self.take_entities(d)
             }
             self.levels[d].scrape_copper(x, y, z)
+            for (cart, slots) in self.levels[d].take_carts_unpacked() {
+                all.list.cart_unpacked(cart, slots)
+            }
             if let shared = self.levels[d].shared_env() {
                 let by = if due.fell { EventSource { id: due.id, uuid: some(due.uuid) } } else { all.list.event_source(due.id) }
                 match post(shared.value.facts, mut self.levels[d], String("minecraft:lightning_strike"), due.x, due.y, due.z, by, none) {
@@ -52077,6 +52096,7 @@ impl Network {
     // is air and fire can stay, each counted as set.
     fn bolt_fire(mut self, es: own LevelEntities, d: usize, due: BoltDue, more: i32) -> LevelEntities {
         var all = es
+        self.refresh_entity_place_from(d, mut all.list)
         let lent = all.list.lend_bolt(due.id) else {
             if due.fell and not due.visual_only {
                 let (x, y, z) = (mth_floor(due.x), mth_floor(due.y), mth_floor(due.z))
@@ -52086,6 +52106,9 @@ impl Network {
                         for (fx, fy, fz) in due.fire_offsets {
                             _ = self.levels[d].strike_fire(fx, fy, fz)
                         }
+                    }
+                    for (cart, slots) in self.levels[d].take_carts_unpacked() {
+                        all.list.cart_unpacked(cart, slots)
                     }
                 }
             }
@@ -52107,6 +52130,9 @@ impl Network {
             }
         }
         all.list.give_back_bolt(bolt)
+        for (cart, slots) in self.levels[d].take_carts_unpacked() {
+            all.list.cart_unpacked(cart, slots)
+        }
         return all
     }
 
@@ -64984,7 +65010,11 @@ impl Network {
         } else {
             now.insert(String("filtered_messages"), Tag.List(filtered))
         }
+        self.refresh_entity_place(d)
+        let lent_maps = self.maps_acquire(d)
         self.levels[d].set_sign_side(x, y, z, key, Tag.Compound(now))
+        self.maps_release(d, lent_maps)
+        self.make_drops_for(mut con)
         _ = self.levels[d].sign_editors.remove(k)
         self.levels[d].block_updated(x, y, z)
     }
