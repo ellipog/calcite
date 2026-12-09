@@ -1158,6 +1158,10 @@ enum Work {
 // `Ask.Proto`, `Ask.Chunk`, and `Ask.Peek` reloads during pregen/scrolling avoid forced disk flushes,
 // `cx_inflate`, NBT loading, and palette unpacking while still writing identical region files.
 const RECENT_FULL_MAX: usize = 512
+// Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk) for recently saved
+// zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and `Ask.Peek`
+// never decompress from disk even across large pregen spirals.
+const RECENT_PROTO_MAX: usize = 8192
 
 struct RecentFull {
     chunk: Shared<Chunk>
@@ -1190,6 +1194,7 @@ struct IoThread {
     min_section: i32 = 0
     sections: i32 = 0
     sky_light: bool = true
+    empty_chunk: Shared<Chunk>? = none
 }
 
 // What the IO thread keeps as it goes.
@@ -1205,8 +1210,11 @@ struct IoState {
     min_section: i32 = 0
     sections: i32 = 0
     sky_light: bool = true
+    empty_chunk: Shared<Chunk>? = none
     recent: Map<i64, RecentFull> = Map<i64, RecentFull>()
     recent_order: Deque<i64> = Deque<i64>()
+    recent_proto: Map<i64, Tag?> = Map<i64, Tag?>()
+    recent_proto_order: Deque<i64> = Deque<i64>()
     light_states: LightStates? = none
     writes: List<(ChunkPos, List<u8>?)> = List<(ChunkPos, List<u8>?)>()
     // The chunks among `writes`, so a read of one writes them first and a read of another doesn't
@@ -1255,7 +1263,7 @@ struct IoState {
 impl Task for IoThread {
     fn run(own self) {
         var asks = self.asks
-        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light }
+        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
             // What waited while the files were sealed goes first, in the order it was asked.
             var got: Ask? = none
@@ -1281,16 +1289,21 @@ impl Task for IoThread {
                 Ask.Seal(to) => {
                     s.recent.clear()
                     s.recent_order.clear()
+                    s.recent_proto.clear()
+                    s.recent_proto_order.clear()
                     s.seal(to)
                 },
                 Ask.Unseal => {},
                 Ask.Write(pos, bytes) => {
-                    _ = s.recent.remove(chunk_key(pos.x, pos.z))
+                    let key = chunk_key(pos.x, pos.z)
+                    _ = s.recent.remove(key)
+                    _ = s.recent_proto.remove(key)
                     s.write(pos, some(bytes))
                 },
                 Ask.Save(pos, whole, light) => {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         // One held decorated and no further is saved part-way, so a look at it
                         // waits for it to be written and reads it, as one parked (CAL-901).
@@ -1310,7 +1323,41 @@ impl Task for IoThread {
                                     s.recent_order.push_last(key)
                                     while s.recent.len() > RECENT_FULL_MAX {
                                         let old_k = s.recent_order.pop_first() else break
-                                        _ = s.recent.remove(old_k)
+                                        if let evicted = s.recent.remove(old_k) {
+                                            if s.empty_chunk != none {
+                                                var any_poi = false
+                                                let sc = evicted.chunk.value.section_count()
+                                                for si in 0..sc {
+                                                    if evicted.chunk.value.section_may_have_pois(si) {
+                                                        any_poi = true
+                                                        break
+                                                    }
+                                                }
+                                                if not any_poi {
+                                                    var any_p = evicted.has_pieces
+                                                    if not evicted.checked_pieces {
+                                                        for held in evicted.rest.structure_index().starts {
+                                                            if not held.pieces.is_empty() {
+                                                                any_p = true
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                    if not any_p {
+                                                        let st_tag = if evicted.starts_computed { evicted.starts } else { starts_of(evicted.rest.unpack().structures) }
+                                                        let p_existed = s.recent_proto.contains(old_k)
+                                                        s.recent_proto.insert(old_k, st_tag)
+                                                        if not p_existed {
+                                                            s.recent_proto_order.push_last(old_k)
+                                                            while s.recent_proto.len() > RECENT_PROTO_MAX {
+                                                                let pk = s.recent_proto_order.pop_first() else break
+                                                                _ = s.recent_proto.remove(pk)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 // Written once the journal has a batch after its game time (CAL-1040).
@@ -1346,6 +1393,7 @@ impl Task for IoThread {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
                         _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1356,6 +1404,7 @@ impl Task for IoThread {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
                         _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1366,6 +1415,7 @@ impl Task for IoThread {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
                         _ = s.recent.remove(key)
+                        _ = s.recent_proto.remove(key)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.asked_saves += 1
@@ -1399,6 +1449,8 @@ impl Task for IoThread {
                 Ask.Close => {
                     s.recent.clear()
                     s.recent_order.clear()
+                    s.recent_proto.clear()
+                    s.recent_proto_order.clear()
                     if s.encoding.is_empty() {
                         s.close()
                     } else {
@@ -1550,6 +1602,15 @@ impl Task for IoThread {
                             }
                             let listed: List<bool> = [true; usize.wrap(s.sections)]
                             let p = Proto { chunk: some(r.chunk), listed: some(listed), starts: r.starts, started: true }
+                            s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
+                            s.waker.wake()
+                            served = true
+                        }
+                    }
+                    if not served and s.recent_proto.contains(key) {
+                        if let ec = s.empty_chunk.copy() {
+                            let listed: List<bool> = [true; usize.wrap(s.sections)]
+                            let p = Proto { chunk: some(ec), listed: some(listed), starts: s.recent_proto[key].copy(), started: true }
                             s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
                             s.waker.wake()
                             served = true
@@ -1795,7 +1856,7 @@ impl IoState {
     // it logs isn't logged, as the read the chunk's asked for logs it.
     fn peek(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
-        if self.recent.contains(key) {
+        if self.recent.contains(key) or self.recent_proto.contains(key) {
             self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none))
             return
         }
@@ -5137,7 +5198,15 @@ impl ChunkJobs {
     fn start(mut self) {
         let storage = self.storage.take() else return
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
-        _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light }) }
+        var empty_chunk: Shared<Chunk>? = none
+        if cache_recent and self.context.sections > 0 {
+            var empty_secs = List<Section>()
+            for _ in 0..usize.wrap(self.context.sections) {
+                empty_secs.push(Section.new(self.context.table, self.context.format.plains))
+            }
+            empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
+        }
+        _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
         // The savers start with it, so what the generator saves has them too (D258).
         while self.savers < self.most {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
