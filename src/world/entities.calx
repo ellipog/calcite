@@ -309,6 +309,9 @@ pub struct Unseat {
     pub strider: bool = false
     // Whether what it rode is a happy ghast, which puts it off on its top (CAL-384).
     pub happy_ghast: bool = false
+    // Active effect IDs on a living vehicle at dismount time, so `ClientboundRemoveMobEffect`
+    // still sends when the mount is removed before `player_off` runs (CAL-1477).
+    pub effect_ids: List<i32> = List<i32>()
 }
 
 /// A chicken a baby zombie being finalized may ride (D709), as `getEntitiesOfClass` finds it:
@@ -2970,6 +2973,7 @@ impl Entities {
     pub fn add_cart(mut self, c: own Minecart) {
         var cart = c
         cart.experimental = self.carts_experimental
+        cart.tnt_explodes = self.tnt_explodes
         let id = cart.body.id
         let key = section_key(cart.body.x, cart.body.y, cart.body.z)
         self.put_new(id, key, Entity.Cart(cart))
@@ -5621,6 +5625,14 @@ impl Entities {
                     off.horse = m.equine()
                     off.strider = m.species == STRIDER
                     off.happy_ghast = m.species == HAPPY_GHAST
+                    for e in m.living.effects {
+                        off.effect_ids.push(e.id)
+                    }
+                }
+                if let Entity.Stand(s) = self.all[self.at[vehicle]] {
+                    for e in s.living.effects {
+                        off.effect_ids.push(e.id)
+                    }
                 }
                 off.boat = self.is_boat(vehicle)
                 if let Entity.Cart(c) = self.all[self.at[vehicle]] {
@@ -5672,10 +5684,11 @@ impl Entities {
         return none
     }
 
-    // The mob `vehicle` told of the player riding it, by their UUID, or that none does (CAL-179);
-    // and a living one whether a player rides it, for its effects' changes to be told them, what
-    // was kept from before no player rode it dropped (CAL-701).
-    fn set_player_rider(mut self, vehicle: i32, uuid: (i64, i64)?) {
+    // The mob `vehicle` told of its seat-0 player rider by UUID (for steering and `portal_delay`,
+    // CAL-179, CAL-1473), and separately whether ANY seat holds a player rider (`any_player`) so
+    // non-first player passengers still receive `ClientboundUpdateMobEffectPacket` /
+    // `ClientboundRemoveMobEffectPacket` (CAL-701, CAL-1477).
+    fn set_player_rider(mut self, vehicle: i32, uuid: (i64, i64)?, any_player: bool) {
         if not self.at.contains(vehicle) {
             return
         }
@@ -5686,13 +5699,13 @@ impl Entities {
                 var t = m
                 t.player_rider = uuid
                 t.living.portal_delay = if uuid != none { PLAYER_PORTAL_DELAY } else { PORTAL_DELAY }
-                t.living.ridden_by_player(uuid != none)
+                t.living.ridden_by_player(any_player)
                 Entity.Mob(t)
             },
             Entity.Stand(s) => {
                 var t = s
                 t.living.portal_delay = if uuid != none { PLAYER_PORTAL_DELAY } else { PORTAL_DELAY }
-                t.living.ridden_by_player(uuid != none)
+                t.living.ridden_by_player(any_player)
                 Entity.Stand(t)
             },
             other => other,
@@ -6235,9 +6248,17 @@ impl Entities {
 
     // The mob `vehicle` told of its first passenger where that is a player, by their UUID, or
     // that it isn't, as only the first passenger steers it and sets `getDimensionChangingDelay`
-    // (CAL-384, CAL-1473).
+    // (CAL-384, CAL-1473), while tracking separately whether any seat holds a player for mob
+    // effect sync (`LivingEntity.sendEffectToPassengers` / `onEffectsRemoved`, CAL-1477).
     fn refresh_player_rider(mut self, vehicle: i32) {
         var first: (i64, i64)? = none
+        var any_player = false
+        for (_, v, _) in self.riding_players {
+            if v == vehicle {
+                any_player = true
+                break
+            }
+        }
         if let vb = self.body_at(vehicle) {
             if not vb.passengers.is_empty() {
                 let p = vb.passengers[0]
@@ -6249,7 +6270,7 @@ impl Entities {
                 }
             }
         }
-        self.set_player_rider(vehicle, first)
+        self.set_player_rider(vehicle, first, any_player)
     }
 
     /// The player the mob `vehicle` threw off as it ran around, `ejectPassengers` (CAL-179), off
@@ -10458,6 +10479,7 @@ impl Entities {
     // has it (CAL-1306).
     fn cart_on<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
+        c.tnt_explodes = self.tnt_explodes
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
         let ticked = c.tick_on(f, m, t, lf.damage, blocks, intent, self.entity_drops, mut sounds)
         self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
@@ -10622,29 +10644,42 @@ impl Entities {
         let end_acted_after = back.acted_after.copy()
         back.acted.clear()
         back.acted_after.clear()
-        self.keep_blasts(id, mut back, sounds.len())
+        let end_blasts = back.blasts.copy()
+        back.blasts.clear()
+        let end_key = section_key(back.body.x, back.body.y, back.body.z)
         let gone = back.body.removed
         let end_moved_away = back.body.moved_away
-        self.give_back_cart(back)
-        if gone and not self.keeps_blast(id) {
+        // Put the cart back without calling `give_back_cart` -> `self.remove(id)` prematurely,
+        // so `keep_acted(pre)`, `dismount_removed_vehicle`, and `not keeps_blast(id)` run in
+        // Vanilla order before `ClientboundRemoveEntities` (CAL-1477).
+        if self.at.contains(id) {
+            self.all[self.at[id]] = some(Entity.Cart(back))
+        }
+        if gone and end_blasts.is_empty() and not self.keeps_blast(id) {
             let (ra, rsnd) = end_removed_at ?? (end_acted.len(), sounds.len())
             let (pre, pre_after) = slice_acted(end_acted, end_acted_after, 0, ra)
             let (post, post_after) = slice_acted(end_acted, end_acted_after, ra, end_acted.len())
-            self.keep_acted(id, bb2, pre, pre_after)
+            self.keep_acted_as(id, bb2, true, pre, pre_after)
             if not end_moved_away {
                 self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
             }
             self.heard = rsnd
             self.remove(id)
-            self.keep_acted(id, bb2, post, post_after)
+            self.keep_acted_as(id, bb2, true, post, post_after)
             self.heard = sounds.len()
             return
         }
-        self.keep_acted(id, bb2, end_acted, end_acted_after)
+        self.keep_acted_as(id, bb2, true, end_acted, end_acted_after)
+        for b in end_blasts {
+            self.shown.push(Shown.Blew(b.copy()))
+            self.shown_by.push(id)
+            self.shown_after.push(sounds.len())
+        }
         self.heard = sounds.len()
         if gone {
             return
         }
+        self.move_section(id, end_key)
         self.hopper_cart_takes(id, f, blocks, codecs)
     }
 
@@ -14706,6 +14741,7 @@ impl Entities {
         let bred = self.keep_shown(id, mut a) or bred_before
         let key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
         let removed = a.living.body.removed
+        let moved_away = a.living.body.moved_away
         // A hoglin turned into a zoglin in its tick is taken away as its level makes the zoglin,
         // having pushed what's around it, as `LivingEntity.aiStep` goes on (CAL-200).
         let converting = match a.converted_living {
@@ -14765,6 +14801,18 @@ impl Entities {
             if converting {
                 self.push_entities(id, lf, f, m, blocks, items, players, mut sounds)
             } else {
+                // Dismount self from any vehicle (`stopRiding`) and eject all passengers
+                // (`getPassengers().forEach(Entity::stopRiding)`) before `remove` queues
+                // `ClientboundRemoveEntities` (`Entity.setRemoved`, CAL-1477).
+                let heard_now = sounds.len()
+                self.heard = heard_now
+                if not moved_away {
+                    if let v = self.vehicle_of(id) {
+                        self.got_off(id, v)
+                        self.leave(id, false)
+                    }
+                    self.dismount_removed_vehicle(id, heard_now, f, m, blocks)
+                }
                 self.remove(id)
             }
         } else if bred {
@@ -17500,6 +17548,7 @@ impl Entities {
             },
             Entity.Cart(c) => {
                 var it = c
+                it.tnt_explodes = self.tnt_explodes
                 it.piston_effects(f, t, lf.damage, blocks, self.entity_drops, from, mut sounds)
                 let bb = it.body.bounding_box()
                 if it.body.removed {
