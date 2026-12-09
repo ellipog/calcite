@@ -282,14 +282,6 @@ struct Mask {
 }
 
 impl Mask {
-    fn carve(mut self, x: i32, y: i32, z: i32) {
-        let col = usize.wrap(z + (x << 4))
-        let ry = usize.wrap(y - self.min_y)
-        let wi = col * self.words_per_col + (ry >> 6)
-        self.bits[wi] = self.bits[wi] | (1u64 << u64(ry & 63))
-        self.any = true
-    }
-
     fn has(self, col: usize, ry: i32) -> bool {
         let r = usize.wrap(ry)
         return (self.bits[col * self.words_per_col + (r >> 6)] & (1u64 << u64(r & 63))) != 0u64
@@ -1029,29 +1021,107 @@ fn carve_ellipsoid(c: mut Carving, x: f64, y: f64, z: f64, horizontal_radius: f6
     let max_y = (floor(y + vertical_radius) + 1).min(c.mask.max_y)
     let min_zi = (floor(z - horizontal_radius) - min_z - 1).max(0)
     let max_zi = (floor(z + horizontal_radius) - min_z).min(15)
-    var xi = min_xi
-    while xi <= max_xi {
-        let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
-        var zi = min_zi
-        while zi <= max_zi {
-            let zd = (f64(min_z + zi) + 0.5 - z) / horizontal_radius
-            if not (xd * xd + zd * zd >= 1.0) {
-                var wy = max_y
-                while wy > min_y {
-                    let yd = (f64(wy) - 0.5 - y) / vertical_radius
-                    let skipped = match skip {
-                        Skip.Cave(floor_level) => yd <= floor_level or xd * xd + yd * yd + zd * zd >= 1.0,
-                        Skip.Canyon => (xd * xd + zd * zd) * f64(widths[usize.wrap(wy - c.gen.min_y - 1)]) + yd * yd / 6.0 >= 1.0,
+    if min_xi > max_xi or min_zi > max_zi or max_y <= min_y {
+        return
+    }
+    let m_min_y = c.mask.min_y
+    let wpc = c.mask.words_per_col
+    unsafe {
+        let bp = c.mask.bits.as_mut_ptr()
+        match skip {
+            Skip.Cave(floor_level) => {
+                // Analytical Y-span per (xi, zi) column with exact float boundary trim + 64-bit word OR.
+                let fl_y = floor(y + 0.5 + floor_level * vertical_radius)
+                var xi = min_xi
+                while xi <= max_xi {
+                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
+                    let xd2 = xd * xd
+                    if xd2 < 1.0 {
+                        var zi = min_zi
+                        while zi <= max_zi {
+                            let zd = (f64(min_z + zi) + 0.5 - z) / horizontal_radius
+                            let xz2 = xd2 + zd * zd
+                            if xz2 < 1.0 {
+                                let y_rem = vertical_radius * (1.0 - xz2).sqrt()
+                                var wy_lo = (floor(y + 0.5 - y_rem) - 1).max(fl_y).max(min_y + 1)
+                                var wy_hi = (floor(y + 0.5 + y_rem) + 1).min(max_y)
+                                while wy_lo <= wy_hi {
+                                    let yd = (f64(wy_lo) - 0.5 - y) / vertical_radius
+                                    if yd <= floor_level or xz2 + yd * yd >= 1.0 {
+                                        wy_lo += 1
+                                    } else {
+                                        break
+                                    }
+                                }
+                                while wy_hi >= wy_lo {
+                                    let yd = (f64(wy_hi) - 0.5 - y) / vertical_radius
+                                    if yd <= floor_level or xz2 + yd * yd >= 1.0 {
+                                        wy_hi -= 1
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if wy_lo <= wy_hi {
+                                    let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                                    var r0 = usize.wrap(wy_lo - m_min_y)
+                                    let r1 = usize.wrap(wy_hi - m_min_y)
+                                    while r0 <= r1 {
+                                        let wi = r0 >> 6
+                                        let bit_lo = r0 & 63usize
+                                        let word_end = ((wi + 1) << 6) - 1
+                                        let r_end = if r1 < word_end { r1 } else { word_end }
+                                        let len = r_end - r0 + 1
+                                        let mask_bits = if len >= 64usize {
+                                            0xFFFFFFFFFFFFFFFFu64
+                                        } else {
+                                            ((1u64 << u64(len)) - 1u64) << u64(bit_lo)
+                                        }
+                                        let wp = bp.add(col_base + wi)
+                                        wp.write(wp.read() | mask_bits)
+                                        r0 = r_end + 1
+                                    }
+                                    c.mask.any = true
+                                }
+                            }
+                            zi += 1
+                        }
                     }
-                    if not skipped {
-                        c.mask.carve(xi, wy, zi)
-                    }
-                    wy -= 1
+                    xi += 1
                 }
-            }
-            zi += 1
+            },
+            Skip.Canyon => {
+                let wptr = widths.as_ptr()
+                let g_min_y = c.gen.min_y + 1
+                var xi = min_xi
+                while xi <= max_xi {
+                    let xd = (f64(min_x + xi) + 0.5 - x) / horizontal_radius
+                    let xd2 = xd * xd
+                    if xd2 < 1.0 {
+                        var zi = min_zi
+                        while zi <= max_zi {
+                            let zd = (f64(min_z + zi) + 0.5 - z) / horizontal_radius
+                            let xz2 = xd2 + zd * zd
+                            if xz2 < 1.0 {
+                                let col_base = usize.wrap(zi + (xi << 4)) * wpc
+                                var wy = max_y
+                                while wy > min_y {
+                                    let yd = (f64(wy) - 0.5 - y) / vertical_radius
+                                    if xz2 * f64(wptr.add(usize.wrap(wy - g_min_y)).read()) + yd * yd / 6.0 < 1.0 {
+                                        let ry = usize.wrap(wy - m_min_y)
+                                        let wp = bp.add(col_base + (ry >> 6))
+                                        wp.write(wp.read() | (1u64 << u64(ry & 63usize)))
+                                        c.mask.any = true
+                                    }
+                                    wy -= 1
+                                }
+                            }
+                            zi += 1
+                        }
+                    }
+                    xi += 1
+                }
+            },
         }
-        xi += 1
     }
 }
 
