@@ -13,7 +13,7 @@ import worldgen.facts.{DOWN, EAST, FULL, Facts, NORTH, RIGID, SOUTH, UP, WATER_F
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{find_any_shape}
 import worldgen.region.{Region}
-import worldgen.signals.{best_neighbour_signal, has_neighbour_signal, redstone_conductor_at, repeater_locked, wire_connections, wire_cross, wire_holds, wire_side}
+import worldgen.signals.{best_neighbour_signal, has_neighbour_signal, is_source, redstone_conductor_at, repeater_locked, wire_connections, wire_cross, wire_holds, wire_side}
 import worldgen.survive.{Env, attaches_at, can_survive, direction_property, facing_of, sturdy_face, sturdy_there}
 
 /// `BlockState.updateShape` of `state` at the block, toward `d`, where `neighbour` is.
@@ -2154,7 +2154,14 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u
             }
             return
         }
-        if f.class_name(block) == "PoweredRailBlock" {
+        let cls = f.class_name(block)
+        if cls == "RailBlock" {
+            if is_source(f, f.default_state(source), true) and try live_rail_potential_connections(f, r, x, y, z) == 3 {
+                try live_rail_update_dir(e, mut r, mut rand, mut u, state, x, y, z, false)
+            }
+            return
+        }
+        if cls == "PoweredRailBlock" {
             try live_powered_rail_update(e, mut r, mut rand, mut u, state, x, y, z)
         }
         return
@@ -2164,6 +2171,311 @@ fn live_neighbour_changed<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u
 fn live_rail_is_slope(f: Facts, state: u32) -> bool {
     let shape = f.get_name(state, "shape") ?? String()
     return shape == "ascending_east" or shape == "ascending_west" or shape == "ascending_north" or shape == "ascending_south"
+}
+
+const LIVE_RAIL_NORTH_SOUTH: i32 = 0
+const LIVE_RAIL_EAST_WEST: i32 = 1
+const LIVE_RAIL_ASCENDING_EAST: i32 = 2
+const LIVE_RAIL_ASCENDING_WEST: i32 = 3
+const LIVE_RAIL_ASCENDING_NORTH: i32 = 4
+const LIVE_RAIL_ASCENDING_SOUTH: i32 = 5
+const LIVE_RAIL_SOUTH_EAST: i32 = 6
+const LIVE_RAIL_SOUTH_WEST: i32 = 7
+const LIVE_RAIL_NORTH_WEST: i32 = 8
+const LIVE_RAIL_NORTH_EAST: i32 = 9
+const LIVE_RAIL_NO_SHAPE: i32 = -1
+
+struct LiveRail {
+    x: i32
+    y: i32
+    z: i32
+    state: u32
+    straight: bool
+    connections: List<(i32, i32, i32)>
+}
+
+fn live_rail_shape_name(s: i32) -> String {
+    let names: List<str> = ["north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south", "south_east", "south_west", "north_west", "north_east"]
+    return String(names[usize.wrap(s)])
+}
+
+fn live_rail_shape_of(f: Facts, state: u32) -> i32 {
+    let name = f.get_name(state, "shape") ?? String("north_south")
+    for s in 0..10 {
+        if name == live_rail_shape_name(s) {
+            return s
+        }
+    }
+    return LIVE_RAIL_NORTH_SOUTH
+}
+
+fn live_rail_is_rail(f: Facts, state: u32) -> bool {
+    return f.neighbour_class(f.block(state)) == "BaseRailBlock" and f.in_set(state, f.tag("minecraft:rails"))
+}
+
+fn live_rail_of(f: Facts, x: i32, y: i32, z: i32, state: u32) -> LiveRail {
+    var rail = LiveRail { x: x, y: y, z: z, state: state, straight: f.class_name(f.block(state)) != "RailBlock", connections: List<(i32, i32, i32)>() }
+    live_rail_update_connections(mut rail, live_rail_shape_of(f, state))
+    return rail
+}
+
+fn live_rail_update_connections(rail: mut LiveRail, s: i32) {
+    rail.connections.clear()
+    let (x, y, z) = (rail.x, rail.y, rail.z)
+    if s == LIVE_RAIL_NORTH_SOUTH {
+        rail.connections.push((x, y, z - 1))
+        rail.connections.push((x, y, z + 1))
+    } else if s == LIVE_RAIL_EAST_WEST {
+        rail.connections.push((x - 1, y, z))
+        rail.connections.push((x + 1, y, z))
+    } else if s == LIVE_RAIL_ASCENDING_EAST {
+        rail.connections.push((x - 1, y, z))
+        rail.connections.push((x + 1, y + 1, z))
+    } else if s == LIVE_RAIL_ASCENDING_WEST {
+        rail.connections.push((x - 1, y + 1, z))
+        rail.connections.push((x + 1, y, z))
+    } else if s == LIVE_RAIL_ASCENDING_NORTH {
+        rail.connections.push((x, y + 1, z - 1))
+        rail.connections.push((x, y, z + 1))
+    } else if s == LIVE_RAIL_ASCENDING_SOUTH {
+        rail.connections.push((x, y, z - 1))
+        rail.connections.push((x, y + 1, z + 1))
+    } else if s == LIVE_RAIL_SOUTH_EAST {
+        rail.connections.push((x + 1, y, z))
+        rail.connections.push((x, y, z + 1))
+    } else if s == LIVE_RAIL_SOUTH_WEST {
+        rail.connections.push((x - 1, y, z))
+        rail.connections.push((x, y, z + 1))
+    } else if s == LIVE_RAIL_NORTH_WEST {
+        rail.connections.push((x - 1, y, z))
+        rail.connections.push((x, y, z - 1))
+    } else if s == LIVE_RAIL_NORTH_EAST {
+        rail.connections.push((x + 1, y, z))
+        rail.connections.push((x, y, z - 1))
+    }
+}
+
+fn live_rail_get(f: Facts, r: Region, x: i32, y: i32, z: i32) -> LiveRail? ! Thrown {
+    for dy in [0, 1, -1] {
+        let s = try r.state(f, x, y + dy, z)
+        if live_rail_is_rail(f, s) {
+            return some(live_rail_of(f, x, y + dy, z, s))
+        }
+    }
+    return none
+}
+
+fn live_rail_has(f: Facts, r: Region, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    return live_rail_is_rail(f, try r.state(f, x, y, z)) or live_rail_is_rail(f, try r.state(f, x, y + 1, z)) or live_rail_is_rail(f, try r.state(f, x, y - 1, z))
+}
+
+fn live_rail_has_connection(rail: LiveRail, x: i32, z: i32) -> bool {
+    for (cx, _, cz) in rail.connections {
+        if cx == x and cz == z {
+            return true
+        }
+    }
+    return false
+}
+
+fn live_rail_remove_soft_connections(f: Facts, r: Region, rail: mut LiveRail) ! Thrown {
+    var i: usize = 0
+    while i < rail.connections.len() {
+        let (cx, cy, cz) = rail.connections[i]
+        var kept = false
+        if let other = try live_rail_get(f, r, cx, cy, cz) {
+            if live_rail_has_connection(other, rail.x, rail.z) {
+                rail.connections[i] = (other.x, other.y, other.z)
+                kept = true
+            }
+        }
+        if kept {
+            i += 1
+        } else {
+            _ = rail.connections.remove(i)
+        }
+    }
+}
+
+fn live_rail_can_connect_to(rail: LiveRail, other: LiveRail) -> bool {
+    return live_rail_has_connection(rail, other.x, other.z) or rail.connections.len() != 2
+}
+
+fn live_rail_rising(f: Facts, r: Region, x: i32, y: i32, z: i32, shape: i32) -> i32 ! Thrown {
+    var s = shape
+    if s == LIVE_RAIL_NORTH_SOUTH {
+        if live_rail_is_rail(f, try r.state(f, x, y + 1, z - 1)) {
+            s = LIVE_RAIL_ASCENDING_NORTH
+        }
+        if live_rail_is_rail(f, try r.state(f, x, y + 1, z + 1)) {
+            s = LIVE_RAIL_ASCENDING_SOUTH
+        }
+    }
+    if s == LIVE_RAIL_EAST_WEST {
+        if live_rail_is_rail(f, try r.state(f, x + 1, y + 1, z)) {
+            s = LIVE_RAIL_ASCENDING_EAST
+        }
+        if live_rail_is_rail(f, try r.state(f, x - 1, y + 1, z)) {
+            s = LIVE_RAIL_ASCENDING_WEST
+        }
+    }
+    return s
+}
+
+fn live_rail_has_neighbour(f: Facts, r: Region, rail: LiveRail, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let found = try live_rail_get(f, r, x, y, z) else return false
+    var other = found
+    try live_rail_remove_soft_connections(f, r, mut other)
+    return live_rail_can_connect_to(other, rail)
+}
+
+fn live_rail_potential_connections(f: Facts, r: Region, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    var count = 0
+    if try live_rail_has(f, r, x, y, z - 1) {
+        count += 1
+    }
+    if try live_rail_has(f, r, x + 1, y, z) {
+        count += 1
+    }
+    if try live_rail_has(f, r, x, y, z + 1) {
+        count += 1
+    }
+    if try live_rail_has(f, r, x - 1, y, z) {
+        count += 1
+    }
+    return count
+}
+
+fn live_rail_connect_to<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, rail: mut LiveRail, other: LiveRail) ! Thrown {
+    let Env { facts: f, .. } = e
+    rail.connections.push((other.x, other.y, other.z))
+    let n = live_rail_has_connection(rail, rail.x, rail.z - 1)
+    let s = live_rail_has_connection(rail, rail.x, rail.z + 1)
+    let w = live_rail_has_connection(rail, rail.x - 1, rail.z)
+    let ea = live_rail_has_connection(rail, rail.x + 1, rail.z)
+    var shape = LIVE_RAIL_NO_SHAPE
+    if n or s {
+        shape = LIVE_RAIL_NORTH_SOUTH
+    }
+    if w or ea {
+        shape = LIVE_RAIL_EAST_WEST
+    }
+    if not rail.straight {
+        if s and ea and not n and not w {
+            shape = LIVE_RAIL_SOUTH_EAST
+        }
+        if s and w and not n and not ea {
+            shape = LIVE_RAIL_SOUTH_WEST
+        }
+        if n and w and not s and not ea {
+            shape = LIVE_RAIL_NORTH_WEST
+        }
+        if n and ea and not s and not w {
+            shape = LIVE_RAIL_NORTH_EAST
+        }
+    }
+    shape = try live_rail_rising(f, r, rail.x, rail.y, rail.z, shape)
+    if shape == LIVE_RAIL_NO_SHAPE {
+        shape = LIVE_RAIL_NORTH_SOUTH
+    }
+    rail.state = try f.with_name(rail.state, "shape", live_rail_shape_name(shape))
+    _ = try live_set_silent(e, mut r, mut rand, mut u, rail.x, rail.y, rail.z, rail.state, 3, 512)
+}
+
+fn live_rail_update_dir<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32, always: bool) ! Thrown {
+    let Env { facts: f, .. } = e
+    var rail = live_rail_of(f, x, y, z, state)
+    let powered = try has_neighbour_signal(f, r, x, y, z, true)
+    let current = live_rail_shape_of(f, state)
+    let n = try live_rail_has_neighbour(f, r, rail, x, y, z - 1)
+    let s = try live_rail_has_neighbour(f, r, rail, x, y, z + 1)
+    let w = try live_rail_has_neighbour(f, r, rail, x - 1, y, z)
+    let ea = try live_rail_has_neighbour(f, r, rail, x + 1, y, z)
+    var shape = LIVE_RAIL_NO_SHAPE
+    let ns = n or s
+    let ew = w or ea
+    if ns and not ew {
+        shape = LIVE_RAIL_NORTH_SOUTH
+    }
+    if ew and not ns {
+        shape = LIVE_RAIL_EAST_WEST
+    }
+    let se = s and ea
+    let sw = s and w
+    let ne = n and ea
+    let nw = n and w
+    if not rail.straight {
+        if se and not n and not w {
+            shape = LIVE_RAIL_SOUTH_EAST
+        }
+        if sw and not n and not ea {
+            shape = LIVE_RAIL_SOUTH_WEST
+        }
+        if nw and not s and not ea {
+            shape = LIVE_RAIL_NORTH_WEST
+        }
+        if ne and not s and not w {
+            shape = LIVE_RAIL_NORTH_EAST
+        }
+    }
+    if shape == LIVE_RAIL_NO_SHAPE {
+        if ns and ew {
+            shape = current
+        } else if ns {
+            shape = LIVE_RAIL_NORTH_SOUTH
+        } else if ew {
+            shape = LIVE_RAIL_EAST_WEST
+        }
+        if not rail.straight {
+            if powered {
+                if se {
+                    shape = LIVE_RAIL_SOUTH_EAST
+                }
+                if sw {
+                    shape = LIVE_RAIL_SOUTH_WEST
+                }
+                if ne {
+                    shape = LIVE_RAIL_NORTH_EAST
+                }
+                if nw {
+                    shape = LIVE_RAIL_NORTH_WEST
+                }
+            } else {
+                if nw {
+                    shape = LIVE_RAIL_NORTH_WEST
+                }
+                if ne {
+                    shape = LIVE_RAIL_NORTH_EAST
+                }
+                if sw {
+                    shape = LIVE_RAIL_SOUTH_WEST
+                }
+                if se {
+                    shape = LIVE_RAIL_SOUTH_EAST
+                }
+            }
+        }
+    }
+    shape = try live_rail_rising(f, r, x, y, z, shape)
+    if shape == LIVE_RAIL_NO_SHAPE {
+        shape = current
+    }
+    live_rail_update_connections(mut rail, shape)
+    rail.state = try f.with_name(rail.state, "shape", live_rail_shape_name(shape))
+    if always or try r.state(f, x, y, z) != rail.state {
+        _ = try live_set_silent(e, mut r, mut rand, mut u, x, y, z, rail.state, 3, 512)
+        var i: usize = 0
+        while i < rail.connections.len() {
+            let (cx, cy, cz) = rail.connections[i]
+            i += 1
+            let found = try live_rail_get(f, r, cx, cy, cz) else continue
+            var other = found
+            try live_rail_remove_soft_connections(f, r, mut other)
+            if live_rail_can_connect_to(other, rail) {
+                try live_rail_connect_to(e, mut r, mut rand, mut u, mut other, rail)
+            }
+        }
+    }
 }
 
 fn live_powered_rail_update<T: RandomSource>(e: Env, r: mut Region, rand: mut T, u: mut LiveUpdater, state: u32, x: i32, y: i32, z: i32) ! Thrown {

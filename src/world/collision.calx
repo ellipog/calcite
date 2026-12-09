@@ -15,10 +15,10 @@
 /// wherever it's offset to, and one in another column nowhere.
 module world.collision
 
-import world.block_flags.{BLOCK_ENTITY, COLLISION_TOP_FULL, FLUID, LARGE_COLLISION, state_flags}
+import world.block_flags.{BLOCK_ENTITY, COLLISION_TOP_FULL, FLUID, LARGE_COLLISION, OFFSET, state_flags}
 import world.collision_shapes.{BOX_FLOOR, BOX_UNIT, shape_boxes, shape_starts, state_shapes}
 import world.entity_data.{CROUCHING, DYING, FALL_FLYING, SLEEPING, SPIN_ATTACK, SWIMMING}
-import worldgen.facts.{Facts}
+import worldgen.facts.{Facts, UP}
 
 /// The blocks collisions are checked against: the state at each, or `none` where its chunk isn't
 /// loaded full; and whether the shulker box at x, y, z has its lid other than closed,
@@ -120,6 +120,43 @@ pub interface CollisionBlocks {
     fn collision_border(self) -> (f64, f64, f64, f64)? {
         return none
     }
+}
+
+/// Entity collision context for `no_collision_for` and `entity_can_stand_on`, matching vanilla's
+/// `EntityCollisionContext`: feet height `y` (`getY`), `fall` distance (`fallDistance`),
+/// `descending` (`isDescending`), `walks_on_snow` (`PowderSnowBlock.canEntityWalkOnPowderSnow`),
+/// and `falling_block` (`instanceof FallingBlockEntity`) (CAL-1486).
+pub struct EntityCollision {
+    pub y: f64
+    pub fall: f64 = 0.0
+    pub descending: bool = false
+    pub walks_on_snow: bool = false
+    pub falling_block: bool = false
+}
+
+/// `BlockStateBase.entityCanStandOn` of `state` at `(x, y, z)` for an entity with `ctx`:
+/// `Block.isFaceFull(state.getCollisionShape(level, pos, CollisionContext.of(entity)), Direction.UP)`,
+/// evaluating live open `ShulkerBoxBlock` lids, live `moving_piston` shapes, `scaffolding` above
+/// feet, and `powder_snow` for snow-walking entities above it when `fall <= 2.5` (CAL-1485, CAL-1486).
+pub fn entity_can_stand_on<B: CollisionBlocks>(f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32, ctx: EntityCollision) -> bool {
+    let block = f.block(state)
+    if f.lidded(state) and blocks.shulker_progress(x, y, z) > 0.0f32 {
+        return f.open_shulker_collision_face_full(state, UP)
+    }
+    if block == f.ids.moving_piston {
+        let pieces = blocks.moving_shape(x, y, z, -1) else return false
+        return f.pieces_face_full(pieces, UP)
+    }
+    if block == f.ids.scaffolding {
+        return ctx.y > f64(y) + 1.0 - f64(1.0e-5f32) and not ctx.descending
+    }
+    if block == f.ids.powder_snow {
+        if ctx.fall > 2.5 {
+            return false
+        }
+        return ctx.falling_block or (ctx.walks_on_snow and ctx.y > f64(y) + 1.0 - f64(1.0e-5f32) and not ctx.descending)
+    }
+    return f.flags(state) & COLLISION_TOP_FULL != 0u32
 }
 
 /// `isFaceSturdy` of `state`, the block at x, y, z, toward `d`, for `support`, as `blocks` has
@@ -404,18 +441,27 @@ impl CollisionStates {
     /// `noCollision`'s entities are still met, what `CAN_BE_COLLIDED_WITH`, which callers test
     /// apart, as the spawn search's `fits` does (CAL-1135).
     pub fn no_collision<B: CollisionBlocks>(self, blocks: B, b: Aabb) -> bool {
-        return self.no_collision_but(blocks, b, List<bool>())
+        return self.no_collision_but(blocks, b, List<bool>(), none, none)
     }
 
-    /// Whether `b` meets no block of `blocks`, as `noCollision` with no entity and fluids not
-    /// colliding, as natural spawning checks a mob's room (D317): as `no_collision`, but a
-    /// liquid, a state `liquid` marks, has no shape, as `LiquidBlock` has none for no entity.
-    pub fn no_collision_without_fluids<B: CollisionBlocks>(self, blocks: B, b: Aabb, liquid: List<bool>) -> bool {
-        return self.no_collision_but(blocks, b, liquid)
+    /// Whether `b` meets no block of `blocks`, as `noCollision` with no entity (`CollisionContext.empty()`)
+    /// and fluids not colliding, applying `BlockStateBase.getOffset` for XZ-offset collision blocks
+    /// (`bamboo`, `pointed_dripstone`, `sulfur_spike`) (D317, CAL-1486).
+    pub fn no_collision_without_fluids<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, liquid: List<bool>) -> bool {
+        return self.no_collision_but(blocks, b, liquid, some(f.copy()), none)
     }
 
-    // `no_collision`, with the states `liquid` marks, if it has any, taken to have no shape.
-    fn no_collision_but<B: CollisionBlocks>(self, blocks: B, b: Aabb, liquid: List<bool>) -> bool {
+    /// Whether `b` meets no block of `blocks` for an entity with `ctx` (`CollisionContext.of(entity)`),
+    /// fluids not colliding, applying `BlockStateBase.getOffset` and entity-context shapes for
+    /// `scaffolding` and `powder_snow` (CAL-1486).
+    pub fn no_collision_for<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, liquid: List<bool>, ctx: EntityCollision) -> bool {
+        return self.no_collision_but(blocks, b, liquid, some(f.copy()), some(ctx))
+    }
+
+    // `no_collision`, with the states `liquid` marks, if it has any, taken to have no shape; when
+    // `facts` is given, applies `BlockStateBase.getOffset` for XZ-offset blocks, and when `ctx` is
+    // given, evaluates `ScaffoldingBlock` and `PowderSnowBlock` with `EntityCollisionContext`.
+    fn no_collision_but<B: CollisionBlocks>(self, blocks: B, b: Aabb, liquid: List<bool>, facts: Facts?, ctx: EntityCollision?) -> bool {
         let moving = blocks.has_moving()
         let x0 = i32.saturate((b.min_x - 1.0e-7).floor()) - 1
         let x1 = i32.saturate((b.max_x + 1.0e-7).floor()) + 1
@@ -458,7 +504,11 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    if edges == 2 or (edges == 1 and self.flags[usize(state)] & LARGE_COLLISION == 0) {
+                    let is_lid = match facts {
+                        some(f) => f.lidded(state),
+                        none => false,
+                    }
+                    if edges == 2 or (edges == 1 and self.flags[usize(state)] & LARGE_COLLISION == 0 and not is_lid) {
                         continue
                     }
                     // An open shulker box's shape is its lid's, met where it overlaps the box by
@@ -469,6 +519,51 @@ impl CollisionStates {
                                 return false
                             }
                             continue
+                        }
+                    }
+                    if let f = facts {
+                        if let c = ctx {
+                            let block = f.block(state)
+                            if block == f.ids.scaffolding {
+                                let fy = f64(y)
+                                if c.y > fy + 1.0 - f64(1.0e-5f32) and not c.descending {
+                                    if self.meets_block(state, x, y, z, b) {
+                                        return false
+                                    }
+                                } else if (f.get_int(state, "distance") ?? 0) != 0 and f.get_bool(state, "bottom") and c.y > fy - f64(1.0e-5f32) {
+                                    let slab = Aabb { min_x: f64(x), min_y: fy, min_z: f64(z), max_x: f64(x) + 1.0, max_y: fy + 0.125, max_z: f64(z) + 1.0 }
+                                    if overlaps(slab, b) {
+                                        return false
+                                    }
+                                }
+                                continue
+                            }
+                            if block == f.ids.powder_snow {
+                                let fy = f64(y)
+                                if c.fall > 2.5 {
+                                    let snow = Aabb { min_x: f64(x), min_y: fy, min_z: f64(z), max_x: f64(x) + 1.0, max_y: fy + f64(0.9f32), max_z: f64(z) + 1.0 }
+                                    if overlaps(snow, b) {
+                                        return false
+                                    }
+                                } else if c.falling_block or (c.walks_on_snow and c.y > fy + 1.0 - f64(1.0e-5f32) and not c.descending) {
+                                    if b.intersects(f64(x), fy, f64(z), f64(x) + 1.0, fy + 1.0, f64(z) + 1.0) {
+                                        return false
+                                    }
+                                }
+                                continue
+                            }
+                        }
+                        if self.flags[usize(state)] & OFFSET != 0 {
+                            let shape = usize(self.shapes[usize(state)])
+                            if self.starts[shape] != self.starts[shape + 1] {
+                                let (dx, dy, dz) = f.offset(state, x, z)
+                                if dx != 0.0 or dy != 0.0 or dz != 0.0 {
+                                    if self.meets_moved(state, x, y, z, dx, dy, dz, b) {
+                                        return false
+                                    }
+                                    continue
+                                }
+                            }
                         }
                     }
                     if self.meets_block(state, x, y, z, b) {
