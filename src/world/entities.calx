@@ -35,7 +35,7 @@ import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
 import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
-import world.body.{Body, BodyFacts, EntitySound, push_between}
+import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
 import server.log.{Entry}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
@@ -5655,11 +5655,13 @@ impl Entities {
             Entity.Mob(m) => {
                 var t = m
                 t.player_rider = uuid
+                t.living.portal_delay = if uuid != none { PLAYER_PORTAL_DELAY } else { PORTAL_DELAY }
                 t.living.ridden_by_player(uuid != none)
                 Entity.Mob(t)
             },
             Entity.Stand(s) => {
                 var t = s
+                t.living.portal_delay = if uuid != none { PLAYER_PORTAL_DELAY } else { PORTAL_DELAY }
                 t.living.ridden_by_player(uuid != none)
                 Entity.Stand(t)
             },
@@ -6325,6 +6327,11 @@ impl Entities {
         let out = self.dismounts.copy()
         self.dismounts.clear()
         return out
+    }
+
+    /// Whether any player got off something since and has not yet been flushed (CAL-1469).
+    pub fn has_players_off(self) -> bool {
+        return not self.players_off.is_empty()
     }
 
     /// The players who got off something since, as `unseat_player` and what threw or dropped
@@ -10030,7 +10037,14 @@ impl Entities {
         p.acted_after.clear()
         self.post_splashes(mut p.body, heard)
         if out.strike or out.flash or out.hits or out.gone {
-            self.shown.push(Shown.Bolt(BoltDue { id: id, x: p.body.x, y: p.body.y, z: p.body.z, strike: out.strike, flash: out.flash, hits: out.hits, gone: out.gone, struck: p.struck.copy(), fires: p.fires, name: p.body.custom_name_tag(), uuid: p.body.uuid, cause: p.cause, fell: out.fell }))
+            var fire_offsets = List<(i32, i32, i32)>()
+            if p.body.removed and out.strike and not p.visual_only {
+                let (bx, by, bz) = p.body.block()
+                for _ in 0..4 {
+                    fire_offsets.push(p.fire_about(bx, by, bz))
+                }
+            }
+            self.shown.push(Shown.Bolt(BoltDue { id: id, x: p.body.x, y: p.body.y, z: p.body.z, strike: out.strike, flash: out.flash, hits: out.hits, gone: out.gone, struck: p.struck.copy(), fires: p.fires, name: p.body.custom_name_tag(), uuid: p.body.uuid, cause: p.cause, fell: out.fell, visual_only: p.visual_only, fire_offsets: fire_offsets }))
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }
@@ -10198,10 +10212,24 @@ impl Entities {
         var b = boat
         if b.tick_status(f, m, blocks) and not b.body.passengers.is_empty() {
             let id = b.body.id
+            var players_off = false
+            for r in b.body.passengers {
+                if self.riding_player(r) != none {
+                    players_off = true
+                }
+            }
             self.boat_ejected = b.body.passengers.copy()
             self.all[i] = some(Entity.Boat(b))
-            self.eject_felt(id, sounds.len())
+            let heard = sounds.len()
+            self.eject_felt(id, heard)
             self.seat_off(f, m, blocks)
+            // Flush ejected players synchronously before same-tick SWIM/SPLASH/lead/lily/damage
+            // events and pushes (`AbstractBoat.tick` -> `ejectPassengers`, CAL-1469).
+            if players_off {
+                self.shown.push(Shown.PlayersOff)
+                self.shown_by.push(id)
+                self.shown_after.push(heard)
+            }
             let held = self.all[i].take() else return
             match held {
                 Entity.Boat(again) => b = again,
@@ -16120,7 +16148,9 @@ impl Entities {
                 }
             } else if self.is_boat(other) or self.is_cart(other) {
                 if self.team_lets_push(mine, self.thing_team(other)) {
-                    boats += 1
+                    if self.vehicle_of(other) == none {
+                        boats += 1
+                    }
                     order.push((other, false, 0.0, 0.0))
                 }
             } else if self.mob_pushable(other, mine, lf, f, blocks) {
@@ -16479,6 +16509,7 @@ impl Entities {
         self.push_turns.clear()
         var mobs = List<i32>()
         var boats = 0usize
+        var free_boats = 0usize
         var order = List<(i32, bool)>()
         for other in self.found(b, me, 8 | PLAYERS | BOATS | CARTS) {
             if self.players_in.contains(other) {
@@ -16488,6 +16519,9 @@ impl Entities {
             } else if self.is_boat(other) or self.is_cart(other) {
                 if self.team_lets_push(team, self.thing_team(other)) {
                     boats += 1
+                    if self.vehicle_of(other) == none {
+                        free_boats += 1
+                    }
                     order.push((other, false))
                 }
             } else if self.mob_pushable(other, team, lf, f, blocks) {
@@ -16495,7 +16529,7 @@ impl Entities {
                 order.push((other, false))
             }
         }
-        self.pushed_not_riding = self.not_riding(mobs.copy(), 0, 0) + boats
+        self.pushed_not_riding = self.not_riding(mobs.copy(), 0, 0) + free_boats
         let found = mobs.len() + boats
         if not pushes {
             return found
@@ -17286,6 +17320,7 @@ impl Entities {
         let i = self.at[id]
         let taken = self.all[i].take() else return
         var mob = false
+        var vehicle_removed: (Aabb, bool, List<Acted>, List<usize>, (usize, usize)?)? = none
         let done = match taken {
             Entity.Item(e) => {
                 var it = e
@@ -17363,20 +17398,41 @@ impl Entities {
             Entity.Boat(b) => {
                 var it = b
                 let steerer = self.boat_steerer(it)
+                it.body.steerer_known = boat_known(it, players)
                 it.piston_effects(f, t, lf.damage, blocks, self.entity_drops, steerer, from, mut sounds)
-                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
-                it.acted.clear()
-                it.acted_after.clear()
+                let bb = it.body.bounding_box()
+                if it.body.removed {
+                    let rem = it.removed_at.take()
+                    let acted = it.acted.copy()
+                    let acted_after = it.acted_after.copy()
+                    it.acted.clear()
+                    it.acted_after.clear()
+                    vehicle_removed = some((bb, false, acted, acted_after, rem))
+                } else {
+                    self.keep_acted(id, bb, it.acted, it.acted_after)
+                    it.acted.clear()
+                    it.acted_after.clear()
+                }
                 Entity.Boat(it)
             },
             Entity.Cart(c) => {
                 var it = c
                 it.piston_effects(f, t, lf.damage, blocks, self.entity_drops, from, mut sounds)
                 let bb = it.body.bounding_box()
-                self.keep_acted_as(id, bb, true, it.acted, it.acted_after)
-                self.keep_blasts(id, mut it, sounds.len())
-                it.acted.clear()
-                it.acted_after.clear()
+                if it.body.removed {
+                    let rem = it.removed_at.take()
+                    let acted = it.acted.copy()
+                    let acted_after = it.acted_after.copy()
+                    self.keep_blasts(id, mut it, sounds.len())
+                    it.acted.clear()
+                    it.acted_after.clear()
+                    vehicle_removed = some((bb, true, acted, acted_after, rem))
+                } else {
+                    self.keep_acted_as(id, bb, true, it.acted, it.acted_after)
+                    self.keep_blasts(id, mut it, sounds.len())
+                    it.acted.clear()
+                    it.acted_after.clear()
+                }
                 Entity.Cart(it)
             },
             Entity.Stand(a) => {
@@ -17399,6 +17455,16 @@ impl Entities {
             Entity.Mob(a) => {
                 var it = a
                 mob = true
+                it.difficulty = self.difficulty
+                it.mob_griefing = self.mob_griefing
+                it.game_time = self.game_time
+                it.hard = self.hard
+                it.living.body.steerer_known = none
+                if it.living.alive() {
+                    if let p = it.player_controller(players) {
+                        it.living.body.steerer_known = some((p.known_dx, p.known_dy, p.known_dz))
+                    }
+                }
                 it.level_random = self.level_random.take()
                 it.piston_effects(lf, f, m, t, blocks, codecs, players, from, mut sounds)
                 self.level_random = it.level_random.take()
@@ -17428,7 +17494,21 @@ impl Entities {
         }
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         self.all[i] = some(done)
-        if gone {
+        if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
+            if not self.keeps_blast(id) {
+                let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
+                let (early, early_after) = slice_acted(acted, acted_after, 0, ra)
+                let (late, late_after) = slice_acted(acted, acted_after, ra, acted.len())
+                self.keep_acted_as(id, bb, cart, early, early_after)
+                self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                self.heard = rsnd
+                self.remove(id)
+                self.keep_acted_as(id, bb, cart, late, late_after)
+                self.heard = sounds.len()
+            } else {
+                self.keep_acted_as(id, bb, cart, acted, acted_after)
+            }
+        } else if gone {
             self.heard = sounds.len()
             self.remove(id)
         }
@@ -17508,6 +17588,7 @@ impl Entities {
         var fell: f64? = none
         var mob = false
         var cart_moved: ((f64, f64, f64), bool, bool, bool)? = none
+        var vehicle_removed: (Aabb, bool, List<Acted>, List<usize>, (usize, usize)?)? = none
         let pushed = match taken {
             Entity.Stand(a) => {
                 var it = a
@@ -17725,10 +17806,20 @@ impl Entities {
                     } else {
                         it.moved_effects(f, t, lf.damage, blocks, self.entity_drops, mut sounds)
                         let bb2 = it.body.bounding_box()
-                        self.keep_acted_as(id, bb2, true, it.acted, it.acted_after)
-                        self.keep_blasts(id, mut it, sounds.len())
-                        it.acted.clear()
-                        it.acted_after.clear()
+                        if it.body.removed {
+                            let rem = it.removed_at.take()
+                            let acted = it.acted.copy()
+                            let acted_after = it.acted_after.copy()
+                            self.keep_blasts(id, mut it, sounds.len())
+                            it.acted.clear()
+                            it.acted_after.clear()
+                            vehicle_removed = some((bb2, true, acted, acted_after, rem))
+                        } else {
+                            self.keep_acted_as(id, bb2, true, it.acted, it.acted_after)
+                            self.keep_blasts(id, mut it, sounds.len())
+                            it.acted.clear()
+                            it.acted_after.clear()
+                        }
                     }
                 }
                 Entity.Cart(it)
@@ -17768,7 +17859,22 @@ impl Entities {
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         let (x, y, z) = place_of(done)
         self.all[i] = some(done)
-        if gone {
+        if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
+            if not self.keeps_blast(id) {
+                let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
+                let (early, early_after) = slice_acted(acted, acted_after, 0, ra)
+                let (late, late_after) = slice_acted(acted, acted_after, ra, acted.len())
+                self.keep_acted_as(id, bb, cart, early, early_after)
+                self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                self.heard = rsnd
+                self.remove(id)
+                self.keep_acted_as(id, bb, cart, late, late_after)
+                self.heard = sounds.len()
+            } else {
+                self.keep_acted_as(id, bb, cart, acted, acted_after)
+                self.move_section(id, section_key(x, y, z))
+            }
+        } else if gone {
             self.heard = sounds.len()
             self.remove(id)
         } else {

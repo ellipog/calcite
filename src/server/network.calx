@@ -25078,6 +25078,7 @@ impl Network {
             none => panic("the entities kept the level's random"),
         }
         let after = es.list.gone_after.copy()
+        let gone_at = es.list.gone_shown.copy()
         let gone = es.list.take_gone()
         let shown_by = es.list.shown_by.copy()
         let shown_after = es.list.shown_after.copy()
@@ -25085,7 +25086,7 @@ impl Network {
         var k = 0usize
         var n = 0usize
         for g in 0..gone.len() {
-            while n < shown.len() and shown_after[n] <= after[g] {
+            while n < shown.len() and (shown_after[n] < after[g] or (shown_after[n] == after[g] and n < gone_at[g])) {
                 k = self.play_until(d, sounds, k, shown_after[n])
                 es = self.show(es, d, shown_by[n], shown[n])
                 n += 1
@@ -25107,6 +25108,7 @@ impl Network {
         _ = self.play_until(d, sounds, k, sounds.len())
         self.send_level_events(d)
         self.put_entities(d, es)
+        self.players_got_off(d)
     }
 
     // The players of the level `d` as entities read them, `followers`, with the living's facts
@@ -25241,13 +25243,6 @@ impl Network {
         self.movement = some(m)
         self.item_facts = some(t)
         self.living_facts = some(lf)
-        // Where the mob landed with a fall in its tick, `checkFallDamage`'s `onChangedBlock`, its
-        // enchantments' location-changed effects, once it's done (CAL-218).
-        if let id = active_id {
-            if take_landing(mut es, id) {
-                es = self.mob_location_changed(es, d, id, 0)
-            }
-        }
         if not going {
             self.put_entities(d, es)
             return (false, false)
@@ -28759,6 +28754,7 @@ impl Network {
         self.item_facts = some(t)
         self.living_facts = some(lf)
         let after = all.list.gone_after.copy()
+        let gone_at = all.list.gone_shown.copy()
         let gone = all.list.take_gone()
         let shown_by = all.list.shown_by.copy()
         let shown_after = all.list.shown_after.copy()
@@ -28766,7 +28762,7 @@ impl Network {
         var k = 0usize
         var n = 0usize
         for g in 0..gone.len() {
-            while n < shown.len() and shown_after[n] <= after[g] {
+            while n < shown.len() and (shown_after[n] < after[g] or (shown_after[n] == after[g] and n < gone_at[g])) {
                 k = self.play_until(d, sounds, k, shown_after[n])
                 all = self.show(all, d, shown_by[n], shown[n])
                 n += 1
@@ -28786,6 +28782,12 @@ impl Network {
         }
         all = self.knots_away(all, d, none)
         _ = self.play_until(d, sounds, k, sounds.len())
+        if all.list.has_players_off() {
+            self.send_level_events(d)
+            self.put_entities(d, all)
+            self.players_got_off(d)
+            all = self.take_entities(d)
+        }
         return all
     }
 
@@ -31528,13 +31530,14 @@ impl Network {
                 cart.body.fire = fire
             }
             self.living_facts = some(lf)
+            // Its `ENTITY_DAMAGE` and spilled chest contents before its removal, `ENTITY_DIE`
+            // and what follows it after (CAL-1231, CAL-1459); TNT priming (event 70 + sound)
+            // runs inside `hurtServer` -> `destroy` -> `primeFuse`, after `ENTITY_DAMAGE` (CAL-1469).
+            let (before, after) = split_at_death(cart.take_broken())
+            self.broken(d, before)
             if cart.primed_now {
                 self.cart_primed_in(d, all, mut cart)
             }
-            // Its `ENTITY_DAMAGE` and spilled chest contents before its removal, `ENTITY_DIE`
-            // and what follows it after (CAL-1231, CAL-1459).
-            let (before, after) = split_at_death(cart.take_broken())
-            self.broken(d, before)
             let blasts = cart.blasts.copy()
             cart.blasts.clear()
             let gone = cart.body.removed
@@ -40671,10 +40674,12 @@ impl Network {
     fn gone_now(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
         all.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
+        let riders = all.list.passengers_of(id)
         all.list.remove(id)
-        // The players who rode it off it then and there, told what it carries now and put where they
-        // get off, before its removal's sent, as its `setRemoved` has them `stopRiding` (CAL-530);
-        // one whose connection is out now is put there later, `players_got_off`.
+        let dismounts = all.list.take_dismounts()
+        // The passengers who rode it off it then and there in passenger-list order, before its
+        // removal's sent, as its `setRemoved` has `stopRiding` then `getPassengers().forEach(stopRiding)`
+        // (CAL-530, CAL-1469); a player whose connection is out now is put there later, `players_got_off`.
         let offs = all.list.take_players_off()
         var later = List<Unseat>()
         var now = List<Unseat>()
@@ -40690,13 +40695,41 @@ impl Network {
             }
         }
         all.list.give_back_players_off(later)
-        if not now.is_empty() {
+        if not now.is_empty() or not dismounts.is_empty() {
             self.put_entities(d, all)
+            for (by, at) in dismounts {
+                if not riders.contains(by.id) {
+                    self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                }
+            }
+            var unseated_players = List<i32>()
+            for r in riders {
+                var matched_player = false
+                for off in now {
+                    if off.rider == r {
+                        matched_player = true
+                        unseated_players.push(r)
+                        let slot = self.slot_of_entity(off.rider) else continue
+                        var con = self.connections[slot].take() else continue
+                        self.player_off(d, mut con, off.copy())
+                        self.connections[slot] = some(con)
+                    }
+                }
+                if not matched_player {
+                    for (by, at) in dismounts {
+                        if by.id == r {
+                            self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                        }
+                    }
+                }
+            }
             for off in now {
-                let slot = self.slot_of_entity(off.rider) else continue
-                var con = self.connections[slot].take() else continue
-                self.player_off(d, mut con, off.copy())
-                self.connections[slot] = some(con)
+                if not unseated_players.contains(off.rider) {
+                    let slot = self.slot_of_entity(off.rider) else continue
+                    var con = self.connections[slot].take() else continue
+                    self.player_off(d, mut con, off.copy())
+                    self.connections[slot] = some(con)
+                }
             }
             all = self.take_entities(d)
         }
@@ -41123,13 +41156,14 @@ impl Network {
                 _ = cart.hurt(lf.damage, source.kind, amount, false, drops, igniter, by, fired, 0)
                 gone = cart.body.removed
             }
+            // A chest minecart's `ENTITY_DAMAGE` and spilled contents before its removal,
+            // `ENTITY_DIE`, its item, and its empty slots after (CAL-1231, CAL-1459); TNT priming
+            // runs inside `hurtServer` -> `destroy` -> `primeFuse`, after `ENTITY_DAMAGE` (CAL-1469).
+            let (before, after) = split_at_death(cart.take_broken())
+            self.broken(d, before)
             if cart.primed_now {
                 self.cart_primed_in(d, all, mut cart)
             }
-            // A chest minecart's `ENTITY_DAMAGE` and spilled contents before its removal,
-            // `ENTITY_DIE`, its item, and its empty slots after (CAL-1231, CAL-1459).
-            let (before, after) = split_at_death(cart.take_broken())
-            self.broken(d, before)
             all.list.give_back_cart(cart)
             if gone {
                 self.put_entities(d, all)
@@ -51434,7 +51468,7 @@ impl Network {
         if due.strike {
             let level = self.world.settings.difficulty
             if level == Difficulty.Normal or level == Difficulty.Hard {
-                all = self.bolt_fire(all, d, due.id, 4)
+                all = self.bolt_fire(all, d, due, 4)
             }
             // `getStrikePosition`: the block a hair under it.
             let x = mth_floor(due.x)
@@ -51461,7 +51495,7 @@ impl Network {
             }
         }
         if due.flash {
-            all = self.bolt_fire(all, d, due.id, 0)
+            all = self.bolt_fire(all, d, due, 0)
         }
         if due.hits {
             all = self.bolt_hits(all, d, due)
@@ -51565,9 +51599,23 @@ impl Network {
     // none where it's only for show or fire can't spread at its block, `canSpreadFireAround`; else
     // fire at its block, then at each of `more` places about it, drawn from its random, where each
     // is air and fire can stay, each counted as set.
-    fn bolt_fire(mut self, es: own LevelEntities, d: usize, id: i32, more: i32) -> LevelEntities {
+    fn bolt_fire(mut self, es: own LevelEntities, d: usize, due: BoltDue, more: i32) -> LevelEntities {
         var all = es
-        var bolt = all.list.lend_bolt(id) else return all
+        let lent = all.list.lend_bolt(due.id) else {
+            if due.fell and not due.visual_only {
+                let (x, y, z) = (mth_floor(due.x), mth_floor(due.y), mth_floor(due.z))
+                if self.levels[d].fire_spreads_at(x, y, z) {
+                    _ = self.levels[d].strike_fire(x, y, z)
+                    if more > 0 {
+                        for (fx, fy, fz) in due.fire_offsets {
+                            _ = self.levels[d].strike_fire(fx, fy, fz)
+                        }
+                    }
+                }
+            }
+            return all
+        }
+        var bolt = lent
         let (x, y, z) = bolt.body.block()
         if bolt.visual_only or not self.levels[d].fire_spreads_at(x, y, z) {
             all.list.give_back_bolt(bolt)
@@ -69057,7 +69105,9 @@ impl Network {
         var es = self.take_entities(d)
         // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
         es.list.give_back_cart(c.copy())
+        let riders = es.list.passengers_of(id)
         es.list.remove(id)
+        let dismounts = es.list.take_dismounts()
         let offs = es.list.take_players_off()
         var later = List<Unseat>()
         var now = List<Unseat>()
@@ -69087,17 +69137,53 @@ impl Network {
         self.put_entities(d, es)
         self.play_said_with(d, said, synced, mut con)
         self.send_level_events_with(d, mut con)
-        // Unseat every riding player synchronously before removal, `Entity.setRemoved` (CAL-1459).
+        // Unseat every rider synchronously in passenger-list order before removal,
+        // `Entity.setRemoved` (CAL-1459, CAL-1469).
+        for (by, at) in dismounts {
+            if not riders.contains(by.id) {
+                self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+            }
+        }
+        var unseated_players = List<i32>()
+        for r in riders {
+            var matched_player = false
+            for off in now {
+                if off.rider == r {
+                    matched_player = true
+                    unseated_players.push(r)
+                    if off.rider == con.player.entity_id {
+                        self.player_off(d, mut con, off.copy())
+                    } else if let slot = self.slot_of_entity(off.rider) {
+                        if let held = self.connections[slot].take() {
+                            var other = held
+                            let lent = self.lent_back(con)
+                            self.player_off(d, mut other, off.copy())
+                            self.took_back(mut con, lent)
+                            self.connections[slot] = some(other)
+                        }
+                    }
+                }
+            }
+            if not matched_player {
+                for (by, at) in dismounts {
+                    if by.id == r {
+                        self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                    }
+                }
+            }
+        }
         for off in now {
-            if off.rider == con.player.entity_id {
-                self.player_off(d, mut con, off.copy())
-            } else if let slot = self.slot_of_entity(off.rider) {
-                if let held = self.connections[slot].take() {
-                    var other = held
-                    let lent = self.lent_back(con)
-                    self.player_off(d, mut other, off.copy())
-                    self.took_back(mut con, lent)
-                    self.connections[slot] = some(other)
+            if not unseated_players.contains(off.rider) {
+                if off.rider == con.player.entity_id {
+                    self.player_off(d, mut con, off.copy())
+                } else if let slot = self.slot_of_entity(off.rider) {
+                    if let held = self.connections[slot].take() {
+                        var other = held
+                        let lent = self.lent_back(con)
+                        self.player_off(d, mut other, off.copy())
+                        self.took_back(mut con, lent)
+                        self.connections[slot] = some(other)
+                    }
                 }
             }
         }
@@ -69397,7 +69483,9 @@ impl Network {
         }
         // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
         es.list.give_back_boat(b.copy())
+        let riders = es.list.passengers_of(id)
         es.list.remove(id)
+        let dismounts = es.list.take_dismounts()
         let offs = es.list.take_players_off()
         var later = List<Unseat>()
         var now = List<Unseat>()
@@ -69428,17 +69516,53 @@ impl Network {
         self.put_entities(d, es)
         self.play_said_with(d, said, synced, mut con)
         self.send_level_events_with(d, mut con)
-        // Unseat every riding player synchronously before removal, `Entity.setRemoved` (CAL-1459).
+        // Unseat every rider synchronously in passenger-list order before removal,
+        // `Entity.setRemoved` (CAL-1459, CAL-1469).
+        for (by, at) in dismounts {
+            if not riders.contains(by.id) {
+                self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+            }
+        }
+        var unseated_players = List<i32>()
+        for r in riders {
+            var matched_player = false
+            for off in now {
+                if off.rider == r {
+                    matched_player = true
+                    unseated_players.push(r)
+                    if off.rider == con.player.entity_id {
+                        self.player_off(d, mut con, off.copy())
+                    } else if let slot = self.slot_of_entity(off.rider) {
+                        if let held = self.connections[slot].take() {
+                            var other = held
+                            let lent = self.lent_back(con)
+                            self.player_off(d, mut other, off.copy())
+                            self.took_back(mut con, lent)
+                            self.connections[slot] = some(other)
+                        }
+                    }
+                }
+            }
+            if not matched_player {
+                for (by, at) in dismounts {
+                    if by.id == r {
+                        self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                    }
+                }
+            }
+        }
         for off in now {
-            if off.rider == con.player.entity_id {
-                self.player_off(d, mut con, off.copy())
-            } else if let slot = self.slot_of_entity(off.rider) {
-                if let held = self.connections[slot].take() {
-                    var other = held
-                    let lent = self.lent_back(con)
-                    self.player_off(d, mut other, off.copy())
-                    self.took_back(mut con, lent)
-                    self.connections[slot] = some(other)
+            if not unseated_players.contains(off.rider) {
+                if off.rider == con.player.entity_id {
+                    self.player_off(d, mut con, off.copy())
+                } else if let slot = self.slot_of_entity(off.rider) {
+                    if let held = self.connections[slot].take() {
+                        var other = held
+                        let lent = self.lent_back(con)
+                        self.player_off(d, mut other, off.copy())
+                        self.took_back(mut con, lent)
+                        self.connections[slot] = some(other)
+                    }
                 }
             }
         }
@@ -105889,22 +106013,6 @@ fn saved_order(saved: own Tag) -> Tag {
         }
     }
     return Tag.Compound(out)
-}
-
-// Whether the mob `id` landed with a fall in its tick, its landing forgotten then, for its
-// enchantments' location-changed effects (CAL-218). A function of its own, so the mob it reads
-// and lends isn't in a debug build's frame of `tick_one` while the level's entities tick
-// (CAL-1366).
-fn take_landing(es: mut LevelEntities, id: i32) -> bool {
-    if not (es.list.is_mob(id) and es.list.mob(id).living.landed) {
-        return false
-    }
-    if let lent = es.list.lend_mob(id) {
-        var mob = lent
-        mob.living.landed = false
-        es.list.give_back_mob(mob)
-    }
-    return true
 }
 
 // `ClientboundUpdateMobEffectPacket` of the entity `id`'s effect `e` (D514): its kind, amplifier
