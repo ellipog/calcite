@@ -35,7 +35,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/benchmarks` | `src/lib/data.ts` |
 | `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md`, `docs/hosting.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
 | `/plugins` | Sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
-| `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most once an hour; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
+| `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 
 ### Benchmark numbers
 

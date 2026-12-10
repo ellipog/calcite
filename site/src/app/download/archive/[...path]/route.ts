@@ -22,17 +22,27 @@ export async function GET(_req: Request, { params }: { params: Promise<{ path: s
 	}
 	const type = ARCHIVE_MIMES[file];
 	if (!type) return new Response('No such archive', { status: 404 });
-	const tag = await resolveReleaseTag(rawTag);
+	const isAlias = rawTag === 'latest' || rawTag === 'nightly';
+	let tag = await resolveReleaseTag(rawTag);
 	if (!tag) return new Response('No such release', { status: 404 });
+	const fetchArchive = (t: string) => fetch(releaseDownloadBase(t) + file, { cache: 'no-store', signal: AbortSignal.timeout(60_000) });
 	let r: Response;
 	try {
 		// not into Next's data cache, which isn't for files this size
-		r = await fetch(releaseDownloadBase(tag) + file, { cache: 'no-store', signal: AbortSignal.timeout(60_000) });
+		r = await fetchArchive(tag);
+		if (r.status === 404 && isAlias) {
+			const freshTag = await resolveReleaseTag(rawTag, { fresh: true });
+			if (freshTag && freshTag !== tag) {
+				tag = freshTag;
+				r = await fetchArchive(tag);
+			}
+		}
 	} catch {
 		return new Response('GitHub didn’t answer', { status: 502 });
 	}
 	if (!r.ok || !r.body) return new Response(`GitHub said ${r.status}`, { status: 502 });
-	const headers = new Headers({ 'Content-Type': type, 'Cache-Control': 'public, max-age=0, s-maxage=3600' });
+	const sMaxAge = isAlias ? 300 : 3600;
+	const headers = new Headers({ 'Content-Type': type, 'Cache-Control': `public, max-age=0, s-maxage=${sMaxAge}` });
 	const length = r.headers.get('content-length');
 	if (length) headers.set('Content-Length', length);
 	return new Response(r.body, { headers });

@@ -19,6 +19,7 @@ import {
 
 const REPO_API = 'https://api.github.com/repos/ellipog/calcite/releases?per_page=50';
 const MAX_METADATA_FETCHES = 20;
+const REVALIDATE_SECONDS = 300;
 
 interface GithubReleaseAsset {
 	name: string;
@@ -47,10 +48,10 @@ function githubHeaders(): HeadersInit {
 	return headers;
 }
 
-async function fetchNightlyJson(tag: string): Promise<Nightly | null> {
+async function fetchNightlyJson(tag: string, fresh = false): Promise<Nightly | null> {
 	try {
 		const r = await fetch(`${releaseDownloadBase(tag)}nightly.json`, {
-			next: { revalidate: 3600 },
+			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
 		});
 		if (!r.ok) return null;
@@ -87,21 +88,25 @@ async function fallbackCatalog(formatDate: (iso: string) => string): Promise<Ver
 	return entries;
 }
 
-export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
-	let raw: GithubRelease[] | null = null;
+async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | null> {
 	try {
 		const r = await fetch(REPO_API, {
 			headers: githubHeaders(),
-			next: { revalidate: 3600 },
+			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
 		});
 		if (r.ok) {
 			const data = (await r.json()) as unknown;
-			if (Array.isArray(data)) raw = data as GithubRelease[];
+			if (Array.isArray(data)) return data as GithubRelease[];
 		}
 	} catch {
-		raw = null;
+		return null;
 	}
+	return null;
+}
+
+export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
+	const raw = await fetchGithubReleases();
 
 	if (!raw || raw.length === 0) {
 		return fallbackCatalog(formatDate);
@@ -173,11 +178,17 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 	return lines;
 }
 
-export async function resolveReleaseTag(tagOrAlias: string): Promise<string | null> {
+export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: boolean }): Promise<string | null> {
 	if (tagOrAlias === 'latest' || tagOrAlias === 'nightly') {
-		const lines = await fetchReleaseCatalog();
-		const main = lines.find((l) => l.kind === 'nightly') ?? lines[0];
-		return main?.tag ?? DEFAULT_RELEASE_LINE.tag;
+		const raw = await fetchGithubReleases(options?.fresh);
+		if (raw && raw.length > 0) {
+			const valid = raw
+				.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
+				.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+			const nightly = valid.find((rel) => isNightlyTag(rel.tag_name)) ?? valid[0];
+			if (nightly) return nightly.tag_name;
+		}
+		return DEFAULT_RELEASE_LINE.tag;
 	}
 	if (!isValidReleaseTag(tagOrAlias)) return null;
 	return tagOrAlias;

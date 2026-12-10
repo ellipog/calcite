@@ -12,7 +12,7 @@ import { meta } from '@/lib/meta';
 import { fetchReleaseCatalog } from '@/lib/releases';
 import { SITE } from '@/lib/site';
 
-export const revalidate = 3600;
+export const revalidate = 300;
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
 	const { locale } = await params;
