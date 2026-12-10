@@ -1,261 +1,319 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+// Where the tick goes on the map. One cell is one chunk, north up; the denser its dots, the more
+// it costs, and a chunk with nothing recorded is a registration dot. Arrow keys move the cursor,
+// and the chunk under it can be copied as a /tp.
+
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { shortId, type ProfileChunkRow } from '@/lib/profile-types';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
+import { coord, DataTable, Empty, FloatTip, Meter, Seg, TipRow } from './parts';
 
 type Metric = 'time' | 'entities' | 'be';
 
-function heatColor(ratio: number): string {
-	if (ratio >= 0.85) return '#9c2c2c';
-	if (ratio >= 0.6) return '#1838d0';
-	if (ratio >= 0.35) return '#3d63e0';
-	if (ratio >= 0.15) return '#7c94e8';
-	return '#c8d1f2';
-}
+const AXIS_L = 34, AXIS_T = 18;
+const LEVELS = ['tint-12', 'tint-25', 'tint-50', 'tint-75', 'bg-ink'] as const;
+const STEPS = [0, 0.1, 0.25, 0.5, 0.75] as const;
+const REACH = 18;
+
+const valueOf = (c: ProfileChunkRow, m: Metric) => (m === 'time' ? c.total_ns : m === 'entities' ? c.entities : c.block_entities);
+const levelOf = (r: number) => (r >= 0.75 ? 4 : r >= 0.5 ? 3 : r >= 0.25 ? 2 : r >= 0.1 ? 1 : 0);
+const tpCommand = (c: { dim: string; x: number; z: number }) => `/execute in ${c.dim} run tp @s ${c.x * 16 + 8} 100 ${c.z * 16 + 8}`;
 
 export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; ticks: number }) {
 	const toast = useToast();
 	const tickDiv = Math.max(1, ticks);
-	const dims = useMemo(() => {
-		const set = new Set<string>();
-		for (const c of chunks) set.add(c.dim);
-		return [...set];
-	}, [chunks]);
+	const dims = useMemo(() => [...new Set(chunks.map((c) => c.dim))], [chunks]);
 
 	const [dim, setDim] = useState<string>(dims[0] ?? 'minecraft:overworld');
 	const [metric, setMetric] = useState<Metric>('time');
-	const [selected, setSelected] = useState<ProfileChunkRow | null>(null);
+	const [cursor, setCursor] = useState<{ dim: string; x: number; z: number } | null>(null);
+	const [hover, setHover] = useState<{ c: ProfileChunkRow; x: number; y: number; yb: number } | null>(null);
+	const [width, setWidth] = useState(0);
+	const mapRef = useRef<HTMLDivElement>(null);
 
-	const activeDim = dims.includes(dim) ? dim : dims[0] ?? 'minecraft:overworld';
-	const dimChunks = useMemo(() => {
-		const list = chunks.filter((c) => c.dim === activeDim);
-		const valOf = (c: ProfileChunkRow) => (metric === 'time' ? c.total_ns : metric === 'entities' ? c.entities : c.block_entities);
-		return [...list].sort((a, b) => valOf(b) - valOf(a));
-	}, [chunks, activeDim, metric]);
+	useEffect(() => {
+		const el = mapRef.current;
+		if (!el) return;
+		const ro = new ResizeObserver(() => setWidth(el.getBoundingClientRect().width));
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, []);
 
+	const activeDim = dims.includes(dim) ? dim : (dims[0] ?? 'minecraft:overworld');
+	const dimChunks = useMemo(() => chunks.filter((c) => c.dim === activeDim).sort((a, b) => valueOf(b, metric) - valueOf(a, metric)), [chunks, activeDim, metric]);
+
+	// Frame the busiest chunk and everything within REACH of it, a chunk of margin round that, and
+	// at least 9 by 9.
 	const bounds = useMemo(() => {
-		if (dimChunks.length === 0) return { minX: -4, maxX: 4, minZ: -4, maxZ: 4, maxVal: 1 };
-		// Focus around the densest cluster while showing all active chunks up to a 32x32 bounding box.
 		const top = dimChunks[0];
-		let minX = top.x;
-		let maxX = top.x;
-		let minZ = top.z;
-		let maxZ = top.z;
-		let maxVal = 0;
+		if (!top) return { minX: -4, maxX: 4, minZ: -4, maxZ: 4, maxVal: 1, outside: 0 };
+		let minX = top.x, maxX = top.x, minZ = top.z, maxZ = top.z, maxVal = 0, outside = 0;
 		for (const c of dimChunks) {
-			const v = metric === 'time' ? c.total_ns : metric === 'entities' ? c.entities : c.block_entities;
-			if (v > maxVal) maxVal = v;
-			if (Math.abs(c.x - top.x) <= 18 && Math.abs(c.z - top.z) <= 18) {
-				if (c.x < minX) minX = c.x;
-				if (c.x > maxX) maxX = c.x;
-				if (c.z < minZ) minZ = c.z;
-				if (c.z > maxZ) maxZ = c.z;
-			}
+			maxVal = Math.max(maxVal, valueOf(c, metric));
+			if (Math.abs(c.x - top.x) <= REACH && Math.abs(c.z - top.z) <= REACH) {
+				minX = Math.min(minX, c.x);
+				maxX = Math.max(maxX, c.x);
+				minZ = Math.min(minZ, c.z);
+				maxZ = Math.max(maxZ, c.z);
+			} else outside++;
 		}
-		// Pad by 1 chunk on each side and keep a minimum 9x9 grid for clean proportions.
-		minX -= 1;
-		maxX += 1;
-		minZ -= 1;
-		maxZ += 1;
-		while (maxX - minX < 8) {
-			minX -= 1;
-			maxX += 1;
-		}
-		while (maxZ - minZ < 8) {
-			minZ -= 1;
-			maxZ += 1;
-		}
-		return { minX, maxX, minZ, maxZ, maxVal: Math.max(1, maxVal) };
+		const padX = Math.max(1, Math.ceil((8 - (maxX - minX)) / 2));
+		const padZ = Math.max(1, Math.ceil((8 - (maxZ - minZ)) / 2));
+		return { minX: minX - padX, maxX: maxX + padX, minZ: minZ - padZ, maxZ: maxZ + padZ, maxVal: Math.max(1, maxVal), outside };
 	}, [dimChunks, metric]);
 
-	const chunkMap = useMemo(() => {
-		const m = new Map<string, ProfileChunkRow>();
-		for (const c of dimChunks) m.set(`${c.x},${c.z}`, c);
-		return m;
-	}, [dimChunks]);
+	const byPos = useMemo(() => new Map(dimChunks.map((c) => [`${c.x},${c.z}`, c])), [dimChunks]);
 
-	const active = selected && selected.dim === activeDim ? selected : dimChunks[0] ?? null;
+	const top = dimChunks[0];
+	const at = cursor && cursor.dim === activeDim ? cursor : top ? { dim: activeDim, x: top.x, z: top.z } : null;
+	const active = at ? (byPos.get(`${at.x},${at.z}`) ?? null) : null;
 
-	const copyTp = (c: ProfileChunkRow) => {
-		const bx = c.x * 16 + 8;
-		const bz = c.z * 16 + 8;
-		const cmd = `/execute in ${c.dim} run tp @s ${bx} 100 ${bz}`;
+	const copyTp = (c: { dim: string; x: number; z: number }) => {
+		const cmd = tpCommand(c);
 		void navigator.clipboard.writeText(cmd).then(() => toast(`Copied ${cmd}`));
 	};
 
-	if (chunks.length === 0) {
-		return <div className="rule p-5 font-mono text-xs text-soft">No chunk hotspot data in this profile.</div>;
-	}
+	if (chunks.length === 0) return <Empty>No chunk data in this profile.</Empty>;
 
 	const cols = bounds.maxX - bounds.minX + 1;
 	const rows = bounds.maxZ - bounds.minZ + 1;
-	const cell = Math.max(14, Math.min(34, Math.floor(420 / Math.max(cols, rows))));
-	const svgW = cols * cell + 56;
-	const svgH = rows * cell + 46;
+	const cell = Math.max(7, Math.min(26, Math.floor(((width || 320) - AXIS_L - (cols - 1)) / cols)));
+	const pitch = cell + 1;
+	const every = Math.max(1, Math.ceil(30 / pitch));
+
+	const fmtVal = (v: number) => (metric === 'time' ? (v / 1e6 / tickDiv).toFixed(v / 1e6 / tickDiv >= 10 ? 1 : 2) : String(Math.round(v)));
+	const unit = metric === 'time' ? 'ms / tick' : metric === 'entities' ? 'entities' : 'block entities';
+
+	const move = (dx: number, dz: number) => {
+		if (!at) return;
+		setCursor({ dim: activeDim, x: Math.min(bounds.maxX, Math.max(bounds.minX, at.x + dx)), z: Math.min(bounds.maxZ, Math.max(bounds.minZ, at.z + dz)) });
+	};
+
+	const msTick = (ns: number) => (ns / 1e6 / tickDiv).toFixed(2);
 
 	return (
-		<div className="grid gap-5">
+		<div className="grid min-w-0 grid-cols-1 gap-6">
 			<div className="flex flex-wrap items-center justify-between gap-3">
-				<div className="flex flex-wrap items-center gap-1.5">
-					{dims.map((d) => (
-						<button
-							key={d}
-							type="button"
-							onClick={() => {
-								setDim(d);
-								setSelected(null);
-							}}
-							className={cn(
-								'px-2.5 py-1.5 font-mono text-xs',
-								activeDim === d ? 'bg-ink text-paper' : 'rule text-ink hover:tint-12',
-							)}
-						>
-							{shortId(d)}
-						</button>
-					))}
-				</div>
-
-				<div className="inline-flex rule">
-					{(
-						[
-							['time', 'Tick Time'],
-							['entities', 'Entities'],
-							['be', 'Block Entities'],
-						] as const
-					).map(([m, label]) => (
-						<button
-							key={m}
-							type="button"
-							onClick={() => setMetric(m)}
-							className={cn('px-2.5 py-1.5 font-mono text-xs', metric === m ? 'bg-ink text-paper' : 'text-ink hover:tint-12')}
-						>
-							{label}
-						</button>
-					))}
-				</div>
+				{dims.length > 1 ? (
+					<Seg
+						label="Dimension"
+						value={activeDim}
+						onChange={(d) => {
+							setDim(d);
+							setCursor(null);
+						}}
+						options={dims.map((d) => ({ value: d, label: shortId(d) }))}
+					/>
+				) : (
+					<span className="font-mono text-[12px]">{shortId(activeDim)}</span>
+				)}
+				<Seg
+					label="Measure"
+					value={metric}
+					onChange={(m) => {
+						setMetric(m);
+						setCursor(null);
+					}}
+					options={[
+						{ value: 'time', label: 'Tick time' },
+						{ value: 'entities', label: 'Entities' },
+						{ value: 'be', label: 'Block entities' },
+					]}
+				/>
 			</div>
 
-			<div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
-				{/* 2D Spatial Grid */}
-				<div className="grid content-start gap-3">
-					<div className="overflow-x-auto rule bg-paper p-3">
-						<svg width={svgW} height={svgH} viewBox={`0 0 ${svgW} ${svgH}`} className="mx-auto block" role="img" aria-label="2D chunk hotspot heatmap">
-							{/* Axis labels */}
-							<text x={36} y={14} fontSize="10" fill="#4a5689" fontFamily="var(--font-dm-mono), monospace">
-								X: {bounds.minX}..{bounds.maxX} · Z: {bounds.minZ}..{bounds.maxZ}
-							</text>
-							{Array.from({ length: rows }, (_, rz) => {
-								const cz = bounds.minZ + rz;
-								return Array.from({ length: cols }, (_, rx) => {
-									const cx = bounds.minX + rx;
-									const c = chunkMap.get(`${cx},${cz}`);
-									const x = 36 + rx * cell;
-									const y = 24 + rz * cell;
-									const val = c ? (metric === 'time' ? c.total_ns : metric === 'entities' ? c.entities : c.block_entities) : 0;
-									const ratio = val / bounds.maxVal;
-									const isSel = active !== null && active.x === cx && active.z === cz;
-									return (
-										<g key={`${cx},${cz}`}>
-											<rect
-												x={x}
-												y={y}
-												width={cell - 1}
-												height={cell - 1}
-												fill={c && val > 0 ? heatColor(ratio) : '#f8f8f5'}
-												stroke={isSel ? '#1a2766' : '#1838d0'}
-												strokeWidth={isSel ? 2 : 0.4}
-												strokeOpacity={isSel ? 1 : 0.25}
-												className={c ? 'cursor-pointer' : undefined}
-												onClick={() => c && setSelected(c)}
-											>
-												<title>
-													{c
-														? `Chunk (${cx}, ${cz}) · ${(c.total_ns / 1e6 / tickDiv).toFixed(2)} ms/t · ${c.entities} entities · ${c.block_entities} BEs`
-														: `Chunk (${cx}, ${cz})`}
-												</title>
-											</rect>
-										</g>
-									);
-								});
-							})}
-						</svg>
-					</div>
-
-					{active && (
-						<div className="flex flex-wrap items-center justify-between gap-3 rule p-4 font-mono text-xs">
-							<div className="grid gap-1">
-								<div className="font-medium text-ink">
-									Chunk ({active.x}, {active.z}) in {shortId(active.dim)}
-									<span className="ml-2 text-soft">
-										blocks ({active.x * 16}, {active.z * 16})
-									</span>
-								</div>
-								<div className="text-deep tabular-nums">
-									Total {(active.total_ns / 1e6 / tickDiv).toFixed(2)} ms/t · Entities {(active.entities_ns / 1e6 / tickDiv).toFixed(2)} ms · Block Ent.{' '}
-									{(active.be_ns / 1e6 / tickDiv).toFixed(2)} ms · Chunk {(active.chunk_ns / 1e6 / tickDiv).toFixed(2)} ms
-								</div>
-								<div className="text-soft tabular-nums">
-									{active.entities} entities · {active.block_entities} active block entities
+			<div className="grid min-w-0 grid-cols-1 items-start gap-x-10 gap-y-8 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+				<div className="grid min-w-0 grid-cols-1 gap-5">
+					<figure className="m-0 min-w-0">
+						<div ref={mapRef} className="w-full">
+							<div
+								role="group"
+								tabIndex={0}
+								aria-label={`Chunk map of ${shortId(activeDim)}, X ${bounds.minX} to ${bounds.maxX}, Z ${bounds.minZ} to ${bounds.maxZ}. Arrow keys move the cursor.`}
+								onKeyDown={(e) => {
+									const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+									if (d) {
+										e.preventDefault();
+										move(d[0], d[1]);
+									} else if (e.key === 'Enter' && at) copyTp(at);
+								}}
+								className="group/map relative outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ink"
+								style={{ width: AXIS_L + cols * pitch - 1, paddingLeft: AXIS_L, paddingTop: AXIS_T }}
+								onPointerLeave={() => setHover(null)}
+							>
+								{Array.from({ length: cols }, (_, i) =>
+									i % every === 0 || i === cols - 1 ? (
+										<span
+											key={`x${i}`}
+											aria-hidden
+											className={cn('absolute top-0 font-mono text-[10px] leading-none tabular-nums', i === cols - 1 && i % every !== 0 && 'max-sm:hidden')}
+											style={{ left: AXIS_L + i * pitch + cell / 2, transform: 'translateX(-50%)' }}
+										>
+											{coord(bounds.minX + i)}
+										</span>
+									) : null,
+								)}
+								{Array.from({ length: rows }, (_, i) =>
+									i % every === 0 || i === rows - 1 ? (
+										<span key={`z${i}`} aria-hidden className="absolute left-0 w-[28px] text-right font-mono text-[10px] leading-none tabular-nums" style={{ top: AXIS_T + i * pitch + cell / 2, transform: 'translateY(-50%)' }}>
+											{coord(bounds.minZ + i)}
+										</span>
+									) : null,
+								)}
+								<div className="grid gap-px" style={{ gridTemplateColumns: `repeat(${cols}, ${cell}px)`, gridAutoRows: `${cell}px` }}>
+									{Array.from({ length: rows * cols }, (_, k) => {
+										const cx = bounds.minX + (k % cols);
+										const cz = bounds.minZ + Math.floor(k / cols);
+										const c = byPos.get(`${cx},${cz}`);
+										const v = c ? valueOf(c, metric) : 0;
+										const here = at !== null && at.x === cx && at.z === cz;
+										const ring = here && 'relative z-10 outline-2 outline-offset-1 outline-ink';
+										if (!c || v <= 0)
+											return (
+												<span
+													key={k}
+													aria-hidden
+													onClick={() => setCursor({ dim: activeDim, x: cx, z: cz })}
+													className={cn('grid place-items-center', ring)}
+												>
+													<i className="block size-0.5 bg-ink" />
+												</span>
+											);
+										const lv = levelOf(v / bounds.maxVal);
+										return (
+											<button
+												key={k}
+												type="button"
+												tabIndex={-1}
+												aria-label={`Chunk ${cx}, ${cz}: ${fmtVal(v)} ${unit}`}
+												onClick={() => setCursor({ dim: activeDim, x: cx, z: cz })}
+												onPointerMove={(e) => {
+													const b = e.currentTarget.getBoundingClientRect();
+													setHover({ c, x: b.left + b.width / 2, y: b.top, yb: b.bottom });
+												}}
+												className={cn('block cursor-pointer', LEVELS[lv], !here && 'hover:relative hover:z-10 hover:outline hover:outline-offset-1 hover:outline-ink', ring, here && lv === 4 && 'shadow-[inset_0_0_0_2px_var(--color-paper)]')}
+											/>
+										);
+									})}
 								</div>
 							</div>
-							<Button size="sm" variant="primary" onClick={() => copyTp(active)}>
-								Copy /tp
-							</Button>
 						</div>
+						<figcaption className="mt-4 grid gap-3 font-mono text-[11px] leading-none">
+							<div className="flex flex-wrap items-end gap-x-5 gap-y-3">
+								<span className="label pb-[3px]">{unit}</span>
+								<span className="inline-flex items-end">
+									{LEVELS.map((cls, i) => (
+										<span key={cls} className="grid w-12 gap-1.5">
+											<i className={cn('block h-3 border-y border-l border-ink', cls, i === LEVELS.length - 1 && 'border-r')} />
+											<span className="tabular-nums">{i === 0 ? '>0' : fmtVal(bounds.maxVal * STEPS[i])}</span>
+										</span>
+									))}
+									<span className="pl-1.5 tabular-nums">{fmtVal(bounds.maxVal)}</span>
+								</span>
+								<span className="inline-flex items-center gap-1.5 pb-[3px]">
+									<i className="block size-0.5 bg-ink" /> none
+								</span>
+							</div>
+							<span className="leading-[1.5]">
+								1 cell = 1 chunk, north up
+								{bounds.outside > 0 && <>, {bounds.outside} more out of frame (listed)</>}
+							</span>
+						</figcaption>
+					</figure>
+
+					{at && (
+						<section aria-label="Chunk under the cursor" className="grid min-w-0 grid-cols-1 gap-4 border border-ink p-4 sm:p-5">
+							<div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+								<div className="flex items-baseline gap-3">
+									<span className="label">Chunk</span>
+									<b className="font-display text-[28px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">
+										{coord(at.x)}, {coord(at.z)}
+									</b>
+								</div>
+								<span className="font-mono text-[12px] tabular-nums">
+									{shortId(at.dim)} · blocks {coord(at.x * 16)}..{coord(at.x * 16 + 15)}, {coord(at.z * 16)}..{coord(at.z * 16 + 15)}
+								</span>
+							</div>
+							{active ? (
+								<div className="grid gap-1.5 font-mono text-[13px]">
+									<TipRow strong k="Total" v={`${msTick(active.total_ns)} ms / tick`} />
+									{(
+										[
+											['Entities', active.entities_ns, `${active.entities}`],
+											['Block entities', active.be_ns, `${active.block_entities}`],
+											['Chunk', active.chunk_ns, ''],
+										] as const
+									).map(([k, ns, n]) => (
+										<div key={k} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4">
+											<span>
+												{k}
+												{n && <span className="ml-2 tabular-nums">× {n}</span>}
+											</span>
+											<Meter value={ns} max={active.total_ns} />
+											<span className="w-[9ch] text-right tabular-nums">{msTick(ns)} ms</span>
+										</div>
+									))}
+								</div>
+							) : (
+								<p className="font-mono text-[13px]">Nothing ticked here.</p>
+							)}
+							<div className="flex flex-wrap items-stretch gap-2">
+								<code className="min-w-0 flex-1 truncate rule px-3 py-2 font-mono text-[12px] leading-[1.5]">{tpCommand(at)}</code>
+								<Button size="sm" variant="primary" onClick={() => copyTp(at)}>
+									Copy /tp
+								</Button>
+							</div>
+						</section>
 					)}
 				</div>
 
-				{/* Ranked Hotspot List */}
-				<div className="overflow-x-auto rule">
-					<table className="w-full border-collapse">
-						<thead>
-							<tr className="border-b border-ink bg-paper">
-								<th className="label py-2.5 pl-3 text-left font-normal">Chunk (X, Z)</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">ms / tick</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">Entities</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">Block Ent.</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">Action</th>
-							</tr>
-						</thead>
-						<tbody>
-							{dimChunks.slice(0, 20).map((c) => {
-								const isSel = active !== null && active.x === c.x && active.z === c.z;
-								return (
-									<tr
-										key={`${c.x},${c.z}`}
-										onClick={() => setSelected(c)}
-										className={cn('cursor-pointer rule-b', isSel ? 'bg-ink text-paper' : 'hover:bg-ink/5')}
-									>
-										<td className={cn('py-2 pl-3 font-mono text-xs tabular-nums', isSel ? 'font-semibold text-paper' : 'text-ink')}>
-											({c.x}, {c.z})
-										</td>
-										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'font-semibold text-paper' : 'text-ink')}>
-											{(c.total_ns / 1e6 / tickDiv).toFixed(2)} ms
-										</td>
-										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'text-paper' : 'text-deep')}>{c.entities}</td>
-										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'text-paper' : 'text-deep')}>{c.block_entities}</td>
-										<td className="py-2 pr-3 text-right">
-											<button
-												type="button"
-												onClick={(e) => {
-													e.stopPropagation();
-													copyTp(c);
-												}}
-												className={cn('font-mono text-[11px] underline', isSel ? 'text-paper' : 'link no-underline')}
-											>
-												/tp
-											</button>
-										</td>
-									</tr>
-								);
-							})}
-						</tbody>
-					</table>
-				</div>
+				<DataTable
+					cols={[{ label: 'Chunk' }, { label: 'ms / tick', num: true }, { label: 'Entities', num: true }, { label: 'Block ent.', num: true }, { label: '', num: true }]}
+					picked={active ? `${active.x},${active.z}` : null}
+					onRow={(key) => {
+						const [x, z] = key.split(',').map(Number);
+						setCursor({ dim: activeDim, x, z });
+					}}
+					rows={dimChunks.slice(0, 20).map((c) => ({
+						key: `${c.x},${c.z}`,
+						cells: [
+							<span key="c" className="whitespace-nowrap tabular-nums">
+								{coord(c.x)}, {coord(c.z)}
+							</span>,
+							<Meter key="m" value={c.total_ns} max={dimChunks.reduce((a, b) => Math.max(a, b.total_ns), 1)} label={msTick(c.total_ns)} />,
+							c.entities,
+							c.block_entities,
+							<button
+								key="tp"
+								type="button"
+								onClick={(e) => {
+									e.stopPropagation();
+									copyTp(c);
+								}}
+								className="font-mono text-[12px] underline decoration-dotted decoration-1 underline-offset-4 hover:decoration-solid hover:decoration-2"
+							>
+								/tp
+							</button>,
+						],
+					}))}
+				/>
 			</div>
+
+			{hover && (
+				<FloatTip x={hover.x} y={hover.y} yBelow={hover.yb}>
+					<b className="mb-1.5 block font-medium tabular-nums">
+						Chunk {coord(hover.c.x)}, {coord(hover.c.z)}
+					</b>
+					<div className="grid gap-1">
+						<TipRow strong k="Total" v={`${msTick(hover.c.total_ns)} ms`} />
+						<TipRow k="Entities" v={`${hover.c.entities} · ${msTick(hover.c.entities_ns)} ms`} />
+						<TipRow k="Block entities" v={`${hover.c.block_entities} · ${msTick(hover.c.be_ns)} ms`} />
+					</div>
+				</FloatTip>
+			)}
 		</div>
 	);
 }

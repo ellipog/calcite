@@ -1,63 +1,57 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import { PHASE_META, shortId, type PhaseId, type ProfileTreeNode } from '@/lib/profile-types';
-import { Button } from '@/components/ui/button';
+// The call tree two ways. In the flamegraph a frame's width is its share of the scope you're in,
+// and its density is its own time: a frame that only calls others is a dotted outline, and the
+// more time a frame spends in itself, the denser its dots, up to solid. Labels on dots sit on a
+// block of paper. Click a frame to zoom into it, the scope at the top to step back out.
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { shortId, type ProfileTreeNode } from '@/lib/profile-types';
 import { cn } from '@/lib/cn';
+import { DataTable, FloatTip, Meter, Search, Seg, TipRow } from './parts';
+
+const ROW = 22, PITCH = 24;
+const HEAT = ['border border-dotted border-ink bg-paper', 'tint-12', 'tint-25', 'tint-50', 'tint-75', 'bg-ink'] as const;
+type Heat = 0 | 1 | 2 | 3 | 4 | 5;
 
 interface FlameRect {
 	node: ProfileTreeNode;
 	depth: number;
-	x: number; // 0..1
-	w: number; // 0..1
+	x: number;
+	w: number;
 	path: number[];
-	color: string;
 }
 
-function colorForFrame(name: string, depth: number): string {
-	if (name in PHASE_META) return PHASE_META[name as PhaseId].color;
-	if (name.startsWith('level:')) return '#1a2766';
-	const palette = ['#1838d0', '#0868c8', '#006e7a', '#3d3bc9', '#4a5689', '#5373e6'];
-	let h = depth * 31;
-	for (let i = 0; i < name.length; i++) h = (h * 33 + name.charCodeAt(i)) >>> 0;
-	return palette[h % palette.length];
-}
-
-function layoutFlame(root: ProfileTreeNode, basePath: number[]): { rects: FlameRect[]; maxDepth: number } {
+function layoutFlame(root: ProfileTreeNode, basePath: number[]) {
 	const rects: FlameRect[] = [];
-	const rootTotal = Math.max(1, root.total_ns);
-	let maxDepth = 0;
-
+	const total = Math.max(1, root.total_ns);
+	let maxDepth = 0, maxSelf = 0;
 	const walk = (node: ProfileTreeNode, depth: number, x0: number, span: number, path: number[]) => {
-		if (span < 0.0025) return;
-		if (depth > maxDepth) maxDepth = depth;
-		rects.push({
-			node,
-			depth,
-			x: x0,
-			w: span,
-			path,
-			color: colorForFrame(node.name, depth),
-		});
-		let curX = x0;
-		const sorted = node.children
-			.map((child, idx) => ({ child, idx }))
-			.sort((a, b) => b.child.total_ns - a.child.total_ns);
-		for (const { child, idx } of sorted) {
-			const cw = (child.total_ns / rootTotal) * 1;
-			const clamped = Math.min(cw, x0 + span - curX);
-			if (clamped >= 0.0025) {
-				walk(child, depth + 1, curX, clamped, [...path, idx]);
-				curX += clamped;
+		if (span < 0.002) return;
+		maxDepth = Math.max(maxDepth, depth);
+		maxSelf = Math.max(maxSelf, node.self_ns);
+		rects.push({ node, depth, x: x0, w: span, path });
+		let x = x0;
+		const kids = node.children.map((child, idx) => ({ child, idx })).sort((a, b) => b.child.total_ns - a.child.total_ns);
+		for (const { child, idx } of kids) {
+			const cw = Math.min(child.total_ns / total, x0 + span - x);
+			if (cw >= 0.002) {
+				walk(child, depth + 1, x, cw, [...path, idx]);
+				x += cw;
 			}
 		}
 	};
-
 	walk(root, 0, 0, 1, basePath);
-	return { rects, maxDepth };
+	return { rects, maxDepth, maxSelf: Math.max(1, maxSelf) };
 }
 
-function resolvePath(root: ProfileTreeNode, path: number[]): { node: ProfileTreeNode; crumbs: { name: string; path: number[] }[] } {
+function heatOf(n: ProfileTreeNode, maxSelf: number): Heat {
+	if (n.self_ns <= 0 || n.self_ns < n.total_ns * 0.05) return 0;
+	const r = n.self_ns / maxSelf;
+	return r >= 0.75 ? 5 : r >= 0.45 ? 4 : r >= 0.22 ? 3 : r >= 0.08 ? 2 : 1;
+}
+
+function resolvePath(root: ProfileTreeNode, path: number[]) {
 	let cur = root;
 	const crumbs: { name: string; path: number[] }[] = [{ name: cur.name, path: [] }];
 	const acc: number[] = [];
@@ -71,239 +65,233 @@ function resolvePath(root: ProfileTreeNode, path: number[]): { node: ProfileTree
 	return { node: cur, crumbs };
 }
 
-function displayName(name: string): string {
-	if (name.startsWith('level:')) return `level:${shortId(name.slice('level:'.length))}`;
-	return shortId(name);
+function displayName(name: string) {
+	return name.startsWith('level:') ? shortId(name.slice('level:'.length)) : shortId(name);
 }
+
+const HeatSwatch = ({ h }: { h: Heat }) => <i aria-hidden className={cn('inline-block size-2.5 flex-none', h === 0 ? HEAT[0] : cn('border border-ink', HEAT[h]))} />;
 
 export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: number }) {
 	const [zoomPath, setZoomPath] = useState<number[]>([]);
 	const [search, setSearch] = useState('');
 	const [mode, setMode] = useState<'both' | 'flame' | 'tree'>('both');
-	const [hover, setHover] = useState<{ rect: FlameRect; x: number; y: number } | null>(null);
-	const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['0', '0.0', '0.1', '0.0.0', '0.0.1']));
+	const [hover, setHover] = useState<{ rect: FlameRect; x: number; y: number; yb: number } | null>(null);
+	const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['0', '0.0', '0.0.0', '0.0.1']));
+	const [width, setWidth] = useState(0);
+	const flameRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		const el = flameRef.current;
+		if (!el) return;
+		const ro = new ResizeObserver(() => setWidth(el.getBoundingClientRect().width));
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, [mode]);
 
 	const tickDiv = Math.max(1, ticks);
-	const rootTotal = Math.max(1, tree.total_ns);
+	const tickTotal = Math.max(1, tree.total_ns);
 	const { node: focused, crumbs } = useMemo(() => resolvePath(tree, zoomPath), [tree, zoomPath]);
-	const { rects, maxDepth } = useMemo(() => layoutFlame(focused, zoomPath), [focused, zoomPath]);
+	const { rects, maxDepth, maxSelf } = useMemo(() => layoutFlame(focused, zoomPath), [focused, zoomPath]);
+	const scopeTotal = Math.max(1, focused.total_ns);
 
 	const needle = search.trim().toLowerCase();
-	const matchedShare = useMemo(() => {
+	const matched = useMemo(() => {
 		if (!needle) return null;
-		let sum = 0;
-		const walk = (n: ProfileTreeNode) => {
-			if (n.name.toLowerCase().includes(needle)) {
-				sum += n.total_ns;
-				return; // avoid double counting children of an already matched node
+		let sum = 0, n = 0;
+		const walk = (x: ProfileTreeNode) => {
+			if (x.name.toLowerCase().includes(needle)) {
+				sum += x.total_ns;
+				n++;
+				return;
 			}
-			for (const c of n.children) walk(c);
+			for (const c of x.children) walk(c);
 		};
 		walk(focused);
-		return {
-			msPerTick: sum / 1e6 / tickDiv,
-			pct: (sum / rootTotal) * 100,
-		};
-	}, [focused, needle, tickDiv, rootTotal]);
+		return { n, msTick: sum / 1e6 / tickDiv, pct: (sum / tickTotal) * 100 };
+	}, [focused, needle, tickDiv, tickTotal]);
 
-	const toggleRow = (key: string) => {
+	const toggle = (key: string) =>
 		setExpanded((prev) => {
 			const next = new Set(prev);
 			if (next.has(key)) next.delete(key);
 			else next.add(key);
 			return next;
 		});
-	};
 
-	const rowH = 28;
-	const svgH = Math.max(140, (maxDepth + 1) * (rowH + 2) + 12);
-
-	const renderTreeRows = (node: ProfileTreeNode, depth: number, key: string, parentNs: number): React.ReactNode[] => {
-		const isMatch = !needle || node.name.toLowerCase().includes(needle);
+	const treeRows: { key: string; cells: React.ReactNode[] }[] = [];
+	const addRows = (node: ProfileTreeNode, depth: number, key: string, parentNs: number): boolean => {
+		const hit = needle.length > 0 && node.name.toLowerCase().includes(needle);
 		const hasKids = node.children.length > 0;
-		const isOpen = expanded.has(key) || (needle.length > 0 && hasKids);
-		const pctTick = (node.total_ns / rootTotal) * 100;
-		const pctParent = parentNs > 0 ? (node.total_ns / parentNs) * 100 : 100;
-		const msTick = node.total_ns / 1e6 / tickDiv;
-		const callsTick = node.calls / tickDiv;
-
-		const childNodes = isOpen
-			? [...node.children]
-					.sort((a, b) => b.total_ns - a.total_ns)
-					.flatMap((ch, i) => renderTreeRows(ch, depth + 1, `${key}.${i}`, node.total_ns))
-			: [];
-
-		if (needle && !isMatch && childNodes.length === 0) return [];
-
-		return [
-			<tr key={key} className={cn('rule-b', isMatch && needle && 'bg-ink/8 font-medium')}>
-				<td className="py-2 pr-3 font-mono text-xs text-deep" style={{ paddingLeft: `${depth * 18 + 8}px` }}>
-					<div className="flex items-center gap-1.5">
-						{hasKids ? (
-							<button
-								type="button"
-								onClick={() => toggleRow(key)}
-								className="inline-flex size-4 flex-none items-center justify-center border border-ink font-mono text-[10px] leading-none text-ink hover:bg-ink hover:text-paper"
-								aria-label={isOpen ? 'Collapse' : 'Expand'}
-							>
-								{isOpen ? '-' : '+'}
-							</button>
-						) : (
-							<span className="inline-block size-4 flex-none" />
-						)}
-						<i className="inline-block size-2 flex-none" style={{ background: colorForFrame(node.name, depth) }} />
-						<span className={cn(depth === 0 && 'font-bold text-ink')}>{displayName(node.name)}</span>
-					</div>
-				</td>
-				<td className="py-2 pr-3 text-right font-mono text-xs tabular-nums">
-					<div className="inline-flex items-center gap-2">
-						<span className="inline-block h-2 w-16 bg-paper rule">
-							<i className="block h-full bg-ink" style={{ width: `${Math.min(100, pctTick)}%` }} />
-						</span>
-						<span className="w-12 text-ink">{pctTick.toFixed(1)}%</span>
-					</div>
-				</td>
-				<td className="py-2 pr-3 text-right font-mono text-xs text-soft tabular-nums">{pctParent.toFixed(1)}%</td>
-				<td className="py-2 pr-3 text-right font-mono text-xs font-medium text-ink tabular-nums">{msTick.toFixed(2)} ms</td>
-				<td className="py-2 pr-3 text-right font-mono text-xs text-soft tabular-nums">
-					{node.max_ns > 0 ? `${(node.max_ns / 1e6).toFixed(2)} ms` : '-'}
-				</td>
-				<td className="py-2 pr-2 text-right font-mono text-xs text-soft tabular-nums">
-					{callsTick >= 10 ? Math.round(callsTick).toLocaleString() : callsTick.toFixed(1)}
-				</td>
-			</tr>,
-			...childNodes,
-		];
+		const open = expanded.has(key) || (needle.length > 0 && hasKids);
+		const at = treeRows.length;
+		let kidsShown = false;
+		if (open) {
+			[...node.children]
+				.sort((a, b) => b.total_ns - a.total_ns)
+				.forEach((ch, i) => {
+					if (addRows(ch, depth + 1, `${key}.${i}`, node.total_ns)) kidsShown = true;
+				});
+		}
+		if (needle && !hit && !kidsShown) return false;
+		const share = (node.total_ns / tickTotal) * 100;
+		const calls = node.calls / tickDiv;
+		treeRows.splice(at, 0, {
+			key,
+			cells: [
+				<span key="n" className="flex items-center gap-2 whitespace-nowrap" style={{ paddingLeft: depth * 16 }}>
+					{hasKids ? (
+						<button
+							type="button"
+							onClick={() => toggle(key)}
+							aria-expanded={open}
+							aria-label={`${open ? 'Collapse' : 'Expand'} ${displayName(node.name)}`}
+							className={cn('size-3.5 flex-none rule bg-size-[10px_10px] bg-center bg-no-repeat hover:[border-style:solid]', open ? 'bg-(image:--minus)' : 'bg-(image:--plus)')}
+						/>
+					) : (
+						<span className="size-3.5 flex-none" />
+					)}
+					<HeatSwatch h={heatOf(node, maxSelf)} />
+					<span className={cn(depth === 0 && 'font-medium', hit && 'bg-ink px-1 text-paper')}>{displayName(node.name)}</span>
+				</span>,
+				<Meter key="s" value={share} label={`${share.toFixed(1)}%`} />,
+				`${(parentNs > 0 ? (node.total_ns / parentNs) * 100 : 100).toFixed(1)}%`,
+				<b key="m" className="font-medium text-ink">{(node.total_ns / 1e6 / tickDiv).toFixed(2)}</b>,
+				(node.self_ns / 1e6 / tickDiv).toFixed(2),
+				node.max_ns > 0 ? (node.max_ns / 1e6).toFixed(2) : '–',
+				calls >= 10 ? Math.round(calls).toLocaleString('en-US') : calls.toFixed(1),
+			],
+		});
+		return true;
 	};
+	if (mode !== 'flame') addRows(focused, 0, '0', focused.total_ns);
 
 	return (
-		<div className="grid gap-5">
-			<div className="flex flex-wrap items-center justify-between gap-3">
-				<div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
-					{crumbs.map((c, i) => (
-						<span key={i} className="inline-flex items-center gap-1.5">
-							{i > 0 && <span className="text-soft">/</span>}
-							<button
-								type="button"
-								onClick={() => setZoomPath(c.path)}
-								className={cn(
-									'px-1.5 py-0.5',
-									i === crumbs.length - 1 ? 'bg-ink text-paper' : 'rule text-ink hover:bg-ink hover:text-paper',
-								)}
-							>
-								{displayName(c.name)}
-							</button>
-						</span>
-					))}
-					{zoomPath.length > 0 && (
-						<Button size="sm" variant="secondary" onClick={() => setZoomPath([])} className="ml-2">
-							Reset zoom
-						</Button>
-					)}
-				</div>
-
-				<div className="flex flex-wrap items-center gap-2">
-					<input
-						type="search"
-						value={search}
-						onChange={(e) => setSearch(e.target.value)}
-						placeholder="Filter frame (villager, hopper...)"
-						className="rule bg-paper px-2.5 py-1.5 font-mono text-xs text-deep placeholder:text-faint focus:border-solid focus:outline-none"
+		<div className="grid min-w-0 grid-cols-1 gap-5">
+			<div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+				<nav aria-label="Scope" className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-[12px] leading-none">
+					{crumbs.map((c, i) => {
+						const last = i === crumbs.length - 1;
+						return (
+							<span key={i} className="inline-flex items-center gap-1">
+								{i > 0 && <span aria-hidden>/</span>}
+								<button
+									type="button"
+									onClick={() => setZoomPath(c.path)}
+									aria-current={last ? 'location' : undefined}
+									className={cn('px-1.5 py-1', last ? 'bg-ink text-paper' : 'hover:underline hover:decoration-2 hover:underline-offset-4')}
+								>
+									{displayName(c.name)}
+								</button>
+							</span>
+						);
+					})}
+				</nav>
+				<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+					<Search value={search} onChange={setSearch} label="Find a frame" placeholder="find a frame" />
+					<Seg
+						label="View"
+						value={mode}
+						onChange={setMode}
+						options={[
+							{ value: 'both', label: 'Both' },
+							{ value: 'flame', label: 'Flame' },
+							{ value: 'tree', label: 'Tree' },
+						]}
 					/>
-					{matchedShare && (
-						<span className="rule px-2 py-1 font-mono text-xs text-ink tabular-nums">
-							{matchedShare.msPerTick.toFixed(2)} ms/t ({matchedShare.pct.toFixed(1)}%)
-						</span>
-					)}
-					<div className="inline-flex rule">
-						{(['both', 'flame', 'tree'] as const).map((m) => (
-							<button
-								key={m}
-								type="button"
-								onClick={() => setMode(m)}
-								className={cn(
-									'px-2.5 py-1.5 font-mono text-xs capitalize',
-									mode === m ? 'bg-ink text-paper' : 'text-ink hover:tint-12',
-								)}
-							>
-								{m}
-							</button>
-						))}
-					</div>
 				</div>
 			</div>
 
-			{(mode === 'both' || mode === 'flame') && (
-				<div className="relative rule bg-paper p-3">
-					<div className="relative w-full overflow-hidden" style={{ height: `${svgH}px` }}>
+			{matched && (
+				<p className="-mt-2 font-mono text-[12px] leading-none tabular-nums">
+					{matched.n === 0 ? (
+						'No frame matches.'
+					) : (
+						<>
+							<b className="bg-ink px-1 font-normal text-paper">{matched.n}</b> {matched.n === 1 ? 'frame' : 'frames'} · {matched.msTick.toFixed(2)} ms a tick · {matched.pct.toFixed(1)}% of the tick
+						</>
+					)}
+				</p>
+			)}
+
+			{mode !== 'tree' && (
+				<figure className="m-0">
+					<div ref={flameRef} className="relative w-full overflow-hidden" style={{ height: (maxDepth + 1) * PITCH - (PITCH - ROW) }}>
 						{rects.map((r, i) => {
-							const isHit = needle.length > 0 && r.node.name.toLowerCase().includes(needle);
-							const dimmed = needle.length > 0 && !isHit;
-							const pct = (r.node.total_ns / rootTotal) * 100;
-							const msTick = r.node.total_ns / 1e6 / tickDiv;
-							const label = `${displayName(r.node.name)} (${msTick.toFixed(2)} ms · ${pct.toFixed(1)}%)`;
+							const hit = needle.length > 0 && r.node.name.toLowerCase().includes(needle);
+							const h: Heat = needle ? (hit ? 5 : 0) : heatOf(r.node, maxSelf);
+							const px = r.w * (width || 1000);
+							const isScope = r.depth === 0;
 							return (
 								<button
 									key={i}
 									type="button"
-									onClick={() => setZoomPath(r.path)}
-									onMouseMove={(e) => setHover({ rect: r, x: e.clientX, y: e.clientY })}
-									onMouseLeave={() => setHover(null)}
-									className={cn(
-										'absolute flex items-center overflow-hidden border border-paper px-1.5 text-left font-mono text-[11px] leading-none whitespace-nowrap text-paper hover:brightness-110',
-										dimmed && 'opacity-30',
-										isHit && 'outline-2 outline-ink',
-									)}
-									style={{
-										left: `${r.x * 100}%`,
-										width: `${r.w * 100}%`,
-										top: `${r.depth * (rowH + 2)}px`,
-										height: `${rowH}px`,
-										background: isHit ? '#9c2c2c' : r.color,
+									aria-label={`${displayName(r.node.name)}, ${(r.node.total_ns / 1e6 / tickDiv).toFixed(2)} ms a tick`}
+									onClick={() => (isScope ? zoomPath.length > 0 && setZoomPath(crumbs[crumbs.length - 2].path) : setZoomPath(r.path))}
+									onPointerMove={(e) => {
+										const b = e.currentTarget.getBoundingClientRect();
+										setHover({ rect: r, x: e.clientX, y: b.top, yb: b.bottom });
 									}}
+									onPointerLeave={() => setHover(null)}
+									onFocus={(e) => {
+										const b = e.currentTarget.getBoundingClientRect();
+										setHover({ rect: r, x: b.left + b.width / 2, y: b.top, yb: b.bottom });
+									}}
+									onBlur={() => setHover(null)}
+									className={cn(
+										'absolute flex items-center overflow-hidden text-left font-mono text-[11px] leading-none whitespace-nowrap outline-none',
+										isScope && zoomPath.length > 0 ? 'cursor-zoom-out' : isScope ? 'cursor-default' : 'cursor-zoom-in',
+										HEAT[h],
+										h === 5 ? 'text-paper hover:outline-2 hover:-outline-offset-4 hover:outline-paper focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-paper' : 'text-ink hover:outline-2 hover:-outline-offset-2 hover:outline-ink focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink',
+									)}
+									style={{ left: `${r.x * 100}%`, width: `max(1px, calc(${r.w * 100}% - 2px))`, top: r.depth * PITCH, height: ROW }}
 								>
-									{r.w > 0.055 && <span className="truncate">{label}</span>}
+									{px >= 44 && (
+										<span className={cn('truncate', h > 0 && h < 5 ? 'mx-1 bg-paper px-1 py-0.5' : 'px-1.5')}>
+											{displayName(r.node.name)}
+											{px >= 150 && <span className="ml-2 tabular-nums">{(r.node.total_ns / 1e6 / tickDiv).toFixed(2)}</span>}
+										</span>
+									)}
 								</button>
 							);
 						})}
 					</div>
-
-					{hover && (
-						<div
-							className="pointer-events-none fixed z-[60] -translate-x-1/2 -translate-y-[calc(100%+14px)] border border-ink bg-paper px-3 py-2 font-mono text-xs whitespace-nowrap"
-							style={{ left: hover.x, top: hover.y }}
-						>
-							<div className="font-medium text-ink">{displayName(hover.rect.node.name)}</div>
-							<div className="mt-1 grid gap-0.5 text-[11px] text-deep tabular-nums">
-								<div>
-									{(hover.rect.node.total_ns / 1e6 / tickDiv).toFixed(3)} ms/tick ({((hover.rect.node.total_ns / rootTotal) * 100).toFixed(2)}% of tick)
-								</div>
-								<div>
-									Self: {(hover.rect.node.self_ns / 1e6 / tickDiv).toFixed(3)} ms/tick · Calls/tick: {(hover.rect.node.calls / tickDiv).toFixed(1)}
-								</div>
-								{hover.rect.node.max_ns > 0 && <div>Peak: {(hover.rect.node.max_ns / 1e6).toFixed(2)} ms</div>}
-							</div>
-						</div>
-					)}
-				</div>
+					<figcaption className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 font-mono text-[11px] leading-none">
+						<span className="label">Own time</span>
+						<span className="inline-flex items-center gap-1.5">
+							<HeatSwatch h={0} /> none
+						</span>
+						<span className="inline-flex items-center gap-1">
+							{([1, 2, 3, 4, 5] as const).map((h) => (
+								<HeatSwatch key={h} h={h} />
+							))}
+						</span>
+						<span className="tabular-nums">up to {(maxSelf / 1e6 / tickDiv).toFixed(2)} ms a tick</span>
+					</figcaption>
+				</figure>
 			)}
 
-			{(mode === 'both' || mode === 'tree') && (
-				<div className="overflow-x-auto rule">
-					<table className="w-full border-collapse">
-						<thead>
-							<tr className="border-b border-ink bg-paper">
-								<th className="label py-2.5 pl-2 text-left font-normal">Scope</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">% Tick</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">% Parent</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">ms / tick</th>
-								<th className="label py-2.5 pr-3 text-right font-normal">Max</th>
-								<th className="label py-2.5 pr-2 text-right font-normal">Calls / tick</th>
-							</tr>
-						</thead>
-						<tbody>{renderTreeRows(focused, 0, '0', focused.total_ns)}</tbody>
-					</table>
-				</div>
+			{hover && (
+				<FloatTip x={hover.x} y={hover.y} yBelow={hover.yb}>
+					<b className="mb-1.5 block font-medium">{displayName(hover.rect.node.name)}</b>
+					<div className="mb-2 flex items-baseline gap-2 rule-b pb-2 whitespace-nowrap">
+						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{(hover.rect.node.total_ns / 1e6 / tickDiv).toFixed(2)}</b>
+						<span>ms a tick</span>
+						<span className="ml-auto tabular-nums">{((hover.rect.node.total_ns / tickTotal) * 100).toFixed(1)}% of tick</span>
+					</div>
+					<div className="grid gap-1">
+						<TipRow k="Own time" v={`${(hover.rect.node.self_ns / 1e6 / tickDiv).toFixed(2)} ms`} />
+						{zoomPath.length > 0 && <TipRow k="Of this scope" v={`${((hover.rect.node.total_ns / scopeTotal) * 100).toFixed(1)}%`} />}
+						<TipRow k="Calls a tick" v={hover.rect.node.calls / tickDiv >= 10 ? Math.round(hover.rect.node.calls / tickDiv).toLocaleString('en-US') : (hover.rect.node.calls / tickDiv).toFixed(1)} />
+						{hover.rect.node.max_ns > 0 && <TipRow k="Slowest" v={`${(hover.rect.node.max_ns / 1e6).toFixed(2)} ms`} />}
+					</div>
+				</FloatTip>
+			)}
+
+			{mode !== 'flame' && (
+				<DataTable
+					cols={[{ label: 'Scope' }, { label: 'Share of tick', num: true }, { label: 'Of parent', num: true }, { label: 'ms / tick', num: true }, { label: 'Own ms', num: true }, { label: 'Slowest', num: true }, { label: 'Calls / tick', num: true }]}
+					rows={treeRows}
+				/>
 			)}
 		</div>
 	);
