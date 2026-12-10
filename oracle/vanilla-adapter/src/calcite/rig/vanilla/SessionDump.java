@@ -366,7 +366,7 @@ public final class SessionDump {
                 int blocks = in.readShort();
                 int fluids = in.readShort();
                 int[] states = container(in, 4096, 8);
-                int[] biomes = container(in, 64, 3);
+                int[] biomes = container(in, 4096, 8);
                 a.add(blocks + " " + fluids + " states " + sha256(ints(states)) + " biomes " + sha256(ints(biomes)));
             }
         } catch (RuntimeException e) {
