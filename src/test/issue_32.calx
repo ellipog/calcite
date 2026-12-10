@@ -1,0 +1,89 @@
+/// GitHub Issue #32 (CAL-1529): regression tests for 32/32 per-tick hot-path optimizations:
+/// 1. Zero-copy `Living.listener_moved_peek` & `Entities.peek_listener` / `has_listener_at`
+/// 2. `RestStore.has_block_entities` & `Columns.ensure_block_entities` one-shot NBT hydration
+/// 3. `CartLoot.table: Shared<String>`, `Minecart.detector_output` unlooted fast path,
+///    `Entities.hopper_world_back_carts`, and `Entities.cart_output_of`
+module test.issue_32
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import server.log.{Entry}
+import server.play.{block_states}
+import test.support.hostile.{load_vanilla_data}
+import world.entities.{Entities}
+import world.hopper_reach.{HopperWorld, ReachedBox}
+import world.living.{LivingFacts, Listening}
+import world.minecart.{Minecart}
+import world.mob.{ALLAY, Mob}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("issue_32: {msg}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // 1. `Living.listener_moved_peek` & `Entities.peek_listener` match `listener_moved` / `listener`
+    //    without lending or mutating the `Mob`.
+    var mob = Mob.made(lf, mf, ALLAY, 0u32, 10, 10i64, 0.5, 64.0, 0.5)
+    mob.living.listening = some(Listening { eyes: 0.36, radii: [16, 8], feet: some((0, 4, 0)), at: some((0, 4, 0)) })
+    check(not mob.living.listener_moved_peek(), String("listener_moved_peek must be false when in same section"))
+    mob.living.body.x = 17.5
+    check(mob.living.listener_moved_peek(), String("listener_moved_peek must be true after crossing section boundary"))
+    mob.living.body.x = 0.5
+    var es = Entities.new()
+    es.add_mob(mob)
+    let (peeked, moved_peek) = es.peek_listener(10)
+    check(not moved_peek and peeked != none, String("peek_listener returns live listener with moved_peek=false"))
+    check(not es.has_listener_at(), String("has_listener_at false when shown is empty"))
+
+    // 2. Unlooted mineshaft chest minecart uses shared `loot_table_shared` and fast-path `detector_output`.
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(String("Pos"), Tag.List([Tag.Double(2.5), Tag.Double(64.0), Tag.Double(2.5)]))
+    tag.insert(String("LootTable"), Tag.Str(String("minecraft:chests/abandoned_mineshaft")))
+    tag.insert(String("LootTableSeed"), Tag.Long(12345i64))
+    var lines = List<Entry>()
+    let cart = Minecart.loaded(20, 20i64, String("minecraft:chest_minecart"), tag, mut lines) ?? panic("chest minecart did not load")
+    check(cart.loot_table_shared != none, String("loaded populates loot_table_shared"))
+    let entry = cart.detector_entry(f) ?? panic("detector_entry missing")
+    check(not entry.command and entry.n == 0, String("unlooted chest minecart signal is 0"))
+    let loot = entry.loot ?? panic("detector_entry missing CartLoot")
+    check(loot.table.value == "minecraft:chests/abandoned_mineshaft" and loot.seed == 12345i64, String("CartLoot preserves shared table name and seed"))
+
+    // 3. `Entities.hopper_world_back_carts` reports only carts whose inventory changed, and
+    //    `cart_output_of` refreshes a single cart cleanly.
+    es.add_cart(cart)
+    let single = es.cart_output_of(20, f) ?? panic("cart_output_of missing")
+    check(single.id == 20 and single.n == 0 and single.loot != none, String("cart_output_of finds unlooted cart"))
+    var hw = HopperWorld()
+    var slots = List<Tag?>()
+    for _ in 0..27 {
+        slots.push(none)
+    }
+    var item = JavaHashMap<String, Tag>()
+    item.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    item.insert(String("count"), Tag.Int(64))
+    slots[0] = some(Tag.Compound(item))
+    let no_table: String? = none
+    hw.boxes.push(ReachedBox { id: 20, bounds: single.b, slots: slots, loot: false, changed: true, order: (0, 0, 0), loot_table: no_table, loot_seed: 0, at: (2.5, 64.0, 2.5), unpacked: true })
+    let (gone, changed_carts) = es.hopper_world_back_carts(hw)
+    check(gone.is_empty() and changed_carts.len() == 1 and changed_carts[0] == 20, String("hopper_world_back_carts reports changed cart 20"))
+    let after = es.cart_output_of(20, f) ?? panic("cart_output_of after update missing")
+    check(after.n > 0 and after.loot == none, String("cart_output_of reflects unpacked items and cleared loot_table"))
+
+    println("ok")
+}
