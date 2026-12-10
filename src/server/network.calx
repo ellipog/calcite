@@ -2032,7 +2032,6 @@ impl MobMaker for MobMaking {
         return mob.variant_reads_structures(facts)
     }
 
-
     fn unobstructed(self, b: Aabb) -> bool {
         if self.region {
             return true
@@ -2399,7 +2398,6 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32 {
     }
     return m[key].number_int() ?? 0
 }
-
 
 fn air_stack() -> Tag {
     var m = JavaHashMap<String, Tag>()
@@ -19437,9 +19435,21 @@ impl Network {
         return self.world.scoreboard.team_serial(holder)
     }
 
+    // Whether the entity type `kind` is in `#minecraft:illager_friends` as the packs have it now
+    // (CAL-1423).
+    fn entity_is_illager_friend(self, kind: str, fallback: bool) -> bool {
+        let items = self.items else return fallback
+        let id = items.builtin_id("entity_type", String(kind)) else return fallback
+        return items.holder_set_has("entity_type", Tag.Str(String("#minecraft:illager_friends")), id)
+    }
+
     // What the player of `c` is to alliances, `isAlliedTo` (CAL-517): their UUID and team.
     fn player_side(self, c: Connection) -> Allegiance {
-        return Allegiance { uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none }, team: self.team_serial_of(c), player: true }
+        return Allegiance {
+            uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none },
+            team: self.team_serial_of(c), player: true,
+            illager_friend: self.entity_is_illager_friend("minecraft:player", false),
+        }
     }
 
     // The name of the team the entity of the UUID `u` is on, by its UUID, where it's on one,
@@ -19627,7 +19637,6 @@ impl Network {
         let pb = b.profile else return false
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
-
 
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
     // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
@@ -20611,7 +20620,6 @@ impl Network {
         return slots
     }
 
-
     // `MerchantMenu.updateSellItem` of the merchant's menu the player has open, as its offers
     // change (CAL-160): what its payments buy made again; what that tells the merchant.
     fn resold(mut self, con: mut Connection) -> List<Effect> {
@@ -20676,7 +20684,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
     }
-
 
     // `handlePlaceRecipe` (CAL-339): not as a spectator, on the menu they have open, by its ID,
     // where it's still valid, the recipe of the recipe book's display they name, where there's
@@ -25340,6 +25347,23 @@ impl Network {
         var rules = List<(i32, i32, bool)>()
         for (_, t) in self.world.scoreboard.teams {
             rules.push((t.serial, t.collision, t.friendly_fire))
+        }
+        if let items = self.items {
+            // `#illager_friends` as the packs have it now, before `read_teams` refreshes mobs'
+            // and vexes' allegiance flags (CAL-1423).
+            var illager_mobs = List<i32>()
+            var illager_players = false
+            var illager_stands = false
+            for name in items.builtin_tag_names("entity_type", "minecraft:illager_friends") {
+                if name == "minecraft:player" {
+                    illager_players = true
+                } else if name == "minecraft:armor_stand" {
+                    illager_stands = true
+                } else if let s = species_named(name.copy()) {
+                    illager_mobs.push(s)
+                }
+            }
+            es.list.illager_friends = some((illager_mobs, illager_players, illager_stands))
         }
         es.list.read_teams(if self.world.scoreboard.team_of.is_empty() { List<((i64, i64), i32)>() } else { self.world.scoreboard.uuid_teams() }, rules, here)
         es.list.elsewhere = self.hurters_elsewhere(d, es.list.hurters_missing())
@@ -33228,8 +33252,16 @@ impl Network {
         }
         if hurt and trident {
             // A trident's hurt: what its item's enchantments do after, then, of a living thing,
-            // its knockback, none as nothing fired it (CAL-200).
+            // `doKnockback` from `firedFromWeapon` if present (CAL-200, CAL-1423).
             all = self.arrow_post_attack(all, d, id, h, by, hit_with, context, unliving_hit)
+            if living {
+                if let w = weapon {
+                    let knock = self.arrow_enchanted(d, mut all, h, w.copy(), "minecraft:knockback", context, 0.0f32)
+                    if f64(knock) > 0.0 {
+                        all = self.arrow_knockback(all, h, f64(knock), avx, avz)
+                    }
+                }
+            }
         } else if hurt and living {
             if let w = weapon {
                 let knock = self.arrow_enchanted(d, mut all, h, w.copy(), "minecraft:knockback", context, 0.0f32)
@@ -39605,6 +39637,30 @@ impl Network {
     // that isn't adventure's, or a player owner not in adventure mode, it may; else only where its
     // own `can_break` holds of the block and its block entity, `AdventureModePredicate.test`, with
     // what that last tested kept, `adventure_given` (CAL-495).
+    // Whether any entity (including non-living) with UUID `uuid` exists in any loaded dimension,
+    // matching `EntityReference.getEntity(owner, level)` (CAL-1423).
+    fn has_entity_uuid(mut self, d: usize, list: Entities, uuid: (i64, i64)) -> bool {
+        if list.id_with_uuid(uuid) != none {
+            return true
+        }
+        for k in 0..self.entities.len() {
+            if k == d or self.entities[k] == none {
+                continue
+            }
+            let es = self.take_entities(k)
+            let found = es.list.id_with_uuid(uuid) != none
+            self.put_entities(k, es)
+            if found {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `Projectile.mayBreak` and `ownerCanBreakBlock` (CAL-495, CAL-1423): `#impact_projectiles`
+    // and `projectiles_can_break_blocks`; then its own `can_break` if it matches, else if no owner
+    // exists, non-Adventure default game type; if owner is a player, non-Adventure player mode;
+    // else (mob, stand, or non-living owner) `mob_griefing`.
     fn may_break(mut self, d: usize, list: Entities, s: BlockStruck) -> bool {
         if not self.impact_projectile(s.kind.copy()) or not self.world.projectiles_can_break_blocks {
             return false
@@ -39622,7 +39678,13 @@ impl Network {
                     free = self.world.mob_griefing
                 }
             },
-            none => free = not adventure_world,
+            none => {
+                let non_living_owner = match s.owner {
+                    some(u) => self.has_entity_uuid(d, list, u),
+                    none => false,
+                }
+                free = if non_living_owner { self.world.mob_griefing } else { not adventure_world }
+            },
         }
         if free {
             return true
@@ -40970,10 +41032,11 @@ impl Network {
         return self.owner_weapon_post_attack(all, d, s, target, false, by, context)
     }
 
-    // `doPostAttackEffects`' pass of the attacker's weapon, `getWeaponItem`, for the wind charge
-    // `s`'s hurt of `target`, a player or not (CAL-547): the main hand of its owner, `by`, a player
-    // or a mob, `item_source_post_attack`; nothing where no one living owns it.
-    fn owner_weapon_post_attack(mut self, es: own LevelEntities, d: usize, s: FireballHit, target: i32, player: bool, by: Shooter?, context: LootParams) -> LevelEntities {
+    // `doPostAttackEffects`' pass of the attacker's weapon, `getWeaponItem`, for a direct entity
+    // `direct` at `at` hurting `target`, a player or not (CAL-547, CAL-1423): the main hand of its
+    // owner, `by`, a player, mob, or armor stand, `item_source_post_attack`; nothing where no one
+    // living owns it.
+    fn owner_weapon_post_attack_at(mut self, es: own LevelEntities, d: usize, direct: i32, at: (f64, f64, f64), target: i32, player: bool, by: Shooter?, context: LootParams) -> LevelEntities {
         let all = es
         let o = by.copy() else return all
         var weapon: Tag? = none
@@ -40983,14 +41046,52 @@ impl Network {
                     weapon = held_in(c, 0)
                 }
             }
-        } else if o.mob and all.list.is_mob(o.id) {
-            weapon = all.list.mob(o.id).living.equipment[0].copy()
+        } else if o.mob {
+            if all.list.is_mob(o.id) {
+                weapon = all.list.mob(o.id).living.equipment[0].copy()
+            } else {
+                for k in 0..self.entities.len() {
+                    if k == d or self.entities[k] == none {
+                        continue
+                    }
+                    let other = self.take_entities(k)
+                    if other.list.is_mob(o.id) {
+                        weapon = other.list.mob(o.id).living.equipment[0].copy()
+                    }
+                    self.put_entities(k, other)
+                    if weapon != none {
+                        break
+                    }
+                }
+            }
+        } else if o.living != none {
+            if all.list.is_stand(o.id) {
+                weapon = all.list.stand(o.id).living.equipment[0].copy()
+            } else {
+                for k in 0..self.entities.len() {
+                    if k == d or self.entities[k] == none {
+                        continue
+                    }
+                    let other = self.take_entities(k)
+                    if other.list.is_stand(o.id) {
+                        weapon = other.list.stand(o.id).living.equipment[0].copy()
+                    }
+                    self.put_entities(k, other)
+                    if weapon != none {
+                        break
+                    }
+                }
+            }
         }
         if weapon == none {
             return all
         }
-        let h = ArrowHit { target: target, x: s.x, y: s.y, z: s.z, player: player }
-        return self.item_source_post_attack(all, d, h, by, weapon, context, s.id, false, none)
+        let h = ArrowHit { target: target, x: at.0, y: at.1, z: at.2, player: player }
+        return self.item_source_post_attack(all, d, h, by, weapon, context, direct, false, none)
+    }
+
+    fn owner_weapon_post_attack(mut self, es: own LevelEntities, d: usize, s: FireballHit, target: i32, player: bool, by: Shooter?, context: LootParams) -> LevelEntities {
+        return self.owner_weapon_post_attack_at(es, d, s.id, (s.x, s.y, s.z), target, player, by, context)
     }
 
     // `SmallFireball.onHit` of what the small fireball `s` struck in the level `d`, whose entities
@@ -41063,14 +41164,14 @@ impl Network {
         let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             let living_owner = match by {
-                some(o) => o.mob or o.player != none,
+                some(o) => o.mob or o.player != none or o.living != none,
                 none => false,
             }
             let (back, hurt) = if living_owner { self.fireball_hurts_by(all, d, s.copy(), target, by.copy(), 8.0f32, false, "minecraft:wither_skull", "wither_skull", 2) } else { self.fireball_hurts_by(all, d, s.copy(), target, none, 5.0f32, false, "minecraft:wither_skull", "magic", 0) }
             all = back
             if hurt {
-                // What it hit dead, its owner, a mob or a player, healed 5; what it wears done to
-                // it where alive, `doPostAttackEffects`, as `fireball_hurts_by` has it (CAL-401).
+                // What it hit dead, its living owner (mob, armor stand, or player) healed 5;
+                // what it wears done to it where alive, `doPostAttackEffects` (CAL-401, CAL-1423).
                 if living_owner and not self.hit_alive(all.list, target) {
                     if let o = by {
                         if o.mob {
@@ -41110,6 +41211,37 @@ impl Network {
                                 let (max_health, _) = player_maxes(con.player.attributes)
                                 heal(mut con.player.entity_data, 5.0f32, max_health)
                                 self.connections[slot] = some(con)
+                            }
+                        } else if o.living != none {
+                            // An armor stand owner is a `LivingEntity`, healed 5 on kill (CAL-1423).
+                            if let lf = self.living_facts.take() {
+                                if all.list.is_stand(o.id) {
+                                    if let lent = all.list.lend_stand(o.id) {
+                                        var a = lent
+                                        a.living.heal(lf, 5.0f32)
+                                        all.list.give_back_stand(a)
+                                    }
+                                } else {
+                                    for k in 0..self.entities.len() {
+                                        if k == d or self.entities[k] == none {
+                                            continue
+                                        }
+                                        var other = self.take_entities(k)
+                                        let has = other.list.is_stand(o.id)
+                                        if has {
+                                            if let lent = other.list.lend_stand(o.id) {
+                                                var a = lent
+                                                a.living.heal(lf, 5.0f32)
+                                                other.list.give_back_stand(a)
+                                            }
+                                        }
+                                        self.put_entities(k, other)
+                                        if has {
+                                            break
+                                        }
+                                    }
+                                }
+                                self.living_facts = some(lf)
                             }
                         }
                     }
@@ -41378,28 +41510,35 @@ impl Network {
             source.reflected_fireball = name == "minecraft:fireball" and o.player != none
         }
         let me = gone_looted(String(name), some((s.x, s.y, s.z)), s.name.copy())
+        let hit_context = LootParams { damage_source: true, attacker: if unattributed { some(me.copy()) } else { attacker.copy() }, direct_attacker: some(me.copy()), direct: unattributed, damage_tags: tags, damage_kind: kind }
         if all.list.is_mob(target) {
             let worn = all.list.mob(target).living.equipment.copy()
-            let hit = LootParams { damage_source: true, attacker: if unattributed { some(me.copy()) } else { attacker.copy() }, direct_attacker: some(me.copy()), direct: unattributed, damage_tags: tags, damage_kind: kind }
             let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, if plain { none } else { some(me) }, burns, false, none)
             let alive = back.list.is_mob(target) and back.list.mob(target).living.alive()
             let do_post = after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive)))
-            if do_post and back.list.is_mob(target) and self.any_enchanted(worn) {
-                // What it wears does after, `doPostAttackEffectsWithItemSource` (CAL-465): against
-                // the player or the mob that owns the fireball, as against their arrow.
+            if do_post {
                 var after = back
-                match by {
-                    some(o) => {
-                        if let slot = o.slot {
-                            after = self.mob_worn_against_arrow(after, d, target, slot, some(s.id), hit)
-                        } else if o.mob {
-                            after = self.mob_worn_on_mob_with(after, d, o.id, target, some(hit), some(s.id))
-                        }
-                    },
-                    // One no one owns, its own attacker, `fireball(this, null)` (CAL-465).
-                    none => if unattributed {
-                        after = self.mob_worn_against_itself(after, d, target, some(s.id), some(s.id), hit)
-                    },
+                if after.list.is_mob(target) and self.any_enchanted(worn) {
+                    // What it wears does after, `doPostAttackEffectsWithItemSource` (CAL-465): against
+                    // the player or the mob that owns the fireball, as against their arrow.
+                    match by {
+                        some(o) => {
+                            if let slot = o.slot {
+                                after = self.mob_worn_against_arrow(after, d, target, slot, some(s.id), hit_context.copy())
+                            } else if o.mob {
+                                after = self.mob_worn_on_mob_with(after, d, o.id, target, some(hit_context.copy()), some(s.id))
+                            }
+                        },
+                        // One no one owns, its own attacker, `fireball(this, null)` (CAL-465).
+                        none => if unattributed {
+                            after = self.mob_worn_against_itself(after, d, target, some(s.id), some(s.id), hit_context.copy())
+                        },
+                    }
+                }
+                after = self.bursts_now(after, d)
+                if not plain {
+                    after = self.owner_weapon_post_attack(after, d, s, target, false, by, hit_context)
+                    after = self.bursts_now(after, d)
                 }
                 return (after, hurt)
             }
@@ -41409,30 +41548,62 @@ impl Network {
             let (back, stand_hurt) = self.shoot_stand(all, d, target, source, stand_by, burns, false)
             let alive = back.list.is_stand(target) and back.list.stand(target).living.alive()
             let do_post = after_hit == 3 or (stand_hurt and (after_hit == 1 or (after_hit == 2 and alive)))
-            if do_post and back.list.is_stand(target) {
-                let cause: i32? = match by {
-                    some(o) => some(o.id),
-                    none => if unattributed { some(s.id) } else { none },
+            if do_post {
+                var after = back
+                if after.list.is_stand(target) {
+                    let cause: i32? = match by {
+                        some(o) => some(o.id),
+                        none => if unattributed { some(s.id) } else { none },
+                    }
+                    var params = hit_context.copy()
+                    params.this_entity = true
+                    params.this = some(after.list.stand(target).loot_entity())
+                    params.origin = some((after.list.stand(target).living.body.x, after.list.stand(target).living.body.y, after.list.stand(target).living.body.z))
+                    after = self.stand_worn_against(after, d, target, cause, some(s.id), params)
                 }
-                var params = LootParams { damage_source: true, attacker: if unattributed { some(me.copy()) } else { attacker.copy() }, direct_attacker: some(me.copy()), direct: unattributed, damage_tags: tags, damage_kind: kind }
-                params.this_entity = true
-                params.this = some(back.list.stand(target).loot_entity())
-                params.origin = some((back.list.stand(target).living.body.x, back.list.stand(target).living.body.y, back.list.stand(target).living.body.z))
-                return (self.stand_worn_against(back, d, target, cause, some(s.id), params), stand_hurt)
+                after = self.bursts_now(after, d)
+                if not plain {
+                    after = self.owner_weapon_post_attack(after, d, s, target, false, by, hit_context)
+                    after = self.bursts_now(after, d)
+                }
+                return (after, stand_hurt)
             }
             return (back, stand_hurt)
         }
         if all.list.is_crystal(target) {
             // An end crystal, broken and detonated in `onHitEntity` (CAL-1419).
-            return self.shoot_crystal(all, d, target, source)
+            let (back, crystal_hurt) = self.shoot_crystal(all, d, target, source)
+            let alive = back.list.is_crystal(target)
+            let do_post = not plain and (after_hit == 3 or (crystal_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
+            if do_post {
+                var after = self.owner_weapon_post_attack(back, d, s, target, false, by, hit_context)
+                after = self.bursts_now(after, d)
+                return (after, crystal_hurt)
+            }
+            return (back, crystal_hurt)
         }
         if let (dragon, part) = all.list.part_of(target) {
             let (back, part_hurt, _) = self.shoot_mob(all, d, dragon, source, amount, attacker, some(me), burns, false, some(part))
+            let alive = back.list.is_mob(dragon) and back.list.mob(dragon).living.alive()
+            let do_post = not plain and (after_hit == 3 or (part_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
+            if do_post {
+                var after = self.owner_weapon_post_attack(back, d, s, target, false, by, hit_context)
+                after = self.bursts_now(after, d)
+                return (after, part_hurt)
+            }
             return (back, part_hurt)
         }
         if all.list.is_cart(target) or all.list.is_boat(target) {
             // A boat or a minecart (CAL-417, CAL-1496).
-            return self.shoot_vehicle(all, d, target, source, amount, burns, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
+            let (back, veh_hurt) = self.shoot_vehicle(all, d, target, source, amount, burns, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
+            let alive = back.list.is_cart(target) or back.list.is_boat(target)
+            let do_post = not plain and (after_hit == 3 or (veh_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
+            if do_post {
+                var after = self.owner_weapon_post_attack(back, d, s, target, false, by, hit_context)
+                after = self.bursts_now(after, d)
+                return (after, veh_hurt)
+            }
+            return (back, veh_hurt)
         }
         if all.list.is_unliving_target(target) {
             // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet; set
@@ -41442,6 +41613,12 @@ impl Network {
             if burns and other_hurt {
                 after.list.ignite_hanging(target, 100)
             }
+            let alive = self.hit_alive(after.list, target)
+            let do_post = not plain and (after_hit == 3 or (other_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
+            if do_post {
+                after = self.owner_weapon_post_attack(after, d, s, target, false, by, hit_context)
+                after = self.bursts_now(after, d)
+            }
             return (after, other_hurt)
         }
         self.put_entities(d, all)
@@ -41450,6 +41627,7 @@ impl Network {
             if let held = self.connections[slot].take() {
                 var con = held
                 var worn_after = false
+                var weapon_after = false
                 if let lf = self.living_facts.take() {
                     let fire = con.player.fire
                     if burns {
@@ -41468,7 +41646,8 @@ impl Network {
                     }
                     let alive = player_alive(con)
                     let do_post = after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive)))
-                    worn_after = do_post and not plain and self.any_enchanted(worn_by(con))
+                    weapon_after = do_post and not plain
+                    worn_after = weapon_after and self.any_enchanted(worn_by(con))
                     self.living_facts = some(lf)
                 }
                 if worn_after {
@@ -41506,6 +41685,12 @@ impl Network {
                 } else {
                     self.connections[slot] = some(con)
                     self.grants_due_slots()
+                }
+                if weapon_after {
+                    let back = self.take_entities(d)
+                    let done = self.owner_weapon_post_attack(back, d, s, target, true, by, hit_context)
+                    self.put_entities(d, done)
+                    self.run_bursts(d)
                 }
             }
         }
@@ -41783,7 +41968,13 @@ impl Network {
         let doser = Doser { id: b.id, uuid: b.uuid, name: none, kind: String("minecraft:evoker_fangs"), owner: b.owner, x: b.x, y: b.y, z: b.z }
         let r = b.reach
         let owner_side = match owner {
-            some(o) => all.list.side_of(o.id),
+            some(o) => match o.slot {
+                some(slot) => match self.connections[slot] {
+                    some(c) => some(self.player_side(c)),
+                    none => none,
+                },
+                none => all.list.side_of(o.id),
+            },
             none => none,
         }
         // Mobs and players in one pass, in the order their sections give them, all found before
@@ -41842,12 +42033,14 @@ impl Network {
                 if let o = owner {
                     let context = LootParams { damage_source: true, attacker: attacker.copy(), direct_attacker: some(fangs.copy()), direct: false, damage_tags: some(types.tags_of(source.kind)), damage_kind: source.kind }
                     if o.mob {
-                        all = self.mob_worn_on_mob_with(all, d, o.id, id, some(context), some(b.id))
+                        all = self.mob_worn_on_mob_with(all, d, o.id, id, some(context.copy()), some(b.id))
                     } else if all.list.is_mob(id) and self.any_enchanted(all.list.mob(id).living.equipment.copy()) {
                         if let slot = o.slot {
-                            all = self.mob_worn_against_arrow(all, d, id, slot, some(b.id), context)
+                            all = self.mob_worn_against_arrow(all, d, id, slot, some(b.id), context.copy())
                         }
                     }
+                    all = self.bursts_now(all, d)
+                    all = self.owner_weapon_post_attack_at(all, d, b.id, (b.x, b.y, b.z), id, false, owner, context)
                 }
             }
             self.put_entities(d, all)
@@ -41885,12 +42078,14 @@ impl Network {
             return
         }
         var source = Damage { kind: types.id("magic") }
+        var attacker: LootEntity? = none
         var blame = Blame()
         if owner != none {
             let es2 = self.take_entities(d)
-            let (s, _, bl) = self.splash_source(d, es2.list, doser.copy(), types.id("indirect_magic"), tx, tz)
+            let (s, a, bl) = self.splash_source(d, es2.list, doser.copy(), types.id("indirect_magic"), tx, tz)
             self.put_entities(d, es2)
             source = s
+            attacker = a
             blame = bl
         }
         var con = self.connections[slot].take() else return
@@ -41899,23 +42094,45 @@ impl Network {
             hurt = self.hurt_player_by(mut con, held, source, 6.0f32, blame)
             self.living_facts = some(held)
         }
-        // What they wear does to the mob that owns the fangs, `doPostAttackEffects` (CAL-493).
+        let target_id = con.player.entity_id
+        // What they wear does to the living owner of the fangs (mob or player), and the owner's
+        // weapon's post-attack effects, `doPostAttackEffects` (CAL-493, CAL-1423).
+        var from_player: usize? = none
+        var worn_after = false
+        var post_context: LootParams? = none
         if hurt {
             if let o = owner {
+                let fangs = gone_looted(String("minecraft:evoker_fangs"), some((b.x, b.y, b.z)), b.name.copy())
+                let context = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(self.brief_of(con)), damage_source: true, attacker: some(attacker.copy() ?? fangs.copy()), direct_attacker: some(fangs), direct: false, damage_tags: some(types.tags_of(source.kind)), damage_kind: source.kind }
+                post_context = some(context.copy())
                 if o.mob {
-                    var es3 = self.take_entities(d)
-                    if let lent = es3.list.lend_mob(o.id) {
-                        self.put_entities(d, es3)
-                        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
-                        let touched = self.victim_post_attack_by(mut con, d, lent, context, some(b.id))
-                        es3 = self.take_entities(d)
-                        es3.list.give_back_mob(touched)
+                    if let ad = self.mob_dim_from(d, o.id) {
+                        var es3 = self.take_entities(ad)
+                        if let lent = es3.list.lend_mob(o.id) {
+                            self.put_entities(ad, es3)
+                            let touched = self.victim_post_attack_in(mut con, d, ad, lent, context, some(b.id))
+                            es3 = self.take_entities(ad)
+                            es3.list.give_back_mob(touched)
+                        }
+                        self.put_entities(ad, es3)
                     }
-                    self.put_entities(d, es3)
+                } else if o.player != none {
+                    from_player = o.slot
+                    worn_after = self.any_enchanted(worn_by(con))
                 }
             }
         }
         self.connections[slot] = some(con)
+        self.grants_due_slots()
+        if let ctx = post_context {
+            if worn_after {
+                self.player_worn_against(d, slot, from_player, none, none, some(b.id), ctx.copy(), "evoker fangs")
+            }
+            let back = self.take_entities(d)
+            let done = self.owner_weapon_post_attack_at(back, d, b.id, (b.x, b.y, b.z), target_id, true, owner, ctx)
+            self.put_entities(d, done)
+            self.run_bursts(d)
+        }
     }
 
     // The damage a thrown potion or cloud `s` deals what's at tx, tz across in the level `d`,
@@ -52306,11 +52523,11 @@ impl Network {
             if let t = team {
                 vex.team = self.put_on_team(Uuid.new(vex.living.body.uuid.0, vex.living.body.uuid.1).to_string(), t.copy())
             }
-            // Its root owner the evoker, here, an illager, on that team, as its level reads it
-            // from its next tick, `getRootOwner`.
+            // Its root owner the evoker, here, on that team, as its level reads it from its next
+            // tick, `getRootOwner` (CAL-1423).
             vex.owner_here = true
             vex.owner_team = vex.team
-            vex.owner_illager_friend = true
+            vex.owner_illager_friend = self.entity_is_illager_friend("minecraft:evoker", true)
             for m in maker.made {
                 self.add_mob(d, m.copy())
             }
@@ -53526,7 +53743,6 @@ impl Network {
         return self.blast_hurt(all, d, source, id, kinds.kind, 5.0f32)
     }
 
-
     // `addFreshEntity` of the evoker fangs `p` in the level `d` (CAL-200), as `add_knot` adds a
     // leash knot, their tracker a fangs', `of_fangs`.
     fn add_fangs(mut self, d: usize, p: own EvokerFangs) {
@@ -54186,7 +54402,6 @@ impl Network {
         }
         return ids
     }
-
 
     // `updateNeighbourForOutputSignal` of a frame's block `at` in the level `d` as its item or
     // turn changes (CAL-354), from air.
@@ -84696,20 +84911,28 @@ impl Network {
         return some(asks)
     }
 
+    // `m.loot_entity()` with live `Raider.hasRaid` (`getRaidAt`) for level `d` (CAL-1423).
+    fn mob_loot_in(self, d: usize, m: Mob) -> LootEntity {
+        let base = m.loot_entity()
+        return self.raider_looted(d, some(base), m.raid != none, m.living.body.x, m.living.body.y, m.living.body.z) ?? m.loot_entity()
+    }
+
     // The mob `m` of the level `d`, held apart from its entities, as an enchantment's effects and a
     // damage's context read it: `loot_entity`, with what the enchantments' requirements ask of it,
     // `mob_asked` (CAL-825), and the entities about it, `lent_related` (CAL-962).
     fn mob_brief(mut self, d: usize, m: Mob) -> LootEntity {
-        let asks = self.enchant_asks_in(d) else return m.loot_entity()
-        let out = mob_asked(m, m.loot_entity(), asks.copy())
+        let base = self.mob_loot_in(d, m)
+        let asks = self.enchant_asks_in(d) else return base
+        let out = mob_asked(m, base, asks.copy())
         return self.lent_related(d, out, m.living.body, m.target, true, asks, List<(i32, LootEntity)>())
     }
 
     // `mob_brief` of the mob `m` where the player of `con`, out of the connections, may be about
     // it, as what it targets or what it rides (CAL-962).
     fn mob_brief_by(mut self, d: usize, m: Mob, con: Connection) -> LootEntity {
-        let asks = self.enchant_asks_in(d) else return m.loot_entity()
-        let out = mob_asked(m, m.loot_entity(), asks.copy())
+        let base = self.mob_loot_in(d, m)
+        let asks = self.enchant_asks_in(d) else return base
+        let out = mob_asked(m, base, asks.copy())
         var extra = List<(i32, LootEntity)>()
         if asks.related {
             if let e = self.looted(con) {
@@ -84753,15 +84976,17 @@ impl Network {
 
     // `mob_brief` with the level `d`'s entities `list` in hand, taken out of the level (CAL-962).
     fn mob_brief_in(mut self, d: usize, list: Entities, m: Mob) -> LootEntity {
-        let asks = self.enchant_asks_in(d) else return m.loot_entity()
-        let out = mob_asked(m, m.loot_entity(), asks.copy())
+        let base = self.mob_loot_in(d, m)
+        let asks = self.enchant_asks_in(d) else return base
+        let out = mob_asked(m, base, asks.copy())
         return self.lent_related_in(d, list, out, m.living.body, m.target, true, asks, List<(i32, LootEntity)>())
     }
 
     // `mob_brief_by` with the level `d`'s entities `list` in hand (CAL-962).
     fn mob_brief_in_by(mut self, d: usize, list: Entities, m: Mob, con: Connection) -> LootEntity {
-        let asks = self.enchant_asks_in(d) else return m.loot_entity()
-        let out = mob_asked(m, m.loot_entity(), asks.copy())
+        let base = self.mob_loot_in(d, m)
+        let asks = self.enchant_asks_in(d) else return base
+        let out = mob_asked(m, base, asks.copy())
         var extra = List<(i32, LootEntity)>()
         if asks.related {
             if let e = self.looted(con) {
@@ -88871,6 +89096,17 @@ impl Network {
             blame.cause = cs.name.copy()
             blame.weapon = cs.weapon.copy()
             attacker = cs.loot.copy()
+            // `Ghast.isReflectedFireball`: `direct instanceof LargeFireball && cause instanceof Player`
+            // (CAL-1423).
+            if cs.player != none {
+                if let Picked.Entity(dd, did) = dp {
+                    let des = self.take_entities(dd)
+                    if let p = des.list.picking(did) {
+                        dmg.reflected_fireball = p.kind == "minecraft:fireball"
+                    }
+                    self.put_entities(dd, des)
+                }
+            }
         }
         // Who's behind it as an armor stand asks, `ArmorStand.hurtServer` (CAL-498): a mob
         // without `mob_griefing`, a player who may not build.
@@ -90623,7 +90859,7 @@ impl Network {
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
-        let tp =TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
+        let tp = TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
         var lines = List<Entry>()
         let found = self.levels[d].template_bounds_kept(tp.copy(), x, y, z, mut lines, true)
         for e in lines {
@@ -92514,7 +92750,6 @@ impl Network {
         return self.world.dims[d].id.to_string()
     }
 
-
     // `tellraw`, `TellRawCommand`: the message, resolved for each player named in turn, sent
     // them as a system message, giving how many (CAL-165).
     fn tellraw(mut self, source: Source, targets: own Selector, message: own Component) -> i32 ! Failure {
@@ -92877,7 +93112,6 @@ impl Network {
         return none
     }
 
-
     // The players in the level `d`, in the order they came into it, as `ServerLevel.players()`
     // has them.
     fn level_order(self, d: usize) -> List<usize> {
@@ -93162,7 +93396,6 @@ impl Network {
             },
         }
     }
-
 
     // `pregen`, as Chunky's commands: starting, pausing, carrying on with and cancelling the
     // tasks, a dimension's each, saying how they go, and choosing what the source's next one
@@ -110674,7 +110907,6 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
-
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
 fn advancement_holder_name(a: Advancements, i: usize) -> Component {
@@ -113249,7 +113481,6 @@ fn shown_of(h: HolderFound) -> Tag? {
         none => none,
     }
 }
-
 
 // `Objective.getFormattedDisplayName`: the objective's display name, pointed at showing its name,
 // in brackets.

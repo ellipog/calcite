@@ -1,0 +1,692 @@
+/// Unit tests for CAL-1423 (Round 27 pack/command gaps verified against Vanilla 26.4):
+///  1. `ThrownTrident.onHitEntity`: runs `arrow_knockback` when `firedFromWeapon` (`weapon`) is set.
+///  2. `WitherSkull.onHitEntity`: treats `ArmorStand` owner as `LivingEntity` (8.0F `wither_skull`
+///     damage and 5.0F heal on kill).
+///  3. `fireball_hurts_by`: runs attacker weapon `POST_ATTACK` enchantment effects for mob and
+///     player victims.
+///  4. `WindCharge.tick` / `deflect`: checks `no_deflect > 0` before decrementing `no_deflect`,
+///     skipping reversal and `onHit` during the first 5 ticks and deflecting after.
+///  8. `Projectile.ownerCanBreakBlock`: non-living owners use `mob_griefing` instead of treating
+///     them as unowned (`not adventure_world`).
+///  9. `ZombieVillager.readAdditionalSaveData`: resets `DATA_CONVERTING_ID` and `cure_time` when
+///     `ConversionTime == -1`.
+/// 10. `Ghast.isInvulnerableTo` / `hurtServer` / `/damage`: `Invulnerable:1b` blocks creative
+///     players; reflected fireball bypasses all `super.isInvulnerableTo` (including
+///     `damage_immunity`) and returns `true`; `/damage` sets `reflected_fireball`.
+/// 11. `Piglin.finalizeSpawn`: guards weapon equip with `if not self.baby()`.
+/// 12. `LongDistancePatrolGoal`: handles `GOAL_CONTINUE` as `canUse()` so the goal stays running.
+/// 13. `Vindicator.readAdditionalSaveData`: only reads/saves `Johnny` on `VINDICATOR` and clears
+///     it when absent or `0b`.
+/// 14. `Mob.loot_entity()`: checks `getRaidAt(pos)` (`raids_near`) for non-death `RaiderPredicate`.
+/// 15. `AbstractIllager.considersEntityAsAlly`: uses dynamic `#minecraft:illager_friends` tag for
+///     mobs, vex owners, armor stands, and players.
+/// 16. `EvokerFangs.dealDamageTo`: runs victim worn armor and attacker weapon `doPostAttackEffects`
+///     for player-owned fangs hitting another player.
+/// 17. `VexCopyOwnerTargetGoal`: reads `target_unchecked()` for brain-based owners (e.g. Piglin).
+module test.cal_1423
+
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import random.source.{RandomSource}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, entity_tagged, load_vanilla_data, one_player, packet, stopped, with_enchantment_effect}
+import world.attributes.{Wearing}
+import world.body.{BodyFacts, EntitySound}
+import world.brain.{MEMORY_ATTACK_TARGET, Memo}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Warding}
+import world.loot.{LootParams}
+import world.mob.{EVOKER, Making, MONSTER_OWN, Mob, MobLight, Occasion, PIGLIN, PILLAGER, VEX, ZOMBIE, ZOMBIE_VILLAGER}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.raids.{RaidView}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+struct FlatWorld {
+    stone: u32
+}
+
+impl CollisionBlocks for FlatWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= 0 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for FlatWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+impl MobLight for FlatWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = (x, y, z)
+        return 0.0f32
+    }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return true
+    }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = (x, y, z)
+        return none
+    }
+    fn bright_outside(self) -> bool {
+        return false
+    }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+impl NavLevel for FlatWorld {
+    fn level_time(self) -> i64 {
+        return 0
+    }
+    fn top_y(self) -> i32 {
+        return 319
+    }
+    fn sent_first(self) -> u64 {
+        return 0
+    }
+    fn sent_total(self) -> u64 {
+        return 0
+    }
+    fn sent_at(self, i: u64) -> SentBlock {
+        return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 }
+    }
+}
+
+impl Rain for FlatWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+impl Warding for FlatWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for FlatWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = (x, y, z)
+        return GatewayExit.Nowhere
+    }
+    fn gateways_allowed(self) -> bool {
+        return false
+    }
+    fn end_leads_within(self) -> bool {
+        return false
+    }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        return none
+    }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+}
+
+struct NoWear {}
+
+impl StackSizes for NoWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+struct NoMaker {}
+
+impl Making for NoMaker {
+    fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? {
+        _ = (species, x, y, z, biome)
+        return none
+    }
+    fn add_made(mut self, mob: own Mob) {
+        _ = mob
+    }
+    fn add_passenger(mut self, mob: own Mob) {
+        _ = mob
+    }
+    fn dismount_made(mut self, rider: i32, vehicle: i32) -> (f64, f64, f64)? {
+        _ = (rider, vehicle)
+        return none
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn entity_type_id(registries: Registries, name: str) -> i32 {
+    let ei = registries.find_builtin(String("entity_type"))!
+    return registries.builtin[ei].id(Identifier { namespace: "minecraft", path: String(name) })!
+}
+
+fn parse_float(out: String) -> f64 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f64.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_vec3(out: String) -> (f64, f64, f64) {
+    let lo = out.find("[") ?? panic("expected '[' in vec3 output: {out}")
+    let hi = out.find("]") ?? panic("expected ']' in vec3 output: {out}")
+    let parts = out[lo + 1..hi].split(",")
+    assert(parts.len() == 3, "expected 3 values in vec3 output: {out}")
+    var vals = List<f64>()
+    for p in parts {
+        var s = p.trim()
+        if s.ends_with("d") or s.ends_with("f") {
+            s = s[0..s.len() - 1]
+        }
+        vals.push(f64.parse(s) ?? panic("bad coord '{s}' in: {out}"))
+    }
+    return (vals[0], vals[1], vals[2])
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_direct_mob_and_entities(v)
+    test_projectiles_and_mobs_rig(v, rsa)
+    test_fireball_attacker_post_attack(v, rsa)
+    test_wind_charge_no_deflect_order(v, rsa)
+    test_dynamic_illager_friends_rig(v, rsa)
+    test_evoker_fangs_player_to_player_thorns(v, rsa)
+    println("ok")
+}
+
+// Direct unit tests for Items 9, 11, 12, 14, 15, 17.
+fn test_direct_mob_and_entities(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    let w = FlatWorld { stone: f.default_state(f.block_named(String("minecraft:stone"))!) }
+
+    // Item 9: `ZombieVillager.readAdditionalSaveData` resets `DATA_CONVERTING_ID` and `cure_time`
+    // when `ConversionTime == -1` (or omitted).
+    let zv_kind = u32.wrap(entity_type_id(v.registries.value, "zombie_villager"))
+    var zv = Mob.made(lf, mf, ZOMBIE_VILLAGER, zv_kind, 1, 10, 0.5, 1.0, 0.5)
+    var lines = List<Entry>()
+    let curing_tag = match parse_snbt(String("\{ConversionTime:200\}"))! {
+        Tag.Compound(c) => c,
+        _ => panic("not a compound"),
+    }
+    assert(zv.load_onto(lf, curing_tag, mut lines), "zv load curing failed")
+    assert(zv.living.data.flag(MONSTER_OWN + 4) and zv.cure_time == 200, "Item 9: expected zv converting with cure_time=200")
+    let stop_tag = match parse_snbt(String("\{ConversionTime:-1\}"))! {
+        Tag.Compound(c) => c,
+        _ => panic("not a compound"),
+    }
+    assert(zv.load_onto(lf, stop_tag, mut lines), "zv load -1 failed")
+    assert(not zv.living.data.flag(MONSTER_OWN + 4) and zv.cure_time == -1, "Item 9: expected DATA_CONVERTING_ID=false and cure_time=-1 after ConversionTime:-1")
+
+    // Item 11: `Piglin.finalizeSpawn` guards spawn weapon equip with `if not self.baby()`.
+    let piglin_kind = u32.wrap(entity_type_id(v.registries.value, "piglin"))
+    var maker = NoMaker {}
+    for seed in 1i64..25i64 {
+        var piglin = Mob.made(lf, mf, PIGLIN, piglin_kind, 2, 20 + seed, 0.5, 1.0, 0.5)
+        piglin.set_piglin_baby(true)
+        var r = LegacyRandom.new(seed)
+        _ = piglin.finalize_spawn(none, Occasion.plain(), mut maker, mut r)
+        assert(piglin.baby(), "Item 11: piglin must stay baby")
+        assert(piglin.living.equipment[0] == none, "Item 11: pre-existing baby piglin must not equip a mainhand weapon (seed={seed})")
+    }
+
+    // Item 12: `LongDistancePatrolGoal` handles `GOAL_CONTINUE` as `canUse()` so it stays active
+    // across goal ticks without stopping and restarting every 2 ticks.
+    let pillager_kind = u32.wrap(entity_type_id(v.registries.value, "pillager"))
+    var pstore = Entities.new()
+    pstore.difficulty = 2
+    var p1 = Mob.made(lf, mf, PILLAGER, pillager_kind, 10, 100, 0.5, 1.0, 0.5)
+    p1.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    p1.living.body.on_ground = true
+    p1.patrolling = true
+    p1.patrol_leader = true
+    p1.patrol_target = some((50, 1, 50))
+    var p2 = Mob.made(lf, mf, PILLAGER, pillager_kind, 11, 110, 2.5, 1.0, 0.5)
+    p2.living.snap_to(2.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    p2.living.body.on_ground = true
+    p2.patrolling = true
+    p2.patrol_target = some((50, 1, 50))
+    pstore.add_mob(p1)
+    pstore.add_mob(p2)
+    var psounds = List<EntitySound>()
+    for tick in 0..6 {
+        pstore.game_time = i64(tick)
+        pstore.begin_tick()
+        while pstore.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut psounds) {}
+        pstore.end_tick()
+    }
+    let pm = pstore.mob(10)
+    assert(pm.goals.running(0), "Item 12: LongDistancePatrolGoal (index 0) must remain running across GOAL_CONTINUE ticks")
+
+    // Item 14: `Mob.loot_entity()` checks `getRaidAt(pos)` via `raids_near` even when `raid == none`.
+    var rstore = Entities.new()
+    rstore.raids = [RaidView { id: 7, active: true, over: false, loss: false, center: (0, 1, 0), groups_spawned: 1 }]
+    let near_raider = Mob.made(lf, mf, PILLAGER, pillager_kind, 20, 200, 10.5, 1.0, 10.5)
+    let far_raider = Mob.made(lf, mf, PILLAGER, pillager_kind, 21, 210, 200.5, 1.0, 200.5)
+    rstore.add_mob(near_raider)
+    rstore.add_mob(far_raider)
+    assert(rstore.mob(20).loot_entity().raider == some((true, false)), "Item 14: unjoined raider inside raid radius must have has_raid=true")
+    assert(rstore.mob(21).loot_entity().raider == some((false, false)), "Item 14: unjoined raider outside raid radius must have has_raid=false")
+
+    // Item 15: `AbstractIllager.considersEntityAsAlly` uses dynamic `#minecraft:illager_friends`.
+    let evoker_kind = u32.wrap(entity_type_id(v.registries.value, "evoker"))
+    let zombie_kind = u32.wrap(entity_type_id(v.registries.value, "zombie"))
+    let vex_kind = u32.wrap(entity_type_id(v.registries.value, "vex"))
+    var astore = Entities.new()
+    astore.illager_friends = some(([ZOMBIE], true, true))
+    let ev = Mob.made(lf, mf, EVOKER, evoker_kind, 30, 300, 0.5, 1.0, 0.5)
+    let zb = Mob.made(lf, mf, ZOMBIE, zombie_kind, 31, 310, 2.5, 1.0, 0.5)
+    let pl = Mob.made(lf, mf, PILLAGER, pillager_kind, 32, 320, 4.5, 1.0, 0.5)
+    var vx_z = Mob.made(lf, mf, VEX, vex_kind, 33, 330, 6.5, 1.0, 0.5)
+    vx_z.vex_owner = some(zb.living.body.uuid)
+    var vx_p = Mob.made(lf, mf, VEX, vex_kind, 34, 340, 8.5, 1.0, 0.5)
+    vx_p.vex_owner = some(pl.living.body.uuid)
+    astore.add_mob(ev)
+    astore.add_mob(zb)
+    astore.add_mob(pl)
+    astore.add_mob(vx_z)
+    astore.add_mob(vx_p)
+    astore.read_teams(List<((i64, i64), i32)>(), List<(i32, i32, bool)>(), List<((i64, i64), i32?)>())
+    let ev_side = astore.side_of(30)!
+    assert(ev_side.allied(astore.side_of(31)!), "Item 15: Evoker must consider Zombie ally when Zombie is in #illager_friends")
+    assert(not ev_side.allied(astore.side_of(32)!), "Item 15: Evoker must NOT consider Pillager ally when Pillager is removed from #illager_friends")
+    assert(ev_side.allied(astore.side_of(33)!), "Item 15: Evoker must consider Vex owned by #illager_friends Zombie an ally")
+    assert(not ev_side.allied(astore.side_of(34)!), "Item 15: Evoker must NOT consider Vex owned by non-#illager_friends Pillager an ally")
+
+    // Item 17: `VexCopyOwnerTargetGoal` reads `target_unchecked()` for brain-based owners.
+    var vstore = Entities.new()
+    vstore.difficulty = 2
+    var piglin_owner = Mob.made(lf, mf, PIGLIN, piglin_kind, 40, 400, 0.5, 1.0, 0.5)
+    piglin_owner.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    piglin_owner.living.body.on_ground = true
+    piglin_owner.living.ai_on = false
+    if let held = piglin_owner.brain.take() {
+        var br = held
+        br.set(MEMORY_ATTACK_TARGET, Memo.Entity(42))
+        piglin_owner.brain = some(br)
+    }
+    let owner_uuid = piglin_owner.living.body.uuid
+    var vex = Mob.made(lf, mf, VEX, vex_kind, 41, 410, 1.5, 2.0, 0.5)
+    vex.living.snap_to(1.5, 2.0, 0.5, 0.0f32, 0.0f32)
+    vex.vex_owner = some(owner_uuid)
+    let prey = Mob.made(lf, mf, ZOMBIE, zombie_kind, 42, 420, 3.5, 1.0, 0.5)
+    vstore.add_mob(piglin_owner)
+    vstore.add_mob(vex)
+    vstore.add_mob(prey)
+    vstore.begin_tick()
+    var vsounds = List<EntitySound>()
+    while vstore.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut vsounds) {}
+    vstore.end_tick()
+    assert(vstore.mob(41).owner_target == some(42), "Item 17: Vex must copy brain-based Piglin owner's attack target via target_unchecked()")
+    println("ok direct_mob_and_entities (items 9, 11, 12, 14, 15, 17)")
+}
+
+// Server rig tests for Items 1, 2, 8, 9, 10, 13.
+fn test_projectiles_and_mobs_rig(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1423-rig1"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Item 1: `ThrownTrident.onHitEntity` runs `arrow_knockback` when `weapon` (`firedFromWeapon`)
+    // has `minecraft:knockback` (e.g. Punch II bow).
+    rig.console(String("summon minecraft:husk 10.5 -60 0.5 \{NoAI:1b,Tags:[\"i1_husk\"]\}"))
+    rig.console(String("summon minecraft:trident 9.7 -59.0 0.5 \{Motion:[1.0d,0.0d,0.0d],weapon:\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:punch\":2\}\}\}\}"))
+    rig.tick()
+    rig.tick()
+    let (h1x, _, _) = parse_vec3(answer(mut rig, String("data get entity @e[tag=i1_husk,limit=1] Motion")))
+    let h1_hp = parse_float(answer(mut rig, String("data get entity @e[tag=i1_husk,limit=1] Health")))
+    assert(h1_hp < 20.0, "Item 1: expected trident to damage husk, hp={h1_hp}")
+    assert(h1x > 0.3, "Item 1: expected trident with Punch II weapon to knock husk east, vx={h1x}")
+
+    // Item 2: `WitherSkull.onHitEntity` treats ArmorStand owner as LivingEntity (8.0F damage +
+    // 5.0F heal on kill).
+    rig.console(String("summon minecraft:armor_stand 20.5 -60 0.5 \{UUID:[I;101,102,103,104],Health:10.0f,Tags:[\"i2_stand\"]\}"))
+    rig.console(String("summon minecraft:villager 24.5 -60 0.5 \{NoAI:1b,Health:20.0f,Tags:[\"i2_live\"]\}"))
+    rig.console(String("summon minecraft:wither_skull 23.8 -59.0 0.5 \{Owner:[I;101,102,103,104],Motion:[1.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    rig.tick()
+    let live_hp = parse_float(answer(mut rig, String("data get entity @e[tag=i2_live,limit=1] Health")))
+    assert(live_hp <= 12.01 and live_hp >= 11.99, "Item 2: ArmorStand-owned WitherSkull must deal 8.0F damage (20->12), got {live_hp}")
+    rig.console(String("summon minecraft:villager 28.5 -60 0.5 \{NoAI:1b,Health:4.0f,Tags:[\"i2_die\"]\}"))
+    rig.console(String("summon minecraft:wither_skull 27.8 -59.0 0.5 \{Owner:[I;101,102,103,104],Motion:[1.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    rig.tick()
+    let stand_hp = parse_float(answer(mut rig, String("data get entity @e[tag=i2_stand,limit=1] Health")))
+    assert(stand_hp >= 14.99, "Item 2: ArmorStand owner must heal 5.0F on WitherSkull kill (10->15), got {stand_hp}")
+
+    // Item 8: `Projectile.ownerCanBreakBlock` uses `mob_griefing` for non-living owners in Survival.
+    rig.console(String("setblock 5 -60 10 minecraft:decorated_pot"))
+    rig.console(String("summon minecraft:minecart 3.5 -60 10.5 \{UUID:[I;201,202,203,204],Tags:[\"i8_cart\"]\}"))
+    rig.console(String("gamerule mob_griefing false"))
+    rig.console(String("summon minecraft:arrow 4.5 -59.5 10.5 \{Owner:[I;201,202,203,204],Motion:[1.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    rig.tick()
+    let pot_kept = answer(mut rig, String("execute if block 5 -60 10 minecraft:decorated_pot"))
+    assert(pot_kept.contains("Test passed"), "Item 8: non-living owner arrow must NOT break decorated_pot when mob_griefing=false: {pot_kept}")
+    rig.console(String("gamerule mob_griefing true"))
+    rig.console(String("summon minecraft:arrow 4.5 -59.5 10.5 \{Owner:[I;201,202,203,204],Motion:[1.0d,0.0d,0.0d]\}"))
+    rig.tick()
+    rig.tick()
+    let pot_gone = answer(mut rig, String("execute if block 5 -60 10 minecraft:decorated_pot"))
+    assert(not pot_gone.contains("Test passed"), "Item 8: non-living owner arrow must break decorated_pot when mob_griefing=true: {pot_gone}")
+
+    // Item 9 (command round-trip): `/data merge` with `{ConversionTime:-1}` stops curing.
+    rig.console(String("summon minecraft:zombie_villager 0.5 -60 15.5 \{NoAI:1b,ConversionTime:200,Tags:[\"i9_zv\"]\}"))
+    rig.tick()
+    rig.console(String("data merge entity @e[tag=i9_zv,limit=1] \{ConversionTime:-1\}"))
+    rig.tick()
+    let conv_after = parse_int(answer(mut rig, String("data get entity @e[tag=i9_zv,limit=1] ConversionTime")))
+    assert(conv_after == -1, "Item 9: expected ConversionTime=-1 after data merge, got {conv_after}")
+
+    // Item 10: Ghast `Invulnerable:1b` blocks creative players, and `/damage` sets `reflected_fireball`.
+    rig.console(String("tp Tester 0.5 -60 -10.5 180 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+    let seen_before = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:ghast 0.5 -60 -13.0 \{NoAI:1b,Invulnerable:1b,Tags:[\"i10_inv\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > seen_before, "Item 10: invulnerable ghast not seen")
+    let inv_ghast_id = rig.clients[a].seen[seen_before]
+    // Creative player punch must be blocked on Invulnerable:1b Ghast.
+    rig.send(a, packet(ServerboundAttack { entity_id: inv_ghast_id }, State.Play))
+    rig.tick()
+    let inv_hp1 = parse_float(answer(mut rig, String("data get entity @e[tag=i10_inv,limit=1] Health")))
+    assert(inv_hp1 >= 9.99, "Item 10: Invulnerable:1b Ghast must block creative player attack, hp={inv_hp1}")
+    // Creative `/damage` without BYPASSES_INVULNERABILITY must fail on Invulnerable:1b Ghast.
+    let inv_cmd = answer(mut rig, String("damage @e[tag=i10_inv,limit=1] 5 minecraft:player_attack by Tester"))
+    assert(inv_cmd.contains("invulnerable") or inv_cmd.contains("cannot be damaged") or not inv_cmd.contains("Applied"), "Item 10: creative /damage must fail on Invulnerable:1b Ghast: {inv_cmd}")
+    // `/damage` with LargeFireball direct + Player cause sets `reflected_fireball`:
+    //   (a) on Invulnerable:1b Ghast, Ghast takes 0 damage yet `/damage` still succeeds (`return true`).
+    rig.console(String("summon minecraft:fireball 0.5 -55 -13.0 \{Motion:[0.0d,0.0d,0.0d],Tags:[\"i10_fb\"]\}"))
+    rig.tick()
+    let refl_inv = answer(mut rig, String("damage @e[tag=i10_inv,limit=1] 1 minecraft:fireball by @e[tag=i10_fb,limit=1] from Tester"))
+    assert(refl_inv.contains("Applied"), "Item 10: reflected fireball /damage must return true even on Invulnerable:1b Ghast: {refl_inv}")
+    let inv_hp2 = parse_float(answer(mut rig, String("data get entity @e[tag=i10_inv,limit=1] Health")))
+    assert(inv_hp2 >= 9.99, "Item 10: Invulnerable:1b Ghast must still take 0 damage from reflected fireball, hp={inv_hp2}")
+    //   (b) on normal Ghast, `/damage ... 1 minecraft:fireball by <fireball> from <player>` deals 1000 damage bypassing fire immunity.
+    rig.console(String("summon minecraft:ghast 10.5 -60 -13.0 \{NoAI:1b,Health:1024.0f,attributes:[\{id:\"minecraft:max_health\",base:1024.0d\}],Tags:[\"i10_norm\"]\}"))
+    rig.tick()
+    let refl_norm = answer(mut rig, String("damage @e[tag=i10_norm,limit=1] 1 minecraft:fireball by @e[tag=i10_fb,limit=1] from Tester"))
+    assert(refl_norm.contains("Applied"), "Item 10: reflected fireball /damage on normal Ghast must succeed: {refl_norm}")
+    let norm_hp = parse_float(answer(mut rig, String("data get entity @e[tag=i10_norm,limit=1] Health")))
+    assert(norm_hp <= 24.01 and norm_hp >= 23.99, "Item 10: reflected fireball /damage must deal 1000 damage (1024->24), got hp={norm_hp}")
+
+    // Item 13: `Vindicator.readAdditionalSaveData` only reads/saves `Johnny` on `VINDICATOR` and
+    // clears it when absent or `0b`.
+    rig.console(String("summon minecraft:vindicator -10.5 -60 0.5 \{NoAI:1b,Johnny:1b,Tags:[\"i13_vind\"]\}"))
+    rig.console(String("summon minecraft:pillager -12.5 -60 0.5 \{NoAI:1b,Johnny:1b,Tags:[\"i13_pill\"]\}"))
+    rig.tick()
+    let vind_yes = answer(mut rig, String("data get entity @e[tag=i13_vind,limit=1] Johnny"))
+    assert(vind_yes.contains(": 1b"), "Item 13: Vindicator with Johnny:1b must save Johnny:1b: {vind_yes}")
+    rig.console(String("data merge entity @e[tag=i13_vind,limit=1] \{Johnny:0b\}"))
+    rig.tick()
+    let vind_no = answer(mut rig, String("data get entity @e[tag=i13_vind,limit=1] Johnny"))
+    assert(not vind_no.contains(": 1b"), "Item 13: Vindicator merged with Johnny:0b must clear Johnny: {vind_no}")
+    let pill_no = answer(mut rig, String("data get entity @e[tag=i13_pill,limit=1] Johnny"))
+    assert(not pill_no.contains(": 1b"), "Item 13: Pillager summoned with Johnny:1b must NOT keep or save Johnny: {pill_no}")
+
+    stopped(mut rig)
+    println("ok projectiles_and_mobs_rig (items 1, 2, 8, 9, 10, 13)")
+}
+
+// Item 3 & Item 10 (damage_immunity bypass): `fireball_hurts_by` runs attacker weapon `POST_ATTACK`
+// enchantment effects for datapacks; reflected fireball bypasses Ghast `damage_immunity`.
+fn test_fireball_attacker_post_attack(v: Vanilla, rsa: RsaKey) {
+    let v1 = with_enchantment_effect(
+        v,
+        "minecraft:sharpness",
+        "minecraft:post_attack",
+        #"[{enchanted:"attacker",affected:"victim",effect:{type:"minecraft:apply_mob_effect",to_apply:"minecraft:glowing",min_duration:10.0f,max_duration:10.0f,min_amplifier:0.0f,max_amplifier:0.0f}}]"#,
+    )
+    let v2 = with_enchantment_effect(
+        v1,
+        "minecraft:protection",
+        "minecraft:damage_immunity",
+        #"[{}]"#,
+    )
+    let (made, a) = one_player(v2, rsa, String("cal1423-item3"), String("Mage"))
+    var rig = made
+    let b = rig.join(String("Target"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Mage"))
+    rig.console(String("gamemode survival Target"))
+    rig.console(String("tp Mage 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Target 6.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Equip Sharpness I sword (which has custom attacker POST_ATTACK -> glowing on victim).
+    rig.console(String("item replace entity Mage weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:sharpness\":1\}]"))
+    let mage_uuid = answer(mut rig, String("data get entity Mage UUID"))
+    let lo = mage_uuid.find("[")!
+    let hi = mage_uuid.find("]")!
+    let uuid_nbt = mage_uuid[lo..hi + 1]
+
+    // Mob victim hit by SmallFireball owned by Mage -> gets Glowing from Mage's weapon POST_ATTACK.
+    rig.console(String("summon minecraft:husk 12.5 -60 0.5 \{NoAI:1b,Tags:[\"i3_husk\"]\}"))
+    rig.console("summon minecraft:small_fireball 11.7 -59.0 0.5 \{Owner:{uuid_nbt},Motion:[1.0d,0.0d,0.0d]\}")
+    rig.tick()
+    rig.tick()
+    let husk_fx = answer(mut rig, String("data get entity @e[tag=i3_husk,limit=1] active_effects"))
+    assert(husk_fx.contains("glowing"), "Item 3: expected attacker weapon POST_ATTACK glowing on mob hit by SmallFireball: {husk_fx}")
+
+    // Player victim hit by LargeFireball owned by Mage -> gets Glowing from Mage's weapon POST_ATTACK.
+    rig.console("summon minecraft:fireball 5.7 -59.0 0.5 \{Owner:{uuid_nbt},ExplosionPower:0b,Motion:[1.0d,0.0d,0.0d]\}")
+    rig.tick()
+    rig.tick()
+    let player_fx = answer(mut rig, String("data get entity Target active_effects"))
+    assert(player_fx.contains("glowing"), "Item 3: expected attacker weapon POST_ATTACK glowing on player hit by LargeFireball: {player_fx}")
+
+    // Item 10 (extra): Ghast wearing custom `damage_immunity` Protection helmet is STILL damaged
+    // by a reflected fireball (`!isReflectedFireball(source) && super.isInvulnerableTo(level, source)`).
+    rig.console(String("summon minecraft:ghast 20.5 -60 0.5 \{NoAI:1b,Health:1024.0f,attributes:[\{id:\"minecraft:max_health\",base:1024.0d\}],Tags:[\"i10_imm\"],equipment:\{head:\{id:\"minecraft:diamond_helmet\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:protection\":1\}\}\}\}\}"))
+    rig.console(String("summon minecraft:fireball 20.5 -55 0.5 \{Motion:[0.0d,0.0d,0.0d],Tags:[\"i10_fb2\"]\}"))
+    rig.tick()
+    let blocked = answer(mut rig, String("damage @e[tag=i10_imm,limit=1] 5 minecraft:generic"))
+    assert(not blocked.contains("Applied"), "Item 10: Protection damage_immunity should block generic damage on Ghast: {blocked}")
+    let bypassed = answer(mut rig, String("damage @e[tag=i10_imm,limit=1] 1 minecraft:fireball by @e[tag=i10_fb2,limit=1] from Mage"))
+    assert(bypassed.contains("Applied"), "Item 10: reflected fireball must bypass Ghast damage_immunity: {bypassed}")
+    let imm_hp = parse_float(answer(mut rig, String("data get entity @e[tag=i10_imm,limit=1] Health")))
+    assert(imm_hp < 500.0, "Item 10: reflected fireball must deal ~1000 damage bypassing damage_immunity on Ghast, hp={imm_hp}")
+
+    stopped(mut rig)
+    println("ok fireball_attacker_post_attack_and_ghast_immunity (items 3, 10)")
+}
+
+// Item 4: `WindCharge.tick` / `deflect` checks `no_deflect > 0` before decrementing `no_deflect`.
+fn test_wind_charge_no_deflect_order(v: Vanilla, rsa: RsaKey) {
+    let tagged = entity_tagged(v, "minecraft:deflects_projectiles", "minecraft:cow")
+    let (made, a) = one_player(tagged, rsa, String("cal1423-item4"), String("Windy"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Windy"))
+    rig.console(String("tp Windy 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Cow at x=4.5; WindCharge spawned at x=4.0 moving +0.5/tick hits cow on tick 1 (`no_deflect=5`).
+    // Vanilla: `deflect` returns false while `noDeflectTicks > 0`, so it does NOT reverse and does
+    // NOT burst, and then `noDeflectTicks` decrements 5->4.
+    rig.console(String("summon minecraft:cow 4.5 -60 0.5 \{NoAI:1b,Tags:[\"i4_cow\"]\}"))
+    rig.console(String("summon minecraft:wind_charge 4.0 -59.5 0.5 \{Motion:[0.5d,0.0d,0.0d],Tags:[\"i4_wc1\"]\}"))
+    rig.tick()
+    let alive1 = answer(mut rig, String("execute if entity @e[tag=i4_wc1]"))
+    assert(alive1.contains("Test passed"), "Item 4: WindCharge hitting #deflects_projectiles cow while no_deflect>0 must not burst: {alive1}")
+    let (vx1, _, _) = parse_vec3(answer(mut rig, String("data get entity @e[tag=i4_wc1,limit=1] Motion")))
+    assert(vx1 > 0.0, "Item 4: WindCharge while no_deflect>0 must NOT reverse velocity, got vx={vx1}")
+
+    // WindCharge with `acceleration_power:0.0d` and `Motion:[1.0d,0.0d,0.0d]` starting at x=6.5:
+    //   ticks 1..5 travel 6.5->7.5->8.5->9.5->10.5->11.5 (`no_deflect`: 5->4->3->2->1->0),
+    //   passing through cow at x=11.0 on tick 5 while `no_deflect==1` (must NOT reverse!);
+    //   tick 6 travels 11.5->12.5 hitting cow at x=12.5 once `no_deflect==0` (MUST reverse!).
+    rig.console(String("summon minecraft:cow 11.0 -60 0.5 \{NoAI:1b,Tags:[\"i4_cow_t5\"]\}"))
+    rig.console(String("summon minecraft:cow 12.5 -60 0.5 \{NoAI:1b,Tags:[\"i4_cow_t6\"]\}"))
+    rig.console(String("summon minecraft:wind_charge 6.5 -59.5 0.5 \{acceleration_power:0.0d,Motion:[1.0d,0.0d,0.0d],Tags:[\"i4_wc2\"]\}"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let (vx_t5, _, _) = parse_vec3(answer(mut rig, String("data get entity @e[tag=i4_wc2,limit=1] Motion")))
+    assert(vx_t5 > 0.0, "Item 4: WindCharge hitting cow on tick 5 (no_deflect==1 before decrement) must NOT reverse, got vx={vx_t5}")
+    rig.tick()
+    let alive2 = answer(mut rig, String("execute if entity @e[tag=i4_wc2]"))
+    assert(alive2.contains("Test passed"), "Item 4: WindCharge hitting cow after no_deflect==0 must survive deflection: {alive2}")
+    let (vx2, _, _) = parse_vec3(answer(mut rig, String("data get entity @e[tag=i4_wc2,limit=1] Motion")))
+    assert(vx2 < 0.0, "Item 4: WindCharge hitting cow on tick 6 once no_deflect==0 must reverse velocity, got vx={vx2}")
+
+    stopped(mut rig)
+    println("ok wind_charge_no_deflect_order (item 4)")
+}
+
+// Item 15 (server rig): dynamic `#minecraft:illager_friends` containing `minecraft:player` makes
+// an Evoker's fangs treat the player as an ally (`considersEntityAsAlly`).
+fn test_dynamic_illager_friends_rig(v: Vanilla, rsa: RsaKey) {
+    let tagged = entity_tagged(v, "minecraft:illager_friends", "minecraft:player")
+    let (made, a) = one_player(tagged, rsa, String("cal1423-item15"), String("Friend"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Friend"))
+    rig.console(String("tp Friend 5.5 -60 5.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    rig.console(String("summon minecraft:evoker 0.5 -60 5.5 \{NoAI:1b,UUID:[I;301,302,303,304]\}"))
+    rig.console(String("summon minecraft:evoker_fangs 5.5 -60 5.5 \{Owner:[I;301,302,303,304],Warmup:0\}"))
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let hp = parse_float(answer(mut rig, String("data get entity Friend Health")))
+    assert(hp >= 19.99, "Item 15: player in #illager_friends must be spared by Evoker-owned fangs, hp={hp}")
+
+    stopped(mut rig)
+    println("ok dynamic_illager_friends_rig (item 15)")
+}
+
+// Item 16: `EvokerFangs.dealDamageTo` runs victim worn armor (`player_worn_against` / Thorns) for
+// player-owned fangs hitting another player.
+fn test_evoker_fangs_player_to_player_thorns(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1423-item16"), String("Caster"))
+    var rig = made
+    let b = rig.join(String("Defender"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival Caster"))
+    rig.console(String("gamemode survival Defender"))
+    rig.console(String("tp Caster 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Defender 5.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    // Thorns 10 guarantees 100% retaliation chance (`10 * 0.15 >= 1.0`).
+    rig.console(String("item replace entity Defender armor.chest with minecraft:diamond_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":10\}]"))
+    let caster_uuid = answer(mut rig, String("data get entity Caster UUID"))
+    let lo = caster_uuid.find("[")!
+    let hi = caster_uuid.find("]")!
+    let uuid_nbt = caster_uuid[lo..hi + 1]
+
+    rig.console("summon minecraft:evoker_fangs 5.5 -60 0.5 \{Owner:{uuid_nbt},Warmup:0\}")
+    for _ in 0..12 {
+        rig.tick()
+    }
+    let def_hp = parse_float(answer(mut rig, String("data get entity Defender Health")))
+    let cas_hp = parse_float(answer(mut rig, String("data get entity Caster Health")))
+    assert(def_hp < 20.0, "Item 16: Defender must be damaged by Caster's evoker fangs, hp={def_hp}")
+    assert(cas_hp < 20.0, "Item 16: Caster must take Thorns damage from Defender's armor on player-owned evoker fangs hit, hp={cas_hp}")
+
+    stopped(mut rig)
+    println("ok evoker_fangs_player_to_player_thorns (item 16)")
+}
