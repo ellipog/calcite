@@ -39,7 +39,7 @@ import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DEL
 import server.log.{Entry}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
-import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
+import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
@@ -4053,6 +4053,17 @@ impl Entities {
         return none
     }
 
+    /// Records a player who just disconnected or died (`CAL-1352`, `CAL-1528`) in `living_went`
+    /// for 40 ticks so brain memories holding direct `Player` references (`HURT_BY_ENTITY`,
+    /// `NEAREST_LIVING_ENTITIES`, `NEAREST_VISIBLE_PLAYER`, `EntityTracker`) still see their last
+    /// position and `hero` status (with `alive = false, gone = true`) even after `a.near.clear()`.
+    pub fn player_gone(mut self, p: Follower, lf: LivingFacts) {
+        var last = player_near(p, 0, lf)
+        last.alive = false
+        last.gone = true
+        self.living_gone(last)
+    }
+
     // The mob or armor stand `n` gone, where it was as it went, kept 40 ticks (CAL-1352). Those
     // kept longer are forgotten only once the first is, so a chunk's many going is no slower.
     fn living_gone(mut self, n: own Near) {
@@ -4085,33 +4096,60 @@ impl Entities {
     fn hurt_by_went(self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
         var out = List<Near>()
         let b = a.brain else return out
-        let w = b.entity(MEMORY_HURT_BY_ENTITY) else return out
-        if self.at.contains(w) or players.any(|p| p.id == w) {
-            return out
+        var wanted = List<i32>()
+        if let w = b.entity(MEMORY_HURT_BY_ENTITY) {
+            wanted.push(w)
         }
-        for p in self.away {
-            if p.id == w {
-                out.push(player_near(p.copy(), i32.wrap(a.living.kind), lf))
-                return out
+        if let p = b.entity(MEMORY_NEAREST_VISIBLE_PLAYER) {
+            if not wanted.contains(p) {
+                wanted.push(p)
             }
         }
-        if let n = self.living_went_from(w) {
-            out.push(n)
-            return out
+        // `NearestVisibleLivingEntities` holds direct `LivingEntity` references (and caches
+        // `lineOfSightTest` per entity) until `NearestLivingEntitySensor` next refreshes, so a
+        // player who just disconnected or changed dimension remains in `nearbyEntities` (CAL-1528).
+        for id in b.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
+            if not wanted.contains(id) {
+                wanted.push(id)
+            }
         }
-        for n in a.near_went {
-            if n.id == w and n.gone {
+        for w in wanted {
+            if self.at.contains(w) or players.any(|p| p.id == w) {
+                continue
+            }
+            var found = false
+            for p in self.away {
+                if p.id == w {
+                    out.push(player_near(p.copy(), i32.wrap(a.living.kind), lf))
+                    found = true
+                    break
+                }
+            }
+            if found {
+                continue
+            }
+            if let n = self.living_went_from(w) {
                 out.push(n)
-                return out
+                continue
             }
-        }
-        for n in a.near {
-            if n.id == w and n.species == PLAYER {
-                var last = n
-                last.alive = false
-                last.gone = true
-                out.push(last)
-                return out
+            for n in a.near_went {
+                if n.id == w and n.gone {
+                    out.push(n)
+                    found = true
+                    break
+                }
+            }
+            if found {
+                continue
+            }
+            for n in a.near {
+                if n.id == w and n.species == PLAYER {
+                    var last = n
+                    last.alive = false
+                    last.gone = true
+                    out.push(last)
+                    break
+                }
             }
         }
         return out
@@ -15203,10 +15241,10 @@ impl Entities {
         a.forget_ghosts()
         if a.brain != none {
             // Before `near` is found anew: a player gone from the server is where it last found
-            // them (CAL-1352).
+            // them (CAL-1352, CAL-1528), for both `HURT_BY_ENTITY` and `EntityTracker` memories.
             a.near_went = self.hurt_by_went(a, lf, players)
-            a.near = self.brain_near(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
+            a.near = self.brain_near(a, lf, players)
             if a.species == WARDEN {
                 a.vibration_owners_away = self.warden_owners_away(a)
             }
@@ -17165,6 +17203,11 @@ impl Entities {
                 ids.push(t)
             }
         }
+        if let rt = a.ranged_target() {
+            if rt != me and self.at.contains(rt) and not ids.contains(rt) {
+                ids.push(rt)
+            }
+        }
         if let t = a.owner_target {
             if t != me and self.at.contains(t) and not ids.contains(t) {
                 ids.push(t)
@@ -17450,9 +17493,37 @@ impl Entities {
             if self.at.contains(id) or players.any(|p| p.id == id) {
                 continue
             }
+            var found = false
             for p in self.away {
                 if p.id == id {
                     out.push(player_near(p.copy(), kind, lf))
+                    found = true
+                    break
+                }
+            }
+            if found {
+                continue
+            }
+            if let n = self.living_went_from(id) {
+                out.push(n)
+                continue
+            }
+            for n in a.near_away {
+                if n.id == id and n.gone {
+                    out.push(n)
+                    found = true
+                    break
+                }
+            }
+            if found {
+                continue
+            }
+            for n in a.near {
+                if n.id == id and n.species == PLAYER {
+                    var last = n
+                    last.alive = false
+                    last.gone = true
+                    out.push(last)
                     break
                 }
             }

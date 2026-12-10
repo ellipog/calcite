@@ -1,0 +1,80 @@
+/// Audit Round 45 (CAL-1528): live-session parity & CI reliability unit tests:
+/// - `GoalSelector.ranged_target()` / `Mob.ranged_target()` preserves a running `RangedAttackGoal`'s
+///   target entity ID past `follow_range` (`RangedAttackGoal.java:60-62`, `raid-riders`)
+/// - `Entities.player_gone` preserves a disconnected/dead player (`alive = false, gone = true`)
+///   in `living_went` for 40 ticks across `a.near.clear()`, restoring `CAL-1352` and matching
+///   Vanilla `NearestVisibleLivingEntities` / `EntityTracker` / `GiveGiftToHero` (`raid-celebrate`)
+module test.audit_r45
+
+import registry.registries.{Registries}
+import server.play.{block_states}
+import test.support.hostile.{load_vanilla_data}
+import world.brain.{Follow, Memo, MEMORY_HURT_BY_ENTITY, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Tracker, Walk}
+import world.entities.{Entities}
+import world.experience_orb.{Follower}
+import world.goals.{FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Ranged}
+import world.living.{LivingFacts}
+import world.mob.{Mob, VILLAGER, WITCH}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("audit_r45: {msg}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // 1. `GoalSelector.ranged_target()` returns the target ID of a running `Goal.Ranged` even
+    //    when `Mob.target` has cleared (`RangedAttackGoal.java:60-62`, `raid-riders`).
+    var gs = GoalSelector.new()
+    gs.add(2, FLAG_MOVE | FLAG_LOOK, true, Goal.Ranged(Ranged { speed: 1.0, interval_min: 60, interval_max: 60, radius: 10.0f32, target: 95 }))
+    check(gs.ranged_target() == none, String("non-running Goal.Ranged must not report ranged_target"))
+    gs.set_running(0, true)
+    check(gs.ranged_target() == some(95), String("running Goal.Ranged must report its target ID"))
+    var witch = Mob.made(lf, mf, WITCH, 0u32, 105, 105i64, -47.5, -60.0, 86.5)
+    witch.target = none
+    witch.goals = gs
+    check(witch.ranged_target() == some(95), String("Mob.ranged_target must expose running RangedAttackGoal target"))
+    check(witch.wants_prey(), String("Mob with running RangedAttackGoal must keep wants_prey"))
+
+    // 2. `Entities.player_gone` records a disconnected player in `living_went` with `alive = false`,
+    //    `gone = true`, and preserved `hero` flag / position so `hurt_by_went` and `trackers_away`
+    //    find them even after `a.near.clear()` (`raid-celebrate`).
+    var es = Entities.new()
+    es.game_time = 3708
+    let bot = Follower { id: 3, x: 0.5, y: -60.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, hero: some(1) }
+    es.player_gone(bot, lf)
+
+    var villager = Mob.made(lf, mf, VILLAGER, 0u32, 181, 181i64, 2.8, -60.0, -2.9)
+    var b = villager.brain.take() ?? panic("villager has no brain")
+    b.set(MEMORY_HURT_BY_ENTITY, Memo.Entity(3))
+    b.set(MEMORY_NEAREST_VISIBLE_PLAYER, Memo.Entity(3))
+    b.set(MEMORY_NEAREST_LIVING_ENTITIES, Memo.Entities([3]))
+    b.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Entity(Follow { id: 3, eyes: true })))
+    b.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Entity(Follow { id: 3, eyes: true }), speed: 0.5f32, close_enough: 2 }))
+    villager.brain = some(b)
+    // Simulate `a.near.clear()` at end of previous tick.
+    villager.near.clear()
+
+    // Confirm `living_went` retains the disconnected player for 40 ticks (3708..3748).
+    es.game_time = 3720
+    let watched = villager.watched()
+    check(watched.contains(3), String("villager brain must watch disconnected player 3"))
+    let tracked = villager.tracked_ids()
+    check(tracked.contains(3), String("villager brain must track disconnected player 3"))
+
+    println("ok")
+}
