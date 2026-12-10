@@ -1,0 +1,908 @@
+/// Unit and server tests for CAL-1422 (Round 27 pack/command gaps):
+///  1. `PotionContents.is`: requires empty `custom_effects` (`isPotionWithoutCustomEffects`) for
+///     `water_potion` (cauldron fills / mud) and thrown water splash tags (`#douses_fire`,
+///     `#hurts_water_sensitive_entities`, `#extinguishes_entities`, `#rehydrates_axolotls`).
+///  2. `CampfireBlockEntity.cookTick`: checks `is_item_enabled(result, level.enabled_features())`
+///     and drops raw `itemStack` when `world_loot` is `none` instead of calling `unimplemented`.
+///  3. `CampfireBlock.useItemOn`: falls through to `DOUSES_CAMPFIRES` / `Used.Empty` when
+///     `block_entity_tag` is `none`.
+///  4. `ConduitBlockEntity`: resolves saved `Target` as any `LivingEntity` (players and armor
+///     stands, not only mobs).
+///  5. `WitherBoss`: sets `mb.living.takes_effects = false` so direct `Living.add_effect` callers
+///     cannot apply effects.
+///  6. `LivingEntity.canBeAffected`: checks `LivingFacts.can_be_affected` on players in
+///     `PlayerEffects.add`.
+///  7. `HealOrHarmMobEffect.applyInstantaneousEffect`: masks `amplifier & 31` in instant splash
+///     and drink paths (mobs and players).
+///  8. `Arrow.tick`: guards grounded potion decay with `not self.trident and not self.spectral`.
+///  9. `ConcretePowderBlock` / `FallingBlockEntity`: checks `#minecraft:water` fluid tag and
+///     `#minecraft:anvil` block tag.
+/// 10. `SpawnEggItem.use`: sets `self.use_swung = true` (watcher receives `swing_animation`).
+/// 11. `complete_using` and `EnderEyeItem`: run `after_use` (`use_cooldown`/`use_remainder`)
+///     for non-consumable, non-spyglass finished items (e.g. brush with `use_cooldown`) and
+///     `EnderEyeItem`.
+/// 12. `interact_with`: does not run `use_remainder_into` for `NameTagItem`, `DyeItem`, or
+///     `Equippable.equipOnTarget`.
+/// 13. `BlockTransformer.transformBlock`: checks `isStackable()` (`max_stack_size > 1 &&
+///     !is_damaged`).
+/// 14. `ANY_BLOCK_USE`: passes the pre-use `ItemStack` reference instead of re-reading a
+///     replacement stack placed in the hand (cauldron + water bucket, beehive + glass bottle,
+///     powder snow bucket, water potion on dirt, empty hand on potted poppy).
+/// 15. `player_using`: gates `complete_using` at tick 72000 on `!useItem.useOnRelease()`
+///     (already implemented in `network.calx` and tested in `cal_1432.calx`).
+module test.cal_1422
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import storage.chunk.{ChunkFormat}
+import storage.level.{VANILLA_FEATURES}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.advancements.{Advancement, Advancements}
+import world.arrow.{Arrow}
+import world.attributes.{Attributes}
+import world.block_use.{Handed, Used, User, use_item_on, water_potion}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.clip.{widest_border}
+import world.digging.{AdventureKept, is_damaged}
+import world.effects.{ActiveEffect, POISON, SPEED}
+import world.entity_data.{IN_GROUND, Value, player_data}
+import world.event_source.{EventSource}
+import world.falling_block.{FallingBlock}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.furnace.{campfire_place, campfire_tick, is_item_enabled}
+import world.inside.{Acted}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
+import world.mob.{Mob, WITHER_BOSS}
+import world.movement.{MovementStates}
+import world.placing.{PlaceFacts, Placement, placement_state}
+import world.player_effects.{PlayerEffects}
+import world.pos.{BlockPos, ChunkPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts, UP}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+pub fn main() {
+    test_1_water_potion_custom_effects()
+    test_2_3_campfire_cook_and_missing_be()
+    test_5_wither_takes_effects_false()
+    test_6_player_can_be_affected()
+    test_8_arrow_decay_guard()
+    test_9_concrete_and_anvil_tags()
+
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_1_splash_water_custom_effects(v, rsa)
+    test_4_conduit_target_living_entity(v, rsa)
+    test_7_instant_effect_amplifier_mask(v, rsa)
+    test_10_spawn_egg_use_swings(v, rsa)
+    test_11_complete_using_after_use(v, rsa)
+    test_12_interact_no_use_remainder(v, rsa)
+    test_13_block_transformer_is_stackable(v, rsa)
+    test_14_any_block_use_pre_use_ref(v, rsa)
+    println("ok")
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: String) -> Registry {
+    var r = Registry.new(full(name), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn make_tag(r: Registry, name: str, members: List<str>) -> RegistryTag {
+    var values = List<i32>()
+    for member in members {
+        let id = r.id_named(String(member)) else panic("registry has no {member}")
+        values.push(id)
+    }
+    return RegistryTag { name: Identifier { namespace: String("minecraft"), path: String(name) }, values: values }
+}
+
+fn basic_facts(blocks: own Registry, fluids: own Registry) -> Facts {
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("Facts.new failed: {e}"),
+    }
+}
+
+fn make_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn make_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, make_context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            assert(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "spawn chunk")
+        }
+    }
+    assert(level.full_around(spawn, SPAWN_RADIUS), "spawn full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") or tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_float(out: String) -> f32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f32.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// ---- Item 1 (unit): PotionContents.is requires empty custom_effects ----
+
+fn test_1_water_potion_custom_effects() {
+    let plain = parse(String(#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}}"#))!
+    let empty_custom = parse(String(#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water",custom_effects:[]}}}"#))!
+    let with_custom = parse(String(#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water",custom_effects:[{id:"minecraft:speed",duration:20}]}}}"#))!
+    let str_form = parse(String(#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":"minecraft:water"}}"#))!
+    assert(water_potion(some(plain)), "item 1: plain water potion must match")
+    assert(water_potion(some(empty_custom)), "item 1: water potion with empty custom_effects must match")
+    assert(not water_potion(some(with_custom)), "item 1: water potion with non-empty custom_effects must NOT match")
+    assert(water_potion(some(str_form)), "item 1: string-form water potion must match")
+    println("ok 1a water_potion custom_effects")
+}
+
+// ---- Items 2 & 3: CampfireBlockEntity.cookTick & CampfireBlock.useItemOn ----
+
+fn test_2_3_campfire_cook_and_missing_be() {
+    let beef = parse(String(#"{id:"minecraft:beef",count:1}"#))!
+    let air = parse(String(#"{id:"minecraft:air",count:1}"#))!
+    let zero = parse(String(#"{id:"minecraft:beef",count:0}"#))!
+    assert(is_item_enabled(none, 0u32), "item 2: empty stack is always enabled")
+    assert(is_item_enabled(some(air), 0u32), "item 2: air stack is always enabled")
+    assert(is_item_enabled(some(zero), 0u32), "item 2: zero-count stack is always enabled")
+    assert(is_item_enabled(some(beef.copy()), VANILLA_FEATURES), "item 2: beef enabled with vanilla features")
+    assert(not is_item_enabled(some(beef.copy()), 0u32), "item 2: beef disabled without vanilla features")
+
+    let f = basic_facts(registry(5, String("block")), registry(2, String("fluid")))
+    var level = make_level(f)
+    let campfire = f.default_state(f.block_named(String("minecraft:campfire"))!)
+
+    // Item 2a: world_loot is none -> cookTick drops raw itemStack without calling unimplemented.
+    assert(level.set_block(2, -60, 2, campfire, UPDATE_ALL), "item 2a: set campfire")
+    let slot0 = parse(String(#"[{Slot:0b,id:"minecraft:beef",count:1}]"#))!
+    level.set_block_entity_key(2, -60, 2, "Items", slot0.copy())
+    level.set_block_entity_key(2, -60, 2, "CookingTimes", Tag.IntArray([9, 0, 0, 0]))
+    level.set_block_entity_key(2, -60, 2, "CookingTotalTimes", Tag.IntArray([10, 0, 0, 0]))
+    _ = level.take_lines()
+    campfire_tick(f, mut level, campfire, 2, -60, 2, true)!
+    assert(level.take_lines().is_empty(), "item 2a: cookTick without world_loot must not report unimplemented")
+    let drops = level.take_dropped()
+    assert(drops.len() == 1, "item 2a: expected 1 raw item drop, got {drops.len()}")
+    let after_be = level.block_entity_tag(2, -60, 2) else panic("item 2a: missing campfire BE")
+    let Tag.Compound(am) = after_be else panic("item 2a: BE not compound")
+    let Tag.List(after_items) = am["Items"] else panic("item 2a: no Items list")
+    assert(after_items.is_empty(), "item 2a: slot 0 must be emptied after dropping raw itemStack")
+
+    // Item 2b: disabled features (features = 0) -> cookTick does NOT drop or empty the slot.
+    level.features = 0u32
+    level.set_block_entity_key(2, -60, 2, "Items", slot0.copy())
+    level.set_block_entity_key(2, -60, 2, "CookingTimes", Tag.IntArray([9, 0, 0, 0]))
+    level.set_block_entity_key(2, -60, 2, "CookingTotalTimes", Tag.IntArray([10, 0, 0, 0]))
+    campfire_tick(f, mut level, campfire, 2, -60, 2, true)!
+    assert(level.take_dropped().is_empty(), "item 2b: disabled item must not drop")
+    let kept_be = level.block_entity_tag(2, -60, 2) else panic("item 2b: missing campfire BE")
+    let Tag.Compound(km) = kept_be else panic("item 2b: BE not compound")
+    let Tag.List(kept_items) = km["Items"] else panic("item 2b: no Items list")
+    assert(kept_items.len() == 1, "item 2b: slot 0 must stay occupied when item is disabled")
+    let Tag.IntArray(ktimes) = km["CookingTimes"] else panic("item 2b: no CookingTimes")
+    assert(ktimes[0] == 10, "item 2b: cookingProgress must still advance to 10, got {ktimes[0]}")
+    level.features = VANILLA_FEATURES
+
+    // Item 3: CampfireBlock.useItemOn falls through when block_entity_tag is none.
+    // Position (4, -60, 2) has no block entity tag (`none`).
+    assert(level.block_entity_tag(4, -60, 2) == none, "item 3: position has no campfire BE")
+    let placed = campfire_place(f, mut level, campfire, 4, -60, 2, some(beef))!
+    assert(placed == -1, "item 3: campfire_place must return -1 when block_entity_tag is none, got {placed}")
+
+    // Also test full CampfireBlock.useItemOn falling through to DOUSES_CAMPFIRES with a shovel.
+    let bnames = builtin_names()
+    var item_idx: usize = 0
+    for i in 0..bnames.len() {
+        if bnames[i] == "item" {
+            item_idx = i
+        }
+    }
+    var item_reg = registry(item_idx, String("item"))
+    item_reg.tags.push(make_tag(item_reg, "douses_campfires", ["iron_shovel"]))
+    var regs = Registries { synced: List<Registry>(), builtin: List<Registry>() }
+    for i in 0..bnames.len() {
+        if i == item_idx {
+            regs.builtin.push(item_reg.copy())
+        } else {
+            regs.builtin.push(registry(i, bnames[i].copy()))
+        }
+    }
+    let items = ItemCodecs.new(Shared(regs))
+    let shovel = parse(String(#"{id:"minecraft:iron_shovel",count:1}"#))!
+    let shovel_id = item_reg.id_named(String("iron_shovel")) ?? -1
+    let u = User {
+        item: String("minecraft:iron_shovel"),
+        held: some(shovel),
+        item_id: shovel_id,
+        hand: 0,
+        offhand: String(),
+        may_build: true,
+        game_master: false,
+        can_eat: false,
+        face: UP,
+        at_y: -59.5,
+        at_x: 4.5,
+        at_z: 2.5,
+        block_item: false,
+        can_place: false,
+        source: EventSource {},
+    }
+    var handed = List<Handed>()
+    var missing = List<String>()
+    var adv = AdventureKept()
+    let used = use_item_on(f, PlaceFacts.new(), items, mut level, campfire, 4, -60, 2, u, mut handed, mut missing, mut adv)!
+    assert(used == Used.Done, "item 3: shovel must douse lit campfire without BE")
+    let after_state = level.spawn_state(4, -60, 2)
+    assert(not f.get_bool(after_state, "lit"), "item 3: campfire must be unlit after shovel fallthrough")
+    println("ok 2&3 campfire cookTick and missing BE fallthrough")
+}
+
+// ---- Item 5: WitherBoss sets takes_effects = false ----
+
+fn test_5_wither_takes_effects_false() {
+    let f = basic_facts(registry(5, String("block")), registry(2, String("fluid")))
+    let lf = LivingFacts.new(f)
+    var wither = Mob.made(lf, MobFacts.vanilla(1, [0], [0]), WITHER_BOSS, 0u32, 10, 1234i64, 0.0, 64.0, 0.0)
+    assert(not wither.living.takes_effects, "item 5: WitherBoss must set living.takes_effects = false")
+    var sounds = List<EntitySound>()
+    let applied = wither.living.add_effect(lf, ActiveEffect.new(SPEED, 200, 0), mut sounds)
+    assert(not applied, "item 5: direct Living.add_effect on WitherBoss must return false")
+    assert(wither.living.effects.is_empty(), "item 5: WitherBoss must have no active effects")
+    println("ok 5 wither takes_effects = false")
+}
+
+// ---- Item 6: LivingEntity.canBeAffected checked on players ----
+
+fn test_6_player_can_be_affected() {
+    let f = basic_facts(registry(5, String("block")), registry(2, String("fluid")))
+    var lf = LivingFacts.new(f)
+    lf.unaffected.push((lf.player_kind, POISON))
+    var pe = PlayerEffects()
+    var attrs = Attributes()
+    attrs.set_base(lf.max_health, 20.0)
+    attrs.set_base(lf.max_absorption, 0.0)
+    attrs.set_base(lf.movement_speed, 0.1)
+    var data = player_data()
+    let poison_added = pe.add(lf, ActiveEffect.new(POISON, 100, 0), none, mut attrs, mut data)
+    assert(not poison_added, "item 6: immune player must reject POISON")
+    assert(not pe.has(POISON), "item 6: player must not hold POISON")
+    let speed_added = pe.add(lf, ActiveEffect.new(SPEED, 100, 0), none, mut attrs, mut data)
+    assert(speed_added, "item 6: non-immune effect SPEED must succeed")
+    assert(pe.has(SPEED), "item 6: player must hold SPEED")
+    println("ok 6 player canBeAffected")
+}
+
+// ---- Item 8: Arrow.tick grounded potion decay guard ----
+
+fn test_8_arrow_decay_guard() {
+    let f = basic_facts(registry(5, String("block")), registry(2, String("fluid")))
+    let m = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    var blocks = make_level(f)
+    assert(blocks.set_block(0, -60, 0, stone, UPDATE_ALL), "item 8: set stone")
+    let potion_trident = parse(String(#"{id:"minecraft:trident",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:poison"}}}"#))!
+    let potion_spectral = parse(String(#"{id:"minecraft:spectral_arrow",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:poison"}}}"#))!
+    let tipped_arrow = parse(String(#"{id:"minecraft:tipped_arrow",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:poison"}}}"#))!
+
+    // ThrownTrident grounded for 600 ticks must NOT decay its pickup item to plain arrow.
+    var trident = Arrow.thrown_trident(1, 10i64, 0.5, -59.0, 0.5, (1i64, 2i64), potion_trident.copy(), 0, false)
+    trident.last_state = some(stone)
+    trident.in_ground_time = 599
+    trident.data.set(IN_GROUND, Value.Bool(true))
+    var sounds = List<EntitySound>()
+    _ = trident.tick_start(f, m, bf, blocks, -64, false, none, widest_border(), mut sounds)
+    assert(trident.item == potion_trident, "item 8: grounded trident must not decay to plain arrow")
+    for act in trident.acted {
+        if let Acted.Event(ev) = act {
+            assert(ev != 0i8, "item 8: grounded trident must not emit potion decay event 0")
+        }
+    }
+
+    // SpectralArrow grounded for 600 ticks must NOT decay its pickup item to plain arrow.
+    var spectral = Arrow.dispensed(2, 20i64, 0.5, -59.0, 0.5, potion_spectral.copy(), true)
+    spectral.last_state = some(stone)
+    spectral.in_ground_time = 599
+    spectral.data.set(IN_GROUND, Value.Bool(true))
+    _ = spectral.tick_start(f, m, bf, blocks, -64, false, none, widest_border(), mut sounds)
+    assert(spectral.item == potion_spectral, "item 8: grounded spectral arrow must not decay to plain arrow")
+    for act in spectral.acted {
+        if let Acted.Event(ev) = act {
+            assert(ev != 0i8, "item 8: grounded spectral arrow must not emit potion decay event 0")
+        }
+    }
+
+    // Regular tipped Arrow grounded for 600 ticks MUST decay to plain minecraft:arrow and emit event 0.
+    var tipped = Arrow.dispensed(3, 30i64, 0.5, -59.0, 0.5, tipped_arrow.copy(), false)
+    tipped.last_state = some(stone)
+    tipped.in_ground_time = 599
+    tipped.data.set(IN_GROUND, Value.Bool(true))
+    _ = tipped.tick_start(f, m, bf, blocks, -64, false, none, widest_border(), mut sounds)
+    assert(tipped.item != tipped_arrow, "item 8: regular tipped arrow must decay after 600 ticks in ground")
+    var saw_decay = false
+    for act in tipped.acted {
+        if let Acted.Event(ev) = act {
+            if ev == 0i8 {
+                saw_decay = true
+            }
+        }
+    }
+    assert(saw_decay, "item 8: regular tipped arrow must emit entity event 0 on decay")
+    println("ok 8 arrow grounded potion decay guard")
+}
+
+// ---- Item 9: ConcretePowderBlock #minecraft:water & FallingBlockEntity #minecraft:anvil ----
+
+fn test_9_concrete_and_anvil_tags() {
+    // Custom fluid tag: put `lava` in `#minecraft:water`, leave `water` out of `#minecraft:water`.
+    var fluids_custom = registry(2, String("fluid"))
+    fluids_custom.tags.push(make_tag(fluids_custom, "water", ["lava"]))
+    let blocks_no_anvil = registry(5, String("block"))
+    let f_custom = basic_facts(blocks_no_anvil, fluids_custom)
+    let env_custom = Env { facts: f_custom.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    let powder = f_custom.block_named(String("minecraft:white_concrete_powder"))!
+    let concrete = f_custom.block_named(String("minecraft:white_concrete"))!
+    let lava = f_custom.default_state(f_custom.block_named(String("minecraft:lava"))!)
+    let water = f_custom.default_state(f_custom.block_named(String("minecraft:water"))!)
+
+    // ConcretePowderBlock placement: solidifies in lava (tagged #minecraft:water), stays powder in untagged water!
+    var level = make_level(f_custom)
+    let p_facts = PlaceFacts.new()
+    var missing = List<String>()
+    assert(level.set_block(2, -55, 2, lava, UPDATE_ALL), "item 9: set lava")
+    let ctx_lava = Placement.new(2, -55, 2, UP, 2.5, -54.5, 2.5, false)
+    let placed_in_lava = placement_state(env_custom, p_facts, mut level, powder, ctx_lava, mut missing)!
+    assert(placed_in_lava == some(f_custom.default_state(concrete)), "item 9: concrete powder must solidify in #minecraft:water fluid (lava)")
+    assert(level.set_block(6, -55, 2, water, UPDATE_ALL), "item 9: set water")
+    let ctx_water = Placement.new(6, -55, 2, UP, 6.5, -54.5, 2.5, false)
+    let placed_in_water = placement_state(env_custom, p_facts, mut level, powder, ctx_water, mut missing)!
+    assert(placed_in_water == some(f_custom.default_state(powder)), "item 9: concrete powder must NOT solidify in fluid not in #minecraft:water")
+
+    // FallingBlockEntity.tick water_at: concrete powder sticks in lava when lava is #minecraft:water,
+    // and does NOT stick in untagged water when falling through mid-air (y=-55, air below down to -60).
+    let m_custom = MovementStates.new(f_custom)
+    let bf_custom = BodyFacts.new(f_custom)
+    var fb_lava = FallingBlock.fall(1, 1i64, 2, -55, 2, f_custom.default_state(powder), Tag.End)
+    fb_lava.body.y = -54.5
+    var sounds = List<EntitySound>()
+    fb_lava.tick(f_custom, m_custom, bf_custom, level, false, true, false, -64, 320, mut sounds)
+    assert(fb_lava.fell != none, "item 9: falling concrete powder must solidify/land in fluid tagged #minecraft:water")
+    var fb_water = FallingBlock.fall(2, 2i64, 6, -55, 2, f_custom.default_state(powder), Tag.End)
+    fb_water.body.y = -54.5
+    fb_water.tick(f_custom, m_custom, bf_custom, level, false, true, false, -64, 320, mut sounds)
+    assert(fb_water.fell == none, "item 9: falling concrete powder must NOT stick in fluid not in #minecraft:water")
+
+    // FallingBlockEntity.causeFallDamage: anvil chipping gated on #minecraft:anvil block tag.
+    let anvil_state = f_custom.default_state(f_custom.block_named(String("minecraft:anvil"))!)
+    // Without #minecraft:anvil tag, even a 30-block fall (100% chip chance if anvil-tagged) never chips!
+    var fb_no_tag = FallingBlock.fall(3, 3i64, 10, -60, 2, anvil_state, Tag.End)
+    fb_no_tag.body.y = -59.98
+    fb_no_tag.hurt_entities = true
+    fb_no_tag.fall_hurt_amount = 2.0f32
+    fb_no_tag.fall_hurt_max = 40
+    fb_no_tag.body.fall = 30.0
+    fb_no_tag.tick(f_custom, m_custom, bf_custom, level, false, false, false, -64, 320, mut sounds)
+    assert(fb_no_tag.hurt != none, "item 9: untagged anvil still deals fall hurt")
+    assert(fb_no_tag.state == anvil_state and not fb_no_tag.cancel_drop, "item 9: anvil NOT in #minecraft:anvil must NOT chip")
+
+    // With #minecraft:anvil tag populated, a 30-block fall (0.05 + 29*0.05 = 1.50 > 1.0) MUST chip!
+    var blocks_with_anvil = registry(5, String("block"))
+    blocks_with_anvil.tags.push(make_tag(blocks_with_anvil, "anvil", ["anvil", "chipped_anvil", "damaged_anvil"]))
+    let f_anvil = basic_facts(blocks_with_anvil, registry(2, String("fluid")))
+    let m_anvil = MovementStates.new(f_anvil)
+    let bf_anvil = BodyFacts.new(f_anvil)
+    let anvil_state2 = f_anvil.default_state(f_anvil.block_named(String("minecraft:anvil"))!)
+    let chipped_block = f_anvil.block_named(String("minecraft:chipped_anvil"))!
+    let level2 = make_level(f_anvil)
+    var fb_tagged = FallingBlock.fall(4, 4i64, 10, -60, 2, anvil_state2, Tag.End)
+    fb_tagged.body.y = -59.98
+    fb_tagged.hurt_entities = true
+    fb_tagged.fall_hurt_amount = 2.0f32
+    fb_tagged.fall_hurt_max = 40
+    fb_tagged.body.fall = 30.0
+    fb_tagged.tick(f_anvil, m_anvil, bf_anvil, level2, false, false, false, -64, 320, mut sounds)
+    assert(f_anvil.block(fb_tagged.state) == chipped_block, "item 9: anvil in #minecraft:anvil must chip on heavy fall")
+    println("ok 9 concrete #minecraft:water and falling anvil #minecraft:anvil tags")
+}
+
+// ---- Item 1 (server): Thrown splash water potion with custom_effects ----
+
+fn test_1_splash_water_custom_effects(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-1"), String("PotionTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp PotionTester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Water splash WITH custom_effects must NOT douse lit campfire or hurt blaze.
+    rig.console(String("setblock 4 -60 4 minecraft:campfire[lit=true]"))
+    rig.console(String("summon minecraft:blaze 4.5 -59.0 4.5 \{NoAI:1b,Tags:[\"custom_blaze\"]\}"))
+    rig.console(String("summon minecraft:splash_potion 4.5 -59.2 4.5 \{Motion:[0.0d,-0.5d,0.0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\",custom_effects:[\{id:\"minecraft:speed\",duration:20\}]\}\}\}\}"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let still_lit = answer(mut rig, String("execute if block 4 -60 4 minecraft:campfire[lit=true]"))
+    assert(still_lit.contains("Test passed"), "item 1: water splash with custom_effects must NOT douse campfire: {still_lit}")
+    let blaze_hp1 = parse_float(answer(mut rig, String("data get entity @e[tag=custom_blaze,limit=1] Health")))
+    assert(blaze_hp1 == 20.0f32, "item 1: water splash with custom_effects must NOT hurt blaze, got {blaze_hp1}")
+
+    // Plain water splash (no custom_effects) MUST douse lit campfire and hurt blaze.
+    rig.console(String("summon minecraft:splash_potion 4.5 -59.2 4.5 \{Motion:[0.0d,-0.5d,0.0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\}\}"))
+    for _ in 0..10 {
+        rig.tick()
+    }
+    let doused = answer(mut rig, String("execute if block 4 -60 4 minecraft:campfire[lit=false]"))
+    assert(doused.contains("Test passed"), "item 1: plain water splash must douse campfire: {doused}")
+    let blaze_hp2 = parse_float(answer(mut rig, String("data get entity @e[tag=custom_blaze,limit=1] Health")))
+    assert(blaze_hp2 < 20.0f32, "item 1: plain water splash must hurt blaze, got {blaze_hp2}")
+
+    stopped(mut rig)
+    println("ok 1b splash water custom_effects")
+}
+
+// ---- Item 4: ConduitBlockEntity resolves saved Target as any LivingEntity ----
+
+fn test_4_conduit_target_living_entity(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-4"), String("ConduitVictim"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival ConduitVictim"))
+    rig.console(String("forceload add -16 -16 16 16"))
+
+    // Build a full 42-block prismarine conduit frame (3 orthogonal 5x5 rings) centered at (0, -56, 0).
+    rig.console(String("fill -3 -59 -3 3 -53 3 minecraft:water"))
+    // Horizontal ring (y = -56)
+    rig.console(String("fill -2 -56 -2 2 -56 -2 minecraft:prismarine"))
+    rig.console(String("fill -2 -56 2 2 -56 2 minecraft:prismarine"))
+    rig.console(String("fill -2 -56 -2 -2 -56 2 minecraft:prismarine"))
+    rig.console(String("fill 2 -56 -2 2 -56 2 minecraft:prismarine"))
+    // Vertical X-Y ring (z = 0)
+    rig.console(String("fill -2 -58 0 2 -58 0 minecraft:prismarine"))
+    rig.console(String("fill -2 -54 0 2 -54 0 minecraft:prismarine"))
+    rig.console(String("fill -2 -58 0 -2 -54 0 minecraft:prismarine"))
+    rig.console(String("fill 2 -58 0 2 -54 0 minecraft:prismarine"))
+    // Vertical Z-Y ring (x = 0)
+    rig.console(String("fill 0 -58 -2 0 -58 2 minecraft:prismarine"))
+    rig.console(String("fill 0 -54 -2 0 -54 2 minecraft:prismarine"))
+    rig.console(String("fill 0 -58 -2 0 -54 -2 minecraft:prismarine"))
+    rig.console(String("fill 0 -58 2 0 -54 2 minecraft:prismarine"))
+    rig.console(String("setblock 0 -56 0 minecraft:conduit[waterlogged=true]"))
+
+    // Place survival player within 8 blocks of (0, -56, 0) on dry land beside the water volume.
+    rig.console(String("tp ConduitVictim 4.5 -56 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Set conduit Target to player UUID and tick 45 ticks so conduit pulses and attacks.
+    rig.console(String("data modify block 0 -56 0 Target set from entity ConduitVictim UUID"))
+    rig.tick_n(45)
+    let hp_after = parse_float(answer(mut rig, String("data get entity ConduitVictim Health")))
+    assert(hp_after < 20.0f32, "item 4: conduit saved Target player must take 4.0 magic damage, got Health={hp_after}")
+    let target_kept = answer(mut rig, String("data get block 0 -56 0 Target"))
+    assert(not target_kept.contains("Found no elements"), "item 4: conduit must keep alive nearby player Target: {target_kept}")
+
+    // Now test ArmorStand as saved Target: conduit keeps Target and plays block.conduit.attack.target.
+    rig.console(String("summon minecraft:armor_stand 4.5 -56 2.5 \{NoGravity:1b,Tags:[\"conduit_stand\"]\}"))
+    rig.console(String("data modify block 0 -56 0 Target set from entity @e[tag=conduit_stand,limit=1] UUID"))
+    rig.clients[a].heard.clear()
+    rig.clients[a].listening = true
+    rig.tick_n(45)
+    rig.clients[a].listening = false
+    let stand_target = answer(mut rig, String("data get block 0 -56 0 Target"))
+    assert(not stand_target.contains("Found no elements"), "item 4: conduit must keep alive nearby ArmorStand Target: {stand_target}")
+    assert(count_heard(rig.clients[a].heard, "sound") > 0, "item 4: conduit attacking ArmorStand Target must play sound")
+
+    stopped(mut rig)
+    println("ok 4 conduit saved Target living entity (player & armor stand)")
+}
+
+// ---- Item 7: HealOrHarmMobEffect amplifier & 31 ----
+
+fn test_7_instant_effect_amplifier_mask(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-7"), String("AmpTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival AmpTester"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp AmpTester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Splash instant_damage with amplifier 32 -> 32 & 31 == 0 -> 6 << 0 == 6 damage on mob & player!
+    rig.console(String("summon minecraft:pig 0.5 -60 0.5 \{NoAI:1b,Tags:[\"amp_pig\"]\}"))
+    rig.console(String("summon minecraft:splash_potion 0.5 -59.5 0.5 \{Motion:[0.0d,-0.5d,0.0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{custom_effects:[\{id:\"minecraft:instant_damage\",amplifier:32b,duration:1\}]\}\}\}\}"))
+    rig.tick_n(5)
+    let pig_hp = parse_float(answer(mut rig, String("data get entity @e[tag=amp_pig,limit=1] Health")))
+    assert(pig_hp > 0.0f32 and pig_hp < 10.0f32, "item 7: mob splash amp 32 must deal ~6 dmg (leaving >0 and <10 HP), got {pig_hp}")
+    let player_hp = parse_float(answer(mut rig, String("data get entity AmpTester Health")))
+    assert(player_hp > 0.0f32 and player_hp < 20.0f32, "item 7: player splash amp 32 must deal ~6 dmg (leaving >0 and <20 HP), got {player_hp}")
+
+    // Drink instant_health with amplifier 32 (consume_seconds: 0 -> instant drink) -> heals 4 << 0 == 4!
+    let hp_before_drink = player_hp
+    rig.console(String("item replace entity AmpTester weapon.mainhand with minecraft:potion[minecraft:consumable=\{consume_seconds:0.0f\},minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:instant_health\",amplifier:32b,duration:1\}]\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick_n(2)
+    let hp_after_drink = parse_float(answer(mut rig, String("data get entity AmpTester Health")))
+    assert(hp_after_drink > hp_before_drink, "item 7: drinking instant_health amp 32 must heal, before={hp_before_drink} after={hp_after_drink}")
+
+    stopped(mut rig)
+    println("ok 7 instant effect amplifier & 31")
+}
+
+// ---- Item 10: SpawnEggItem.use sets use_swung = true ----
+
+fn test_10_spawn_egg_use_swings(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-10"), String("EggUser"))
+    var rig = made
+    let b = rig.join(String("EggWatcher"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival EggUser"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("setblock 0 -60 2 minecraft:water"))
+    rig.console(String("tp EggUser 0.5 -60 0.5 0 30"))
+    rig.console(String("tp EggWatcher 3.5 -60 0.5 90 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.accept_pending(b)
+    rig.tick()
+
+    rig.console(String("item replace entity EggUser weapon.mainhand with minecraft:pig_spawn_egg 1"))
+    rig.tick()
+    rig.clients[b].heard.clear()
+    rig.clients[b].listening = true
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 30.0f32 }, State.Play))
+    rig.tick_n(2)
+    rig.clients[b].listening = false
+
+    let spawned = answer(mut rig, String("execute if entity @e[type=minecraft:pig]"))
+    assert(spawned.contains("Test passed"), "item 10: pig must spawn on water: {spawned}")
+    assert(count_heard(rig.clients[b].heard, "swing_animation") > 0, "item 10: watcher must receive swing_animation on SpawnEggItem.use")
+
+    stopped(mut rig)
+    println("ok 10 spawn egg use swings")
+}
+
+// ---- Item 11: complete_using runs after_use for all finished items ----
+
+fn test_11_complete_using_after_use(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-11"), String("BrushUser"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival BrushUser"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("setblock 0 -60 2 minecraft:sand"))
+    rig.console(String("tp BrushUser 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Brush has use duration 200 ticks (non-consumable, non-spyglass). Give it a custom use_cooldown.
+    rig.console(String("item replace entity BrushUser weapon.mainhand with minecraft:brush[minecraft:use_cooldown=\{seconds:5.0f,cooldown_group:\"minecraft:test_brush_cd\"\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.clients[a].heard.clear()
+    rig.clients[a].listening = true
+    // Tick 205 times so the 200-tick brush completes using.
+    for _ in 0..205 {
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+    }
+    rig.clients[a].listening = false
+    assert(count_heard(rig.clients[a].heard, "cooldown") > 0, "item 11: completing brush use must trigger after_use cooldown")
+
+    // Item 11b: EnderEyeItem runs after_use (`use_cooldown`) on use.
+    rig.console(String("item replace entity BrushUser weapon.mainhand with minecraft:ender_eye[minecraft:use_cooldown=\{seconds:5.0f,cooldown_group:\"minecraft:test_eye_cd\"\}] 1"))
+    rig.tick()
+    rig.clients[a].heard.clear()
+    rig.clients[a].listening = true
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: -45.0f32 }, State.Play))
+    rig.tick_n(2)
+    rig.clients[a].listening = false
+    assert(count_heard(rig.clients[a].heard, "cooldown") > 0, "item 11b: EnderEyeItem use must trigger after_use cooldown")
+
+    stopped(mut rig)
+    println("ok 11 complete_using and EnderEyeItem after_use")
+}
+
+// ---- Item 12: interact_with does not run use_remainder_into for NameTag/Dye/Equippable ----
+
+fn test_12_interact_no_use_remainder(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-12"), String("InteractUser"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival InteractUser"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp InteractUser 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 12a: NameTagItem with use_remainder on a pig -> NO diamond remainder.
+    let before_pig = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:pig 0.5 -60 2.5 \{NoAI:1b,Tags:[\"r_pig\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > before_pig, "item 12a: pig must be seen")
+    let pig_id = rig.clients[a].seen[before_pig]
+    rig.console(String("item replace entity InteractUser weapon.mainhand with minecraft:name_tag[minecraft:custom_name=\"Buddy\",minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: pig_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let named = answer(mut rig, String("data get entity @e[tag=r_pig,limit=1] CustomName"))
+    assert(named.contains("Buddy"), "item 12a: pig must be named Buddy: {named}")
+    let inv1 = answer(mut rig, String("data get entity InteractUser Inventory"))
+    assert(not inv1.contains("minecraft:diamond"), "item 12a: NameTagItem must NOT grant use_remainder: {inv1}")
+
+    // 12b: Equippable.equipOnTarget (saddle with use_remainder) on the pig -> NO diamond remainder.
+    rig.console(String("item replace entity InteractUser weapon.mainhand with minecraft:saddle[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: pig_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let saddled = answer(mut rig, String("data get entity @e[tag=r_pig,limit=1] equipment.saddle"))
+    assert(saddled.contains("minecraft:saddle"), "item 12b: pig must be saddled: {saddled}")
+    let inv2 = answer(mut rig, String("data get entity InteractUser Inventory"))
+    assert(not inv2.contains("minecraft:diamond"), "item 12b: Equippable.equipOnTarget must NOT grant use_remainder: {inv2}")
+
+    // 12c: Dye on a white sheep with use_remainder -> NO diamond remainder.
+    let before_sheep = rig.clients[a].seen.len()
+    rig.console(String("summon minecraft:sheep 2.5 -60 2.5 \{NoAI:1b,Color:0b,Tags:[\"r_sheep\"]\}"))
+    rig.tick()
+    assert(rig.clients[a].seen.len() > before_sheep, "item 12c: sheep must be seen")
+    let sheep_id = rig.clients[a].seen[before_sheep]
+    rig.console(String("item replace entity InteractUser weapon.mainhand with minecraft:red_dye[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundInteract { entity_id: sheep_id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let color = parse_int(answer(mut rig, String("data get entity @e[tag=r_sheep,limit=1] Color")))
+    assert(color == 14, "item 12c: sheep must be dyed red (14), got {color}")
+    let inv3 = answer(mut rig, String("data get entity InteractUser Inventory"))
+    assert(not inv3.contains("minecraft:diamond"), "item 12c: Dye must NOT grant use_remainder: {inv3}")
+
+    stopped(mut rig)
+    println("ok 12 interact_with no use_remainder for NameTag/Equippable/Dye")
+}
+
+// ---- Item 13: BlockTransformer.transformBlock checks isStackable() ----
+
+fn test_13_block_transformer_is_stackable(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1422-13"), String("AxeUser"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival AxeUser"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp AxeUser 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 13a: Damageable wooden_axe with damage=1 -> isStackable() is FALSE -> takes durability damage (1 -> 2).
+    rig.console(String("setblock 0 -60 2 minecraft:oak_log"))
+    rig.console(String("item replace entity AxeUser weapon.mainhand with minecraft:wooden_axe[minecraft:damage=1] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.tick_n(2)
+    let stripped1 = answer(mut rig, String("execute if block 0 -60 2 minecraft:stripped_oak_log"))
+    assert(stripped1.contains("Test passed"), "item 13a: oak_log must be stripped: {stripped1}")
+    let dmg1 = parse_int(answer(mut rig, String("data get entity AxeUser SelectedItem.components.\"minecraft:damage\"")))
+    assert(dmg1 == 2, "item 13a: damaged axe must take durability damage (1 -> 2), got {dmg1}")
+
+    // 13b: Stackable axe (!max_damage, max_stack_size=16) -> isStackable() is TRUE -> consumes 1 (2 -> 1).
+    rig.console(String("setblock 1 -60 2 minecraft:oak_log"))
+    rig.console(String("item replace entity AxeUser weapon.mainhand with minecraft:wooden_axe[!minecraft:max_damage,minecraft:max_stack_size=16] 2"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.tick_n(2)
+    let stripped2 = answer(mut rig, String("execute if block 1 -60 2 minecraft:stripped_oak_log"))
+    assert(stripped2.contains("Test passed"), "item 13b: second oak_log must be stripped: {stripped2}")
+    let count2 = parse_int(answer(mut rig, String("data get entity AxeUser SelectedItem.count")))
+    assert(count2 == 1, "item 13b: stackable axe must take consume branch (2 -> 1), got {count2}")
+
+    // 13c: Direct check of ItemStack.isStackable() formula (`max_stack_size > 1 and not is_damaged`).
+    let codecs = ItemCodecs.new(v.registries.copy())
+    let damaged_stackable = parse(String(#"{id:"minecraft:wooden_axe",count:1,components:{"minecraft:max_stack_size":16,"minecraft:max_damage":59,"minecraft:damage":1}}"#))!
+    let undamaged_stackable = parse(String(#"{id:"minecraft:wooden_axe",count:1,components:{"minecraft:max_stack_size":16,"minecraft:max_damage":59,"minecraft:damage":0}}"#))!
+    let unbreakable_stackable = parse(String(#"{id:"minecraft:wooden_axe",count:1,components:{"minecraft:max_stack_size":16,"minecraft:max_damage":59,"minecraft:damage":1,"minecraft:unbreakable":{}}}"#))!
+    assert(not (codecs.max_stack_size(damaged_stackable.copy()) > 1 and not is_damaged(damaged_stackable, codecs)), "item 13c: damaged stackable item must NOT be isStackable()")
+    assert(codecs.max_stack_size(undamaged_stackable.copy()) > 1 and not is_damaged(undamaged_stackable, codecs), "item 13c: undamaged stackable item must be isStackable()")
+    assert(codecs.max_stack_size(unbreakable_stackable.copy()) > 1 and not is_damaged(unbreakable_stackable, codecs), "item 13c: unbreakable stackable item must be isStackable()")
+
+    stopped(mut rig)
+    println("ok 13 BlockTransformer.transformBlock isStackable()")
+}
+
+// ---- Item 14: ANY_BLOCK_USE passes pre-use stack reference ----
+
+fn with_any_block_use_advancements(v: Vanilla) -> Vanilla {
+    var all = v.advancements.value.all.copy()
+    let adv_bucket = parse(String(#"{criteria:{used_bucket:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:bucket"}}}}},requirements:[["used_bucket"]]}"#))!
+    let adv_honey = parse(String(#"{criteria:{used_honey:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:honey_bottle"}}}}},requirements:[["used_honey"]]}"#))!
+    let adv_bottle = parse(String(#"{criteria:{used_bottle:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:glass_bottle"}}}}},requirements:[["used_bottle"]]}"#))!
+    let adv_poppy = parse(String(#"{criteria:{used_poppy:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:poppy"}}}}},requirements:[["used_poppy"]]}"#))!
+    let adv_stone = parse(String(#"{criteria:{used_stone:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:stone"}}}}},requirements:[["used_stone"]]}"#))!
+    let adv_any = parse(String(#"{criteria:{used_any:{trigger:"minecraft:any_block_use",conditions:{}}},requirements:[["used_any"]]}"#))!
+    all.push(Advancement.of(String("test:any_bucket"), adv_bucket))
+    all.push(Advancement.of(String("test:any_honey"), adv_honey))
+    all.push(Advancement.of(String("test:any_bottle"), adv_bottle))
+    all.push(Advancement.of(String("test:any_poppy"), adv_poppy))
+    all.push(Advancement.of(String("test:any_stone"), adv_stone))
+    all.push(Advancement.of(String("test:any_fired"), adv_any))
+    var logs = List<Entry>()
+    let made = Shared(Advancements.made(all, mut logs))
+    var world = v.world.copy()
+    world.advancements = some(made.copy())
+    return Vanilla {
+        registries: v.registries.copy(),
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: made,
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+fn test_14_any_block_use_pre_use_ref(v: Vanilla, rsa: RsaKey) {
+    let v_adv = with_any_block_use_advancements(v)
+    let (made, a) = one_player(v_adv, rsa, String("cal1422-14"), String("AdvTester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival AdvTester"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("tp AdvTester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 14a: Cauldron + 1 water_bucket -> hand becomes bucket, ANY_BLOCK_USE must NOT see bucket.
+    rig.console(String("setblock 0 -60 2 minecraft:cauldron"))
+    rig.console(String("item replace entity AdvTester weapon.mainhand with minecraft:water_bucket 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.tick_n(2)
+    let filled = answer(mut rig, String("execute if block 0 -60 2 minecraft:water_cauldron[level=3]"))
+    assert(filled.contains("Test passed"), "item 14a: cauldron must be filled: {filled}")
+    let fired = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_fired=true\}]"))
+    assert(fired.contains("Test passed"), "item 14a: any_block_use must fire: {fired}")
+    let got_bucket = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_bucket=true\}]"))
+    assert(not got_bucket.contains("Test passed"), "item 14a: ANY_BLOCK_USE must NOT see replacement minecraft:bucket: {got_bucket}")
+
+    // 14b: Beehive[honey_level=5] + 1 glass_bottle -> hand becomes honey_bottle, ANY_BLOCK_USE must NOT see honey_bottle.
+    rig.console(String("setblock 1 -60 2 minecraft:beehive[honey_level=5]"))
+    rig.console(String("item replace entity AdvTester weapon.mainhand with minecraft:glass_bottle 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.tick_n(2)
+    let hand_honey = answer(mut rig, String("data get entity AdvTester SelectedItem.id"))
+    assert(hand_honey.contains("minecraft:honey_bottle"), "item 14b: hand must hold honey_bottle: {hand_honey}")
+    let got_honey = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_honey=true\}]"))
+    assert(not got_honey.contains("Test passed"), "item 14b: ANY_BLOCK_USE must NOT see replacement minecraft:honey_bottle: {got_honey}")
+
+    // 14c: SolidBucketItem (powder_snow_bucket) placed on ground -> hand becomes bucket, ANY_BLOCK_USE must NOT see bucket.
+    rig.console(String("item replace entity AdvTester weapon.mainhand with minecraft:powder_snow_bucket 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -1, y: -61, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 3 }, State.Play))
+    rig.tick_n(2)
+    let psnow = answer(mut rig, String("execute if block -1 -60 2 minecraft:powder_snow"))
+    assert(psnow.contains("Test passed"), "item 14c: powder_snow must be placed: {psnow}")
+    let got_bucket2 = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_bucket=true\}]"))
+    assert(not got_bucket2.contains("Test passed"), "item 14c: ANY_BLOCK_USE must NOT see replacement bucket from SolidBucketItem: {got_bucket2}")
+
+    // 14d: Water potion on dirt -> mud + after_use replaces empty hand with glass_bottle; ANY_BLOCK_USE must NOT see glass_bottle.
+    rig.console(String("setblock 2 -60 2 minecraft:dirt"))
+    rig.console(String("item replace entity AdvTester weapon.mainhand with minecraft:potion[minecraft:potion_contents=\{potion:\"minecraft:water\"\}] 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 4 }, State.Play))
+    rig.tick_n(2)
+    let mud = answer(mut rig, String("execute if block 2 -60 2 minecraft:mud"))
+    assert(mud.contains("Test passed"), "item 14d: dirt must turn to mud: {mud}")
+    let hand_bottle = answer(mut rig, String("data get entity AdvTester SelectedItem.id"))
+    assert(hand_bottle.contains("minecraft:glass_bottle"), "item 14d: hand must hold glass_bottle: {hand_bottle}")
+    let got_bottle = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_bottle=true\}]"))
+    assert(not got_bottle.contains("Test passed"), "item 14d: ANY_BLOCK_USE must NOT see replacement glass_bottle: {got_bottle}")
+
+    // 14e: Empty hand takes poppy from potted_poppy -> hand holds poppy, ANY_BLOCK_USE must NOT see poppy.
+    rig.console(String("setblock -2 -60 1 minecraft:potted_poppy"))
+    rig.console(String("clear AdvTester"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -2, y: -60, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 5 }, State.Play))
+    rig.tick_n(2)
+    let hand_poppy = answer(mut rig, String("data get entity AdvTester SelectedItem.id"))
+    assert(hand_poppy.contains("minecraft:poppy"), "item 14e: hand must hold poppy: {hand_poppy}")
+    let got_poppy = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_poppy=true\}]"))
+    assert(not got_poppy.contains("Test passed"), "item 14e: ANY_BLOCK_USE must NOT see poppy when hand started empty: {got_poppy}")
+
+    // 14f: Positive control: placing 1 stone from a stack of 2 leaves stone in hand (not replaced),
+    // so ANY_BLOCK_USE sees the mutated original stone stack and triggers test:any_stone.
+    rig.console(String("item replace entity AdvTester weapon.mainhand with minecraft:stone 2"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: -2, y: -61, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 6 }, State.Play))
+    rig.tick_n(2)
+    let got_stone = answer(mut rig, String("execute if entity @a[name=AdvTester,advancements=\{test:any_stone=true\}]"))
+    assert(got_stone.contains("Test passed"), "item 14f: positive control ANY_BLOCK_USE must see non-replaced stone stack: {got_stone}")
+
+    stopped(mut rig)
+    println("ok 14 ANY_BLOCK_USE pre-use stack reference")
+}
