@@ -1279,6 +1279,8 @@ pub enum Stepped {
     Sensor((i32, i32, i32))
     /// A sculk shrieker at a place a player stepped on, which shrieks for them (CAL-275).
     Shrieker((i32, i32, i32))
+    /// Brittle ice stepped on, evaluated with the caller's live `sounds.len()` (CAL-1520).
+    BrittleIce((i32, i32, i32))
     Missing(String)
 }
 
@@ -2358,7 +2360,7 @@ impl Living {
         l.refresh_body(lf)
         let most = l.max_health(lf)
         l.set_health(lf, most)
-        let turn = l.body.random.next_float() * 6.2831855f32
+        let turn = l.body.random.next_float() * 360.0f32
         l.body.y_rot = turn
         l.y_head_rot = turn
         return (l, drawn)
@@ -3357,9 +3359,9 @@ impl Living {
         if not self.body.player {
             self.body.walks_on_snow = self.walks_on_snow()
         }
-        // Its eyes in water as it was last looked at, `wasEyeInWater`, `isUnderWater`.
-        self.under_water = self.body.water_eyes
         self.update_fluids(f, t, blocks, fast_lava, mut sounds)
+        // In 26.4 `Entity.isUnderWater()` reads current-tick `fluidInteraction.isEyeInFluid(WATER)` (CAL-1523).
+        self.under_water = self.body.water_eyes
         if self.drowned {
             // `Drowned.updateSwimming`: swimming where its AI's on, its eyes under water and it
             // wants to swim (CAL-175).
@@ -3378,9 +3380,6 @@ impl Living {
         }
         let immune = self.fire_immune
         let burns = self.body.fire_tick(immune)
-        if self.body.in_lava() {
-            self.body.fall = self.body.fall * 0.5
-        }
         return burns
     }
 
@@ -3408,8 +3407,8 @@ impl Living {
     /// The rest of `Entity.baseTick`, after its look below the level: whether it's on fire, its
     /// shared flag, and its first tick over.
     pub fn entity_tick_end(mut self) {
-        if self.extinguish_cooldown > 0 {
-            self.extinguish_cooldown -= 1
+        if self.body.extinguish_cooldown > 0 {
+            self.body.extinguish_cooldown -= 1
         }
         let shown = self.body.fire_shown()
         self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, shown)
@@ -4078,9 +4077,7 @@ impl Living {
             return Stepped.Shrieker((x, y, z))
         }
         if f.is_a(block, String("BrittleIceBlock")) {
-            let heard = self.step_heard
-            self.show(Shown.BrittleIce((x, y, z)), heard)
-            return Stepped.Nothing
+            return Stepped.BrittleIce((x, y, z))
         }
         return Stepped.Nothing
     }
@@ -4292,32 +4289,25 @@ impl Living {
     // out of, `jump_in_liquid`; else off the ground, or out of shallow water, every 10 ticks at
     // most.
     fn jump<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, heard: usize) {
-        let lava = self.body.in_lava()
-        let height = if lava { self.body.lava } else { self.body.water }
-        let wet = self.body.in_water and height > 0.0
-        let threshold = self.jump_threshold()
-        if not wet or (self.body.on_ground and not (height > threshold)) {
-            if not lava or (self.body.on_ground and self.body.lava <= threshold) {
-                if (self.body.on_ground or (wet and height <= threshold)) and self.no_jump_delay == 0 {
-                    self.jump_from_ground(lf, f, m, t, blocks)
-                    if let h = self.hop {
-                        self.rabbit_hop(h, heard)
-                    }
-                    if let speed = self.sniff_push {
-                        // `Sniffer.jumpFromGround`'s, after a living entity's (CAL-207): where its move
-                        // control's speed is above 0 and it's barely moving across, pushed on a tenth
-                        // ahead, `moveRelative`.
-                        if speed > 0.0 and self.body.vx * self.body.vx + self.body.vz * self.body.vz < 0.01 {
-                            self.move_relative_by(0.1f32, 0.0, 0.0, 1.0)
-                        }
-                    }
-                    self.no_jump_delay = 10
-                }
-            } else {
-                self.jump_in_liquid(true)
+        let min_depth = if self.body.on_ground { self.jump_threshold() } else { 0.0 }
+        let water_jump = self.body.in_water and self.body.water > min_depth
+        let lava_jump = self.body.in_lava() and self.body.lava > min_depth
+        if water_jump or lava_jump {
+            self.jump_in_liquid(lava_jump)
+        } else if self.body.on_ground and self.no_jump_delay == 0 {
+            self.jump_from_ground(lf, f, m, t, blocks)
+            if let h = self.hop {
+                self.rabbit_hop(h, heard)
             }
-        } else {
-            self.jump_in_liquid(false)
+            if let speed = self.sniff_push {
+                // `Sniffer.jumpFromGround`'s, after a living entity's (CAL-207): where its move
+                // control's speed is above 0 and it's barely moving across, pushed on a tenth
+                // ahead, `moveRelative`.
+                if speed > 0.0 and self.body.vx * self.body.vx + self.body.vz * self.body.vz < 0.01 {
+                    self.move_relative_by(0.1f32, 0.0, 0.0, 1.0)
+                }
+            }
+            self.no_jump_delay = 10
         }
     }
 
@@ -4481,7 +4471,7 @@ impl Living {
     fn travel_flying<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         let fluid_speed = if self.fly_by_attribute { f32.nearest(self.attributes.value(lf.flying_speed)) * 5.0f32 / 3.0f32 } else { 0.02f32 }
         let air_speed = if self.fly_by_attribute { fluid_speed } else if self.flies_at_speed { self.speed } else { self.fly_speed }
-        let (speed, slowed) = if self.body.in_water { (fluid_speed, f64(0.8f32)) } else if self.body.in_lava() { (fluid_speed, 0.5) } else { (air_speed, f64(0.91f32)) }
+        let (speed, slowed) = if self.body.in_lava() { (fluid_speed, 0.5) } else if self.body.in_water { (fluid_speed, f64(0.8f32)) } else { (air_speed, f64(0.91f32)) }
         self.move_relative(speed)
         let (dx, dy, dz) = (self.body.vx, self.body.vy, self.body.vz)
         self.move_self(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
@@ -4850,7 +4840,7 @@ impl Living {
     /// `isPassenger` (CAL-179), or is a player flying or crouched on the ground,
     /// `getMovementEmission` (D421), and the block's slowing. One that ignores its falls, a bee,
     /// has none of `checkFallDamage` (CAL-177).
-    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, _fast_lava: bool, sounds: mut List<EntitySound>) {
         self.body.slow_falling = self.has_effect(SLOW_FALLING)
         let (sx, sy, sz) = self.body.unstuck_move(dx, dy, dz)
         // Only its own moves and its player's are backed off an edge, not a piston's, shulker
@@ -4867,7 +4857,7 @@ impl Living {
             self.moved_heard = some((sounds.len(), self.shown.len()))
         }
         if self.body.owned {
-            self.fall_checks(lf, f, m, t, blocks, went, fast_lava, mut sounds)
+            self.fall_checks(lf, f, m, blocks, went, mut sounds)
         }
         if self.body.removed {
             return
@@ -4893,7 +4883,7 @@ impl Living {
     // `LivingEntity.checkFallDamage` after a move `went`, but for what ignores its falls: its
     // fluids again out of water, its dust thrown up as it lands, the block's `fallOn`, and its last
     // climbed block forgotten on the ground.
-    fn fall_checks<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, went: Moved, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn fall_checks<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, went: Moved, sounds: mut List<EntitySound>) {
         if self.ignores_falls {
             return
         }
@@ -4903,12 +4893,10 @@ impl Living {
             self.body.reset_fall()
             return
         }
-        if not self.body.in_water {
-            self.update_fluids(f, t, blocks, fast_lava, mut sounds)
-        }
+        self.body.accumulate_fall(went.my)
         if self.body.on_ground and self.body.fall > 0.0 {
             // `onChangedBlock` as it lands, `LivingEntity.checkFallDamage`, before landing dust,
-            // `fallOn`, and `HIT_GROUND` (CAL-218, CAL-1469).
+            // `fallOn`, and `HIT_GROUND` (CAL-218, CAL-1469, CAL-1523).
             self.landed = true
             var worn = false
             for s in self.equipment {
@@ -4922,17 +4910,19 @@ impl Living {
             }
             self.throw_dust(lf, f, went, sounds.len())
         }
-        if let fell = self.body.fall_check(went.my) {
-            self.fall_on(lf, f, m, blocks, went.effect_state, went.effect, fell, mut sounds)
-            // Its `HIT_GROUND`, of the block it's on, `mainSupportingBlockPos`, or else the one
-            // below it (CAL-275).
-            var landed_on = went.effect_state
-            if let (bx, by, bz) = self.body.support {
-                landed_on = blocks.collision_state(bx, by, bz) ?? 0
-            }
-            self.post_now(blocks, String("minecraft:hit_ground"), some(landed_on), sounds.len())
-        }
         if self.body.on_ground {
+            let fell = self.body.fall
+            self.body.reset_fall()
+            if fell > 0.0 {
+                self.fall_on(lf, f, m, blocks, went.effect_state, went.effect, fell, mut sounds)
+                // Its `HIT_GROUND`, of the block it's on, `mainSupportingBlockPos`, or else the one
+                // below it (CAL-275).
+                var landed_on = went.effect_state
+                if let (bx, by, bz) = self.body.support {
+                    landed_on = blocks.collision_state(bx, by, bz) ?? 0
+                }
+                self.post_now(blocks, String("minecraft:hit_ground"), some(landed_on), sounds.len())
+            }
             self.last_climbable = none
         }
     }
@@ -4942,11 +4932,12 @@ impl Living {
     /// movement, `setOnGroundWithMovement`, then `doCheckFallDamage`, its support found again and
     /// `checkFallDamage` from the block it's on, `getOnPosLegacy`.
     pub fn client_landed<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, ground: bool, fast_lava: bool, sounds: mut List<EntitySound>) {
+        _ = fast_lava
         self.body.set_on_ground(f, m, blocks, ground, dx, dz)
         let (ex, ey, ez) = self.body.on_pos(f, t, blocks, 0.2f32)
         let effect = blocks.collision_state(ex, ey, ez) ?? 0
         let went = Moved { mx: dx, my: dy, mz: dz, x_hit: false, z_hit: false, vertically: dy.abs() > 0.0, effect: (ex, ey, ez), effect_state: effect }
-        self.fall_checks(lf, f, m, t, blocks, went, fast_lava, mut sounds)
+        self.fall_checks(lf, f, m, blocks, went, mut sounds)
     }
 
     // `Player.maybeBackOffFromEdge` (D420): holding shift, as only a player does, not flying, not
@@ -6318,6 +6309,7 @@ impl ArmorStand {
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
                 Stepped.Shrieker(_) => {},
+                Stepped.BrittleIce(at) => self.living.show(Shown.BrittleIce(at), sounds.len()),
                 Stepped.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
                 Stepped.Nothing => {},
             }
@@ -6512,6 +6504,7 @@ impl ArmorStand {
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
                 Stepped.Shrieker(_) => {},
+                Stepped.BrittleIce(at) => self.living.show(Shown.BrittleIce(at), sounds.len()),
                 Stepped.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
                 Stepped.Nothing => {},
             }

@@ -1892,7 +1892,8 @@ impl Entities {
                     let antenna = m.species == COPPER_GOLEM and m.living.alive() and 7 < m.living.equipment.len() and m.living.equipment[7] != none
                     if leashes or ready or armadillo or chestable or cube or antenna {
                         let holds = if antenna { held_name(m.living.equipment[7].copy()) } else { held_name(m.living.equipment[BODY_SLOT].copy()) }
-                        out.push(Shearable { id: m.living.body.id, bounds: bounds, species: m.species, leashes: leashes, ready: ready, brushable: armadillo and not m.baby(), chestable: chestable, swallower: cube and not m.baby(), holds: holds, lights: cube and m.sulfur_can_explode(), order: self.order_of(m.living.body.id) })
+                        let chest_sound = if chestable { m.chest_equip_sound() } else { String() }
+                        out.push(Shearable { id: m.living.body.id, bounds: bounds, species: m.species, leashes: leashes, ready: ready, brushable: armadillo and m.living.alive() and not m.baby(), chestable: chestable, chest_sound: chest_sound, swallower: cube and not m.baby() and m.sulfur.fuse < 0, holds: holds, lights: cube and m.sulfur_can_explode() and self.tnt_explodes, order: self.order_of(m.living.body.id) })
                     }
                 },
                 Entity.Boat(b) => {
@@ -9279,7 +9280,7 @@ impl Entities {
                 return true
             }
         }
-        return not self.parts_targets(b).is_empty()
+        return not self.parts_targets(b, none).is_empty()
     }
 
     /// Whether a minecart but `id`, or `boxed`, the box of `id` where that's a minecart, is in the
@@ -11003,7 +11004,20 @@ impl Entities {
         self.post_splashes(mut p.body, heard)
         if out.warn or out.drop {
             let drop = if out.drop { p.item.copy() } else { none }
-            self.shown.push(Shown.Omen(OmenDue { id: id, uuid: p.body.uuid, x: p.body.x, y: p.body.y, z: p.body.z, warn: out.warn, drop: drop, gone: out.drop, fell: out.fell }))
+            var sound_pitch = 1.0f32
+            if let d_item = drop.copy() {
+                let d_name = held_name(some(d_item))
+                if d_name == "minecraft:wind_charge" {
+                    // `UniformFloat(1/3, 0.5)` sampled from `this.random` (`OminousItemSpawner.java:107`, CAL-1521).
+                    sound_pitch = 1.0f32 / 3.0f32 + p.body.random.next_float() * (0.5f32 - 1.0f32 / 3.0f32)
+                } else if d_name == "minecraft:fire_charge" {
+                    // `TrapezoidFloat(0.8, 1.2, 0)` sampled from `this.random`.
+                    let a = p.body.random.next_float()
+                    let b = p.body.random.next_float()
+                    sound_pitch = 0.8f32 + (a + b) * 0.2f32
+                }
+            }
+            self.shown.push(Shown.Omen(OmenDue { id: id, uuid: p.body.uuid, x: p.body.x, y: p.body.y, z: p.body.z, warn: out.warn, drop: drop, gone: out.drop, fell: out.fell, sound_pitch: sound_pitch }))
             self.shown_by.push(id)
             self.shown_after.push(heard)
         }
@@ -12983,10 +12997,12 @@ impl Entities {
                 }
             }
             b.bullet_end(target, f, blocks)
-        } else if let high = b.burst_above(self.max_y) {
-            self.shown.push(Shown.Fireballed(high))
-            self.shown_by.push(b.body.id)
-            self.shown_after.push(sounds.len())
+        } else if b.too_high(self.max_y) {
+            if let high = b.burst_above(self.max_y) {
+                self.shown.push(Shown.Fireballed(high))
+                self.shown_by.push(b.body.id)
+                self.shown_after.push(sounds.len())
+            }
             b.body.removed = true
         } else {
             let owner = self.owner_of(b.owner, players)
@@ -13200,7 +13216,7 @@ impl Entities {
     // The parts of the ender dragons there are whose boxes meet `reach`, as a projectile may hit
     // them (D618), each its dragon's ID and 1 past its place among them, as `Level.getEntities`
     // finds them after the rest, each pickable and alive, `canBeHitByProjectile` (CAL-167).
-    fn parts_targets(self, reach: Aabb) -> List<Target> {
+    fn parts_targets(self, reach: Aabb, own_root: i32?) -> List<Target> {
         var out = List<Target>()
         var last = -1
         var k = 0
@@ -13210,6 +13226,9 @@ impl Entities {
                 k = 0
             }
             k += 1
+            if own_root != none and some(self.root_of(dragon)) == own_root {
+                continue
+            }
             // One a command killed isn't alive (CAL-786).
             let killed = match self.part_picking(dragon + k) {
                 some(p) => not p.alive,
@@ -14187,7 +14206,7 @@ impl Entities {
                 out.push(Target { id: pl.id, bounds: b, x: pl.x, y: pl.y, z: pl.z, player: true })
             }
         }
-        out.extend(self.parts_targets(reach))
+        out.extend(self.parts_targets(reach, own_root))
         return out
     }
 
@@ -14560,11 +14579,10 @@ impl Entities {
             match e {
                 Entity.Mob(o) => {
                     if o.living.body.uuid == u and not o.living.body.removed {
-                        // An ender dragon's own box can't be picked, `isPickable` (D618).
-                        var bounds: Aabb? = none
-                        if o.pickable() {
-                            bounds = some(o.living.body.bounding_box())
-                        }
+                        // In 26.4 `Projectile.isOutsideOwnerCollisionRange` removed `CAN_BE_PICKED`
+                        // so multipart owners like `EnderDragon` keep `left_owner = false` while
+                        // inside their bounding box (CAL-1521).
+                        let bounds: Aabb? = some(o.living.body.bounding_box())
                         let (bx, by, bz) = (o.living.body.x, o.living.body.y, o.living.body.z)
                         let id = o.living.body.id
                         let stack = if o.living.body.vehicle != none or not o.living.body.passengers.is_empty() { self.stack_boxes(id, players) } else { List<Aabb>() }
@@ -14748,7 +14766,7 @@ impl Entities {
         }
         // Then the ender dragons' parts, as `getEntities` finds them after the rest, each that it
         // hasn't pierced already (CAL-167).
-        for t in self.parts_targets(reach) {
+        for t in self.parts_targets(reach, own_root) {
             if a.may_hit(t.id, false, owner, self.pvp) {
                 out.push(t)
             }

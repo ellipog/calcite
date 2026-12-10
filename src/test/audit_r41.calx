@@ -1,0 +1,177 @@
+/// Audit Round 41 (first Minecraft 26.4 parity audit, CAL-1518..CAL-1523) unit tests.
+module test.audit_r41
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import server.play.{block_states}
+import std.palette.{PalettedContainer}
+import test.support.hostile.{load_vanilla_data}
+import world.arrow.{block_reacts_to}
+import world.biome_palette.{BiomeContainer}
+import world.body.{Body, EntitySound}
+import world.chunk.{AIR_STATE, Section}
+import world.containers.{chest_connected_pos}
+import world.currents.{Current, apply_impulses, current_impulse}
+import world.entity_data.{zombie_data}
+import world.fireball.{DRAGON_FIREBALL, Fireball, FireballHit, LARGE_FIREBALL, SMALL_FIREBALL, WITHER_SKULL}
+import world.hanging.{Hanging}
+import world.light.{Layer}
+import world.living.{Living, LivingFacts}
+import world.variants.{villager_type_of}
+import worldgen.block_entities.{loaded_reporting}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: str) {
+    if not cond {
+        panic("audit_r41: {msg}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+fn test_slice_a_chunk_and_light(f: Facts) {
+    // CAL-1518 #1: `only_uniform_air` distinguishes `minecraft:air` from `minecraft:cave_air`.
+    let cave_air = f.default_state(f.block_named(String("minecraft:cave_air")) ?? panic("cave_air"))
+    let biome_c = BiomeContainer.new(0u32, 66u32)
+    let strat = f.table.block_strategy()
+    let air_blocks = PalettedContainer.new(AIR_STATE, strat)
+    let cave_blocks = PalettedContainer.new(cave_air, strat)
+    let sec_air = Section.from(f.table, air_blocks, biome_c.copy())
+    let sec_cave = Section.from(f.table, cave_blocks, biome_c)
+    check(sec_air.only_air() and sec_air.only_uniform_air(), "uniform air section should be only_uniform_air")
+    check(sec_cave.only_air() and not sec_cave.only_uniform_air(), "cave_air section must not be collapsed by only_uniform_air")
+
+    // CAL-1518 #3: `Layer.repeat_first` preserves `zero_data` on compacted all-zero sky layers.
+    let z = Layer.of([0u8; 2048])
+    check(not z.is_empty(), "compacted all-zero layer has zero_data=true and is_empty()==false")
+    let rep = z.repeat_first()
+    check(not rep.is_empty(), "repeat_first on compacted all-zero sky layer must keep is_empty()==false")
+}
+
+fn test_slice_b_jukebox_and_copper_chest(f: Facts) {
+    // CAL-1519 #2: `loaded_reporting` for `minecraft:jukebox` preserves `playlist_position`.
+    var raw = JavaHashMap<String, Tag>()
+    raw.insert(String("playlist_position"), Tag.Int(7))
+    var problems = List<String>()
+    let out = match loaded_reporting(String("minecraft:jukebox"), raw, none, none, mut problems) {
+        ok(t) => t,
+        err(e) => panic("jukebox load failed: {e}"),
+    }
+    check(out.contains("playlist_position") and (out["playlist_position"].int_value() ?? -1) == 7, "jukebox playlist_position must survive load")
+
+    // CAL-1519 #5: `chest_connected_pos` finds connected copper chest half from `old` state alone.
+    let copper = f.block_named(String("minecraft:copper_chest")) ?? panic("copper_chest")
+    let base = f.default_state(copper)
+    let facing = match f.with_name(base, String("facing"), String("north")) { ok(s) => s, err(e) => panic(e.message) }
+    let left_north = match f.with_name(facing, String("type"), String("left")) { ok(s) => s, err(e) => panic(e.message) }
+    let partner = match chest_connected_pos(f, left_north, 10, 64, 20) {
+        ok(p) => p,
+        err(e) => panic(e.message),
+    }
+    check(partner == some((11, 64, 20)), "left north copper chest connects to east (+x)")
+}
+
+fn test_slice_c_amethyst_and_ceiling_frame(f: Facts) {
+    // CAL-1520 #7: `AmethystClusterBlock` reacts to projectiles after 26.4 `AbstractCrystalClusterBlock` refactor.
+    let cluster = f.default_state(f.block_named(String("minecraft:amethyst_cluster")) ?? panic("amethyst_cluster"))
+    check(block_reacts_to(f, cluster, false, false), "amethyst_cluster must react to projectiles")
+
+    // CAL-1520 #8: ceiling (`DOWN`, dir=0) ItemFrame and GlowItemFrame drop `-0.25F` lower, not Painting.
+    let frame = Hanging.frame(1, 42i64, 0, (5, 10, 5), 0)
+    let (_, fy, _) = frame.drop_place()
+    check((fy - (frame.body.y - 0.25)).abs() < 1.0e-6, "DOWN ItemFrame drop_place must offset Y by -0.25F")
+    let glow = Hanging.frame(3, 42i64, 1, (5, 10, 5), 0)
+    let (_, gy, _) = glow.drop_place()
+    check((gy - (glow.body.y - 0.25)).abs() < 1.0e-6, "DOWN GlowItemFrame drop_place must offset Y by -0.25F")
+    let painting = Hanging.painting(2, 42i64, (5, 10, 5), 0, (0, String("minecraft:kebab"), 1, 1))
+    let (_, py, _) = painting.drop_place()
+    check((py - painting.body.y).abs() < 1.0e-6, "Painting drop_place must not apply ItemFrame -0.25F offset")
+}
+
+fn test_slice_d_fireball_height() {
+    // CAL-1521 #6: `AbstractHurtingProjectile.killIfTooHigh` applies to all fireballs above `max_y + 30`.
+    var w = Fireball.fired(1, 1i64, 0.0, 355.0, 0.0, (0i64, 0i64), 0.0, 1.0, 0.0)
+    w.kind = WITHER_SKULL
+    var lf = Fireball.fired(2, 2i64, 0.0, 355.0, 0.0, (0i64, 0i64), 0.0, 1.0, 0.0)
+    lf.kind = LARGE_FIREBALL
+    var sf = Fireball.fired(3, 3i64, 0.0, 355.0, 0.0, (0i64, 0i64), 0.0, 1.0, 0.0)
+    sf.kind = SMALL_FIREBALL
+    var df = Fireball.fired(4, 4i64, 0.0, 355.0, 0.0, (0i64, 0i64), 0.0, 1.0, 0.0)
+    df.kind = DRAGON_FIREBALL
+    let wh: FireballHit? = w.burst_above(319)
+    let lfh: FireballHit? = lf.burst_above(319)
+    let sfh: FireballHit? = sf.burst_above(319)
+    let dfh: FireballHit? = df.burst_above(319)
+    check(w.too_high(319) and wh != none, "WitherSkull > max_y+30 must explode")
+    check(lf.too_high(319) and lfh != none, "LargeFireball > max_y+30 must explode")
+    check(sf.too_high(319) and sfh == none, "SmallFireball > max_y+30 must discard without exploding")
+    check(df.too_high(319) and dfh == none, "DragonFireball > max_y+30 must discard without splashing")
+}
+
+fn test_slice_e_villager_type() {
+    // CAL-1522 #1: `VillagerType.BY_BIOME` maps `minecraft:ice_caves` -> `SNOW` (4).
+    check(villager_type_of(String("minecraft:ice_caves")) == 4, "ice_caves must map to SNOW villager type (4)")
+}
+
+fn test_slice_f_movement_fluids_and_extinguish(f: Facts) {
+    // CAL-1523 #4: `EntityFluidInteraction.applyCurrentsTo` sums impulses and boosts once on `lengthSquared < 9e-6`.
+    let c = Current { x: 1.0, y: 0.0, z: 0.0, count: 1 }
+    let (ix, iy, iz) = current_impulse(c, 0.0023333333333333335, false)
+    let (vx1, _, _) = apply_impulses(ix, iy, iz, 0.0, 0.0, 0.0)
+    check((vx1 - 0.0045000000000000005).abs() < 1.0e-9, "tick 1 in overworld lava boosts to 0.0045")
+    let (vx2, _, _) = apply_impulses(ix, iy, iz, 0.00225, 0.0, 0.0)
+    check((vx2 - (0.00225 + ix)).abs() < 1.0e-9, "tick 2 in overworld lava must not re-boost when old + impulse >= 0.003")
+
+    // CAL-1523 #5 & #7: `Body.accumulate_fall` uses exact `f64` dy & `fall_distance_multiplier()`; `in_lava()` on tick 1.
+    var b = Body.made(10, 99i64, 0.0, 64.0, 0.0, 0.6f32, 1.8f32, 1.62f32, 0.08)
+    b.lava = 0.5
+    check(b.in_lava(), "CAL-1523 #7: Body.in_lava() must be true even on first_tick")
+    b.accumulate_fall(-4.0)
+    check((b.fall - 2.0).abs() < 1.0e-9, "lava fall_distance_multiplier must halve accumulated fall")
+    b.in_water = true
+    b.accumulate_fall(-4.0)
+    check(b.fall == 0.0, "water fall_distance_multiplier must zero fall distance")
+
+    // CAL-1523 #8: `Body.after_inside` enforces 20-tick `extinguish_cooldown` and `!Silent`.
+    var b2 = Body.made(11, 77i64, 0.0, 64.0, 0.0, 0.6f32, 1.8f32, 1.62f32, 0.08)
+    var sounds = List<EntitySound>()
+    b2.fire = 10
+    b2.after_inside(false, (true, false, 10), false, true, mut sounds)
+    check(sounds.len() == 1 and b2.extinguish_cooldown == 20, "first extinguish plays sound and sets 20-tick cooldown")
+    b2.fire = 10
+    b2.after_inside(false, (true, false, 10), false, true, mut sounds)
+    check(sounds.len() == 1, "second extinguish during 20-tick cooldown must not replay sound")
+    var b3 = Body.made(12, 77i64, 0.0, 64.0, 0.0, 0.6f32, 1.8f32, 1.62f32, 0.08)
+    b3.extras.insert(String("Silent"), Tag.Byte(1))
+    b3.fire = 10
+    b3.after_inside(false, (true, false, 10), false, true, mut sounds)
+    check(sounds.len() == 1 and b3.extinguish_cooldown == 20, "silent entity sets cooldown without playing extinguish sound")
+
+    // CAL-1523 #3: `Living.made_drawing` uses `360.0F` initial yaw instead of `2*PI`.
+    let lf = LivingFacts.new(f)
+    var max_yaw = 0.0f32
+    for s in 1i64..20i64 {
+        let (lv, _) = Living.made_drawing(lf, 0u32, 100 + i32.wrap(s), s * 997i64, 0.0, 64.0, 0.0, 0.6f32, 1.8f32, 1.62f32, zombie_data(), 0)
+        if lv.body.y_rot > max_yaw {
+            max_yaw = lv.body.y_rot
+        }
+    }
+    check(max_yaw > 100.0f32, "Living.made_drawing must draw yaw in [0, 360), not [0, 2*pi)")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    test_slice_a_chunk_and_light(f)
+    test_slice_b_jukebox_and_copper_chest(f)
+    test_slice_c_amethyst_and_ceiling_frame(f)
+    test_slice_d_fireball_height()
+    test_slice_e_villager_type()
+    test_slice_f_movement_fluids_and_extinguish(f)
+    println("ok")
+}

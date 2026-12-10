@@ -26,7 +26,7 @@ import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
 import world.clip.{ResetFacts, border_shape, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, full_block_at}
-import world.currents.{FlowFacts, InFluids, fluids_seen_in, push}
+import world.currents.{FlowFacts, InFluids, apply_impulses, current_impulse, fluids_seen_in}
 import world.inside.{Acted, GatewayExit, GatewayMove, Gateways, Movement, PortalProcess, Rain, Travel}
 import world.movement.{Mover, MovementStates, collide_with, moved, swept}
 import worldgen.facts.{BlockSet, EAST, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
@@ -388,6 +388,8 @@ pub struct Body {
     pub air: i32 = 300
     pub invulnerable: bool = false
     pub portal_cooldown: i32 = 0
+    /// `Entity.extinguishSoundCooldown` (26.4, CAL-1523): 20-tick cooldown between extinguish fire sounds.
+    pub extinguish_cooldown: i32 = 0
     /// Whether its fire or freezing goes out without a sound, a fireball's,
     /// `Fireball.playEntityOnFireExtinguishedSound` (CAL-200).
     pub quiet_fire: bool = false
@@ -688,9 +690,9 @@ impl Body {
         return Aabb.of(self.x - half, bottom, self.z - half, self.x + half, bottom + f64(self.height), self.z + half)
     }
 
-    /// Whether it's in lava, `isInLava`: not on its first tick.
+    /// Whether it's in lava, `Entity.isInLava` (26.4, CAL-1523): no longer gated on `!firstTick`.
     pub fn in_lava(self) -> bool {
-        return not self.first_tick and self.lava > 0.0
+        return self.lava > 0.0
     }
 
     /// `getGravity`: none where it has no gravity.
@@ -790,15 +792,24 @@ impl Body {
         if not pushed or self.still {
             return r.any
         }
+        // `EntityFluidInteraction.applyCurrentsTo` (26.4, CAL-1523): sum fluid impulses across all
+        // fluids before applying the single post-impulse `lengthSquared(vx + ix, vz + iz) < 9e-6` boost.
+        var (ix, iy, iz) = (0.0, 0.0, 0.0)
         if wet {
-            let (x, y, z) = push(r.water_current, 0.014, false, self.vx, self.vy, self.vz)
-            self.vx = x
-            self.vy = y
-            self.vz = z
+            let (wx, wy, wz) = current_impulse(r.water_current, 0.014, false)
+            ix = ix + wx
+            iy = iy + wy
+            iz = iz + wz
         }
         if r.lava > 0.0 {
             let scale = if fast_lava { 0.007 } else { 0.0023333333333333335 }
-            let (x, y, z) = push(r.lava_current, scale, false, self.vx, self.vy, self.vz)
+            let (lx, ly, lz) = current_impulse(r.lava_current, scale, false)
+            ix = ix + lx
+            iy = iy + ly
+            iz = iz + lz
+        }
+        if wet or r.lava > 0.0 {
+            let (x, y, z) = apply_impulses(ix, iy, iz, self.vx, self.vy, self.vz)
             self.vx = x
             self.vy = y
             self.vz = z
@@ -1187,13 +1198,13 @@ impl Body {
     }
 
     /// The rest of `Entity.baseTick` after `handlePortal` for plain entities: powder snow,
-    /// fluids, fire, lava fall halving, and clearing `first_tick`.
+    /// fluids, fire, extinguish cooldown, and clearing `first_tick`.
     pub fn plain_base_tick_rest<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.powder_snow_tick()
         _ = self.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         _ = self.fire_tick(false)
-        if self.in_lava() {
-            self.fall = self.fall * 0.5
+        if self.extinguish_cooldown > 0 {
+            self.extinguish_cooldown -= 1
         }
         self.first_tick = false
     }
@@ -1256,9 +1267,14 @@ impl Body {
             self.put_out()
         }
         if ((burnt and not self.burning(immune)) or (froze and not freezing)) and not self.quiet_fire {
-            let a = self.random.next_float()
-            let b = self.random.next_float()
-            sounds.push(EntitySound { sound: String("entity.generic.extinguish_fire"), x: self.x, y: self.y, z: self.z, volume: 0.7f32, pitch: 1.6f32 + (a - b) * 0.4f32, source: self.sound_source })
+            if self.extinguish_cooldown <= 0 {
+                self.extinguish_cooldown = 20
+                if not self.extras.contains("Silent") {
+                    let a = self.random.next_float()
+                    let b = self.random.next_float()
+                    sounds.push(EntitySound { sound: String("entity.generic.extinguish_fire"), x: self.x, y: self.y, z: self.z, volume: 0.7f32, pitch: 1.6f32 + (a - b) * 0.4f32, source: self.sound_source })
+                }
+            }
         }
         if not self.burning(immune) and self.fire <= fire {
             self.fire = if self.player { -20 } else { 0 }
@@ -1421,13 +1437,30 @@ impl Body {
         return (mx, my, mz)
     }
 
-    /// `Entity.checkFallDamage`'s fall, after moving `my` down or up: out of water, the way down
-    /// added to it, a float's worth; on the ground, forgotten. How far it had fallen as it landed,
-    /// where it landed from a fall, which a block's `fallOn` takes.
-    pub fn fall_check(mut self, my: f64) -> f64? {
-        if not self.in_water and my < 0.0 {
-            self.fall = self.fall - f64(f32.nearest(my))
+    /// `EntityFluidInteraction.getFallDistanceMultiplier` (26.4, CAL-1523): `0.0` in water,
+    /// `0.5` in lava, `1.0` otherwise.
+    pub fn fall_distance_multiplier(self) -> f64 {
+        if self.in_water {
+            return 0.0
         }
+        if self.in_lava() {
+            return 0.5
+        }
+        return 1.0
+    }
+
+    /// `Entity.updateFallDistanceAndCheckFallDamage` (26.4, CAL-1523): accumulates `f64` `-my`
+    /// when falling, multiplies by `fall_distance_multiplier()`, then on ground returns the fall
+    /// distance and resets it.
+    pub fn accumulate_fall(mut self, my: f64) {
+        if my < 0.0 {
+            self.fall = self.fall - my
+        }
+        self.fall = self.fall * self.fall_distance_multiplier()
+    }
+
+    pub fn fall_check(mut self, my: f64) -> f64? {
+        self.accumulate_fall(my)
         if not self.on_ground {
             return none
         }
