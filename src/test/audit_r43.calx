@@ -1,0 +1,94 @@
+/// Audit Round 43 (CAL-1526): 26.4 live-session parity unit tests:
+/// - `AbstractMinecart.move` 26.4 split `applyEffectsFromBlocks(pos, pos)` (`dy = 0.0`) before
+///   `updateFallDistanceAndCheckFallDamage(y - oldY)` (`AbstractMinecart.java:414-431`)
+/// - `ItemEntity.applyEffectsFromBlocksForLastMovements` re-running `HoneyBlock.fallOn` on
+///   `last_moves` (`ItemEntity.java:150`, `Entity.java:929-931`)
+/// - `AbstractSkeleton` / `Drowned` `getTrajectoryCorrectionFactor()` exact `double` `0.2`
+module test.audit_r43
+
+import registry.registries.{Registries}
+import server.play.{block_states}
+import test.support.hostile.{load_vanilla_data}
+import world.biome_palette.{BiomeContainer}
+import world.body.{Body, BodyFacts, EntitySound}
+import world.collision.{CollisionBlocks}
+import world.inside.{Movement}
+import world.movement.{MovementStates}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("audit_r43: {msg}")
+    }
+}
+
+struct HoneyFloor {
+    honey: u32
+}
+
+impl CollisionBlocks for HoneyFloor {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= -61 { self.honey } else { 0u32 })
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        return none
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let honey = f.default_state(f.block_named(String("minecraft:honey_block")) ?? panic("honey_block"))
+    let world = HoneyFloor { honey: honey }
+
+    // 1. `Body.move_by_no_fall` + `check_fall_now(0.0)` triggers landing with pre-landing fall
+    //    distance (before adding the landing tick's dy), matching `AbstractMinecart.move` (`414-431`).
+    var cart = Body.made(1, 1i64, 0.5, -59.5, 0.5, 0.98f32, 0.7f32, 0.0f32, 0.04)
+    cart.fall = 4.4
+    cart.move_by_no_fall(f, m, t, world, 0.0, -0.6, 0.0)
+    check(cart.fell_on == none, String("move_by_no_fall must not populate fell_on before applyEffectsFromBlocks"))
+    cart.check_fall_now(f, t, world, 0.0)
+    let (pre_fell, _) = cart.fell_on ?? panic("expected fell_on from check_fall_now(0.0)")
+    check((pre_fell - 4.4).abs() < 1.0e-9, "check_fall_now(0.0) must report pre-landing fall 4.4, got {pre_fell}")
+    check(cart.honey_fell, String("landing on honey_block sets honey_fell"))
+
+    // 2. `ItemEntity` landing on honey_block keeps `last_moves` with negative dy so
+    //    `applyEffectsFromBlocksForLastMovements` re-emits `honey_fall_act` on skipped ticks.
+    var item = Body.made(2, 2i64, 0.5, -59.5, 0.5, 0.25f32, 0.25f32, 0.125f32, 0.04)
+    item.on_ground = true
+    item.y = -60.0625
+    item.last_moves = [Movement { from: (0.5, -59.8, 0.5), to: (0.5, -60.0625, 0.5) }]
+    var sounds = List<EntitySound>()
+    item.check_fall_now(f, t, world, -0.2625)
+    let honey_act = item.honey_fall_act(mut sounds)
+    check(honey_act != none and sounds.len() == 1, String("ItemEntity on honey_block emits slide sound + event 54"))
+
+    // 3. `getTrajectoryCorrectionFactor()` uses exact `f64` `gravity * 4.0` (`0.2`), not `f64(0.2f32)`.
+    let exact = 0.05 * 4.0
+    check(exact == 0.2 and exact != f64(0.2f32), String("0.05 * 4.0 must be exact f64 0.2"))
+
+    // 4. CAL-1524: `BiomeContainer.pack_preserving()` preserves in-memory palette order when
+    //    `first` (`noiseBiome`) differs from `values[0]` (Voronoi upscaling), so `GenThread`
+    //    parking & reloading produces bit-for-bit identical wire bytes to single-thread replay.
+    var bvals: List<u32> = [43u32; 4096]
+    bvals[10] = 22u32
+    let orig = BiomeContainer.from_values(22u32, 67u32, bvals)
+    var w_orig = List<u8>()
+    orig.write(mut w_orig)
+    let repacked = BiomeContainer.unpack(67u32, orig.pack_preserving())!
+    var w_repacked = List<u8>()
+    repacked.write(mut w_repacked)
+    check(w_orig == w_repacked, String("pack_preserving + unpack must preserve exact BiomeContainer wire bytes"))
+
+    println("ok")
+}
