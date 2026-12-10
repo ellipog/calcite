@@ -1,0 +1,659 @@
+/// Chat and console formatting helpers for `/tps`, `/mspt`, `/health`, and `/profile` (CAL-1546).
+module server.profiler_ui
+
+import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
+import java.text.{format_fixed}
+import server.profiler.{DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, MsptStats, PHASE_COUNT, ProfileOptions, ProfileResult, SpikeEntry, UploadResult, parse_duration_ns, phase_id}
+
+fn colored(text: String, color: str) -> Component {
+    return Component.literal(text).colored(String(color))
+}
+
+fn bold(text: String, color: str) -> Component {
+    var st = Style()
+    st.color = TextColor.named(String(color))
+    st.bold = some(true)
+    return Component.literal(text).styled(st)
+}
+
+fn link_url(label: String, url: String, hover: String) -> Component {
+    var st = Style()
+    st.color = TextColor.named(String("aqua"))
+    st.underlined = some(true)
+    st.click_event = some(ClickEvent.OpenUrl(url.copy()))
+    st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(hover))))
+    return Component.literal(label).styled(st)
+}
+
+fn click_cmd(label: String, cmd: String, hover: String, color: str) -> Component {
+    var st = Style()
+    st.color = TextColor.named(String(color))
+    st.click_event = some(ClickEvent.SuggestCommand(cmd.copy()))
+    st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(hover))))
+    return Component.literal(label).styled(st)
+}
+
+fn run_cmd(label: String, cmd: String, hover: String, color: str) -> Component {
+    var st = Style()
+    st.color = TextColor.named(String(color))
+    st.click_event = some(ClickEvent.RunCommand(cmd.copy()))
+    st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(hover))))
+    return Component.literal(label).styled(st)
+}
+
+fn line(parts: own List<Component>) -> Component {
+    var root = Component.empty()
+    root.extra = parts
+    return root
+}
+
+fn tps_color(tps: f64, target: f64) -> str {
+    let ratio = if target > 0.0 { tps / target } else { 1.0 }
+    if ratio >= 0.97 {
+        return "green"
+    }
+    if ratio >= 0.75 {
+        return "yellow"
+    }
+    return "red"
+}
+
+fn mspt_color(ms: f64, budget_ms: f64) -> str {
+    if ms <= budget_ms * 0.6 {
+        return "green"
+    }
+    if ms <= budget_ms * 0.95 {
+        return "yellow"
+    }
+    return "red"
+}
+
+fn fmt_tps(v: f64?, target: f64) -> Component {
+    let n = v else return colored(String("--"), "gray")
+    return colored(format_fixed(n, 1), tps_color(n, target))
+}
+
+fn fmt_ms(ns: u64, budget_ms: f64) -> Component {
+    let ms = f64.nearest(ns) / 1000000.0
+    return colored(format_fixed(ms, 2), mspt_color(ms, budget_ms))
+}
+
+/// Formats bytes as MB or GB.
+pub fn fmt_ram(bytes: u64) -> String {
+    let mib = bytes / 1048576
+    if mib < 1024 {
+        return "{mib} MB"
+    }
+    let gb = f64.nearest(bytes) / 1073741824.0
+    return "{format_fixed(gb, 2)} GB"
+}
+
+/// Formats a millisecond duration cleanly.
+pub fn fmt_duration_ms(ms: u64) -> String {
+    let s = ms / 1000
+    if s < 60 {
+        return "{s}s"
+    }
+    if s < 3600 {
+        return "{s / 60}m {s % 60}s"
+    }
+    if s < 86400 {
+        return "{s / 3600}h {s / 60 % 60}m"
+    }
+    return "{s / 86400}d {s / 3600 % 24}h"
+}
+
+fn short_id(id: String) -> String {
+    if id.starts_with("minecraft:") {
+        return id["minecraft:".len()..].copy()
+    }
+    return id.copy()
+}
+
+/// Parses `/profile start [options]` flags: optional duration (`30s`, `2m`), `--only-ticks-over <ms>`,
+/// `--share`, `--local`. Returns an error string on bad input.
+pub fn parse_start_options(raw: String) -> ProfileOptions ! String {
+    var opts = ProfileOptions()
+    let tokens = raw.split(" ")
+    var i: usize = 0
+    while i < tokens.len() {
+        let tok = tokens[i].trim()
+        i += 1
+        if tok.is_empty() {
+            continue
+        }
+        if tok == "--share" or tok == "share" {
+            opts.share = true
+        } else if tok == "--local" or tok == "local" {
+            opts.local_only = true
+        } else if tok == "--only-ticks-over" {
+            if i >= tokens.len() {
+                fail String("expected milliseconds after --only-ticks-over")
+            }
+            let val_s = tokens[i].trim()
+            i += 1
+            let ms = u64.parse(val_s.copy()) else fail "invalid milliseconds '{val_s}' for --only-ticks-over"
+            opts.only_over_ns = ms * 1000000
+        } else if tok.starts_with("--only-ticks-over=") {
+            let val_s = tok["--only-ticks-over=".len()..].copy()
+            let ms = u64.parse(val_s.copy()) else fail "invalid milliseconds '{val_s}' for --only-ticks-over"
+            opts.only_over_ns = ms * 1000000
+        } else if tok.starts_with("-") {
+            fail "unknown option '{tok}' (use duration like 30s, --only-ticks-over <ms>, --share, or --local)"
+        } else if opts.limit_ns == 0 {
+            let dur = parse_duration_ns(tok.copy()) else fail "invalid duration '{tok}' (examples: 15s, 2m, 500ms)"
+            opts.limit_ns = dur
+        } else {
+            fail "unexpected argument '{tok}'"
+        }
+    }
+    return opts
+}
+
+/// Parses `/profile stop [options]`, returning `(override_share, override_local)`.
+pub fn parse_stop_options(raw: String) -> (bool?, bool?) ! String {
+    var share: bool? = none
+    var local: bool? = none
+    for raw_tok in raw.split(" ") {
+        let tok = raw_tok.trim()
+        if tok.is_empty() {
+            continue
+        }
+        if tok == "--share" or tok == "share" {
+            share = some(true)
+            local = some(false)
+        } else if tok == "--local" or tok == "local" {
+            local = some(true)
+        } else if tok == "--private" or tok == "private" {
+            share = some(false)
+            local = some(false)
+        } else {
+            fail "unknown option '{tok}' (use --share, --private, or --local)"
+        }
+    }
+    return (share, local)
+}
+
+/// Formats `/tps` lines.
+pub fn format_tps_lines(tps_5s: f64?, tps_10s: f64?, tps_1m: f64?, tps_5m: f64?, tps_15m: f64?, target: f64, frozen: bool, sprinting: bool, mspt_10s: MsptStats, cpu_pct: f64, rss: u64, mem_limit: u64) -> List<Component> {
+    let budget = if target > 0.0 { 1000.0 / target } else { 50.0 }
+    var out = List<Component>()
+    var status = String()
+    if frozen {
+        status = String(" (frozen)")
+    } else if sprinting {
+        status = String(" (sprinting)")
+    } else if (target - 20.0).abs() > 0.05 {
+        status = " (target {format_fixed(target, 1)})"
+    }
+    out.push(line([
+        bold(String("TPS"), "aqua"),
+        colored(String(" (5s, 10s, 1m, 5m, 15m): "), "gray"),
+        fmt_tps(tps_5s, target),
+        colored(String(", "), "gray"),
+        fmt_tps(tps_10s, target),
+        colored(String(", "), "gray"),
+        fmt_tps(tps_1m, target),
+        colored(String(", "), "gray"),
+        fmt_tps(tps_5m, target),
+        colored(String(", "), "gray"),
+        fmt_tps(tps_15m, target),
+        colored(status, "yellow"),
+    ]))
+    if mspt_10s.count > 0 {
+        let mem_str = if mem_limit > 0 { "{fmt_ram(rss)} / {fmt_ram(mem_limit)}" } else { fmt_ram(rss) }
+        out.push(line([
+            bold(String("MSPT"), "aqua"),
+            colored(String(" (10s med/p95/max): "), "gray"),
+            fmt_ms(mspt_10s.p50_ns, budget),
+            colored(String(" / "), "gray"),
+            fmt_ms(mspt_10s.p95_ns, budget),
+            colored(String(" / "), "gray"),
+            fmt_ms(mspt_10s.max_ns, budget),
+            colored(String(" ms"), "gray"),
+            colored(String("  |  "), "dark_gray"),
+            colored(String("CPU "), "gray"),
+            colored("{format_fixed(cpu_pct, 1)}%", "white"),
+            colored(String("  |  "), "dark_gray"),
+            colored(String("RAM "), "gray"),
+            colored(mem_str, "white"),
+        ]))
+    }
+    return out
+}
+
+/// Formats `/mspt` lines with 10s/1m/5m percentiles and top recent phases.
+pub fn format_mspt_lines(s10: MsptStats, s60: MsptStats, s300: MsptStats, phases: List<u64>, target: f64) -> List<Component> {
+    let budget = if target > 0.0 { 1000.0 / target } else { 50.0 }
+    var out = List<Component>()
+    out.push(line([
+        bold(String("Tick Times (MSPT)"), "aqua"),
+        colored("  budget {format_fixed(budget, 1)} ms", "gray"),
+    ]))
+    out.push(mspt_row(String("  10s "), s10, budget))
+    out.push(mspt_row(String("   1m "), s60, budget))
+    out.push(mspt_row(String("   5m "), s300, budget))
+
+    var total: u64 = 0
+    var ranked = List<(usize, u64)>()
+    for i in 0..PHASE_COUNT.min(phases.len()) {
+        total += phases[i]
+        if phases[i] > 0 {
+            ranked.push((i, phases[i]))
+        }
+    }
+    ranked.sort_by(|a, b| b.1.cmp(a.1))
+    if total > 0 and not ranked.is_empty() {
+        var parts = List<Component>()
+        parts.push(colored(String("  Top phases: "), "gray"))
+        let show = ranked.len().min(4)
+        for k in 0..show {
+            if k > 0 {
+                parts.push(colored(String("  ·  "), "dark_gray"))
+            }
+            let (idx, ns) = ranked[k]
+            let pct = (f64.nearest(ns) * 100.0) / f64.nearest(total)
+            parts.push(colored(String(phase_id(idx)), "white"))
+            parts.push(colored(" {format_fixed(pct, 1)}%", "aqua"))
+        }
+        out.push(line(parts))
+    }
+    return out
+}
+
+fn mspt_row(label: String, s: MsptStats, budget: f64) -> Component {
+    if s.count == 0 {
+        return line([colored(label, "gray"), colored(String("no ticks yet"), "dark_gray")])
+    }
+    return line([
+        colored(label, "gray"),
+        colored(String("avg "), "dark_gray"),
+        fmt_ms(s.mean_ns, budget),
+        colored(String("  p50 "), "dark_gray"),
+        fmt_ms(s.p50_ns, budget),
+        colored(String("  p95 "), "dark_gray"),
+        fmt_ms(s.p95_ns, budget),
+        colored(String("  p99 "), "dark_gray"),
+        fmt_ms(s.p99_ns, budget),
+        colored(String("  max "), "dark_gray"),
+        fmt_ms(s.max_ns, budget),
+        colored(String(" ms"), "gray"),
+    ])
+}
+
+/// Formats `/health` lines.
+pub fn format_health_lines(
+    tps_5s: f64?,
+    tps_1m: f64?,
+    tps_5m: f64?,
+    tps_15m: f64?,
+    target: f64,
+    mspt_1m: MsptStats,
+    cpu_pct: f64,
+    cpus: u32,
+    rss: u64,
+    mem_limit: u64,
+    players: usize,
+    max_players: i32,
+    uptime_ms: u64,
+    dims: List<DimSnapshot>,
+    spike_count: usize,
+    total_spikes: u64,
+    profiling_active: bool,
+) -> List<Component> {
+    let budget = if target > 0.0 { 1000.0 / target } else { 50.0 }
+    var out = List<Component>()
+    var header = List<Component>()
+    header.push(bold(String("Server Health"), "aqua"))
+    header.push(colored("  up {fmt_duration_ms(uptime_ms)}  |  {players}/{max_players} players", "gray"))
+    if profiling_active {
+        header.push(colored(String("  [profiling]"), "yellow"))
+    }
+    out.push(line(header))
+    out.push(line([
+        colored(String("  TPS: "), "gray"),
+        fmt_tps(tps_5s, target),
+        colored(String(" (5s), "), "dark_gray"),
+        fmt_tps(tps_1m, target),
+        colored(String(" (1m), "), "dark_gray"),
+        fmt_tps(tps_5m, target),
+        colored(String(" (5m), "), "dark_gray"),
+        fmt_tps(tps_15m, target),
+        colored(String(" (15m)"), "dark_gray"),
+    ]))
+    if mspt_1m.count > 0 {
+        out.push(line([
+            colored(String("  MSPT (1m): "), "gray"),
+            fmt_ms(mspt_1m.mean_ns, budget),
+            colored(String(" avg  "), "dark_gray"),
+            fmt_ms(mspt_1m.p95_ns, budget),
+            colored(String(" p95  "), "dark_gray"),
+            fmt_ms(mspt_1m.p99_ns, budget),
+            colored(String(" p99  "), "dark_gray"),
+            fmt_ms(mspt_1m.max_ns, budget),
+            colored(String(" max ms"), "dark_gray"),
+        ]))
+    }
+    let mem_text = if mem_limit > 0 {
+        let pct = (f64.nearest(rss) * 100.0) / f64.nearest(mem_limit)
+        "{fmt_ram(rss)} / {fmt_ram(mem_limit)} ({format_fixed(pct, 1)}%)"
+    } else {
+        fmt_ram(rss)
+    }
+    out.push(line([
+        colored(String("  CPU: "), "gray"),
+        colored("{format_fixed(cpu_pct, 1)}%", "white"),
+        colored(" ({cpus} cores)  |  RAM: ", "gray"),
+        colored(mem_text, "white"),
+    ]))
+    for d in dims {
+        var q = String()
+        if d.chunks_away > 0 {
+            q = "  ({d.chunks_away} chunk jobs)"
+        }
+        out.push(line([
+            colored("  {short_id(d.id.copy())}: ", "aqua"),
+            colored("{d.loaded_chunks}", "white"),
+            colored(" chunks (", "gray"),
+            colored("{d.ticking_chunks}", "white"),
+            colored(" ticking), ", "gray"),
+            colored("{d.entities}", "white"),
+            colored(" entities, ", "gray"),
+            colored("{d.block_entities}", "white"),
+            colored(" block entities{q}", "gray"),
+        ]))
+    }
+    var sp_parts = List<Component>()
+    sp_parts.push(colored("  Spikes: ", "gray"))
+    sp_parts.push(colored("{total_spikes} total", if total_spikes > 0 { "yellow" } else { "green" }))
+    if spike_count > 0 {
+        sp_parts.push(colored(String("  "), "gray"))
+        sp_parts.push(run_cmd(String("[View spikes]"), String("/profile spikes"), String("Run /profile spikes"), "aqua"))
+    }
+    if not profiling_active {
+        sp_parts.push(colored(String("  "), "gray"))
+        sp_parts.push(run_cmd(String("[Profile 30s]"), String("/profile start 30s"), String("Run /profile start 30s"), "green"))
+    }
+    out.push(line(sp_parts))
+    return out
+}
+
+/// Formats `/profile spikes` lines.
+pub fn format_spikes_lines(spikes: List<SpikeEntry>, threshold_ns: u64, now_ms: i64) -> List<Component> {
+    var out = List<Component>()
+    let thresh_ms = format_fixed(f64.nearest(threshold_ns) / 1000000.0, 0)
+    if spikes.is_empty() {
+        out.push(line([
+            bold(String("Lag Spikes"), "aqua"),
+            colored("  none recorded over {thresh_ms} ms.", "green"),
+        ]))
+        return out
+    }
+    out.push(line([
+        bold(String("Recent Lag Spikes"), "aqua"),
+        colored("  ({spikes.len()} shown, threshold >= {thresh_ms} ms)", "gray"),
+    ]))
+    let show = spikes.len().min(10)
+    for i in 0..show {
+        let sp = spikes[i].copy()
+        let ms = f64.nearest(sp.total_ns) / 1000000.0
+        let ago = if now_ms >= sp.at_ms { fmt_duration_ms(u64.wrap(now_ms - sp.at_ms)) } else { String("0s") }
+        var tags = String()
+        if (sp.flags & FLAG_AUTOSAVE) != 0 {
+            tags.push_str(" [autosave]")
+        }
+        if (sp.flags & FLAG_JOURNAL) != 0 {
+            tags.push_str(" [journal]")
+        }
+        // Top 2 phases in this spike
+        var ranked = List<(usize, u64)>()
+        for p in 0..PHASE_COUNT.min(sp.phases.len()) {
+            if sp.phases[p] > 0 {
+                ranked.push((p, sp.phases[p]))
+            }
+        }
+        ranked.sort_by(|a, b| b.1.cmp(a.1))
+        var breakdown = String()
+        for k in 0..ranked.len().min(3) {
+            if k > 0 {
+                breakdown.push_str(", ")
+            }
+            let (pi, pv) = ranked[k]
+            breakdown.push_str("{phase_id(pi)} {format_fixed(f64.nearest(pv) / 1000000.0, 1)}ms")
+        }
+        out.push(line([
+            colored("  #{sp.tick} ", "gray"),
+            colored("{format_fixed(ms, 1)} ms", if ms >= 100.0 { "red" } else { "yellow" }),
+            colored(" ({ago} ago)  ", "dark_gray"),
+            colored(breakdown, "white"),
+            colored(tags, "gold"),
+        ]))
+    }
+    return out
+}
+
+/// Formats one live tick monitor line.
+pub fn format_monitor_line(sp: SpikeEntry) -> Component {
+    let ms = f64.nearest(sp.total_ns) / 1000000.0
+    var ranked = List<(usize, u64)>()
+    for p in 0..PHASE_COUNT.min(sp.phases.len()) {
+        if sp.phases[p] > 0 {
+            ranked.push((p, sp.phases[p]))
+        }
+    }
+    ranked.sort_by(|a, b| b.1.cmp(a.1))
+    var parts = String()
+    for k in 0..ranked.len().min(3) {
+        if k > 0 {
+            parts.push_str(", ")
+        }
+        let (pi, pv) = ranked[k]
+        parts.push_str("{phase_id(pi)} {format_fixed(f64.nearest(pv) / 1000000.0, 1)}ms")
+    }
+    var tags = String()
+    if (sp.flags & FLAG_AUTOSAVE) != 0 {
+        tags.push_str(" [autosave]")
+    }
+    if (sp.flags & FLAG_JOURNAL) != 0 {
+        tags.push_str(" [journal]")
+    }
+    return line([
+        colored(String("[monitor] "), "aqua"),
+        colored("tick #{sp.tick}: ", "gray"),
+        colored("{format_fixed(ms, 1)} ms", if ms >= 100.0 { "red" } else if ms >= 50.0 { "yellow" } else { "white" }),
+        colored(" ({parts}){tags}", "gray"),
+    ])
+}
+
+/// Formats `/profile entities` snapshot lines.
+pub fn format_entities_lines(entity_counts: Map<String, i64>, be_counts: Map<String, i64>) -> List<Component> {
+    var out = List<Component>()
+    var ents = List<(String, i64)>()
+    var total_e: i64 = 0
+    for (k, v) in entity_counts {
+        total_e += v
+        ents.push((k.copy(), v))
+    }
+    ents.sort_by(|a, b| b.1.cmp(a.1))
+    out.push(line([
+        bold(String("Top Entities"), "aqua"),
+        colored("  ({total_e} total across loaded chunks)", "gray"),
+    ]))
+    if ents.is_empty() {
+        out.push(colored(String("  none"), "dark_gray"))
+    } else {
+        for i in 0..ents.len().min(10) {
+            let (k, cnt) = ents[i]
+            let (dim, kind) = split_key(k.copy())
+            out.push(line([
+                colored("  {cnt}x ", "white"),
+                colored(short_id(kind), "yellow"),
+                colored("  ({short_id(dim)})", "dark_gray"),
+            ]))
+        }
+    }
+
+    var bes = List<(String, i64)>()
+    var total_be: i64 = 0
+    for (k, v) in be_counts {
+        total_be += v
+        bes.push((k.copy(), v))
+    }
+    bes.sort_by(|a, b| b.1.cmp(a.1))
+    out.push(line([
+        bold(String("Top Block Entities"), "aqua"),
+        colored("  ({total_be} active tickers)", "gray"),
+    ]))
+    if bes.is_empty() {
+        out.push(colored(String("  none"), "dark_gray"))
+    } else {
+        for i in 0..bes.len().min(10) {
+            let (k, cnt) = bes[i]
+            let (dim, kind) = split_key(k.copy())
+            out.push(line([
+                colored("  {cnt}x ", "white"),
+                colored(short_id(kind), "gold"),
+                colored("  ({short_id(dim)})", "dark_gray"),
+            ]))
+        }
+    }
+    return out
+}
+
+/// Formats `/profile chunks` hotspot lines with clickable `/tp` coordinates.
+pub fn format_chunks_lines(chunk_e: Map<String, i64>, chunk_be: Map<String, i64>) -> List<Component> {
+    var out = List<Component>()
+    var keys = Set<String>()
+    for (k, _) in chunk_e {
+        keys.insert(k.copy())
+    }
+    for (k, _) in chunk_be {
+        keys.insert(k.copy())
+    }
+    var rows = List<(String, i64, i64)>()
+    for k in keys {
+        let ec = chunk_e.get(k.copy()) ?? 0
+        let bc = chunk_be.get(k.copy()) ?? 0
+        rows.push((k.copy(), ec, bc))
+    }
+    rows.sort_by(|a, b| (b.1 + b.2).cmp(a.1 + a.2))
+    out.push(line([
+        bold(String("Densest Chunks"), "aqua"),
+        colored("  ({rows.len()} active chunks, click coordinates to teleport)", "gray"),
+    ]))
+    if rows.is_empty() {
+        out.push(colored(String("  none"), "dark_gray"))
+        return out
+    }
+    for i in 0..rows.len().min(10) {
+        let (k, ec, bc) = rows[i]
+        let (dim, coords) = split_key(k.copy())
+        var bx = 0
+        var bz = 0
+        if let (xs, zs) = coords.split_once(",") {
+            bx = (i32.parse(xs) ?? 0) * 16 + 8
+            bz = (i32.parse(zs) ?? 0) * 16 + 8
+        }
+        let tp_cmd = "/execute in {dim} run tp @s {bx} 100 {bz}"
+        out.push(line([
+            colored("  ", "gray"),
+            click_cmd("[{coords}]", tp_cmd, "Suggest teleport to ({bx}, 100, {bz}) in {short_id(dim)}", "aqua"),
+            colored(" ({short_id(dim)}): ", "dark_gray"),
+            colored("{ec}", "white"),
+            colored(" entities, ", "gray"),
+            colored("{bc}", "white"),
+            colored(" block entities", "gray"),
+        ]))
+    }
+    return out
+}
+
+/// Formats the chat summary printed immediately when `/profile stop` finishes.
+pub fn format_profile_summary(res: ProfileResult, saved_path: String?, uploading: bool, share: bool) -> List<Component> {
+    var out = List<Component>()
+    let secs = format_fixed(res.duration_ms / 1000.0, 2)
+    out.push(line([
+        bold(String("Profile complete"), "aqua"),
+        colored("  {secs}s ({res.tick_count} ticks)  |  ", "gray"),
+        colored("{format_fixed(res.tps_avg, 1)} TPS", tps_color(res.tps_avg, 20.0)),
+        colored("  |  MSPT ", "gray"),
+        colored("{format_fixed(res.mspt_mean, 2)}", mspt_color(res.mspt_mean, 50.0)),
+        colored(" avg / ", "dark_gray"),
+        colored("{format_fixed(res.mspt_p95, 2)}", mspt_color(res.mspt_p95, 50.0)),
+        colored(" p95 / ", "dark_gray"),
+        colored("{format_fixed(res.mspt_max, 2)}", mspt_color(res.mspt_max, 50.0)),
+        colored(" max ms", "dark_gray"),
+    ]))
+    if not res.top_phases.is_empty() {
+        var total_p: u64 = 0
+        for (_, ns) in res.top_phases {
+            total_p += ns
+        }
+        var parts = List<Component>()
+        parts.push(colored(String("  Phases: "), "gray"))
+        for i in 0..res.top_phases.len().min(4) {
+            if i > 0 {
+                parts.push(colored(String(" · "), "dark_gray"))
+            }
+            let (name, ns) = res.top_phases[i]
+            let pct = if total_p > 0 { (f64.nearest(ns) * 100.0) / f64.nearest(total_p) } else { 0.0 }
+            parts.push(colored(name.copy(), "white"))
+            parts.push(colored(" {format_fixed(pct, 1)}%", "aqua"))
+        }
+        out.push(line(parts))
+    }
+    if not res.top_entities.is_empty() {
+        let ticks = f64(res.kept_ticks.max(1))
+        var parts = List<Component>()
+        parts.push(colored(String("  Top entities: "), "gray"))
+        for i in 0..res.top_entities.len().min(3) {
+            if i > 0 {
+                parts.push(colored(String(", "), "dark_gray"))
+            }
+            let (k, ns, _) = res.top_entities[i]
+            let (_, kind) = split_key(k.copy())
+            let per_tick = f64.nearest(ns) / 1000000.0 / ticks
+            parts.push(colored(short_id(kind), "yellow"))
+            parts.push(colored(" {format_fixed(per_tick, 2)}ms/t", "gray"))
+        }
+        out.push(line(parts))
+    }
+    if let path = saved_path {
+        out.push(line([
+            colored(String("  Saved: "), "gray"),
+            colored(path, "white"),
+        ]))
+    }
+    if uploading {
+        let mode_note = if share { "24h shareable link" } else { "private link (deletes when closed)" }
+        out.push(colored("  Uploading ({mode_note})...", "gray"))
+    }
+    return out
+}
+
+/// Formats the chat message once background profile upload completes.
+pub fn format_upload_done(res: UploadResult, fallback_path: String) -> Component {
+    if res.ok {
+        let note = if res.mode == "shared" {
+            String("  (shareable, expires in 24h)")
+        } else {
+            String("  (private, deletes when tab closes - click Share in browser for 24h)")
+        }
+        return line([
+            bold(String("Profile viewer: "), "green"),
+            link_url(res.url.copy(), res.url.copy(), String("Open Calcite Profiler in browser")),
+            colored(note, "gray"),
+        ])
+    }
+    return line([
+        colored("Profile upload failed ({res.error}). ", "yellow"),
+        colored("Open {fallback_path} at https://calcitemc.com/profile", "gray"),
+    ])
+}
+
+fn split_key(k: String) -> (String, String) {
+    if let (a, b) = k.split_once("|") {
+        return (a, b)
+    }
+    return (String("minecraft:overworld"), k.copy())
+}

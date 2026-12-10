@@ -5,6 +5,7 @@ export const CLIENT_ZH: ClientDict = {
 		docs: '文档',
 		benchmarks: '基准测试',
 		plugins: '插件',
+		profiler: '性能分析',
 		download: '下载',
 		homeAria: 'calcite 首页',
 		siteAria: '站点导航',

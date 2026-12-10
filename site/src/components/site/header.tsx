@@ -37,6 +37,7 @@ export function SiteHeader() {
 		{ base: '/docs', label: dict.nav.docs },
 		{ base: '/benchmarks', label: dict.nav.benchmarks },
 		{ base: '/plugins', label: dict.nav.plugins },
+		{ base: '/profile', label: dict.nav.profiler },
 		{ base: '/download', label: dict.nav.download },
 	] as const;
 

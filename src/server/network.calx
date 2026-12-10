@@ -67,11 +67,12 @@ import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, Cl
 import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
 import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{UserCache}
+import server.build_info.{BUILD_TAG, short_commit}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.contain.{Budget, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
-import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
+import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.config.{RESTART_REJOIN}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
@@ -82,6 +83,8 @@ import server.functions.{Function, FunctionFiles, Unmade, exception_message, ins
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, Profiler, ServerSnapshot, UploadResult, start_upload}
+import server.profiler_ui.{format_chunks_lines, format_entities_lines, format_health_lines, format_monitor_line, format_mspt_lines, format_profile_summary, format_spikes_lines, format_tps_lines, format_upload_done, parse_start_options, parse_stop_options}
 import server.management.{Job, ToManagement}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
@@ -102,6 +105,7 @@ import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
+import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -3397,6 +3401,14 @@ pub struct Network {
     profiling: (u64, i32)? = none
     // The `perf` recording, `metricsRecorder` while it's one that records (CAL-363).
     perf: PerfRun? = none
+    // Built-in profiler, flight recorder, live tick monitor, and background uploads (CAL-1546).
+    profiler: Profiler = Profiler()
+    profile_source: Source? = none
+    monitor_source: Source? = none
+    profile_uploads: List<(Source, Receiver<UploadResult>, String)> = List<(Source, Receiver<UploadResult>, String)>()
+    debug_profile_owned: bool = false
+    perf_profile_owned: bool = false
+    cli_profile_path: String? = none
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
@@ -4061,6 +4073,36 @@ impl Network {
     pub fn ask_restart(mut self, ask: own RestartAsk) {
         if self.hot.asked == none {
             self.hot.asked = some(ask)
+        }
+    }
+
+    /// Configures the built-in profiler from `calcite.properties` (CAL-1546).
+    pub fn configure_profiler(mut self, upload: bool, url: String, spike_ms: i32) {
+        self.profiler.upload_enabled = upload and not self.link.replaying()
+        if not url.trim().is_empty() {
+            self.profiler.upload_url = url.trim()
+        }
+        self.profiler.spike_threshold_ns = u64.wrap(spike_ms.max(10)) * 1000000
+        _ = self.profiler.sample_cpu()
+    }
+
+    /// Starts a CLI `--profile FILE` session (for live runs or deterministic replays, CAL-1546).
+    pub fn start_cli_profile(mut self, path: own String) {
+        self.cli_profile_path = some(path)
+        _ = self.profiler.sample_cpu()
+        let now_ns = self.profiler.clock_ns()
+        _ = self.profiler.start(now_ns, self.clock.unix_ms, self.ticks, ProfileOptions { limit_ns: 0, only_over_ns: 0, share: false, local_only: true, from_cli: true })
+    }
+
+    /// Finishes and writes any active CLI `--profile FILE` session, returning the saved path.
+    pub fn finish_cli_profile(mut self) -> String? {
+        let path = self.cli_profile_path.take() else return none
+        let snap = self.profile_snapshot()
+        let end_ns = self.profiler.clock_ns()
+        let res = self.profiler.finish(end_ns, snap, some(false), some(true)) else return none
+        match write_bytes(path.copy(), res.json.to_bytes()) {
+            ok => return some(path),
+            err(_) => return none,
         }
     }
 
@@ -5944,7 +5986,17 @@ impl Network {
     fn given(mut self, input: own Input) {
         match input {
             Input.Event(e, now) => _ = self.handle(e, now),
-            Input.Tick(now) => self.tick(now),
+            Input.Tick(now) => {
+                if self.profiler.active {
+                    let t0 = self.profiler.clock_ns()
+                    self.tick(now)
+                    let t1 = self.profiler.clock_ns()
+                    let dt = if t1 >= t0 { t1 - t0 } else { 0 }
+                    _ = self.profiler.end_tick(dt)
+                } else {
+                    self.tick(now)
+                }
+            },
             Input.Sweep(now) => self.sweep(now),
             Input.Clock(t) => self.set_clock(t),
             Input.Command(line) => self.command(line),
@@ -8068,6 +8120,8 @@ impl Network {
             self.flush()
             return
         }
+        self.profiler.begin_tick(self.ticks + 1, now, self.clock.unix_ms)
+        let p_between_0 = self.profiler.clock_ns()
         // What the text filter answered while the server waited for the tick, as its `pollTask`
         // runs the tasks its workers handed it before the tick starts (CAL-506).
         self.filters_in()
@@ -8089,17 +8143,20 @@ impl Network {
         // A player a hot restart carried on whose client's chunks are all here now reads again
         // what it sent, which this tick runs (CAL-1037).
         self.release_carried(now)
+        self.profiler.add_phase_since(PHASE_BETWEEN, p_between_0)
         // The tick starts, where vanilla's main-thread executor doesn't run: a chunk that comes
         // to a ticking level ticks from the pass after it (D447). What light's told in the tick
         // waits for its end, as vanilla's light work waits for a `pollTask` (CAL-183), which the
         // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
+        let p_sched_0 = self.profiler.clock_ns()
         self.run_scheduled(now)
         // What a packet handled off the server's queue left for its sender once they're back
         // (CAL-412).
         self.kill_deferred()
         self.locates_in()
+        self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
         // A respawn no pass in the tick could wait for, `respawn_pass`, holds the tick, as
         // vanilla's thread waits on its search (D428, CAL-478). A portal's way waits in its
         // traveller's tick, `portal_ready_now` (CAL-527), and a dragon fight's scan in the End's,
@@ -8113,10 +8170,14 @@ impl Network {
             return
         }
         if self.paused() {
+            self.profiler.mark_flag(FLAG_PAUSED)
+            let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
+            self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             self.set_in_tick(false)
             self.park_light(false)
             self.profilers_end()
+            self.profile_uploads_in()
             self.fetches_in()
             self.filters_in()
             self.settle_between()
@@ -8143,11 +8204,17 @@ impl Network {
         // The autosave, as `tickServer` counts down to it after the tick, which a server that's
         // stopped and saved has no more of.
         self.autosave_in -= 1
+        let p_save_0 = self.profiler.clock_ns()
         if self.autosave_in <= 0 and not self.halted {
+            self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
         }
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
+        if self.journal_every > 0 and self.journal_in <= 1 {
+            self.profiler.mark_flag(FLAG_JOURNAL)
+        }
         self.journal_tick()
+        self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
         // Periodically seal the main thread's cutting pages and return fully-free pages every 40
         // ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding `std.memory.trim()` (`trim_all(1)`)
         // while worker threads are active (CLX-607, CAL-1508).
@@ -8168,6 +8235,7 @@ impl Network {
         // `tryHandleChat`'s `server.execute`, and its `pollTask` runs the server's own tasks
         // before its chunk sources' (CAL-1389). Before the tick's marker, so none of it answers
         // that.
+        let p_tail_0 = self.profiler.clock_ns()
         self.read_arrived(now)
         // With `rig-unpaced`, each player's told the tick's done, after all it sent them, which the
         // gate counts, as the rig's agent tells vanilla's as its `waitUntilNextTick` starts
@@ -8186,13 +8254,17 @@ impl Network {
         // Before it, the server's own tasks, as its `pollTask` runs them first, those that came in
         // the tick among them, `read_arrived`, and the players' answers to its end, `answers_in`.
         self.profilers_end()
+        self.profile_uploads_in()
         self.fetches_in()
         self.filters_in()
         self.settle_between()
         self.rpc_ticked()
         self.stop_if_due()
+        self.profiler.add_phase_since(PHASE_BETWEEN, p_tail_0)
+        let p_flush_0 = self.profiler.clock_ns()
         self.dispatch_all()
         self.flush_by_joining()
+        self.profiler.add_phase_since(PHASE_NETWORK, p_flush_0)
     }
 
     /// The nanoseconds a tick is at the tick rate, `nanosecondsPerTick` (CAL-360).
@@ -8226,6 +8298,15 @@ impl Network {
     pub fn tick_took(mut self, took: u64) {
         self.perf_took(took)
         self.last_tick_took = took
+        if let alert = self.profiler.end_tick(took) {
+            if let src = self.monitor_source {
+                self.success(src, format_monitor_line(alert), false)
+            }
+        }
+        if self.profiler.should_auto_stop(self.now) {
+            let src = self.profile_source ?? self.console_source()
+            self.finish_user_profile(src, none, none)
+        }
         if not self.tallied {
             return
         }
@@ -8270,7 +8351,9 @@ impl Network {
         }
         let full = now - began
         let work = self.last_tick_took.min(full)
-        let sample = ClientboundDebugSample { sample: [i64.wrap(full), i64.wrap(work), 0i64, i64.wrap(full - work)], kind: 0 }
+        let sched = self.profiler.last_scheduled_ns().min(work)
+        let tick_part = work - sched
+        let sample = ClientboundDebugSample { sample: [i64.wrap(full), i64.wrap(tick_part), i64.wrap(sched), i64.wrap(full - work)], kind: 0 }
         let bytes = encode_play(sample)
         for slot in self.tick_time_subscribers.copy() {
             if not self.playing(slot) {
@@ -9153,7 +9236,9 @@ impl Network {
     }
 
     fn tick_children(mut self, now: u64) {
+        let p_fn_0 = self.profiler.clock_ns()
         self.tick_functions()
+        self.profiler.add_phase_since(PHASE_FUNCTIONS, p_fn_0)
         if self.tick_rate.runs {
             self.world.clocks.tick(self.world.advance_time)
             self.share_clocks()
@@ -9174,19 +9259,24 @@ impl Network {
             self.tick_level(d)
             pop_context()
             // What the codec threads have encoded goes as the tick goes on (D576).
+            let p_enc_0 = self.profiler.clock_ns()
             self.send_encoded()
+            self.profiler.add_phase_since(PHASE_NETWORK, p_enc_0)
         }
         self.pregen_tick(now)
         self.level_lines()
+        let p_net_0 = self.profiler.clock_ns()
         self.dispatch_all()
         self.tick_connections(now)
         self.travel()
         self.tick_player_list()
+        self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
         // The debug views asked for, `debugSubscribers.tick` (CAL-505), after the players and
         // before the game tests and the chunks sent, as `tickChildren` runs it (CAL-705).
         self.debug_subscribers_tick()
         // The game tests, after the players, as `tickChildren` ticks them (CAL-365).
         self.tick_tests()
+        let p_chunks_net_0 = self.profiler.clock_ns()
         self.send_encoded()
         // The world phase: each region in turn, by ID, and its players by entity ID, once the
         // layout's been worked out from where everyone is now.
@@ -9194,6 +9284,7 @@ impl Network {
         self.send_region_chunks()
         // The far chunks the players' senders came to are read.
         self.dispatch_all()
+        self.profiler.add_phase_since(PHASE_NETWORK, p_chunks_net_0)
     }
 
     // Which stack each player's main hand holds, as the mobs that keep one read it (CAL-1308).
@@ -9335,7 +9426,9 @@ impl Network {
             }
             // Then the functions `schedule` has due, as `tickTime` runs them (D569).
             let now = self.world.game_time
+            let p_sched_fn_0 = self.profiler.clock_ns()
             self.tick_schedule(now)
+            self.profiler.add_phase_since(PHASE_FUNCTIONS, p_sched_fn_0)
         }
         self.levels[d].set_random_time(self.world.game_time)
         // Lava's tick delay, as `LavaFluid.isFastLava` reads it from the dimension (D324).
@@ -9356,6 +9449,8 @@ impl Network {
         let debug = self.world.dims[0].debug
         // What an exploration map rolled in the level's tick draws as water (CAL-899).
         let watery = self.watery_biomes()
+        let p_dim = self.world.dims[d].id.to_string()
+        let p_bt_0 = self.profiler.clock_ns()
         if runs and not debug {
             self.levels[d].items = self.items.take()
             let shared = if let set = self.commands { set.tree.items.copy() } else { none }
@@ -9467,15 +9562,21 @@ impl Network {
                 self.flush_level_work(d)
             }
         }
+        self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_BLOCK_TICKS, p_bt_0)
         if runs {
             // Then its raids (CAL-170, CAL-167).
+            let p_raid_0 = self.profiler.clock_ns()
             self.tick_raids(d)
+            self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_ENTITIES, p_raid_0)
         }
         self.make_drops(d)
         self.send_level_events(d)
         // The chunk source's tick: its tickets, then `tickChunks`, none in the debug world, with
         // the blocks set as the chunks ticked broadcast after (D321), then what unloads.
+        let p_chk_0 = self.profiler.clock_ns()
         self.levels[d].tick_tickets_with(runs)
+        let p_chk_1 = self.profiler.clock_ns()
+        self.profiler.add_chunk_sub(p_dim.copy(), CHUNK_SUB_TICKETS, p_chk_1 - p_chk_0)
         // What stopped being full in that run stops being tracked there and then, before the
         // chunks tick and the chunk map's tick sends what changed (CAL-934).
         self.entity_drops(d)
@@ -9488,23 +9589,34 @@ impl Network {
         self.levels[d].set_random_site(String("entities"))
         self.make_drops(d)
         self.send_level_events(d)
+        let p_bcast_0 = self.profiler.clock_ns()
         self.broadcast_changes(d)
         self.track_players(d)
+        let p_poi_0 = self.profiler.clock_ns()
+        self.profiler.add_chunk_sub(p_dim.copy(), CHUNK_SUB_BROADCAST, p_poi_0 - p_bcast_0)
         // The chunk map's tick: the points of interest changed written and the distances to
         // villages run, `poiManager.tick` (CAL-160), then what unloads.
         self.levels[d].tick_pois()
+        let p_unld_0 = self.profiler.clock_ns()
+        self.profiler.add_chunk_sub(p_dim.copy(), CHUNK_SUB_POIS, p_unld_0 - p_poi_0)
         self.levels[d].tick_unload()
+        let p_esave_0 = self.profiler.clock_ns()
+        self.profiler.add_chunk_sub(p_dim.copy(), CHUNK_SUB_UNLOAD, p_esave_0 - p_unld_0)
         // The chunks changed in play saved soon after, as `processUnloads` ends with
         // `saveChunksEagerly` (CAL-145).
         if not self.levels[d].no_save {
             self.levels[d].save_eagerly(self.save_clock(), false)
         }
+        let p_chk_end = self.profiler.clock_ns()
+        self.profiler.add_chunk_sub(p_dim.copy(), CHUNK_SUB_EAGER_SAVE, p_chk_end - p_esave_0)
+        self.profiler.add_dim_phase(p_dim.copy(), PHASE_CHUNKS, p_chk_end - p_chk_0)
         // The chunk source's tick ends forgetting the chunks its thread last asked for,
         // `clearCache` (CAL-525).
         self.levels[d].clear_reads()
         // The block events, `runBlockEvents`, each sent as it runs with what it did, then the
         // tick's handled; entities, which come with them, and then the block entities,
         // `tickBlockEntities` (CAL-125).
+        let p_bev_0 = self.profiler.clock_ns()
         if runs {
             self.lend_loot(d)
             self.maps_to(d, watery)
@@ -9541,6 +9653,7 @@ impl Network {
         self.levels[d].handling = false
         self.make_drops(d)
         self.send_level_events(d)
+        self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_BLOCK_EVENTS, p_bev_0)
         // `hasActiveTickets` (D621): where a ticket in it keeps it ticking,
         // `shouldKeepDimensionActive`, a player's, a forced chunk's, a portal's or an ender
         // pearl's, its empty time's none, `resetEmptyTime`; then it's a tick more, and only under
@@ -9553,6 +9666,7 @@ impl Network {
             self.levels[d].empty_time = self.levels[d].empty_time.wrapping_add(1)
         }
         if self.levels[d].empty_time < EMPTY_TICKS {
+            let p_ent_0 = self.profiler.clock_ns()
             if runs {
                 self.tick_dragon_fight(d)
             }
@@ -9563,8 +9677,11 @@ impl Network {
             self.protect_creakings(d)
             self.tick_players(d)
             self.refresh_listeners(d)
+            self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
             // put back after (CAL-277).
+            let p_be_0 = self.profiler.clock_ns()
+            self.levels[d].profile_be = self.profiler.active
             let hop_pos = self.levels[d].hopper_positions()
             let hopping = not hop_pos.is_empty()
             if hopping {
@@ -9594,6 +9711,7 @@ impl Network {
                 // (CAL-1044).
                 push_context_values("block_entity", [BlockPos { x: sx, y: sy, z: sz }.pack()])
                 if not self.levels[d].stopped_for_push and not self.levels[d].stopped_for_drops {
+                    let p_sbe_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                     if ticker == TRIAL_SPAWNER_TICKER {
                         self.trial_spawner_tick(d, sx, sy, sz)
                     } else if ticker == VAULT_TICKER {
@@ -9615,6 +9733,11 @@ impl Network {
                         self.send_level_events(d)
                     } else if ticker == BELL_TICKER {
                         self.tick_bell(d, sx, sy, sz)
+                    }
+                    if self.profiler.active {
+                        let dt = self.profiler.clock_ns() - p_sbe_0
+                        let be_name = self.levels[d].ticker_type_name_at(sx, sy, sz)
+                        self.profiler.record_block_entity(p_dim.copy(), be_name, sx >> 4, sz >> 4, dt)
                     }
                 }
                 pop_context()
@@ -9670,14 +9793,25 @@ impl Network {
             }
             // Any push left, none where each was moved in its block entity's tick (CAL-1108).
             self.push_lids(d)
+            self.levels[d].profile_be = false
+            if self.profiler.active {
+                for (be_name, cx, cz, dt) in self.levels[d].take_be_samples() {
+                    self.profiler.record_block_entity(p_dim.copy(), be_name, cx, cz, dt)
+                }
+            }
+            self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_BLOCK_ENTITIES, p_be_0)
         }
         self.make_drops(d)
         self.send_level_events(d)
         // `entityManager.tick` (CAL-148).
+        let p_em_0 = self.profiler.clock_ns()
         self.tick_entity_chunks(d)
+        self.profiler.add_dim_phase_since(p_dim.copy(), PHASE_ENTITIES, p_em_0)
         // `ChunkMap.sendEntityChanges` (26.4 `ServerLevel.java:459`, CAL-1525): runs after
         // `entityTickList`, `tickBlockEntities`, and `entityManager.tick`.
+        let p_sec_0 = self.profiler.clock_ns()
         self.send_entity_changes(d)
+        self.profiler.add_phase_since(PHASE_NETWORK, p_sec_0)
         // Refresh cat/minecart snapshots for `tick_connections` (CAL-1463).
         self.refresh_entity_place(d)
         // Then its debug views, `debugSynchronizers` (CAL-505).
@@ -13300,19 +13434,41 @@ impl Network {
             }
         }
         self.levels[d].keep_light(kept)
+        let p_dim = if self.profiler.active { self.world.dims[d].id.to_string() } else { String() }
+        let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         for pos in chunks {
-            self.tick_spawning_chunk(d, pos, spawning, place)
+            if self.profiler.active {
+                let c0 = self.profiler.clock_ns()
+                self.tick_spawning_chunk(d, pos, spawning, place)
+                self.profiler.record_chunk_work_since(p_dim.copy(), pos.x, pos.z, c0)
+            } else {
+                self.tick_spawning_chunk(d, pos, spawning, place)
+            }
+        }
+        if self.profiler.active {
+            self.profiler.add_chunk_sub_since(p_dim.copy(), CHUNK_SUB_SPAWNING, p_sp_0)
         }
         self.spawn_state = none
         self.making = none
+        let p_rt_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         for pos in ticking {
             self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
-            self.tick_chunk(d, pos, speed)
+            if self.profiler.active {
+                let c0 = self.profiler.clock_ns()
+                self.tick_chunk(d, pos, speed)
+                self.profiler.record_chunk_work_since(p_dim.copy(), pos.x, pos.z, c0)
+            } else {
+                self.tick_chunk(d, pos, speed)
+            }
+        }
+        if self.profiler.active {
+            self.profiler.add_chunk_sub_since(p_dim.copy(), CHUNK_SUB_RANDOM, p_rt_0)
         }
         self.levels[d].set_random_site(String("spawners"))
         if d != 0 or not self.world.spawn_rules.mobs {
             return
         }
+        let p_cs_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         let siege = Identifier { namespace: "minecraft", path: "roll_village_siege" }
         let view = SpawnerView { rules: self.world.spawn_rules, sky_darken: self.world.dims[d].sky_darken, sky_light: self.world.dims[d].sky_light, bright: self.world.dims[d].bright_outside(), siege_roll: self.world.at_marker(d, siege), players: players.copy() }
         var random = self.levels[d].lend_random()
@@ -13342,6 +13498,9 @@ impl Network {
         self.levels[d].give_back_random(random)
         if let i = trader {
             self.spawn_trader(d, players.copy(), i)
+        }
+        if self.profiler.active {
+            self.profiler.add_chunk_sub_since(p_dim, CHUNK_SUB_SPAWNERS, p_cs_0)
         }
     }
 
@@ -26319,7 +26478,21 @@ impl Network {
         if not self.world.dims[d].raids.raids.is_empty() or not es.list.raids.is_empty() {
             es.list.raids = self.raid_views(d)
         }
+        var p_ent_info: (String, i32, i32)? = none
+        var p_ent_t0: u64 = 0
+        if self.profiler.active {
+            if let id = active_id {
+                p_ent_info = es.list.type_and_chunk(id)
+            }
+            p_ent_t0 = self.profiler.clock_ns()
+        }
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
+        if self.profiler.active {
+            if let (ekind, ecx, ecz) = p_ent_info {
+                let dt = self.profiler.clock_ns() - p_ent_t0
+                self.profiler.record_entity(self.world.dims[d].id.to_string(), ekind, ecx, ecz, dt)
+            }
+        }
         // A happy ghast's place synced as its own tick started its still timeout, a player above
         // it, `HappyGhast.tick` (CAL-1008), after what it played.
         var ghast_syncs = List<GhastSync>()
@@ -77475,6 +77648,21 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
+            Parsed.Tps => {
+                result = self.tps_command(source)
+            },
+            Parsed.Mspt => {
+                result = self.mspt_command(source)
+            },
+            Parsed.Health => {
+                result = self.health_command(source)
+            },
+            Parsed.Profile(action) => {
+                match self.profile_command(source, action) {
+                    ok(r) => result = r,
+                    err(f) => done = some(f),
+                }
+            },
             Parsed.Perf(start) => {
                 match self.perf_command(source, start) {
                     ok(r) => result = r,
@@ -78797,7 +78985,14 @@ impl Network {
             return
         }
         push_context_values("function {id.to_string()}", [i64.wrap(f)])
-        self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+        if self.profiler.active {
+            let fn_t0 = self.profiler.clock_ns()
+            let fn_name = id.to_string()
+            self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+            self.profiler.record_function_since(fn_name, fn_t0)
+        } else {
+            self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+        }
         pop_context()
     }
 
@@ -79759,6 +79954,21 @@ impl Network {
                     nanos = self.now - start
                     ticks = self.ticks - tick
                 }
+                if self.debug_profile_owned {
+                    self.debug_profile_owned = false
+                    let snap = self.profile_snapshot()
+                    if let res = self.profiler.finish(self.now, snap, some(false), some(true)) {
+                        let folder = "{self.access.server_folder()}/debug"
+                        let path = "{folder}/profile-results-{file_stamp(self.clock)}.txt"
+                        match make_dir_all(folder) {
+                            ok => match write_bytes(path, res.vanilla_dump.to_bytes()) {
+                                ok => {},
+                                err(_) => {},
+                            },
+                            err(_) => {},
+                        }
+                    }
+                }
                 let seconds = f64.nearest(nanos) / 1000000000.0
                 let rate = f64(ticks) / seconds
                 let shown: List<Argument> = [Argument.Text(Component.literal(format_fixed(seconds, 2))), Argument.Number(Tag.Int(ticks)), Argument.Text(Component.literal(format_fixed(rate, 2)))]
@@ -79814,11 +80024,17 @@ impl Network {
         if self.profile_due {
             self.profile_due = false
             self.profiling = some((self.now, self.ticks))
+            if not self.profiler.active {
+                self.debug_profile_owned = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, ProfileOptions { local_only: true })
+            }
         }
         var run = self.perf.take() else return
         if run.started == none {
             run.started = some(self.now)
             run.first_tick = self.ticks
+            if not self.profiler.active {
+                self.perf_profile_owned = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, ProfileOptions { local_only: true })
+            }
         }
         run.ticks += 1
         self.perf = some(run)
@@ -79839,10 +80055,20 @@ impl Network {
             self.perf = some(run)
             return
         }
+        var extra_dump: String? = none
+        var extra_json: String? = none
+        if self.perf_profile_owned {
+            self.perf_profile_owned = false
+            let snap = self.profile_snapshot()
+            if let res = self.profiler.finish(self.now, snap, some(false), some(true)) {
+                extra_dump = some(res.vanilla_dump)
+                extra_json = some(res.json)
+            }
+        }
         let seconds = f64.nearest(self.now - start) / 1000000000.0
         let shown: List<Argument> = [Argument.Text(Component.literal(format_fixed(seconds, 2))), Argument.Number(Tag.Int(run.ticks)), Argument.Text(Component.literal(format_fixed(f64(run.ticks) / seconds, 2)))]
         self.success(run.source, Component.translatable_args(String("commands.perf.stopped"), shown), false)
-        match self.perf_report(run, seconds) {
+        match self.perf_report(run, seconds, extra_dump, extra_json) {
             some(name) => self.success(run.source, Component.translatable("commands.perf.reportSaved", [Component.literal(name)]), false),
             none => {
                 self.source_failure(run.source, Component.translatable("commands.perf.reportFailed", []))
@@ -79851,13 +80077,13 @@ impl Network {
         }
     }
 
-    // The report of the recording `run` (CAL-363, CAL-29), as `PerfCommand.saveResults` and
-    // `MetricsPersister.saveReports` zip it in `debug/profiling`: named for the date and time,
+    // The report of the recording `run` (CAL-363, CAL-29, CAL-1546), as `PerfCommand.saveResults`
+    // and `MetricsPersister.saveReports` zip it in `debug/profiling`: named for the date and time,
     // `yyyy-MM-dd_HH.mm.ss`, the world and the game's version, with ` (1)` and on where that's
     // taken, `findAvailableName`; `system.txt`, `server/profiling.txt`,
-    // `server/metrics/ticking.csv`, `server/metrics/event-loops.csv`, and Calcite's own
-    // `server/ticks.csv`. Its name, or `none` where it can't be written.
-    fn perf_report(self, run: PerfRun, seconds: f64) -> String? {
+    // `server/metrics/ticking.csv`, `server/metrics/event-loops.csv`, `server/ticks.csv`, and
+    // Calcite's `server/profile.json`. Its name, or `none` where it can't be written.
+    fn perf_report(self, run: PerfRun, seconds: f64, dump: String?, json: String?) -> String? {
         let folder = "{self.access.server_folder()}/debug/profiling"
         let stem = "{file_stamp(self.clock)}-{self.level_name}-{game_version()}"
         var name = "{stem}.zip"
@@ -79866,7 +80092,7 @@ impl Network {
             n += 1
             name = "{stem} ({n}).zip"
         }
-        let zip_bytes = build_perf_zip(game_version(), run.ticks, run.first_tick, seconds, run.times)
+        let zip_bytes = build_perf_zip_with(game_version(), run.ticks, run.first_tick, seconds, run.times, dump, json)
         match make_dir_all(folder) {
             ok => {},
             err(_) => return none,
@@ -79875,6 +80101,373 @@ impl Network {
             ok => return some(name),
             err(_) => return none,
         }
+    }
+
+    // Sums live worldgen stage timings across all levels (CAL-1546).
+    fn refresh_worldgen_stages(mut self) {
+        var total: List<u64> = [0, 0, 0, 0, 0, 0]
+        for l in self.levels {
+            for i in 0usize..6 {
+                if i < l.stage_nanos.len() {
+                    total[i] += l.stage_nanos[i]
+                }
+            }
+        }
+        self.profiler.worldgen_ns = total
+    }
+
+    // Builds live per-dimension snapshots and entity/block-entity counts for `/health`, `/profile`,
+    // and profile exports (CAL-1546).
+    fn profile_snapshot(self) -> ServerSnapshot {
+        var dims = List<DimSnapshot>()
+        var ent_counts = Map<String, i64>()
+        var be_counts = Map<String, i64>()
+        var chunk_e = Map<String, i64>()
+        var chunk_be = Map<String, i64>()
+        for d in 0..self.levels.len() {
+            let dim_id = self.world.dims[d].id.to_string()
+            let (loaded, _) = self.levels[d].chunk_count()
+            let ticking = self.levels[d].ticking_chunk_count()
+            let (bt, ft) = self.levels[d].tick_count()
+            let away = self.levels[d].chunks_away()
+            var ents: usize = 0
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    ents = es.list.profile_counts(dim_id.copy(), mut ent_counts, mut chunk_e)
+                }
+            }
+            let bes = self.levels[d].profile_be_counts(dim_id.copy(), mut be_counts, mut chunk_be)
+            dims.push(DimSnapshot {
+                id: dim_id,
+                loaded_chunks: loaded,
+                ticking_chunks: ticking,
+                entities: ents,
+                block_entities: bes,
+                pending_block_ticks: bt,
+                pending_fluid_ticks: ft,
+                chunks_away: away,
+            })
+        }
+        var wg: List<u64> = [0, 0, 0, 0, 0, 0]
+        for l in self.levels {
+            for i in 0usize..6 {
+                if i < l.stage_nanos.len() {
+                    wg[i] += l.stage_nanos[i]
+                }
+            }
+        }
+        return ServerSnapshot {
+            mc_version: game_version(),
+            calcite_commit: short_commit(),
+            calcite_tag: String(BUILD_TAG),
+            tick_rate: f64(self.tick_rate.rate),
+            view_distance: self.world.settings.view_distance,
+            sim_distance: self.world.settings.simulation_distance,
+            chunk_workers: self.world.settings.chunk_workers,
+            players: self.players_online(),
+            max_players: self.max_players(),
+            uptime_ms: self.now / 1000000,
+            dimensions: dims,
+            worldgen_ns: wg,
+            entity_counts: ent_counts,
+            be_counts: be_counts,
+            chunk_entity_counts: chunk_e,
+            chunk_be_counts: chunk_be,
+        }
+    }
+
+    // `/tps` command (CAL-1546).
+    fn tps_command(mut self, source: Source) -> i32 {
+        let target = f64(self.tick_rate.rate)
+        let t5 = self.profiler.tps(self.now, 5, target)
+        let t10 = self.profiler.tps(self.now, 10, target)
+        let t60 = self.profiler.tps(self.now, 60, target)
+        let t300 = self.profiler.tps(self.now, 300, target)
+        let t900 = self.profiler.tps(self.now, 900, target)
+        let m10 = self.profiler.mspt(200)
+        let cpu = self.profiler.sample_cpu()
+        let rss = unsafe { process_memory() }
+        let limit = unsafe { process_memory_limit() }
+        for msg in format_tps_lines(t5, t10, t60, t300, t900, target, self.tick_rate.frozen, self.tick_rate.sprinting(), m10, cpu, rss, limit) {
+            self.success(source, msg.copy(), false)
+        }
+        return i32.saturate(t5 ?? target)
+    }
+
+    // `/mspt` command (CAL-1546).
+    fn mspt_command(mut self, source: Source) -> i32 {
+        let target = f64(self.tick_rate.rate)
+        let s10 = self.profiler.mspt(200)
+        let s60 = self.profiler.mspt(1200)
+        let s300 = self.profiler.mspt(6000)
+        let phases = self.profiler.recent_phases(100)
+        for msg in format_mspt_lines(s10, s60, s300, phases, target) {
+            self.success(source, msg.copy(), false)
+        }
+        return i32.saturate(f64.nearest(s10.mean_ns) / 1000000.0)
+    }
+
+    // `/health` and `/calcite health` command (CAL-1546).
+    fn health_command(mut self, source: Source) -> i32 {
+        let target = f64(self.tick_rate.rate)
+        let t5 = self.profiler.tps(self.now, 5, target)
+        let t60 = self.profiler.tps(self.now, 60, target)
+        let t300 = self.profiler.tps(self.now, 300, target)
+        let t900 = self.profiler.tps(self.now, 900, target)
+        let m60 = self.profiler.mspt(1200)
+        let cpu = self.profiler.sample_cpu()
+        let cpus = unsafe { process_processors() }
+        let rss = unsafe { process_memory() }
+        let limit = unsafe { process_memory_limit() }
+        var dims = List<DimSnapshot>()
+        for d in 0..self.levels.len() {
+            let dim_id = self.world.dims[d].id.to_string()
+            let (loaded, _) = self.levels[d].chunk_count()
+            let ticking = self.levels[d].ticking_chunk_count()
+            let (bt, ft) = self.levels[d].tick_count()
+            let away = self.levels[d].chunks_away()
+            var ents: usize = 0
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    ents = es.list.live_count()
+                }
+            }
+            let bes = self.levels[d].active_be_count()
+            dims.push(DimSnapshot {
+                id: dim_id,
+                loaded_chunks: loaded,
+                ticking_chunks: ticking,
+                entities: ents,
+                block_entities: bes,
+                pending_block_ticks: bt,
+                pending_fluid_ticks: ft,
+                chunks_away: away,
+            })
+        }
+        let spikes = self.profiler.spikes()
+        for msg in format_health_lines(t5, t60, t300, t900, target, m60, cpu, cpus, rss, limit, self.players_online(), self.max_players(), self.now / 1000000, dims, spikes.len(), self.profiler.total_spikes(), self.profiler.active) {
+            self.success(source, msg.copy(), false)
+        }
+        return 1
+    }
+
+    // `/profile` and `/calcite profile` command (CAL-1546).
+    fn profile_command(mut self, source: Source, action: ProfileAction) -> i32 ! Failure {
+        match action {
+            ProfileAction.Start(raw) => {
+                if self.profiler.active {
+                    fail Failure.alone(Component.literal("A profile is already running. Use /profile stop or /profile cancel."))
+                }
+                let opts = match parse_start_options(raw) {
+                    ok(o) => o,
+                    err(msg) => fail Failure.alone(Component.literal(msg)),
+                }
+                _ = self.profiler.sample_cpu()
+                _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
+                self.profile_source = some(source)
+                self.debug_profile_owned = false
+                self.perf_profile_owned = false
+                var note = String("Profiler started")
+                if opts.limit_ns > 0 {
+                    note.push_str(" for {opts.limit_ns / 1000000000}s")
+                }
+                if opts.only_over_ns > 0 {
+                    note.push_str(" (only ticks >= {opts.only_over_ns / 1000000} ms)")
+                }
+                if opts.local_only {
+                    note.push_str(" [local only]")
+                } else if opts.share {
+                    note.push_str(" [24h shareable link]")
+                } else {
+                    note.push_str(" [private link]")
+                }
+                note.push_str(". Run /profile stop when ready.")
+                self.success(source, Component.literal(note).colored(String("green")), false)
+                return 1
+            },
+            ProfileAction.Stop(raw) => {
+                if not self.profiler.active {
+                    fail Failure.alone(Component.literal("No profile is currently running. Start one with /profile start [duration]."))
+                }
+                let (override_share, override_local) = match parse_stop_options(raw) {
+                    ok(v) => v,
+                    err(msg) => fail Failure.alone(Component.literal(msg)),
+                }
+                self.finish_user_profile(source, override_share, override_local)
+                return 1
+            },
+            ProfileAction.Status => {
+                if let (elapsed, limit, total, kept, over) = self.profiler.status(self.now) {
+                    var msg = "Profiler running: {format_fixed(f64.nearest(elapsed) / 1000000000.0, 1)}s"
+                    if limit > 0 {
+                        msg.push_str(" / {format_fixed(f64.nearest(limit) / 1000000000.0, 0)}s")
+                    }
+                    msg.push_str(", {total} ticks")
+                    if over > 0 {
+                        msg.push_str(" ({kept} >= {over / 1000000} ms)")
+                    }
+                    self.success(source, Component.literal(msg).colored(String("aqua")), false)
+                    return total
+                }
+                let msg = if self.profiler.last_path != none {
+                    "No profile running. Last saved: {self.profiler.last_path.copy() ?? String()} (use /profile open or /profile share)"
+                } else {
+                    String("No profile running. Start one with /profile start [30s].")
+                }
+                self.success(source, Component.literal(msg).colored(String("gray")), false)
+                return 0
+            },
+            ProfileAction.Cancel => {
+                if not self.profiler.cancel() {
+                    fail Failure.alone(Component.literal("No profile is currently running."))
+                }
+                self.profile_source = none
+                self.debug_profile_owned = false
+                self.perf_profile_owned = false
+                self.success(source, Component.literal("Profile cancelled.").colored(String("yellow")), false)
+                return 1
+            },
+            ProfileAction.Spikes => {
+                let spikes = self.profiler.spikes()
+                for msg in format_spikes_lines(spikes.copy(), self.profiler.spike_threshold_ns, self.clock.unix_ms) {
+                    self.success(source, msg.copy(), false)
+                }
+                return i32.wrap(spikes.len())
+            },
+            ProfileAction.Entities => {
+                var ent_counts = Map<String, i64>()
+                var be_counts = Map<String, i64>()
+                var dummy_ce = Map<String, i64>()
+                var dummy_cbe = Map<String, i64>()
+                for d in 0..self.levels.len() {
+                    let dim_id = self.world.dims[d].id.to_string()
+                    if d < self.entities.len() {
+                        if let es = self.entities[d] {
+                            _ = es.list.profile_counts(dim_id.copy(), mut ent_counts, mut dummy_ce)
+                        }
+                    }
+                    _ = self.levels[d].profile_be_counts(dim_id, mut be_counts, mut dummy_cbe)
+                }
+                for msg in format_entities_lines(ent_counts, be_counts) {
+                    self.success(source, msg.copy(), false)
+                }
+                return 1
+            },
+            ProfileAction.Chunks => {
+                var dummy_et = Map<String, i64>()
+                var dummy_bt = Map<String, i64>()
+                var chunk_e = Map<String, i64>()
+                var chunk_be = Map<String, i64>()
+                for d in 0..self.levels.len() {
+                    let dim_id = self.world.dims[d].id.to_string()
+                    if d < self.entities.len() {
+                        if let es = self.entities[d] {
+                            _ = es.list.profile_counts(dim_id.copy(), mut dummy_et, mut chunk_e)
+                        }
+                    }
+                    _ = self.levels[d].profile_be_counts(dim_id, mut dummy_bt, mut chunk_be)
+                }
+                for msg in format_chunks_lines(chunk_e, chunk_be) {
+                    self.success(source, msg.copy(), false)
+                }
+                return 1
+            },
+            ProfileAction.Monitor(raw) => {
+                let trimmed = raw.trim().to_lower_root()
+                if trimmed == "stop" or trimmed == "off" {
+                    self.profiler.monitor_threshold_ns = none
+                    self.monitor_source = none
+                    self.success(source, Component.literal("Tick monitor stopped.").colored(String("yellow")), false)
+                    return 0
+                }
+                var thresh_ms: u64 = 50
+                if not trimmed.is_empty() {
+                    let parsed = u64.parse(trimmed.copy()) else fail Failure.alone(Component.literal("Usage: /profile monitor [threshold_ms|stop]"))
+                    thresh_ms = parsed
+                }
+                self.profiler.monitor_threshold_ns = some(thresh_ms * 1000000)
+                self.monitor_source = some(source)
+                self.success(source, Component.literal("Tick monitor enabled (reporting ticks >= {thresh_ms} ms; run /profile monitor stop to disable).").colored(String("green")), false)
+                return 1
+            },
+            ProfileAction.Open => {
+                let json = self.profiler.last_json.copy() else fail Failure.alone(Component.literal("No completed profile yet. Run /profile start and /profile stop first."))
+                if not self.profiler.upload_enabled {
+                    fail Failure.alone(Component.literal("Profile uploads are disabled (profile-upload=false in calcite.properties)."))
+                }
+                let fallback = self.profiler.last_path.copy() ?? String("debug/profiling/")
+                self.success(source, Component.literal("Uploading last profile (private link, deletes when closed)...").colored(String("gray")), false)
+                self.profile_uploads.push((source, start_upload(self.profiler.upload_url.copy(), json, false), fallback))
+                return 1
+            },
+            ProfileAction.Share => {
+                let json = self.profiler.last_json.copy() else fail Failure.alone(Component.literal("No completed profile yet. Run /profile start and /profile stop first."))
+                if not self.profiler.upload_enabled {
+                    fail Failure.alone(Component.literal("Profile uploads are disabled (profile-upload=false in calcite.properties)."))
+                }
+                let fallback = self.profiler.last_path.copy() ?? String("debug/profiling/")
+                self.success(source, Component.literal("Uploading last profile (24h shareable link)...").colored(String("gray")), false)
+                self.profile_uploads.push((source, start_upload(self.profiler.upload_url.copy(), json, true), fallback))
+                return 1
+            },
+        }
+    }
+
+    fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
+        self.profile_source = none
+        self.debug_profile_owned = false
+        self.perf_profile_owned = false
+        let snap = self.profile_snapshot()
+        let res = self.profiler.finish(self.now, snap, override_share, override_local) else return
+        let saved = self.save_profile_json(res.json.copy())
+        if let p = saved.copy() {
+            self.profiler.last_path = some(p)
+        }
+        let will_upload = self.profiler.upload_enabled and not res.local_only and not self.link.replaying()
+        for msg in format_profile_summary(res.copy(), saved.copy(), will_upload, res.share) {
+            self.success(source, msg.copy(), false)
+        }
+        if will_upload {
+            let fallback = saved ?? String("debug/profiling/")
+            self.profile_uploads.push((source, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
+        }
+    }
+
+    fn save_profile_json(self, json: String) -> String? {
+        let folder = "{self.access.server_folder()}/debug/profiling"
+        let stem = "calcite-{file_stamp(self.clock)}"
+        var name = "{stem}.calcite-profile.json"
+        var n = 0
+        while is_file("{folder}/{name}") or is_dir("{folder}/{name}") {
+            n += 1
+            name = "{stem}-{n}.calcite-profile.json"
+        }
+        match make_dir_all(folder.copy()) {
+            ok => {},
+            err(_) => return none,
+        }
+        let full = "{folder}/{name}"
+        match write_bytes(full.copy(), json.to_bytes()) {
+            ok => return some("debug/profiling/{name}"),
+            err(_) => return none,
+        }
+    }
+
+    // Delivers completed background profile uploads between ticks without ever blocking a tick.
+    fn profile_uploads_in(mut self) {
+        if self.profile_uploads.is_empty() {
+            return
+        }
+        var kept = List<(Source, Receiver<UploadResult>, String)>()
+        while let (src, rx, fallback) = self.profile_uploads.pop() {
+            var r = rx
+            if let res = r.next() {
+                self.success(src, format_upload_done(res, fallback), false)
+            } else {
+                kept.push((src, r, fallback))
+            }
+        }
+        self.profile_uploads = kept
     }
 
     // `fetchprofile`, `FetchProfileCommand` (CAL-363). By `name` or `id`, the profile's looked
@@ -108967,6 +109560,12 @@ impl Network {
                 // Not recorded: a replay's workers read and encode again (CAL-1046).
                 Done.Logged(e) => self.logs.push(e.copy()),
                 Done.NotSaved(pos) => self.levels[dim].not_saved(pos),
+                Done.StageTimes(stages) => {
+                    if stages.len() == 6 {
+                        self.levels[dim].stage_nanos = stages.copy()
+                        self.refresh_worldgen_stages()
+                    }
+                },
                 Done.Proto(pos, io, got, made, proto) => {
                     self.link.proto_read(dim, pos, io, got)
                     _ = self.levels[dim].proto_read(pos, io, proto, made)
@@ -116589,24 +117188,31 @@ fn split_at_death(broke: own List<Acted>) -> (List<Acted>, List<Acted>) {
     return (before, after)
 }
 
-/// Builds the zip bytes of a `/perf` report (CAL-363, CAL-29), matching vanilla's
+/// Builds the zip bytes of a `/perf` report (CAL-363, CAL-29, CAL-1546), matching vanilla's
 /// `PerfCommand.saveResults` and `MetricsPersister.saveReports`: `system.txt`,
 /// `server/profiling.txt` (`FilledProfileResults`), `server/metrics/ticking.csv`,
 /// `server/metrics/event-loops.csv`, and Calcite's `server/ticks.csv`.
 pub fn build_perf_zip(version: String, ticks: i32, first_tick: i32, seconds: f64, times: List<u64>) -> List<u8> {
+    return build_perf_zip_with(version, ticks, first_tick, seconds, times, none, none)
+}
+
+pub fn build_perf_zip_with(version: String, ticks: i32, first_tick: i32, seconds: f64, times: List<u64>, dump: String?, json: String?) -> List<u8> {
     let system = "-- System Details --\nDetails:\n\tMinecraft Version: {version}\n\tMinecraft Version ID: {version}\n\tServer Brand: calcite\n\tTicks: {ticks}\n\tSeconds: {format_fixed(seconds, 2)}\n"
     let ms = i64.saturate((seconds * 1000.0).floor())
     let tps = if seconds > 0.0 { f64(ticks) / seconds } else { 0.0 }
-    var profiling = String("---- Minecraft Profiler Results ----\n// Shiny numbers!\n\n")
-    profiling.push_str("Version: {version}\n")
-    profiling.push_str("Time span: {ms} ms\n")
-    profiling.push_str("Tick span: {ticks} ticks\n")
-    profiling.push_str("// This is approximately {format_fixed(tps, 2)} ticks per second. It should be 20 ticks per second\n\n")
-    profiling.push_str("--- BEGIN PROFILE DUMP ---\n\n")
-    if ticks > 0 {
-        profiling.push_str("[00] tick({ticks}/1) - 100.00%/100.00%\n")
+    var profiling = dump.copy() ?? String()
+    if profiling.is_empty() {
+        profiling = String("---- Minecraft Profiler Results ----\n// Shiny numbers!\n\n")
+        profiling.push_str("Version: {version}\n")
+        profiling.push_str("Time span: {ms} ms\n")
+        profiling.push_str("Tick span: {ticks} ticks\n")
+        profiling.push_str("// This is approximately {format_fixed(tps, 2)} ticks per second. It should be 20 ticks per second\n\n")
+        profiling.push_str("--- BEGIN PROFILE DUMP ---\n\n")
+        if ticks > 0 {
+            profiling.push_str("[00] tick({ticks}/1) - 100.00%/100.00%\n")
+        }
+        profiling.push_str("--- END PROFILE DUMP ---\n\n")
     }
-    profiling.push_str("--- END PROFILE DUMP ---\n\n")
     var ticking = String("@tick,ticktime\r\n")
     var loops = String("@tick,Server-pending-tasks\r\n")
     var raw_ticks = String("tick,nanoseconds\n")
@@ -116622,5 +117228,8 @@ pub fn build_perf_zip(version: String, ticks: i32, first_tick: i32, seconds: f64
     w.add(String("server/metrics/ticking.csv"), ticking.to_bytes())
     w.add(String("server/metrics/event-loops.csv"), loops.to_bytes())
     w.add(String("server/ticks.csv"), raw_ticks.to_bytes())
+    if let j = json {
+        w.add(String("server/profile.json"), j.to_bytes())
+    }
     return w.finish()
 }

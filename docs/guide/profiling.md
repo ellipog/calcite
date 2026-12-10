@@ -1,13 +1,71 @@
 ---
 title: Profiling
-description: Profiling a Calcite server with perf on Linux.
+description: Built-in server profiler, /tps, /mspt, /health, replay profiling, calcitemc.com/profile, and Linux perf.
 ---
 
 # Profiling
 
+Calcite ships with a built-in profiler, an always-on lag spike recorder, live performance commands, and a web viewer at [calcitemc.com/profile](https://calcitemc.com/profile). It works on Linux, Windows, and macOS with no extra permissions or shell access.
+
+## Live commands
+
+| Command | Level | What it shows |
+| --- | --- | --- |
+| `/tps` | 2 (gamemaster) | Rolling TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT median/p95/max, process CPU, and RAM |
+| `/mspt` | 2 (gamemaster) | Tick duration percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases |
+| `/health` | 2 (gamemaster) | Full health snapshot: TPS, MSPT, CPU, RAM, loaded and ticking chunks, entities, block entities, worker queues, and recent spikes |
+| `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector (also under `/calcite profile ...`) |
+
+## Built-in profiler
+
+Start a recording in chat or the console:
+
+```text
+/profile start 30s
+/profile start --only-ticks-over 50
+/profile stop
+/profile stop --share
+/profile stop --local
+```
+
+While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, and worldgen worker stage deltas.
+
+When stopped:
+
+- The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) and prints a clickable link to `calcitemc.com/profile/<id>`.
+- By default, uploaded profiles are **private and ephemeral**: they delete automatically shortly after you close the browser tab. Click **Share for 24h** in the viewer (or run `/profile stop --share` / `/profile share`) to generate a 24-hour shareable link.
+- Profiles never include player names, UUIDs, or IP addresses.
+
+Other `/profile` subcommands:
+
+| Subcommand | What it does |
+| --- | --- |
+| `/profile status` | Elapsed time, ticks captured, and active filter |
+| `/profile cancel` | Discards the running recording without saving or uploading |
+| `/profile spikes` | Lists recent automatic lag spikes captured by the always-on flight recorder (ticks at or above `profile-spike-ms`, default 50 ms) |
+| `/profile entities` | Live entity and active block entity counts by type and dimension |
+| `/profile chunks` | Densest loaded chunks with clickable `/tp` coordinates |
+| `/profile monitor [ms\|stop]` | Streams slow ticks above `ms` (default 50) to chat or console as they happen |
+| `/profile open` / `/profile share` | Re-uploads the last completed profile as a private or 24-hour link |
+
+Vanilla `/debug start|stop` and `/perf start|stop` use the same scoped profiler, writing full hierarchical breakdowns into `debug/profile-results-*.txt` and `debug/profiling/*.zip` (including `server/profile.json`, which can be dropped directly onto `calcitemc.com/profile`).
+
+## Replay profiling and A/B diffs
+
+Calcite's deterministic replay mode can run under the built-in profiler:
+
+```sh
+./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
+```
+
+Drop `before.calcite-profile.json` onto `calcitemc.com/profile` and click **Compare file** with `after.calcite-profile.json` to inspect exact per-phase and per-entity deltas on identical inputs.
+
+## Native CPU profiling with Linux `perf`
+
 Linux nightly builds keep every function's frame pointer, so `perf record -g` follows each sample's whole call stack, and they aren't stripped, so it names each function. The frame pointers cost no time that could be measured: six replays of the same recorded session took 8.7 to 10.4 seconds with them and 9.2 to 10.6 seconds without.
 
-## The server thread
+### The server thread
 
 Ticks run on the process's first thread, whose id is the process's. This samples it 499 times a second for 15 seconds:
 
@@ -15,7 +73,7 @@ Ticks run on the process's first thread, whose id is the process's. This samples
 perf record -F 499 -g -t "$(pidof calcite)" -o calcite.data -- sleep 15
 ```
 
-`-p` in place of `-t` samples every thread, the chunk generator's workers and the network's too. Run `tick query` in the console while it records, for the milliseconds per tick at the time.
+`-p` in place of `-t` samples every thread, the chunk generator's workers and the network's too. Run `tick query` or `tps` in the console while it records.
 
 To read it:
 
@@ -27,15 +85,15 @@ To read it:
 
 A function's name is its module's path and its own, joined by `__`: `server_level__Level__structure_starts_at` is `Level.structure_starts_at` in `src/server/level.calx`.
 
-## Not `--call-graph dwarf`
+### Not `--call-graph dwarf`
 
 `--call-graph dwarf` copies at most 64 KB of the stack with each sample, and unwinds from that copy. Some of the functions every tick passes through keep more than that on the stack, `Network.tick_level` 150 KB of it, so its stacks stop a frame or two above the sample. `-g` follows the frame pointers instead.
 
-## In Docker
+### In Docker
 
 perf in a container needs it started with `--cap-add PERFMON`. perf on the host can sample the server too, by the process id the host sees.
 
-## Your own build
+### Your own build
 
 `CALX_PROFILE=1` keeps the frame pointers in a build from source:
 
