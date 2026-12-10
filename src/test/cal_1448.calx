@@ -1,0 +1,939 @@
+/// Unit tests for CAL-1448 (Round 30 non-survival parity gaps):
+/// 1. `blocks-growth` (#7): `EyeblossomBlock` & `FlowerPotBlock` per-biome `gameplay/eyeblossom_open`
+///    overrides (`TickPlace.eyeblossom_in`, `Level.eyeblossom_open(x, y, z)`, `tick_attr_masks`).
+/// 2. `combat` (#10): Unlent warden shield disable (`disabling_seconds` returns `5.0f32` for an
+///    unlent `WARDEN` in `Entities`, e.g. `/damage ... mob_attack by <warden>`).
+/// 3. `items-inventory` (#6): Maps lending (`maps_acquire` / `maps_release`) around `LootSource.Mine`
+///    and Enderman `carried_drops` (`mob_dies` and `enderman_drops`).
+/// 4. `redstone` (#4): Hopper minecart with unopened `LootTable` pulling from jukebox or chiseled
+///    bookshelf unpacks `me` before `can_take`, avoiding transient extraction/song restart/state change.
+/// 5. `villagers` (#9): Zombie villager `/data` cancel curing (`load_villager` resets
+///    `DATA_CONVERTING_ID` to `false` and `cure_time` to `-1` when `ConversionTime == -1`).
+/// 6. `villagers` (#10): Iron golem `OfferFlowerGoal` reads `#minecraft:candidate_for_iron_golem_gift`
+///    and `#minecraft:accepts_iron_golem_gift` entity type tags (`LivingFacts`, `flower_goal`,
+///    `Entities.golem_gift`).
+module test.cal_1448
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundCooldown, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundUseItem}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import random.source.{RandomSource}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Conn, Event, Net}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.attributes.{Wearing}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.entity_data.{MOB_FLAGS, NO_AI_FLAG}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Shown, Warding}
+import world.loot.{LootParams}
+import world.mob.{COPPER_GOLEM, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, PIG, VILLAGER, ZOMBIE_VILLAGER, iron_golem_gift_acceptor, iron_golem_gift_candidate}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.random_ticks.{TickPlace}
+import world.recipes.{Recipes}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+const TEST_DIR: str = "build/test_cal_1448"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.jar"))!)
+    let lang = load_language()!
+    var registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+
+    // Item 1: Patch `minecraft:nether_wastes` biome to override `minecraft:gameplay/eyeblossom_open`
+    // to `true` (`1b`), leaving `minecraft:soul_sand_valley` without an override.
+    let biome_reg = registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let wastes_id = registries.synced[biome_reg].id(Identifier { namespace: "minecraft", path: String("nether_wastes") }) ?? panic("no nether_wastes")
+    let wastes_idx = usize.wrap(wastes_id)
+    let wastes_raw = registries.synced[biome_reg].full[wastes_idx].copy()
+    var wastes_at: usize = 0
+    var wastes_acc = Accounter.unlimited()
+    let wastes_tag = read_any(wastes_raw, mut wastes_at, mut wastes_acc)!
+    if let Tag.Compound(m) = wastes_tag {
+        var bm = m.copy()
+        var attrs = JavaHashMap<String, Tag>()
+        if bm.contains("attributes") {
+            if let Tag.Compound(a) = bm[String("attributes")] {
+                attrs = a.copy()
+            }
+        }
+        attrs.insert(String("minecraft:gameplay/eyeblossom_open"), Tag.Byte(1i8))
+        bm.insert(String("attributes"), Tag.Compound(attrs))
+        var out = List<u8>()
+        Tag.Compound(bm).write_any(mut out)!
+        registries.synced[biome_reg].full[wastes_idx] = out
+    } else {
+        panic("nether_wastes biome NBT is not a compound")
+    }
+
+    // Item 3 & Item 4: Patch `minecraft:blocks/sponge` to roll `minecraft:exploration_map` and add
+    // `test:five_shovels` loot table (5 non-stackable shovels filling all 5 hopper minecart slots).
+    let lt_reg = registries.find_reloadable(String("loot_table")) ?? panic("no loot_table registry")
+    let sponge_snbt = "\{type:\"minecraft:block\",pools:[\{rolls:1.0,entries:[\{type:\"minecraft:item\",name:\"minecraft:map\",functions:[\{function:\"minecraft:exploration_map\",destination:\"minecraft:on_woodland_explorer_maps\",decoration:\"minecraft:mansion\",zoom:2,search_radius:5,skip_existing_chunks:0b\}]\}]\}]\}"
+    let sponge_tag = parse(String(sponge_snbt))!
+    var sponge_bytes = List<u8>()
+    sponge_tag.write_any(mut sponge_bytes)!
+    if let sid = registries.reloadable[lt_reg].id(Identifier { namespace: "minecraft", path: String("blocks/sponge") }) {
+        registries.reloadable[lt_reg].contents[usize.wrap(sid)] = sponge_bytes
+    } else {
+        registries.reloadable[lt_reg].add(Identifier { namespace: "minecraft", path: String("blocks/sponge") }, none)
+        registries.reloadable[lt_reg].contents.push(sponge_bytes)
+    }
+
+    let shovels_snbt = "\{type:\"minecraft:chest\",pools:[\{rolls:5.0,entries:[\{type:\"minecraft:item\",name:\"minecraft:iron_shovel\"\}]\}]\}"
+    let shovels_tag = parse(String(shovels_snbt))!
+    var shovels_bytes = List<u8>()
+    shovels_tag.write_any(mut shovels_bytes)!
+    registries.reloadable[lt_reg].add(Identifier { namespace: "test", path: String("five_shovels") }, none)
+    registries.reloadable[lt_reg].contents.push(shovels_bytes)
+
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+}
+
+fn client_info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 3, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+fn make_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn named_packet(name: String, body: own Writer) -> List<u8> {
+    let names = packet_names(State.Play, Bound.Serverbound)
+    var id: i32 = -1
+    for i in 0..names.len() {
+        if names[i] == name {
+            id = i32.wrap(i)
+            break
+        }
+    }
+    assert(id >= 0, "unknown serverbound play packet {name}")
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(body.into_bytes())
+    return w.into_bytes()
+}
+
+fn use_item_packet(hand: i32, seq: i32, yaw: f32, pitch: f32) -> List<u8> {
+    return make_packet(ServerboundUseItem { hand: hand, sequence: seq, y_rot: yaw, x_rot: pitch }, State.Play)
+}
+
+struct TestClient {
+    conn: Conn
+    codec: Codec
+    state: State
+    finished: bool = false
+    entity_id: i32 = -1
+    pending_tp: bool = false
+    teleport_id: i32 = 0
+    at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    added_entities: List<i32> = List<i32>()
+    cooldowns: List<(String, i32)> = List<(String, i32)>()
+}
+
+impl TestClient {
+    fn send(mut self, net: Net, payload: own List<u8>) {
+        net.write(self.conn, self.codec.encode(payload)!)
+    }
+
+    fn drain(mut self, net: Net) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        loop {
+            let frame = match self.codec.next() {
+                ok(some(b)) => b,
+                _ => return,
+            }
+            var r = Reader.new(frame)
+            let id = r.varint()!
+            match self.state {
+                State.Login => {
+                    let before = packet_names(State.Login, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "login_finished" {
+                        self.finished = true
+                    }
+                },
+                State.Configuration => {
+                    let before = packet_names(State.Configuration, Bound.Clientbound)
+                    if usize.wrap(id) < before.len() and before[usize.wrap(id)] == "finish_configuration" {
+                        self.finished = true
+                    }
+                },
+                State.Play => {
+                    let idx = usize.wrap(id)
+                    if idx < names.len() {
+                        let name = names[idx].copy()
+                        if name == "login" {
+                            if let ok(eid) = r.i32() {
+                                self.entity_id = eid
+                            }
+                        } else if name == "player_position" {
+                            self.teleport_id = r.varint()!
+                            let tx = r.f64()!
+                            let ty = r.f64()!
+                            let tz = r.f64()!
+                            self.at = (tx, ty, tz)
+                            self.pending_tp = true
+                        } else if name == "chunk_batch_finished" {
+                            var cw = Writer.new()
+                            cw.f32(64.0f32)
+                            self.send(net, named_packet(String("chunk_batch_received"), cw))
+                        } else if name == "keep_alive" {
+                            if let ok(ka) = r.i64() {
+                                var kw = Writer.new()
+                                kw.i64(ka)
+                                self.send(net, named_packet(String("keep_alive"), kw))
+                            }
+                        } else if name == "add_entity" {
+                            if let ok(eid) = r.varint() {
+                                self.added_entities.push(eid)
+                            }
+                        } else if name == "cooldown" {
+                            if let ok(pkt) = ClientboundCooldown.read(mut r) {
+                                self.cooldowns.push((pkt.group.to_string(), pkt.duration))
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn clear_logs(mut self) {
+        self.added_entities.clear()
+        self.cooldowns.clear()
+    }
+}
+
+struct Harness {
+    net: Net
+    port: u16
+    server: Network
+    clients: List<TestClient> = List<TestClient>()
+    now: u64 = 0
+    folder: String
+}
+
+impl Harness {
+    fn start(v: Vanilla, folder: String) -> Harness {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:flat")
+        props.view_distance = 3
+        props.simulation_distance = 3
+        props.spawn_protection = 0
+        let seed = 20261209i64
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+        var world = World.load(props, seed, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1448"), 20, none), motd: "CAL-1448" }
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), configuration, world)
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return Harness { net: net, port: port, server: server, folder: folder.copy() }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
+            var events = List<Event>()
+            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (not busy and quiet >= 1) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        for i in 0..self.clients.len() {
+                            if self.clients[i].conn == conn {
+                                _ = self.clients[i].codec.read_from(self.net, conn)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].drain(self.net)
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn send(mut self, idx: usize, payload: own List<u8>) {
+        self.clients[idx].send(self.net, payload)
+        var first = List<Event>()
+        self.net.poll(0i64, mut first)
+        if first.is_empty() {
+            self.net.poll(1i64, mut first)
+        }
+        for e in first {
+            if self.server.handle(e, self.now) {
+                continue
+            }
+            match e {
+                Event.Received(conn) => {
+                    for i in 0..self.clients.len() {
+                        if self.clients[i].conn == conn {
+                            _ = self.clients[i].codec.read_from(self.net, conn)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.settle()
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        if self.clients[idx].pending_tp {
+            self.clients[idx].pending_tp = false
+            let (tx, ty, tz) = self.clients[idx].at
+            let tid = self.clients[idx].teleport_id
+            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+            self.settle()
+        }
+    }
+
+    fn join(mut self, name: String) -> usize {
+        let idx = self.clients.len()
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.settle()
+        self.send(idx, make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[idx].state = State.Configuration
+        self.clients[idx].finished = false
+        self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
+        self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
+        for _ in 0..100 {
+            self.tick()
+            if self.clients[idx].finished {
+                break
+            }
+        }
+        self.clients[idx].state = State.Play
+        self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick()
+        self.ack_tp(idx)
+        self.send(idx, named_packet(String("player_loaded"), Writer.new()))
+        var cw = Writer.new()
+        cw.f32(64.0f32)
+        self.send(idx, named_packet(String("chunk_batch_received"), cw))
+        for _ in 0..5 {
+            self.tick()
+        }
+        return idx
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            for e in events {
+                _ = self.server.handle(e, self.now)
+            }
+            waits += 1
+        }
+        self.settle()
+    }
+}
+
+// Minimal stubs for direct `Entities` tests of `OfferFlowerGoal` entity tags.
+// Stone pillars at the mobs' feet only (no surrounding floor) so `GolemRandomStrollInVillageGoal`
+// cannot preempt `OfferFlowerGoal` mid-offer while full eye-level line of sight is preserved.
+pub struct BrightPen {
+    stone: u32
+}
+
+impl CollisionBlocks for BrightPen {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if y == 0 and ((x == 0 and z == 0) or (x == 0 and z == 2) or (x == 0 and z == 3) or (x == 2 and z == 2)) {
+            return some(self.stone)
+        }
+        return some(0)
+    }
+}
+
+impl EntityTicking for BrightPen {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for BrightPen {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 1.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return true }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for BrightPen {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for BrightPen {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for BrightPen {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for BrightPen {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+pub struct NoWear {}
+
+impl StackSizes for NoWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+fn entity_type_id(registries: Registries, path: str) -> u32 {
+    let idx = registries.find_builtin(String("entity_type")) ?? panic("no entity_type registry")
+    let raw = registries.builtin[idx].id(Identifier { namespace: "minecraft", path: String(path) }) ?? panic("missing entity type {path}")
+    return u32.wrap(raw)
+}
+
+fn test_unit_fixes(v: Vanilla) {
+    // 1. Direct unit test of `TickPlace.eyeblossom_in` per-biome lookup.
+    var place = TickPlace {}
+    place.eyeblossom_open = 0
+    place.eyeblossom_biomes = [(5, 1), (6, 2)]
+    check(place.eyeblossom_in(5) == 1, "biome 5 override should be open (1)")
+    check(place.eyeblossom_in(6) == 2, "biome 6 override should be closed (2)")
+    check(place.eyeblossom_in(7) == 0, "unoverridden biome 7 should use dimension default (0)")
+    println("ok eyeblossom_tick_place_unit")
+
+    let bi = v.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = v.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(v.registries.builtin[bi].copy(), v.registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    let pig_kind = entity_type_id(v.registries, "pig")
+    let villager_kind = entity_type_id(v.registries, "villager")
+    let copper_golem_kind = entity_type_id(v.registries, "copper_golem")
+    let iron_golem_kind = entity_type_id(v.registries, "iron_golem")
+    let zv_kind = entity_type_id(v.registries, "zombie_villager")
+
+    // 5. Direct unit test of ZombieVillager `load` resetting `DATA_CONVERTING_ID` and `cure_time`
+    //    when `ConversionTime` is `-1`.
+    let base_lf = LivingFacts.new(f)
+    var zv = Mob.made(base_lf, mf, ZOMBIE_VILLAGER, zv_kind, 20, 200i64, 0.5, 1.0, 0.5)
+    var zv_logs = List<Entry>()
+    var start_tag = JavaHashMap<String, Tag>()
+    start_tag.insert(String("ConversionTime"), Tag.Int(300))
+    _ = zv.load_onto(base_lf, start_tag, mut zv_logs)
+    check(zv.living.data.flag(MONSTER_OWN + 4), "ZombieVillager with ConversionTime:300 must be converting")
+    var cancel_tag = JavaHashMap<String, Tag>()
+    cancel_tag.insert(String("ConversionTime"), Tag.Int(-1))
+    _ = zv.load_onto(base_lf, cancel_tag, mut zv_logs)
+    check(not zv.living.data.flag(MONSTER_OWN + 4), "ZombieVillager with ConversionTime:-1 must clear DATA_CONVERTING_ID")
+    if let Tag.Compound(saved) = zv.saved() {
+        check(saved["ConversionTime"] == Tag.Int(-1), "ZombieVillager saved ConversionTime must be -1 after cancel")
+    } else {
+        panic("ZombieVillager saved NBT is not a compound")
+    }
+    println("ok zombie_villager_cancel_curing_unit")
+
+    // 6. Direct unit test of IronGolem `OfferFlowerGoal` entity tags
+    //    (`#candidate_for_iron_golem_gift` & `#accepts_iron_golem_gift`) + `Entities.golem_gift`.
+    check(iron_golem_gift_candidate(none, villager_kind, VILLAGER), "default candidate includes villager")
+    check(iron_golem_gift_candidate(none, copper_golem_kind, COPPER_GOLEM), "default candidate includes copper_golem")
+    check(not iron_golem_gift_candidate(none, pig_kind, PIG), "default candidate excludes pig")
+    check(iron_golem_gift_candidate(some([pig_kind]), pig_kind, PIG), "tag override candidate includes pig")
+    check(not iron_golem_gift_candidate(some([pig_kind]), villager_kind, VILLAGER), "tag override candidate excludes villager")
+    check(iron_golem_gift_acceptor(none, copper_golem_kind, COPPER_GOLEM), "default acceptor includes copper_golem")
+    check(not iron_golem_gift_acceptor(none, pig_kind, PIG), "default acceptor excludes pig")
+    check(iron_golem_gift_acceptor(some([pig_kind]), pig_kind, PIG), "tag override acceptor includes pig")
+    check(not iron_golem_gift_acceptor(some([pig_kind]), copper_golem_kind, COPPER_GOLEM), "tag override acceptor excludes copper_golem")
+
+    // Run OfferFlowerGoal in Entities with `#candidate_for_iron_golem_gift = [pig]` and
+    // `#accepts_iron_golem_gift = [pig]`, with a closer villager and a pig in range:
+    // the golem MUST pick the pig (skipping the villager), offer it a flower, emit
+    // `Shown.IronGolemGift(pig_id)` on stop, and `golem_gift` equips poppy on slot 7 of the pig!
+    var lf = LivingFacts.new(f)
+    lf.iron_golem_gift_candidates = some([pig_kind])
+    lf.iron_golem_gift_acceptors = some([pig_kind])
+    let w = BrightPen { stone: f.default_state(f.block_named(String("minecraft:stone"))!) }
+    var store = Entities.new()
+    var golem = Mob.made(lf, mf, IRON_GOLEM, iron_golem_kind, 10, 155i64, 0.5, 1.0, 0.5)
+    golem.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(golem)
+    var villager = Mob.made(lf, mf, VILLAGER, villager_kind, 11, 156i64, 0.5, 1.0, 2.0)
+    villager.living.snap_to(0.5, 1.0, 2.0, 0.0f32, 0.0f32)
+    villager.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    store.add_mob(villager)
+    var pig = Mob.made(lf, mf, PIG, pig_kind, 12, 157i64, 0.5, 1.0, 3.0)
+    pig.living.snap_to(0.5, 1.0, 3.0, 0.0f32, 0.0f32)
+    pig.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    store.add_mob(pig)
+    var cg = Mob.made(lf, mf, COPPER_GOLEM, copper_golem_kind, 13, 158i64, 2.0, 1.0, 2.0)
+    cg.living.snap_to(2.0, 1.0, 2.0, 0.0f32, 0.0f32)
+    cg.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    store.add_mob(cg)
+
+    var offered = false
+    var ticks = 0
+    var sounds = List<EntitySound>()
+    while not offered and ticks < 400000 {
+        ticks += 1
+        store.begin_tick()
+        while store.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut sounds) {
+            for s in store.take_shown() {
+                if let Shown.Event(code) = s {
+                    if code == 11i8 {
+                        offered = true
+                    }
+                }
+            }
+        }
+        for s in store.take_shown() {
+            if let Shown.Event(code) = s {
+                if code == 11i8 {
+                    offered = true
+                }
+            }
+        }
+        sounds.clear()
+    }
+    check(offered, "iron golem with custom #candidate_for_iron_golem_gift=[pig] never offered flower")
+    check(store.mob(10).offered_to == some(12), "iron golem must offer flower to pig (12), not villager (11), got {store.mob(10).offered_to}")
+
+    // Tick through the 400-tick offer duration and verify `Shown.IronGolemGift(12)` fires!
+    var gifted: i32? = none
+    for _ in 0..420 {
+        store.begin_tick()
+        while store.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut sounds) {
+            for s in store.take_shown() {
+                if let Shown.IronGolemGift(target) = s {
+                    gifted = some(target)
+                }
+            }
+        }
+        for s in store.take_shown() {
+            if let Shown.IronGolemGift(target) = s {
+                gifted = some(target)
+            }
+        }
+        sounds.clear()
+        if gifted != none {
+            break
+        }
+    }
+    check(gifted == some(12), "iron golem must emit Shown.IronGolemGift(12) for pig in #accepts_iron_golem_gift, got {gifted}")
+
+    // `golem_gift` with custom acceptors equips poppy on pig (slot 7) and rejects copper golem.
+    _ = store.golem_gift(13, lf.iron_golem_gift_acceptors.copy(), NoWear {}, mut sounds)
+    check(store.mob(13).living.equipment[7] == none, "copper golem excluded from #accepts_iron_golem_gift must not receive poppy")
+    _ = store.golem_gift(12, lf.iron_golem_gift_acceptors.copy(), NoWear {}, mut sounds)
+    check(store.mob(12).living.equipment[7] != none, "pig in #accepts_iron_golem_gift must receive poppy in slot 7")
+    let pig_gift = store.mob(12).living.equipment[7].copy() ?? Tag.End
+    if let Tag.Compound(item_map) = pig_gift {
+        check(item_map["id"] == Tag.Str(String("minecraft:poppy")), "gift item must be minecraft:poppy")
+    } else {
+        panic("pig slot 7 gift is not a compound item")
+    }
+
+    // Player in `#candidate_for_iron_golem_gift` & `#accepts_iron_golem_gift`: selected as
+    // candidate, but emits NO `IronGolemGift` on stop (`!(entity instanceof Mob)`).
+    var plf = LivingFacts.new(f)
+    plf.iron_golem_gift_candidates = some([plf.player_kind])
+    plf.iron_golem_gift_acceptors = some([plf.player_kind])
+    var pstore = Entities.new()
+    var pgolem = Mob.made(plf, mf, IRON_GOLEM, iron_golem_kind, 30, 300i64, 0.5, 1.0, 0.5)
+    pgolem.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    pstore.add_mob(pgolem)
+    var player = Follower { id: 1, x: 0.5, y: 1.0, z: 2.5, eyes: 1.62f32, spectator: false, dead: false }
+    player.bounds = some(Aabb { min_x: 0.2, min_y: 1.0, min_z: 2.2, max_x: 0.8, max_y: 2.8, max_z: 2.8 })
+    let plist: List<Follower> = [player]
+    var p_offered = false
+    var p_ticks = 0
+    while not p_offered and p_ticks < 400000 {
+        p_ticks += 1
+        pstore.begin_tick()
+        while pstore.tick_next(u64.MAX, f, m, t, plf, NoWear {}, w, -64, false, plist.copy(), mut sounds) {
+            for s in pstore.take_shown() {
+                if let Shown.Event(code) = s {
+                    if code == 11i8 {
+                        p_offered = true
+                    }
+                }
+            }
+        }
+        for s in pstore.take_shown() {
+            if let Shown.Event(code) = s {
+                if code == 11i8 {
+                    p_offered = true
+                }
+            }
+        }
+        sounds.clear()
+    }
+    check(p_offered and pstore.mob(30).offered_to == some(1), "iron golem must pick player when player is in #candidate_for_iron_golem_gift")
+    var p_gifted = false
+    var p_stopped = false
+    for _ in 0..420 {
+        pstore.begin_tick()
+        while pstore.tick_next(u64.MAX, f, m, t, plf, NoWear {}, w, -64, false, plist.copy(), mut sounds) {
+            for s in pstore.take_shown() {
+                match s {
+                    Shown.Event(code) => {
+                        if code == 34i8 {
+                            p_stopped = true
+                        }
+                    },
+                    Shown.IronGolemGift(_) => p_gifted = true,
+                    _ => {},
+                }
+            }
+        }
+        for s in pstore.take_shown() {
+            match s {
+                Shown.Event(code) => {
+                    if code == 34i8 {
+                        p_stopped = true
+                    }
+                },
+                Shown.IronGolemGift(_) => p_gifted = true,
+                _ => {},
+            }
+        }
+        sounds.clear()
+        if p_stopped {
+            break
+        }
+    }
+    check(p_stopped and not p_gifted, "non-Mob player must never trigger IronGolemGift even when in #accepts_iron_golem_gift")
+    println("ok offer_flower_entity_tags")
+}
+
+fn run_loopback(v: Vanilla) {
+    let dir = "{TEST_DIR}/loopback"
+    var h = Harness.start(v, dir.copy())
+    let alice = h.join(String("Alice"))
+    _ = h.console(String("gamerule advance_time false"))
+    _ = h.console(String("gamerule spawn_mobs false"))
+    _ = h.console(String("gamerule random_tick_speed 0"))
+    _ = h.console(String("difficulty normal"))
+    _ = h.console(String("gamemode survival Alice"))
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    h.tick()
+
+    // Item 2 (`combat` #10): Unlent warden shield disable via `/damage ... mob_attack by <warden>`.
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:shield 1"))
+    _ = h.console(String("summon minecraft:warden 0.5 -60 3.5 \{NoAI:1b\}"))
+    _ = h.console(String("summon minecraft:zombie 0.5 -60 4.5 \{NoAI:1b\}"))
+    h.tick()
+    h.clients[alice].clear_logs()
+    // Start raising shield and wait 6 ticks past the 5-tick warmup.
+    h.send(alice, use_item_packet(0, 1, 0.0f32, 0.0f32))
+    for _ in 0..6 {
+        h.tick()
+    }
+    // First, empty-handed unlent zombie via `/damage ... by <zombie>`: must NOT disable shield.
+    h.clients[alice].clear_logs()
+    _ = h.console(String("damage Alice 5 minecraft:mob_attack by @e[type=minecraft:zombie,limit=1]"))
+    h.tick()
+    var zombie_disabled = false
+    for (group, dur) in h.clients[alice].cooldowns {
+        if group == "minecraft:shield" and dur > 0 {
+            zombie_disabled = true
+        }
+    }
+    check(not zombie_disabled, "empty-handed unlent zombie must not disable shield")
+
+    // Now unlent warden via `/damage ... by <warden>`: MUST disable shield for 100 ticks (5.0s).
+    h.clients[alice].clear_logs()
+    _ = h.console(String("damage Alice 5 minecraft:mob_attack by @e[type=minecraft:warden,limit=1]"))
+    h.tick()
+    var warden_cooldown = 0
+    for (group, dur) in h.clients[alice].cooldowns {
+        if group == "minecraft:shield" and dur > warden_cooldown {
+            warden_cooldown = dur
+        }
+    }
+    check(warden_cooldown == 100, "unlent warden mob_attack must disable shield for 100 ticks (5.0s), got {warden_cooldown}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    println("ok unlent_warden_shield_disable")
+
+    // Item 3 (`items-inventory` #6): Maps lending (`maps_acquire`) on `LootSource.Mine` and
+    // Enderman `carried_drops` (`mob_dies` melee kill and `enderman_drops` non-melee `/kill`).
+    _ = h.server.take_logs()
+    _ = h.console(String("setblock 4 -60 4 minecraft:sponge"))
+    let mine_reply = h.console(String("loot spawn 4 -60 4 mine 4 -60 4"))
+    check(mine_reply.contains("Dropped"), "loot spawn mine sponge should succeed: {mine_reply}")
+    _ = h.console(String("summon minecraft:enderman 6.5 -60 4.5 \{NoAI:1b,carriedBlockState:\{Name:\"minecraft:sponge\"\}\}"))
+    h.tick()
+    _ = h.console(String("kill @e[type=minecraft:enderman]"))
+    h.tick()
+    // Also test melee kill path (`mob_dies`) on an enderman carrying `minecraft:sponge`.
+    h.clients[alice].clear_logs()
+    _ = h.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    h.ack_tp(alice)
+    _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:netherite_sword 1"))
+    _ = h.console(String("summon minecraft:enderman 0.5 -60 2.5 \{NoAI:1b,Health:1f,carriedBlockState:\{Name:\"minecraft:sponge\"\}\}"))
+    h.tick()
+    check(not h.clients[alice].added_entities.is_empty(), "enderman spawn should send add_entity")
+    let eman_id = h.clients[alice].added_entities[h.clients[alice].added_entities.len() - 1]
+    h.send(alice, make_packet(ServerboundAttack { entity_id: eman_id }, State.Play))
+    h.tick()
+    let map_logs = h.server.take_logs()
+    for entry in map_logs {
+        check(not entry.message.contains("findNearestMapStructure"), "exploration_map block drop must have maps_acquire lent, got log: {entry.message}")
+    }
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("setblock 4 -60 4 minecraft:air"))
+    println("ok maps_acquire_mine_and_enderman")
+
+    // Item 4 (`redstone` #4): Hopper minecart with unopened `LootTable` (`test:five_shovels`,
+    // 5 non-stackable items filling all 5 slots) pulling from jukebox or chiseled bookshelf.
+    _ = h.console(String("setblock 0 -59 8 minecraft:jukebox[has_record=true]\{RecordItem:\{id:\"minecraft:music_disc_13\",count:1\},ticks_since_song_started:50L\}"))
+    _ = h.console(String("setblock 4 -59 8 minecraft:chiseled_bookshelf[slot_0_occupied=true]\{Items:[\{Slot:0b,id:\"minecraft:book\",count:1\}],last_interacted_slot:3\}"))
+    _ = h.console(String("summon minecraft:hopper_minecart 0.5 -60 8.5 \{LootTable:\"test:five_shovels\"\}"))
+    _ = h.console(String("summon minecraft:hopper_minecart 4.5 -60 8.5 \{LootTable:\"test:five_shovels\"\}"))
+    for _ in 0..5 {
+        h.tick()
+    }
+    let juke_cart_lt = h.console(String("data get entity @e[type=minecraft:hopper_minecart,x=0.5,y=-60,z=8.5,limit=1,sort=nearest] LootTable"))
+    check(juke_cart_lt.contains("Found no elements"), "hopper minecart under jukebox must unpack its LootTable: {juke_cart_lt}")
+    let juke_rec = h.console(String("data get block 0 -59 8 RecordItem.id"))
+    check(juke_rec.contains("music_disc_13"), "jukebox must keep its record when unpacked cart has no empty slot: {juke_rec}")
+    let juke_ticks = h.console(String("data get block 0 -59 8 ticks_since_song_started"))
+    check(juke_ticks.contains("55L") or juke_ticks.contains("54L") or juke_ticks.contains("56L"), "jukebox song must not restart from 0 when full loot cart cannot take: {juke_ticks}")
+
+    let shelf_cart_lt = h.console(String("data get entity @e[type=minecraft:hopper_minecart,x=4.5,y=-60,z=8.5,limit=1,sort=nearest] LootTable"))
+    check(shelf_cart_lt.contains("Found no elements"), "hopper minecart under chiseled bookshelf must unpack its LootTable: {shelf_cart_lt}")
+    let shelf_slot = h.console(String("data get block 4 -59 8 last_interacted_slot"))
+    check(shelf_slot.contains(" 3"), "chiseled bookshelf last_interacted_slot must stay 3 when full loot cart cannot take: {shelf_slot}")
+    let shelf_book = h.console(String("data get block 4 -59 8 Items"))
+    check(shelf_book.contains("minecraft:book"), "chiseled bookshelf must keep its book: {shelf_book}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    _ = h.console(String("fill 0 -59 8 4 -59 8 minecraft:air"))
+    println("ok hopper_cart_loot_jukebox_bookshelf")
+
+    // Item 5 (`villagers` #9): Zombie villager `/data merge ... {ConversionTime:-1}` cancels curing.
+    _ = h.console(String("summon minecraft:zombie_villager 0.5 -60 6.5 \{NoAI:1b,ConversionTime:200\}"))
+    h.tick()
+    let ct_before = h.console(String("data get entity @e[type=minecraft:zombie_villager,limit=1] ConversionTime"))
+    check(not ct_before.contains("-1"), "zombie villager should start converting with positive ConversionTime: {ct_before}")
+    _ = h.console(String("data merge entity @e[type=minecraft:zombie_villager,limit=1] \{ConversionTime:-1\}"))
+    h.tick()
+    h.tick()
+    let ct_after = h.console(String("data get entity @e[type=minecraft:zombie_villager,limit=1] ConversionTime"))
+    check(ct_after.contains("-1"), "zombie villager ConversionTime must remain -1 after /data cancel: {ct_after}")
+    _ = h.console(String("kill @e[type=!minecraft:player]"))
+    println("ok zombie_villager_data_cancel_curing")
+
+    // Item 1 (`blocks-growth` #7): Per-biome `gameplay/eyeblossom_open` override in `the_nether`.
+    // `minecraft:nether_wastes` was patched with `gameplay/eyeblossom_open: true` (`1b`), while
+    // `minecraft:soul_sand_valley` has no override (dimension default `DEFAULT`).
+    _ = h.console(String("execute in minecraft:the_nether run tp Alice 0.5 64 0.5"))
+    h.tick()
+    h.ack_tp(alice)
+    for _ in 0..5 {
+        h.tick()
+    }
+    _ = h.console(String("execute in minecraft:the_nether run fill -4 62 -4 20 67 4 minecraft:air"))
+    _ = h.console(String("execute in minecraft:the_nether run fill -4 62 -4 20 62 4 minecraft:grass_block"))
+    _ = h.console(String("execute in minecraft:the_nether run fillbiome -4 60 -4 7 70 4 minecraft:nether_wastes"))
+    _ = h.console(String("execute in minecraft:the_nether run fillbiome 8 60 -4 20 70 4 minecraft:soul_sand_valley"))
+    _ = h.console(String("execute in minecraft:the_nether run setblock 0 63 0 minecraft:closed_eyeblossom"))
+    _ = h.console(String("execute in minecraft:the_nether run setblock 2 63 0 minecraft:potted_closed_eyeblossom"))
+    _ = h.console(String("execute in minecraft:the_nether run setblock 12 63 0 minecraft:closed_eyeblossom"))
+    _ = h.console(String("execute in minecraft:the_nether run setblock 14 63 0 minecraft:potted_closed_eyeblossom"))
+    _ = h.console(String("gamerule random_tick_speed 400"))
+    var wastes_flower_open = false
+    var wastes_pot_open = false
+    for _ in 0..80 {
+        h.tick()
+        if not wastes_flower_open {
+            if h.console(String("execute in minecraft:the_nether if block 0 63 0 minecraft:open_eyeblossom")).contains("Test passed") {
+                wastes_flower_open = true
+            }
+        }
+        if not wastes_pot_open {
+            if h.console(String("execute in minecraft:the_nether if block 2 63 0 minecraft:potted_open_eyeblossom")).contains("Test passed") {
+                wastes_pot_open = true
+            }
+        }
+        if wastes_flower_open and wastes_pot_open {
+            break
+        }
+    }
+    check(wastes_flower_open, "closed_eyeblossom in biome overriding gameplay/eyeblossom_open=true must open")
+    check(wastes_pot_open, "potted_closed_eyeblossom in biome overriding gameplay/eyeblossom_open=true must open")
+    let valley_flower = h.console(String("execute in minecraft:the_nether if block 12 63 0 minecraft:closed_eyeblossom"))
+    check(valley_flower.contains("Test passed"), "closed_eyeblossom in unoverridden biome must stay closed: {valley_flower}")
+    let valley_pot = h.console(String("execute in minecraft:the_nether if block 14 63 0 minecraft:potted_closed_eyeblossom"))
+    check(valley_pot.contains("Test passed"), "potted_closed_eyeblossom in unoverridden biome must stay closed: {valley_pot}")
+    println("ok eyeblossom_per_biome_override")
+
+    h.stop()
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    test_unit_fixes(v)
+    run_loopback(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("CAL-1448 OK")
+}
