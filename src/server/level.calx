@@ -54,7 +54,7 @@ module server.level
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
-import json.tree.{Json}
+import json.tree.{Json, Member}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
 import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
@@ -73,6 +73,7 @@ import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start}
+import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
@@ -166,7 +167,7 @@ import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
-import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium}
+import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
 import worldgen.facts.{BlockSet, Facts, LAVA_FLUID, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, setup_data}
 import worldgen.density.{data_json}
@@ -1747,6 +1748,8 @@ pub struct Level {
     /// Whether the world has `redstone_experiments` on, so its redstone runs as
     /// `ExperimentalRedstoneWireEvaluator` and its updates carry orientations (CAL-704).
     pub experimental_redstone: bool = false
+    /// The world's enabled feature flags, `Level.enabledFeatures()` (CAL-1422).
+    pub features: u32 = VANILLA_FEATURES
     reported: Set<String> = Set<String>()
     /// Its debug views, `debugSynchronizers` (CAL-505).
     pub debug_views: DebugViews = DebugViews()
@@ -2547,9 +2550,30 @@ impl Level {
                 at = BlockPos { x: 0, y: y.max(bottom + 1), z: 0 }
             },
         }
-        match place_end_podium(f, mut self, active, at.x, at.y, at.z) {
-            ok(_) => {},
-            err(thrown) => self.unimplemented(thrown.message),
+        let feature_id = if active { String("minecraft:end_podium_active") } else { String("minecraft:end_podium_inactive") }
+        let mut_used_builtin = match self.feature_json(feature_id) {
+            some(j) => if is_default_podium(j, active) {
+                true
+            } else {
+                let saved_random = self.random.copy()
+                var lines = List<Entry>()
+                match self.place_feature(j, at.x, at.y, at.z, mut lines) {
+                    ok(_) => {},
+                    err(why) => self.unimplemented(why),
+                }
+                for l in lines {
+                    self.lines.push(l.copy())
+                }
+                self.random = saved_random
+                false
+            },
+            none => true,
+        }
+        if mut_used_builtin {
+            match place_end_podium(f, mut self, active, at.x, at.y, at.z) {
+                ok(_) => {},
+                err(thrown) => self.unimplemented(thrown.message),
+            }
         }
         return at
     }
@@ -2599,9 +2623,30 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return
         let Env { facts: f, .. } = shared.value
-        match place_end_gateway(f, mut self, delayed_exit(), x, y, z) {
-            ok(_) => {},
-            err(thrown) => self.unimplemented(thrown.message),
+        match self.feature_json(String("minecraft:end_gateway_delayed")) {
+            some(j) => if is_default_delayed_gateway(j) {
+                match place_end_gateway(f, mut self, delayed_exit(), x, y, z) {
+                    ok(_) => {},
+                    err(thrown) => self.unimplemented(thrown.message),
+                }
+            } else {
+                let saved_random = self.random.copy()
+                var lines = List<Entry>()
+                match self.place_feature(j, x, y, z, mut lines) {
+                    ok(_) => {},
+                    err(why) => self.unimplemented(why),
+                }
+                for l in lines {
+                    self.lines.push(l.copy())
+                }
+                self.random = saved_random
+            },
+            none => if self.gen == none and self.place_gen == none {
+                match place_end_gateway(f, mut self, delayed_exit(), x, y, z) {
+                    ok(_) => {},
+                    err(thrown) => self.unimplemented(thrown.message),
+                }
+            },
         }
     }
 
@@ -5096,7 +5141,16 @@ impl Level {
         var after = try loaded_reporting(kind.copy(), tag, items, across, mut problems)
         var components = JavaHashMap<String, Tag>()
         if tag.contains("components") {
-            if let Tag.Compound(m) = tag["components"] {
+            let raw = tag["components"].copy()
+            if let codecs = items {
+                let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
+                if let e = comp_err {
+                    problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
+                }
+                if let Tag.Compound(m) = parsed ?? Tag.End {
+                    components = m
+                }
+            } else if let Tag.Compound(m) = raw {
                 components = m.copy()
             }
         }
@@ -7819,7 +7873,7 @@ impl Level {
     // `BoundTickingBlockEntity.tick`'s `isTicking` and `shouldTickBlocksAt`: whether a block
     // entity at `pos` ticks, within the border, in a chunk whose blocks tick, with its entities
     // in, `areEntitiesLoaded` (D595).
-    fn ticks_block_entity(self, pos: BlockPos) -> bool {
+    pub fn ticks_block_entity(self, pos: BlockPos) -> bool {
         let chunk = pos.chunk()
         return self.place.in_border(pos.x, pos.z) and self.dm.in_block_ticking_range(chunk.pack()) and self.sendable(chunk) and self.entities_are_in(chunk.pack())
     }
@@ -13885,9 +13939,22 @@ impl Level {
         let kind = kind_of(saved.copy()) else return saved
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
-        var after = match loaded_reporting(kind.copy(), before.copy(), some(items), front_across(f.codec, state), mut problems) {
+        var after = match loaded_reporting(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), mut problems) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
+        }
+        // `BlockEntity.loadWithComponents` decodes `components` via `DataComponentMap.CODEC`
+        // (`DataComponentType.VALUE_MAP_CODEC`), reporting errors and dropping malformed entries
+        // (CAL-1424).
+        var components = Tag.Compound(JavaHashMap<String, Tag>())
+        if let raw = tag_at(before, "components") {
+            let (parsed, comp_err) = items.value.component_map_reporting(raw.copy())
+            if let e = comp_err {
+                problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
+            }
+            if let Tag.Compound(m) = parsed ?? Tag.End {
+                components = Tag.Compound(m)
+            }
         }
         if not problems.is_empty() {
             let path = "{kind} // {block_entity_class(kind.copy())}@BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
@@ -13897,7 +13964,7 @@ impl Level {
             self.drop_unnamed_trial_configs(mut after)
         }
         // `saveWithoutMetadata` writes its components whatever they are, none as `{}`.
-        after.insert(String("components"), tag_at(before, "components") ?? Tag.Compound(JavaHashMap<String, Tag>()))
+        after.insert(String("components"), components)
         for key in ["id", "x", "y", "z", "keepPacked"] {
             if before.contains(key) {
                 after.insert(String(key), before[key].copy())
@@ -16841,6 +16908,10 @@ impl BlockLevel for Level {
         return self.experimental_redstone
     }
 
+    fn enabled_features(self) -> u32 {
+        return self.features
+    }
+
     fn initial_orientation(mut self, front: i32?, up: i32?) -> Orientation? {
         let on = self.experimental_redstone
         return initial_orientation_of(mut self, on, front, up)
@@ -17413,8 +17484,8 @@ impl BlockLevel for Level {
         self.schedule_block(f.block(state), x, y, z, 2, 0)
     }
 
-    fn eyeblossom_open(self) -> i32 {
-        return self.place.eyeblossom_open
+    fn eyeblossom_open(self, x: i32, y: i32, z: i32) -> i32 {
+        return self.place.eyeblossom_in(self.attribute_biome_at(not self.place.eyeblossom_biomes.is_empty(), x, y, z))
     }
 
     // The listeners of the chunk `cx`, `cz` where it's full, as `GameEventDispatcher.post` finds
@@ -17710,6 +17781,10 @@ impl BlockLevel for Level {
 
     fn test_block_reset(mut self, x: i32, y: i32, z: i32, mode: String) {
         self.reset_test_block(x, y, z, mode)
+    }
+
+    fn has_feature(self, id: String) -> bool {
+        return self.feature_json(id) != none
     }
 
     fn grow_feature(mut self, id: String, x: i32, y: i32, z: i32) -> bool ! Thrown {
@@ -18135,7 +18210,7 @@ impl BlockLevel for Level {
     }
 
     fn local_brightness(self, x: i32, y: i32, z: i32) -> i32 {
-        if not self.in_height(y) {
+        if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
             return 15
         }
         return raw_brightness(self, x, y, z, self.place.darken)
@@ -19758,4 +19833,40 @@ fn brushed_side(data: JavaHashMap<String, Tag>) -> i32 {
     let given = tag_at(data, "hit_direction") else return -1
     let n = given.number_int() else return -1
     return (i32(i8.wrap(n)) % 6).abs()
+}
+
+// Helper for finding a key in a JSON object member list (CAL-1441).
+fn json_field(m: List<Member>, key: str) -> Json? {
+    for entry in m {
+        if entry.key == key {
+            return some(entry.value.copy())
+        }
+    }
+    return none
+}
+
+// Whether a configured feature JSON is vanilla's unchanged `end_podium` with `active` (CAL-1441).
+fn is_default_podium(j: Json, active: bool) -> bool {
+    let Json.Object(m) = j else return false
+    let Json.Str(kind) = json_field(m, "type") ?? Json.Null else return false
+    if kind != "minecraft:end_podium" and kind != "end_podium" {
+        return false
+    }
+    return match read_end_podium(m) {
+        ok(a) => a == active,
+        err(_) => false,
+    }
+}
+
+// Whether a configured feature JSON is vanilla's unchanged `end_gateway_delayed` (CAL-1441).
+fn is_default_delayed_gateway(j: Json) -> bool {
+    let Json.Object(m) = j else return false
+    let Json.Str(kind) = json_field(m, "type") ?? Json.Null else return false
+    if kind != "minecraft:end_gateway" and kind != "end_gateway" {
+        return false
+    }
+    return match read_end_gateway(m) {
+        ok(gw) => gw.exit.is_empty() and not gw.exact,
+        err(_) => false,
+    }
 }

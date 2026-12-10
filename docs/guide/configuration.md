@@ -77,3 +77,12 @@ To count active Calcite servers without collecting metrics, a server sends one s
 Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window.
 
 The heartbeat runs on a background thread with short timeouts, fails silently when offline, and never runs during `--replay` or test rig sessions. To disable it, set `heartbeat=false` in `calcite.properties`.
+
+## Updates and upgrades
+
+Calcite separates same-version updates from cross-version Minecraft upgrades:
+
+- `update` downloads the latest build for your current Minecraft version, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary as `calcite.prev`, swaps the new binary in, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). Use `update check` for a dry run, `update <tag>` for a specific build, `update rollback` to revert to `calcite.prev`, and `update --plugins` once the plugin store is available.
+- `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). By default it snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` skips this), includes plugin upgrades once the plugin store is available (`--no-plugins` skips them), disconnects players with the new version notice, and launches the upgraded binary. Use `upgrade check` to list newer Minecraft versions.
+
+Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases. Set `auto-update=off|check|apply` (`check` by default), `auto-update-when=anytime|empty`, and `auto-upgrade=false` in `calcite.properties`.

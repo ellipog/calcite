@@ -1,0 +1,555 @@
+/// Unit and loopback tests for CAL-1424 (12 Round 27 edge/command gaps):
+/// 1. `broadcast_container` checks `open.menu.is_suppressed()` before `send_menu_data`.
+/// 2. `slot_state_changed` checks `self.container_gone(con)` before writing `disabled_slots`.
+/// 3. `AnvilMenu.slotsChanged` clears result slot immediately when slot 0 is taken during
+///    `PICKUP_ALL`.
+/// 4. `InventoryMenu.quickMoveStack` omits `post_processed` before `move_to` on slot 0.
+/// 5. `with_riders` filters out `.noSave()` passengers (`is_knot`, `is_hook`, `is_bolt`).
+/// 6. `ServerPlayer` join reads `"Team"` tag from player `.dat` as `Entity.load` does.
+/// 7. `BlockEntity.loadWithComponents` validates `components` compound via
+///    `DataComponentMap.CODEC` instead of copying verbatim.
+/// 8. `Stopwatches.load` and `begin` validate `Identifier` keys and numeric values, logging
+///    and dropping malformed or duplicate entries.
+/// 9. `Mob` omits `DeathLootTableSeed` when `0L` and clears `DeathLootTable` on death.
+/// 10. `ServerboundCustomPayload` decodes `minecraft:brand` as `BrandPayload` (VarInt-prefixed
+///     UTF-8 string, max 32767 UTF-16 units, exact length) and `minecraft:mod_list` as
+///     `ModListPayload`.
+/// 11. `tick_players` re-checks `!removed`, `!closing`, and `dim == d` after `tick_items`.
+/// 12. `forget_sign_editors` gates clearing with `ticks_block_entity(pos)`.
+module test.cal_1424
+
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import protocol.common.{ModEntry, ModListPayload, ModProperty, ServerboundCustomPayload}
+import protocol.configuration.{ConfigurationIn}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{PlayIn, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundContainerSlotStateChanged, ServerboundSignUpdate, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import registry.components.{ItemCodecs}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, remove_dir_all}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Vanilla, answer, click_slot, load_vanilla_data, one_player, packet, stopped}
+import world.anvil.{Anvil}
+import world.entities.{Entities}
+import world.inventory.{Inventory}
+import world.item_entity.{ItemEntity}
+import world.knot.{LeashKnot}
+import world.lightning.{LightningBolt}
+import world.menu.{ANVIL_MENU, Clicker, Effect, INVENTORY_MENU, Menu, PICKUP, PICKUP_ALL, QUICK_MOVE, SWAP, Slots}
+import world.pos.{BlockPos}
+import world.stopwatches.{Stopwatches}
+import world.thrown.{ThrownItem}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn snbt(text: str) -> Tag {
+    return parse_compound(String(text))!
+}
+
+fn root_of(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(data.copy()))
+    return root
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn has_log(logs: List<Entry>, sub: str) -> bool {
+    for e in logs {
+        if e.message.contains(sub) {
+            return true
+        }
+    }
+    return false
+}
+
+// Item 3: AnvilMenu.slotsChanged during PICKUP_ALL clears slot 2 immediately when slot 0 is taken.
+fn test_anvil_pickup_all(items: ItemCodecs) {
+    let who = Clicker { creative: true, infinite: true, levels: 100 }
+    let stick = snbt(#"{id:"minecraft:stick",count:1,components:{"minecraft:repair_cost":2147483647}}"#)
+    var slots = Slots { inv: Inventory.empty(), container: [some(stick.copy()), none, some(stick.copy())], kind: ANVIL_MENU, anvil: Anvil { cost: 1 } }
+    var menu = Menu.of(slots.count())
+    menu.carried = some(stick.copy())
+    var fx = List<Effect>()
+    // Click empty slot 3 (first player slot) with PICKUP_ALL, button 0 (forward scan: 0, 1, 2...).
+    // Slot 0 is taken -> changed(0) sees slot 0 is empty and immediately clears slot 2 and cost.
+    // Slot 2 must NOT be taken, so carried count becomes 2 (not 3) and no Effect.Anviled fires.
+    let done = menu.click(mut slots, items, who, 3, 0, PICKUP_ALL, mut fx)
+    check(done, String("anvil PICKUP_ALL must succeed"))
+    check(slots.container[0] == none, String("anvil slot 0 must be emptied"))
+    check(slots.container[2] == none, String("anvil slot 2 must be cleared when slot 0 is taken"))
+    check(slots.anvil.cost == 0, "anvil cost must be reset to 0, got {slots.anvil.cost}")
+    let carried = menu.carried.copy() ?? panic("expected carried stack")
+    let Tag.Compound(cm) = carried else panic("carried not compound")
+    let count = cm["count"].number_int() ?? 0
+    check(count == 2, "anvil PICKUP_ALL must pick up only slot 0 (count 2), not slot 2, got {count}")
+    for e in fx {
+        match e {
+            Effect.Anviled(_, _) => panic("anvil PICKUP_ALL must not emit Effect.Anviled after slot 0 cleared slot 2"),
+            _ => {},
+        }
+    }
+    println("ok 3_anvil_pickup_all")
+}
+
+// Item 4: InventoryMenu.quickMoveStack omits post_processed before move_to on slot 0.
+fn test_inventory_quick_move_map_post_process(items: ItemCodecs) {
+    let who = Clicker { creative: false, levels: 0 }
+    let map_result = snbt(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":3,"minecraft:map_post_processing":"scale"}}"#)
+    // 4a: Full inventory so move_to fails -> slot 0 must NOT be post-processed or create a map.
+    var full_inv = Inventory.empty()
+    let stone = snbt(#"{id:"minecraft:stone",count:64}"#)
+    for slot in 9usize..45usize {
+        full_inv.set_menu_slot(slot, some(stone.copy()))
+    }
+    full_inv.set_menu_slot(0, some(map_result.copy()))
+    var s_full = Slots { inv: full_inv, container: [], kind: INVENTORY_MENU, map_facts: [(3, 0, false)], next_map: 7 }
+    var m_full = Menu.of(s_full.count())
+    var fx_full = List<Effect>()
+    _ = m_full.click(mut s_full, items, who, 0, 0, QUICK_MOVE, mut fx_full)
+    check(s_full.made_maps.is_empty(), "full inventory quickMoveStack on slot 0 must not create a map, made {s_full.made_maps.len()}")
+    let still = s_full.inv.menu_slot(0) ?? panic("slot 0 must still hold result when inventory full")
+    check(still.to_snbt().contains("map_post_processing"), "slot 0 must retain map_post_processing when move_to failed: {still.to_snbt()}")
+
+    // 4b: Space available -> only ResultSlot.onQuickCraft runs post_processed (1 map created, not 2).
+    var open_inv = Inventory.empty()
+    open_inv.set_menu_slot(0, some(map_result.copy()))
+    var s_open = Slots { inv: open_inv, container: [], kind: INVENTORY_MENU, map_facts: [(3, 0, false)], next_map: 7 }
+    var m_open = Menu.of(s_open.count())
+    var fx_open = List<Effect>()
+    _ = m_open.click(mut s_open, items, who, 0, 0, QUICK_MOVE, mut fx_open)
+    check(s_open.made_maps.len() == 1, "InventoryMenu quickMoveStack on slot 0 must post-process once (in onQuickCraft), got {s_open.made_maps.len()} maps")
+    println("ok 4_inventory_quick_move")
+}
+
+// Item 5: with_riders filters out .noSave() passengers (is_knot, is_hook, is_bolt).
+fn test_with_riders_no_save() {
+    var store = Entities.new()
+    store.add_knot(LeashKnot.made(10, 1, (0, 64, 0)))
+    store.add_thrown(ThrownItem.hook_cast(11, 2, 0.5, 64.0, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0))
+    store.add_bolt(LightningBolt.made(12, 3, 0.5, 64.0, 0.5))
+    store.add(ItemEntity.new(13, 4, 0.5, 64.0, 0.5, snbt(#"{id:"minecraft:stone",count:1}"#)))
+
+    var base = JavaHashMap<String, Tag>()
+    base.insert(String("id"), Tag.Str(String("minecraft:pig")))
+
+    // Only .noSave() passengers -> Passengers tag must be omitted entirely.
+    let only_nosave = store.with_riders(Tag.Compound(base.copy()), 1.0, 2.0, [10, 11, 12])
+    let Tag.Compound(m1) = only_nosave else panic("not compound")
+    check(not m1.contains("Passengers"), "with_riders must omit Passengers when all riders are .noSave(): {only_nosave.to_snbt()}")
+
+    // Mix of .noSave() passengers and a serializable ItemEntity -> only ItemEntity saved.
+    let mixed = store.with_riders(Tag.Compound(base), 1.0, 2.0, [10, 11, 12, 13])
+    let Tag.Compound(m2) = mixed else panic("not compound")
+    check(m2.contains("Passengers"), "with_riders must keep serializable passenger")
+    let Tag.List(riders) = m2["Passengers"] else panic("Passengers not a list")
+    check(riders.len() == 1, "with_riders must keep only the 1 serializable passenger, got {riders.len()}")
+    check(riders[0].to_snbt().contains("minecraft:item"), "kept passenger must be minecraft:item: {riders[0].to_snbt()}")
+    println("ok 5_with_riders_no_save")
+}
+
+// Item 8: Stopwatches.load and begin validate Identifier keys and numeric values.
+fn test_stopwatches_validation() {
+    var map = JavaHashMap<String, Tag>()
+    map.insert(String("minecraft:good"), Tag.Long(500))
+    map.insert(String("bare"), Tag.Int(100))
+    map.insert(String("Bad Key"), Tag.Long(200))
+    map.insert(String("minecraft:bad_val"), Tag.Str(String("nope")))
+    map.insert(String("good"), Tag.Long(999))
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("stopwatches"), Tag.Compound(map))
+    var lines = List<Entry>()
+    var sw = Stopwatches.load(root_of(data), mut lines)
+    check(not lines.is_empty(), String("Stopwatches.load must log parse errors for invalid/non-numeric/duplicate entries"))
+    check(lines[0].message.contains("Failed to parse saved data for 'SavedDataType[minecraft:stopwatches]'"), "unexpected log: {lines[0].message}")
+    check(lines[0].message.contains("Not a valid resource location: Bad Key"), "expected invalid Identifier error: {lines[0].message}")
+    check(lines[0].message.contains("Not a number: \"nope\""), "expected Not a number error: {lines[0].message}")
+    check(lines[0].message.contains("Duplicate entry for key: 'minecraft:good'"), "expected duplicate key error: {lines[0].message}")
+    check(lines[0].message.contains("missed input:"), "expected missed input in log: {lines[0].message}")
+    check(not sw.dirty, String("partial Stopwatches load must not mark dirty"))
+
+    sw.begin(1000)
+    let good = sw.get(String("minecraft:good")) ?? panic("minecraft:good must be kept")
+    check(good.counted == 500, "minecraft:good must keep first value 500, got {good.counted}")
+    let bare = sw.get(String("minecraft:bare")) ?? panic("minecraft:bare must be canonicalized and kept")
+    check(bare.counted == 100, "minecraft:bare must keep 100, got {bare.counted}")
+    check(sw.get(String("Bad Key")) == none and sw.get(String("minecraft:Bad Key")) == none, String("invalid Identifier key must be dropped"))
+    check(sw.get(String("minecraft:bad_val")) == none, String("non-numeric value must be dropped"))
+    println("ok 8_stopwatches_validation")
+}
+
+// Item 10: ServerboundCustomPayload decodes minecraft:brand as BrandPayload and minecraft:mod_list
+// as ModListPayload.
+fn encode_custom_payload_raw(state: State, channel: str, body: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ServerboundCustomPayload.id(state))
+    w.string(String(channel), 32767)
+    w.raw(body)
+    return w.into_bytes()
+}
+
+fn test_serverbound_custom_payload() {
+    // Valid minecraft:brand ("vanilla") in Configuration and Play.
+    var bw = Writer.new()
+    bw.string(String("vanilla"), 32767)
+    let valid_brand = bw.into_bytes()
+    var r_cfg = Reader.new(encode_custom_payload_raw(State.Configuration, "minecraft:brand", valid_brand.copy()))
+    match ConfigurationIn.read(mut r_cfg) {
+        ok(_) => {},
+        err(e) => panic("valid brand in Configuration failed: {e.message}"),
+    }
+    var r_play = Reader.new(encode_custom_payload_raw(State.Play, "minecraft:brand", valid_brand.copy()))
+    match PlayIn.read(mut r_play) {
+        ok(_) => {},
+        err(e) => panic("valid brand in Play failed: {e.message}"),
+    }
+
+    // Empty minecraft:brand must fail decode.
+    var r_empty = Reader.new(encode_custom_payload_raw(State.Configuration, "minecraft:brand", []))
+    match ConfigurationIn.read(mut r_empty) {
+        ok(_) => panic("empty minecraft:brand must fail decode"),
+        err(_) => {},
+    }
+
+    // Truncated minecraft:brand (VarInt 10, only 3 bytes) must fail decode.
+    var r_trunc = Reader.new(encode_custom_payload_raw(State.Play, "minecraft:brand", [10u8, 97u8, 98u8, 99u8]))
+    match PlayIn.read(mut r_trunc) {
+        ok(_) => panic("truncated minecraft:brand must fail decode"),
+        err(_) => {},
+    }
+
+    // Trailing extra byte after valid brand string must fail decode (exact length).
+    var trailing = valid_brand.copy()
+    trailing.push(0x42u8)
+    var r_trail = Reader.new(encode_custom_payload_raw(State.Configuration, "minecraft:brand", trailing))
+    match ConfigurationIn.read(mut r_trail) {
+        ok(_) => panic("minecraft:brand with trailing byte must fail decode"),
+        err(e) => check(e.message.contains("bytes extra"), "expected extra bytes error, got: {e.message}"),
+    }
+
+    // Brand string exceeding 32767 UTF-16 units must fail decode.
+    var over = Writer.new()
+    over.varint(32768)
+    for _ in 0..32768 {
+        over.u8(97u8)
+    }
+    var r_over = Reader.new(encode_custom_payload_raw(State.Play, "minecraft:brand", over.into_bytes()))
+    match PlayIn.read(mut r_over) {
+        ok(_) => panic("minecraft:brand over 32767 chars must fail decode"),
+        err(_) => {},
+    }
+
+    // Valid minecraft:mod_list succeeds; trailing byte fails.
+    var mw = Writer.new()
+    let mods = ModListPayload { entries: [ModEntry { id: Identifier { namespace: "minecraft", path: "core" }, properties: [ModProperty { key: Identifier { namespace: "minecraft", path: "ver" }, value: "1" }] }] }
+    mods.write(mut mw)
+    let mod_bytes = mw.into_bytes()
+    var r_mod_ok = Reader.new(encode_custom_payload_raw(State.Configuration, "minecraft:mod_list", mod_bytes.copy()))
+    match ConfigurationIn.read(mut r_mod_ok) {
+        ok(_) => {},
+        err(e) => panic("valid mod_list failed: {e.message}"),
+    }
+    var mod_trail = mod_bytes.copy()
+    mod_trail.push(1u8)
+    var r_mod_bad = Reader.new(encode_custom_payload_raw(State.Configuration, "minecraft:mod_list", mod_trail))
+    match ConfigurationIn.read(mut r_mod_bad) {
+        ok(_) => panic("mod_list with trailing byte must fail decode"),
+        err(_) => {},
+    }
+
+    // Unknown channel accepts arbitrary raw bytes up to 32767, rejects 32768.
+    var r_other = Reader.new(encode_custom_payload_raw(State.Play, "example:custom", [0xFFu8, 0x00u8, 0x12u8]))
+    match PlayIn.read(mut r_other) {
+        ok(_) => {},
+        err(e) => panic("arbitrary channel failed: {e.message}"),
+    }
+    var big = List<u8>()
+    for _ in 0..32768 {
+        big.push(0u8)
+    }
+    var r_big = Reader.new(encode_custom_payload_raw(State.Play, "example:custom", big))
+    match PlayIn.read(mut r_big) {
+        ok(_) => panic("unknown channel > 32767 bytes must fail decode"),
+        err(_) => {},
+    }
+    println("ok 10_serverbound_custom_payload")
+}
+
+// Items 1, 2, 7, 9, 11, 12 in a live loopback server.
+fn test_loopback_items(v: Vanilla, rsa: RsaKey) {
+    let dir = String("build/test_cal_1424_loop")
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let (mut_rig, a) = one_player(v, rsa, dir.copy(), String("Alice"))
+    var rig = mut_rig
+    rig.console(String("gamemode survival Alice"))
+    rig.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // Item 1: broadcast_container checks open.menu.suppressed before send_menu_data.
+    rig.console(String("setblock 0 -60 2 minecraft:furnace[facing=north]\{lit_time_remaining:200,lit_total_time:200\}"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let fur_cid = rig.clients[a].container
+    check(fur_cid > 0, "expected open furnace container id, got {fur_cid}")
+    // Send a throwing container click (SWAP on slot -1) to leave menu.suppressed = true.
+    let fur_state1 = rig.clients[a].state_id
+    rig.send(a, click_slot(fur_cid, fur_state1, -1i16, 0i8, SWAP))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[a].heard.clear()
+    rig.clients[a].listening = true
+    // Furnace burns down lit_time_remaining each tick; while suppressed, NO container_set_data may be sent.
+    rig.tick()
+    rig.tick()
+    let data_while_suppressed = count_heard(rig.clients[a].heard, "container_set_data")
+    check(data_while_suppressed == 0, "suppressed menu must not send container_set_data, got {data_while_suppressed}")
+    // Send a valid click (slot 0, PICKUP) to resume remote updates -> container_set_data now sent.
+    let fur_state2 = rig.clients[a].state_id
+    rig.send(a, click_slot(fur_cid, fur_state2, 0i16, 0i8, PICKUP))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let data_after_resume = count_heard(rig.clients[a].heard, "container_set_data")
+    check(data_after_resume > 0, "resumed menu must send pending container_set_data, got {data_after_resume}")
+    rig.clients[a].listening = false
+    rig.send(a, packet(ServerboundContainerClose { container_id: fur_cid }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    println("ok 1_broadcast_container_suppressed")
+
+    // Item 2: slot_state_changed checks container_gone before writing disabled_slots.
+    rig.console(String("setblock 0 -60 2 minecraft:crafter[orientation=north_up]"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let cr_cid = rig.clients[a].container
+    check(cr_cid > fur_cid, "expected open crafter container id, got {cr_cid}")
+    // Replace the crafter with a chest and send ContainerSlotStateChanged in the same tick
+    // before stillValid closes the menu.
+    rig.console(String("setblock 0 -60 2 minecraft:chest"))
+    rig.send(a, packet(ServerboundContainerSlotStateChanged { slot_id: 0, container_id: cr_cid, new_state: false }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let chest_nbt = answer(mut rig, String("data get block 0 -60 2"))
+    check(not chest_nbt.contains("disabled_slots"), "replaced block entity must not receive disabled_slots: {chest_nbt}")
+    println("ok 2_slot_state_changed_gone")
+
+    // Item 7: BlockEntity.loadWithComponents validates components compound.
+    _ = rig.server.take_logs()
+    rig.console(String(#"setblock 2 -60 2 minecraft:chest{components:{"minecraft:custom_name":"Kept","minecraft:no_such_component":1,"minecraft:creative_slot_lock":{}}}"#))
+    rig.tick()
+    let chest_comp = answer(mut rig, String("data get block 2 -60 2 components"))
+    let comp_logs1 = rig.server.take_logs()
+    check(chest_comp.contains("minecraft:custom_name"), "valid component must be kept: {chest_comp}")
+    check(not chest_comp.contains("no_such_component"), "unknown component must be dropped: {chest_comp}")
+    check(not chest_comp.contains("creative_slot_lock"), "transient component must be dropped: {chest_comp}")
+    check(has_log(comp_logs1, "from field 'components'"), String("invalid block entity components must log serialization error"))
+    rig.console(String(#"setblock 2 -60 3 minecraft:chest{components:"not_a_compound"}"#))
+    rig.tick()
+    let bad_comp = answer(mut rig, String("data get block 2 -60 3 components"))
+    let comp_logs2 = rig.server.take_logs()
+    check(bad_comp.contains(#"{}"#), "non-compound components must decode to empty compound: {bad_comp}")
+    check(has_log(comp_logs2, "Failed to decode value '\"not_a_compound\"' from field 'components': Not a map"), String("non-compound components must log Not a map error"))
+    println("ok 7_block_entity_components")
+
+    // Item 9: Mob omits DeathLootTableSeed when 0L and clears DeathLootTable on death.
+    rig.console(String(#"summon minecraft:pig 4.5 -60 0.5 {NoAI:1b,DeathLootTable:"minecraft:empty",DeathLootTableSeed:0L,Tags:["pig_zero"]}"#))
+    rig.console(String(#"summon minecraft:pig 6.5 -60 0.5 {NoAI:1b,UUID:[I;1,2,3,4],DeathLootTable:"minecraft:empty",DeathLootTableSeed:42L,Tags:["pig_seed"]}"#))
+    rig.tick()
+    let zero_nbt = answer(mut rig, String("data get entity @e[tag=pig_zero,limit=1]"))
+    check(not zero_nbt.contains("DeathLootTableSeed"), "DeathLootTableSeed:0L must be omitted on save: {zero_nbt}")
+    check(zero_nbt.contains("DeathLootTable"), "DeathLootTable must be saved while alive: {zero_nbt}")
+    let seed_before = answer(mut rig, String("data get entity 00000001-0000-0002-0000-000300000004"))
+    check(seed_before.contains("DeathLootTableSeed: 42L"), "non-zero DeathLootTableSeed must be saved: {seed_before}")
+    check(seed_before.contains("DeathLootTable: \"minecraft:empty\""), "DeathLootTable must be present before death: {seed_before}")
+    // Kill pig_seed and inspect by UUID during its 20-tick death animation (after 1 tick).
+    rig.console(String("kill 00000001-0000-0002-0000-000300000004"))
+    rig.tick()
+    let seed_dying = answer(mut rig, String("data get entity 00000001-0000-0002-0000-000300000004"))
+    check(seed_dying.contains("DeathTime:"), "pig_seed must still exist in death animation: {seed_dying}")
+    check(not seed_dying.contains("DeathLootTable:"), "DeathLootTable must be cleared on death: {seed_dying}")
+    check(seed_dying.contains("DeathLootTableSeed: 42L"), "DeathLootTableSeed must remain 42L: {seed_dying}")
+    println("ok 9_mob_death_loot")
+
+    // Item 12: forget_sign_editors gates clearing with ticks_block_entity(pos).
+    rig.console(String("tp Alice 4.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:oak_sign 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 4, y: -61, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 3 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let has_sign = answer(mut rig, String("execute if block 4 -60 1 minecraft:oak_sign"))
+    check(has_sign.contains("Test passed"), "Alice must place oak_sign: {has_sign}")
+    // Move world border so (4, -60, 1) is outside border -> ticks_block_entity(pos) == false.
+    rig.console(String("worldborder center 1000 1000"))
+    rig.console(String("worldborder set 10"))
+    // Move Alice far out of sign reach and tick; lock must NOT be cleared while outside border.
+    rig.console(String("tp Alice 50.5 -60 50.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.tick()
+    rig.tick()
+    // Bring Alice back within reach and send sign update BEFORE restoring the border so
+    // forget_sign_editors never ran while Alice was far away.
+    rig.console(String("tp Alice 4.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.console(String("worldborder center 0 0"))
+    rig.console(String("worldborder set 10000"))
+    rig.send(a, packet(ServerboundSignUpdate { pos: BlockPos { x: 4, y: -60, z: 1 }, line0: String("Kept!"), line1: String(), line2: String(), line3: String(), slot: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let sign_text = answer(mut rig, String("data get block 4 -60 1 front_text"))
+    check(sign_text.contains("Kept!"), "sign editor lock must survive while sign is outside world border: {sign_text}")
+    // Now reopen the sign by placing a fresh one, move Alice far away while INSIDE border, tick,
+    // and verify forget_sign_editors DOES clear the lock when ticks_block_entity(pos) is true.
+    rig.console(String("setblock 4 -60 1 minecraft:air"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:oak_sign 1"))
+    rig.tick()
+    rig.send(a, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 4, y: -61, z: 1 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 4 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console(String("tp Alice 50.5 -60 50.5 0 0"))
+    rig.accept_pending(a)
+    rig.tick()
+    rig.tick()
+    rig.console(String("tp Alice 4.5 -60 2.5 180 0"))
+    rig.accept_pending(a)
+    rig.send(a, packet(ServerboundSignUpdate { pos: BlockPos { x: 4, y: -60, z: 1 }, line0: String("Denied!"), line1: String(), line2: String(), line3: String(), slot: 1 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let sign_text2 = answer(mut rig, String("data get block 4 -60 1 front_text"))
+    check(not sign_text2.contains("Denied!"), "sign editor lock must clear once ticking while player is out of reach: {sign_text2}")
+    println("ok 12_forget_sign_editors_ticks_be")
+
+    // Item 11: tick_players re-checks !removed, !closing, and dim == d after tick_items.
+    // Summon a command_block_minecart BEFORE Bob joins so the minecart's `entered` < Bob's
+    // `entered`, meaning `tick_items(d, bob.entered)` ticks the minecart right before Bob.
+    // Dimension tick order is [overworld, the_end, the_nether], so if tick_players failed to
+    // re-check `dim == d` after tick_items teleported Bob to the_nether, Bob would tick in BOTH
+    // overworld and the_nether on the same server tick (decrementing effect duration by 2 instead
+    // of 1).
+    rig.console(String("setblock 10 -60 0 minecraft:activator_rail[powered=true]"))
+    rig.console(String("setblock 10 -61 0 minecraft:redstone_block"))
+    rig.console(String(#"summon minecraft:command_block_minecart 10.5 -59.5 0.5 {Tags:["cart1424"],Command:"execute in minecraft:the_nether run tp Bob 0 64 0"}"#))
+    rig.tick()
+    _ = rig.join(String("Bob"))
+    rig.console(String("effect give Bob minecraft:speed 10 0"))
+    // On the next ticks until the cart fires (cooldown 4 ticks), track Bob's effect duration.
+    // Wait until Bob arrives in the_nether and verify duration dropped by exactly 1 per tick.
+    var ticks_run = 0
+    var in_nether = false
+    for _ in 0..8 {
+        rig.tick()
+        ticks_run += 1
+        let dim = answer(mut rig, String("data get entity Bob Dimension"))
+        if dim.contains("minecraft:the_nether") {
+            in_nether = true
+            break
+        }
+    }
+    check(in_nether, String("command_block_minecart must teleport Bob to the_nether during tick_items"))
+    let expected_dur = 200 - ticks_run
+    let eff = answer(mut rig, String("data get entity Bob active_effects[0].duration"))
+    check(eff.contains(" {expected_dur}"), "Bob must tick only once on the teleport tick (expected duration {expected_dur}, ticks={ticks_run}), got: {eff}")
+    println("ok 11_tick_players_recheck")
+
+    stopped(mut rig)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+}
+
+// Item 6: ServerPlayer join reads "Team" tag from player .dat as Entity.load does.
+fn test_player_join_team(v: Vanilla, rsa: RsaKey) {
+    let dir = String("build/test_cal_1424_team")
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let (mut_rig, _) = one_player(v, rsa, dir.copy(), String("Host"))
+    var rig = mut_rig
+    var open_lines = List<Entry>()
+    let folder = WorldFolder.open(dir.copy(), String("world"), mut open_lines)!
+    let files = PlayerFiles.open(folder)
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+
+    // Pre-write two player .dat files: Carol with Team:"red" and Dave with Team:"ghost_team".
+    let carol_id = GameProfile.offline(String("Carol")).id
+    let dave_id = GameProfile.offline(String("Dave")).id
+    var save_lines = List<Entry>()
+
+    var carol_tag = JavaHashMap<String, Tag>()
+    carol_tag.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    carol_tag.insert(String("Dimension"), Tag.Str(String("minecraft:overworld")))
+    carol_tag.insert(String("Pos"), Tag.List([Tag.Double(0.5), Tag.Double(-60.0), Tag.Double(0.5)]))
+    carol_tag.insert(String("Team"), Tag.Str(String("red")))
+    files.save(carol_id, String("Carol"), Tag.Compound(carol_tag), mut save_lines)
+
+    var dave_tag = JavaHashMap<String, Tag>()
+    dave_tag.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    dave_tag.insert(String("Dimension"), Tag.Str(String("minecraft:overworld")))
+    dave_tag.insert(String("Pos"), Tag.List([Tag.Double(2.5), Tag.Double(-60.0), Tag.Double(0.5)]))
+    dave_tag.insert(String("Team"), Tag.Str(String("ghost_team")))
+    files.save(dave_id, String("Dave"), Tag.Compound(dave_tag), mut save_lines)
+
+    rig.console(String("team add red"))
+    rig.tick()
+
+    // Carol joins -> her UUID string is added to team "red".
+    _ = rig.join(String("Carol"))
+    rig.tick()
+    let members = answer(mut rig, String("team list red"))
+    check(members.contains(carol_id.to_string()), "Carol's UUID must be added to team 'red' on join: {members}")
+
+    // Dave joins -> missing "ghost_team" logs vanilla's warning.
+    _ = rig.server.take_logs()
+    _ = rig.join(String("Dave"))
+    rig.tick()
+    let dave_logs = rig.server.take_logs()
+    check(has_log(dave_logs, "Unable to add entity to team \"ghost_team\" (that team probably doesn't exist)"), String("Dave join with missing Team must log vanilla warning"))
+
+    stopped(mut rig)
+    folder.close(mut open_lines)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+    println("ok 6_player_join_team")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let items = ItemCodecs.new(v.registries.copy())
+    test_anvil_pickup_all(items)
+    test_inventory_quick_move_map_post_process(items)
+    test_with_riders_no_save()
+    test_stopwatches_validation()
+    test_serverbound_custom_payload()
+    let rsa = RsaKey.generate(1024)
+    test_loopback_items(v, rsa)
+    test_player_join_team(v, rsa)
+    println("ok")
+}
