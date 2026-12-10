@@ -3,18 +3,25 @@
 /// 2. `RestStore.has_block_entities` & `Columns.ensure_block_entities` one-shot NBT hydration
 /// 3. `CartLoot.table: Shared<String>`, `Minecart.detector_output` unlooted fast path,
 ///    `Entities.hopper_world_back_carts`, and `Entities.cart_output_of`
+/// 4. `RestStore.block_entity_at`, one block entity read out of a held rest by its place
+/// 5. `ItemCodecs.shared_default`, an item's default components found from the shared ones
 module test.issue_32
 
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import server.log.{Entry}
 import server.play.{block_states}
+import storage.chunk.{ChunkRest, PackedRest, RestStore}
 import test.support.hostile.{load_vanilla_data}
+import world.block_entity_updates.{place_of}
 import world.entities.{Entities}
 import world.hopper_reach.{HopperWorld, ReachedBox}
 import world.living.{LivingFacts, Listening}
 import world.minecart.{Minecart}
 import world.mob.{ALLAY, Mob}
+import world.pos.{BlockPos}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -85,5 +92,108 @@ pub fn main() {
     let after = es.cart_output_of(20, f) ?? panic("cart_output_of after update missing")
     check(after.n > 0 and after.loot == none, String("cart_output_of reflects unpacked items and cleared loot_table"))
 
+    block_entity_lookup()
+    item_defaults(v.registries)
+
     println("ok")
+}
+
+// The block entity at `pos` in the chunk at `k`'s rest as reading all of them and keeping the
+// last whose `x`, `y` and `z` are `pos`'s finds it, as a level looked a held one up before #32.
+fn read_all_at(store: RestStore, k: i64, pos: BlockPos) -> Tag? {
+    var found: Tag? = none
+    for t in store.block_entities(k) {
+        if place_of(t) == some(pos) {
+            found = some(t.copy())
+        }
+    }
+    return found
+}
+
+// 4. `RestStore.block_entity_at` finds the same block entity as reading all of a rest's: the last
+//    at a place where two are, only by the ints `x`, `y` and `z` at its top, whatever else it
+//    holds, and none where none is or the chunk has none, whether the rest came with where its
+//    block entities start or not.
+fn block_entity_lookup() {
+    var rest = ChunkRest.empty(24)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:chest\",x:1,y:2,z:3,Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}],CustomName:\"x\"\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:spawner\",x:-20,y:-64,z:-1,SpawnData:\{entity:\{id:\"minecraft:zombie\",x:1,y:2,z:3\}\},Delay:20s,b:[B;1b,2b],i:[I;7,8],l:[L;9L],f:1.5f,d:2.5d,n:[[1,2],[]],e:[]\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:hopper\",z:3,TransferCooldown:0,y:2,x:1\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:barrel\",x:7s,y:8,z:9\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:sign\",xx:5,y:5,z:6,x:4,zz:\"z\"\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:furnace\",x:10,y:11\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:beehive\",x:2147483647,y:-2147483648,z:65536,bees:[]\}")!)
+    rest.block_entities.push(Tag.Int(5))
+    let places = [BlockPos { x: 1, y: 2, z: 3 }, BlockPos { x: -20, y: -64, z: -1 }, BlockPos { x: 7, y: 8, z: 9 }, BlockPos { x: 4, y: 5, z: 6 }, BlockPos { x: 5, y: 5, z: 6 }, BlockPos { x: 10, y: 11, z: 0 }, BlockPos { x: 2147483647, y: -2147483648, z: 65536 }, BlockPos { x: 3, y: 2, z: 1 }, BlockPos { x: 0, y: 0, z: 0 }]
+    var store = RestStore()
+    store.put(3, PackedRest.of(rest))
+    store.put(4, PackedRest.of(ChunkRest.empty(24)).with_block_entities(rest.block_entities))
+    store.put(5, PackedRest.of(ChunkRest.empty(24)))
+    store.put(6, PackedRest.of(ChunkRest.empty(24)).with_block_entities(List<Tag>()))
+    for k in [3i64, 4i64, 5i64, 6i64, 7i64] {
+        for p in places {
+            let want = read_all_at(store, k, p)
+            if store.block_entity_at(k, p.x, p.y, p.z) != want {
+                panic("issue_32: block_entity_at in chunk {k} at {p.x},{p.y},{p.z} isn't what reading all of them finds")
+            }
+        }
+    }
+    let Tag.Compound(last) = store.block_entity_at(3, 1, 2, 3) ?? Tag.End else panic("issue_32: block_entity_at found nothing at 1,2,3")
+    check(last["id"] == Tag.Str(String("minecraft:hopper")), String("block_entity_at isn't the last of two at a place"))
+    check(store.block_entity_at(3, -20, -64, -1) != none and store.block_entity_at(4, 4, 5, 6) != none, String("block_entity_at missed one"))
+    check(store.block_entity_at(3, 7, 8, 9) == none and store.block_entity_at(4, 10, 11, 0) == none, String("block_entity_at found one with no int place"))
+}
+
+// 5. Once `bind_defaults` has read the default components every item shares and what each item's
+//    patch names, each item's default component is the one its defaults' JSON reads as, for every
+//    item and every component any item has by default, and one none has; and a stack's component,
+//    its own or its item's, is as it is without them read.
+fn item_defaults(registries: Shared<Registries>) {
+    var items = ItemCodecs.new(registries.copy())
+    items.bind_defaults()
+    let plain = ItemCodecs.new(registries.copy())
+    let b = registries.value.find_builtin(String("item")) ?? panic("issue_32: no item registry")
+    var ids = List<String>()
+    for e in registries.value.builtin[b].entries {
+        ids.push(e.to_string())
+    }
+    check(ids.len() > 1000, String("too few items"))
+    var all = List<JavaHashMap<String, Tag>>()
+    var names = List<String>()
+    names.push(String("minecraft:custom_name"))
+    for id in ids {
+        let d = items.default_components(id.copy())
+        for (n, _) in d {
+            if not names.contains(n) {
+                names.push(n.copy())
+            }
+        }
+        all.push(d)
+    }
+    check(names.contains(String("minecraft:enchantments")) and names.contains(String("minecraft:max_damage")), String("too few default components"))
+    for i in 0..ids.len() {
+        for n in names {
+            let want: Tag? = if all[i].contains(n.copy()) { some(all[i][n].copy()) } else { none }
+            if items.default_component(ids[i].copy(), n.copy()) != want {
+                panic("issue_32: {ids[i]}'s default {n} isn't as its defaults read it")
+            }
+        }
+    }
+    let stacks = [
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":3\},\"minecraft:damage\":4\}\}")!,
+        parse_compound("\{id:\"minecraft:elytra\",count:1,components:\{\"!minecraft:max_damage\":\{\}\}\}")!,
+        parse_compound("\{id:\"minecraft:carved_pumpkin\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:player_head\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:stone\",count:64\}")!,
+        parse_compound("\{id:\"minecraft:potion\",count:1\}")!,
+    ]
+    let asked = ["minecraft:enchantments", "minecraft:max_damage", "minecraft:damage", "minecraft:max_stack_size", "minecraft:equippable", "minecraft:custom_name", "minecraft:item_model", "minecraft:item_name", "minecraft:rarity", "minecraft:potion_contents"]
+    for s in stacks {
+        for n in asked {
+            if items.component(s.copy(), String(n)) != plain.component(s.copy(), String(n)) {
+                panic("issue_32: a stack's {n} isn't as it is without the shared defaults read")
+            }
+        }
+    }
 }
