@@ -9393,6 +9393,9 @@ impl Network {
         self.send_level_events(d)
         // `entityManager.tick` (CAL-148).
         self.tick_entity_chunks(d)
+        // `ChunkMap.sendEntityChanges` (26.4 `ServerLevel.java:459`, CAL-1525): runs after
+        // `entityTickList`, `tickBlockEntities`, and `entityManager.tick`.
+        self.send_entity_changes(d)
         // Refresh cat/minecart snapshots for `tick_connections` (CAL-1463).
         self.refresh_entity_place(d)
         // Then its debug views, `debugSynchronizers` (CAL-505).
@@ -10759,25 +10762,25 @@ impl Network {
         var moved = List<i32>()
         for (id, player) in order {
             if player {
-                if self.track_player(d, id) {
+                if self.track_player(d, id, false) {
                     moved.push(id)
                 }
             } else {
-                var idle = false
+                var same_section = false
                 if d < self.entities.len() {
                     if let es_ref = self.entities[d] {
                         if let tr_ref = es_ref.trackers.find(id) {
-                            if let (sx, sy, sz, dirty) = es_ref.list.track_state(id) {
+                            if let (sx, sy, sz, _) = es_ref.list.track_state(id) {
                                 let (ox, oy, oz) = tr_ref.section
-                                if sx == ox and sy == oy and sz == oz and not dirty and not self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-                                    idle = true
+                                if sx == ox and sy == oy and sz == oz {
+                                    same_section = true
                                 }
                             }
                         }
                     }
                 }
-                if not idle {
-                    self.track_item(d, id)
+                if not same_section {
+                    self.track_item(d, id, false)
                 }
             }
         }
@@ -10817,6 +10820,45 @@ impl Network {
         self.put_entities(d, es_moved)
     }
 
+    // `ChunkMap.sendEntityChanges` (26.4 `ServerLevel.java:459`, `ChunkMap.java:1219-1226`, CAL-1525):
+    // broadcasts tracked entity position, velocity, metadata, and attributes at the end of the level tick.
+    fn send_entity_changes(mut self, d: usize) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        let es = self.take_entities(d)
+        var order = List<(i32, bool)>()
+        for (id, player) in es.tracked {
+            if not player and es.list.hidden(id) {
+                continue
+            }
+            order.push((id, player))
+        }
+        self.put_entities(d, es)
+        for (id, player) in order {
+            if player {
+                _ = self.track_player(d, id, true)
+            } else {
+                var idle = false
+                if d < self.entities.len() {
+                    if let es_ref = self.entities[d] {
+                        if let tr_ref = es_ref.trackers.find(id) {
+                            if let (_, _, _, dirty) = es_ref.list.track_state(id) {
+                                let (ox, _, oz) = tr_ref.section
+                                if not tr_ref.section_changed and not dirty and not self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz }) {
+                                    idle = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if not idle {
+                    self.track_item(d, id, true)
+                }
+            }
+        }
+    }
+
     // `updatePlayers` of the player `id`'s tracker in the level `d` for the players who moved to
     // another section, `movedPlayers`, by their entity IDs (CAL-174).
     fn player_sees_moved(mut self, d: usize, id: i32, moved: List<i32>) {
@@ -10844,7 +10886,7 @@ impl Network {
     // section than it last saw them in, it looks again at which of the level's players see them;
     // then it runs where they moved so, are to be synced, `needsSync`, or their chunk ticks
     // entities. Whether they moved so.
-    fn track_player(mut self, d: usize, id: i32) -> bool {
+    fn track_player(mut self, d: usize, id: i32, send_only: bool) -> bool {
         let slot = self.slot_of_entity(id) else return false
         var con = self.connections[slot].take() else return false
         var moved = false
@@ -10854,20 +10896,26 @@ impl Network {
             self.put_entities(d, es)
             if let t = kept {
                 var tr = t
-                let now = (section(con.player.x), section(con.player.y), section(con.player.z))
-                let (sx, sy, sz) = now
-                let (ox, oy, oz) = tr.section
-                moved = sx != ox or sy != oy or sz != oz
-                if moved {
-                    tr.section = now
-                    for other in self.level_slots(d) {
-                        var viewer = self.connections[other].take() else continue
-                        self.player_seen(mut tr, con, mut viewer)
-                        self.connections[other] = some(viewer)
+                if not send_only {
+                    let now = (section(con.player.x), section(con.player.y), section(con.player.z))
+                    let (sx, sy, sz) = now
+                    let (ox, oy, oz) = tr.section
+                    moved = sx != ox or sy != oy or sz != oz
+                    if moved {
+                        tr.section = now
+                        tr.section_changed = true
+                        for other in self.level_slots(d) {
+                            var viewer = self.connections[other].take() else continue
+                            self.player_seen(mut tr, con, mut viewer)
+                            self.connections[other] = some(viewer)
+                        }
                     }
-                }
-                if moved or con.player.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-                    self.player_changes(mut tr, mut con)
+                } else {
+                    let (lx, _, lz) = tr.section
+                    if tr.section_changed or con.player.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                        self.player_changes(mut tr, mut con)
+                        tr.section_changed = false
+                    }
                 }
                 var back = self.take_entities(d)
                 back.trackers.insert(id, tr)
@@ -11342,7 +11390,7 @@ impl Network {
     // looks again at which of the level's players see it; then it runs, `sendChanges`, where it
     // moved so, needs syncing or its chunk ticks entities, and what it says goes to those who
     // see it.
-    fn track_item(mut self, d: usize, id: i32) {
+    fn track_item(mut self, d: usize, id: i32, send_only: bool) {
         let kind: u8 = if d < self.entities.len() {
             match self.entities[d] {
                 some(es_ref) => es_ref.list.entity_kind(id),
@@ -11352,24 +11400,24 @@ impl Network {
             0u8
         }
         match kind {
-            2u8 => { self.track_orb(d, id); return },
-            3u8 | 4u8 => { self.track_stand(d, id); return },
-            5u8 => { self.track_arrow(d, id); return },
-            6u8 => { self.track_thrown(d, id); return },
-            7u8 => { self.track_cloud(d, id); return },
-            8u8 => { self.track_crystal(d, id); return },
-            9u8 => { self.track_eye(d, id); return },
-            10u8 => { self.track_fireball(d, id); return },
-            11u8 => { self.track_tnt(d, id); return },
-            12u8 => { self.track_falling(d, id); return },
-            13u8 => { self.track_boat(d, id); return },
-            14u8 => { self.track_cart(d, id); return },
-            15u8 => { self.track_knot(d, id); return },
-            16u8 => { self.track_hanging(d, id); return },
-            17u8 => { self.track_fangs(d, id); return },
-            18u8 => { self.track_bolt(d, id); return },
-            19u8 => { self.track_omen(d, id); return },
-            20u8 => { self.track_prop(d, id); return },
+            2u8 => { self.track_orb(d, id, send_only); return },
+            3u8 | 4u8 => { self.track_stand(d, id, send_only); return },
+            5u8 => { self.track_arrow(d, id, send_only); return },
+            6u8 => { self.track_thrown(d, id, send_only); return },
+            7u8 => { self.track_cloud(d, id, send_only); return },
+            8u8 => { self.track_crystal(d, id, send_only); return },
+            9u8 => { self.track_eye(d, id, send_only); return },
+            10u8 => { self.track_fireball(d, id, send_only); return },
+            11u8 => { self.track_tnt(d, id, send_only); return },
+            12u8 => { self.track_falling(d, id, send_only); return },
+            13u8 => { self.track_boat(d, id, send_only); return },
+            14u8 => { self.track_cart(d, id, send_only); return },
+            15u8 => { self.track_knot(d, id, send_only); return },
+            16u8 => { self.track_hanging(d, id, send_only); return },
+            17u8 => { self.track_fangs(d, id, send_only); return },
+            18u8 => { self.track_bolt(d, id, send_only); return },
+            19u8 => { self.track_omen(d, id, send_only); return },
+            20u8 => { self.track_prop(d, id, send_only); return },
             1u8 => {},
             _ => return,
         }
@@ -11389,38 +11437,43 @@ impl Network {
             self.give_item_back(d, e, none)
             return
         }
-        let now = section_of(e.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.item_seen(mut tr, e, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(e.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.item_seen(mut tr, e, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let changed: Tag? = if e.stack_changed { some(e.stack.copy()) } else { none }
-            e.stack_changed = false
-            let flags: i8? = if e.flags_changed { some(e.flags) } else { none }
-            let frozen: i32? = if e.frozen_changed { some(e.body.frozen()) } else { none }
-            e.frozen_changed = false
-            e.flags_changed = false
-            let named = (e.named.dirty_entries(), e.named.non_default_entries())
-            tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
-            for s in out {
-                let packet = self.sent_packet(id, s)
-                self.send_to_seen(tr.seen_by, packet)
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let changed: Tag? = if e.stack_changed { some(e.stack.copy()) } else { none }
+                e.stack_changed = false
+                let flags: i8? = if e.flags_changed { some(e.flags) } else { none }
+                let frozen: i32? = if e.frozen_changed { some(e.body.frozen()) } else { none }
+                e.frozen_changed = false
+                e.flags_changed = false
+                let named = (e.named.dirty_entries(), e.named.non_default_entries())
+                tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
+                tr.section_changed = false
+                for s in out {
+                    let packet = self.sent_packet(id, s)
+                    self.send_to_seen(tr.seen_by, packet)
+                }
             }
         }
         self.give_item_back(d, e, some(tr))
     }
 
     // An orb's tracker, as an item's runs: an orb's value never changes, so it sends none.
-    fn track_orb(mut self, d: usize, id: i32) {
+    fn track_orb(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_orb(id)
         let kept = es.trackers.remove(id)
@@ -11439,31 +11492,36 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(o.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.orb_seen(mut tr, o, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(o.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.orb_seen(mut tr, o, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or o.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let changed: Tag? = if o.value_changed { some(Tag.Int(o.value)) } else { none }
-            o.value_changed = false
-            let flags: i8? = if o.flags_changed { some(o.flags) } else { none }
-            let frozen: i32? = if o.frozen_changed { some(o.body.frozen()) } else { none }
-            o.frozen_changed = false
-            o.flags_changed = false
-            let named = (o.named.dirty_entries(), o.named.non_default_entries())
-            tr.send_changes(mut o.body, flags, named, frozen, changed, mut out)
-            for s in out {
-                let packet = self.sent_packet(id, s)
-                self.send_to_seen(tr.seen_by, packet)
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or o.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let changed: Tag? = if o.value_changed { some(Tag.Int(o.value)) } else { none }
+                o.value_changed = false
+                let flags: i8? = if o.flags_changed { some(o.flags) } else { none }
+                let frozen: i32? = if o.frozen_changed { some(o.body.frozen()) } else { none }
+                o.frozen_changed = false
+                o.flags_changed = false
+                let named = (o.named.dirty_entries(), o.named.non_default_entries())
+                tr.send_changes(mut o.body, flags, named, frozen, changed, mut out)
+                tr.section_changed = false
+                for s in out {
+                    let packet = self.sent_packet(id, s)
+                    self.send_to_seen(tr.seen_by, packet)
+                }
             }
         }
         var es2 = self.take_entities(d)
@@ -11475,7 +11533,7 @@ impl Network {
     // An arrow's tracker, as an item's runs (CAL-159): its values that changed sent where
     // `sendDirtyEntityData` sends them, its values that aren't their defaults then what a player
     // coming to see it is sent.
-    fn track_arrow(mut self, d: usize, id: i32) {
+    fn track_arrow(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_arrow(id)
         let kept = es.trackers.remove(id)
@@ -11490,35 +11548,40 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(a.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                let owner = self.arrow_owner(d, a.owner, con)
-                self.arrow_seen(mut tr, a, owner, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(a.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    let owner = self.arrow_owner(d, a.owner, con)
+                    self.arrow_seen(mut tr, a, owner, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or a.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = a.data.is_dirty()
-            tr.send_arrow_changes(mut a.body, dirty, mut out)
-            for s in out {
-                match s {
-                    Sent.Dirty => {
-                        if let packed = a.data.pack_dirty() {
-                            tr.values = a.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, s)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or a.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = a.data.is_dirty()
+                tr.send_arrow_changes(mut a.body, dirty, mut out)
+                tr.section_changed = false
+                for s in out {
+                    match s {
+                        Sent.Dirty => {
+                            if let packed = a.data.pack_dirty() {
+                                tr.values = a.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, s)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11531,7 +11594,7 @@ impl Network {
     // A thrown potion's tracker, as an arrow's runs (D527): its values that changed, its stack
     // among them once it's set, `thrown_dirty`, then what a player coming to see it is sent, its
     // values that aren't their defaults with its stack, `thrown_values`.
-    fn track_thrown(mut self, d: usize, id: i32) {
+    fn track_thrown(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_thrown(id)
         let kept = es.trackers.remove(id)
@@ -11546,39 +11609,44 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                let owner = self.arrow_owner(d, p.owner, con)
-                self.thrown_seen(mut tr, p, owner, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    let owner = self.arrow_owner(d, p.owner, con)
+                    self.thrown_seen(mut tr, p, owner, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty() or p.item_dirty
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for s in out {
-                match s {
-                    Sent.Dirty => {
-                        if p.data.is_dirty() or p.item_dirty {
-                            let base = p.data.pack_dirty()
-                            let set = p.item_dirty
-                            let packed = rocket_values(self.thrown_dirty(base, p.item, set), if set { p.attached } else { none }, set and p.at_angle)
-                            p.item_dirty = false
-                            tr.values = if p.spit or p.bobber { p.data.pack_non_default() } else { some(rocket_values(self.thrown_values(p.data.pack_non_default(), p.item), p.attached, p.at_angle)) }
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, s)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty() or p.item_dirty
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for s in out {
+                    match s {
+                        Sent.Dirty => {
+                            if p.data.is_dirty() or p.item_dirty {
+                                let base = p.data.pack_dirty()
+                                let set = p.item_dirty
+                                let packed = rocket_values(self.thrown_dirty(base, p.item, set), if set { p.attached } else { none }, set and p.at_angle)
+                                p.item_dirty = false
+                                tr.values = if p.spit or p.bobber { p.data.pack_non_default() } else { some(rocket_values(self.thrown_values(p.data.pack_non_default(), p.item), p.attached, p.at_angle)) }
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, s)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11590,7 +11658,7 @@ impl Network {
 
     // An eye of ender's tracker, as a thrown potion's runs (D598), but every 4 ticks: its stack
     // among its values, sent where it's to be.
-    fn track_eye(mut self, d: usize, id: i32) {
+    fn track_eye(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_eye(id)
         let kept = es.trackers.remove(id)
@@ -11605,37 +11673,42 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(e.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.eye_seen(mut tr, e, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(e.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.eye_seen(mut tr, e, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = e.data.is_dirty() or e.item_dirty
-            tr.send_thrown_changes(mut e.body, dirty, mut out)
-            for s in out {
-                match s {
-                    Sent.Dirty => {
-                        if e.data.is_dirty() or e.item_dirty {
-                            let base = e.data.pack_dirty()
-                            let packed = self.thrown_dirty(base, e.item, e.item_dirty)
-                            e.item_dirty = false
-                            tr.values = some(self.thrown_values(e.data.pack_non_default(), e.item))
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, s)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or e.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = e.data.is_dirty() or e.item_dirty
+                tr.send_thrown_changes(mut e.body, dirty, mut out)
+                tr.section_changed = false
+                for s in out {
+                    match s {
+                        Sent.Dirty => {
+                            if e.data.is_dirty() or e.item_dirty {
+                                let base = e.data.pack_dirty()
+                                let packed = self.thrown_dirty(base, e.item, e.item_dirty)
+                                e.item_dirty = false
+                                tr.values = some(self.thrown_values(e.data.pack_non_default(), e.item))
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, s)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11648,7 +11721,7 @@ impl Network {
     // A dragon fireball's tracker, as a thrown potion's runs, every 10 ticks, but with no stack
     // among its values (D618): its motion, as it changes, sent with its acceleration in a bundle,
     // `ClientboundProjectilePowerPacket`, as `sendChanges` sends an accelerating projectile's.
-    fn track_fireball(mut self, d: usize, id: i32) {
+    fn track_fireball(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_fireball(id)
         let kept = es.trackers.remove(id)
@@ -11663,54 +11736,59 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(b.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                let owner = self.arrow_owner(d, b.owner, con)
-                self.fireball_seen(mut tr, b, owner, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(b.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    let owner = self.arrow_owner(d, b.owner, con)
+                    self.fireball_seen(mut tr, b, owner, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = b.data.is_dirty() or b.item_dirty
-            tr.send_thrown_changes(mut b.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        // Its values, and its stack where it's to be sent (CAL-165).
-                        let base = b.data.pack_dirty()
-                        let packed = match b.item {
-                            some(stack) => if b.item_dirty { some(self.thrown_values(base, stack.copy())) } else { base },
-                            none => base,
-                        }
-                        b.item_dirty = false
-                        if let p = packed {
-                            tr.values = match b.item { some(stack) => some(self.thrown_values(b.data.pack_non_default(), stack.copy())), none => b.data.pack_non_default() }
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: p }))
-                        }
-                    },
-                    Sent.Motion(x, y, z) => {
-                        if b.kind == SHULKER_BULLET {
-                            // A shulker's bullet doesn't hurt as it goes, so its motion goes alone
-                            // (CAL-200).
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
-                        } else {
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundProjectilePower { entity_id: id, power: b.acceleration }))
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = b.data.is_dirty() or b.item_dirty
+                tr.send_thrown_changes(mut b.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            // Its values, and its stack where it's to be sent (CAL-165).
+                            let base = b.data.pack_dirty()
+                            let packed = match b.item {
+                                some(stack) => if b.item_dirty { some(self.thrown_values(base, stack.copy())) } else { base },
+                                none => base,
+                            }
+                            b.item_dirty = false
+                            if let p = packed {
+                                tr.values = match b.item { some(stack) => some(self.thrown_values(b.data.pack_non_default(), stack.copy())), none => b.data.pack_non_default() }
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: p }))
+                            }
+                        },
+                        Sent.Motion(x, y, z) => {
+                            if b.kind == SHULKER_BULLET {
+                                // A shulker's bullet doesn't hurt as it goes, so its motion goes alone
+                                // (CAL-200).
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
+                            } else {
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundProjectilePower { entity_id: id, power: b.acceleration }))
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11722,7 +11800,7 @@ impl Network {
 
     // A falling block's tracker, as primed TNT's runs (CAL-243): every 20 ticks, and where it
     // needs syncing or its values changed.
-    fn track_falling(mut self, d: usize, id: i32) {
+    fn track_falling(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_falling(id)
         let kept = es.trackers.remove(id)
@@ -11737,34 +11815,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.falling_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.falling_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11776,7 +11859,7 @@ impl Network {
 
     // A boat's tracker, as a falling block's runs (CAL-315): every 3 ticks, and where it needs
     // syncing or its values changed.
-    fn track_boat(mut self, d: usize, id: i32) {
+    fn track_boat(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_boat(id)
         let kept = es.trackers.remove(id)
@@ -11791,34 +11874,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(b.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.boat_seen(mut tr, b, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(b.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.boat_seen(mut tr, b, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = b.data.is_dirty()
-            tr.send_thrown_changes(mut b.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = b.data.pack_dirty() {
-                            tr.values = b.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = b.data.is_dirty()
+                tr.send_thrown_changes(mut b.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = b.data.pack_dirty() {
+                                tr.values = b.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11830,7 +11918,7 @@ impl Network {
 
     // A minecart's tracker, as a falling block's runs (CAL-315): every 3 ticks, and where it needs
     // syncing or its values changed.
-    fn track_cart(mut self, d: usize, id: i32) {
+    fn track_cart(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_cart(id)
         let kept = es.trackers.remove(id)
@@ -11845,42 +11933,47 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(b.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.cart_seen(mut tr, b, mut con)
-                self.connections[slot] = some(con)
-            }
-        }
-        if moved or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = b.data.is_dirty()
-            if b.experimental {
-                // Its steps along its track, `NewMinecartBehavior.lerpSteps`, cleared once sent
-                // (CAL-315).
-                if tr.send_new_cart_changes(mut b.body, dirty, b.lerp_steps.copy(), mut out) {
-                    b.lerp_steps.clear()
+        if not send_only {
+            let now = section_of(b.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.cart_seen(mut tr, b, mut con)
+                    self.connections[slot] = some(con)
                 }
-            } else {
-                tr.send_thrown_changes(mut b.body, dirty, mut out)
             }
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = b.data.pack_dirty() {
-                            tr.values = b.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or b.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = b.data.is_dirty()
+                if b.experimental {
+                    // Its steps along its track, `NewMinecartBehavior.lerpSteps`, cleared once sent
+                    // (CAL-315).
+                    if tr.send_new_cart_changes(mut b.body, dirty, b.lerp_steps.copy(), mut out) {
+                        b.lerp_steps.clear()
+                    }
+                } else {
+                    tr.send_thrown_changes(mut b.body, dirty, mut out)
+                }
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = b.data.pack_dirty() {
+                                tr.values = b.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11892,7 +11985,7 @@ impl Network {
 
     // Primed TNT's tracker, as a thrown potion's runs (CAL-182): every 10 ticks, and where it
     // needs syncing or its values changed, as its fuse does each tick.
-    fn track_tnt(mut self, d: usize, id: i32) {
+    fn track_tnt(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_tnt(id)
         let kept = es.trackers.remove(id)
@@ -11907,34 +12000,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.tnt_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.tnt_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -11946,7 +12044,7 @@ impl Network {
 
     // An end crystal's tracker, as a cloud's runs (D589): where it needs syncing or its values
     // changed, with its motion sent only where it's to be synced, `dontTrackDeltas`.
-    fn track_crystal(mut self, d: usize, id: i32) {
+    fn track_crystal(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_crystal(id)
         let kept = es.trackers.remove(id)
@@ -11961,34 +12059,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(c.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.crystal_seen(mut tr, c, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(c.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.crystal_seen(mut tr, c, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = c.data.is_dirty()
-            tr.send_thrown_changes(mut c.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = c.data.pack_dirty() {
-                            tr.values = c.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = c.data.is_dirty()
+                tr.send_thrown_changes(mut c.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = c.data.pack_dirty() {
+                                tr.values = c.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -12002,7 +12105,7 @@ impl Network {
     // or its values changed, `UpdateInterval.NEVER`: its values that changed sent where
     // `sendDirtyEntityData` sends them, its values that aren't their defaults then what a player
     // coming to see it is sent.
-    fn track_cloud(mut self, d: usize, id: i32) {
+    fn track_cloud(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_cloud(id)
         let kept = es.trackers.remove(id)
@@ -12017,34 +12120,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(c.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.cloud_seen(mut tr, c, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(c.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.cloud_seen(mut tr, c, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = c.data.is_dirty()
-            tr.send_thrown_changes(mut c.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = c.data.pack_dirty() {
-                            tr.values = c.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = c.data.is_dirty()
+                tr.send_thrown_changes(mut c.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = c.data.pack_dirty() {
+                                tr.values = c.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -12055,7 +12163,7 @@ impl Network {
     }
 
     // An armor stand's or a mob's tracker, as an item's runs (CAL-155, CAL-156), `track_living`.
-    fn track_stand(mut self, d: usize, id: i32) {
+    fn track_stand(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let kept = es.trackers.remove(id)
         if let tr_in = kept {
@@ -12065,11 +12173,17 @@ impl Network {
                 let sz = i32.saturate(st.z.floor()) >> 4
                 let (ox, oy, oz) = tr_in.section
                 let moved = sx != ox or sy != oy or sz != oz
-                if not st.needs_mut and not moved {
+                if not send_only and not moved {
+                    es.trackers.insert(id, tr_in)
+                    self.put_entities(d, es)
+                    return
+                }
+                if send_only and not st.needs_mut {
                     var tr = tr_in
-                    if self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
+                    if tr.section_changed or self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz }) {
                         var out = List<Sent>()
                         tr.send_living_state(st.x, st.y, st.z, st.vx, st.vy, st.vz, st.y_rot, st.x_rot, st.y_head_rot, st.on_ground, st.precise, st.fall_flying, st.vehicle, st.passengers, mut out)
+                        tr.section_changed = false
                         let has_viewers = not tr.seen_by.is_empty()
                         var send_attrs: List<Snapshot>? = none
                         var need_send = false
@@ -12126,7 +12240,7 @@ impl Network {
                     return
                 }
                 var tr = tr_in
-                self.track_living(d, id, mut tr, mut mb.living)
+                self.track_living(d, id, mut tr, mut mb.living, send_only)
                 var after = self.take_entities(d)
                 after.trackers.insert(id, tr)
                 after.list.give_back_mob(mb)
@@ -12140,7 +12254,7 @@ impl Network {
                 return
             }
             var tr = tr_in
-            self.track_living(d, id, mut tr, mut a.living)
+            self.track_living(d, id, mut tr, mut a.living, send_only)
             var after = self.take_entities(d)
             after.trackers.insert(id, tr)
             after.list.give_back_stand(a)
@@ -12163,7 +12277,7 @@ impl Network {
     // changed, `updateDataBeforeSync` (CAL-163); its values that changed and its attributes sent
     // where `sendDirtyEntityData` sends them, its values that aren't their defaults then what a
     // player coming to see it is sent, and its head's turn.
-    fn track_living(mut self, d: usize, id: i32, tr: mut Tracker, l: mut Living) {
+    fn track_living(mut self, d: usize, id: i32, tr: mut Tracker, l: mut Living, send_only: bool) {
         // `updateDataBeforeSync`, which vanilla runs in `sendChanges` and as it pairs, run each
         // pass, as a player's move pairs it with no update of its own; what either sends is the
         // same (CAL-1132).
@@ -12173,45 +12287,49 @@ impl Network {
                 self.living_facts = some(lf)
             }
         }
-        let now = section_of(l.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        let syncs = moved or l.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz })
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.living_seen(mut tr, l, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(l.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.living_seen(mut tr, l, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if syncs {
-            var out = List<Sent>()
-            let dirty = l.data.is_dirty()
-            let head = l.y_head_rot
-            tr.send_living_changes(mut l.body, dirty, head, mut out)
-            let has_viewers = not tr.seen_by.is_empty()
-            for s in out {
-                match s {
-                    Sent.Dirty => {
-                        if let packed = l.data.pack_dirty() {
-                            tr.values = l.data.pack_non_default()
-                            if has_viewers {
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or l.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = l.data.is_dirty()
+                let head = l.y_head_rot
+                tr.send_living_changes(mut l.body, dirty, head, mut out)
+                tr.section_changed = false
+                let has_viewers = not tr.seen_by.is_empty()
+                for s in out {
+                    match s {
+                        Sent.Dirty => {
+                            if let packed = l.data.pack_dirty() {
+                                tr.values = l.data.pack_non_default()
+                                if has_viewers {
+                                    self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                }
                             }
-                        }
-                        let changed = l.attributes.take_synced()
-                        if has_viewers and not changed.is_empty() {
-                            self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
-                        }
-                    },
-                    _ => {
-                        if has_viewers {
-                            let packet = self.sent_packet(id, s)
-                            self.send_to_seen(tr.seen_by, packet)
-                        }
-                    },
+                            let changed = l.attributes.take_synced()
+                            if has_viewers and not changed.is_empty() {
+                                self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
+                            }
+                        },
+                        _ => {
+                            if has_viewers {
+                                let packet = self.sent_packet(id, s)
+                                self.send_to_seen(tr.seen_by, packet)
+                            }
+                        },
+                    }
                 }
             }
         }
@@ -42258,10 +42376,16 @@ impl Network {
             let (wx, wy, wz) = b.way
             let (kx, ky, kz) = (wx * power, wy * power, wz * power)
             let eid = con.player.entity_id
-            // `ServerExplosion.hurtEntities` (26.4, CAL-1523): `ServerPlayer.canSimulateMovement()`
-            // is false, so send `ClientboundAddEntityMotion` without mutating server-side velocity
-            // or setting `needs_sync`.
+            // `ServerExplosion.hurtEntities` (26.4): `Player.getMoveSimulationType()` is
+            // `AUTHORITATIVE_SIDE_AND_SERVER`, so `ServerPlayer.canSimulateMovement()` is `true`
+            // on the server and both `ClientboundAddEntityMotion` and `pushFromExplosion` run.
             self.send(mut con, ClientboundAddEntityMotion { entity_id: eid, impulse: lp_vec3_bytes(kx, ky, kz) }, State.Play)
+            if not kx.is_nan() and not kx.is_infinite() and not ky.is_nan() and not ky.is_infinite() and not kz.is_nan() and not kz.is_infinite() {
+                con.player.vx = con.player.vx + kx
+                con.player.vy = con.player.vy + ky
+                con.player.vz = con.player.vz + kz
+                con.player.needs_sync = true
+            }
         }
         let d = con.player.dim
         con.player.blast_at = some((con.player.x, con.player.y, con.player.z))
@@ -52173,7 +52297,7 @@ impl Network {
 
     // A lightning bolt's tracker (CAL-326), as evoker fangs' runs, its interval so long it sends
     // nothing after it's paired but what needs syncing.
-    fn track_bolt(mut self, d: usize, id: i32) {
+    fn track_bolt(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_bolt(id)
         let kept = es.trackers.remove(id)
@@ -52188,34 +52312,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.bolt_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.bolt_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -52271,7 +52400,7 @@ impl Network {
     }
 
     // An ominous item spawner's tracker (CAL-459), as a lightning bolt's runs, every 3 ticks.
-    fn track_omen(mut self, d: usize, id: i32) {
+    fn track_omen(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_omen(id)
         let kept = es.trackers.remove(id)
@@ -52286,34 +52415,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.omen_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.omen_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -52378,7 +52512,7 @@ impl Network {
     }
 
     // An interaction's or a display's tracker (CAL-484), as an ominous item spawner's runs.
-    fn track_prop(mut self, d: usize, id: i32) {
+    fn track_prop(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_prop(id)
         let kept = es.trackers.remove(id)
@@ -52393,34 +52527,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.prop_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.prop_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -53103,7 +53242,7 @@ impl Network {
 
     // Evoker fangs' tracker (CAL-200), as a leash knot's runs, every 2 ticks, their motion sent
     // only where they need syncing, `dontTrackDeltas`.
-    fn track_fangs(mut self, d: usize, id: i32) {
+    fn track_fangs(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_fangs(id)
         let kept = es.trackers.remove(id)
@@ -53118,34 +53257,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(p.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.fangs_seen(mut tr, p, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(p.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.fangs_seen(mut tr, p, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = p.data.is_dirty()
-            tr.send_thrown_changes(mut p.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = p.data.pack_dirty() {
-                            tr.values = p.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = p.data.is_dirty()
+                tr.send_thrown_changes(mut p.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = p.data.pack_dirty() {
+                                tr.values = p.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -53297,7 +53441,7 @@ impl Network {
     // A hanging entity's tracker, as a leash knot's runs (CAL-354): every 10 runs its frame's
     // map ticked by each player in its level, `framed_map`; its values sent as they change, its
     // place where it needs syncing.
-    fn track_hanging(mut self, d: usize, id: i32) {
+    fn track_hanging(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_hanging(id)
         let kept = es.trackers.remove(id)
@@ -53320,59 +53464,64 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(h.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.hanging_seen(mut tr, h, mut con)
-                self.connections[slot] = some(con)
-            }
-        }
-        if moved or h.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            // What rides it first; then, a frame's, every 10th run, its map ticked and its values
-            // that changed sent, `sendDirtyEntityData`, so they don't make the run go on as
-            // changed (CAL-1128).
-            var riders = List<Sent>()
-            tr.send_passengers(h.body, mut riders)
-            for sent in riders {
-                let packet = self.sent_packet(id, sent)
-                self.send_to_seen(tr.seen_by, packet)
-            }
-            var out = List<Sent>()
-            if h.is_frame() and tr.runs() % 10 == 0 {
-                self.framed_map(d, h)
-                if let packed = h.data.pack_dirty() {
-                    tr.values = h.data.pack_non_default()
-                    self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+        if not send_only {
+            let now = section_of(h.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.hanging_seen(mut tr, h, mut con)
+                    self.connections[slot] = some(con)
                 }
             }
-            let dirty = h.data.is_dirty()
-            // Counted from where it's tracked, a painting's block's corner (CAL-1128).
-            let (bx, by, bz) = (h.body.x, h.body.y, h.body.z)
-            let (tx, ty, tz) = h.tracking_at()
-            h.body.x = tx
-            h.body.y = ty
-            h.body.z = tz
-            tr.send_thrown_changes(mut h.body, dirty, mut out)
-            h.body.x = bx
-            h.body.y = by
-            h.body.z = bz
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = h.data.pack_dirty() {
-                            tr.values = h.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or h.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                // What rides it first; then, a frame's, every 10th run, its map ticked and its values
+                // that changed sent, `sendDirtyEntityData`, so they don't make the run go on as
+                // changed (CAL-1128).
+                var riders = List<Sent>()
+                tr.send_passengers(h.body, mut riders)
+                for sent in riders {
+                    let packet = self.sent_packet(id, sent)
+                    self.send_to_seen(tr.seen_by, packet)
+                }
+                var out = List<Sent>()
+                if h.is_frame() and tr.runs() % 10 == 0 {
+                    self.framed_map(d, h)
+                    if let packed = h.data.pack_dirty() {
+                        tr.values = h.data.pack_non_default()
+                        self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                    }
+                }
+                let dirty = h.data.is_dirty()
+                // Counted from where it's tracked, a painting's block's corner (CAL-1128).
+                let (bx, by, bz) = (h.body.x, h.body.y, h.body.z)
+                let (tx, ty, tz) = h.tracking_at()
+                h.body.x = tx
+                h.body.y = ty
+                h.body.z = tz
+                tr.send_thrown_changes(mut h.body, dirty, mut out)
+                tr.section_changed = false
+                h.body.x = bx
+                h.body.y = by
+                h.body.z = bz
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = h.data.pack_dirty() {
+                                tr.values = h.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -54574,7 +54723,7 @@ impl Network {
 
     // A leash knot's tracker, as an end crystal's runs (CAL-179): where it needs syncing, as it
     // does once it's made, `setPos`, with its motion sent only then, `dontTrackDeltas`.
-    fn track_knot(mut self, d: usize, id: i32) {
+    fn track_knot(mut self, d: usize, id: i32, send_only: bool) {
         var es = self.take_entities(d)
         let lent = es.list.lend_knot(id)
         let kept = es.trackers.remove(id)
@@ -54589,34 +54738,39 @@ impl Network {
             self.put_entities(d, back)
             return
         }
-        let now = section_of(k.body)
-        let (sx, sy, sz) = now
-        let (ox, oy, oz) = tr.section
-        let moved = sx != ox or sy != oy or sz != oz
-        if moved {
-            tr.section = now
-            for slot in self.level_slots(d) {
-                var con = self.connections[slot].take() else continue
-                self.knot_seen(mut tr, k, mut con)
-                self.connections[slot] = some(con)
+        if not send_only {
+            let now = section_of(k.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.knot_seen(mut tr, k, mut con)
+                    self.connections[slot] = some(con)
+                }
             }
-        }
-        if moved or k.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
-            var out = List<Sent>()
-            let dirty = k.data.is_dirty()
-            tr.send_thrown_changes(mut k.body, dirty, mut out)
-            for sent in out {
-                match sent {
-                    Sent.Dirty => {
-                        if let packed = k.data.pack_dirty() {
-                            tr.values = k.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
-                        }
-                    },
-                    _ => {
-                        let packet = self.sent_packet(id, sent)
-                        self.send_to_seen(tr.seen_by, packet)
-                    },
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or k.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = k.data.is_dirty()
+                tr.send_thrown_changes(mut k.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = k.data.pack_dirty() {
+                                tr.values = k.data.pack_non_default()
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
                 }
             }
         }
@@ -74179,7 +74333,10 @@ impl Network {
         // The player's own sound, as their milking, heard by all but them; what fills their hand,
         // as a bucket of milk or a bowl of stew (CAL-179).
         if done.dyed_sound {
-            self.levels[d].play_from_entity(String("item.dye.use"), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
+            // `Cat.mobInteract` (`Cat.java:422`) passes `null` (all players), whereas `Wolf` (`Wolf.java:466`)
+            // and `Sheep` (`Sheep.java:161`) pass `player` (exclude acting player).
+            let dye_except = if mob.species == CAT { -1 } else { con.player.entity_id }
+            self.levels[d].play_from_entity(String("item.dye.use"), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, PLAYERS, 1.0f32, 1.0f32, dye_except)
             extra_heard = true
         }
         if let s = done.player_sound.take() {

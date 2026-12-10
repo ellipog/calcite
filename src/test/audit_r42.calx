@@ -1,0 +1,93 @@
+/// Audit Round 42 (CAL-1525): 26.4 live-session parity unit tests:
+/// - `Moved.pos_dy` exact telescoping `to_y - from_y` (`Entity.java:979`) for falling-anvil damage
+/// - `Living.fall_checks` accumulating `fallDistance` before no-op `ignores_falls` overrides
+///   (`Allay`, `HappyGhast`, `Bee`, `Parrot`, `Entity.java:1600-1607`)
+/// - `Tracker.section_changed` for 26.4 `ChunkMap.tick()` / `ChunkMap.sendEntityChanges()` split
+module test.audit_r42
+
+import registry.registries.{Registries}
+import server.play.{block_states}
+import test.support.hostile.{load_vanilla_data}
+import world.body.{Body, BodyFacts, EntitySound}
+import world.collision.{CollisionBlocks}
+import world.entity_data.{allay_data}
+import world.item_tracker.{Tracker}
+import world.living.{Living, LivingFacts}
+import world.movement.{MovementStates}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("audit_r42: {msg}")
+    }
+}
+
+struct FloorWorld {
+    stone: u32
+}
+
+impl CollisionBlocks for FloorWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= -61 { self.stone } else { 0u32 })
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        return none
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let stone = f.default_state(f.block_named(String("minecraft:stone")) ?? panic("stone"))
+    let world = FloorWorld { stone: stone }
+
+    // 1. Falling anvil from y = -50.0 to y = -60.0 accumulates exact telescoping `pos_dy` = 10.0,
+    //    so `Mth.ceil(fallDistance - 1.0)` is 9 (18 raw damage), not 10 (20 raw damage).
+    var anvil = Body.made(1, 10i64, 0.5, -50.0, 0.5, 0.98f32, 0.98f32, 0.833f32, 0.04)
+    anvil.falling_block = true
+    var landed_fall: f64? = none
+    for _ in 0..40 {
+        anvil.vy = anvil.vy - anvil.gravity_now()
+        let (vx, vy, vz) = (anvil.vx, anvil.vy, anvil.vz)
+        anvil.move_by(f, m, t, world, vx, vy, vz)
+        if let (fell, _) = anvil.fell_on.take() {
+            landed_fall = some(fell)
+            break
+        }
+        let drag = f64(0.98f32)
+        anvil.vx = anvil.vx * drag
+        anvil.vy = anvil.vy * drag
+        anvil.vz = anvil.vz * drag
+    }
+    let fell = landed_fall ?? panic("anvil did not land")
+    check((fell - 1.0).ceil() == 9.0, "10-block anvil fall must ceil(fall - 1) == 9.0, got {fell}")
+
+    // 2. Flying mobs (`ignores_falls = true`, e.g. Allay / HappyGhast) still accumulate
+    //    `fallDistance` inside final `Entity.updateFallDistanceAndCheckFallDamage` before no-op
+    //    `checkFallDamage`.
+    let (made_allay, _) = Living.made_drawing(lf, 0u32, 2, 20i64, 0.5, -50.0, 0.5, 0.35f32, 0.6f32, 0.36f32, allay_data(), 0)
+    var allay = made_allay
+    allay.ignores_falls = true
+    var sounds = List<EntitySound>()
+    allay.move_self(lf, f, m, t, world, 0.0, -2.5, 0.0, false, mut sounds)
+    check((allay.body.fall - 2.5).abs() < 1.0e-9, "ignores_falls flying mob must still accumulate fallDistance, got {allay.body.fall}")
+
+    // 3. Tracker tracks `section_changed` across `ChunkMap.tick()` -> `ChunkMap.sendEntityChanges()`.
+    var tr = Tracker.of_stand(allay.body, allay.y_head_rot, allay.data.pack_non_default())
+    check(not tr.section_changed, String("section_changed defaults to false"))
+    tr.section_changed = true
+    check(tr.section_changed, String("section_changed can be set and cleared"))
+
+    println("ok")
+}
