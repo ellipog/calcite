@@ -1,4 +1,4 @@
-import type { ServerDict } from './server-en';
+import { SERVER_EN, type ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
@@ -86,8 +86,9 @@ export const SERVER_JA: ServerDict = {
 			leadBefore: '',
 			leadAfter: ' を実行すると、全員がワールドに残ったまま新しいビルドへ切り替わります。クラッシュ時もスーパーバイザーが全接続を保持し、プレイヤーを元の状態へ戻します。バニラではどちらも全員切断されます。Windows では再起動時に短いロード画面を挟んで自動再接続され、クラッシュ時はバニラ同様に停止します。',
 			howItWorks: '仕組みを読む',
+			strip: SERVER_EN.home.uptime.strip,
 			statRestartLabel: 'ホットリスタート',
-			statRestartNote: 'プレイヤーが体感した最長停止、切断ゼロ',
+			statRestartNote: 'フリーズから新ビルドが全プレイヤーを引き継ぐまで、切断ゼロ',
 			statCrashLabel: 'クラッシュ後の復帰',
 			statCrashNote: 'プレイ再開まで（{runs} 回のクラッシュ計測、最悪 {worst}）',
 			statLostLabel: '最大ロールバック',
@@ -110,6 +111,7 @@ export const SERVER_JA: ServerDict = {
 				{ title: '事前生成', text: 'Chunky のサブコマンドを受け付ける pregen コマンドを内蔵。再起動後も再開され、プレイヤーの読み込み中は自動で譲ります。', phase: 5 },
 				{ title: 'コンソール', text: '端末上ではライブダッシュボードを表示し、ファイルやパイプではバニラと同一のログ行を出すため、ホスティングパネルからもそのまま扱えます。', phase: 4 },
 				{ title: '録画とリプレイ', text: '受信したすべての入力を記録し、後から tick 単位で完全に再現できるため、プレイヤーが遭遇したバグの再検証と修正確認が容易です。', phase: 5 },
+				{ title: 'アップデート', text: 'update は使用中の Minecraft バージョン向けの最新ビルドを取得し、リリースのチェックサムで検証したうえで、全員を接続したまま新ビルドへ再起動します。update rollback で元に戻せ、upgrade はバックアップを取ってからワールドを新しい Minecraft バージョンへ移行します。', phase: 4 },
 			],
 		},
 		performance: {
@@ -122,8 +124,9 @@ export const SERVER_JA: ServerDict = {
 			statJoinNote: 'Mojang クライアントが描画距離 {view} で新規ワールドの全 {chunks} チャンクを受信',
 			statMemLabel: 'メモリ使用量',
 			statMemNote: 'アイドル時；描画距離 {view} のプレイヤー 1 人で {still} MiB',
-			statGenLabel: 'ワールド生成',
-			statGenNote: '{threads} スレッドで毎秒生成するチャンク数（ライティング・圧縮・保存込み）',
+			statLightLabel: 'ライト',
+			statLightNote: '地形でのバニラのライトエンジン比の速度、全ブロックで同じ明るさ',
+			race: SERVER_EN.home.performance.race,
 		},
 		parity: {
 			title: 'バニラ互換性',

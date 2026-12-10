@@ -3,13 +3,18 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { Flyover } from '@/components/flyover';
+import { Bitmap } from '@/components/mark';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
+import { PregenRace } from '@/components/site/pregen-race';
+import { RestartStrip } from '@/components/site/restart-strip';
+import { ScenarioWall } from '@/components/site/scenario-wall';
 import { TickBand } from '@/components/site/tick-band';
 import { buttonClass, ButtonLink } from '@/components/ui/button';
 import { Disclosure, Tag } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Tabs } from '@/components/ui/tabs';
+import { ICONS, type IconName } from '@/lib/brand/icons';
 import { cn } from '@/lib/cn';
 import { DATA } from '@/lib/data';
 import { t } from '@/lib/i18n/client-en';
@@ -17,7 +22,7 @@ import { INTL_LOCALE, isLocale, localePath, type Locale } from '@/lib/i18n/confi
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, softwareLd, STUDIO, websiteLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
-import { differences, phases, probeCases, samples, scenarios, uptime, type Phase } from '@/lib/repo';
+import { differences, phases, probeCases, samples, scenarioNames, uptime, type Phase } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
@@ -49,7 +54,10 @@ function excerpt() {
 	return [...code(block(save)), '', ...code(block(cmd)).map((l) => l.replace(/^ {4}/, ''))].join('\n');
 }
 
-const cell = (i: number) => cn('rule-b py-7', i % 2 === 1 ? 'md:max-xl:rule-l md:max-xl:pl-10' : 'md:max-xl:pr-10', i % 4 !== 0 && 'xl:rule-l xl:pl-8', i % 4 !== 3 && 'xl:pr-8');
+const cell = (i: number) => cn('rule-b py-8', i % 2 === 1 ? 'md:max-xl:rule-l md:max-xl:pl-10' : 'md:max-xl:pr-10', i % 3 !== 0 && 'xl:rule-l xl:pl-10', i % 3 !== 2 && 'xl:pr-10');
+
+// Each feature's icon, in the order the dictionaries list the features.
+const FEATURE_ICONS: IconName[] = ['memory', 'player', 'file', 'world', 'lock', 'chunk', 'console', 'tick', 'update'];
 
 function Pending({ phase, plan, inProgress, notBuiltYet }: { phase: number; plan: Phase[]; inProgress: string; notBuiltYet: string }) {
 	const p = plan.find((x) => x.n === phase);
@@ -87,7 +95,7 @@ function Uptime({ locale }: { locale: Locale }) {
 	const sec = (v: number) => `${v.toLocaleString(intl, { maximumFractionDigits: 2 })} s`;
 	const panic = C.ways.find((w) => /^Panic on the server thread/.test(w.name)) ?? C.ways[0];
 	const items: Stat[] = [
-		{ label: d.statRestartLabel, value: `${U.restart.gap} ms`, note: d.statRestartNote },
+		{ label: d.statRestartLabel, value: `${U.restart.freeze} ms`, note: d.statRestartNote },
 		{ label: d.statCrashLabel, value: sec(panic.back[0]), note: t(d.statCrashNote, { runs: C.runs, worst: sec(panic.back[1]) }) },
 		{ label: d.statLostLabel, value: sec(C.rolled), note: t(d.statLostNote, { offRolled: sec(C.offRolled) }) },
 	];
@@ -110,6 +118,7 @@ function Uptime({ locale }: { locale: Locale }) {
 					</Link>
 				}
 			/>
+			<RestartStrip copy={d.strip} numbers={{ restart: U.restart.freeze, back: panic.back[0], lost: C.rolled, vanillaLost: C.offRolled }} />
 			<Stats bleed items={items} />
 		</Band>
 	);
@@ -129,7 +138,9 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 	const top = W[W.length - 1];
 	const { phases: plan } = phases();
 	const diffs = differences().length;
-	const played = Math.floor(scenarios() / 100) * 100;
+	const names = scenarioNames(), played = Math.floor(names.length / 100) * 100;
+	const light = Math.max(...DATA.light.runs.map((r) => r.x));
+	const say = (pt: string) => t(pt, { played: played.toLocaleString(intl), diffs });
 	const hostBuilt = plan.find((p) => p.n === 7)?.state === 'done';
 	const lp = (p: string) => localePath(locale, p);
 
@@ -176,14 +187,17 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 						</Link>
 					}
 				/>
-				<ul className="grid grid-cols-1 rule-t md:grid-cols-2 xl:grid-cols-4">
+				<ul className="grid grid-cols-1 rule-t md:grid-cols-2 xl:grid-cols-3">
 					{h.whatItDoes.features.map((f, i) => (
-						<li key={f.title} className={cell(i)}>
-							<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-								<h3 className="font-display text-[22px] leading-tight font-bold tracking-tight">{f.title}</h3>
-								<Pending phase={f.phase} plan={plan} inProgress={h.whatItDoes.inProgress} notBuiltYet={h.whatItDoes.notBuiltYet} />
+						<li key={f.title} className={cn(cell(i), 'grid grid-cols-[auto_minmax(0,1fr)] gap-x-5')}>
+							{FEATURE_ICONS[i] && <Bitmap bits={ICONS[FEATURE_ICONS[i]]} n={16} size={32} className="mt-0.5 text-ink" />}
+							<div>
+								<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+									<h3 className="font-display text-[22px] leading-tight font-bold tracking-tight">{f.title}</h3>
+									<Pending phase={f.phase} plan={plan} inProgress={h.whatItDoes.inProgress} notBuiltYet={h.whatItDoes.notBuiltYet} />
+								</div>
+								<p className="mt-2 max-w-[56ch] leading-relaxed">{f.text}</p>
 							</div>
-							<p className="mt-2 max-w-[56ch] leading-relaxed">{f.text}</p>
 						</li>
 					))}
 				</ul>
@@ -201,6 +215,11 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 						</Link>
 					}
 				/>
+				<PregenRace
+					className="mb-20"
+					packsLabel={d.benchmarks.worldgen.switchLabel}
+					copy={{ ...h.performance.race, caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: M.cpu, passes: DATA.worldgen.passes }) }}
+				/>
 				<TickBand className="mb-14" mean={B.windows.mean} p99={B.windows.p99} max={B.windows.max} runs={B.runs} locale={locale} />
 				<Stats
 					bleed
@@ -208,7 +227,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 						{ label: h.performance.stat100Label, value: `${f3(B.windows.mean)} ms`, note: h.performance.stat100Note },
 						{ label: h.performance.statJoinLabel, value: `${n1(F.join.all)} s`, note: t(h.performance.statJoinNote, { chunks: n0(F.join.chunks), view: DATA.flight.view }) },
 						{ label: h.performance.statMemLabel, value: `${n0(F.memory.idle)} MiB`, note: t(h.performance.statMemNote, { still: n0(F.memory.still), view: DATA.flight.view }) },
-						{ label: h.performance.statGenLabel, value: n0(top.cps), note: t(h.performance.statGenNote, { threads: top.threads }) },
+						{ label: h.performance.statLightLabel, value: `${light.toLocaleString(intl, { maximumFractionDigits: 2 })}×`, note: h.performance.statLightNote },
 					]}
 				/>
 			</Band>
@@ -227,10 +246,12 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 				/>
 				<GenSteps className="bleed" steps={GEN(h.parity.steps)} />
 				<p className="mt-4 max-w-[96ch] font-mono text-xs leading-normal">{h.parity.stripCaption}</p>
-				<Points
-					className="mt-14 md:grid-cols-2 md:gap-x-10 xl:grid-cols-3"
-					items={h.parity.points.map((pt) => t(pt, { played: played.toLocaleString(intl), diffs }))}
-				/>
+				{/* the scenarios' point is said beside the scenarios themselves */}
+				<div className="mt-14 grid gap-y-6 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:items-start lg:gap-x-10">
+					<ScenarioWall names={names} label={say(h.parity.points[3])} />
+					<p className="max-w-[62ch] text-[17px] leading-normal">{say(h.parity.points[3])}</p>
+				</div>
+				<Points className="mt-14 md:grid-cols-2 md:gap-x-10 xl:grid-cols-3" items={h.parity.points.filter((_, i) => i !== 3).map(say)} />
 			</Band>
 
 			{/* ---- plugins ---- */}

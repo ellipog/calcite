@@ -65,6 +65,23 @@ export interface ServerDict {
 			leadBefore: string;
 			leadAfter: string;
 			howItWorks: string;
+			strip: {
+				caption: string;
+				restart: string;
+				crash: string;
+				calcite: string;
+				vanilla: string;
+				ticking: string;
+				held: string;
+				stopped: string;
+				startAgain: string;
+				started: string;
+				gapRestart: string;
+				gapCrash: string;
+				vanillaStop: string;
+				vanillaCrash: string;
+				label: string;
+			};
 			statRestartLabel: string;
 			statRestartNote: string;
 			statCrashLabel: string;
@@ -92,8 +109,17 @@ export interface ServerDict {
 			statJoinNote: string;
 			statMemLabel: string;
 			statMemNote: string;
-			statGenLabel: string;
-			statGenNote: string;
+			statLightLabel: string;
+			statLightNote: string;
+			race: {
+				unit: string;
+				progress: string;
+				done: string;
+				again: string;
+				clock: string;
+				caption: string;
+				aria: string;
+			};
 		};
 		parity: {
 			title: string;
@@ -355,8 +381,25 @@ export const SERVER_EN: ServerDict = {
 			leadBefore: 'Run ',
 			leadAfter: " and a new build takes over with every player still in the world. After a crash, a supervisor holds every connection and has players back where they were. Vanilla disconnects everyone for both. On Windows, a restart reconnects players by itself, with a moment's loading screen, and a crash stops the server as on vanilla.",
 			howItWorks: 'How it works',
+			strip: {
+				caption: 'Each bar is a tick, drawn as it happens, 20 a second, and the line under a lane is its players’ connection. A restart and a crash take as long here as they were measured to. The lower lane stops and saves as vanilla does, and has to be started again by hand.',
+				restart: 'restart',
+				crash: 'Crash it',
+				calcite: 'Calcite',
+				vanilla: 'Vanilla',
+				ticking: 'ticking',
+				held: 'holding every player',
+				stopped: 'stopped',
+				startAgain: 'Start it again',
+				started: 'started again, by hand',
+				gapRestart: '{ms} ms',
+				gapCrash: 'back in {s} s, {lost} s of play lost',
+				vanillaStop: 'everyone disconnected',
+				vanillaCrash: 'everyone disconnected, up to {lost} s of play lost',
+				label: 'Two lanes of server ticks, drawn as they happen. After a restart or a crash, Calcite’s lane goes on with its players connected, and the lane that works as vanilla does stays stopped.',
+			},
 			statRestartLabel: 'Hot restart',
-			statRestartNote: 'the longest pause a player saw, and nobody disconnects',
+			statRestartNote: 'from the freeze to the new build having every player, and nobody disconnects',
 			statCrashLabel: 'Back after a crash',
 			statCrashNote: 'in play again, over {runs} crashes; {worst} at worst',
 			statLostLabel: 'Most play lost',
@@ -379,6 +422,7 @@ export const SERVER_EN: ServerDict = {
 				{ title: 'Pregeneration', text: 'The pregen command is built in and takes Chunky’s subcommands. A task carries on after a restart, and steps aside while players are loading in.', phase: 5 },
 				{ title: 'The console', text: 'A live dashboard on a terminal, and vanilla’s exact log lines in a file or a pipe, so hosting panels read it as they read vanilla.', phase: 4 },
 				{ title: 'Recording and replay', text: 'A server can record everything it’s sent and replay it later, tick for tick, so a bug a player hit can be seen again and its fix checked.', phase: 5 },
+				{ title: 'Updates', text: 'update fetches the newest build for your Minecraft version, checks it against the release’s checksums and restarts into it with everyone still connected. update rollback goes back, and upgrade moves a world to a newer Minecraft version, with a backup first.', phase: 4 },
 			],
 		},
 		performance: {
@@ -391,8 +435,17 @@ export const SERVER_EN: ServerDict = {
 			statJoinNote: "for Mojang's client to load all {chunks} chunks of a new world at view distance {view}",
 			statMemLabel: 'Memory',
 			statMemNote: 'held by an idle server, and {still} MiB with one player at view distance {view}',
-			statGenLabel: 'World generation',
-			statGenNote: 'chunks a second on {threads} threads, each one lit, saved and compressed',
+			statLightLabel: 'Light',
+			statLightNote: 'the speed of vanilla’s engine on terrain, with the same light in every block',
+			race: {
+				unit: 'chunks a second',
+				progress: '{n} of {total}',
+				done: 'all {total} in {s} s',
+				again: 'Generate again',
+				clock: '{s} s',
+				caption: 'Each square is the benchmark’s {total} chunks of one world from above, a dot a chunk, generated a region file at a time. Each fills at the rate that server recorded, in real time, on the same machine: an {cpu}, Minecraft 26.3, the median of {passes} passes.',
+				aria: '{name}: {v} chunks a second on {threads}',
+			},
 		},
 		parity: {
 			title: 'Vanilla parity',

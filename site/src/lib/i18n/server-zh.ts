@@ -1,4 +1,4 @@
-import type { ServerDict } from './server-en';
+import { SERVER_EN, type ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
@@ -86,8 +86,9 @@ export const SERVER_ZH: ServerDict = {
 			leadBefore: '执行 ',
 			leadAfter: ' 后，新版本会直接接管服务端，所有玩家留在原地不掉线。发生崩溃时，守护进程会保持全部连接，并在瞬间让玩家回到原位继续游玩。原版在这两种情况下都会断开所有人。在 Windows 上，重启会自动重连玩家（伴随短暂加载界面），崩溃则与原版一样停止服务。',
 			howItWorks: '了解实现原理',
+			strip: SERVER_EN.home.uptime.strip,
 			statRestartLabel: '热重启',
-			statRestartNote: '玩家感知到的最长停顿，零掉线',
+			statRestartNote: '从冻结到新构建接管全部玩家的耗时，零掉线',
 			statCrashLabel: '崩溃后恢复',
 			statCrashNote: '恢复可玩，经 {runs} 次崩溃实测；最慢 {worst}',
 			statLostLabel: '最多回滚进度',
@@ -110,6 +111,7 @@ export const SERVER_ZH: ServerDict = {
 				{ title: '区块预生成', text: '内置 pregen 命令并兼容 Chunky 子命令。重启后自动续跑，有玩家加载区块时会自动让路。', phase: 5 },
 				{ title: '控制台', text: '在终端中提供实时状态仪表板；写入文件或管道时输出与原版完全一致的日志行，各类开服面板可直接识别。', phase: 4 },
 				{ title: '录制与回放', text: '服务端可录制收到的全部输入并逐 tick 精确回放，方便复现玩家遇到的 bug 并验证修复效果。', phase: 5 },
+				{ title: '更新', text: 'update 会下载当前 Minecraft 版本的最新构建，按发布的校验和验证后，在所有玩家保持连接的情况下重启到新构建。update rollback 可回退，upgrade 会先备份再把世界升级到更新的 Minecraft 版本。', phase: 4 },
 			],
 		},
 		performance: {
@@ -122,8 +124,9 @@ export const SERVER_ZH: ServerDict = {
 			statJoinNote: 'Mojang 客户端以 {view} 视距进入新世界加载全部 {chunks} 个区块',
 			statMemLabel: '内存占用',
 			statMemNote: '空载常驻内存；1 名 {view} 视距玩家在线时为 {still} MiB',
-			statGenLabel: '世界生成',
-			statGenNote: '{threads} 线程每秒生成的区块数，含光照计算、压缩与落盘',
+			statLightLabel: '光照',
+			statLightNote: '地形场景下相对原版光照引擎的速度，每个方块的光照完全一致',
+			race: SERVER_EN.home.performance.race,
 		},
 		parity: {
 			title: '原版一致性',

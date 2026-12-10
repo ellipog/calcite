@@ -261,8 +261,8 @@ function table(md: string, what: string, head: (line: string) => boolean): strin
 
 export interface Uptime {
 	/** The first hot restart in "How long it takes": players, and milliseconds from the freeze to the
-	 *  new process having them, and the longest a client went without a packet. */
-	restart: { players: number; freeze: number; gap: number };
+	 *  new process having them. */
+	restart: { players: number; freeze: number };
 	crash: {
 		/** Calcite's columns in "What a crash costs a player", each with its median and worst
 		 *  seconds until players were back in play, out of `runs` crashes each. */
@@ -290,8 +290,8 @@ export function uptime(): Uptime {
 	const hot = table(md, 'hot restart timing', (l) => l.includes('Freeze to handover'));
 	const first = hot.find((r) => /`restart`$/.test(r[1] ?? ''));
 	const ms = (c: string | undefined) => Number(/^(\d+) ms$/.exec(c ?? '')?.[1] ?? NaN);
-	if (!first || [first[0], first[2], first[3]].some((c) => !/\d/.test(c ?? ''))) throw fail('the hot restart timing table');
-	const restart = { players: Number(first[0]), freeze: ms(first[2]), gap: ms(first[3]) };
+	if (!first || !/\d/.test(first[0] ?? '') || !ms(first[2])) throw fail('the hot restart timing table');
+	const restart = { players: Number(first[0]), freeze: ms(first[2]) };
 
 	const cost = table(md, 'crash cost', (l) => l.includes('Panic on the server thread'));
 	const row = (name: string) => cost.find((r) => strip(r[0]) === name) ?? (() => { throw fail(`the "${name}" row of the crash table`); })();
@@ -322,11 +322,11 @@ export function uptime(): Uptime {
 	};
 }
 
-/** How many scenarios the protocol bot plays on vanilla and on Calcite, packet for packet: the
- *  names in known_scenario() in src/rig/session.calx. */
-export function scenarios(): number {
+/** The scenarios the protocol bot plays on vanilla and on Calcite, packet for packet, in the rig's
+ *  order: the names in known_scenario() in src/rig/session.calx. */
+export function scenarioNames(): string[] {
 	const src = read('src/rig/session.calx'), at = src.indexOf('fn known_scenario(');
 	const list = at < 0 ? null : /let names: List<str> = \[([^\]]*)\]/.exec(src.slice(at));
-	if (!list) throw new Error('src/rig/session.calx: known_scenario() moved; fix scenarios() in site/src/lib/repo.ts');
-	return [...list[1].matchAll(/"[^"]+"/g)].length;
+	if (!list) throw new Error('src/rig/session.calx: known_scenario() moved; fix scenarioNames() in site/src/lib/repo.ts');
+	return [...list[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }

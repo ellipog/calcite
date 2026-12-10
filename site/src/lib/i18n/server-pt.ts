@@ -1,4 +1,4 @@
-import type { ServerDict } from './server-en';
+import { SERVER_EN, type ServerDict } from './server-en';
 
 export const SERVER_PT: ServerDict = {
 	site: {
@@ -86,8 +86,9 @@ export const SERVER_PT: ServerDict = {
 			leadBefore: 'Execute ',
 			leadAfter: ' e uma nova build assume com todos os jogadores ainda no mundo. Depois de um crash, um supervisor segura todas as conexões e devolve cada jogador ao ponto em que estava. O vanilla desconecta todo mundo nos dois casos. No Windows, o reinício reconecta os jogadores sozinho, com um instante de tela de carregamento, e um crash derruba o servidor como no vanilla.',
 			howItWorks: 'Como funciona',
+			strip: SERVER_EN.home.uptime.strip,
 			statRestartLabel: 'Reinício sem queda',
-			statRestartNote: 'a maior pausa vista por um jogador, sem ninguém desconectar',
+			statRestartNote: 'do congelamento até a nova compilação ter todos os jogadores, sem ninguém desconectar',
 			statCrashLabel: 'Volta após um crash',
 			statCrashNote: 'de volta ao jogo, em {runs} crashes; {worst} no pior caso',
 			statLostLabel: 'Maior tempo de jogo perdido',
@@ -110,6 +111,7 @@ export const SERVER_PT: ServerDict = {
 				{ title: 'Pré-geração', text: 'O comando pregen é nativo e aceita os subcomandos do Chunky. Uma tarefa continua depois de um reinício e cede a vez enquanto jogadores estão entrando.', phase: 5 },
 				{ title: 'O console', text: 'Um painel ao vivo no terminal e as linhas de log idênticas às do vanilla em arquivo ou pipe, para os painéis de hospedagem lerem como leem o vanilla.', phase: 4 },
 				{ title: 'Gravação e reprodução', text: 'O servidor pode gravar tudo o que recebe e reproduzir depois, tick por tick, para rever um bug que um jogador encontrou e conferir a correção.', phase: 5 },
+				{ title: 'Atualizações', text: 'update baixa a compilação mais recente para a sua versão do Minecraft, confere com os checksums da release e reinicia nela com todos conectados. update rollback volta atrás, e upgrade leva um mundo para uma versão mais nova do Minecraft, com um backup antes.', phase: 4 },
 			],
 		},
 		performance: {
@@ -122,8 +124,9 @@ export const SERVER_PT: ServerDict = {
 			statJoinNote: 'para o cliente da Mojang carregar os {chunks} chunks de um mundo novo, com distância de renderização {view}',
 			statMemLabel: 'Memória',
 			statMemNote: 'usada por um servidor ocioso, e {still} MiB com um jogador parado, na distância de renderização {view}',
-			statGenLabel: 'Geração de mundo',
-			statGenNote: 'chunks por segundo em {threads} threads, cada um iluminado, salvo e comprimido',
+			statLightLabel: 'Luz',
+			statLightNote: 'a velocidade do motor do vanilla em terreno, com a mesma luz em cada bloco',
+			race: SERVER_EN.home.performance.race,
 		},
 		parity: {
 			title: 'Paridade com o vanilla',
