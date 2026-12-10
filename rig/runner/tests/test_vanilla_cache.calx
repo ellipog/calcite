@@ -577,10 +577,119 @@ fn concurrent_store_and_restore_leave_whole_entries() {
     while let t = threads.pop() {
         t.join()
     }
-    assert(ok_count == 4)
+    assert(ok_count == 4, "expected 4 concurrent workers to restore whole entries, got {ok_count}")
     assert(has(dir.copy(), String("shared-k")))
     assert(entries(dir.copy()).len() == 1)
     remove_dir_all(dir)!
     remove_dir_all(src)!
+    remove_dir_all(base)!
+}
+
+struct StoreLoopWorker {
+    dir: String
+    src_a: String
+    src_b: String
+    key: String
+    rounds: i64
+    done: Sender<bool>
+}
+
+impl Task for StoreLoopWorker {
+    fn run(own self) {
+        var done = self.done
+        for i in 0..self.rounds {
+            if i % 2 == 0 {
+                store(self.dir.copy(), self.key.copy(), self.src_a.copy())
+            } else {
+                store(self.dir.copy(), self.key.copy(), self.src_b.copy())
+            }
+        }
+        done.send(true)
+    }
+}
+
+struct RestoreLoopWorker {
+    dir: String
+    dst: String
+    key: String
+    rounds: i64
+    done: Sender<bool>
+}
+
+impl Task for RestoreLoopWorker {
+    fn run(own self) {
+        var done = self.done
+        var all_ok = true
+        for _ in 0..self.rounds {
+            if not restore(self.dir.copy(), self.key.copy(), self.dst.copy()) {
+                all_ok = false
+                break
+            }
+            let level = read_back(path.join(self.dst.copy(), "world/level.dat"))
+            let maps = read_back(path.join(self.dst.copy(), "maps.bin"))
+            let is_a = level == "alpha" and maps == "short"
+            let is_b = level == "beta-longer-payload" and maps == "much longer packet payload"
+            if not (is_a or is_b) {
+                all_ok = false
+                break
+            }
+        }
+        done.send(all_ok)
+    }
+}
+
+@test
+fn concurrent_writers_and_readers_never_miss_or_see_partial_entry() {
+    let dir = fresh("calcite-vc-rw-cache")
+    let src_a = fresh("calcite-vc-rw-src-a")
+    let src_b = fresh("calcite-vc-rw-src-b")
+    let base = fresh("calcite-vc-rw-dst")
+    prepared(src_a.copy(), 50001, "alpha")
+    put(path.join(src_a.copy(), "maps.bin"), String("short"))
+    prepared(src_b.copy(), 50002, "beta-longer-payload")
+    put(path.join(src_b.copy(), "maps.bin"), String("much longer packet payload"))
+    make_dir_all(base.copy())!
+    store(dir.copy(), String("hot-k"), src_a.copy())
+    var writer_rx = Receiver<bool>()
+    var reader_rx = Receiver<bool>()
+    var threads: List<Thread> = []
+    for _ in 0..3 {
+        threads.push(unsafe { Thread.spawn(StoreLoopWorker {
+            dir: dir.copy(),
+            src_a: src_a.copy(),
+            src_b: src_b.copy(),
+            key: String("hot-k"),
+            rounds: 8,
+            done: writer_rx.sender(),
+        }) })
+    }
+    for i in 0..4 {
+        let dst = path.join(base.copy(), "r-{i}")
+        threads.push(unsafe { Thread.spawn(RestoreLoopWorker {
+            dir: dir.copy(),
+            dst: dst,
+            key: String("hot-k"),
+            rounds: 12,
+            done: reader_rx.sender(),
+        }) })
+    }
+    for _ in 0..3 {
+        assert(writer_rx.wait() ?? false)
+    }
+    var ok_readers = 0
+    for _ in 0..4 {
+        if reader_rx.wait() ?? false {
+            ok_readers += 1
+        }
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    assert(ok_readers == 4, "expected 4 reader threads to succeed every round, got {ok_readers}")
+    assert(has(dir.copy(), String("hot-k")))
+    assert(entries(dir.copy()).len() == 1)
+    remove_dir_all(dir)!
+    remove_dir_all(src_a)!
+    remove_dir_all(src_b)!
     remove_dir_all(base)!
 }
