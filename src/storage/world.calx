@@ -14,128 +14,15 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{random_bytes}
 import std.fs.{FileLock, FsError, Kind, is_dir, is_file, kind, make_dir_all, read, real_path, remove_dir, remove_file, rename_synced, separator, try_lock, write_parts}
-import std.thread.{Task}
 import std.time.{DateTime}
 import std.zlib.{Error, Format, compress, decompress_into}
-import storage.symlinks.{AllowList, WalkError, forbidden_links_at, forbidden_links_dir, forbidden_links_dir_scan, read_allow_list, refusal}
+import storage.symlinks.{AllowList, WalkError, forbidden_links_at, read_allow_list, refusal}
 
 /// How much reading `level.dat` may take, vanilla's `NbtAccounter.uncompressedQuota()`: 100 MiB.
 pub const LEVEL_QUOTA: i64 = 104857600
 
 // The most an NBT file is inflated to, the most a Java array holds.
 const MOST: usize = 2147483647
-
-/// Pre-walked state of an existing world directory for split parallel boot.
-pub struct FolderWalkResult {
-    pub already_dir: bool
-    pub has_players_data: bool
-    pub has_old_players: bool
-    walk_lines: List<Entry>
-    need_full_walk: bool
-    walk_err: String?
-}
-
-/// Pre-acquired `allowed_symlinks.txt` and `session.lock` state for split parallel boot.
-pub struct FolderLockResult {
-    pub ran: bool
-    outcome: LockOutcome
-    allow: AllowList
-    allow_lines: List<Entry>
-}
-
-impl FolderLockResult {
-    /// Releases a speculatively acquired lock if startup aborts before `WorldFolder.finish_open`.
-    pub fn abort(own self) {
-        let FolderLockResult { ran: _, outcome: o, allow: _, allow_lines: _ } = self
-        if let LockOutcome.Locked(l) = o {
-            match l.release() {
-                ok => {},
-                err(_) => {},
-            }
-        }
-    }
-}
-
-/// Walks `path` for symlinks on a dedicated boot worker without needing `allowed_symlinks.txt`
-/// unless a symlink is actually encountered.
-pub fn walk_world_folder(path: String) -> FolderWalkResult {
-    let already_dir = match kind(path) {
-        ok(some(Kind.Dir)) => true,
-        _ => false,
-    }
-    var walk_lines = List<Entry>()
-    var need_full_walk = false
-    var walk_err: String? = none
-    var has_players_data = false
-    var has_old_players = false
-    if already_dir {
-        var walk_allow = AllowList.nothing()
-        match forbidden_links_dir_scan(path.copy(), mut walk_allow, mut walk_lines, mut has_players_data, mut has_old_players) {
-            ok(found) => {
-                if not found.is_empty() {
-                    need_full_walk = true
-                }
-            },
-            err(WalkError.NotDirectory) => {
-                walk_err = some("java.io.IOException: Path {path} is not a directory")
-            },
-            err(WalkError.Files { error, path: at }) => {
-                walk_err = some(exception(error, at))
-            },
-        }
-    }
-    return FolderWalkResult { already_dir: already_dir, has_players_data: has_players_data, has_old_players: has_old_players, walk_lines: walk_lines, need_full_walk: need_full_walk, walk_err: walk_err }
-}
-
-/// Reads `allowed_symlinks.txt` and locks `session.lock` on a separate boot worker when `path` is
-/// already a directory (if `path` does not exist yet, `try_lock` fails with `NotFound` without
-/// creating the directory, and `finish_open` falls back to `WorldFolder.open`).
-pub fn lock_world_folder(universe: String, path: String) -> FolderLockResult {
-    let allow_path = join(universe, "allowed_symlinks.txt")
-    let lock_path = join(path, "session.lock")
-    var allow_lines = List<Entry>()
-    let allow = read_allow_list(allow_path, mut allow_lines)
-    let snowman: List<u8> = [226, 152, 131]
-    let outcome = match try_lock(lock_path, snowman) {
-        ok(some(l)) => LockOutcome.Locked(l),
-        ok(none) => LockOutcome.Busy,
-        err(e) => LockOutcome.Failed(e),
-    }
-    return FolderLockResult { ran: true, outcome: outcome, allow: allow, allow_lines: allow_lines }
-}
-
-enum LockOutcome {
-    Locked(FileLock)
-    Busy
-    Failed(FsError)
-}
-
-struct LockResult {
-    outcome: LockOutcome
-    allow: AllowList
-    allow_lines: List<Entry>
-}
-
-struct LockTask {
-    lock_path: String
-    allow_path: String
-    out: Sender<LockResult>
-}
-
-impl Task for LockTask {
-    fn run(own self) {
-        var out = self.out
-        var allow_lines = List<Entry>()
-        let allow = read_allow_list(self.allow_path, mut allow_lines)
-        let snowman: List<u8> = [226, 152, 131]
-        let outcome = match try_lock(self.lock_path, snowman) {
-            ok(some(l)) => LockOutcome.Locked(l),
-            ok(none) => LockOutcome.Busy,
-            err(e) => LockOutcome.Failed(e),
-        }
-        out.send(LockResult { outcome: outcome, allow: allow, allow_lines: allow_lines })
-    }
-}
 
 /// A world's folder, locked while it's held, as vanilla's `LevelStorageAccess`.
 pub struct WorldFolder {
@@ -151,65 +38,6 @@ pub struct WorldFolder {
 }
 
 impl WorldFolder {
-    /// Combines results from `walk_world_folder` and `lock_world_folder` into a `WorldFolder` with
-    /// exact vanilla log and error ordering, falling back to `WorldFolder.open` if the directory
-    /// did not exist yet.
-    pub fn finish_open(universe: String, name: String, walk: own FolderWalkResult, locked: own FolderLockResult, lines: mut List<Entry>) -> WorldFolder ! String {
-        if not walk.already_dir or not locked.ran {
-            locked.abort()
-            return try WorldFolder.open(universe, name, mut lines)
-        }
-        let path = try level_path(universe, name)
-        let FolderWalkResult { already_dir: _, has_players_data: _, has_old_players: _, walk_lines: wlines, need_full_walk: need_full_walk, walk_err: werr } = walk
-        let FolderLockResult { ran: _, outcome: lock_outcome, allow: raw_allow, allow_lines: alines } = locked
-        var allow = raw_allow
-        var walk_lines = wlines
-        var walk_err = werr
-        for e in alines {
-            lines.push(e.copy())
-        }
-        if need_full_walk {
-            walk_lines.clear()
-            match forbidden_links_dir(path.copy(), mut allow, mut walk_lines) {
-                ok(found) => {
-                    if not found.is_empty() {
-                        walk_err = some("net.minecraft.world.level.validation.ContentValidationException: {refusal(path, found)}")
-                    }
-                },
-                err(WalkError.NotDirectory) => {
-                    walk_err = some("java.io.IOException: Path {path} is not a directory")
-                },
-                err(WalkError.Files { error, path: at }) => {
-                    walk_err = some(exception(error, at))
-                },
-            }
-        }
-        for e in walk_lines {
-            lines.push(e.copy())
-        }
-        if let msg = walk_err {
-            if let LockOutcome.Locked(l) = lock_outcome {
-                match l.release() {
-                    ok => {},
-                    err(_) => {},
-                }
-            }
-            fail msg
-        }
-        let lock = match lock_outcome {
-            LockOutcome.Locked(l) => l,
-            LockOutcome.Busy => {
-                let lock_path = join(path, "session.lock")
-                fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
-            },
-            LockOutcome.Failed(e) => {
-                let lock_path = join(path, "session.lock")
-                fail exception(e, lock_path)
-            },
-        }
-        return WorldFolder { path: path, name: name.copy(), allow: allow, lock: some(lock) }
-    }
-
     /// The folder `name` in `universe`, as `LevelStorageSource.createDefault(universe)` and
     /// its `validateAndCreateAccess` open it: `allowed_symlinks.txt` read from `universe`, the
     /// folder walked for links it doesn't allow, then made if it's missing, and locked with
@@ -221,98 +49,8 @@ impl WorldFolder {
     /// '.\world'. Found forbidden symlinks: .\world\region->D:\elsewhere` for a link that isn't
     /// allowed. What vanilla logs on the way goes into `lines`.
     pub fn open(universe: String, name: String, lines: mut List<Entry>) -> WorldFolder ! String {
-        let allow_path = join(universe, "allowed_symlinks.txt")
+        var allow = read_allow_list(join(universe, "allowed_symlinks.txt"), mut lines)
         let path = try level_path(universe, name)
-        let lock_path = join(path, "session.lock")
-        let already_dir = match kind(path) {
-            ok(some(Kind.Dir)) => true,
-            _ => false,
-        }
-        // When the world folder is already a real directory, overlap `read_allow_list` + `try_lock`
-        // with the symlink walk so both complete in max(walk, allow+lock) time while preserving
-        // exact vanilla log and error order.
-        if already_dir {
-            let rx = Receiver<LockResult>()
-            let t = unsafe { Thread.spawn(LockTask { lock_path: lock_path.copy(), allow_path: allow_path.copy(), out: rx.sender() }) }
-            // Fast check: walk the directory tree without needing `allow` unless a link is found.
-            var walk_lines = List<Entry>()
-            var walk_allow = AllowList.nothing()
-            var need_full_walk = false
-            var walk_err: String? = none
-            match forbidden_links_dir(path.copy(), mut walk_allow, mut walk_lines) {
-                ok(found) => {
-                    if not found.is_empty() {
-                        // A symlink was present; re-run with the real allow list below.
-                        need_full_walk = true
-                    }
-                },
-                err(WalkError.NotDirectory) => {
-                    walk_err = some("java.io.IOException: Path {path} is not a directory")
-                },
-                err(WalkError.Files { error, path: at }) => {
-                    walk_err = some(exception(error, at))
-                },
-            }
-            var lrx = rx
-            let lres_opt = lrx.wait()
-            t.join()
-            var allow = AllowList.nothing()
-            var lock_outcome = LockOutcome.Busy
-            if let lres = lres_opt {
-                for e in lres.allow_lines {
-                    lines.push(e.copy())
-                }
-                allow = lres.allow
-                lock_outcome = lres.outcome
-            } else {
-                allow = read_allow_list(allow_path, mut lines)
-                let snowman: List<u8> = [226, 152, 131]
-                lock_outcome = match try_lock(lock_path.copy(), snowman) {
-                    ok(some(l)) => LockOutcome.Locked(l),
-                    ok(none) => LockOutcome.Busy,
-                    err(e) => LockOutcome.Failed(e),
-                }
-            }
-            if need_full_walk {
-                walk_lines.clear()
-                match forbidden_links_dir(path.copy(), mut allow, mut walk_lines) {
-                    ok(found) => {
-                        if not found.is_empty() {
-                            walk_err = some("net.minecraft.world.level.validation.ContentValidationException: {refusal(path, found)}")
-                        }
-                    },
-                    err(WalkError.NotDirectory) => {
-                        walk_err = some("java.io.IOException: Path {path} is not a directory")
-                    },
-                    err(WalkError.Files { error, path: at }) => {
-                        walk_err = some(exception(error, at))
-                    },
-                }
-            }
-            for e in walk_lines {
-                lines.push(e.copy())
-            }
-            if let msg = walk_err {
-                if let LockOutcome.Locked(l) = lock_outcome {
-                    match l.release() {
-                        ok => {},
-                        err(_) => {},
-                    }
-                }
-                fail msg
-            }
-            let lock = match lock_outcome {
-                LockOutcome.Locked(l) => l,
-                LockOutcome.Busy => {
-                    fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
-                },
-                LockOutcome.Failed(e) => {
-                    fail exception(e, lock_path)
-                },
-            }
-            return WorldFolder { path: path, name: name.copy(), allow: allow, lock: some(lock) }
-        }
-        var allow = read_allow_list(allow_path, mut lines)
         match forbidden_links_at(path, mut allow, mut lines) {
             ok((validated, found)) => {
                 if not found.is_empty() {
@@ -338,6 +76,7 @@ impl WorldFolder {
                 fail exception(e, made)
             },
         }
+        let lock_path = join(path, "session.lock")
         let snowman: List<u8> = [226, 152, 131]
         let lock = match try_lock(lock_path, snowman) {
             ok(some(l)) => l,
@@ -462,8 +201,7 @@ pub fn save_level_in(path: String, data: own Tag, lines: mut List<Entry>) {
 
 // The `Data` of a `level.dat`, as `getUnfixedDataTag` reads it, an empty compound if it isn't
 // one.
-/// Reads the `Data` compound of a `level.dat` file directly, or fails with why it couldn't.
-pub fn read_level(path: String) -> JavaHashMap<String, Tag> ! String {
+fn read_level(path: String) -> JavaHashMap<String, Tag> ! String {
     var accounter = Accounter.with_quota(LEVEL_QUOTA)
     let root = try read_compressed(path, mut accounter)
     if root.contains("Data") {

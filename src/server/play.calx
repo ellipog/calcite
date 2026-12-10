@@ -23,7 +23,6 @@ import resources.identifier.{Identifier}
 import world.attributes.{Modifier, attribute_id, operation_names}
 import world.consume_effects.{ConsumeSound, sound_of}
 import world.sulfur.{Archetype, ArchetypeExplosion, ArchetypeModifier, ContactDamage}
-import server.boot.{BootHead}
 import server.chunk_jobs.{ChunkContext}
 import server.contain.{ContainTest}
 import server.flat_settings.{FlatSettings}
@@ -534,40 +533,6 @@ pub struct World {
     pub explosions: ExplosionRules = ExplosionRules()
 }
 
-/// Background-hydrated per-dimension runtime state attached once full registries finish loading.
-pub struct DimHydration {
-    pub context: ChunkContext
-    pub gen: GenSetup?
-    pub ground: FlatWorld
-    pub environment: Environment
-    pub logical_height: i32
-    pub ceiling: bool
-    pub scale: f64
-    pub weathered: bool
-    pub fixed_time: bool
-    pub default_clock: i32?
-    pub type_attributes: Tag?
-    pub light_test: IntProvider?
-    pub block_light_limit: i32
-    pub ambient_light: f32
-    pub infiniburn: String
-}
-
-/// Background-hydrated world runtime state attached once full registries finish loading.
-pub struct WorldHydration {
-    pub markers: List<TimeMarker>
-    pub timelines: List<ClockTimeline>
-    pub overworld_day: (i32, i32)?
-    pub natural_source: NaturalSource?
-    pub dims: List<DimHydration>
-}
-
-impl WorldHydration {
-    pub fn empty() -> WorldHydration {
-        return WorldHydration { markers: List<TimeMarker>(), timelines: List<ClockTimeline>(), overworld_day: none, natural_source: none, dims: List<DimHydration>() }
-    }
-}
-
 impl World {
     pub fn new(flat: own FlatWorld, settings: own PlaySettings, chat_types: own List<Decoration>, chat: i32) -> World {
         let overworld = Dimension { id: Identifier { namespace: "minecraft", path: "overworld" }, type_id: 0, ground: flat, weathered: true, environment: Environment.new(), default_clock: some(0) }
@@ -669,178 +634,6 @@ impl World {
             world.dims.push(dim)
         }
         return world
-    }
-
-    /// Ultra-lightweight world construction from compact `BootHead` for fast warm starts:
-    /// builds only the dimension shells, clocks, and settings needed before the server is
-    /// listening and ready, with zero NBT decoding or environment building. All full dimension
-    /// environments, timelines, spawning rules, chunk formats, flat worlds, and generators are
-    /// hydrated asynchronously in the background via `hydrate_world`. Returns `none` if any
-    /// dimension uses a non-noise generator (flat or debug) or references an unknown dimension type.
-    /// Validates that `stems` and `head` are eligible for `World.load_fast` without allocating
-    /// `World` / `Dimension` / `FlatWorld`, returning `(dim_id, dragon_fight)` pairs in order.
-    pub fn validate_fast(head: BootHead, stems: JavaHashMap<String, Tag>) -> List<(Identifier, bool)>? ! String {
-        var known_noise = List<String>()
-        for id in head.noise_ids {
-            known_noise.push(id.to_string())
-        }
-        if usize.wrap(head.chat_id) >= head.chat_types.len() {
-            fail String("there's no decoration of the chat type minecraft:chat")
-        }
-        let order = dimension_order(stems)
-        var out = List<(Identifier, bool)>()
-        for name in order {
-            let (type_name, generator) = stem_of(stems, name.copy(), known_noise)
-            match generator {
-                StemGen.Noise(_, _, _) => {},
-                _ => return none,
-            }
-            let id = try Identifier.parse(name.copy())
-            let target_type = match Identifier.parse(type_name.copy()) {
-                ok(t) => t,
-                err(_) => return none,
-            }
-            var type_idx: usize? = none
-            for k in 0..head.dim_types.len() {
-                if head.dim_types[k].id == target_type {
-                    type_idx = some(k)
-                    break
-                }
-            }
-            let idx = type_idx else return none
-            out.push((id, head.dim_types[idx].dragon_fight))
-        }
-        return some(out)
-    }
-
-    pub fn load_fast(props: ServerProperties, seed: i64, head: BootHead, stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> World? ! String {
-        var known_noise = List<String>()
-        for id in head.noise_ids {
-            known_noise.push(id.to_string())
-        }
-        let order = dimension_order(stems)
-        for name in order {
-            let (_, generator) = stem_of(stems, name.copy(), known_noise)
-            match generator {
-                StemGen.Noise(_, _, _) => {},
-                _ => return none,
-            }
-        }
-        var clock_ids = List<i32>()
-        for k in 0..head.clock_ids.len() {
-            clock_ids.push(i32.wrap(k))
-        }
-        let settings = PlaySettings.from(props, seed, clock_ids)
-        if usize.wrap(head.chat_id) >= head.chat_types.len() {
-            fail String("there's no decoration of the chat type minecraft:chat")
-        }
-        var world = World.new(FlatWorld.placeholder(), settings, head.chat_types.copy(), head.chat_id)
-        world.clocks = Clocks.new(head.clock_ids)
-        world.seed = seed
-        _ = world.dims.pop()
-        world.dims.clear()
-        for name in order {
-            let id = try Identifier.parse(name.copy())
-            let (type_name, generator) = stem_of(stems, name.copy(), known_noise)
-            let target_type = match Identifier.parse(type_name.copy()) {
-                ok(t) => t,
-                err(_) => return none,
-            }
-            var type_idx: usize? = none
-            for k in 0..head.dim_types.len() {
-                if head.dim_types[k].id == target_type {
-                    type_idx = some(k)
-                    break
-                }
-            }
-            let idx = type_idx else return none
-            let dt = head.dim_types[idx].copy()
-            var dim = Dimension { id: id, type_id: i32.wrap(idx), context: none, ground: FlatWorld.placeholder(), min_y: dt.min_y, height: dt.height, logical_height: dt.height, ceiling: false, scale: 1.0, weathered: dt.sky_light and name != "minecraft:the_end", environment: Environment.new(), fixed_time: false, sky_light: dt.sky_light, default_clock: none, dragon_fight: dt.dragon_fight }
-            if let StemGen.Noise(noise, _, inline) = generator {
-                dim.sea_level = noise_sea_level(data, noise, inline)
-                let (gen_min_y, gen_depth) = noise_shape(data, noise, inline, dt.min_y, dt.height)
-                dim.gen_min_y = gen_min_y
-                dim.gen_depth = gen_depth
-                dim.flat = false
-            }
-            world.dims.push(dim)
-        }
-        return some(world)
-    }
-
-    /// Background-computed world timelines, markers, environments, spawning properties, chunk
-    /// contexts, generators, flat grounds, and natural spawning source attached to a
-    /// `World.load_fast` world once full registries finish decoding off the critical boot path.
-    pub fn hydrate_world(props: ServerProperties, seed: i64, registries: Shared<Registries>, stems: JavaHashMap<String, Tag>, lang: Shared<Language>) -> WorldHydration ! String {
-        let blocks = try flat_blocks(registries.value)
-        let table = try block_states(registries.value)
-        let format = try ChunkFormat.new(registries.value)
-        let compression = Compression.from_name(props.region_file_compression) ?? Compression.Deflate
-        let difficulty = if props.hardcore { Difficulty.Hard } else { props.difficulty }
-        let markers = try time_markers_of(registries.value)
-        let timelines = try timelines_of(registries.value)
-        let overworld_day = try overworld_day_of(registries.value)
-        let nat = try natural_source(registries.value, table)
-        let known_noise = noise_ids(registries.value)
-        let mob_facts = try mob_facts_of(registries.value)
-        var overworld_flat: FlatWorld? = some(FlatWorld.new(blocks, table.copy()))
-        var dims = List<DimHydration>()
-        for name in dimension_order(stems) {
-            let id = try Identifier.parse(name.copy())
-            let (type_name, generator) = stem_of(stems, name.copy(), known_noise)
-            let type_id = try synced_id_named(registries.value, "dimension_type", type_name)
-            let t = try type_data(registries.value, type_id)
-            let (min_y, height, sky_light) = (t.min_y, t.height, t.sky)
-            let weathered = sky_light and not t.ceiling and name != "minecraft:the_end"
-            let environment = try environment_of(registries.value, type_id, weathered)
-            let fixer_generator = match generator { StemGen.Flat(_) => String("minecraft:flat"), StemGen.Debug => String("minecraft:debug"), _ => String("minecraft:noise") }
-            let context = ChunkContext { format: format.copy(), table: table.copy(), min_section: min_y >> 4, sections: height >> 4, sky_light: sky_light, compression: compression, dimension: some(name.copy()), generator: some(fixer_generator), biome_seed: obfuscate_seed(seed) }
-            var ground = FlatWorld.placeholder()
-            if name == "minecraft:overworld" {
-                if let f = overworld_flat.take() {
-                    ground = f
-                } else {
-                    ground = FlatWorld.empty(table.copy(), min_y, height >> 4, blocks.biome)
-                }
-            } else {
-                ground = FlatWorld.empty(table.copy(), min_y, height >> 4, blocks.biome)
-            }
-            var scratch = Dimension { id: id, type_id: type_id, ground: FlatWorld.placeholder(), environment: Environment.new() }
-            try spawning_of_type(registries.value, type_id, mut scratch)
-            var dim_gen: GenSetup? = none
-            if let StemGen.Noise(noise, source, inline) = generator {
-                var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
-                gen.source = some(source.copy())
-                gen.inline_settings = inline.copy()
-                gen.min_y = min_y
-                gen.height = height
-                gen.sky_light = sky_light
-                gen.registries = some(registries.copy())
-                gen.mob_facts = some(mob_facts.copy())
-                gen.difficulty = difficulty
-                gen.dimension = name.copy()
-                gen.lang = some(lang.copy())
-                dim_gen = some(gen)
-            }
-            dims.push(DimHydration {
-                context: context,
-                gen: dim_gen,
-                ground: ground,
-                environment: environment,
-                logical_height: t.logical_height,
-                ceiling: t.ceiling,
-                scale: t.scale,
-                weathered: weathered,
-                fixed_time: t.fixed_time,
-                default_clock: t.default_clock,
-                type_attributes: scratch.type_attributes,
-                light_test: scratch.light_test,
-                block_light_limit: scratch.block_light_limit,
-                ambient_light: scratch.ambient_light,
-                infiniburn: scratch.infiniburn,
-            })
-        }
-        return WorldHydration { markers: markers, timelines: timelines, overworld_day: overworld_day, natural_source: nat, dims: dims }
     }
 
     /// Has each flat level whose chunks aren't all the same, as the world's `generate_structures`,
@@ -2532,6 +2325,7 @@ pub fn random_seed(bytes: List<u8>) -> i64 {
     }
     return seed
 }
+
 
 /// A player's name as vanilla shows it, `Player.getDisplayName`, for one in no team: clicking it
 /// suggests a message to them, hovering shows them, and shift-clicking puts their name in the

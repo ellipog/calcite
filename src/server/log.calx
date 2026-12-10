@@ -9,7 +9,7 @@ module server.log
 
 import server.console.{ConsoleInput}
 import server.dashboard.{Place, ToConsole, draw_dashboard}
-import server.log_file.{FileLine, FileWriter, RawFileEntry, ToFile}
+import server.log_file.{FileLine, FileWriter, ToFile}
 import server.paint.{Colors, Hue, badge, paint, strong, terminal_colors}
 import std.io.{flush, is_terminal}
 import std.net.{Waker}
@@ -315,41 +315,6 @@ impl Log {
         return Log { file: some(file), writer: some(writer), screen: none, drawer: none, style: default_style(), colors: terminal_colors(), offset_sec: sec, cached_offset: off }
     }
 
-    /// Whether the console is currently using Calcite's quiet style.
-    pub fn is_calcite(self) -> bool {
-        return match self.style {
-            Style.Calcite => true,
-            Style.Vanilla => false,
-        }
-    }
-
-    /// Sends pre-built file-log entries directly to `FileWriter`'s queue with zero copying,
-    /// showing any non-quiet `visible` entries on the console in Calcite style.
-    pub fn raw_entries(mut self, visible: List<Entry>, entries: own List<RawFileEntry>) {
-        if entries.is_empty() and visible.is_empty() {
-            return
-        }
-        let now = unsafe { Timestamp.now() }
-        let sec = now.unix_ms / 1000
-        if sec != self.offset_sec {
-            self.cached_offset = unsafe { now.local_offset() }
-            self.offset_sec = sec
-        }
-        let offset = self.cached_offset
-        for e in visible {
-            if let shown = styled(now, offset, e.level, e.message, e.look, self.colors) {
-                self.show(shown)
-            }
-        }
-        if not entries.is_empty() {
-            if let to = self.file.take() {
-                var s = to
-                s.send(ToFile.RawBatch { at: now, offset: offset, entries: entries })
-                self.file = some(s)
-            }
-        }
-    }
-
     /// Shows the console's lines in `style` from now on: Calcite's on a terminal, and vanilla's
     /// elsewhere, until calcite.properties says.
     pub fn set_style(mut self, style: own Style) {
@@ -407,137 +372,6 @@ impl Log {
     /// Logs `e`, on its thread, or else on `caller`.
     pub fn entry(mut self, caller: String, e: Entry) {
         self.write(e.thread_or(caller), e.level, e.message, e.look)
-    }
-
-    /// Same as `entries`, taking ownership of `items` so quiet Calcite-style log messages move
-    /// directly into `FileWriter`'s queue with zero string copies on the caller thread.
-    pub fn entries_owned(mut self, items: own List<(String, Entry)>) {
-        if items.is_empty() {
-            return
-        }
-        let now = unsafe { Timestamp.now() }
-        let sec = now.unix_ms / 1000
-        if sec != self.offset_sec {
-            self.cached_offset = unsafe { now.local_offset() }
-            self.offset_sec = sec
-        }
-        let offset = self.cached_offset
-        let has_file = self.file != none
-        match self.style {
-            Style.Calcite => {
-                var raw = List<RawFileEntry>()
-                if has_file {
-                    raw.reserve(items.len())
-                }
-                var list = items
-                list.reverse()
-                while let pair = list.pop() {
-                    let (caller, e) = pair
-                    if let Look.Quiet = e.look {
-                        // Nothing shown on console in Calcite style.
-                    } else if let shown = styled(now, offset, e.level, e.message, e.look, self.colors) {
-                        self.show(shown)
-                    }
-                    if has_file {
-                        let lvl: u8 = match e.level {
-                            Level.Info => 0,
-                            Level.Warn => 1,
-                            Level.Error => 2,
-                        }
-                        let Entry { level: _, thread: ethread, message: msg, look: _, thrown: _ } = e
-                        let thread = match ethread {
-                            some(name) => name,
-                            none => caller,
-                        }
-                        raw.push(RawFileEntry { thread: thread, level: lvl, message: msg })
-                    }
-                }
-                if has_file {
-                    if let to = self.file.take() {
-                        var s = to
-                        s.send(ToFile.RawBatch { at: now, offset: offset, entries: raw })
-                        self.file = some(s)
-                    }
-                }
-            },
-            Style.Vanilla => {
-                self.entries(items)
-            },
-        }
-    }
-
-    /// Logs a batch of `(caller, Entry)` pairs sharing a single clock read, timezone lookup, and
-    /// log-file channel send. In Calcite style, quiet lines defer formatting to `FileWriter`'s thread.
-    pub fn entries(mut self, items: List<(String, Entry)>) {
-        if items.is_empty() {
-            return
-        }
-        let now = unsafe { Timestamp.now() }
-        let sec = now.unix_ms / 1000
-        if sec != self.offset_sec {
-            self.cached_offset = unsafe { now.local_offset() }
-            self.offset_sec = sec
-        }
-        let offset = self.cached_offset
-        let has_file = self.file != none
-        match self.style {
-            Style.Calcite => {
-                var raw = List<RawFileEntry>()
-                if has_file {
-                    raw.reserve(items.len())
-                }
-                for (caller, e) in items {
-                    if let Look.Quiet = e.look {
-                        // Nothing shown on console in Calcite style.
-                    } else if let shown = styled(now, offset, e.level, e.message, e.look, self.colors) {
-                        self.show(shown)
-                    }
-                    if has_file {
-                        let lvl: u8 = match e.level {
-                            Level.Info => 0,
-                            Level.Warn => 1,
-                            Level.Error => 2,
-                        }
-                        raw.push(RawFileEntry { thread: e.thread_or(caller), level: lvl, message: e.message.copy() })
-                    }
-                }
-                if has_file {
-                    if let to = self.file.take() {
-                        var s = to
-                        s.send(ToFile.RawBatch { at: now, offset: offset, entries: raw })
-                        self.file = some(s)
-                    }
-                }
-            },
-            Style.Vanilla => {
-                let dt = now.date_time(offset)
-                let stamp = "[{two(dt.hour)}:{two(dt.minute)}:{two(dt.second)}]"
-                var batch = List<FileLine>()
-                if has_file {
-                    batch.reserve(items.len())
-                }
-                for (caller, e) in items {
-                    let thread = e.thread_or(caller)
-                    let lvl = match e.level {
-                        Level.Info => "INFO",
-                        Level.Warn => "WARN",
-                        Level.Error => "ERROR",
-                    }
-                    let text = "{stamp} [{thread}/{lvl}]: {e.message}"
-                    self.show(text.copy())
-                    if has_file {
-                        batch.push(FileLine { at: now, text: "{text}\n" })
-                    }
-                }
-                if has_file {
-                    if let to = self.file.take() {
-                        var s = to
-                        s.send(ToFile.Batch(batch))
-                        self.file = some(s)
-                    }
-                }
-            },
-        }
     }
 
     /// Logs `message` at the wall clock's time now: to the console in its style, where `look` is

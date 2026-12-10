@@ -5,11 +5,6 @@
 /// and the features they turn on, and the lines finding, picking, loading and checking them logged,
 /// which are logged again as if they'd been made, so a start from the cache looks like any other.
 ///
-/// Alongside cache/boot.bin, a compact header cache/boot-head.bin holds only the tiny subset of
-/// registries, pack metadata and startup logs needed to reach the listening/ready state, so warm
-/// starts can hydrate the full 3+ MB registries, language table, advancements, recipes, and
-/// configuration packets asynchronously in the background.
-///
 /// The file starts with a key that names everything it was made from: the build of Calcite that
 /// wrote it, as `std.build.build_id` gives it, the SHA-256 of the vanilla data, and the
 /// fingerprint of the world's packs and what picks them (`pack.repository.fingerprint`). A cache with
@@ -22,7 +17,6 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import json.tree.{parse}
-import nbt.tag.{Accounter, Tag as NbtTag, read_any}
 import pack.pin.{data_sha256}
 import pack.repository.{Found}
 import pack.resources.{KnownPack}
@@ -63,59 +57,9 @@ pub struct Boot {
     pub has_foreign: bool = false
 }
 
-/// Pre-extracted dimension type metadata stored in `BootHead` so warm starts don't need to
-/// decode dimension_type NBT blobs before the server is listening and ready.
-pub struct DimTypeHead {
-    pub id: Identifier
-    pub min_y: i32
-    pub height: i32
-    pub sky_light: bool
-    pub dragon_fight: bool
-}
-
-/// Compact header written alongside `boot.bin` (`cache/boot-head.bin`) containing only what warm
-/// boot needs before the server is listening and ready.
-pub struct BootHead {
-    pub chat_types: List<Decoration>
-    pub chat_id: i32
-    pub packs: List<KnownPack?>
-    pub selected: DataPacks
-    pub features: u32
-    pub logs: List<Entry>
-    pub available: String
-    pub found_packs: List<Found>
-    pub advancement_logs: List<Entry>
-    pub recipe_logs: List<Entry>
-    pub has_foreign: bool
-    /// Display names of the 4 vanilla generator presets (`generator.minecraft.<preset>`).
-    pub preset_names: List<(String, String)>
-    /// Entry IDs of `world_clock`, `worldgen/noise_settings`, and `dimension_type` summaries.
-    pub clock_ids: List<Identifier>
-    pub noise_ids: List<Identifier>
-    pub dim_types: List<DimTypeHead>
-}
-
-impl BootHead {
-    /// Looks up a generator preset display name, falling back to `preset`.
-    pub fn preset_display(self, preset: str) -> String {
-        let key = "generator.minecraft.{preset}"
-        for (k, v) in self.preset_names {
-            if k == key {
-                return v.copy()
-            }
-        }
-        return String(preset)
-    }
-}
-
 /// Where the server keeps the cache, in the folder it runs in.
 pub fn cache_path() -> String {
     return String("cache/boot.bin")
-}
-
-/// Where the server keeps the compact fast-boot header, beside `cache/boot.bin`.
-pub fn head_cache_path() -> String {
-    return String("cache/boot-head.bin")
 }
 
 /// The key of a cache made by this build from the pinned vanilla data and the packs with
@@ -129,11 +73,7 @@ fn magic() -> String {
     return String("Calcite boot cache")
 }
 
-fn head_magic() -> String {
-    return String("Calcite boot head")
-}
-
-const FORMAT: i32 = 13
+const FORMAT: i32 = 12
 
 // The longest string or list count the cache holds.
 const LONGEST: usize = 16777216
@@ -150,31 +90,8 @@ pub fn load_boot(path: String, key: String) -> Boot? {
     }
 }
 
-/// The compact fast-boot header at `path`, if it's there, can be read, and has `key`.
-pub fn load_boot_head(path: String, key: String) -> BootHead? {
-    let bytes = match read(path) {
-        ok(b) => b,
-        err(_) => return none,
-    }
-    return match decode_head(bytes, key) {
-        ok(h) => h,
-        err(_) => none,
-    }
-}
-
 /// Writes `boot` to `path` with `key`, or says why it couldn't.
 pub fn save_boot(path: String, key: String, boot: Boot) ! String {
-    try write_atomic(path, encode(boot, key))
-}
-
-/// Writes the compact header for `boot` to `path` with `key` if `boot` has the registries it
-/// summarizes, or says why it couldn't.
-pub fn save_boot_head(path: String, key: String, boot: Boot) ! String {
-    let head = head_of(boot) else return
-    try write_atomic(path, encode_head(head, key))
-}
-
-fn write_atomic(path: String, bytes: own List<u8>) ! String {
     var parent = String()
     for i in 0..path.len() {
         if path.byte_at(i) == 47 {
@@ -188,7 +105,7 @@ fn write_atomic(path: String, bytes: own List<u8>) ! String {
         }
     }
     let part = "{path}.part"
-    match write(part, bytes) {
+    match write(part, encode(boot, key)) {
         ok => {},
         err(e) => fail "Couldn't write {part}: {e}",
     }
@@ -196,192 +113,6 @@ fn write_atomic(path: String, bytes: own List<u8>) ! String {
         ok => {},
         err(e) => fail "Couldn't write {path}: {e}",
     }
-}
-
-/// Builds the compact `BootHead` from a full `Boot`, or `none` if `boot` lacks the vanilla
-/// registries needed for fast world startup.
-pub fn head_of(boot: Boot) -> BootHead? {
-    let dim_idx = boot.registries.find(String("dimension_type")) else return none
-    let clock_idx = boot.registries.find(String("world_clock")) else return none
-    let chat_idx = boot.registries.find(String("chat_type")) else return none
-    let chat_id = boot.registries.synced[chat_idx].id(Identifier { namespace: "minecraft", path: String("chat") }) else return none
-    if usize.wrap(chat_id) >= boot.chat_types.len() {
-        return none
-    }
-    var clock_ids = List<Identifier>()
-    for e in boot.registries.synced[clock_idx].entries {
-        clock_ids.push(e.copy())
-    }
-    var noise_ids = List<Identifier>()
-    if let wi = boot.registries.find_world(String("worldgen/noise_settings")) {
-        for e in boot.registries.world[wi].entries {
-            noise_ids.push(e.copy())
-        }
-    }
-    var dim_types = List<DimTypeHead>()
-    let dim_count = boot.registries.synced[dim_idx].entries.len()
-    if boot.registries.synced[dim_idx].contents.len() < dim_count {
-        return none
-    }
-    for k in 0..dim_count {
-        var at: usize = 0
-        var acc = Accounter.unlimited()
-        let tag = match read_any(boot.registries.synced[dim_idx].contents[k], mut at, mut acc) {
-            ok(t) => t,
-            err(_) => return none,
-        }
-        let NbtTag.Compound(fields) = tag else return none
-        let min_y = if fields.contains("min_y") { match fields["min_y"] { NbtTag.Int(v) => v, _ => return none } } else { return none }
-        let height = if fields.contains("height") { match fields["height"] { NbtTag.Int(v) => v, _ => return none } } else { return none }
-        let sky_light = if fields.contains("has_skylight") { match fields["has_skylight"] { NbtTag.Byte(v) => v != 0, _ => return none } } else { return none }
-        let dragon_fight = if fields.contains("has_ender_dragon_fight") { match fields["has_ender_dragon_fight"] { NbtTag.Byte(v) => v != 0, _ => false } } else { false }
-        dim_types.push(DimTypeHead { id: boot.registries.synced[dim_idx].entries[k].copy(), min_y: min_y, height: height, sky_light: sky_light, dragon_fight: dragon_fight })
-    }
-
-    var preset_names = List<(String, String)>()
-    for p in ["normal", "flat", "large_biomes", "amplified"] {
-        let key = "generator.minecraft.{p}"
-        preset_names.push((key.copy(), boot.language.get_or_default(key, String(p))))
-    }
-
-    return some(BootHead {
-        chat_types: boot.chat_types.copy(),
-        chat_id: chat_id,
-        packs: boot.packs.copy(),
-        selected: boot.selected.copy(),
-        features: boot.features,
-        logs: boot.logs.copy(),
-        available: boot.available.copy(),
-        found_packs: boot.found_packs.copy(),
-        advancement_logs: boot.advancement_logs.copy(),
-        recipe_logs: boot.recipe_logs.copy(),
-        has_foreign: boot.has_foreign,
-        preset_names: preset_names,
-        clock_ids: clock_ids,
-        noise_ids: noise_ids,
-        dim_types: dim_types,
-    })
-}
-
-/// Encodes `head` with `key` into a compact binary buffer.
-pub fn encode_head(head: BootHead, key: String) -> List<u8> {
-    var w = Writer.new()
-    w.raw_string(head_magic())
-    w.varint(FORMAT)
-    w.raw_string(key)
-    write_decorations(head.chat_types, mut w)
-    w.varint(head.chat_id)
-    write_known_packs(head.packs, mut w)
-    write_strings(head.selected.enabled, mut w)
-    write_strings(head.selected.disabled, mut w)
-    w.varint(i32.wrap(head.features))
-    w.raw_string(head.available)
-    write_entries(head.logs, mut w)
-    write_entries(head.advancement_logs, mut w)
-    write_entries(head.recipe_logs, mut w)
-    w.bool(head.has_foreign)
-    w.count(head.found_packs.len())
-    for fp in head.found_packs {
-        fp.write(mut w)
-    }
-    w.count(head.preset_names.len())
-    for (k, v) in head.preset_names {
-        w.raw_string(k)
-        w.raw_string(v)
-    }
-    w.count(head.clock_ids.len())
-    for id in head.clock_ids {
-        write_id(id, mut w)
-    }
-    w.count(head.noise_ids.len())
-    for id in head.noise_ids {
-        write_id(id, mut w)
-    }
-    w.count(head.dim_types.len())
-    for dt in head.dim_types {
-        write_id(dt.id, mut w)
-        w.varint(dt.min_y)
-        w.varint(dt.height)
-        w.bool(dt.sky_light)
-        w.bool(dt.dragon_fight)
-    }
-    return w.into_bytes()
-}
-
-/// Decodes a `BootHead` written by `encode_head`, returning `none` if the key doesn't match.
-pub fn decode_head(bytes: own List<u8>, key: String) -> BootHead? ! DecodeError {
-    var r = Reader.new(bytes)
-    if try r.raw_string(LONGEST) != head_magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
-        return none
-    }
-    let chat_types = try read_decorations(mut r)
-    let chat_id = try r.varint()
-    let packs = try read_known_packs(mut r)
-    let enabled = try read_strings(mut r)
-    let disabled = try read_strings(mut r)
-    let features = u32.wrap(try r.varint())
-    let available = try r.raw_string(LONGEST)
-    let logs = try read_entries(mut r)
-    let advancement_logs = try read_entries(mut r)
-    let recipe_logs = try read_entries(mut r)
-    let has_foreign = try r.bool()
-    let fp_count = try r.count(LONGEST)
-    var found_packs = List<Found>()
-    found_packs.reserve(fp_count)
-    for _ in 0..fp_count {
-        found_packs.push(try Found.read(mut r, LONGEST))
-    }
-    let pn_count = try r.count(LONGEST)
-    var preset_names = List<(String, String)>()
-    preset_names.reserve(pn_count)
-    for _ in 0..pn_count {
-        let k = try r.raw_string(LONGEST)
-        let v = try r.raw_string(LONGEST)
-        preset_names.push((k, v))
-    }
-    let ck_count = try r.count(LONGEST)
-    var clock_ids = List<Identifier>()
-    clock_ids.reserve(ck_count)
-    for _ in 0..ck_count {
-        clock_ids.push(try read_id(mut r))
-    }
-    let ns_count = try r.count(LONGEST)
-    var noise_ids = List<Identifier>()
-    noise_ids.reserve(ns_count)
-    for _ in 0..ns_count {
-        noise_ids.push(try read_id(mut r))
-    }
-    let dt_count = try r.count(LONGEST)
-    var dim_types = List<DimTypeHead>()
-    dim_types.reserve(dt_count)
-    for _ in 0..dt_count {
-        let id = try read_id(mut r)
-        let min_y = try r.varint()
-        let height = try r.varint()
-        let sky_light = try r.bool()
-        let dragon_fight = try r.bool()
-        dim_types.push(DimTypeHead { id: id, min_y: min_y, height: height, sky_light: sky_light, dragon_fight: dragon_fight })
-    }
-    if r.left() != 0 {
-        fail DecodeError { message: "{r.left()} bytes after the end" }
-    }
-    return some(BootHead {
-        chat_types: chat_types,
-        chat_id: chat_id,
-        packs: packs,
-        selected: DataPacks { enabled: enabled, disabled: disabled },
-        features: features,
-        logs: logs,
-        available: available,
-        found_packs: found_packs,
-        advancement_logs: advancement_logs,
-        recipe_logs: recipe_logs,
-        has_foreign: has_foreign,
-        preset_names: preset_names,
-        clock_ids: clock_ids,
-        noise_ids: noise_ids,
-        dim_types: dim_types,
-    })
 }
 
 /// The cache's bytes: the magic, the format and the key, then what `boot` holds.
@@ -423,12 +154,13 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
     if try r.raw_string(LONGEST) != magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
         return none
     }
-    var language = Language.empty()
+    var lang_table = Map<String, String>()
     let lang_count = try r.count(LONGEST)
     for _ in 0..lang_count {
         let k = try r.raw_string(LONGEST)
-        language.add(k, try r.raw_string(LONGEST))
+        lang_table.insert(k, try r.raw_string(LONGEST))
     }
+    let language = Language.from_map(lang_table)
     let synced = try read_registry_list(mut r)
     let builtin = try read_registry_list(mut r)
     let reloadable = try read_registry_list(mut r)
