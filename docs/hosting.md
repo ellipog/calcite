@@ -40,20 +40,21 @@ After the old server lets go, it either exits or, if it is the process that what
 
 ### How long it takes
 
-Measured on Linux with an i9-13900K that other builds were also using, in a new flat world with view distance 4. "Freeze to handover" is from when the old server stopped ticking to when the new process had the players, as the server logs it. "Gap" is the longest a client went without a packet.
+The new process starts while the old server still runs, and the old one freezes only once the new one says it's warm ([D2268](decisions.md)). So the players wait for the save and the handover, not for a server to start.
 
-| Players | Mode | Freeze to handover | Gap a client saw |
-| --- | --- | --- | --- |
-| 2 | online, encrypted, compressed (`src/rig/hot_restart.calx`), `restart` | 347 ms | 296 ms |
-| 2 | the same, SIGUSR2 through the holder | 254 ms | 184 ms |
-| 2 | the same, one player not reading, with 11 MB queued for that player (the server waits up to 1 s for it to drain) | 1280 ms | |
-| 2 | the same, after `view-distance`, `simulation-distance` and `difficulty` changed, applied in game | 427 ms | |
-| 2 | the same, after a data pack changed the registries, both players configured again | 400 ms | |
-| 1 | as PID 1, with the save made to take 25 s | 25297 ms | 10002 ms |
-| 8 | offline, compressed, walking (`src/rig/swarm.calx`), first `restart` | 446 ms | |
-| 8 | the same, a second `restart` 10 s later | 366 ms | |
+Measured with `src/rig/hot_restart.calx` on the release build, on Linux in Docker under WSL 2 with 16 threads and the machine otherwise idle: 2 players, online, encrypted and compressed, in a new flat world with view distance 4. "Freeze to handover" is from when the old server stopped ticking to when the new process had the players, as the server logs it, the median of 6 runs.
 
-Most of the time is the new process starting: reading the data packs, building the registries and loading the world. A bigger world, more data packs or more players' chunks to load make it longer. A client gives up on a server it hears nothing from for 30 seconds, so the wait for the new process counts from when the clients were last told the time, after the save.
+| Players | Mode | Freeze to handover |
+| --- | --- | --- |
+| 2 | `restart` | 142 ms |
+| 2 | SIGUSR2 through the holder | 140 ms |
+| 2 | one player not reading | 147 ms |
+| 2 | after `view-distance`, `simulation-distance` and `difficulty` changed, applied in game | 143 ms |
+| 2 | after settings changed that the players already connected keep as they were | 146 ms |
+| 2 | after a data pack changed the registries, both players configured again | 140 ms |
+| 2 | into another build | 143 ms |
+
+Before D2268 the new process started only after the freeze, and the same seven took 386 to 871 ms. A slow save still makes the freeze as long as it takes: with the save made to take 25 s, measured before D2268, the freeze was 25.3 s, and the clients were told the time every 10 seconds meanwhile. A client gives up on a server it hears nothing from for 30 seconds, so the wait for the new process counts from when the clients were last told the time, after the save.
 
 While the new process loads the world, the old one still holds its own, so for those seconds the machine needs memory for two servers. In a container with a memory limit, leave room for both, or the kernel's OOM killer may end one. If it ends the new process, the old one runs on with its players. If it ends the old one first, its players are disconnected.
 

@@ -40,20 +40,21 @@ Después de soltar el control, el servidor antiguo termina o, si es el proceso a
 
 ### Cuánto tarda {#how-long-it-takes}
 
-Medido en Linux con un i9-13900K que también estaba ejecutando otras compilaciones, en un mundo plano nuevo con distancia de visión 4. "Pausa hasta el relevo" va desde que el servidor antiguo dejó de ejecutar ticks hasta que el proceso nuevo recibió a los jugadores, según lo registra el servidor. "Brecha" es el mayor tiempo que un cliente pasó sin recibir un paquete.
+El proceso nuevo arranca mientras el servidor antiguo sigue funcionando, y el antiguo solo se detiene cuando el nuevo avisa de que está listo ([D2268](decisions.md)). Así los jugadores esperan al guardado y al relevo, no al arranque de un servidor.
 
-| Jugadores | Modo | Pausa hasta el relevo | Brecha vista por un cliente |
-| --- | --- | --- | --- |
-| 2 | en línea, cifrado, comprimido (`src/rig/hot_restart.calx`), `restart` | 347 ms | 296 ms |
-| 2 | igual, SIGUSR2 a través del retenedor | 254 ms | 184 ms |
-| 2 | igual, un jugador sin leer, con 11 MB en cola para ese jugador (el servidor espera hasta 1 s a que se vacíe) | 1280 ms | |
-| 2 | igual, tras cambiar `view-distance`, `simulation-distance` y `difficulty`, aplicados en partida | 427 ms | |
-| 2 | igual, tras cambiar los registros un datapack, ambos jugadores reconfigurados | 400 ms | |
-| 1 | como PID 1, forzando que el guardado tarde 25 s | 25297 ms | 10002 ms |
-| 8 | sin conexión, comprimido, caminando (`src/rig/swarm.calx`), primer `restart` | 446 ms | |
-| 8 | igual, segundo `restart` 10 s después | 366 ms | |
+Medido con `src/rig/hot_restart.calx` en la compilación de release, en Linux dentro de Docker bajo WSL 2 con 16 hilos y la máquina sin otra carga: 2 jugadores en línea, cifrados y comprimidos, en un mundo plano nuevo con distancia de visión 4. "Pausa hasta el relevo" va desde que el servidor antiguo dejó de ejecutar ticks hasta que el proceso nuevo recibió a los jugadores, según lo registra el servidor, mediana de 6 ejecuciones.
 
-La mayor parte del tiempo se va en arrancar el proceso nuevo: leer los datapacks, construir los registros y cargar el mundo. Un mundo más grande, más datapacks o más chunks de jugadores por cargar lo alargan. Un cliente abandona un servidor del que no recibe nada durante 30 segundos, por lo que la espera al proceso nuevo se cuenta desde la última vez que se envió la hora a los clientes, tras el guardado.
+| Jugadores | Modo | Pausa hasta el relevo |
+| --- | --- | --- |
+| 2 | `restart` | 142 ms |
+| 2 | SIGUSR2 a través del retenedor | 140 ms |
+| 2 | un jugador sin leer | 147 ms |
+| 2 | tras cambiar `view-distance`, `simulation-distance` y `difficulty`, aplicados en partida | 143 ms |
+| 2 | tras cambiar ajustes que los jugadores ya conectados mantienen como estaban | 146 ms |
+| 2 | tras cambiar los registros un datapack, ambos jugadores reconfigurados | 140 ms |
+| 2 | hacia otra compilación | 143 ms |
+
+Antes de D2268 el proceso nuevo arrancaba solo después de la pausa y los mismos siete casos tardaban de 386 a 871 ms. Un guardado lento sigue alargando la pausa tanto como tarde: con el guardado forzado a tardar 25 s, medido antes de D2268, la pausa fue de 25,3 s y se envió la hora a los clientes cada 10 segundos mientras tanto. Un cliente abandona un servidor del que no recibe nada durante 30 segundos, por lo que la espera al proceso nuevo se cuenta desde la última vez que se envió la hora a los clientes, tras el guardado.
 
 Mientras el proceso nuevo carga el mundo, el antiguo todavía mantiene el suyo, así que durante esos segundos la máquina necesita memoria para dos servidores. En un contenedor con límite de memoria, deja margen para ambos o el OOM killer del kernel podría terminar uno. Si termina el proceso nuevo, el antiguo sigue funcionando con sus jugadores. Si termina primero el antiguo, sus jugadores se desconectan.
 
