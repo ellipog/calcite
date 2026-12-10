@@ -41,7 +41,7 @@
 | `IceBallItem` | 1 items: ice_ball | none | no | 1 | M | H |
 | `InkSacItem` | 1 items: ink_sac | `signs` | no | 0 | H | H |
 | `InstrumentItem` | 1 items: goat_horn | `item-functions`, `use-after`, `goat-horn` +3 | yes | 2 | M | H |
-| `Item` | 406 items: acacia_boat, acacia_chest_boat, allay_spawn_egg, amethyst_shard, angler_pottery_sherd, apple +400 | `dig`, `dig-creative`, `spill` +1437 | yes | 229 | L | H |
+| `Item` | 406 items: acacia_boat, acacia_chest_boat, allay_spawn_egg, amethyst_shard, angler_pottery_sherd, apple +400 | `dig`, `dig-creative`, `spill` +1437 | yes | 231 | L | H |
 | `ItemFrameItem` | 2 items: glow_item_frame, item_frame | `frame-refused`, `piston-breaks`, `spear-unliving` +28 | yes | 0 | H | H |
 | `KnowledgeBookItem` | 1 items: knowledge_book | `recipe-book`, `book-uses`, `player-uses` +2 | yes | 1 | M | L |
 | `LeadItem` | 1 items: lead | `raid-banner`, `glide-boost`, `frame-refused` +43 | yes | 2 | M | H |
@@ -53,12 +53,12 @@
 | `OminousBottleAmplifier` | 1 items: ominous_bottle | `fox-consumables`, `item-modifiers`, `raid-captain` +1 | yes | 1 | M | H |
 | `PlaceOnFluidBlockItem` | 2 items: frogspawn, lily_pad | `tadpoles`, `water-placing`, `cal1456-world` +7 | yes | 1 | M | H |
 | `PlayerHeadItem` | 1 items: player_head | `wall-heads`, `use-after`, `item-modifiers` +1 | yes | 0 | H | H |
-| `PotionItem` | 1 items: potion | `tipped`, `eaten`, `sculk-eaten` +48 | yes | 1 | M | H |
+| `PotionItem` | 1 items: potion | `tipped`, `eaten`, `sculk-eaten` +48 | yes | 2 | M | H |
 | `ScaffoldingBlockItem` | 1 items: scaffolding | `item-gaps-20`, `scaffolding`, `scaffold-empty` +9 | yes | 2 | M | H |
 | `ShearsItem` | 1 items: shears | `dig`, `dig-creative`, `dig-timed` +46 | yes | 2 | M | H |
 | `ShieldItem` | 1 items: shield | `shield-arrows`, `nether-water`, `piglin-gives` +15 | yes | 0 | H | H |
 | `SnowballItem` | 1 items: snowball | `shield-arrows`, `nether-water`, `spear-unliving` +56 | yes | 1 | M | H |
-| `SolidBucketItem` | 1 items: powder_snow_bucket | `dispenser-events`, `dispensers`, `watched-swings` +1 | yes | 2 | M | H |
+| `SolidBucketItem` | 1 items: powder_snow_bucket | `dispenser-events`, `dispensers`, `watched-swings` +1 | yes | 5 | L | H |
 | `SpectralArrowItem` | 1 items: spectral_arrow | `spectral-arrows`, `world-commands`, `cal1462-world` +3 | yes | 3 | L | H |
 | `SplashPotionItem` | 1 items: splash_potion | `douse`, `owner-thorns`, `charge-blocks` +13 | yes | 1 | M | H |
 | `SpyglassItem` | 1 items: spyglass | `lurk-boat`, `lurk-ping`, `adv-reach` +7 | yes | 3 | L | H |

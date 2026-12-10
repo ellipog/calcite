@@ -12,7 +12,7 @@
 | `darkness` | `sculk-shriek`, `sculk-removed`, `wardens` +2 | yes | 9 | L | H |
 | `dolphins_grace` | `water-effects` | no | 2 | M | H |
 | `fire_resistance` | `boat-dry-player`, `strider-ride`, `cal1419-combat` +4 | yes | 5 | L | H |
-| `freezing` | `freeze-damage`, `nether-water`, `freezing` +3 | yes | 76 | L | H |
+| `freezing` | `freeze-damage`, `nether-water`, `freezing` +3 | yes | 77 | L | H |
 | `glowing` | `egg-babies`, `dragon-part-commands`, `signs` +5 | yes | 40 | L | H |
 | `haste` | `fortune`, `adventure-checks`, `box-break` +9 | yes | 23 | L | H |
 | `health_boost` | `arrow-thorns`, `owner-thorns`, `enchant-rows` +1 | yes | 4 | L | H |

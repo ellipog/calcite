@@ -9,8 +9,8 @@
 | `acacia_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 118 | L | H |
 | `acacia_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `acacia_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `acacia_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 482 | L | H |
-| `acacia_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `acacia_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 484 | L | H |
+| `acacia_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `acacia_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `acacia_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `acacia_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `trees` | yes | 23 | L | H |
@@ -23,7 +23,7 @@
 | `acacia_wall_sign` | WallSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 228 | L | H |
 | `acacia_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
 | `activator_rail` | PoweredRailBlock; powered 2, shape 6, waterlogged 2; 24 states; sessions set shape, powered, waterlogged | `cart-command-tick`, `cart-command-tick-new`, `command-carts` +9 | yes | 219 | L | H |
-| `air` | AirBlock; 1 state | `use-containers`, `items`, `beacon-menu` +352 | yes | 1097 | L | H |
+| `air` | AirBlock; 1 state | `use-containers`, `items`, `beacon-menu` +352 | yes | 1099 | L | H |
 | `allium` | FlowerBlock; 1 state | none | no | 4 | L | H |
 | `amethyst_block` | AmethystBlock; 1 state | `thrown-blocks`, `charge-blocks`, `rocket-blocks` | no | 8 | L | H |
 | `amethyst_cluster` | AmethystClusterBlock; facing 6, waterlogged 2; 12 states | `place-creative` | yes | 33 | L | H |
@@ -36,7 +36,7 @@
 | `attached_melon_stem` | AttachedStemBlock; facing 4; 4 states | `stem-fruit` | yes | 139 | L | H |
 | `attached_pumpkin_stem` | AttachedStemBlock; facing 4; 4 states | `stem-fruit` | yes | 138 | L | H |
 | `azalea` | AzaleaBlock; 1 state | `trees`, `leaf-kinds` | yes | 8 | L | H |
-| `azalea_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 482 | L | H |
+| `azalea_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 484 | L | H |
 | `azure_bluet` | FlowerBlock; 1 state | none | no | 4 | L | H |
 | `bamboo` | BambooStalkBlock; age 2, leaves 3, stage 2; 12 states | `pillar-axis`, `boat-woods`, `cushion-break` +18 | yes | 70 | L | H |
 | `bamboo_block` | RotatedPillarBlock; axis 3; 3 states | `pillar-axis` | yes | 1 | M | H |
@@ -74,8 +74,8 @@
 | `birch_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 118 | L | H |
 | `birch_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `birch_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `birch_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 482 | L | H |
-| `birch_log` | RotatedPillarBlock; axis 3; 3 states | `leaves-decay` | yes | 547 | L | H |
+| `birch_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 484 | L | H |
+| `birch_log` | RotatedPillarBlock; axis 3; 3 states | `leaves-decay` | yes | 582 | L | H |
 | `birch_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `birch_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `birch_sapling` | SaplingBlock; stage 2; 2 states | `bone-meal` | yes | 23 | L | H |
@@ -93,11 +93,11 @@
 | `black_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `black_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `black_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `black_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `black_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `black_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `black_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `black_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `black_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `black_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `black_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `black_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `black_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -116,13 +116,13 @@
 | `blue_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `blue_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `blue_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `blue_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `blue_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `blue_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `blue_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `blue_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | `glazed-pistons` | yes | 8 | L | H |
 | `blue_ice` | HalfTransparentBlock; 1 state | `fluid-mixing`, `warden-ice`, `vehicle-steps` | yes | 75 | L | H |
 | `blue_orchid` | FlowerBlock; 1 state | none | no | 4 | L | H |
-| `blue_shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `placed-components`, `dispensed-box-state` | yes | 1187 | L | H |
+| `blue_shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `placed-components`, `dispensed-box-state` | yes | 1188 | L | H |
 | `blue_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `blue_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `blue_terracotta` | Block; 1 state | none | yes | 9 | L | H |
@@ -136,7 +136,7 @@
 | `brain_coral_block` | CoralBlock; 1 state | `bone-meal`, `cal1461-world` | no | 8 | L | H |
 | `brain_coral_fan` | CoralFanBlock; waterlogged 2; 2 states | `corals` | yes | 9 | L | H |
 | `brain_coral_wall_fan` | CoralWallFanBlock; facing 4, waterlogged 2; 8 states | none | yes | 10 | L | H |
-| `brewing_stand` | BrewingStandBlock; has_bottle_0 2, has_bottle_1 2, has_bottle_2 2; 8 states | `menu-destroy`, `tickers`, `pack-recipes` +4 | yes | 764 | L | H |
+| `brewing_stand` | BrewingStandBlock; has_bottle_0 2, has_bottle_1 2, has_bottle_2 2; 8 states | `menu-destroy`, `tickers`, `pack-recipes` +4 | yes | 779 | L | H |
 | `brick_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
@@ -148,13 +148,13 @@
 | `brown_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `brown_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `brown_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `brown_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `brown_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `brown_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `brown_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `brown_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
 | `brown_mushroom` | MushroomBlock; 1 state | `mushroom-blocks`, `mushroom-meal` | yes | 27 | L | H |
 | `brown_mushroom_block` | HugeMushroomBlock; down 2, east 2, north 2, south 2, up 2, west 2; 64 states; sessions set up, down | `mushroom-blocks` | no | 3 | L | H |
-| `brown_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `brown_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `brown_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `brown_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `brown_terracotta` | Block; 1 state | none | yes | 8 | L | H |
@@ -172,7 +172,7 @@
 | `cactus` | CactusBlock; age 16; 16 states; sessions set age | `dry-plants`, `thrown-blocks`, `rocket-blocks` +20 | yes | 62 | L | H |
 | `cactus_flower` | CactusFlowerBlock; 1 state | `dry-plants` | yes | 151 | L | H |
 | `cake` | CakeBlock; bites 7; 7 states; sessions set bites | `use-items`, `douse`, `sculk-uses` +1 | yes | 28 | L | H |
-| `calcite` | Block; 1 state | `cure`, `spawner-kinds`, `lurk-boat` +27 | yes | 298 | L | H |
+| `calcite` | Block; 1 state | `cure`, `spawner-kinds`, `lurk-boat` +27 | yes | 319 | L | H |
 | `calcite_pillar` | RotatedPillarBlock; axis 3; 3 states | none | yes | 27 | L | H |
 | `calcite_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `calcite_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
@@ -182,10 +182,10 @@
 | `candle` | CandleBlock; candles 4, lit 2, waterlogged 2; 16 states; sessions set lit, candles | `use-items`, `douse`, `block-tools` +3 | yes | 48 | L | H |
 | `candle_cake` | CandleCakeBlock; lit 2; 2 states; sessions set lit | `use-items`, `douse` | yes | 31 | L | H |
 | `carrots` | CarrotBlock; age 8; 8 states; sessions set age | `fortune`, `farmer-plant`, `rabbit-breed` +3 | yes | 23 | L | H |
-| `cartography_table` | CartographyTableBlock; 1 state | `cartography`, `cartography-full`, `cal1480-signs-maps-bolts` | yes | 1173 | L | H |
+| `cartography_table` | CartographyTableBlock; 1 state | `cartography`, `cartography-full`, `cal1480-signs-maps-bolts` | yes | 1185 | L | H |
 | `carved_pumpkin` | CarvedPumpkinBlock; facing 4; 4 states; sessions set facing | `copper-golems`, `golem-loot`, `golem-cats` +9 | yes | 71 | L | H |
 | `cauldron` | CauldronBlock; 1 state | `use-items`, `snow-ice`, `cushion-blocks` +8 | yes | 57 | L | H |
-| `cave_air` | AirBlock; 1 state | `masked-blocks` | yes | 1120 | L | H |
+| `cave_air` | AirBlock; 1 state | `masked-blocks` | yes | 1122 | L | H |
 | `cave_vines` | CaveVinesBlock; age 26, berries 2; 52 states; sessions set berries, age | `hive-shear`, `fox-vines`, `growth` +1 | yes | 66 | L | H |
 | `cave_vines_plant` | CaveVinesPlantBlock; berries 2; 2 states | none | yes | 81 | L | H |
 | `chain_command_block` | CommandBlock; conditional 2, facing 6; 12 states; sessions set facing, conditional | `command-place`, `placed-setups`, `op-blocks` +2 | no | 33 | L | L |
@@ -194,8 +194,8 @@
 | `cherry_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 117 | L | H |
 | `cherry_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `cherry_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 228 | L | H |
-| `cherry_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 482 | L | H |
-| `cherry_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `cherry_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 484 | L | H |
+| `cherry_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `cherry_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `cherry_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `cherry_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `trees` | yes | 23 | L | H |
@@ -211,7 +211,7 @@
 | `chipped_anvil` | AnvilBlock; facing 4; 4 states | `cal1464-shove` | yes | 115 | L | H |
 | `chiseled_bookshelf` | ChiseledBookShelfBlock; facing 4, slot_0_occupied 2, slot_1_occupied 2, slot_2_occupied 2, slot_3_occupied 2, slot_4_occupied 2, slot_5_occupied 2; 256 states; sessions set facing, slot_4_occupied | `use-books`, `shelf-commands`, `bookshelf-hoppers` +5 | yes | 39 | L | H |
 | `chiseled_cinnabar` | Block; 1 state | none | no | 0 | L | H |
-| `chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `chiseled_deepslate` | Block; 1 state | none | no | 12 | L | H |
 | `chiseled_nether_bricks` | Block; 1 state | none | no | 101 | L | H |
 | `chiseled_packed_ice` | Block; 1 state | none | yes | 60 | L | H |
@@ -222,7 +222,7 @@
 | `chiseled_sandstone` | Block; 1 state | none | no | 40 | L | H |
 | `chiseled_soulshale` | Block; 1 state | none | no | 0 | L | H |
 | `chiseled_stone_bricks` | Block; 1 state | none | no | 104 | L | H |
-| `chiseled_sulfur` | Block; 1 state | none | yes | 215 | L | H |
+| `chiseled_sulfur` | Block; 1 state | none | yes | 216 | L | H |
 | `chiseled_tuff` | Block; 1 state | none | no | 0 | L | H |
 | `chiseled_tuff_bricks` | Block; 1 state | none | no | 101 | L | H |
 | `chorus_flower` | ChorusFlowerBlock; age 6; 6 states; sessions set age | `thrown-blocks`, `charge-blocks`, `rocket-blocks` +2 | yes | 162 | L | H |
@@ -253,14 +253,14 @@
 | `command_block` | CommandBlock; conditional 2, facing 6; 12 states; sessions set facing | `dig`, `dig-creative`, `dig-timed` +30 | yes | 50 | L | L |
 | `comparator` | ComparatorBlock; facing 4, mode 2, powered 2; 16 states; sessions set facing, powered | `use`, `detector-loot`, `redstone-gaps` +39 | yes | 83 | L | H |
 | `composter` | ComposterBlock; level 9; 9 states; sessions set level | `use-items`, `compost`, `placed-setups` +11 | yes | 66 | L | H |
-| `conduit` | ConduitBlock; waterlogged 2; 2 states | `conduit`, `conduit-kept`, `hanging-chains` +2 | yes | 70 | L | H |
+| `conduit` | ConduitBlock; waterlogged 2; 2 states | `conduit`, `conduit-kept`, `hanging-chains` +2 | yes | 72 | L | H |
 | `copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `copper_block` | Block; 1 state | `golem-loot`, `golem-cats`, `block-tools` +4 | no | 5 | L | H |
 | `copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states; sessions set lit, powered | `cal1483-growth` | yes | 9 | L | H |
 | `copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states; sessions set axis | `pane-grates` | yes | 188 | L | H |
 | `copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states; sessions set facing | `copper-golems`, `copper-chests`, `golem-loot` +7 | yes | 608 | L | H |
 | `copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states; sessions set facing, copper_golem_pose | `data-loads`, `pick-data`, `golem-statue` +2 | yes | 33 | L | H |
+| `copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states; sessions set facing, copper_golem_pose | `data-loads`, `pick-data`, `golem-statue` +2 | yes | 39 | L | H |
 | `copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states; sessions set waterlogged | `pane-grates`, `cal1438-world` | yes | 2 | M | H |
 | `copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `copper_ore` | DropExperienceBlock; 1 state | `fortune` | yes | 46 | L | H |
@@ -273,8 +273,8 @@
 | `cracked_nether_bricks` | Block; 1 state | none | no | 101 | L | H |
 | `cracked_polished_blackstone_bricks` | Block; 1 state | none | no | 102 | L | H |
 | `cracked_stone_bricks` | Block; 1 state | none | no | 104 | L | H |
-| `crafter` | CrafterBlock; crafting 2, orientation 12, triggered 2; 48 states; sessions set orientation, triggered | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 136 | L | H |
-| `crafting_table` | CraftingTableBlock; 1 state | `limited-crafting`, `picks`, `select` +12 | yes | 1175 | L | H |
+| `crafter` | CrafterBlock; crafting 2, orientation 12, triggered 2; 48 states; sessions set orientation, triggered | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 137 | L | H |
+| `crafting_table` | CraftingTableBlock; 1 state | `limited-crafting`, `picks`, `select` +12 | yes | 1187 | L | H |
 | `creaking_heart` | CreakingHeartBlock; axis 3, creaking_heart_state 3, natural 2; 18 states; sessions set creaking_heart_state, natural, axis | `nether-water`, `heart-order`, `looting-shot` +11 | yes | 130 | L | H |
 | `creeper_head` | SkullBlock; powered 2, rotation 16; 32 states | `wall-heads` | yes | 579 | L | H |
 | `creeper_wall_head` | WallSkullBlock; facing 4, powered 2; 8 states | none | yes | 578 | L | H |
@@ -298,7 +298,7 @@
 | `crimson_wall_hanging_sign` | WallHangingSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 227 | L | H |
 | `crimson_wall_sign` | WallSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 227 | L | H |
 | `crying_obsidian` | CryingObsidianBlock; 1 state | `pane-grates`, `portal-tag` | yes | 32 | L | H |
-| `cut_copper` | Block; 1 state | `block-tools` | yes | 150 | L | H |
+| `cut_copper` | Block; 1 state | `block-tools` | yes | 149 | L | H |
 | `cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `cut_red_sandstone` | Block; 1 state | none | no | 38 | L | H |
@@ -311,11 +311,11 @@
 | `cyan_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `cyan_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `cyan_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `cyan_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `cyan_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `cyan_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `cyan_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `cyan_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `cyan_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `cyan_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `cyan_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `cyan_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `cyan_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -330,8 +330,8 @@
 | `dark_oak_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 119 | L | H |
 | `dark_oak_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `dark_oak_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `dark_oak_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 482 | L | H |
-| `dark_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 548 | L | H |
+| `dark_oak_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 484 | L | H |
+| `dark_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 583 | L | H |
 | `dark_oak_planks` | Block; 1 state | none | yes | 36 | L | H |
 | `dark_oak_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `dark_oak_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `trees` | yes | 23 | L | H |
@@ -368,7 +368,7 @@
 | `dead_tube_coral_block` | Block; 1 state | `cal1478-growth`, `cal1483-growth`, `cal1486-collision-rail` +1 | no | 0 | L | H |
 | `dead_tube_coral_fan` | BaseCoralFanBlock; waterlogged 2; 2 states | none | yes | 4 | L | H |
 | `dead_tube_coral_wall_fan` | BaseCoralWallFanBlock; facing 4, waterlogged 2; 8 states | none | yes | 8 | L | H |
-| `decorated_pot` | DecoratedPotBlock; cracked 2, facing 4, waterlogged 2; 16 states | `spill`, `use-books`, `adventure-checks` +15 | yes | 117 | L | H |
+| `decorated_pot` | DecoratedPotBlock; cracked 2, facing 4, waterlogged 2; 16 states | `spill`, `use-books`, `adventure-checks` +15 | yes | 118 | L | H |
 | `deepslate` | RotatedPillarBlock; axis 3; 3 states | `silverfish` | no | 13 | L | H |
 | `deepslate_brick_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `deepslate_brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
@@ -394,20 +394,20 @@
 | `diorite_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `diorite_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
 | `dirt` | Block; 1 state | `use-books`, `use-containers`, `items` +119 | yes | 106 | L | H |
-| `dirt_path` | PathBlock; 1 state | `path-dirt`, `path-placed`, `sculk-pack` +1 | yes | 2514 | L | H |
-| `dispenser` | DispenserBlock; facing 6, triggered 2; 12 states; sessions set facing, triggered | `place-creative`, `use-containers`, `arrow-thorns` +38 | yes | 157 | L | H |
+| `dirt_path` | PathBlock; 1 state | `path-dirt`, `path-placed`, `sculk-pack` +1 | yes | 2549 | L | H |
+| `dispenser` | DispenserBlock; facing 6, triggered 2; 12 states; sessions set facing, triggered | `place-creative`, `use-containers`, `arrow-thorns` +38 | yes | 160 | L | H |
 | `dragon_egg` | DragonEggBlock; 1 state | `dragon-egg`, `cal1470-world` | yes | 209 | L | H |
 | `dragon_head` | SkullBlock; powered 2, rotation 16; 32 states | `wall-heads` | yes | 579 | L | H |
 | `dragon_wall_head` | WallSkullBlock; facing 4, powered 2; 8 states; sessions set facing, powered | `wall-heads` | yes | 578 | L | H |
 | `dried_ghast` | DriedGhastBlock; facing 4, hydration 4, waterlogged 2; 32 states; sessions set facing, waterlogged | `douse`, `growth` | yes | 176 | L | H |
 | `dried_kelp_block` | Block; 1 state | none | no | 0 | L | H |
 | `dripstone_block` | Block; 1 state | `falling`, `growth` | no | 4 | L | H |
-| `dropper` | DropperBlock; facing 6, triggered 2; 12 states; sessions set facing | `cart-droppers`, `nether-water`, `bundle-containers` +7 | yes | 64 | L | H |
+| `dropper` | DropperBlock; facing 6, triggered 2; 12 states; sessions set facing | `cart-droppers`, `nether-water`, `bundle-containers` +7 | yes | 68 | L | H |
 | `emerald_block` | Block; 1 state | none | no | 0 | L | H |
 | `emerald_ore` | DropExperienceBlock; 1 state | none | yes | 46 | L | H |
-| `enchanting_table` | EnchantingTableBlock; 1 state | `enchanting` | yes | 1180 | L | H |
-| `end_gateway` | EndGatewayBlock; 1 state | `gateway-reads`, `gateways`, `hit-events` +6 | yes | 188 | L | H |
-| `end_portal` | EndPortalBlock; 1 state | `glide`, `rocket-portal`, `fortune` +332 | yes | 637 | L | H |
+| `enchanting_table` | EnchantingTableBlock; 1 state | `enchanting` | yes | 1192 | L | H |
+| `end_gateway` | EndGatewayBlock; 1 state | `gateway-reads`, `gateways`, `hit-events` +6 | yes | 190 | L | H |
+| `end_portal` | EndPortalBlock; 1 state | `glide`, `rocket-portal`, `fortune` +332 | yes | 636 | L | H |
 | `end_portal_frame` | EndPortalFrameBlock; eye 2, facing 4; 8 states; sessions set facing, eye | `use-after`, `eyes` | yes | 581 | L | H |
 | `end_rod` | EndRodBlock; facing 6; 6 states | `place-creative` | yes | 64 | L | H |
 | `end_stone` | Block; 1 state | `adventure-checks`, `thrown-blocks`, `charge-blocks` +4 | yes | 84 | L | H |
@@ -416,33 +416,33 @@
 | `end_stone_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
 | `end_stone_bricks` | Block; 1 state | none | no | 101 | L | H |
 | `ender_chest` | EnderChestBlock; facing 4, waterlogged 2; 8 states | `use-containers`, `cal1478-redstone`, `old-player` +1 | yes | 599 | L | H |
-| `exposed_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `exposed_copper` | Block; 1 state | `copper-golems`, `copper-chests`, `block-tools` +5 | yes | 153 | L | H |
+| `exposed_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `exposed_copper` | Block; 1 state | `copper-golems`, `copper-chests`, `block-tools` +5 | yes | 152 | L | H |
 | `exposed_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `exposed_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `exposed_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `exposed_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states; sessions set facing | `copper-golems`, `copper-chests` | yes | 596 | L | H |
 | `exposed_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `exposed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `exposed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `exposed_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `exposed_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `exposed_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `exposed_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `exposed_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `exposed_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `exposed_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states; sessions set facing | `dispensers` | yes | 72 | L | H |
 | `exposed_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
 | `farmland` | FarmlandBlock; moisture 8; 8 states; sessions set moisture | `farmland-dry`, `fortune`, `stem-fruit` +14 | yes | 77 | L | H |
 | `fern` | TallGrassBlock; 1 state | `bone-meal` | yes | 6 | L | H |
-| `fire` | FireBlock; age 16, east 2, north 2, south 2, up 2, west 2; 512 states; sessions set west, east | `enchant`, `protect`, `stand-hits` +87 | yes | 648 | L | H |
+| `fire` | FireBlock; age 16, east 2, north 2, south 2, up 2, west 2; 512 states; sessions set west, east | `enchant`, `protect`, `stand-hits` +87 | yes | 647 | L | H |
 | `fire_coral` | CoralPlantBlock; waterlogged 2; 2 states | `corals` | yes | 24 | L | H |
 | `fire_coral_block` | CoralBlock; 1 state | none | no | 8 | L | H |
 | `fire_coral_fan` | CoralFanBlock; waterlogged 2; 2 states | none | yes | 9 | L | H |
 | `fire_coral_wall_fan` | CoralWallFanBlock; facing 4, waterlogged 2; 8 states; sessions set facing | `corals` | yes | 10 | L | H |
 | `firefly_bush` | FireflyBushBlock; 1 state | `dry-plants` | yes | 21 | L | H |
-| `fletching_table` | Block; 1 state | none | yes | 1162 | L | H |
+| `fletching_table` | Block; 1 state | none | yes | 1174 | L | H |
 | `flower_pot` | FlowerPotBlock; 1 state | `use-items`, `watched-uses`, `watched-uses-mate` | yes | 87 | L | H |
 | `flowering_azalea` | AzaleaBlock; 1 state | `leaf-kinds` | yes | 11 | L | H |
-| `flowering_azalea_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 484 | L | H |
+| `flowering_azalea_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 486 | L | H |
 | `frogspawn` | FrogspawnBlock; 1 state | `tadpoles`, `water-placing`, `cal1456-world` +2 | yes | 24 | L | H |
 | `frosted_ice` | FrostedIceBlock; age 4; 4 states | `frost`, `disk-provider`, `cal1469-movement` | yes | 71 | L | H |
 | `furnace` | FurnaceBlock; facing 4, lit 2; 8 states; sessions set lit | `spill`, `place`, `vehicle-swings` +21 | yes | 139 | L | H |
@@ -466,11 +466,11 @@
 | `gray_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `gray_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `gray_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `gray_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `gray_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `gray_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `gray_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `gray_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `gray_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `gray_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `gray_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `gray_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `gray_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -484,11 +484,11 @@
 | `green_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `green_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `green_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `green_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `green_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `green_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `green_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `green_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states; sessions set facing | `glazed-pistons` | yes | 8 | L | H |
-| `green_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `green_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `green_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `green_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `green_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -503,13 +503,13 @@
 | `heavy_weighted_pressure_plate` | WeightedPressurePlateBlock; power 16; 16 states | `plates` | yes | 45 | L | H |
 | `honey_block` | HoneyBlock; 1 state | `crafts`, `piston-pushes`, `falling-order` +4 | yes | 34 | L | H |
 | `honeycomb_block` | Block; 1 state | none | yes | 0 | L | H |
-| `hopper` | HopperBlock; enabled 2, facing 5; 10 states; sessions set facing, enabled | `spill`, `place-creative`, `use-containers` +48 | yes | 213 | L | H |
+| `hopper` | HopperBlock; enabled 2, facing 5; 10 states; sessions set facing, enabled | `spill`, `place-creative`, `use-containers` +48 | yes | 215 | L | H |
 | `horn_coral` | CoralPlantBlock; waterlogged 2; 2 states; sessions set waterlogged | `corals` | yes | 24 | L | H |
 | `horn_coral_block` | CoralBlock; 1 state | none | no | 8 | L | H |
 | `horn_coral_fan` | CoralFanBlock; waterlogged 2; 2 states | `corals` | yes | 9 | L | H |
 | `horn_coral_wall_fan` | CoralWallFanBlock; facing 4, waterlogged 2; 8 states | none | yes | 10 | L | H |
 | `ice` | IceBlock; 1 state | `items`, `frost`, `disk-provider` +9 | yes | 65 | L | H |
-| `ice_crystal` | IceCrystalBlock; facing 6, waterlogged 2; 12 states | none | yes | 176 | L | H |
+| `ice_crystal` | IceCrystalBlock; facing 6, waterlogged 2; 12 states | none | yes | 177 | L | H |
 | `icicle` | IcicleBlock; attached 2, thickness 5, vertical_direction 2, waterlogged 2; 40 states | none | no | 12 | L | H |
 | `infested_chiseled_stone_bricks` | InfestedBlock; 1 state | none | no | 105 | L | H |
 | `infested_cobblestone` | InfestedBlock; 1 state | `silverfish` | yes | 29 | L | H |
@@ -526,14 +526,14 @@
 | `iron_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
 | `jack_o_lantern` | CarvedPumpkinBlock; facing 4; 4 states | `golem-build` | no | 26 | L | H |
 | `jigsaw` | JigsawBlock; orientation 12; 12 states; sessions set orientation | `commands-4`, `op-screens`, `suggest-registries` +26 | yes | 126 | L | L |
-| `jukebox` | JukeboxBlock; has_record 2, playlist_mode 2; 4 states; sessions set has_record | `spill`, `use-books`, `data-loads` +12 | yes | 92 | L | H |
+| `jukebox` | JukeboxBlock; has_record 2, playlist_mode 2; 4 states; sessions set has_record | `spill`, `use-books`, `data-loads` +12 | yes | 94 | L | H |
 | `jungle_button` | ButtonBlock; face 3, facing 4, powered 2; 24 states | none | yes | 143 | L | H |
 | `jungle_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
 | `jungle_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 118 | L | H |
 | `jungle_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `jungle_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `jungle_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 483 | L | H |
-| `jungle_log` | RotatedPillarBlock; axis 3; 3 states | `growth`, `bone-meal` | yes | 547 | L | H |
+| `jungle_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 485 | L | H |
+| `jungle_log` | RotatedPillarBlock; axis 3; 3 states | `growth`, `bone-meal` | yes | 582 | L | H |
 | `jungle_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `jungle_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `jungle_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `trees` | yes | 23 | L | H |
@@ -553,7 +553,7 @@
 | `lapis_ore` | DropExperienceBlock; 1 state | `fortune` | yes | 46 | L | H |
 | `large_amethyst_bud` | AmethystClusterBlock; facing 6, waterlogged 2; 12 states | none | yes | 9 | L | H |
 | `large_fern` | DoublePlantBlock; half 2; 2 states | none | yes | 22 | L | H |
-| `lava` | LiquidBlock; level 16; 16 states; sessions set level | `use-items`, `looting`, `fluid-mixing` +38 | yes | 462 | L | H |
+| `lava` | LiquidBlock; level 16; 16 states; sessions set level | `use-items`, `looting`, `fluid-mixing` +38 | yes | 466 | L | H |
 | `lava_cauldron` | LavaCauldronBlock; 1 state | `use-items`, `cauldrons`, `item-spills` | yes | 71 | L | H |
 | `leaf_litter` | LeafLitterBlock; facing 4, segment_amount 4; 16 states | none | no | 3 | L | H |
 | `lectern` | LecternBlock; facing 4, has_book 2, powered 2; 16 states; sessions set facing, has_book | `spill`, `place`, `use-books` +18 | yes | 88 | L | H |
@@ -565,11 +565,11 @@
 | `light_blue_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `light_blue_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `light_blue_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `light_blue_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `light_blue_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `light_blue_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `light_blue_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `light_blue_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `light_blue_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `light_blue_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `light_blue_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `light_blue_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `light_blue_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -583,11 +583,11 @@
 | `light_gray_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `light_gray_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `light_gray_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `light_gray_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `light_gray_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `light_gray_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `light_gray_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `light_gray_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `light_gray_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `light_gray_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `light_gray_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `light_gray_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `light_gray_terracotta` | Block; 1 state | none | yes | 8 | L | H |
@@ -606,11 +606,11 @@
 | `lime_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `lime_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `lime_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `lime_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `lime_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `lime_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `lime_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `lime_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `lime_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `lime_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `lime_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `lime_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `lime_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -626,11 +626,11 @@
 | `magenta_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `magenta_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `magenta_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `magenta_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `magenta_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `magenta_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `magenta_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `magenta_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `magenta_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `magenta_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `magenta_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `magenta_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `magenta_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -644,8 +644,8 @@
 | `mangrove_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 117 | L | H |
 | `mangrove_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `mangrove_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 228 | L | H |
-| `mangrove_leaves` | MangroveLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent | `growth` | yes | 484 | L | H |
-| `mangrove_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `mangrove_leaves` | MangroveLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent | `growth` | yes | 486 | L | H |
+| `mangrove_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `mangrove_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `mangrove_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `mangrove_propagule` | MangrovePropaguleBlock; age 5, hanging 2, stage 2, waterlogged 2; 40 states; sessions set stage, hanging, age | `trees`, `growth` | yes | 14 | L | H |
@@ -686,7 +686,7 @@
 | `nether_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
 | `nether_bricks` | Block; 1 state | `fortress-spawns` | no | 104 | L | H |
 | `nether_gold_ore` | DropExperienceBlock; 1 state | `fortune` | yes | 46 | L | H |
-| `nether_portal` | NetherPortalBlock; axis 2; 2 states; sessions set axis | `portal-stuck`, `command-held`, `spectator-portals` +8 | yes | 635 | L | H |
+| `nether_portal` | NetherPortalBlock; axis 2; 2 states; sessions set axis | `portal-stuck`, `command-held`, `spectator-portals` +8 | yes | 634 | L | H |
 | `nether_quartz_ore` | DropExperienceBlock; 1 state | none | yes | 46 | L | H |
 | `nether_sprouts` | NetherSproutsBlock; 1 state | `sprouts-blossoms`, `nether-water` | yes | 1 | M | H |
 | `nether_wart` | NetherWartBlock; age 4; 4 states; sessions set age | `spawner-kinds`, `menu-destroy`, `brewing` +2 | yes | 14 | L | H |
@@ -699,8 +699,8 @@
 | `oak_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states; sessions set north, east | `frame-refused`, `chest-vehicle-anger`, `spear-unliving` +39 | yes | 121 | L | H |
 | `oak_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states; sessions set open | `place-creative`, `sculk-uses`, `blasts` +1 | yes | 320 | L | H |
 | `oak_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states; sessions set rotation | `place-more`, `signs`, `hanging-chains` | yes | 229 | L | H |
-| `oak_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `place-creative`, `fortune`, `leaves-decay` +5 | yes | 483 | L | H |
-| `oak_log` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `crafts`, `items`, `leaves-decay` +14 | yes | 549 | L | H |
+| `oak_leaves` | TintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `place-creative`, `fortune`, `leaves-decay` +5 | yes | 485 | L | H |
+| `oak_log` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `crafts`, `items`, `leaves-decay` +14 | yes | 584 | L | H |
 | `oak_planks` | Block; 1 state | `crafts`, `fire-spread`, `cart-droppers` +21 | yes | 40 | L | H |
 | `oak_pressure_plate` | PressurePlateBlock; powered 2; 2 states; sessions set powered | `piston-breaks`, `lent-sources`, `tnt-minecarts` +6 | yes | 45 | L | H |
 | `oak_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `use-after`, `use-vibrations`, `growth` +3 | yes | 23 | L | H |
@@ -722,12 +722,12 @@
 | `orange_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `orange_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `orange_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `orange_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `orange_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `orange_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `orange_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `orange_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `orange_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 482 | L | H |
-| `orange_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `orange_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 484 | L | H |
+| `orange_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `orange_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `orange_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `orange_terracotta` | Block; 1 state | none | yes | 11 | L | H |
@@ -737,18 +737,18 @@
 | `orange_wool_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `orange_wool_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `oxeye_daisy` | FlowerBlock; 1 state | `flowered` | no | 5 | L | H |
-| `oxidized_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `oxidized_copper` | Block; 1 state | `lurk-camp-chest`, `copper-chests`, `golem-statue` +4 | yes | 151 | L | H |
+| `oxidized_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `oxidized_copper` | Block; 1 state | `lurk-camp-chest`, `copper-chests`, `golem-statue` +4 | yes | 150 | L | H |
 | `oxidized_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `oxidized_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `oxidized_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `oxidized_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states; sessions set facing | `lurk-camp-chest`, `copper-chests`, `camp-chest-open` | yes | 596 | L | H |
 | `oxidized_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `oxidized_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 30 | L | H |
+| `oxidized_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 32 | L | H |
 | `oxidized_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `oxidized_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `oxidized_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `oxidized_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `oxidized_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `oxidized_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `oxidized_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `oxidized_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
@@ -766,8 +766,8 @@
 | `pale_oak_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 118 | L | H |
 | `pale_oak_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `pale_oak_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `pale_oak_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 482 | L | H |
-| `pale_oak_log` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `heart-order`, `looting-shot`, `creaking-heart` +8 | yes | 547 | L | H |
+| `pale_oak_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 484 | L | H |
+| `pale_oak_log` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `heart-order`, `looting-shot`, `creaking-heart` +8 | yes | 582 | L | H |
 | `pale_oak_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `pale_oak_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `pale_oak_sapling` | SaplingBlock; stage 2; 2 states; sessions set stage | `trees` | yes | 23 | L | H |
@@ -790,12 +790,12 @@
 | `pink_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `pink_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `pink_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `pink_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `pink_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `pink_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `pink_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `pink_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
 | `pink_petals` | FlowerBedBlock; facing 4, flower_amount 4; 16 states; sessions set flower_amount | `bone-meal` | yes | 5 | L | H |
-| `pink_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `pink_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `pink_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `pink_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `pink_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -826,7 +826,7 @@
 | `polished_blackstone_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 53 | L | H |
 | `polished_blackstone_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 66 | L | H |
 | `polished_blackstone_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 140 | L | H |
-| `polished_calcite` | Block; 1 state | none | yes | 298 | L | H |
+| `polished_calcite` | Block; 1 state | none | yes | 319 | L | H |
 | `polished_calcite_brick_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `polished_calcite_brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `polished_calcite_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 140 | L | H |
@@ -848,7 +848,7 @@
 | `polished_granite` | Block; 1 state | none | no | 2 | L | H |
 | `polished_granite_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `polished_granite_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
-| `polished_sulfur` | Block; 1 state | none | yes | 215 | L | H |
+| `polished_sulfur` | Block; 1 state | none | yes | 216 | L | H |
 | `polished_sulfur_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `polished_sulfur_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `polished_sulfur_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 140 | L | H |
@@ -861,7 +861,7 @@
 | `poplar_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 117 | L | H |
 | `poplar_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `poplar_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `poplar_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `poplar_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `poplar_planks` | Block; 1 state | none | yes | 35 | L | H |
 | `poplar_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `poplar_sapling` | SaplingBlock; stage 2; 2 states | none | yes | 23 | L | H |
@@ -873,9 +873,9 @@
 | `poplar_wall_hanging_sign` | WallHangingSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 228 | L | H |
 | `poplar_wall_sign` | WallSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 228 | L | H |
 | `poplar_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `poppy` | FlowerBlock; 1 state | `dispense-more`, `box-loot-creative`, `copper-golem-shear` +4 | yes | 14 | L | H |
+| `poppy` | FlowerBlock; 1 state | `dispense-more`, `box-loot-creative`, `copper-golem-shear` +4 | yes | 15 | L | H |
 | `potatoes` | PotatoBlock; age 8; 8 states; sessions set age | `fortune` | yes | 1 | M | H |
-| `potent_sulfur` | PotentSulfurBlock; potent_sulfur_state 5; 5 states; sessions set potent_sulfur_state | `potent-sulfur`, `sulfur-stand`, `place-more` +6 | yes | 239 | L | H |
+| `potent_sulfur` | PotentSulfurBlock; potent_sulfur_state 5; 5 states; sessions set potent_sulfur_state | `potent-sulfur`, `sulfur-stand`, `place-more` +6 | yes | 240 | L | H |
 | `potted_acacia_sapling` | FlowerPotBlock; 1 state | none | yes | 22 | L | H |
 | `potted_allium` | FlowerPotBlock; 1 state | none | no | 8 | L | H |
 | `potted_azalea_bush` | Block; 1 state | `picks` | yes | 20 | L | H |
@@ -906,7 +906,7 @@
 | `potted_pale_oak_sapling` | FlowerPotBlock; 1 state | none | yes | 22 | L | H |
 | `potted_pink_tulip` | FlowerPotBlock; 1 state | none | no | 7 | L | H |
 | `potted_poplar_sapling` | FlowerPotBlock; 1 state | none | yes | 22 | L | H |
-| `potted_poppy` | FlowerPotBlock; 1 state | none | yes | 18 | L | H |
+| `potted_poppy` | FlowerPotBlock; 1 state | none | yes | 19 | L | H |
 | `potted_red_mushroom` | FlowerPotBlock; 1 state | none | yes | 23 | L | H |
 | `potted_red_tulip` | FlowerPotBlock; 1 state | none | no | 7 | L | H |
 | `potted_spruce_sapling` | FlowerPotBlock; 1 state | none | yes | 22 | L | H |
@@ -915,7 +915,7 @@
 | `potted_warped_roots` | FlowerPotBlock; 1 state | none | yes | 65 | L | H |
 | `potted_white_tulip` | FlowerPotBlock; 1 state | none | no | 7 | L | H |
 | `potted_wither_rose` | FlowerPotBlock; 1 state | none | yes | 22 | L | H |
-| `powder_snow` | PowderSnowBlock; 1 state | `snow-ice`, `freeze-damage`, `lurk-boat` +26 | yes | 383 | L | H |
+| `powder_snow` | PowderSnowBlock; 1 state | `snow-ice`, `freeze-damage`, `lurk-boat` +26 | yes | 381 | L | H |
 | `powder_snow_cauldron` | LayeredCauldronBlock; level 3; 3 states; sessions set level | `cauldrons`, `cauldron-burn-heard` | yes | 72 | L | H |
 | `powered_rail` | PoweredRailBlock; powered 2, shape 6, waterlogged 2; 24 states; sessions set shape, powered | `minecarts`, `new-minecarts`, `cal1478-redstone` +2 | yes | 222 | L | H |
 | `prismarine` | Block; 1 state | `conduit`, `conduit-kept`, `conduit-order` +1 | no | 2 | L | H |
@@ -933,11 +933,11 @@
 | `purple_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `purple_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `purple_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `purple_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `purple_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `purple_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `purple_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `purple_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `purple_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `purple_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `purple_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `purple_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `purple_terracotta` | Block; 1 state | none | yes | 7 | L | H |
@@ -964,7 +964,7 @@
 | `red_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `red_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `red_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `red_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `red_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `red_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `red_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `red_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | `glazed-pistons` | yes | 8 | L | H |
@@ -974,14 +974,14 @@
 | `red_nether_brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `red_nether_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
 | `red_nether_bricks` | Block; 1 state | none | no | 101 | L | H |
-| `red_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 482 | L | H |
+| `red_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 484 | L | H |
 | `red_sand` | SandBlock; 1 state | `falling` | yes | 86 | L | H |
 | `red_sandstone` | Block; 1 state | none | no | 39 | L | H |
 | `red_sandstone_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `red_sandstone_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `red_sandstone_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 141 | L | H |
 | `red_shrub` | BushBlock; 1 state | `sprouts-blossoms` | yes | 2 | M | H |
-| `red_shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `box-break`, `dispense-shears-skulls`, `placed-components` +1 | yes | 1187 | L | H |
+| `red_shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `box-break`, `dispense-shears-skulls`, `placed-components` +1 | yes | 1188 | L | H |
 | `red_stained_glass` | StainedGlassBlock; 1 state | `beacons`, `pane-grates` | yes | 26 | L | H |
 | `red_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states; sessions set north, south | `pane-grates` | yes | 9 | L | H |
 | `red_terracotta` | Block; 1 state | none | yes | 8 | L | H |
@@ -995,7 +995,7 @@
 | `redstone_ore` | RedStoneOreBlock; lit 2; 2 states; sessions set lit | `fortune`, `growth`, `piston-effects` +4 | yes | 55 | L | H |
 | `redstone_torch` | RedstoneTorchBlock; lit 2; 2 states | `place-creative`, `cal1431-gaps`, `cal1495-growth-placing` | yes | 53 | L | H |
 | `redstone_wall_torch` | RedstoneWallTorchBlock; facing 4, lit 2; 8 states; sessions set facing | `cal1468-redstone`, `cal1472-redstone` | yes | 49 | L | H |
-| `redstone_wire` | RedstoneWireBlock; east 3, north 3, power 16, south 3, west 3; 1296 states; sessions set power, east, west, south, north | `redstone-experiments`, `frog-spawn`, `farmer-plant` +23 | no | 291 | L | H |
+| `redstone_wire` | RedstoneWireBlock; east 3, north 3, power 16, south 3, west 3; 1296 states; sessions set power, east, west, south, north | `redstone-experiments`, `frog-spawn`, `farmer-plant` +23 | no | 292 | L | H |
 | `reinforced_deepslate` | Block; 1 state | none | no | 12 | L | H |
 | `repeater` | RepeaterBlock; delay 4, facing 4, locked 2, powered 2; 64 states; sessions set facing, delay, locked, powered | `use`, `comparator-place`, `pistons` +14 | yes | 21 | L | H |
 | `repeating_command_block` | CommandBlock; conditional 2, facing 6; 12 states | `command-place`, `command-blocks`, `auto-template` | no | 29 | L | L |
@@ -1026,13 +1026,13 @@
 | `short_dry_grass` | ShortDryGrassBlock; 1 state | `dry-plants` | yes | 56 | L | H |
 | `short_grass` | TallGrassBlock; 1 state | `place`, `bone-meal`, `spawn-eggs` | yes | 58 | L | H |
 | `shroomlight` | Block; 1 state | `enchant-related`, `enchant-asks` | no | 0 | L | H |
-| `shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `place-creative`, `use-containers`, `place-blocked` +48 | yes | 1244 | L | H |
+| `shulker_box` | ShulkerBoxBlock; facing 6; 6 states; sessions set facing | `place-creative`, `use-containers`, `place-blocked` +48 | yes | 1245 | L | H |
 | `skeleton_skull` | SkullBlock; powered 2, rotation 16; 32 states; sessions set powered | `place-creative`, `wall-heads`, `dispense-shears-skulls` +2 | yes | 74 | L | H |
 | `skeleton_wall_skull` | WallSkullBlock; facing 4, powered 2; 8 states | none | yes | 73 | L | H |
 | `slime_block` | SlimeBlock; 1 state | `piston-collide`, `glazed-pistons`, `sculk-bounce` +7 | no | 13 | L | H |
 | `small_amethyst_bud` | AmethystClusterBlock; facing 6, waterlogged 2; 12 states | none | yes | 9 | L | H |
 | `small_dripleaf` | SmallDripleafBlock; facing 4, half 2, waterlogged 2; 16 states | none | yes | 24 | L | H |
-| `smithing_table` | SmithingTableBlock; 1 state | `smithing` | yes | 1171 | L | H |
+| `smithing_table` | SmithingTableBlock; 1 state | `smithing` | yes | 1183 | L | H |
 | `smoker` | SmokerBlock; facing 4, lit 2; 8 states | `furnaces` | yes | 39 | L | H |
 | `smooth_basalt` | Block; 1 state | none | yes | 9 | L | H |
 | `smooth_quartz` | Block; 1 state | none | no | 0 | L | H |
@@ -1047,14 +1047,14 @@
 | `smooth_stone` | Block; 1 state | none | yes | 73 | L | H |
 | `smooth_stone_slab` | Block; type 3, waterlogged 2; 6 states; sessions set type | `path-dirt`, `path-placed`, `sculk-lids` | yes | 53 | L | H |
 | `sniffer_egg` | SnifferEggBlock; hatch 3; 3 states | `sniffer-breed` | yes | 208 | L | H |
-| `snow` | SnowLayerBlock; layers 8; 8 states; sessions set layers | `looting`, `snow-ice`, `freeze-damage` +53 | yes | 308 | L | H |
+| `snow` | SnowLayerBlock; layers 8; 8 states; sessions set layers | `looting`, `snow-ice`, `freeze-damage` +53 | yes | 307 | L | H |
 | `snow_block` | Block; 1 state | `golem-build`, `place-edge`, `dispensers` +1 | no | 20 | L | H |
 | `snow_brick_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `snow_brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `snow_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 140 | L | H |
 | `snow_bricks` | Block; 1 state | none | no | 101 | L | H |
 | `soul_campfire` | CampfireBlock; facing 4, lit 2, signal_fire 2, waterlogged 2; 32 states | none | yes | 98 | L | H |
-| `soul_fire` | SoulFireBlock; 1 state | `stand-hits`, `fire-spread` | yes | 626 | L | H |
+| `soul_fire` | SoulFireBlock; 1 state | `stand-hits`, `fire-spread` | yes | 625 | L | H |
 | `soul_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `soul_sand` | SoulSandBlock; 1 state | `soul`, `fire-spread`, `charge-blocks` +20 | yes | 93 | L | H |
 | `soul_soil` | Block; 1 state | `fluid-mixing`, `fungus-drops`, `cal1444-movement` | yes | 8 | L | H |
@@ -1068,8 +1068,8 @@
 | `spruce_fence` | FenceBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 118 | L | H |
 | `spruce_fence_gate` | FenceGateBlock; facing 4, in_wall 2, open 2, powered 2; 32 states | none | yes | 320 | L | H |
 | `spruce_hanging_sign` | CeilingHangingSignBlock; attached 2, rotation 16, waterlogged 2; 64 states | none | yes | 229 | L | H |
-| `spruce_leaves` | LeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 498 | L | H |
-| `spruce_log` | RotatedPillarBlock; axis 3; 3 states | `leaves-decay` | yes | 547 | L | H |
+| `spruce_leaves` | LeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states; sessions set persistent, distance | `leaf-kinds` | yes | 500 | L | H |
+| `spruce_log` | RotatedPillarBlock; axis 3; 3 states | `leaves-decay` | yes | 582 | L | H |
 | `spruce_planks` | Block; 1 state | none | yes | 36 | L | H |
 | `spruce_pressure_plate` | PressurePlateBlock; powered 2; 2 states | none | yes | 45 | L | H |
 | `spruce_sapling` | SaplingBlock; stage 2; 2 states | `bone-meal` | yes | 23 | L | H |
@@ -1093,35 +1093,35 @@
 | `stone_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | `structure-blocks` | yes | 66 | L | H |
 | `stonecutter` | StonecutterBlock; facing 4; 4 states | `stonecutter` | yes | 61 | L | H |
 | `straw_bed` | StrawBedBlock; facing 4, occupied 2, part 2; 16 states; sessions set part, facing, occupied | `straw-wake`, `select`, `select-mate` +1 | yes | 249 | L | H |
-| `stripped_acacia_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_acacia_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_acacia_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
 | `stripped_bamboo_block` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `pillar-axis` | no | 1 | M | H |
-| `stripped_birch_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_birch_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_birch_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_cherry_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_cherry_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_cherry_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
 | `stripped_crimson_hyphae` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `pillar-axis` | yes | 1 | M | H |
 | `stripped_crimson_stem` | RotatedPillarBlock; axis 3; 3 states | none | yes | 133 | L | H |
-| `stripped_dark_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_dark_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_dark_oak_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_jungle_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_jungle_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_jungle_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_mangrove_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_mangrove_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_mangrove_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_oak_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_pale_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_pale_oak_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_pale_oak_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_poplar_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_poplar_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_poplar_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
-| `stripped_spruce_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 547 | L | H |
+| `stripped_spruce_log` | RotatedPillarBlock; axis 3; 3 states | none | yes | 582 | L | H |
 | `stripped_spruce_wood` | RotatedPillarBlock; axis 3; 3 states | none | yes | 14 | L | H |
 | `stripped_warped_hyphae` | RotatedPillarBlock; axis 3; 3 states; sessions set axis | `pillar-axis` | yes | 1 | M | H |
 | `stripped_warped_stem` | RotatedPillarBlock; axis 3; 3 states | none | yes | 133 | L | H |
 | `structure_block` | StructureBlock; mode 4; 4 states; sessions set mode | `redstone-gaps`, `data-loot`, `placed-setups` +22 | yes | 54 | L | L |
 | `structure_void` | StructureVoidBlock; 1 state | `strict-results`, `reload-block-tags`, `test-block-saves` | yes | 33 | L | L |
 | `sugar_cane` | SugarCaneBlock; age 16; 16 states | none | yes | 12 | L | H |
-| `sulfur` | Block; 1 state | `spawner-kinds`, `dry-plants`, `nether-water` +29 | yes | 215 | L | H |
+| `sulfur` | Block; 1 state | `spawner-kinds`, `dry-plants`, `nether-water` +29 | yes | 216 | L | H |
 | `sulfur_brick_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `sulfur_brick_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `sulfur_brick_wall` | Block; east 3, north 3, south 3, up 2, waterlogged 2, west 3; 324 states | none | yes | 140 | L | H |
@@ -1137,19 +1137,19 @@
 | `tall_dry_grass` | TallDryGrassBlock; 1 state | `dry-plants` | yes | 57 | L | H |
 | `tall_grass` | DoublePlantBlock; half 2; 2 states | `dig`, `dig-creative`, `dig-timed` | yes | 71 | L | H |
 | `tall_seagrass` | TallSeagrassBlock; half 2; 2 states | none | yes | 39 | L | H |
-| `target` | TargetBlock; power 16; 16 states | `gossip-throw`, `talk`, `talk-mate` +82 | yes | 3138 | L | H |
+| `target` | TargetBlock; power 16; 16 states | `gossip-throw`, `talk`, `talk-mate` +82 | yes | 3192 | L | H |
 | `terracotta` | Block; 1 state | `glazed-pistons`, `nether-water` | yes | 7 | L | H |
 | `test_block` | TestBlock; mode 4; 4 states; sessions set mode | `op-screens`, `place-commands`, `cal1456-world` +12 | yes | 59 | L | L |
 | `test_instance_block` | TestInstanceBlock; 1 state | `data-loads`, `op-screens`, `place-commands` +3 | yes | 23 | L | L |
 | `tinted_glass` | TintedGlassBlock; 1 state | `pane-grates` | yes | 25 | L | H |
-| `tnt` | TntBlock; unstable 2; 2 states; sessions set unstable | `requeue-moves`, `requeue`, `adventure-checks` +57 | yes | 84 | L | H |
+| `tnt` | TntBlock; unstable 2; 2 states; sessions set unstable | `requeue-moves`, `requeue`, `adventure-checks` +57 | yes | 85 | L | H |
 | `torch` | TorchBlock; 1 state | `place`, `place-creative`, `snow-ice` +18 | yes | 42 | L | H |
 | `torchflower` | FlowerBlock; 1 state | `sniffer-breed`, `bone-meal` | yes | 22 | L | H |
 | `torchflower_crop` | TorchflowerCropBlock; age 2; 2 states; sessions set age | `bone-meal` | yes | 62 | L | H |
 | `trapped_chest` | TrappedChestBlock; type 3, facing 4, waterlogged 2; 24 states; sessions set facing, type | `use-containers`, `cal1472-redstone`, `cal1474-growth` +2 | yes | 615 | L | H |
 | `trial_spawner` | TrialSpawnerBlock; ominous 2, trial_spawner_state 6; 12 states; sessions set trial_spawner_state | `trial-dispensing`, `trial-spawners`, `trial-pair` +11 | yes | 320 | L | H |
 | `tripwire` | TripWireBlock; attached 2, disarmed 2, east 2, north 2, powered 2, south 2, west 2; 128 states; sessions set powered, attached | `dig`, `dig-creative`, `place-more` +5 | yes | 63 | L | H |
-| `tripwire_hook` | TripWireHookBlock; attached 2, facing 4, powered 2; 16 states; sessions set facing, attached, powered | `place-more`, `cal1458-redstone`, `cal1478-growth` +4 | yes | 186 | L | H |
+| `tripwire_hook` | TripWireHookBlock; attached 2, facing 4, powered 2; 16 states; sessions set facing, attached, powered | `place-more`, `cal1458-redstone`, `cal1478-growth` +4 | yes | 187 | L | H |
 | `tube_coral` | CoralPlantBlock; waterlogged 2; 2 states | `corals` | yes | 24 | L | H |
 | `tube_coral_block` | CoralBlock; 1 state | `cal1478-growth`, `cal1483-growth`, `cal1486-collision-rail` +1 | no | 8 | L | H |
 | `tube_coral_fan` | CoralFanBlock; waterlogged 2; 2 states | none | yes | 9 | L | H |
@@ -1168,7 +1168,7 @@
 | `vault` | VaultBlock; facing 4, ominous 2, vault_state 4; 32 states; sessions set ominous, vault_state | `vaults`, `disk-loads`, `world-commands` +5 | yes | 62 | L | H |
 | `verdant_froglight` | RotatedPillarBlock; axis 3; 3 states | none | yes | 1 | M | H |
 | `vine` | VineBlock; east 2, north 2, south 2, up 2, west 2; 32 states; sessions set north, south, east, west, up | `looting`, `multiface-faces`, `nether-vines` +14 | yes | 56 | L | H |
-| `void_air` | AirBlock; 1 state | `masked-blocks` | yes | 1128 | L | H |
+| `void_air` | AirBlock; 1 state | `masked-blocks` | yes | 1130 | L | H |
 | `wall_torch` | WallTorchBlock; facing 4; 4 states; sessions set facing | `place`, `place-creative`, `lids` +4 | yes | 51 | L | H |
 | `warped_button` | ButtonBlock; face 3, facing 4, powered 2; 24 states | none | yes | 143 | L | H |
 | `warped_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
@@ -1190,80 +1190,80 @@
 | `warped_wall_hanging_sign` | WallHangingSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 227 | L | H |
 | `warped_wall_sign` | WallSignBlock; facing 4, waterlogged 2; 8 states | none | yes | 227 | L | H |
 | `warped_wart_block` | Block; 1 state | none | no | 1 | L | H |
-| `water` | LiquidBlock; level 16; 16 states; sessions set level | `place`, `use-items`, `items` +185 | yes | 1111 | L | H |
+| `water` | LiquidBlock; level 16; 16 states; sessions set level | `place`, `use-items`, `items` +185 | yes | 1136 | L | H |
 | `water_cauldron` | LayeredCauldronBlock; level 3; 3 states; sessions set level | `use-items`, `cauldrons`, `cauldron-burn-heard` | yes | 77 | L | H |
-| `waxed_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `waxed_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `waxed_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `waxed_copper_block` | Block; 1 state | none | no | 1 | L | H |
 | `waxed_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `waxed_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `waxed_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states | none | yes | 596 | L | H |
 | `waxed_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `waxed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `waxed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `waxed_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `waxed_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `waxed_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `waxed_cut_copper` | Block; 1 state | `block-tools` | yes | 150 | L | H |
+| `waxed_cut_copper` | Block; 1 state | `block-tools` | yes | 149 | L | H |
 | `waxed_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `waxed_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
-| `waxed_exposed_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `waxed_exposed_copper` | Block; 1 state | `lightning` | yes | 151 | L | H |
+| `waxed_exposed_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `waxed_exposed_copper` | Block; 1 state | `lightning` | yes | 150 | L | H |
 | `waxed_exposed_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `waxed_exposed_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `waxed_exposed_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `waxed_exposed_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states | none | yes | 596 | L | H |
 | `waxed_exposed_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `waxed_exposed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `waxed_exposed_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `waxed_exposed_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `waxed_exposed_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `waxed_exposed_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `waxed_exposed_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `waxed_exposed_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `waxed_exposed_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `waxed_exposed_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `waxed_exposed_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
 | `waxed_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
-| `waxed_oxidized_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `waxed_oxidized_copper` | Block; 1 state | none | yes | 151 | L | H |
+| `waxed_oxidized_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `waxed_oxidized_copper` | Block; 1 state | none | yes | 150 | L | H |
 | `waxed_oxidized_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `waxed_oxidized_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `waxed_oxidized_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `waxed_oxidized_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states | none | yes | 596 | L | H |
 | `waxed_oxidized_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `waxed_oxidized_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `waxed_oxidized_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `waxed_oxidized_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `waxed_oxidized_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `waxed_oxidized_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `waxed_oxidized_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `waxed_oxidized_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `waxed_oxidized_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `waxed_oxidized_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `waxed_oxidized_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
-| `waxed_weathered_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `waxed_weathered_copper` | Block; 1 state | `copper-chests` | yes | 151 | L | H |
+| `waxed_weathered_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `waxed_weathered_copper` | Block; 1 state | `copper-chests` | yes | 150 | L | H |
 | `waxed_weathered_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `waxed_weathered_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `waxed_weathered_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `waxed_weathered_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states; sessions set facing | `copper-chests` | yes | 596 | L | H |
 | `waxed_weathered_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `waxed_weathered_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `waxed_weathered_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `waxed_weathered_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `waxed_weathered_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `waxed_weathered_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `waxed_weathered_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `waxed_weathered_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `waxed_weathered_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `waxed_weathered_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `waxed_weathered_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
-| `weathered_chiseled_copper` | Block; 1 state | none | yes | 150 | L | H |
-| `weathered_copper` | Block; 1 state | `copper-chests`, `lightning`, `cal1484-combat-bolt` | yes | 151 | L | H |
+| `weathered_chiseled_copper` | Block; 1 state | none | yes | 149 | L | H |
+| `weathered_copper` | Block; 1 state | `copper-chests`, `lightning`, `cal1484-combat-bolt` | yes | 150 | L | H |
 | `weathered_copper_bars` | IronBarsBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 90 | L | H |
 | `weathered_copper_bulb` | CopperBulbBlock; lit 2, powered 2; 4 states | none | yes | 7 | L | H |
 | `weathered_copper_chain` | ChainBlock; axis 3, waterlogged 2; 6 states | none | yes | 188 | L | H |
 | `weathered_copper_chest` | CopperChestBlock; type 3, facing 4, waterlogged 2; 24 states | `copper-chests` | yes | 596 | L | H |
 | `weathered_copper_door` | DoorBlock; facing 4, half 2, hinge 2, open 2, powered 2; 64 states | none | yes | 183 | L | H |
-| `weathered_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 29 | L | H |
+| `weathered_copper_golem_statue` | CopperGolemStatueBlock; copper_golem_pose 4, facing 4, waterlogged 2; 32 states | none | yes | 31 | L | H |
 | `weathered_copper_grate` | WaterloggedTransparentBlock; waterlogged 2; 2 states | none | yes | 2 | M | H |
 | `weathered_copper_lantern` | LanternBlock; hanging 2, waterlogged 2; 4 states | none | no | 17 | L | H |
 | `weathered_copper_trapdoor` | TrapDoorBlock; facing 4, half 2, open 2, powered 2, waterlogged 2; 64 states | none | yes | 35 | L | H |
-| `weathered_cut_copper` | Block; 1 state | none | yes | 150 | L | H |
+| `weathered_cut_copper` | Block; 1 state | none | yes | 149 | L | H |
 | `weathered_cut_copper_slab` | SlabBlock; type 3, waterlogged 2; 6 states | none | yes | 57 | L | H |
 | `weathered_cut_copper_stairs` | StairBlock; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 72 | L | H |
 | `weathered_lightning_rod` | LightningRodBlock; facing 6, powered 2, waterlogged 2; 24 states | none | yes | 72 | L | H |
@@ -1277,11 +1277,11 @@
 | `white_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `white_carpet` | WoolCarpetBlock; 1 state | `horse-gear`, `cal1466-world`, `cal1470-world` +1 | yes | 22 | L | H |
 | `white_concrete` | Block; 1 state | `snow-landing` | yes | 17 | L | H |
-| `white_concrete_powder` | ConcretePowderBlock; 1 state | `falling`, `snow-landing`, `cal1445-blocks` | yes | 132 | L | H |
+| `white_concrete_powder` | ConcretePowderBlock; 1 state | `falling`, `snow-landing`, `cal1445-blocks` | yes | 131 | L | H |
 | `white_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `white_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `white_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `white_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | `dispense-shears-skulls` | yes | 1187 | L | H |
+| `white_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | `dispense-shears-skulls` | yes | 1188 | L | H |
 | `white_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `white_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `white_terracotta` | Block; 1 state | none | yes | 9 | L | H |
@@ -1300,12 +1300,12 @@
 | `yellow_candle_cake` | CandleCakeBlock; lit 2; 2 states | none | yes | 30 | L | H |
 | `yellow_carpet` | WoolCarpetBlock; 1 state | none | yes | 22 | L | H |
 | `yellow_concrete` | Block; 1 state | none | yes | 17 | L | H |
-| `yellow_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 132 | L | H |
+| `yellow_concrete_powder` | ConcretePowderBlock; 1 state | none | yes | 131 | L | H |
 | `yellow_concrete_slab` | Block; type 3, waterlogged 2; 6 states | none | yes | 51 | L | H |
 | `yellow_concrete_stairs` | Block; facing 4, half 2, shape 5, waterlogged 2; 80 states | none | yes | 65 | L | H |
 | `yellow_glazed_terracotta` | GlazedTerracottaBlock; facing 4; 4 states | none | yes | 8 | L | H |
-| `yellow_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 482 | L | H |
-| `yellow_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1187 | L | H |
+| `yellow_poplar_leaves` | UntintedParticleLeavesBlock; distance 7, persistent 2, waterlogged 2; 28 states | none | yes | 484 | L | H |
+| `yellow_shulker_box` | ShulkerBoxBlock; facing 6; 6 states | none | yes | 1188 | L | H |
 | `yellow_stained_glass` | StainedGlassBlock; 1 state | none | yes | 26 | L | H |
 | `yellow_stained_glass_pane` | StainedGlassPaneBlock; east 2, north 2, south 2, waterlogged 2, west 2; 32 states | none | yes | 9 | L | H |
 | `yellow_terracotta` | Block; 1 state | none | yes | 8 | L | H |

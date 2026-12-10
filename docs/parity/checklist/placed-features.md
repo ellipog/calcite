@@ -4,8 +4,8 @@
 
 | Placed feature | Feature | Sessions | coverage.md | Calcite | Differs | Seen |
 |---|---|---|---|---|---|---|
-| `acacia` | acacia | `trees` | yes | 6 | L | L |
-| `acacia_checked` | acacia | `trees` | no | 3 | L | L |
+| `acacia` | acacia | `trees` | yes | 8 | L | L |
+| `acacia_checked` | acacia | `trees` | no | 4 | L | L |
 | `amethyst_geode` | amethyst_geode | none | no | 0 | H | L |
 | `bamboo` | bamboo_some_podzol | `pillar-axis`, `boat-woods`, `cushion-break` +18 | yes | 60 | L | L |
 | `bamboo_in_structure` | bamboo_no_podzol | none | no | 0 | H | L |
@@ -16,7 +16,7 @@
 | `birch_bees_0002` | birch_bees_0002 | none | no | 0 | H | L |
 | `birch_bees_0002_leaf_litter` | birch_bees_0002_leaf_litter | none | no | 0 | H | L |
 | `birch_bees_002` | birch_bees_002 | none | no | 0 | H | L |
-| `birch_checked` | birch | `leaves-decay`, `place-commands`, `bone-meal` +1 | no | 2 | M | L |
+| `birch_checked` | birch | `leaves-decay`, `place-commands`, `bone-meal` +1 | no | 3 | L | L |
 | `birch_leaf_litter` | birch_leaf_litter | none | no | 0 | H | L |
 | `birch_tall` | birch_tall | none | no | 0 | H | L |
 | `blackstone_blobs` | blackstone_blobs | none | no | 0 | H | L |
@@ -29,7 +29,7 @@
 | `brown_mushroom_taiga` | brown_mushroom | `mushroom-blocks`, `mushroom-meal` | no | 4 | L | L |
 | `cave_vines` | cave_vine | `hive-shear`, `fox-vines`, `growth` +1 | yes | 16 | L | L |
 | `cherry_bees_005` | cherry_bees_005 | none | no | 2 | M | L |
-| `cherry_checked` | cherry | `trees`, `boat-woods`, `leaf-kinds` | no | 2 | M | L |
+| `cherry_checked` | cherry | `trees`, `boat-woods`, `leaf-kinds` | no | 3 | L | L |
 | `chorus_plant` | chorus_plant | none | yes | 14 | L | L |
 | `classic_vines_cave_feature` | vines | `looting`, `multiface-faces`, `nether-vines` +10 | no | 52 | L | L |
 | `crimson_forest_vegetation` | crimson_forest_vegetation | none | no | 0 | H | L |
@@ -118,7 +118,7 @@
 | `lush_caves_ceiling_vegetation` | moss_patch_ceiling | none | no | 0 | H | L |
 | `lush_caves_clay` | lush_caves_clay | none | no | 0 | H | L |
 | `lush_caves_vegetation` | moss_patch | none | no | 0 | H | L |
-| `mangrove_checked` | mangrove | `trees`, `dry-plants`, `growth` | no | 3 | L | L |
+| `mangrove_checked` | mangrove | `trees`, `dry-plants`, `growth` | no | 4 | L | L |
 | `mega_jungle_tree_checked` | mega_jungle_tree | none | no | 1 | M | L |
 | `mega_pine_checked` | mega_pine | none | no | 1 | M | L |
 | `mega_spruce_checked` | mega_spruce | none | no | 1 | M | L |
@@ -126,10 +126,10 @@
 | `monster_room_deep` | monster_room | none | no | 2 | M | L |
 | `mushroom_island_vegetation` | mushroom_island_vegetation | none | no | 0 | H | L |
 | `nether_sprouts` | nether_sprouts | `sprouts-blossoms`, `nether-water` | yes | 0 | H | L |
-| `oak` | oak | `dig`, `dig-creative`, `place` +90 | yes | 16 | L | L |
+| `oak` | oak | `dig`, `dig-creative`, `place` +90 | yes | 18 | L | L |
 | `oak_bees_0002_leaf_litter` | oak_bees_0002_leaf_litter | none | no | 0 | H | L |
 | `oak_bees_002` | oak_bees_002 | none | no | 0 | H | L |
-| `oak_checked` | oak | `dig`, `dig-creative`, `place` +90 | no | 8 | L | L |
+| `oak_checked` | oak | `dig`, `dig-creative`, `place` +90 | no | 9 | L | L |
 | `oak_leaf_litter` | oak_leaf_litter | none | no | 0 | H | L |
 | `orange_poplar` | orange_poplar | `leaf-kinds` | no | 2 | M | L |
 | `orange_poplar_leaf_litter` | orange_poplar_leaf_litter | none | no | 0 | H | L |
@@ -234,7 +234,7 @@
 | `red_mushroom_old_growth` | red_mushroom | `cal1456-world`, `mushroom-meal`, `horsefeed` | no | 7 | L | L |
 | `red_mushroom_swamp` | red_mushroom | `cal1456-world`, `mushroom-meal`, `horsefeed` | no | 7 | L | L |
 | `red_mushroom_taiga` | red_mushroom | `cal1456-world`, `mushroom-meal`, `horsefeed` | no | 7 | L | L |
-| `red_poplar` | red_poplar | none | no | 2 | M | L |
+| `red_poplar` | red_poplar | none | no | 4 | L | L |
 | `red_poplar_leaf_litter` | red_poplar_leaf_litter | none | no | 0 | H | L |
 | `rooted_azalea_tree` | rooted_azalea_tree | none | no | 0 | H | L |
 | `rooted_sulfur_spring` | rooted_sulfur_spring | none | no | 0 | H | L |
@@ -260,9 +260,9 @@
 | `spring_lava_frozen` | spring_lava_frozen | none | no | 0 | H | L |
 | `spring_open` | spring_nether_open | none | no | 0 | H | L |
 | `spring_water` | spring_water | none | no | 0 | H | L |
-| `spruce` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | yes | 8 | L | L |
-| `spruce_checked` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | no | 4 | L | L |
-| `spruce_on_snow` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | no | 4 | L | L |
+| `spruce` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | yes | 10 | L | L |
+| `spruce_checked` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | no | 5 | L | L |
+| `spruce_on_snow` | spruce | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | no | 5 | L | L |
 | `sulfur_pool` | sulfur_pool | none | no | 0 | H | L |
 | `sulfur_spike` | sulfur_spike | `dry-plants`, `cal1445-blocks`, `cal1451-shapes` +1 | yes | 12 | L | L |
 | `sulfur_spike_cluster` | sulfur_spike_cluster | none | no | 0 | H | L |

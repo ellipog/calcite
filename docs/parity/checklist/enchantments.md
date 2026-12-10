@@ -36,7 +36,7 @@
 | `punch` | knockback | `attack`, `duel`, `duel-fire` +15 | yes | 4 | L | H |
 | `quick_charge` | crossbow_charge_time, crossbow_charging_sounds | `crossbow-shots` | yes | 0 | H | H |
 | `respiration` | attributes | none | yes | 1 | M | H |
-| `riptide` | trident_sound, trident_spin_attack_strength | `riptide`, `riptide-hit`, `cal1439-world` +6 | yes | 47 | L | H |
+| `riptide` | trident_sound, trident_spin_attack_strength | `riptide`, `riptide-hit`, `cal1439-world` +6 | yes | 45 | L | H |
 | `sharpness` | damage | `enchant`, `spear-mob-enchanted`, `box-loot-creative` +19 | yes | 5 | L | H |
 | `silk_touch` | block_experience | `lurk-boat`, `lurk-ping`, `pot-break` +6 | yes | 0 | H | H |
 | `smite` | damage | `enchant`, `stand-hits`, `anvil` +1 | yes | 1 | M | H |

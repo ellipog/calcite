@@ -15,7 +15,7 @@
 | `librarian` | `trade-levels` | no | 2 | M | H |
 | `mason` | `trade-levels`, `villager-data-names` | no | 2 | M | H |
 | `nitwit` | none | no | 12 | L | H |
-| `none` | `spawner-eggs`, `wither-roses`, `data-loads` +142 | yes | 17988 | L | H |
+| `none` | `spawner-eggs`, `wither-roses`, `data-loads` +142 | yes | 18295 | L | H |
 | `shepherd` | `trade-levels` | no | 3 | L | H |
 | `toolsmith` | `trade-levels` | no | 3 | L | H |
 | `weaponsmith` | `trade-levels` | no | 5 | L | H |

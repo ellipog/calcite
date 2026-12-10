@@ -231,7 +231,7 @@
 | `block.conduit.activate` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 1 | M | L |
 | `block.conduit.ambient` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 2 | M | L |
 | `block.conduit.ambient.short` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 2 | M | L |
-| `block.conduit.attack.target` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 2 | M | L |
+| `block.conduit.attack.target` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 4 | L | L |
 | `block.conduit.deactivate` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | no | 1 | M | L |
 | `block.copper.break` | copper | `fortune`, `pane-grates`, `data-loads` +29 | no | 0 | H | L |
 | `block.copper.fall` | copper | `fortune`, `pane-grates`, `data-loads` +29 | no | 0 | H | L |
@@ -1956,7 +1956,7 @@
 | `item.nether_wart.plant` | nether_wart | `spawner-kinds`, `menu-destroy`, `brewing` +2 | no | 0 | H | L |
 | `item.ominous_bottle.dispose` | ominous_bottle | `fox-consumables`, `item-modifiers`, `raid-captain` +1 | no | 0 | H | L |
 | `item.saddle.unequip` | saddle | `shear-worn`, `data-loot`, `player-steered-splash` +40 | no | 0 | H | L |
-| `item.shears.snip` | shears | `dig`, `dig-creative`, `dig-timed` +46 | no | 13 | L | L |
+| `item.shears.snip` | shears | `dig`, `dig-creative`, `dig-timed` +46 | no | 14 | L | L |
 | `item.shield.block` | shield | `shield-arrows`, `nether-water`, `piglin-gives` +15 | no | 0 | H | L |
 | `item.shield.break` | shield | `shield-arrows`, `nether-water`, `piglin-gives` +15 | no | 0 | H | L |
 | `item.shovel.flatten` | shovel | `looting`, `fortune`, `campfire-cook` +3 | no | 0 | H | L |

@@ -6,10 +6,10 @@
 |---|---|---|---|---|---|---|
 | `?` | 3 entities: block_display, item_display, text_display | `displays`, `display-slots`, `mannequin-riders` +4 | yes | 0 | H | H |
 | `Allay` | 1 entities: allay | `spawner-pathfinders`, `dispense-more`, `allay-dupe` +17 | yes | 28 | L | H |
-| `AreaEffectCloud` | 1 entities: area_effect_cloud | `lingering-throw`, `landing-data`, `egg-entities` +9 | no | 8 | L | H |
+| `AreaEffectCloud` | 1 entities: area_effect_cloud | `lingering-throw`, `landing-data`, `egg-entities` +9 | no | 9 | L | H |
 | `Armadillo` | 1 entities: armadillo | `armadillo`, `requeue`, `brush` +13 | yes | 22 | L | H |
-| `ArmorStand` | 1 entities: armor_stand | `arrows`, `rod-hooks`, `pack-enchantments` +110 | yes | 74 | L | H |
-| `Arrow` | 1 entities: arrow | `use-containers`, `arrows`, `tipped` +120 | yes | 149 | L | H |
+| `ArmorStand` | 1 entities: armor_stand | `arrows`, `rod-hooks`, `pack-enchantments` +110 | yes | 76 | L | H |
+| `Arrow` | 1 entities: arrow | `use-containers`, `arrows`, `tipped` +120 | yes | 150 | L | H |
 | `Axolotl` | 1 entities: axolotl | `spawner-kinds`, `axolotl-flowing`, `egg-components` +13 | yes | 38 | L | H |
 | `Bat` | 1 entities: bat | `bats`, `cal1485-animals`, `boat-checks` | yes | 28 | L | H |
 | `Bee` | 1 entities: bee | `heart-order`, `lurk-boat`, `lurk-ping` +31 | yes | 63 | L | H |
@@ -41,7 +41,7 @@
 | `Enderman` | 1 entities: enderman | `enderman`, `ender`, `douse` +14 | yes | 21 | L | H |
 | `Endermite` | 1 entities: endermite | `spawner-kinds`, `snow-walkers`, `select` +4 | yes | 11 | L | H |
 | `Evoker` | 1 entities: evoker | `evokers`, `evoked`, `evoker-vexes` +2 | yes | 7 | L | H |
-| `EvokerFangs` | 1 entities: evoker_fangs | `world-commands`, `lightning`, `store-orphans` +4 | yes | 32 | L | H |
+| `EvokerFangs` | 1 entities: evoker_fangs | `world-commands`, `lightning`, `store-orphans` +4 | yes | 33 | L | H |
 | `ExperienceOrb` | 1 entities: experience_orb | `crystal-heart`, `strider-breed`, `soul-sand-items` +12 | no | 61 | L | H |
 | `EyeOfEnder` | 1 entities: eye_of_ender | `use-after`, `sculk-steps`, `eyes` +3 | yes | 28 | L | H |
 | `FallingBlockEntity` | 1 entities: falling_block | `spear-unliving`, `spear-mob-unliving`, `falling-rider` +17 | yes | 29 | L | H |
@@ -50,25 +50,25 @@
 | `Fox` | 1 entities: fox | `fox-eat`, `fox-kit`, `fox-food` +38 | yes | 67 | L | H |
 | `Frog` | 1 entities: frog | `spawner-kinds`, `egg-components`, `goat-ram-stand` +14 | yes | 22 | L | H |
 | `Frostbite` | 1 entities: frostbite | none | no | 13 | L | H |
-| `Ghast` | 1 entities: ghast | `douse`, `ghast-reflect`, `ghast-board` +31 | yes | 29 | L | H |
+| `Ghast` | 1 entities: ghast | `douse`, `ghast-reflect`, `ghast-board` +31 | yes | 30 | L | H |
 | `Giant` | 1 entities: giant | `giants`, `tracking-ranges` | yes | 11 | L | H |
 | `GlowItemFrame` | 1 entities: glow_item_frame | `arrow-unliving`, `hanging`, `hanging-reads` +1 | yes | 1 | M | H |
 | `GlowSquid` | 1 entities: glow_squid | `squid`, `egg-babies-488`, `cal1462-world` +4 | yes | 16 | L | H |
 | `Goat` | 1 entities: goat | `item-functions`, `lurk-boat`, `lurk-ping` +21 | yes | 35 | L | H |
 | `Guardian` | 1 entities: guardian | `spawner-guardians`, `guardian-squid`, `egg-land` +12 | yes | 32 | L | H |
-| `HappyGhast` | 1 entities: happy_ghast | `ghast-board`, `ghast-clouds`, `dispense-more` +20 | yes | 43 | L | H |
+| `HappyGhast` | 1 entities: happy_ghast | `ghast-board`, `ghast-clouds`, `dispense-more` +20 | yes | 45 | L | H |
 | `Hoglin` | 1 entities: hoglin | `ridden-break`, `hoglin-kill`, `hoglins` +12 | yes | 34 | L | H |
 | `Horse` | 1 entities: horse | `spawner-kinds`, `variant-eggs`, `hurt-wards` +56 | yes | 11 | L | H |
 | `Husk` | 1 entities: husk | `spawner-rules`, `pack-enchantments`, `block-paths` +55 | yes | 9 | L | H |
 | `IceBall` | 1 entities: ice_ball | none | no | 12 | L | H |
 | `Illusioner` | 1 entities: illusioner | `illusioners` | yes | 6 | L | H |
-| `Interaction` | 1 entities: interaction | `spear-unliving`, `spear-mob-unliving`, `markers` +7 | yes | 167 | L | H |
+| `Interaction` | 1 entities: interaction | `spear-unliving`, `spear-mob-unliving`, `markers` +7 | yes | 168 | L | H |
 | `IronGolem` | 1 entities: iron_golem | `hearsay`, `gossip-throw`, `spawner-pathfinders` +27 | yes | 24 | L | H |
 | `ItemEntity` | 1 entities: item | `dig-timed`, `use-items`, `items` +723 | yes | 109 | L | H |
 | `ItemFrame` | 1 entities: item_frame | `frame-refused`, `piston-breaks`, `spear-unliving` +28 | yes | 15 | L | H |
-| `LargeFireball` | 1 entities: fireball | `ghast-reflect`, `arrow-thorns`, `owner-thorns` +24 | yes | 8 | L | H |
+| `LargeFireball` | 1 entities: fireball | `ghast-reflect`, `arrow-thorns`, `owner-thorns` +24 | yes | 9 | L | H |
 | `LeashFenceKnotEntity` | 1 entities: leash_knot | `frame-refused`, `piston-breaks`, `spear-unliving` +15 | no | 11 | L | H |
-| `LightningBolt` | 1 entities: lightning_bolt | `omen-convert`, `entity-data-items`, `tp-dimension-hanging` +17 | no | 34 | L | H |
+| `LightningBolt` | 1 entities: lightning_bolt | `omen-convert`, `entity-data-items`, `tp-dimension-hanging` +17 | no | 36 | L | H |
 | `Llama` | 1 entities: llama | `variant-eggs`, `egg-components`, `mob-slots` +22 | yes | 28 | L | H |
 | `LlamaSpit` | 1 entities: llama_spit | `llama-spit-weapon`, `spit-bullet-splash`, `llama-spit` | yes | 10 | L | H |
 | `MagmaCube` | 1 entities: magma_cube | `immune-falls`, `frog-tongue`, `magmacubes` +2 | yes | 13 | L | H |
@@ -79,14 +79,14 @@
 | `MinecartCommandBlock` | 1 entities: command_block_minecart | `cart-command-tick`, `cart-command-tick-new`, `command-carts` +5 | yes | 5 | L | H |
 | `MinecartFurnace` | 1 entities: furnace_minecart | `vehicle-swings`, `vehicle-swings-mate`, `furnace-cart-numbers` +3 | no | 8 | L | H |
 | `MinecartHopper` | 1 entities: hopper_minecart | `hopper-cart-menu`, `vehicle-swings`, `vehicle-swings-mate` +13 | yes | 12 | L | H |
-| `MinecartSpawner` | 1 entities: spawner_minecart | `spawner-cart`, `cal1432-vehicles-leads`, `cal1432-vehicles-leads-mate` | yes | 4 | L | H |
-| `MinecartTNT` | 1 entities: tnt_minecart | `arrow-vehicles`, `tnt-minecarts`, `mobs-12` +14 | yes | 21 | L | H |
+| `MinecartSpawner` | 1 entities: spawner_minecart | `spawner-cart`, `cal1432-vehicles-leads`, `cal1432-vehicles-leads-mate` | yes | 5 | L | H |
+| `MinecartTNT` | 1 entities: tnt_minecart | `arrow-vehicles`, `tnt-minecarts`, `mobs-12` +14 | yes | 22 | L | H |
 | `Mule` | 1 entities: mule | `horse-breed`, `cal1498-baby-growth` | yes | 4 | L | H |
 | `MushroomCow` | 1 entities: mooshroom | `egg-components`, `mooshroom-mycelium`, `shearing` +8 | yes | 14 | L | H |
 | `Nautilus` | 1 entities: nautilus | `water-effects`, `variant-eggs`, `nether-water` +21 | yes | 18 | L | H |
 | `Ocelot` | 1 entities: ocelot | `steered-swim`, `ocelots`, `ocelot-trust` +3 | yes | 18 | L | H |
 | `OminousItemSpawner` | 1 entities: ominous_item_spawner | `tp-dimension-hanging`, `lightning`, `blockents-12` +1 | yes | 37 | L | H |
-| `Painting` | 1 entities: painting | `frame-refused`, `spear-unliving`, `crystal-griefing` +10 | yes | 7 | L | H |
+| `Painting` | 1 entities: painting | `frame-refused`, `spear-unliving`, `crystal-griefing` +10 | yes | 8 | L | H |
 | `Panda` | 1 entities: panda | `pandas`, `panda-eat`, `panda-babies` +6 | yes | 34 | L | H |
 | `Parched` | 1 entities: parched | `bogged` | yes | 2 | M | H |
 | `Parrot` | 1 entities: parrot | `variant-eggs`, `lurk-boat`, `lurk-ping` +22 | yes | 40 | L | H |
@@ -95,7 +95,7 @@
 | `Piglin` | 1 entities: piglin | `spawner-kinds`, `chest-vehicle-anger`, `piglin-drops` +52 | yes | 50 | L | H |
 | `PiglinBrute` | 1 entities: piglin_brute | `brute-kill`, `brute-respawn`, `rider-look` +4 | yes | 10 | L | H |
 | `Pillager` | 1 entities: pillager | `raid-hurt`, `raid-banner`, `raid-patrolling` +23 | yes | 10 | L | H |
-| `Player` | 1 entities: player | `dig`, `dig-creative`, `thorns` +441 | yes | 376 | L | H |
+| `Player` | 1 entities: player | `dig`, `dig-creative`, `thorns` +441 | yes | 380 | L | H |
 | `PolarBear` | 1 entities: polar_bear | `polar-bears`, `polar-cub`, `polar-anger` +5 | yes | 17 | L | H |
 | `PrimedTnt` | 1 entities: tnt | `requeue-moves`, `requeue`, `adventure-checks` +57 | yes | 42 | L | H |
 | `Pufferfish` | 1 entities: pufferfish | `shulker-border`, `puffer-team`, `puffer-fearless` +7 | yes | 15 | L | H |
@@ -119,7 +119,7 @@
 | `Squid` | 1 entities: squid | `guardian-squid`, `shulker-border`, `squid-away` +10 | yes | 21 | L | H |
 | `Stray` | 1 entities: stray | `stray-bow`, `freezing`, `husk-camels` +1 | yes | 10 | L | H |
 | `Strider` | 1 entities: strider | `freeze-damage`, `strider-breed`, `camel-mob-rider` +13 | yes | 36 | L | H |
-| `SulfurCube` | 1 entities: sulfur_cube | `spawner-kinds`, `nether-water`, `hot-cube` +20 | yes | 69 | L | H |
+| `SulfurCube` | 1 entities: sulfur_cube | `spawner-kinds`, `nether-water`, `hot-cube` +20 | yes | 70 | L | H |
 | `Tadpole` | 1 entities: tadpole | `tadpoles`, `spawn-egg-kinds`, `leash-convert` +3 | yes | 21 | L | H |
 | `ThrownEgg` | 1 entities: egg | `fox-kit`, `spawner-eggs`, `variant-eggs` +62 | yes | 7 | L | H |
 | `ThrownEnderpearl` | 1 entities: ender_pearl | `charge-blocks`, `watched-uses`, `watched-uses-mate` +10 | yes | 19 | L | H |
@@ -134,16 +134,16 @@
 | `Villager` | 1 entities: villager | `traders`, `cure`, `villager` +140 | yes | 83 | L | H |
 | `Vindicator` | 1 entities: vindicator | `death-names`, `wandering-trader`, `vindicators` +13 | yes | 5 | L | H |
 | `WanderingTrader` | 1 entities: wandering_trader | `trade-teleport`, `wandering-trader`, `drowned-axolotls` +11 | yes | 14 | L | H |
-| `Warden` | 1 entities: warden | `warden-ice`, `lent-sources`, `sculk-shriek` +25 | yes | 47 | L | H |
-| `WindCharge` | 1 entities: wind_charge | `portal-stuck`, `gateway-reads`, `charge-blocks` +13 | yes | 10 | L | H |
+| `Warden` | 1 entities: warden | `warden-ice`, `lent-sources`, `sculk-shriek` +25 | yes | 48 | L | H |
+| `WindCharge` | 1 entities: wind_charge | `portal-stuck`, `gateway-reads`, `charge-blocks` +13 | yes | 12 | L | H |
 | `Witch` | 1 entities: witch | `skeleton`, `omen-convert`, `lightning` +7 | yes | 16 | L | H |
-| `WitherBoss` | 1 entities: wither | `creeper-heads`, `wither-roses`, `nether-water` +28 | yes | 24 | L | H |
+| `WitherBoss` | 1 entities: wither | `creeper-heads`, `wither-roses`, `nether-water` +28 | yes | 25 | L | H |
 | `WitherSkeleton` | 1 entities: wither_skeleton | `creeper-heads`, `piglin-wither`, `withered` +3 | yes | 11 | L | H |
 | `WitherSkull` | 1 entities: wither_skull | `wither-roses`, `wither-skulls`, `skull-fire` +5 | yes | 14 | L | H |
-| `Wolf` | 1 entities: wolf | `wolf-foxes`, `sweep-pets`, `variant-eggs` +55 | yes | 57 | L | H |
+| `Wolf` | 1 entities: wolf | `wolf-foxes`, `sweep-pets`, `variant-eggs` +55 | yes | 60 | L | H |
 | `Zoglin` | 1 entities: zoglin | `hoglin-kill`, `wolf-alert-owner`, `zoglins` +7 | yes | 18 | L | H |
 | `Zombie` | 1 entities: zombie | `enchant`, `protect`, `thorns` +178 | yes | 54 | L | H |
 | `ZombieHorse` | 1 entities: zombie_horse | `undead-horses`, `goat-ram-stand`, `piglin-spear-mount` +4 | yes | 9 | L | H |
 | `ZombieNautilus` | 1 entities: zombie_nautilus | `variant-eggs`, `drowned-land`, `riders-if` +9 | yes | 8 | L | H |
-| `ZombieVillager` | 1 entities: zombie_villager | `cure`, `cure-kept`, `zombie-doors` +12 | yes | 17 | L | H |
+| `ZombieVillager` | 1 entities: zombie_villager | `cure`, `cure-kept`, `zombie-doors` +12 | yes | 18 | L | H |
 | `ZombifiedPiglin` | 1 entities: zombified_piglin | `chest-vehicle-anger`, `stray-bow`, `crystal-blame` +12 | yes | 17 | L | H |

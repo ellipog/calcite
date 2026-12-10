@@ -95,7 +95,7 @@
 | `OcelotAttackGoal` | cat, ocelot | `sweep-pets`, `variant-eggs`, `immune-falls` +37 | no | 6 | L | H |
 | `OcelotAvoidEntityGoal` | ocelot | `steered-swim`, `ocelots`, `ocelot-trust` +3 | no | 1 | M | H |
 | `OcelotTemptGoal` | ocelot | `steered-swim`, `ocelots`, `ocelot-trust` +3 | no | 2 | M | H |
-| `OfferFlowerGoal` | iron_golem | `hearsay`, `gossip-throw`, `spawner-pathfinders` +27 | no | 10 | L | H |
+| `OfferFlowerGoal` | iron_golem | `hearsay`, `gossip-throw`, `spawner-pathfinders` +27 | no | 14 | L | H |
 | `OpenDoorGoal` | evoker, illusioner, pillager, vindicator | `raid-hurt`, `raid-banner`, `raid-patrolling` +42 | no | 0 | H | H |
 | `OwnerHurtByTargetGoal` | wolf | `wolf-foxes`, `sweep-pets`, `variant-eggs` +55 | no | 5 | L | H |
 | `OwnerHurtTargetGoal` | wolf | `wolf-foxes`, `sweep-pets`, `variant-eggs` +55 | no | 7 | L | H |

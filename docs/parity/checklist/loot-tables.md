@@ -1449,11 +1449,11 @@
 | `harvest/cave_vine` | `hive-shear`, `fox-vines`, `growth` +1 | no | 6 | L | M |
 | `harvest/sweet_berry_bush` | `hive-shear`, `fox-berries`, `berry-heard` +6 | no | 2 | L | M |
 | `pots/trial_chambers/corridor` | `loot-unpack` | no | 0 | L | M |
-| `shearing/bogged` | `bogshear` | no | 4 | L | M |
+| `shearing/bogged` | `bogshear` | no | 6 | L | M |
 | `shearing/mooshroom` | `shearing`, `dispense-entities`, `leash-convert` +1 | no | 3 | L | M |
 | `shearing/mooshroom/brown` | `shearing`, `dispense-entities`, `leash-convert` +1 | no | 0 | L | M |
 | `shearing/mooshroom/red` | `shearing`, `dispense-entities`, `leash-convert` +1 | no | 0 | L | M |
-| `shearing/sheep` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 4 | L | M |
+| `shearing/sheep` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 6 | L | M |
 | `shearing/sheep/black` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
 | `shearing/sheep/blue` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
 | `shearing/sheep/brown` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
@@ -1470,7 +1470,7 @@
 | `shearing/sheep/red` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
 | `shearing/sheep/white` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
 | `shearing/sheep/yellow` | `dispenser-events`, `use-vibrations`, `shearing` +9 | no | 0 | L | M |
-| `shearing/snow_golem` | `snow-golem-shear`, `dispense-entities` | no | 4 | L | M |
+| `shearing/snow_golem` | `snow-golem-shear`, `dispense-entities` | no | 6 | L | M |
 | `spawners/ominous/trial_chamber/consumables` | `trial-spawners`, `trial-pair`, `fox-consumables` +2 | no | 14 | L | M |
 | `spawners/ominous/trial_chamber/key` | `crafts`, `items`, `vaults` +19 | no | 14 | L | M |
 | `spawners/trial_chamber/consumables` | `trial-spawners`, `trial-pair`, `fox-consumables` +2 | no | 2 | L | M |

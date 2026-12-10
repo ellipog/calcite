@@ -25,7 +25,7 @@
 | `keep_inventory` | `rule-quoted`, `rule-screen`, `gamerules` +13 | yes | 33 | L | M |
 | `lava_source_conversion` | `fluid-mixing` | yes | 22 | L | M |
 | `limited_crafting` | `limited-crafting`, `rule-screen-told`, `gamerules` | yes | 19 | L | M |
-| `locator_bar` | `mob-waypoints`, `waypoint-view`, `gamerules` | yes | 35 | L | M |
+| `locator_bar` | `mob-waypoints`, `waypoint-view`, `gamerules` | yes | 36 | L | M |
 | `log_admin_commands` | none | yes | 7 | L | M |
 | `max_block_modifications` | none | yes | 28 | L | M |
 | `max_command_forks` | `command-limits` | yes | 9 | L | M |
@@ -35,15 +35,15 @@
 | `max_snow_accumulation_height` | `snow-ice` | yes | 16 | L | M |
 | `mob_drops` | `cal1453-animals`, `cal1479-combat-interact`, `death-loot` | yes | 45 | L | M |
 | `mob_explosion_drop_decay` | none | no | 9 | L | M |
-| `mob_griefing` | `creeper-heads`, `crystal-griefing`, `nautilus-stand` +20 | yes | 160 | L | M |
+| `mob_griefing` | `creeper-heads`, `crystal-griefing`, `nautilus-stand` +20 | yes | 162 | L | M |
 | `natural_health_regeneration` | `effects-parity`, `cal1433-world`, `cal1433-pair` +58 | yes | 11 | L | M |
 | `player_movement_check` | `cal1470-world`, `cal1477-movement` | yes | 11 | L | M |
 | `players_nether_portal_creative_delay` | none | no | 13 | L | M |
 | `players_nether_portal_default_delay` | none | no | 15 | L | M |
 | `players_sleeping_percentage` | none | yes | 13 | L | M |
-| `projectiles_can_break_blocks` | none | yes | 23 | L | M |
+| `projectiles_can_break_blocks` | none | yes | 24 | L | M |
 | `pvp` | `cal1433-pair`, `cal1433-pair-mate`, `cal1439-pair` +7 | yes | 50 | L | M |
-| `raids` | `rabbit-garden`, `raid-pair`, `raid-lost` +1 | yes | 231 | L | M |
+| `raids` | `rabbit-garden`, `raid-pair`, `raid-lost` +1 | yes | 233 | L | M |
 | `random_tick_speed` | `farmland-dry`, `vehicle-swings`, `leaves-decay` +121 | yes | 32 | L | M |
 | `reduced_debug_info` | `rule-screen-told`, `gamerules` | yes | 15 | L | M |
 | `respawn_radius` | `cal1495-respawn-shulker`, `cal1495-respawn-shulker-mate`, `spawn-colliders` | yes | 31 | L | M |

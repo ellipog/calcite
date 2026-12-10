@@ -29,7 +29,7 @@
 | `andesite_wall` | crafting_shaped → andesite_wall | none | no | 1 | L | M |
 | `andesite_wall_from_andesite_stonecutting` | stonecutting → andesite_wall | none | no | 0 | L | M |
 | `anvil` | crafting_shaped → anvil | none | yes | 99 | L | M |
-| `armor_stand` | crafting_shaped → armor_stand | `select`, `select-mate`, `world-commands` +1 | yes | 35 | L | M |
+| `armor_stand` | crafting_shaped → armor_stand | `select`, `select-mate`, `world-commands` +1 | yes | 36 | L | M |
 | `arrow` | crafting_shaped → arrow | `nether-water`, `select`, `select-mate` +1 | yes | 542 | L | M |
 | `baked_potato` | smelting → baked_potato | none | no | 0 | L | M |
 | `baked_potato_from_campfire_cooking` | campfire_cooking → baked_potato | none | no | 0 | L | M |
@@ -462,7 +462,7 @@
 | `brown_wool_slab` | crafting_shaped → brown_wool_slab | none | no | 0 | L | M |
 | `brown_wool_stairs` | crafting_shaped → brown_wool_stairs | none | no | 0 | L | M |
 | `brush` | crafting_shaped → brush | `picks`, `cal1466-world`, `watched-swings` +1 | yes | 52 | L | M |
-| `bucket` | crafting_shaped → bucket | `nether-water`, `pack-recipes`, `cal1466-world` +2 | yes | 229 | L | M |
+| `bucket` | crafting_shaped → bucket | `nether-water`, `pack-recipes`, `cal1466-world` +2 | yes | 230 | L | M |
 | `bundle` | crafting_shaped → bundle | `world-commands`, `strict-results`, `cal1466-world` +3 | yes | 131 | L | M |
 | `cake` | crafting_shaped → cake | none | yes | 22 | L | M |
 | `calcite_pillar` | crafting_shaped → calcite_pillar | none | no | 0 | L | M |
@@ -588,7 +588,7 @@
 | `comparator` | crafting_shaped → comparator | `loot-unpack`, `loot-hoppers`, `cal1466-world` +2 | yes | 66 | L | M |
 | `compass` | crafting_shaped → compass | none | yes | 20 | L | M |
 | `composter` | crafting_shaped → composter | `composter-hoppers` | yes | 50 | L | M |
-| `conduit` | crafting_shaped → conduit | none | yes | 68 | L | M |
+| `conduit` | crafting_shaped → conduit | none | yes | 70 | L | M |
 | `cooked_beef` | smelting → cooked_beef | none | no | 0 | L | M |
 | `cooked_beef_from_campfire_cooking` | campfire_cooking → cooked_beef | none | no | 0 | L | M |
 | `cooked_beef_from_smoking` | smoking → cooked_beef | none | no | 0 | L | M |
@@ -649,7 +649,7 @@
 | `cracked_nether_bricks` | smelting → cracked_nether_bricks | none | no | 0 | L | M |
 | `cracked_polished_blackstone_bricks` | smelting → cracked_polished_blackstone_bricks | none | no | 1 | L | M |
 | `cracked_stone_bricks` | smelting → cracked_stone_bricks | none | no | 3 | L | M |
-| `crafter` | crafting_shaped → crafter | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 112 | L | M |
+| `crafter` | crafting_shaped → crafter | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 113 | L | M |
 | `crafting_table` | crafting_shaped → crafting_table | `limited-crafting`, `picks`, `select` +12 | yes | 9 | L | M |
 | `creaking_heart` | crafting_shaped → creaking_heart | `nether-water`, `world-commands` | yes | 16 | L | M |
 | `creeper_banner_pattern` | crafting_shapeless → creeper_banner_pattern | none | no | 0 | L | M |
@@ -729,7 +729,7 @@
 | `dark_prismarine_stairs` | crafting_shaped → dark_prismarine_stairs | none | no | 0 | L | M |
 | `dark_prismarine_stairs_from_dark_prismarine_stonecutting` | stonecutting → dark_prismarine_stairs | none | no | 0 | L | M |
 | `daylight_detector` | crafting_shaped → daylight_detector | none | yes | 6 | L | M |
-| `decorated_pot` | crafting_decorated_pot → decorated_pot | `crafter-specials`, `loot-unpack`, `cal1466-world` | yes | 32 | L | M |
+| `decorated_pot` | crafting_decorated_pot → decorated_pot | `crafter-specials`, `loot-unpack`, `cal1466-world` | yes | 33 | L | M |
 | `decorated_pot_simple` | crafting_shaped → decorated_pot | `crafter-specials`, `loot-unpack`, `cal1466-world` | no | 0 | L | M |
 | `deepslate` | smelting → deepslate | none | no | 12 | L | M |
 | `deepslate_brick_slab` | crafting_shaped → deepslate_brick_slab | none | no | 0 | L | M |
@@ -798,7 +798,7 @@
 | `diorite_stairs_from_diorite_stonecutting` | stonecutting → diorite_stairs | none | no | 0 | L | M |
 | `diorite_wall` | crafting_shaped → diorite_wall | none | no | 1 | L | M |
 | `diorite_wall_from_diorite_stonecutting` | stonecutting → diorite_wall | none | no | 0 | L | M |
-| `dispenser` | crafting_shaped → dispenser | `cal1458-redstone`, `cal1483-growth` | yes | 142 | L | M |
+| `dispenser` | crafting_shaped → dispenser | `cal1458-redstone`, `cal1483-growth` | yes | 145 | L | M |
 | `dried_ghast` | crafting_shaped → dried_ghast | none | yes | 8 | L | M |
 | `dried_kelp` | crafting_shapeless → dried_kelp | none | no | 0 | L | M |
 | `dried_kelp_block` | crafting_shaped → dried_kelp_block | none | no | 0 | L | M |
@@ -806,7 +806,7 @@
 | `dried_kelp_from_smelting` | smelting → dried_kelp | none | no | 0 | L | M |
 | `dried_kelp_from_smoking` | smoking → dried_kelp | none | no | 0 | L | M |
 | `dripstone_block` | crafting_shaped → dripstone_block | none | no | 4 | L | M |
-| `dropper` | crafting_shaped → dropper | `cart-droppers`, `nether-water`, `dropper-entities` +2 | yes | 62 | L | M |
+| `dropper` | crafting_shaped → dropper | `cart-droppers`, `nether-water`, `dropper-entities` +2 | yes | 66 | L | M |
 | `dune_armor_trim_smithing_template` | crafting_shaped → dune_armor_trim_smithing_template | none | no | 0 | L | M |
 | `dune_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
 | `dye_black_bed` | crafting_shapeless → black_bed | none | no | 0 | L | M |
@@ -928,7 +928,7 @@
 | `emerald_from_smelting_deepslate_emerald_ore` | smelting → emerald | `world-commands` | no | 0 | L | M |
 | `emerald_from_smelting_emerald_ore` | smelting → emerald | `world-commands` | no | 0 | L | M |
 | `enchanting_table` | crafting_shaped → enchanting_table | none | yes | 13 | L | M |
-| `end_crystal` | crafting_shaped → end_crystal | `world-commands` | yes | 16 | L | M |
+| `end_crystal` | crafting_shaped → end_crystal | `world-commands` | yes | 22 | L | M |
 | `end_rod` | crafting_shaped → end_rod | none | no | 0 | L | M |
 | `end_stone_brick_slab` | crafting_shaped → end_stone_brick_slab | none | no | 0 | L | M |
 | `end_stone_brick_slab_from_end_stone_bricks_stonecutting` | stonecutting → end_stone_brick_slab | none | no | 1 | L | M |
@@ -962,7 +962,7 @@
 | `fermented_spider_eye` | crafting_shapeless → fermented_spider_eye | none | no | 0 | L | M |
 | `field_masoned_banner_pattern` | crafting_shapeless → field_masoned_banner_pattern | none | no | 0 | L | M |
 | `fire_charge` | crafting_shapeless → fire_charge | none | yes | 17 | L | M |
-| `firework_rocket` | crafting_special_firework_rocket → firework_rocket | `crafts` | yes | 28 | L | M |
+| `firework_rocket` | crafting_special_firework_rocket → firework_rocket | `crafts` | yes | 29 | L | M |
 | `firework_rocket_simple` | crafting_shapeless → firework_rocket | `crafts` | no | 0 | L | M |
 | `firework_star` | crafting_special_firework_star → firework_star | `pack-recipes` | yes | 1 | L | M |
 | `firework_star_fade` | crafting_special_firework_star_fade → firework_star | `pack-recipes` | no | 0 | L | M |
@@ -1066,7 +1066,7 @@
 | `honey_block` | crafting_shaped → honey_block | `crafts` | yes | 15 | L | M |
 | `honey_bottle` | crafting_shapeless → honey_bottle | `crafts`, `crafter-craft` | yes | 3 | L | M |
 | `honeycomb_block` | crafting_shaped → honeycomb_block | none | yes | 0 | L | M |
-| `hopper` | crafting_shaped → hopper | `dropper-entities`, `tickers`, `crafter-into` +8 | yes | 194 | L | M |
+| `hopper` | crafting_shaped → hopper | `dropper-entities`, `tickers`, `crafter-into` +8 | yes | 196 | L | M |
 | `hopper_minecart` | crafting_shapeless → hopper_minecart | `dropper-entities` | yes | 10 | L | M |
 | `host_armor_trim_smithing_template` | crafting_shaped → host_armor_trim_smithing_template | none | no | 0 | L | M |
 | `host_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
@@ -1098,7 +1098,7 @@
 | `iron_trapdoor` | crafting_shaped → iron_trapdoor | none | no | 0 | L | M |
 | `item_frame` | crafting_shaped → item_frame | `cal1466-world`, `cal1472-redstone`, `watched-swings` +1 | yes | 20 | L | M |
 | `jack_o_lantern` | crafting_shaped → jack_o_lantern | none | no | 7 | L | M |
-| `jukebox` | crafting_shaped → jukebox | `tickers`, `auto-template`, `block-entity-gaps` +1 | yes | 80 | L | M |
+| `jukebox` | crafting_shaped → jukebox | `tickers`, `auto-template`, `block-entity-gaps` +1 | yes | 82 | L | M |
 | `jungle_boat` | crafting_shaped → jungle_boat | none | no | 5 | L | M |
 | `jungle_button` | crafting_shapeless → jungle_button | none | no | 0 | L | M |
 | `jungle_chest_boat` | crafting_shapeless → jungle_chest_boat | none | no | 6 | L | M |
@@ -1122,7 +1122,7 @@
 | `lapis_lazuli_from_blasting_lapis_ore` | blasting → lapis_lazuli | none | no | 0 | L | M |
 | `lapis_lazuli_from_smelting_deepslate_lapis_ore` | smelting → lapis_lazuli | none | no | 0 | L | M |
 | `lapis_lazuli_from_smelting_lapis_ore` | smelting → lapis_lazuli | none | no | 0 | L | M |
-| `lead` | crafting_shaped → lead | `cal1458-redstone` | yes | 122 | L | M |
+| `lead` | crafting_shaped → lead | `cal1458-redstone` | yes | 123 | L | M |
 | `leaf_litter` | smelting → leaf_litter | none | no | 0 | L | M |
 | `leather` | crafting_shaped → leather | none | yes | 10 | L | M |
 | `leather_boots` | crafting_shaped → leather_boots | none | no | 3 | L | M |
@@ -1257,12 +1257,12 @@
 | `mangrove_stairs` | crafting_shaped → mangrove_stairs | none | no | 0 | L | M |
 | `mangrove_trapdoor` | crafting_shaped → mangrove_trapdoor | none | no | 0 | L | M |
 | `mangrove_wood` | crafting_shaped → mangrove_wood | none | no | 0 | L | M |
-| `map` | crafting_shaped → map | `nether-water`, `crafter-maps`, `map-extending` +5 | yes | 731 | L | M |
+| `map` | crafting_shaped → map | `nether-water`, `crafter-maps`, `map-extending` +5 | yes | 732 | L | M |
 | `map_cloning` | crafting_transmute | `cal1480-signs-maps-bolts` | no | 0 | L | M |
 | `map_extending` | crafting_special_mapextending | `map-extending`, `world-commands` | yes | 0 | L | M |
 | `melon` | crafting_shapeless → melon | none | yes | 10 | L | M |
 | `melon_seeds` | crafting_shapeless → melon_seeds | none | no | 4 | L | M |
-| `minecart` | crafting_shaped → minecart | `cart-droppers`, `nether-water`, `dropper-entities` +2 | yes | 413 | L | M |
+| `minecart` | crafting_shaped → minecart | `cart-droppers`, `nether-water`, `dropper-entities` +2 | yes | 415 | L | M |
 | `mojang_banner_pattern` | crafting_shapeless → mojang_banner_pattern | none | no | 0 | L | M |
 | `moss_carpet` | crafting_shaped → moss_carpet | `cal1466-world` | yes | 0 | L | M |
 | `mossy_cobblestone_from_moss_block` | crafting_shapeless → mossy_cobblestone | none | no | 0 | L | M |
@@ -1723,7 +1723,7 @@
 | `sentry_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
 | `shaper_armor_trim_smithing_template` | crafting_shaped → shaper_armor_trim_smithing_template | none | no | 0 | L | M |
 | `shaper_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
-| `shears` | crafting_shaped → shears | `cal1458-redstone`, `cal1466-world`, `watched-swings` +1 | yes | 92 | L | M |
+| `shears` | crafting_shaped → shears | `cal1458-redstone`, `cal1466-world`, `watched-swings` +1 | yes | 97 | L | M |
 | `shield` | crafting_shaped → shield | `nether-water`, `select`, `select-mate` | yes | 18 | L | M |
 | `shield_decoration` | crafting_special_shielddecoration → shield | `nether-water`, `select`, `select-mate` | yes | 0 | L | M |
 | `shulker_box` | crafting_shaped → shulker_box | `world-commands`, `cal1458-redstone`, `cal1484-maps-cushion` | yes | 58 | L | M |
@@ -1755,7 +1755,7 @@
 | `smooth_stone_slab_from_smooth_stone_stonecutting` | stonecutting → smooth_stone_slab | none | no | 0 | L | M |
 | `snout_armor_trim_smithing_template` | crafting_shaped → snout_armor_trim_smithing_template | none | no | 0 | L | M |
 | `snout_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
-| `snow` | crafting_shaped → snow | `watched-swings`, `watched-swings-mate` | yes | 301 | L | M |
+| `snow` | crafting_shaped → snow | `watched-swings`, `watched-swings-mate` | yes | 300 | L | M |
 | `snow_block` | crafting_shaped → snow_block | `strict-results` | no | 20 | L | M |
 | `snow_brick_slab` | crafting_shaped → snow_brick_slab | none | no | 0 | L | M |
 | `snow_brick_stairs` | crafting_shaped → snow_brick_stairs | none | no | 0 | L | M |
@@ -1866,14 +1866,14 @@
 | `suspicious_stew_from_torchflower` | crafting_shapeless → suspicious_stew | none | no | 0 | L | M |
 | `suspicious_stew_from_white_tulip` | crafting_shapeless → suspicious_stew | none | no | 0 | L | M |
 | `suspicious_stew_from_wither_rose` | crafting_shapeless → suspicious_stew | none | no | 0 | L | M |
-| `target` | crafting_shaped → target | `select`, `select-mate`, `world-commands` | yes | 3130 | L | M |
+| `target` | crafting_shaped → target | `select`, `select-mate`, `world-commands` | yes | 3184 | L | M |
 | `terracotta` | smelting → terracotta | none | yes | 7 | L | M |
 | `tide_armor_trim_smithing_template` | crafting_shaped → tide_armor_trim_smithing_template | none | no | 0 | L | M |
 | `tide_armor_trim_smithing_template_smithing_trim` | smithing_trim | none | no | 0 | L | M |
 | `tinted_glass` | crafting_shaped → tinted_glass | none | yes | 1 | L | M |
 | `tipped_arrow` | crafting_imbue → tipped_arrow | none | no | 10 | L | M |
-| `tnt` | crafting_shaped → tnt | `world-commands`, `cal1472-redstone`, `cal1483-growth` | yes | 61 | L | M |
-| `tnt_minecart` | crafting_shapeless → tnt_minecart | none | yes | 11 | L | M |
+| `tnt` | crafting_shaped → tnt | `world-commands`, `cal1472-redstone`, `cal1483-growth` | yes | 62 | L | M |
+| `tnt_minecart` | crafting_shapeless → tnt_minecart | none | yes | 12 | L | M |
 | `torch` | crafting_shaped → torch | `select`, `select-mate`, `world-commands` | yes | 42 | L | M |
 | `trapped_chest` | crafting_shapeless → trapped_chest | `cal1472-redstone` | yes | 29 | L | M |
 | `tripwire_hook` | crafting_shaped → tripwire_hook | `cal1458-redstone`, `cal1483-growth` | no | 13 | L | M |

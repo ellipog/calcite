@@ -27,7 +27,7 @@
 | `adventure/play_jukebox_in_meadows` | item_used_on_block | none | no | 3 | L | M |
 | `adventure/read_power_of_chiseled_bookshelf` | placed_block | none | no | 0 | L | M |
 | `adventure/revaulting` | item_used_on_block | none | no | 0 | L | M |
-| `adventure/root` | entity_killed_player, player_killed_entity | `death-credit` | yes | 1017 | L | M |
+| `adventure/root` | entity_killed_player, player_killed_entity | `death-credit` | yes | 1021 | L | M |
 | `adventure/salvage_sherd` | player_generates_container_loot, inventory_changed | none | no | 0 | L | M |
 | `adventure/shoot_arrow` | player_hurt_entity | `cal1496-combat-villagers`, `cal1496-pvp-arrows`, `cal1496-pvp-arrows-mate` | no | 2 | L | M |
 | `adventure/sleep_in_bed` | slept_in_bed | none | yes | 1 | L | M |
@@ -60,7 +60,7 @@
 | `end/kill_dragon` | player_killed_entity | none | yes | 0 | L | M |
 | `end/levitate` | levitation | none | yes | 1 | L | M |
 | `end/respawn_dragon` | summoned_entity | none | no | 2 | L | M |
-| `end/root` | changed_dimension | none | yes | 1017 | L | M |
+| `end/root` | changed_dimension | none | yes | 1021 | L | M |
 | `husbandry/allay_deliver_cake_to_note_block` | allay_drop_item_on_block | none | no | 0 | L | M |
 | `husbandry/allay_deliver_item_to_player` | thrown_item_picked_up_by_player | none | no | 0 | L | M |
 | `husbandry/axolotl_in_a_bucket` | filled_bucket | none | no | 0 | L | M |
@@ -82,7 +82,7 @@
 | `husbandry/remove_wolf_armor` | player_sheared_equipment | none | no | 0 | L | M |
 | `husbandry/repair_wolf_armor` | player_interacted_with_entity | `cal1476-combat-animals` | no | 0 | L | M |
 | `husbandry/ride_a_boat_with_a_goat` | started_riding | `cal1471-world` | no | 0 | L | M |
-| `husbandry/root` | consume_item | none | yes | 1017 | L | M |
+| `husbandry/root` | consume_item | none | yes | 1021 | L | M |
 | `husbandry/safely_harvest_honey` | item_used_on_block | none | no | 0 | L | M |
 | `husbandry/silk_touch_nest` | bee_nest_destroyed | `cal1466-pair`, `cal1466-pair-mate` | no | 0 | L | M |
 | `husbandry/tactical_fishing` | filled_bucket | none | no | 0 | L | M |
@@ -112,7 +112,7 @@
 | `nether/return_to_sender` | player_killed_entity | `ghast-reflect` | no | 0 | L | M |
 | `nether/ride_strider` | item_durability_changed | none | yes | 0 | L | M |
 | `nether/ride_strider_in_overworld_lava` | ride_entity_in_lava | none | no | 3 | L | M |
-| `nether/root` | changed_dimension | `picks` | yes | 1017 | L | M |
+| `nether/root` | changed_dimension | `picks` | yes | 1021 | L | M |
 | `nether/summon_wither` | summoned_entity | `cal1446-pair`, `cal1446-pair-mate` | no | 0 | L | M |
 | `nether/uneasy_alliance` | player_killed_entity | none | no | 0 | L | M |
 | `story/cure_zombie_villager` | cured_zombie_villager | none | no | 0 | L | M |
@@ -127,7 +127,7 @@
 | `story/mine_diamond` | inventory_changed | none | no | 0 | L | M |
 | `story/mine_stone` | inventory_changed | `picks`, `world-commands`, `loot-predicates` | no | 0 | L | M |
 | `story/obtain_armor` | inventory_changed | none | no | 0 | L | M |
-| `story/root` | inventory_changed | `picks`, `select`, `select-mate` +3 | yes | 1019 | L | M |
+| `story/root` | inventory_changed | `picks`, `select`, `select-mate` +3 | yes | 1023 | L | M |
 | `story/shiny_gear` | inventory_changed | none | no | 0 | L | M |
 | `story/smelt_iron` | inventory_changed | `world-commands` | no | 0 | L | M |
 | `story/upgrade_tools` | inventory_changed | `world-commands` | no | 0 | L | M |

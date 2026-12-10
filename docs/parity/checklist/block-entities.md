@@ -18,23 +18,23 @@
 | `chiseled_bookshelf` | chiseled_bookshelf | `use-books`, `shelf-commands`, `bookshelf-hoppers` +5 | yes | 19 | L | M |
 | `command_block` | chain_command_block, command_block, repeating_command_block | `dig`, `dig-creative`, `dig-timed` +30 | yes | 27 | L | M |
 | `comparator` | comparator | `use`, `detector-loot`, `redstone-gaps` +39 | yes | 66 | L | M |
-| `conduit` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | yes | 68 | L | M |
-| `copper_golem_statue` | copper_golem_statue, exposed_copper_golem_statue, oxidized_copper_golem_statue, waxed_copper_golem_statue +4 | `data-loads`, `pick-data`, `golem-statue` +2 | yes | 4 | L | M |
-| `crafter` | crafter | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 112 | L | M |
+| `conduit` | conduit | `conduit`, `conduit-kept`, `hanging-chains` +2 | yes | 70 | L | M |
+| `copper_golem_statue` | copper_golem_statue, exposed_copper_golem_statue, oxidized_copper_golem_statue, waxed_copper_golem_statue +4 | `data-loads`, `pick-data`, `golem-statue` +2 | yes | 8 | L | M |
+| `crafter` | crafter | `cart-droppers`, `nether-water`, `crafter-specials` +23 | yes | 113 | L | M |
 | `creaking_heart` | creaking_heart | `nether-water`, `heart-order`, `looting-shot` +11 | yes | 16 | L | M |
 | `daylight_detector` | daylight_detector | `use`, `cal1468-redstone` | yes | 6 | L | M |
-| `decorated_pot` | decorated_pot | `spill`, `use-books`, `adventure-checks` +15 | yes | 32 | L | M |
-| `dispenser` | dispenser | `place-creative`, `use-containers`, `arrow-thorns` +38 | yes | 142 | L | M |
-| `dropper` | dropper | `cart-droppers`, `nether-water`, `bundle-containers` +7 | yes | 62 | L | M |
+| `decorated_pot` | decorated_pot | `spill`, `use-books`, `adventure-checks` +15 | yes | 33 | L | M |
+| `dispenser` | dispenser | `place-creative`, `use-containers`, `arrow-thorns` +38 | yes | 145 | L | M |
+| `dropper` | dropper | `cart-droppers`, `nether-water`, `bundle-containers` +7 | yes | 66 | L | M |
 | `enchanting_table` | enchanting_table | `enchanting` | yes | 13 | L | M |
-| `end_gateway` | end_gateway | `gateway-reads`, `gateways`, `hit-events` +6 | yes | 23 | L | M |
+| `end_gateway` | end_gateway | `gateway-reads`, `gateways`, `hit-events` +6 | yes | 25 | L | M |
 | `end_portal` | end_portal | `glide`, `rocket-portal`, `fortune` +332 | yes | 20 | L | M |
 | `ender_chest` | ender_chest | `use-containers`, `cal1478-redstone`, `old-player` +1 | yes | 10 | L | M |
 | `furnace` | blast_furnace, furnace | `spill`, `place`, `vehicle-swings` +21 | yes | 137 | L | M |
 | `hanging_sign` | acacia_hanging_sign, acacia_wall_hanging_sign, bamboo_hanging_sign, bamboo_wall_hanging_sign +22 | `place-more`, `signs`, `hanging-chains` | no | 15 | L | M |
-| `hopper` | hopper | `spill`, `place-creative`, `use-containers` +48 | yes | 194 | L | M |
+| `hopper` | hopper | `spill`, `place-creative`, `use-containers` +48 | yes | 196 | L | M |
 | `jigsaw` | jigsaw | `commands-4`, `op-screens`, `suggest-registries` +26 | yes | 121 | L | M |
-| `jukebox` | jukebox | `spill`, `use-books`, `data-loads` +12 | yes | 80 | L | M |
+| `jukebox` | jukebox | `spill`, `use-books`, `data-loads` +12 | yes | 82 | L | M |
 | `lectern` | lectern | `spill`, `place`, `use-books` +18 | yes | 75 | L | M |
 | `mob_spawner` |  | none | yes | 19 | L | M |
 | `piston` | moving_piston, piston, sticky_piston | `place-creative`, `piston-breaks`, `piston-carts` +44 | yes | 262 | L | M |

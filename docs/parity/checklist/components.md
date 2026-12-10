@@ -14,13 +14,13 @@
 | `bees` | `heart-order`, `hive-fire`, `box-break` +17 | yes | 162 | L | M |
 | `block_entity_data` | `command-place`, `blockents-12` | yes | 41 | L | M |
 | `block_state` | `displays`, `display-slots`, `world-commands` +2 | yes | 238 | L | M |
-| `block_transformer` | `placed-setups`, `watched-uses`, `watched-uses-mate` | yes | 21 | L | M |
+| `block_transformer` | `placed-setups`, `watched-uses`, `watched-uses-mate` | yes | 22 | L | M |
 | `blocks_attacks` | `piglin-gives`, `shield-types`, `shield-breaks` +2 | yes | 14 | L | M |
 | `break_sound` | none | no | 9 | L | M |
 | `brewing_fuel` | `pack-recipes` | no | 10 | L | M |
 | `bucket_entity_data` | `fish-buckets`, `bucket-data`, `tadpole-aged` | yes | 15 | L | M |
 | `bundle_contents` | `bundle-strict`, `bundle-containers`, `bundle-weights` +16 | yes | 42 | L | M |
-| `can_break` | `adventure-checks`, `projectile-adventure`, `adventure-predicates` +2 | yes | 75 | L | M |
+| `can_break` | `adventure-checks`, `projectile-adventure`, `adventure-predicates` +2 | yes | 76 | L | M |
 | `can_place_on` | `adventure-checks`, `adventure-predicates`, `adventure-hoppers` +1 | yes | 49 | L | M |
 | `cat/collar` | `variant-eggs`, `egg-components`, `egg-variants` | no | 3 | L | M |
 | `cat/sound_variant` | `variant-eggs`, `egg-components` | no | 2 | M | M |
@@ -29,18 +29,18 @@
 | `chicken/sound_variant` | `variant-eggs`, `egg-components` | no | 3 | L | M |
 | `chicken/variant` | `egg-components` | no | 9 | L | M |
 | `compostable` | `placed-setups`, `villager-compost`, `book-compost` +1 | yes | 22 | L | M |
-| `consumable` | `pack-enchantments`, `shield-breaks`, `bottle-jukebox` | yes | 52 | L | M |
-| `container` | `component-predicates`, `cauldrons`, `world-commands` +5 | yes | 685 | L | M |
+| `consumable` | `pack-enchantments`, `shield-breaks`, `bottle-jukebox` | yes | 54 | L | M |
+| `container` | `component-predicates`, `cauldrons`, `world-commands` +5 | yes | 687 | L | M |
 | `container_loot` | `placed-components` | yes | 22 | L | M |
 | `cooking_fuel` | `pack-recipes`, `loot-holders` | no | 10 | L | M |
 | `cow/sound_variant` | `variant-eggs`, `egg-components` | no | 3 | L | M |
 | `cow/variant` | `egg-components` | no | 5 | L | M |
 | `creative_slot_lock` | `item-functions` | yes | 2 | M | M |
 | `cushion/color` | none | no | 6 | L | M |
-| `custom_data` | `placed-setups`, `egg-babies`, `vehicle-data` +4 | no | 38 | L | M |
+| `custom_data` | `placed-setups`, `egg-babies`, `vehicle-data` +4 | no | 45 | L | M |
 | `custom_model_data` | none | yes | 10 | L | M |
-| `custom_name` | `locked`, `piglin-gives`, `mob-pickups` +29 | yes | 98 | L | M |
-| `damage` | `kill-blows`, `mob-pickups`, `data-loads` +52 | yes | 1360 | L | M |
+| `custom_name` | `locked`, `piglin-gives`, `mob-pickups` +29 | yes | 103 | L | M |
+| `damage` | `kill-blows`, `mob-pickups`, `data-loads` +52 | yes | 1397 | L | M |
 | `damage_resistant` | none | no | 14 | L | M |
 | `damage_type` | `weapon-types` | yes | 56 | L | M |
 | `death_protection` | `totem-teleport`, `cal1498-fox-chorus` | yes | 14 | L | M |
@@ -50,25 +50,25 @@
 | `dyed_color` | `cauldron-heard` | no | 10 | L | M |
 | `enchantable` | none | no | 20 | L | M |
 | `enchantment_glint_override` | none | no | 5 | L | M |
-| `enchantments` | `cure-kept`, `looting`, `fortune` +105 | yes | 376 | L | M |
-| `entity_data` | `heart-order`, `hive-fire`, `placed-setups` +27 | yes | 433 | L | M |
+| `enchantments` | `cure-kept`, `looting`, `fortune` +105 | yes | 382 | L | M |
+| `entity_data` | `heart-order`, `hive-fire`, `placed-setups` +27 | yes | 436 | L | M |
 | `equippable` | `use-after`, `body-armor-wear`, `armor-swap` +6 | yes | 93 | L | M |
 | `firework_explosion` | `pack-recipes`, `component-predicates` | no | 23 | L | M |
-| `fireworks` | `rocket-unsigned`, `rocket-wire`, `dispense-rockets` +6 | yes | 50 | L | M |
+| `fireworks` | `rocket-unsigned`, `rocket-wire`, `dispense-rockets` +6 | yes | 51 | L | M |
 | `food` | none | yes | 267 | L | M |
 | `fox/variant` | `variant-eggs`, `egg-components`, `egg-variants` | no | 6 | L | M |
 | `frog/variant` | `egg-components` | no | 5 | L | M |
 | `glider` | none | no | 8 | L | M |
 | `horse/variant` | `variant-eggs`, `egg-components`, `egg-variants` +1 | no | 6 | L | M |
-| `instrument` | `use-after`, `use-vibrations`, `horn-spyglass` | yes | 62 | L | M |
+| `instrument` | `use-after`, `use-vibrations`, `horn-spyglass` | yes | 63 | L | M |
 | `intangible_projectile` | none | yes | 7 | L | M |
-| `interact_animation` | `allay-gifts` | no | 21 | L | M |
+| `interact_animation` | `allay-gifts` | no | 23 | L | M |
 | `item_model` | none | no | 5 | L | M |
 | `item_name` | `raid-captain` | no | 38 | L | M |
 | `jukebox_playable` | `component-predicates` | no | 19 | L | M |
 | `kinetic_weapon` | `piglin-unspeared` | yes | 9 | L | M |
 | `llama/variant` | `variant-eggs`, `egg-components`, `egg-variants` | no | 6 | L | M |
-| `lock` | `locked`, `locks-vines`, `golem-unequip` | yes | 174 | L | M |
+| `lock` | `locked`, `locks-vines`, `golem-unequip` | yes | 178 | L | M |
 | `lodestone_tracker` | `compass`, `conversion-names` | yes | 17 | L | M |
 | `lore` | `item-functions`, `item-modifiers`, `steered-taken` +1 | no | 26 | L | M |
 | `map_decorations` | none | yes | 15 | L | M |
@@ -89,13 +89,13 @@
 | `pot_decorations` | `pick-data`, `placed-components` | no | 18 | L | M |
 | `potion_contents` | `lingering-throw`, `douse`, `owner-thorns` +30 | yes | 62 | L | M |
 | `potion_duration_scale` | `egg-entities` | no | 24 | L | M |
-| `profile` | `wall-heads`, `mannequins`, `egg-entities` +1 | yes | 610 | L | M |
+| `profile` | `wall-heads`, `mannequins`, `egg-entities` +1 | yes | 615 | L | M |
 | `provides_banner_patterns` | none | no | 6 | L | M |
 | `provides_pottery_pattern` | `item-functions` | yes | 2 | M | M |
 | `provides_trim_material` | none | no | 4 | L | M |
 | `rabbit/variant` | `variant-eggs`, `egg-components` | no | 5 | L | M |
 | `rarity` | `select`, `select-mate`, `item-modifiers` +2 | no | 27 | L | M |
-| `recipes` | `recipe-book`, `book-uses`, `player-uses` +3 | yes | 341 | L | M |
+| `recipes` | `recipe-book`, `book-uses`, `player-uses` +3 | yes | 340 | L | M |
 | `repair_cost` | `grindstone` | yes | 12 | L | M |
 | `repairable` | `wolf-repair` | no | 8 | L | M |
 | `salmon/size` | `egg-components`, `fish-buckets` | yes | 8 | L | M |
@@ -106,10 +106,10 @@
 | `stored_enchantments` | `grindstone`, `anvil` | yes | 18 | L | M |
 | `sulfur_cube_content` | none | no | 11 | L | M |
 | `suspicious_stew_effects` | `fox-consumables`, `fox-eats` | no | 11 | L | M |
-| `tool` | none | yes | 224 | L | M |
+| `tool` | none | yes | 231 | L | M |
 | `tooltip_display` | `raid-captain` | no | 15 | L | M |
 | `tooltip_style` | `item-functions` | yes | 2 | M | M |
-| `trim` | `component-predicates` | yes | 74 | L | M |
+| `trim` | `component-predicates` | yes | 76 | L | M |
 | `tropical_fish/base_color` | `egg-components`, `fish-buckets` | no | 8 | L | M |
 | `tropical_fish/pattern` | `egg-components`, `fish-buckets` | no | 9 | L | M |
 | `tropical_fish/pattern_color` | `egg-components`, `fish-buckets` | no | 8 | L | M |
@@ -119,8 +119,8 @@
 | `use_remainder` | `use-after`, `fox-consumables`, `bow-shots` +3 | yes | 19 | L | M |
 | `villager/variant` | `egg-components`, `component-predicates`, `egg-babies-488` | yes | 17 | L | M |
 | `villager_food` | none | yes | 15 | L | M |
-| `waxed` | none | yes | 41 | L | M |
-| `weapon` | none | yes | 510 | L | M |
+| `waxed` | none | yes | 39 | L | M |
+| `weapon` | none | yes | 523 | L | M |
 | `wolf/collar` | `variant-eggs`, `egg-components`, `egg-variants` | no | 4 | L | M |
 | `wolf/sound_variant` | `variant-eggs`, `egg-components`, `egg-variants` | no | 3 | L | M |
 | `wolf/variant` | `egg-components`, `egg-variants` | yes | 4 | L | M |

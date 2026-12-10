@@ -40,7 +40,7 @@
 | `placed_block` | 5 advancements | `redstone-gaps`, `adv-blocks` | yes | 5 | L | M |
 | `player_generates_container_loot` | 2 advancements | `item-loot-untouched`, `container-loot` | yes | 2 | M | M |
 | `player_hurt_entity` | 3 advancements | `grant-held`, `cal1487-enderman-shulker`, `cal1487-hurt-advancements` +4 | yes | 11 | L | M |
-| `player_interacted_with_entity` | 6 advancements | `adv-tags`, `piglin-shiny`, `cal1446-world` +2 | yes | 23 | L | M |
+| `player_interacted_with_entity` | 6 advancements | `adv-tags`, `piglin-shiny`, `cal1446-world` +2 | yes | 24 | L | M |
 | `player_killed_entity` | 10 advancements | `ghast-reflect`, `death-credit`, `grant-held` | yes | 3 | L | M |
 | `player_sheared_equipment` | 1 advancements | `shear-worn` | yes | 4 | L | M |
 | `recipe_crafted` | 3 advancements | none | yes | 5 | L | M |
@@ -56,7 +56,7 @@
 | `target_hit` | 1 advancements | `thrown-blocks`, `cal1471-world`, `cal1487-hurt-advancements` +1 | yes | 7 | L | M |
 | `thrown_item_picked_up_by_entity` | 2 advancements | `piglin-shiny`, `fox-thrown` | yes | 3 | L | M |
 | `thrown_item_picked_up_by_player` | 1 advancements | none | yes | 3 | L | M |
-| `tick` | no advancement uses it | `spill`, `dig-timed`, `use-books` +419 | yes | 3983 | L | M |
+| `tick` | no advancement uses it | `spill`, `dig-timed`, `use-books` +419 | yes | 3998 | L | M |
 | `used_ender_eye` | no advancement uses it | none | yes | 5 | L | M |
 | `used_totem` | 1 advancements | none | yes | 3 | L | M |
 | `using_item` | 3 advancements | none | yes | 48 | L | M |

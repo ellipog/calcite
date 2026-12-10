@@ -26,7 +26,7 @@
 | `BigDripleafBlock` | 1 blocks: big_dripleaf | `thrown-blocks`, `charge-blocks`, `cal1478-growth` +1 | yes | 23 | L | H |
 | `BigDripleafStemBlock` | 1 blocks: big_dripleaf_stem | none | yes | 5 | L | H |
 | `BlastFurnaceBlock` | 1 blocks: blast_furnace | `furnaces` | yes | 1 | M | H |
-| `Block` | 430 blocks: acacia_planks, acacia_slab, acacia_stairs, ancient_debris, andesite, andesite_slab +424 | `place`, `place-creative`, `use` +538 | yes | 292 | L | H |
+| `Block` | 430 blocks: acacia_planks, acacia_slab, acacia_stairs, ancient_debris, andesite, andesite_slab +424 | `place`, `place-creative`, `use` +538 | yes | 293 | L | H |
 | `BonemealableFeaturePlacerBlock` | 2 blocks: moss_block, pale_moss_block | `sniffer-breed`, `cal1456-world`, `cal1456-items` +2 | yes | 2 | M | H |
 | `BrewingStandBlock` | 1 blocks: brewing_stand | `menu-destroy`, `tickers`, `pack-recipes` +4 | yes | 8 | L | H |
 | `BrittleIceBlock` | 1 blocks: brittle_ice | none | yes | 9 | L | H |
@@ -136,7 +136,7 @@
 | `LightBlock` | 1 blocks: light | `enchant`, `stand-hits`, `mace` +47 | yes | 4 | L | L |
 | `LightningRodBlock` | 8 blocks: exposed_lightning_rod, lightning_rod, oxidized_lightning_rod, waxed_exposed_lightning_rod, waxed_lightning_rod, waxed_oxidized_lightning_rod +2 | `place-creative`, `thunder`, `channeling-top` +4 | yes | 9 | L | H |
 | `LilyPadBlock` | 1 blocks: lily_pad | `water-placing`, `cal1456-world`, `cal1461-pair` +6 | yes | 5 | L | H |
-| `LiquidBlock` | 2 blocks: lava, water | `place`, `use-items`, `items` +203 | yes | 26 | L | H |
+| `LiquidBlock` | 2 blocks: lava, water | `place`, `use-items`, `items` +203 | yes | 27 | L | H |
 | `LoomBlock` | 1 blocks: loom | `loom` | yes | 5 | L | H |
 | `MagmaBlock` | 1 blocks: magma_block | `hot-cube`, `zombie-reinforce`, `hurt-wards` +5 | yes | 1 | M | H |
 | `MangroveLeavesBlock` | 1 blocks: mangrove_leaves | `growth` | yes | 1 | M | H |
@@ -167,7 +167,7 @@
 | `PointedDripstoneBlock` | 1 blocks: pointed_dripstone | `place-more`, `falling`, `growth` +4 | yes | 7 | L | H |
 | `PotatoBlock` | 1 blocks: potatoes | `fortune` | yes | 0 | H | H |
 | `PotentSulfurBlock` | 1 blocks: potent_sulfur | `potent-sulfur`, `sulfur-stand`, `place-more` +6 | yes | 6 | L | H |
-| `PowderSnowBlock` | 1 blocks: powder_snow | `snow-ice`, `freeze-damage`, `lurk-boat` +26 | yes | 22 | L | H |
+| `PowderSnowBlock` | 1 blocks: powder_snow | `snow-ice`, `freeze-damage`, `lurk-boat` +26 | yes | 21 | L | H |
 | `PoweredBlock` | 1 blocks: redstone_block | `piston-breaks`, `piston-carts`, `piston-collide` +143 | no | 2 | M | H |
 | `PoweredRailBlock` | 2 blocks: activator_rail, powered_rail | `cart-command-tick`, `cart-command-tick-new`, `command-carts` +14 | yes | 5 | L | H |
 | `PressurePlateBlock` | 15 blocks: acacia_pressure_plate, bamboo_pressure_plate, birch_pressure_plate, cherry_pressure_plate, crimson_pressure_plate, dark_oak_pressure_plate +9 | `piston-breaks`, `lent-sources`, `debug-views` +10 | yes | 0 | H | H |

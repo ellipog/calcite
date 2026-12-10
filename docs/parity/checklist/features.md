@@ -4,16 +4,16 @@
 
 | Configured feature | Type | Sessions | coverage.md | Calcite | Differs | Seen |
 |---|---|---|---|---|---|---|
-| `acacia` | tree | `trees` | yes | 503 | L | L |
+| `acacia` | tree | `trees` | yes | 504 | L | L |
 | `amethyst_geode` | geode | none | no | 4 | L | L |
-| `azalea_tree` | tree | none | no | 502 | L | L |
+| `azalea_tree` | tree | none | no | 503 | L | L |
 | `bamboo_no_podzol` | bamboo | none | no | 60 | L | L |
 | `bamboo_some_podzol` | bamboo | none | no | 60 | L | L |
 | `bamboo_vegetation` | random_selector | none | no | 2 | M | L |
 | `basalt_blobs` | netherrack_replace_blobs | none | no | 3 | L | L |
 | `basalt_pillar` | overlay | none | no | 108 | L | L |
 | `berry_bush` | simple_block | `growth`, `bone-meal`, `vex-blocks` +1 | yes | 7 | L | L |
-| `birch` | tree | `leaves-decay`, `place-commands`, `bone-meal` +1 | yes | 502 | L | L |
+| `birch` | tree | `leaves-decay`, `place-commands`, `bone-meal` +1 | yes | 503 | L | L |
 | `birch_bees_0002` | tree | none | no | 500 | L | L |
 | `birch_bees_0002_leaf_litter` | tree | none | no | 500 | L | L |
 | `birch_bees_002` | tree | none | no | 500 | L | L |
@@ -28,7 +28,7 @@
 | `cactus` | block_column | `dry-plants`, `thrown-blocks`, `rocket-blocks` +20 | yes | 56 | L | L |
 | `cave_vine` | block_column | `hive-shear`, `fox-vines`, `growth` +1 | no | 8 | L | L |
 | `cave_vine_in_moss` | block_column | none | no | 2 | M | L |
-| `cherry` | tree | `trees`, `boat-woods`, `leaf-kinds` | yes | 502 | L | L |
+| `cherry` | tree | `trees`, `boat-woods`, `leaf-kinds` | yes | 503 | L | L |
 | `cherry_bees_005` | tree | none | no | 501 | L | L |
 | `chorus_plant` | chorus_plant | none | yes | 14 | L | L |
 | `clay_pool_with_dripleaves` | waterlogged_vegetation_patch | none | no | 4 | L | L |
@@ -56,12 +56,12 @@
 | `dripleaf` | simple_random_selector | `thrown-blocks` | yes | 16 | L | L |
 | `dripstone_cluster` | speleothem_cluster | none | no | 3 | L | L |
 | `dry_grass` | simple_block | `dry-plants` | yes | 2 | M | L |
-| `end_gateway_delayed` | end_gateway | none | no | 23 | L | L |
-| `end_gateway_return` | end_gateway | none | no | 23 | L | L |
+| `end_gateway_delayed` | end_gateway | none | no | 27 | L | L |
+| `end_gateway_return` | end_gateway | none | no | 25 | L | L |
 | `end_island` | end_island | none | no | 4 | L | L |
 | `end_platform` | end_platform | none | no | 10 | L | L |
-| `end_podium_active` | end_podium | none | no | 2 | M | L |
-| `end_podium_inactive` | end_podium | none | no | 2 | M | L |
+| `end_podium_active` | end_podium | none | no | 6 | L | L |
+| `end_podium_inactive` | end_podium | none | no | 6 | L | L |
 | `end_spike` | end_spike | none | yes | 6 | L | L |
 | `fallen_birch_tree` | fallen_tree | none | no | 2 | M | L |
 | `fallen_jungle_tree` | fallen_tree | none | no | 2 | M | L |
@@ -119,7 +119,7 @@
 | `icicle_cluster` | speleothem_cluster | none | no | 3 | L | L |
 | `jungle_bush` | tree | none | no | 500 | L | L |
 | `jungle_tree` | tree | none | no | 500 | L | L |
-| `jungle_tree_no_vine` | tree | none | no | 501 | L | L |
+| `jungle_tree_no_vine` | tree | none | no | 502 | L | L |
 | `kelp` | block_column | `sponge-kelp`, `growth`, `bone-meal` +2 | yes | 44 | L | L |
 | `lake_lava` | lake | none | no | 6 | L | L |
 | `large_basalt_columns` | weighted_random_selector | none | no | 2 | M | L |
@@ -128,7 +128,7 @@
 | `large_icicle` | large_speleothem | none | no | 3 | L | L |
 | `leaf_litter` | simple_block | none | no | 2 | M | L |
 | `lush_caves_clay` | random_boolean_selector | none | no | 2 | M | L |
-| `mangrove` | tree | `trees`, `dry-plants`, `growth` | yes | 503 | L | L |
+| `mangrove` | tree | `trees`, `dry-plants`, `growth` | yes | 504 | L | L |
 | `mangrove_vegetation` | random_selector | none | no | 2 | M | L |
 | `meadow_trees` | random_selector | none | no | 2 | M | L |
 | `mega_jungle_tree` | tree | none | no | 501 | L | L |
@@ -143,7 +143,7 @@
 | `mushroom_island_vegetation` | random_boolean_selector | none | no | 2 | M | L |
 | `nether_sprouts` | simple_block | `sprouts-blossoms`, `nether-water` | yes | 2 | M | L |
 | `nylium_bonemeal` | overlay | none | no | 110 | L | L |
-| `oak` | tree | `dig`, `dig-creative`, `place` +90 | yes | 508 | L | L |
+| `oak` | tree | `dig`, `dig-creative`, `place` +90 | yes | 509 | L | L |
 | `oak_bees_0002_leaf_litter` | tree | none | no | 500 | L | L |
 | `oak_bees_002` | tree | none | no | 500 | L | L |
 | `oak_bees_005` | tree | none | no | 501 | L | L |
@@ -201,7 +201,7 @@
 | `pointed_dripstone` | simple_random_selector | `place-more`, `falling`, `growth` +4 | yes | 11 | L | L |
 | `pumpkin` | simple_block | `villager`, `stem-fruit`, `campfire-cook` +13 | yes | 56 | L | L |
 | `red_mushroom` | simple_block | `cal1456-world`, `mushroom-meal`, `horsefeed` | yes | 9 | L | L |
-| `red_poplar` | tree | none | no | 501 | L | L |
+| `red_poplar` | tree | none | no | 502 | L | L |
 | `red_poplar_leaf_litter` | tree | none | no | 500 | L | L |
 | `red_shrub` | simple_block | `sprouts-blossoms` | yes | 2 | M | L |
 | `rooted_azalea_tree` | root_system | none | no | 3 | L | L |
@@ -223,7 +223,7 @@
 | `spring_nether_closed` | spring_feature | none | no | 2 | M | L |
 | `spring_nether_open` | spring_feature | none | no | 2 | M | L |
 | `spring_water` | spring_feature | none | no | 2 | M | L |
-| `spruce` | tree | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | yes | 504 | L | L |
+| `spruce` | tree | `spawner-eggs`, `leaves-decay`, `leaf-kinds` +2 | yes | 505 | L | L |
 | `sugar_cane` | block_column | none | yes | 5 | L | L |
 | `sulfur_pool` | sequence | none | no | 175 | L | L |
 | `sulfur_spike` | simple_random_selector | `dry-plants`, `cal1445-blocks`, `cal1451-shapes` +1 | yes | 8 | L | L |
