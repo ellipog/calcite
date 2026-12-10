@@ -14489,6 +14489,7 @@ impl Network {
         let c_height = cloud_height()
         let v_act = villager_activity()
         let bv_act = baby_villager_activity()
+        let eyeblossom_at = eyeblossom_open()
         var evaporates_biomes = List<(i32, bool)>()
         var burnout_biomes = List<(i32, bool)>()
         var piglin_biomes = List<(i32, bool)>()
@@ -14501,6 +14502,7 @@ impl Network {
         var cloud_biomes = List<(i32, f32, f32)>()
         var sun_biomes = List<(i32, f32)>()
         var villager_biomes = List<(i32, i32, i32)>()
+        var eyeblossom_biomes = List<(i32, i32)>()
         // Cached sparse `(biome_idx, attr_bitmask)` list per dimension so `tick_place` does zero
         // `Environment.sets()` JavaHashMap string-hash lookups per tick.
         if d < self.world.mobs.len() {
@@ -14525,6 +14527,7 @@ impl Network {
                     if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes[b]) { mask |= 2048u32 }
                     if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes[b]) { mask |= 4096u32 }
                     if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes[b]) { mask |= 8192u32 }
+                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes[b]) { mask |= 16384u32 }
                     if mask != 0u32 {
                         built.push((b, mask))
                     }
@@ -14580,6 +14583,9 @@ impl Network {
                     let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
                     villager_biomes.push((bi, i32.saturate(f64(adult)), i32.saturate(f64(baby))))
                 }
+                if (mask & 16384u32) != 0u32 {
+                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number)))
+                }
             }
         }
         let id = self.world.dims[d].id.to_string()
@@ -14628,7 +14634,8 @@ impl Network {
             cloud_height: self.world.dims[d].environment.number(cloud_height(), self.world.clocks, rain, thunder),
             cloud_biomes: cloud_biomes,
             villager_biomes: villager_biomes,
-            eyeblossom_open: i32.saturate(self.world.dims[d].environment.number(eyeblossom_open(), self.world.clocks, rain, thunder)),
+            eyeblossom_open: i32.saturate(self.world.dims[d].environment.number(eyeblossom_at, self.world.clocks, rain, thunder)),
+            eyeblossom_biomes: eyeblossom_biomes,
             monsters: self.world.spawn_rules.enemies(),
             piglins: piglins,
             piglin_biomes: piglin_biomes,
@@ -29516,9 +29523,13 @@ impl Network {
         // its equip sound heard at once, then its game event.
         self.send_level_events(d)
         let items = self.items.take() else return es
+        let acceptors = match self.living_facts {
+            some(lf) => lf.iron_golem_gift_acceptors.copy(),
+            none => none,
+        }
         var all = es
         var sounds = List<EntitySound>()
-        let after = all.list.golem_gift(golem, items, mut sounds)
+        let after = all.list.golem_gift(golem, acceptors, items, mut sounds)
         self.items = some(items)
         _ = self.play_until(d, sounds, 0, sounds.len())
         for s in after {
@@ -46376,6 +46387,10 @@ impl Network {
             // What a bell shows and a ravager lets steer it, `#raiders`, as the world's packs say;
             // a tag that isn't there holds nothing (CAL-1372).
             lf.raiders = some(entity_tag_kinds(r.value, "raiders") ?? List<u32>())
+            // What an iron golem offers a poppy to and what accepts it, `OfferFlowerGoal`
+            // (CAL-1448).
+            lf.iron_golem_gift_candidates = some(entity_tag_kinds(r.value, "candidate_for_iron_golem_gift") ?? List<u32>())
+            lf.iron_golem_gift_acceptors = some(entity_tag_kinds(r.value, "accepts_iron_golem_gift") ?? List<u32>())
             // What healing harms and harming heals, `isInvertedHealAndHarm`, the player too, and
             // the points of interest a villager with no profession may take as its job site,
             // `ALL_ACQUIRABLE_JOBS`, as the world's packs say; a tag that isn't there holds
@@ -73891,9 +73906,11 @@ impl Network {
                 // level's entities while its texts for `this` resolve (CAL-850).
                 let tables = self.drop_tables(d, carried, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
                 self.lend_dying(d, es, mob, tables)
+                let lent_maps = self.maps_acquire(d)
                 for stack in self.levels[d].carried_drops(carried, mob.living.body.id, x, y, z, mut mob.living.body.random, special) {
                     stacks.push(stack.copy())
                 }
+                self.maps_release(d, lent_maps)
                 self.take_back_entity(d)
             }
         }
@@ -84724,10 +84741,12 @@ impl Network {
                 // `dropBlockLoot` calls `getDrops` inside it (CAL-882).
                 var rolled = List<Tag?>()
                 var thrown: String? = none
+                let lent_maps = self.maps_acquire(ld)
                 match get_drops_at_or_throw(f, mut self.levels[ld], state, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), be, this, held) {
                     ok(got) => rolled = got,
                     err(e) => thrown = some(e),
                 }
+                self.maps_release(ld, lent_maps)
                 if this != none {
                     self.take_back_entity(ld)
                 }
@@ -95488,6 +95507,7 @@ impl Network {
         // The enderman its `THIS_ENTITY`, as loot reads it (CAL-678), lent while its level's
         // entities are in their place, so its texts for `this` resolve (CAL-801).
         self.lend_entity(d, id, tables)
+        let lent_maps = self.maps_acquire(d)
         var es = self.take_entities(d)
         if let lent = es.list.lend_mob(id) {
             var mob = lent
@@ -95495,6 +95515,7 @@ impl Network {
             es.list.give_back_mob(mob)
         }
         self.put_entities(d, es)
+        self.maps_release(d, lent_maps)
         self.take_back_entity(d)
         return out
     }
@@ -106696,6 +106717,11 @@ impl Network {
             }
         } else if d < self.entities.len() and self.entities[d] != none {
             let es = self.take_entities(d)
+            if es.list.is_mob(direct) and es.list.mob(direct).species == WARDEN {
+                // `Warden.getSecondsToDisableBlocking`: always 5.0F even when unlent (CAL-1448).
+                self.put_entities(d, es)
+                return 5.0f32
+            }
             held = es.list.active_item(direct)
             self.put_entities(d, es)
         }
