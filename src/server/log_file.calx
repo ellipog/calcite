@@ -16,7 +16,7 @@
 /// (rig/differences/log-second-roll.md).
 module server.log_file
 
-import std.fs.{FsError, append, is_file, list, make_dir_all, metadata, read, remove_file, rename, write}
+import std.fs.{FsError, append, is_dir, is_file, list, make_dir_all, metadata, read, remove_file, rename, write}
 import std.thread.{Task}
 import std.time.{Timestamp}
 import std.zlib.{Format, compress}
@@ -100,7 +100,9 @@ impl LogFile {
     /// The log in `dir`, which is made if it isn't there, for a server that started at `start`.
     /// A latest.log left from before then, with something in it, is archived.
     pub fn open(dir: String, start: Timestamp, zone: own Zone) -> LogFile ! FsError {
-        try make_dir_all(dir)
+        if not is_dir(dir) {
+            try make_dir_all(dir)
+        }
         let latest = "{dir}/latest.log"
         var at = start
         var size: u64 = 0
@@ -288,7 +290,6 @@ impl Task for FileWriter {
             ok(f) => file = some(f),
             err(e) => println("Failed to open {self.dir}/latest.log: {reason(e)}"),
         }
-        start_compressing(mut file, mut compressors)
         var stopped = false
         while not stopped {
             let first = lines.wait() else break
@@ -317,18 +318,31 @@ impl Task for FileWriter {
             }
             start_compressing(mut file, mut compressors)
         }
+        start_compressing(mut file, mut compressors)
         while let t = compressors.pop() {
             t.join()
         }
     }
 }
 
-// Starts compressing each archive `file` has made, on a thread of its own.
+// Starts compressing each archive `file` has made: small archives inline on the writer thread
+// (avoiding extra thread spawn overhead), and large ones on a thread of their own.
 fn start_compressing(file: mut LogFile?, compressors: mut List<Thread>) {
     if let open = file.take() {
         var f = open
         for path in f.take_archived() {
-            compressors.push(unsafe { Thread.spawn(Compressor { path: path.copy() }) })
+            let small = match metadata(path) {
+                ok(m) => m.size <= 65536,
+                err(_) => false,
+            }
+            if small {
+                match compress_archive(path.copy()) {
+                    ok => {},
+                    err(e) => println("Failed to compress {path}: {reason(e)}"),
+                }
+            } else {
+                compressors.push(unsafe { Thread.spawn(Compressor { path: path.copy() }) })
+            }
         }
         file = some(f)
     }
