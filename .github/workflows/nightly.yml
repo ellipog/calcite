@@ -102,24 +102,44 @@ jobs:
           else
             KIND="custom"
           fi
+          releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null | jq -s 'add // []') || releases_json='[]'
+          tag_exists() {
+            local t="$1"
+            if jq -e --arg t "$t" '.[] | select(.tag_name == $t)' <<< "$releases_json" > /dev/null 2>&1; then
+              return 0
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" > /dev/null 2>&1; then
+              return 0
+            fi
+            return 1
+          }
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
-          elif [ "$KIND" = "nightly" ]; then
-            TAG="nightly-$TODAY"
-          elif [ "$KIND" = "maintenance" ]; then
-            TAG="$BRANCH-$TODAY"
           else
-            echo "::error::Branch $BRANCH has no default release tag; pass inputs.tag explicitly."
-            exit 1
+            if [ "$KIND" = "nightly" ]; then
+              base_tag="nightly-$TODAY"
+            elif [ "$KIND" = "maintenance" ]; then
+              base_tag="$BRANCH-$TODAY"
+            else
+              echo "::error::Branch $BRANCH has no default release tag; pass inputs.tag explicitly."
+              exit 1
+            fi
+            TAG="$base_tag"
+            if tag_exists "$TAG"; then
+              n=2
+              while tag_exists "${base_tag}.${n}"; do
+                n=$((n + 1))
+              done
+              TAG="${base_tag}.${n}"
+            fi
           fi
           # Only allow nightly or maintenance release tags so arbitrary tags are never overwritten.
           if ! [[ "$TAG" =~ ^(nightly(-[A-Za-z0-9._-]+)?|[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._-]+)?)$ ]]; then
             echo "::error::The tag $TAG is not a valid nightly or versioned maintenance tag."
             exit 1
           fi
-          releases_json=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null) || releases_json='[]'
           if [ "$KIND" = "nightly" ]; then
-            line_filter='select((.draft | not) and (.tag_name == "nightly" or (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))))'
+            line_filter='select((.draft | not) and (.tag_name == "nightly" or (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$"))))'
           elif [ "$KIND" = "maintenance" ]; then
             line_filter="select((.draft | not) and (.tag_name == \"nightly-$BRANCH\" or (.tag_name | startswith(\"$BRANCH-\")) or (.tag_name | startswith(\"$BRANCH.\"))))"
           else
@@ -665,7 +685,7 @@ jobs:
   build-macos-fallback:
     needs: [pick, build-macos]
     if: always() && needs.pick.outputs.build == 'true' && needs.build-macos.result != 'success'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       CXX: clang++
@@ -792,11 +812,15 @@ jobs:
           cat nightly.json
           short=${SHA:0:7}
           date_str=${COMMITTED%%T*}
+          tag_suffix=""
+          if [[ "$TAG" =~ -[0-9]{4}-[0-9]{2}-[0-9]{2}\.([0-9]+)$ ]]; then
+            tag_suffix=".${BASH_REMATCH[1]}"
+          fi
           if [ "$KIND" = "nightly" ]; then
-            title="Calcite nightly $date_str ($short) · Minecraft $MINECRAFT"
+            title="Calcite nightly ${date_str}${tag_suffix} ($short) · Minecraft $MINECRAFT"
             intro="A nightly development build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed $date_str: the newest commit on \`$BRANCH\` whose tests passed, built with the Calx they passed with"
           else
-            title="Calcite $MINECRAFT · $date_str ($short)"
+            title="Calcite $MINECRAFT · ${date_str}${tag_suffix} ($short)"
             intro="A maintenance build of Calcite for Minecraft $MINECRAFT from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed $date_str: built from \`$BRANCH\` after passing tests, with the Calx they passed with"
           fi
           calx_link="[\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX)"
@@ -824,18 +848,19 @@ jobs:
           EOF
           } > notes.md
           rm changes.json changelog.md
-          # If re-publishing the same day's tag (e.g. via workflow_dispatch), replace that tag cleanly
-          # without touching older dated releases.
+          # If an explicit tag override re-publishes an existing tag, replace only that tag without
+          # touching other dated releases; auto-allocated .2/.3 same-day tags are always fresh.
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes > /dev/null 2>&1 || true
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" > /dev/null 2>&1 || true
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$title" --notes-file notes.md $files SHA256SUMS nightly.json
           echo "::notice::Published $title as $TAG"
 
-          # Keep the last 30 days of dated nightlies on main; leave maintenance and versioned releases untouched.
-          if [ "$KIND" = "nightly" ] && [[ "$TAG" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+          # Keep the last 30 days of dated nightlies on main (including same-day .2/.3 rebuilds);
+          # leave maintenance and versioned releases untouched.
+          if [ "$KIND" = "nightly" ] && [[ "$TAG" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$ ]]; then
             cutoff=$(date -u -d "30 days ago" +%F)
             all_releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null | jq -s 'add // []') || all_releases='[]'
-            for old_tag in $(jq -r --arg cutoff "$cutoff" --arg cur "$TAG" '.[] | select(.prerelease and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and .tag_name != $cur and ((.tag_name | sub("^nightly-"; "")) < $cutoff)) | .tag_name' <<< "$all_releases"); do
+            for old_tag in $(jq -r --arg cutoff "$cutoff" --arg cur "$TAG" '.[] | select(.prerelease and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$")) and .tag_name != $cur and ((.tag_name | sub("^nightly-"; "") | sub("\\.[0-9]+$"; "")) < $cutoff)) | .tag_name' <<< "$all_releases"); do
               echo "Pruning expired nightly $old_tag (older than $cutoff)"
               gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$old_tag" > /dev/null 2>&1 || true
