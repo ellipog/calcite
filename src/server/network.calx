@@ -136,7 +136,7 @@ import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
-import world.currents.{InFluids, fluids_seen_in, normalize, push as current_push}
+import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
@@ -215,7 +215,7 @@ import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.lent_world.{LentWorld}
-import world.containers.{chest_parts}
+import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, setup_data, start_template_service}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -19897,8 +19897,8 @@ impl Network {
             let (x, y, z) = (opened.parts[i].x, opened.parts[i].y, opened.parts[i].z)
             opened.parts[i].id = self.levels[d].openers(x, y, z).id
         }
-        // A lectern's block entity, which its menu stays open on (CAL-1168).
-        if opened.kind == LECTERN_MENU {
+        // A lectern's or playlist jukebox's block entity, which its menu stays bound to (CAL-1168, CAL-1519).
+        if opened.kind == LECTERN_MENU or (opened.kind == CHEST_MENU and opened.at != none) {
             if let (x, y, z) = opened.at {
                 opened.at_id = self.levels[d].openers(x, y, z).id
             }
@@ -21431,7 +21431,11 @@ impl Network {
         // A crafter's, each slot disabled or not, then whether it's triggered (CAL-338).
         // A lectern's, its page (CAL-229); a jukebox chest's, its playlist position.
         let page: List<i32> = [lectern_page(self.levels[d], x, y, z)]
-        let playlist: List<i32> = [jukebox_playlist_pos(self.levels[d].block_entity_tag(x, y, z))]
+        let playlist: List<i32> = if kind == CHEST_MENU and open.opening.at_id != 0u64 and self.levels[d].opened_id(x, y, z) != open.opening.at_id {
+            if open.data.is_empty() { [-1] } else { [open.data[0]] }
+        } else {
+            [jukebox_playlist_pos(self.levels[d].block_entity_tag(x, y, z))]
+        }
         let data = if kind == CHEST_MENU { playlist } else if kind == LECTERN_MENU { page } else if kind == CRAFTER_MENU { crafter_data(self.levels[d].block_entity_tag(x, y, z)) } else if kind == LOOM_MENU { picked.copy() } else if kind == SMITHING_MENU { error } else if kind == ANVIL_MENU { cost } else if kind == ENCHANTMENT_MENU { open.offers.copy() } else if kind == STONECUTTER_MENU { picked } else if kind == FURNACE_MENU { furnace_data(self.levels[d].block_entity_tag(x, y, z)) } else if kind == BREWING_MENU { brewing_data(self.levels[d].block_entity_tag(x, y, z)) } else { beacon_data(self.levels[d].beacon(x, y, z).levels, self.levels[d].block_entity_tag(x, y, z)) }
         let id = open.id
         for i in 0..data.len() {
@@ -22368,12 +22372,20 @@ impl Network {
                 let lf = self.living_facts.take()
                 var sounds = List<EntitySound>()
                 var ejected: (f64, f64, f64, Tag)? = none
+                var swapped: (Tag?, Tag?)? = none
                 if let lent = es.list.lend_mob(id) {
                     var cube = lent
+                    let previous = cube.living.equipment[BODY_SLOT].copy()
                     ejected = cube.dispenser_swallow(stack, lf, mut sounds)
+                    if previous != none and ejected != none {
+                        swapped = some((previous, cube.living.equipment[BODY_SLOT].copy()))
+                    }
                     es.list.give_back_mob(cube)
                 }
                 self.living_facts = lf
+                if let (prev_body, cur_body) = swapped {
+                    es = self.sulfur_location_swap(es, d, id, prev_body, cur_body)
+                }
                 self.put_entities(d, es)
                 if let (ex, ey, ez, held) = ejected {
                     _ = self.make_drop(d, Dropped.Item(ex, ey, ez, held), none)
@@ -31188,13 +31200,16 @@ impl Network {
             }
         }
         if let e = effect {
+            var heard = List<EntitySound>()
             if let lent = all.list.lend_mob(target) {
                 var t = lent
                 if let lf = self.living_facts {
-                    var unheard = List<EntitySound>()
-                    _ = t.add_effect(lf, e, mut unheard)
+                    _ = t.add_effect(lf, e, mut heard)
                 }
                 all.list.give_back_mob(t)
+            }
+            for s in heard {
+                self.play_item_sound(d, s)
             }
         }
         if let lit = ignite {
@@ -38931,7 +38946,7 @@ impl Network {
             self.maps_release(d, lent_maps)
             return all
         }
-        if f.is_a(block, String("AmethystBlock")) {
+        if f.is_a(block, String("AmethystBlock")) or f.is_a(block, String("AmethystClusterBlock")) {
             var random = self.levels[d].lend_level_random()
             let pitch = 0.5f32 + random.next_float() * 1.2f32
             self.levels[d].give_back_level_random(random)
@@ -39157,6 +39172,8 @@ impl Network {
                     if let con = self.connections[slot] {
                         free = con.player.mode != GameType.Adventure
                     }
+                } else {
+                    free = self.world.mob_griefing
                 }
             },
             none => free = not adventure_world,
@@ -40037,8 +40054,8 @@ impl Network {
                 var a = lent
                 let (dx, dy, dz) = (a.living.body.x - s.x, a.living.body.y - s.y, a.living.body.z - s.z)
                 if puts_out and dx * dx + dy * dy + dz * dz < 16.0 and a.living.body.burning(a.living.fire_immune) and not a.living.body.removed and a.living.health() > 0.0f32 {
-                    if a.living.extinguish_cooldown <= 0 {
-                        a.living.extinguish_cooldown = 20
+                    if a.living.body.extinguish_cooldown <= 0 {
+                        a.living.body.extinguish_cooldown = 20
                         if not a.living.silent() {
                             let pitch = 1.6f32 + (a.living.body.random.next_float() - a.living.body.random.next_float()) * 0.4f32
                             self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), a.living.body.x, a.living.body.y, a.living.body.z, a.living.body.sound_source, 0.7f32, pitch)
@@ -40076,8 +40093,8 @@ impl Network {
             let lent = all.list.lend_mob(id) else continue
             var mob = lent
             if puts_out and mob.living.body.burning(mob.living.fire_immune) and not mob.living.body.removed and mob.living.health() > 0.0f32 {
-                if mob.living.extinguish_cooldown <= 0 {
-                    mob.living.extinguish_cooldown = 20
+                if mob.living.body.extinguish_cooldown <= 0 {
+                    mob.living.body.extinguish_cooldown = 20
                     if not mob.living.silent() {
                         let pitch = 1.6f32 + (mob.living.body.random.next_float() - mob.living.body.random.next_float()) * 0.4f32
                         self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), mob.living.body.x, mob.living.body.y, mob.living.body.z, mob.living.body.sound_source, 0.7f32, pitch)
@@ -42241,13 +42258,10 @@ impl Network {
             let (wx, wy, wz) = b.way
             let (kx, ky, kz) = (wx * power, wy * power, wz * power)
             let eid = con.player.entity_id
+            // `ServerExplosion.hurtEntities` (26.4, CAL-1523): `ServerPlayer.canSimulateMovement()`
+            // is false, so send `ClientboundAddEntityMotion` without mutating server-side velocity
+            // or setting `needs_sync`.
             self.send(mut con, ClientboundAddEntityMotion { entity_id: eid, impulse: lp_vec3_bytes(kx, ky, kz) }, State.Play)
-            if not kx.is_nan() and not kx.is_infinite() and not ky.is_nan() and not ky.is_infinite() and not kz.is_nan() and not kz.is_infinite() {
-                con.player.vx = con.player.vx + kx
-                con.player.vy = con.player.vy + ky
-                con.player.vz = con.player.vz + kz
-                con.player.needs_sync = true
-            }
         }
         let d = con.player.dim
         con.player.blast_at = some((con.player.x, con.player.y, con.player.z))
@@ -45731,6 +45745,8 @@ impl Network {
             height: f32.nearest(f64(scaled_pose_size(pose, c.player.scale).1)),
             spectator: c.player.mode == GameType.Spectator,
             dead: c.player.entity_data.float(HEALTH) <= 0.0f32,
+            input_forward: c.player.input_flags & 1 != 0,
+            input_backward: c.player.input_flags & 2 != 0,
             pushable: self.player_pushable(c, lf, f),
             collides: self.player_pushable(c, lf, f),
             riding: c.player.vehicle != none,
@@ -52534,15 +52550,20 @@ impl Network {
         var made: i32? = none
         var owned = true
         if name == "minecraft:fire_charge" or name == "minecraft:wind_charge" {
-            // Sent at once, as vanilla's `levelEvent` is, before the projectile's added.
-            self.levels[d].mob_level_event(if name == "minecraft:fire_charge" { 1018 } else { 1051 }, bx, by, bz, 0)
+            // 26.4 `OminousItemSpawner.spawnProjectile` plays `ShootProjectileDispenseBehavior.sound()`
+            // (`SoundSource.NEUTRAL`) instead of removed LevelEvents `1051`/`1018` (CAL-1521).
+            if name == "minecraft:wind_charge" {
+                self.levels[d].play_sound_from_source(String("entity.wind_charge.throw"), due.x, due.y, due.z, NEUTRAL_SOURCE, 0.5f32, due.sound_pitch)
+            } else {
+                self.levels[d].play_sound_from_source(String("entity.blaze.shoot"), due.x, due.y, due.z, NEUTRAL_SOURCE, 2.0f32, due.sound_pitch)
+            }
             self.send_level_events(d)
             let ax = self.levels[d].triangle(0.0, 0.11485000000000001)
             let ay = self.levels[d].triangle(-1.0, 0.11485000000000001)
             let az = self.levels[d].triangle(0.0, 0.11485000000000001)
             made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: 1.0f32, uncertainty: 6.6666665f32, aim: some((ax, ay, az)) })
         } else if name == "minecraft:firework_rocket" {
-            self.levels[d].mob_level_event(1004, bx, by, bz, 0)
+            self.levels[d].play_sound_from_source(String("entity.firework_rocket.launch"), due.x, due.y, due.z, NEUTRAL_SOURCE, 1.0f32, 1.2f32)
             self.send_level_events(d)
             made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: 0.5f32, uncertainty: 1.0f32 })
         } else if name == "minecraft:trident" {
@@ -53796,7 +53817,7 @@ impl Network {
         var h = all.list.lend_hanging(id) else return all
         var gone = h.copy()
         let drops = self.world.entity_drops
-        let damager: (i64, i64)? = if by.player { by.uuid } else { none }
+        let damager: (i64, i64)? = if by.player or by.living { by.uuid } else { none }
         h.last_damager = damager
         all.list.give_back_hanging(h)
         var me = all.list.event_source(id)
@@ -54938,7 +54959,7 @@ impl Network {
         var k = all.list.lend_knot(knot) else return all
         let heard = k.untie()
         let at = (k.body.x, k.body.y, k.body.z)
-        let damager: (i64, i64)? = if by.player { by.uuid } else { none }
+        let damager: (i64, i64)? = if by.player or by.living { by.uuid } else { none }
         k.last_damager = damager
         all.list.give_back_knot(k)
         var me = all.list.event_source(knot)
@@ -57219,7 +57240,6 @@ impl Network {
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let stepped = body.step_on_block(f, t, self.levels[d])
-        let brittle = body.take_brittle_ice()
         var moves = List<Movement>()
         if let from = pushed_from {
             moves.push(Movement { from: from, to: (body.body.x, body.body.y, body.body.z) })
@@ -57254,11 +57274,9 @@ impl Network {
                 }
                 self.maps_release(d, lent_maps)
             },
+            Stepped.BrittleIce((bx, by, bz)) => self.player_brittle_ice(mut con, bx, by, bz),
             Stepped.Missing(what) => self.levels[d].unimplemented(what),
             Stepped.Nothing => {},
-        }
-        if let (bx, by, bz) = brittle {
-            self.player_brittle_ice(mut con, bx, by, bz)
         }
         if con.player.mode != GameType.Spectator and not con.player.removed {
             self.player_inside(mut con, f, moves)
@@ -59126,15 +59144,12 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let lent = self.lend_moving(f) else return
         let (lf, m, t) = lent
-        let lava = con.player.based and con.player.lava > 0.0
+        let lava = con.player.lava > 0.0
         if con.player.fire > 0 {
             if con.player.fire % 20 == 0 and not lava {
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "on_fire"), 1.0f32)
             }
             con.player.fire -= 1
-        }
-        if lava {
-            con.player.fall = con.player.fall * 0.5
         }
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         if y < f64(self.world.dims[d].min_y - 64) {
@@ -60247,8 +60262,8 @@ impl Network {
             return false
         }
         let item = stack_item(some(held))
-        let buckets: List<str> = ["minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:cod_bucket", "minecraft:salmon_bucket", "minecraft:pufferfish_bucket", "minecraft:tropical_fish_bucket", "minecraft:axolotl_bucket", "minecraft:tadpole_bucket"]
-        for b in buckets {
+        let attempts: List<str> = ["minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:cod_bucket", "minecraft:salmon_bucket", "minecraft:pufferfish_bucket", "minecraft:tropical_fish_bucket", "minecraft:axolotl_bucket", "minecraft:tadpole_bucket", "minecraft:flint_and_steel", "minecraft:fire_charge"]
+        for b in attempts {
             if item == String(b) {
                 return true
             }
@@ -63197,7 +63212,7 @@ impl Network {
         self.levels[d].level_event_from(me, 3003, x, y, z, 0)
         self.levels[d].play_sound_from(me, x, y, z, String("item.honeycomb.wax_on"), 1.0f32, 1.0f32)
         if f.is_a(f.block(old), "ChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
-            if let (ox, oy, oz) = self.other_half(d, f, old, x, y, z) {
+            if let (ox, oy, oz) = other_half(f, old, x, y, z) {
                 let there = self.block_at(d, f, ox, oy, oz) ?? f.ids.air_state
                 self.post_change(d, f, ox, oy, oz, source, there)
                 self.levels[d].level_event_from(me, 3003, ox, oy, oz, 0)
@@ -63250,17 +63265,17 @@ impl Network {
                 },
             }
         }
-        let me = con.player.entity_id
         let source = event_source_of(con)
         if charge {
             let a = self.levels[d].next_float()
             let b = self.levels[d].next_float()
             self.levels[d].play_sound_from(-1, px, py, pz, String("item.firecharge.use"), 1.0f32, (a - b) * 0.2f32 + 1.0f32)
-        } else {
+            self.send_level_events_with(d, mut con)
+        } else if lit {
             let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
-            self.levels[d].play_sound_from(me, px, py, pz, String("item.flintandsteel.use"), 1.0f32, pitch)
+            self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5, 7, 1.0f32, pitch)
+            self.send_level_events_with(d, mut con)
         }
-        self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         _ = self.levels[d].set_block_limited(px, py, pz, placed, if charge { 3 } else { 11 }, UPDATE_LIMIT)
         self.maps_release(d, lent_maps)
@@ -63270,8 +63285,8 @@ impl Network {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
-        // Flush synchronous neighbor drops and events from `setBlock` before `PLACED_BLOCK` and
-        // `hurtAndBreak` (`EntityEvent(47/48)`) (CAL-1466).
+        // Flush synchronous neighbor drops and events from `setBlock` before `playSound` (for fire),
+        // `PLACED_BLOCK`, and `hurtAndBreak` (`EntityEvent(47/48)`) (CAL-1466, CAL-1520).
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
         if charge {
@@ -63280,6 +63295,9 @@ impl Network {
             }
         } else {
             if not lit {
+                let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
+                self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5, 7, 1.0f32, pitch)
+                self.send_level_events_with(d, mut con)
                 self.location_trigger(mut con, "minecraft:placed_block", px, py, pz, true, some(held.copy()))
             }
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
@@ -63309,7 +63327,9 @@ impl Network {
         }
         let mud = f.block_named(String("minecraft:mud")) else return false
         self.levels[d].play_sound(x, y, z, String("entity.generic.splash"), 1.0f32, 1.0f32)
-        self.hand_over(mut con, hand, [Handed.Filled(item_stack(String("minecraft:glass_bottle")), true)])
+        if not con.player.abilities.instabuild {
+            set_held(mut con, hand, shrunk(held.copy(), 1))
+        }
         for _ in 0..5 {
             let px = f64(x) + self.levels[d].next_double()
             let pz = f64(z) + self.levels[d].next_double()
@@ -63797,21 +63817,6 @@ impl Network {
         return true
     }
 
-    // `ChestBlock.getConnectedBlockPos` of the chest `state` at x, y, z: the block beside it the
-    // way its type joins it, as `chest_parts` finds it, none where it's alone (CAL-434).
-    fn other_half(self, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
-        let parts = match chest_parts(f, self.levels[d], state, x, y, z, true) {
-            ok(p) => p ?? List<(i32, i32, i32)>(),
-            err(_) => List<(i32, i32, i32)>(),
-        }
-        for (px, py, pz) in parts {
-            if px != x or py != y or pz != z {
-                return some((px, py, pz))
-            }
-        }
-        return none
-    }
-
     // `GameEvent.BLOCK_CHANGE` at x, y, z, by `source`, of `state` (CAL-434).
     fn post_change(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, source: EventSource, state: u32) {
         match post(f, mut self.levels[d], String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, source, some(state)) {
@@ -63915,7 +63920,7 @@ impl Network {
         }
         self.post_change(d, f, x, y, z, source, state)
         if t.copper_chest and f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
-            if let (ox, oy, oz) = self.other_half(d, f, old, x, y, z) {
+            if let (ox, oy, oz) = other_half(f, old, x, y, z) {
                 let there = self.block_at(d, f, ox, oy, oz) ?? f.ids.air_state
                 self.post_change(d, f, ox, oy, oz, source, there)
                 if t.event != 0 {
@@ -64136,7 +64141,7 @@ impl Network {
             }
             return false
         }
-        if kind == "PlaceOnWaterBlockItem" {
+        if kind == "PlaceOnFluidBlockItem" {
             return false
         }
         if can_place and self.place_block_item(mut con, hand, held.copy(), c) {
@@ -66485,8 +66490,8 @@ impl Network {
                 con.player.digging.delayed = false
                 return
             }
-            let start = con.player.digging.delayed_start
-            if self.increment_destroy(mut con, f, state, x, y, z, start) >= 1.0f32 {
+            let spent = con.player.digging.ticks - con.player.digging.delayed_start
+            if self.increment_destroy(mut con, f, state, x, y, z, spent) >= 1.0f32 {
                 con.player.digging.delayed = false
                 _ = self.destroy_block(mut con, x, y, z)
                 // What it drops is added as it breaks, `addFreshEntity`, before the player's
@@ -66504,8 +66509,10 @@ impl Network {
             }
             let spent = con.player.digging.ticks - con.player.digging.start
             let event = if spent % 4 == 0 { DESTROY_PROGRESS_SOUND } else { DESTROY_PROGRESS }
-            _ = self.increment_destroy(mut con, f, state, x, y, z, spent)
-            self.levels[d].level_event(event, x, y, z, con.player.digging.direction)
+            let progress = self.increment_destroy(mut con, f, state, x, y, z, spent)
+            if progress >= 0.0f32 and progress <= 1.0f32 {
+                self.levels[d].level_event(event, x, y, z, con.player.digging.direction)
+            }
         }
     }
 
@@ -68139,41 +68146,31 @@ impl Network {
         }
         let this = self.mob_brief_by(d, mob, con)
         if let (st, _) = stab {
-            self.stab_knockback(mut con, d, s, st, mut mob.living, this)
-        } else {
-            self.extra_knockback(mut con, d, s, mut mob.living, this)
-        }
-        // `Player.attack` (26.4): when `entity.getControllingPassengerOrSelf() instanceof ServerPlayer`
-        // and `entity.syncVelocity`, send `ClientboundSetEntityMotion` to that controlling player
-        // and restore `oldMovement`.
-        if mob.living.body.sync_velocity and not mob.living.body.passengers.is_empty() {
-            let first = mob.living.body.passengers[0]
-            let (vx, vy, vz) = (mob.living.body.vx, mob.living.body.vy, mob.living.body.vz)
-            if first == con.player.entity_id {
-                let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
-                let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
-                if mob.player_steers(first, carrot, fungus) {
-                    self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-                    mob.living.body.sync_velocity = false
-                    mob.living.body.vx = old_motion.0
-                    mob.living.body.vy = old_motion.1
-                    mob.living.body.vz = old_motion.2
+            if st.knocks {
+                let turn = con.player.y_rot * 0.017453292f32
+                let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
+                let total = if st.hurts { s.base + s.magic } else { 0.0f32 }
+                var heard = List<EntitySound>()
+                if let lf = self.living_facts {
+                    mob.living.knockback_from(lf, f64(0.4f32), along_x, along_z, s.source, total, false, mut heard)
                 }
-            } else if let pslot = self.player_slot(d, first) {
-                if let pcon = self.connections[pslot].take() {
-                    var c = pcon
-                    let carrot = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
-                    let fungus = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
-                    if mob.player_steers(first, carrot, fungus) {
-                        self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-                        mob.living.body.sync_velocity = false
-                        mob.living.body.vx = old_motion.0
-                        mob.living.body.vy = old_motion.1
-                        mob.living.body.vz = old_motion.2
+                slowed(mut con)
+                self.sync_steered_mob_velocity(mut con, d, id, mut mob, old_motion)
+                let knockback = self.knockback_of(con, d, s, mut mob.living.body, this)
+                if knockback > 0.0f32 {
+                    if let lf = self.living_facts {
+                        mob.living.knockback_from(lf, f64(knockback), along_x, along_z, s.source, total, true, mut heard)
                     }
-                    self.connections[pslot] = some(c)
+                    slowed(mut con)
+                    self.sync_steered_mob_velocity(mut con, d, id, mut mob, old_motion)
+                }
+                for sound in heard {
+                    self.play_item_sound(d, sound)
                 }
             }
+        } else {
+            self.extra_knockback(mut con, d, s, mut mob.living, this)
+            self.sync_steered_mob_velocity(mut con, d, id, mut mob, old_motion)
         }
         let dealt = s.old_health - mob.living.health()
         let b = mob.living.body.bounding_box()
@@ -70007,7 +70004,7 @@ impl Network {
             b.body.push(f64(-table_sin(f64(turn)) * power), 0.1, f64(table_cos(f64(turn)) * power))
             slowed(mut con)
         }
-        if b.body.sync_velocity and not b.body.passengers.is_empty() {
+        if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() {
             let first = b.body.passengers[0]
             let (vx, vy, vz) = (b.body.vx, b.body.vy, b.body.vz)
             if first == con.player.entity_id {
@@ -70566,7 +70563,7 @@ impl Network {
         // again, `chestVehicleDestroyed`, as it broke, `broken`.
         let chest = c.has_chest()
         self.broken(d, after)
-        if chest and destroyed and self.entity_drops_on(d) {
+        if chest and destroyed {
             // `chestVehicleDestroyed` by a player's hit angers the piglins about them that see them
             // (CAL-386).
             self.anger_piglins(con, d, true)
@@ -70952,20 +70949,12 @@ impl Network {
         // what's made as it's made, as the others are, `ChunkMap.addEntity`.
         let chest = b.has_chest()
         self.broken(d, after)
-        if chest and destroyed and self.entity_drops_on(d) {
+        if chest and destroyed {
             // `chestVehicleDestroyed` by a player's hit angers the piglins about them that see them
             // (CAL-386).
             self.anger_piglins(con, d, true)
         }
         self.make_drops_for(mut con)
-    }
-
-    // Whether the game rule `entity_drops` is on in the level `d`'s entities (CAL-315).
-    fn entity_drops_on(mut self, d: usize) -> bool {
-        let es = self.take_entities(d)
-        let on = es.list.entity_drops
-        self.put_entities(d, es)
-        return on
     }
 
     // `Player.attack` on the end crystal `id` of the level `d` by the player in the slot `slot`
@@ -71602,7 +71591,7 @@ impl Network {
         }
         if h.broken != none or h.killed {
             var die_by = me
-            if die_by.responsible == none and by.player {
+            if die_by.responsible == none and (by.player or by.living) {
                 die_by.responsible = by.uuid
             }
             self.post_by_entity(d, "minecraft:entity_die", at, die_by)
@@ -73769,13 +73758,13 @@ impl Network {
             }
             copper_done = mob.copper_interact(item.copy(), axe, shearable, (con.player.x, con.player.y, con.player.z))
         }
-        // A wolf's or a cat's collar dye, `#wolf_collar_dyes` or `#cat_collar_dyes`, and the colour
-        // of its `dye` component, `DataComponents.DYE` (CAL-487).
+        // A wolf's, cat's, or sheep's dye tag (`#wolf_collar_dyes`, `#cat_collar_dyes`,
+        // `#sheep_wool_dyes`) and its `minecraft:dye` colour (CAL-487, CAL-1522).
         mob.held_collar_dye = -2
-        if mob.species == WOLF or mob.species == CAT {
+        if mob.species == WOLF or mob.species == CAT or mob.species == SHEEP {
             if let s = held {
                 if let items = self.items {
-                    let dyes = if mob.species == WOLF { "#minecraft:wolf_collar_dyes" } else { "#minecraft:cat_collar_dyes" }
+                    let dyes = if mob.species == WOLF { "#minecraft:wolf_collar_dyes" } else if mob.species == CAT { "#minecraft:cat_collar_dyes" } else { "#minecraft:sheep_wool_dyes" }
                     if let id = items.builtin_id("item", held_name(some(s.copy()))) {
                         if items.holder_set_has("item", Tag.Str(String(dyes)), id) {
                             mob.held_collar_dye = match items.component(s.copy(), String("minecraft:dye")) {
@@ -74097,15 +74086,29 @@ impl Network {
         if let key = done.told.take() {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable(key, []), overlay: true }, State.Play)
         }
-        // A sulfur cube's block swallowed, `SulfurCube.equipItem` (CAL-402, CAL-1463).
+        if done.sulfur_ignite_sound != 0 {
+            let (sx, sy, sz) = (mob.living.body.x.floor() + 0.5, mob.living.body.y.floor() + 0.5, mob.living.body.z.floor() + 0.5)
+            if done.sulfur_ignite_sound == 1 {
+                let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
+                done.sounds.push(EntitySound { sound: String("item.flintandsteel.use"), x: sx, y: sy, z: sz, volume: 1.0f32, pitch: pitch, source: 7 })
+            } else {
+                let r1 = self.levels[d].next_float()
+                let r2 = self.levels[d].next_float()
+                let pitch = (r1 - r2) * 0.2f32 + 1.0f32
+                done.sounds.push(EntitySound { sound: String("item.firecharge.use"), x: sx, y: sy, z: sz, volume: 1.0f32, pitch: pitch, source: 4 })
+            }
+        }
+        // A sulfur cube's block swallowed, `SulfurCube.equipItem` (CAL-402, CAL-1463, CAL-1521).
+        var sulfur_swapped: (Tag?, Tag?)? = none
         if done.swallowed {
             if let s = held.copy() {
                 let previous = mob.living.equipment[BODY_SLOT].copy()
                 mob.swallow(s)
                 if previous != none {
                     if let facts = self.living_facts {
-                        mob.sulfur_sync_body(previous, facts)
+                        mob.sulfur_sync_body(previous.copy(), facts)
                     }
+                    sulfur_swapped = some((previous, mob.living.equipment[BODY_SLOT].copy()))
                 }
             }
         }
@@ -74175,6 +74178,10 @@ impl Network {
         }
         // The player's own sound, as their milking, heard by all but them; what fills their hand,
         // as a bucket of milk or a bowl of stew (CAL-179).
+        if done.dyed_sound {
+            self.levels[d].play_from_entity(String("item.dye.use"), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
+            extra_heard = true
+        }
         if let s = done.player_sound.take() {
             self.levels[d].play_sound_except(s, con.player.x, con.player.y, con.player.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
             extra_heard = true
@@ -74268,6 +74275,9 @@ impl Network {
         }
         let renamed = if mob.living.body.bar_name != bar_before { bar_rename(mob.living.body) } else { none }
         es.list.give_back_mob(mob)
+        if let (prev_body, cur_body) = sulfur_swapped {
+            es = self.sulfur_location_swap(es, d, id, prev_body, cur_body)
+        }
         let seen_events = if es.trackers.contains(id) { some(es.trackers[id].seen_by.copy()) } else { none }
         self.put_entities(d, es)
         self.holding_drops = false
@@ -94237,9 +94247,6 @@ impl Network {
         if con.player.on_ground and not ground and dy > 0.0 {
             self.jump(mut con, f, m, t)
         }
-        if ground and not con.player.vertical_below {
-            self.send_support(mut con, f)
-        }
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         // The boats about the move, which they collide with, `getEntityCollisions` (CAL-315),
         // those as high above it as they step, `expandTowards(0, maxUpStep, 0)` (CAL-1106), and
@@ -94259,6 +94266,9 @@ impl Network {
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
+        if ground and not con.player.vertical_below {
+            self.send_support(mut con, f)
+        }
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, sounds)
         self.post_player_events(d, f, mut con, posted)
@@ -95039,15 +95049,22 @@ impl Network {
         if flying {
             return
         }
+        var (ix, iy, iz) = (0.0, 0.0, 0.0)
         if wet {
-            let (x, y, z) = current_push(r.water_current, 0.014, true, con.player.vx, con.player.vy, con.player.vz)
-            con.player.vx = x
-            con.player.vy = y
-            con.player.vz = z
+            let (wx, wy, wz) = current_impulse(r.water_current, 0.014, true)
+            ix = ix + wx
+            iy = iy + wy
+            iz = iz + wz
         }
         if r.lava > 0.0 {
             let scale = if self.levels[d].fast_lava { 0.007 } else { 0.0023333333333333335 }
-            let (x, y, z) = current_push(r.lava_current, scale, true, con.player.vx, con.player.vy, con.player.vz)
+            let (lx, ly, lz) = current_impulse(r.lava_current, scale, true)
+            ix = ix + lx
+            iy = iy + ly
+            iz = iz + lz
+        }
+        if wet or r.lava > 0.0 {
+            let (x, y, z) = apply_impulses(ix, iy, iz, con.player.vx, con.player.vy, con.player.vz)
             con.player.vx = x
             con.player.vy = y
             con.player.vz = z
@@ -95066,6 +95083,16 @@ impl Network {
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let (px, py, pz) = on_pos_of(f, t, self.levels[d], con.player.support, x, y, z, 0.2f32)
         let state = self.levels[d].collision_state(px, py, pz) ?? 0
+        // `Entity.updateFallDistanceAndCheckFallDamage` (26.4, CAL-1523): accumulate `f64` `-dy`
+        // and apply `getFallDistanceMultiplier()` (`0.0` in water, `0.5` in lava) before `checkFallDamage`.
+        if dy < 0.0 {
+            con.player.fall = con.player.fall - dy
+        }
+        if con.player.in_water {
+            con.player.fall = 0.0
+        } else if con.player.lava > 0.0 {
+            con.player.fall = con.player.fall * 0.5
+        }
         // `ServerPlayer.checkFallDamage`: landing after a smash that's to throw up its dust, the
         // block's particles a block above its middle, 50 for each block of their fall, 200 at
         // most, spread 0.3 each way at 0.15 (D443).
@@ -95075,9 +95102,6 @@ impl Network {
             self.levels[d].block_particles(state, f64(px) + 0.5, f64(py) + 1.0, f64(pz) + 0.5, count, f64(0.3f32), f64(0.3f32), f64(0.3f32), f64(0.15f32))
             con.player.extra_fall_particles = false
             self.send_level_events_with(d, mut con)
-        }
-        if not con.player.in_water {
-            self.player_fluids(mut con, f, t)
         }
         if ground and con.player.fall > 0.0 {
             // `LivingEntity.checkFallDamage`'s `onChangedBlock` as they land (D524).
@@ -95100,9 +95124,6 @@ impl Network {
                 self.levels[d].fall_dust(state, dust_x, y, dust_z, i32.saturate(150.0 * scale))
                 self.send_level_events_with(d, mut con)
             }
-        }
-        if not con.player.in_water and dy < 0.0 {
-            con.player.fall = con.player.fall - f64(f32.nearest(dy))
         }
         if ground {
             let fell = con.player.fall
@@ -98919,7 +98940,12 @@ impl Network {
         let scaffolding = stack_item(held_in(con, 0)) == "minecraft:scaffolding"
         let hit = clip_outline_sources(f, m, self.levels[d], from, to, scaffolding)
         self.movement = some(m)
-        let item_id = self.item_number(stack_item(some(held.copy())))
+        if hit.missed {
+            return
+        }
+        let max_y = self.world.dims[d].min_y + self.world.dims[d].height - 1
+        let placed_name = stack_item(some(held.copy()))
+        let item_id = self.item_number(placed_name.copy())
         var placement = self.placement_for(con, hit.bx, hit.by + 1, hit.bz, hit.face, hit.x, hit.y, hit.z, false, some(held.copy()), item_id)
         let can_place = match self.can_place(shared.value, p, d, mut placement) {
             ok(c) => c,
@@ -98929,12 +98955,19 @@ impl Network {
             },
         }
         if not can_place {
+            if hit.by + 1 > max_y {
+                self.build_limit(mut con, true, max_y)
+            }
             return
         }
         let before = count_of(held.copy())
         if not self.place_block_item(mut con, hand, held.copy(), placement) {
+            if hit.by + 1 > max_y {
+                self.build_limit(mut con, true, max_y)
+            }
             return
         }
+        con.player.stats.award(String("minecraft:used"), placed_name, 1)
         // Flush synchronous neighbor drops and placement sound before `after_use`,
         // `send_inventory`, and arm swing (CAL-1461).
         self.make_drops_for(mut con)
@@ -102567,7 +102600,7 @@ impl Network {
     // (CAL-201), its hit on the entity `target` hurting it by `amount`, as `pearl_hurts` says.
     fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, amount: f32) -> LevelEntities {
         // A redirectable projectile it hit sent on first, `onRedirectProjectile` (CAL-257).
-        let all = self.redirect(es, d, target, h.owner, none)
+        var all = self.redirect(es, d, target, h.owner, none)
         var kind = -1
         var zero_kb = false
         if let lf = self.living_facts {
@@ -102649,8 +102682,43 @@ impl Network {
                 }
             }
         }
+        if let (dragon, part) = all.list.part_of(target) {
+            let (back, _, _) = self.shoot_mob(all, d, dragon, source, amount, attacker, some(me), false, false, some(part))
+            return self.bursts_now(back, d)
+        }
         if all.list.is_mob(target) {
-            let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, some(me), false, false, none)
+            // `Zombie.killedEntity` villager conversion for zombie-class projectile owners (e.g.
+            // `Frostbite` killing a `Villager` with a thrown `IceBall`, CAL-1521).
+            var drawn: LegacyRandom? = none
+            var owner_id = -1
+            if let o = by {
+                if o.mob and all.list.is_mob(o.id) and all.list.mob(o.id).zombie_class() and all.list.mob(target).species == VILLAGER {
+                    let hard = self.world.settings.difficulty == Difficulty.Hard
+                    if hard or self.world.settings.difficulty == Difficulty.Normal {
+                        source.converts = true
+                        owner_id = o.id
+                        if not hard {
+                            if let lent = all.list.lend_mob(o.id) {
+                                var z = lent
+                                drawn = some(z.living.body.random)
+                                source.converts = not z.living.body.random.next_boolean()
+                                all.list.give_back_mob(z)
+                            }
+                        }
+                    }
+                }
+            }
+            let (back0, hurt, dead) = self.shoot_mob(all, d, target, source, amount, attacker, some(me), false, false, none)
+            var back = back0
+            if not dead {
+                if let saved = drawn {
+                    if let lent = back.list.lend_mob(owner_id) {
+                        var z = lent
+                        z.living.body.random = saved
+                        back.list.give_back_mob(z)
+                    }
+                }
+            }
             if hurt {
                 if let llama = spat_by {
                     var after = self.mob_worn_on_mob(back, d, llama, target)
@@ -102661,37 +102729,39 @@ impl Network {
                     }
                     return self.bursts_now(after, d)
                 }
-                // `ThrowableBallProjectile.onHitEntity` (26.4): post-attack enchantment effects
-                // when `wasHurt && damage > 0` on a living entity.
+                // `ThrowableBallProjectile.onHitEntity` (26.4, CAL-1521): `doPostAttackEffectsWithItemSource`
+                // runs victim-worn enchantments (e.g. Thorns) even when the thrown item has no
+                // enchantments, followed by attacker-item enchantments when present.
                 if (kind_name == "minecraft:ice_ball" or kind_name == "minecraft:snowball") and amount > 0.0f32 {
-                    if let stack = h.item.copy() {
-                        var has_enchants = false
-                        if let items = self.items {
-                            has_enchants = not items.enchantments(stack.copy()).is_empty()
-                        }
-                        if has_enchants {
-                            if let o = by {
-                                if o.mob and back.list.is_mob(target) {
-                                    let after = self.mob_weapon_on_mob_through(back, d, o.id, target, stack, some(spit.copy()))
-                                    return self.bursts_now(after, d)
+                    if let o = by {
+                        if o.mob and back.list.is_mob(target) {
+                            var after = self.mob_worn_on_mob(back, d, o.id, target)
+                            if let stack = h.item.copy() {
+                                var has_enchants = false
+                                if let items = self.items {
+                                    has_enchants = not items.enchantments(stack.copy()).is_empty()
                                 }
-                                if let pslot = o.slot {
-                                    if let pcon = self.connections[pslot].take() {
-                                        var c = pcon
-                                        var after = back
-                                        if let lent = after.list.lend_mob(target) {
-                                            var m = lent
-                                            self.put_entities(d, after)
-                                            let here = self.post_attack_mob(mut c, d, mut m, some(stack))
-                                            after = self.take_entities(d)
-                                            if here {
-                                                after.list.give_back_mob(m)
-                                            }
-                                        }
-                                        self.connections[pslot] = some(c)
-                                        return self.bursts_now(after, d)
+                                if has_enchants and after.list.is_mob(target) {
+                                    after = self.mob_weapon_on_mob_through(after, d, o.id, target, stack, some(spit.copy()))
+                                }
+                            }
+                            return self.bursts_now(after, d)
+                        }
+                        if let pslot = o.slot {
+                            if let pcon = self.connections[pslot].take() {
+                                var c = pcon
+                                var after = back
+                                if let lent = after.list.lend_mob(target) {
+                                    var m = lent
+                                    self.put_entities(d, after)
+                                    let here = self.post_attack_mob(mut c, d, mut m, h.item.copy())
+                                    after = self.take_entities(d)
+                                    if here {
+                                        after.list.give_back_mob(m)
                                     }
                                 }
+                                self.connections[pslot] = some(c)
+                                return self.bursts_now(after, d)
                             }
                         }
                     }
@@ -102743,34 +102813,36 @@ impl Network {
                         }
                         self.put_entities(d, spat)
                     } else if (kind_name == "minecraft:ice_ball" or kind_name == "minecraft:snowball") and amount > 0.0f32 {
-                        if let stack = h.item.copy() {
-                            var has_enchants = false
-                            if let items = self.items {
-                                has_enchants = not items.enchantments(stack.copy()).is_empty()
-                            }
-                            if has_enchants {
-                                if let o = by {
-                                    if o.mob {
-                                        var spat = self.take_entities(d)
-                                        if let lent = spat.list.lend_mob(o.id) {
-                                            var touched = lent
-                                            self.put_entities(d, spat)
-                                            self.weapon_post_attack_through(mut con, d, mut touched, stack, some(spit.copy()))
-                                            spat = self.take_entities(d)
-                                            spat.list.give_back_mob(touched)
+                        if let o = by {
+                            if o.mob {
+                                var spat = self.take_entities(d)
+                                if let lent = spat.list.lend_mob(o.id) {
+                                    self.put_entities(d, spat)
+                                    let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
+                                    var touched = self.victim_post_attack_by(mut con, d, lent, context, some(h.id))
+                                    if let stack = h.item.copy() {
+                                        var has_enchants = false
+                                        if let items = self.items {
+                                            has_enchants = not items.enchantments(stack.copy()).is_empty()
                                         }
-                                        self.put_entities(d, spat)
-                                    } else if let pslot = o.slot {
-                                        if pslot != slot {
-                                            self.connections[slot] = some(con)
-                                            if let pcon = self.connections[pslot].take() {
-                                                var thrower = pcon
-                                                self.player_post_attack(mut thrower, slot, d, some(stack))
-                                                self.connections[pslot] = some(thrower)
-                                            }
-                                            con = self.connections[slot].take() ?? panic("player target went missing")
+                                        if has_enchants {
+                                            self.weapon_post_attack_through(mut con, d, mut touched, stack, some(spit.copy()))
                                         }
                                     }
+                                    spat = self.take_entities(d)
+                                    spat.list.give_back_mob(touched)
+                                }
+                                self.put_entities(d, spat)
+                            } else if let pslot = o.slot {
+                                if pslot != slot {
+                                    self.connections[slot] = some(con)
+                                    self.grants_due_slots()
+                                    if let pcon = self.connections[pslot].take() {
+                                        var thrower = pcon
+                                        self.player_post_attack(mut thrower, slot, d, h.item.copy())
+                                        self.connections[pslot] = some(thrower)
+                                    }
+                                    con = self.connections[slot].take() ?? panic("player target went missing")
                                 }
                             }
                         }
@@ -103357,7 +103429,7 @@ impl Network {
                 // Broken, not taken by a player in creative mode, a chest vehicle's
                 // `chestVehicleDestroyed` angers the piglins about the player who dealt it that
                 // see them, where `entity_drops` is on, as a hit's does (CAL-1291).
-                if chest and not es.list.is_cart(id) and not es.list.is_boat(id) and not source.creative and es.list.entity_drops {
+                if chest and not es.list.is_cart(id) and not es.list.is_boat(id) and not source.creative {
                     self.put_entities(d, es)
                     self.anger_piglins(con, d, true)
                     es = self.take_entities(d)
@@ -103390,6 +103462,32 @@ impl Network {
                     }
                 } else if es.list.is_knot(id) {
                     es = self.knot_gone(es, d, id, EventSource {})
+                } else if es.list.is_boat(id) {
+                    var boat_sync: (i32, f64, f64, f64)? = none
+                    if let lent_b = es.list.lend_boat(id) {
+                        var b = lent_b
+                        let (ox, oy, oz) = (b.body.vx, b.body.vy, b.body.vz)
+                        b.body.push(f64(-sin * power), 0.1, f64(cos * power))
+                        if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() {
+                            boat_sync = some((b.body.passengers[0], b.body.vx, b.body.vy, b.body.vz))
+                            b.body.sync_velocity = false
+                            b.body.vx = ox
+                            b.body.vy = oy
+                            b.body.vz = oz
+                        }
+                        es.list.give_back_boat(b)
+                    }
+                    if let (first, vx, vy, vz) = boat_sync {
+                        if first == con.player.entity_id {
+                            self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                        } else if let pslot = self.player_slot(d, first) {
+                            if let pcon = self.connections[pslot].take() {
+                                var c = pcon
+                                self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                                self.connections[pslot] = some(c)
+                            }
+                        }
+                    }
                 } else {
                     es.list.push_entity(id, f64(-sin * power), 0.1, f64(cos * power))
                 }
@@ -104788,6 +104886,42 @@ impl Network {
     // their motion across to 0.6 and stopping their sprint, `causeExtraKnockback`. A sulfur cube's
     // holding a block is its own, by the stab's damage, none where it deals none, the second
     // from the enchantments' effect, each with its hit sound (CAL-1138).
+    // `Player.attack` / `Player.causeExtraKnockback` (26.4, CAL-1521): when a struck mob's
+    // controlling passenger is a `ServerPlayer` and `sync_velocity` is set, send
+    // `ClientboundSetEntityMotion` to that controlling player and restore `old_motion`.
+    fn sync_steered_mob_velocity(mut self, con: mut Connection, d: usize, id: i32, mob: mut Mob, old_motion: (f64, f64, f64)) {
+        if not mob.living.body.sync_velocity or mob.living.body.passengers.is_empty() {
+            return
+        }
+        let first = mob.living.body.passengers[0]
+        let (vx, vy, vz) = (mob.living.body.vx, mob.living.body.vy, mob.living.body.vz)
+        if first == con.player.entity_id {
+            let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+            let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+            if mob.player_steers(first, carrot, fungus) {
+                self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                mob.living.body.sync_velocity = false
+                mob.living.body.vx = old_motion.0
+                mob.living.body.vy = old_motion.1
+                mob.living.body.vz = old_motion.2
+            }
+        } else if let pslot = self.player_slot(d, first) {
+            if let pcon = self.connections[pslot].take() {
+                var c = pcon
+                let carrot = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
+                let fungus = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
+                if mob.player_steers(first, carrot, fungus) {
+                    self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                    mob.living.body.sync_velocity = false
+                    mob.living.body.vx = old_motion.0
+                    mob.living.body.vy = old_motion.1
+                    mob.living.body.vz = old_motion.2
+                }
+                self.connections[pslot] = some(c)
+            }
+        }
+    }
+
     fn stab_knockback(mut self, con: mut Connection, d: usize, s: Struck, st: Stab, living: mut Living, this: LootEntity) {
         if st.knocks {
             let turn = con.player.y_rot * 0.017453292f32
@@ -104865,19 +104999,25 @@ impl Network {
     // source, heard by all near but them, `Player.playSound`.
     fn emit_consume(mut self, con: mut Connection, c: Consumable, count: i32) {
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-        let soft = random.next_boolean()
-        let first = random.next_float()
-        let second = random.next_float()
-        let eat_pitch = 1.0f32 + 0.2f32 * (first - second)
-        let drink_pitch = random.next_float() * (1.0f32 - 0.9f32) + 0.9f32
         if c.particles {
             for _ in 0..count * 4 {
                 _ = random.next_float()
             }
         }
+        var volume = 0.0f32
+        var pitch = 0.0f32
+        if c.sound != none {
+            if c.drinks() {
+                volume = 0.5f32
+                pitch = random.next_float() * (1.0f32 - 0.9f32) + 0.9f32
+            } else {
+                volume = if random.next_boolean() { 0.5f32 } else { 1.0f32 }
+                let first = random.next_float()
+                let second = random.next_float()
+                pitch = 1.0f32 + 0.2f32 * (first - second)
+            }
+        }
         con.player.random = some(random)
-        let volume = if c.drinks() or soft { 0.5f32 } else { 1.0f32 }
-        let pitch = if c.drinks() { drink_pitch } else { eat_pitch }
         let d = con.player.dim
         let me = con.player.entity_id
         if let sound = c.sound.copy() {
@@ -106748,8 +106888,8 @@ impl Network {
         var random = LegacyRandom.new(self.entity_seed(made))
         _ = random.next_long()
         _ = random.next_long()
-        // `LivingEntity`'s constructor's turn, which its head takes (CAL-165).
-        let head = random.next_float() * 6.2831855f32
+        // `LivingEntity`'s constructor's turn, which its head takes (CAL-165, CAL-1523).
+        let head = random.next_float() * 360.0f32
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
         let old_effects = con.player.effects.list.copy()
         con.player = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
@@ -108861,11 +109001,19 @@ fn tracked_body(con: Connection) -> Body {
 // from (D421); whether a nether portal resets their fall as they pass through it, `portal`
 // (D422); and their effects, as slow falling, levitation and dolphin's grace move them (D515).
 // Where it last reset their fall's forgotten, as what's taken it up since has (D666).
+fn other_half(f: Facts, state: u32, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
+    return match chest_connected_pos(f, state, x, y, z) {
+        ok(p) => p,
+        err(_) => none,
+    }
+}
+
 fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Living {
     var l = con.player.body.take() ?? Living.player_body(player_kind(), con.player.entity_id, con.player.entity_data.copy())
     let pose = con.player.entity_data.number(POSE_ID)
     l.crouching = pose == CROUCHING
     l.body.portal = portal
+    l.body.extinguish_cooldown = con.player.extinguish_cooldown
     l.body.fall_reset = none
     l.body.random = con.player.random ?? l.body.random
     let (width, height) = scaled_pose_size(pose, con.player.scale)
@@ -108981,6 +109129,7 @@ fn body_back(con: mut Connection, l: own Living) {
     }
     con.player.x = l.body.x
     con.player.y = l.body.y
+    con.player.extinguish_cooldown = l.body.extinguish_cooldown
     con.player.z = l.body.z
     con.player.vx = l.body.vx
     con.player.vy = l.body.vy

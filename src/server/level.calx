@@ -134,7 +134,7 @@ import world.maps.{MapData, MapLoan, map_of}
 import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
 import world.lent_world.{LentWorld}
 import world.random_sequences.{RandomSequences, SequenceRandom}
-import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
+import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
 import world.block_updates.{after_removal, blank, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
@@ -7239,17 +7239,28 @@ impl Level {
                 return true
             }
         }
+        for t in self.pending_tickers {
+            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
+                return true
+            }
+        }
         return false
     }
 
-    /// Positions of ticking hopper block entities in this level, for spatially-scoped
-    /// `Entities.hopper_world_near` queries instead of copying every item in all 4,225 chunks.
+    /// Positions of ticking hopper block entities in this level (including `pending_tickers`
+    /// queued while `ticking_entities` is true that `begin_block_entities` will promote this tick,
+    /// CAL-1519), for spatially-scoped `Entities.hopper_world_near` queries.
     pub fn hopper_positions(self) -> List<BlockPos> {
         var out = List<BlockPos>()
         if self.hopper_ticker_count == 0 {
             return out
         }
         for t in self.tickers {
+            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
+                out.push(t.pos)
+            }
+        }
+        for t in self.pending_tickers {
             if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
                 out.push(t.pos)
             }
@@ -9754,6 +9765,10 @@ impl Level {
         }
         let shared = self.env.copy() else return
         let f = shared.value.facts.copy()
+        // Clear `RecordItem` before `stop_song`/`song_changed` (`JukeboxBlockEntity.popOutTheItem`
+        // -> `setTheItem(ItemStack.EMPTY)`, CAL-1519) so `song_changed` does not see a record in
+        // playlist mode and overwrite the chest above or fail on the replaced `air` block.
+        self.remove_block_entity_value(pos.x, pos.y, pos.z, "RecordItem")
         if let _ = playing_song(self, tags) {
             match stop_song(f, mut self, old, pos.x, pos.y, pos.z) {
                 ok => {},
@@ -9765,7 +9780,7 @@ impl Level {
             err(_) => false,
         }
         if playlist {
-            self.add_dropped(f64(pos.x) + 0.5, f64(pos.y) + 2.2, f64(pos.z) + 0.5, record)
+            self.add_dropped(f64(pos.x) + 0.5, f64(pos.y) + f64(2.2f32), f64(pos.z) + 0.5, record)
         } else {
             let dx = (self.next_float() - 0.5f32) * 0.7f32
             let dz = (self.next_float() - 0.5f32) * 0.7f32
@@ -15157,6 +15172,15 @@ impl SpawnLevel for Level {
         return self.biome_unasked(x, y, z)
     }
 
+    fn biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
+        let held = self.block_biome_loaded(x, y, z)
+        if held >= 0 or self.region != none {
+            return held
+        }
+        let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        return self.noise_biome(qx, qy, qz)
+    }
+
     // `ChunkAccess.getNoiseBiome` of the chunk the quart's in, its height clamped to the world,
     // as `LevelReader.getNoiseBiome` reads a chunk `getChunk(x, z, BIOMES, false)` hands back:
     // one full, in the region, or held at 34 and there, as a level-34 holder's chunk is past
@@ -17114,15 +17138,11 @@ impl BlockLevel for Level {
                     }
                     try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
                     if t.copper_chest and f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
-                        if let parts = try chest_parts(f, self, old, x, y, z, true) {
-                            for (ox, oy, oz) in parts {
-                                if ox != x or oy != y or oz != z {
-                                    let there = try self.state(f, ox, oy, oz)
-                                    try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
-                                    if t.event != 0 {
-                                        self.level_event(t.event, ox, oy, oz, 0)
-                                    }
-                                }
+                        if let (ox, oy, oz) = try chest_connected_pos(f, old, x, y, z) {
+                            let there = try self.state(f, ox, oy, oz)
+                            try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
+                            if t.event != 0 {
+                                self.level_event(t.event, ox, oy, oz, 0)
                             }
                         }
                     }
@@ -17139,14 +17159,10 @@ impl BlockLevel for Level {
                 self.level_event(3003, x, y, z, 0)
                 try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(next))
                 if f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
-                    if let parts = try chest_parts(f, self, old, x, y, z, true) {
-                        for (ox, oy, oz) in parts {
-                            if ox != x or oy != y or oz != z {
-                                let there = try self.state(f, ox, oy, oz)
-                                try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
-                                self.level_event(3003, ox, oy, oz, 0)
-                            }
-                        }
+                    if let (ox, oy, oz) = try chest_connected_pos(f, old, x, y, z) {
+                        let there = try self.state(f, ox, oy, oz)
+                        try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
+                        self.level_event(3003, ox, oy, oz, 0)
                     }
                 }
                 return (true, with_count(stack, count_of(some(stack.copy())) - 1))
@@ -18371,14 +18387,30 @@ fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i
 }
 
 fn compact_light_value(data: CompactLight, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
-    let at = (y >> 4) - (min_section - 1)
-    if at < 0 or at >= sections + 2 {
-        return if sky and y >= (min_section + sections) * 16 { 15 } else { 0 }
+    let count = sections + 2
+    var i = (y >> 4) - min_section + 1
+    if not sky {
+        if i < 0 or i >= count or not mask_has(data.block_mask, i) {
+            return 0
+        }
+        return compact_layer_value(data.block_mask, data.block, i, x, y, z)
     }
-    if sky {
-        return compact_layer_value(data.sky_mask, data.sky, at, x, y, z)
+    var walked = false
+    if i < 0 {
+        i = 0
+        walked = true
     }
-    return compact_layer_value(data.block_mask, data.block, at, x, y, z)
+    while i < count {
+        if mask_has(data.sky_mask, i) {
+            return compact_layer_value(data.sky_mask, data.sky, i, x, if walked { 0 } else { y }, z)
+        }
+        if mask_has(data.empty_sky_mask, i) {
+            return 0
+        }
+        i += 1
+        walked = true
+    }
+    return 15
 }
 
 // The light of the sections `bits` marks, as `data`, a chunk's compact light, has it:
