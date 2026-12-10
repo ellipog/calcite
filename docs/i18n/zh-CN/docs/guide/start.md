@@ -103,17 +103,17 @@ cd server
 
 ## 允许玩家加入 {#let-players-in}
 
-与原版默认设置一致，白名单默认开启，且目前 Calcite 尚未提供修改白名单的命令。你可以通过以下任一方式开放访问：
+白名单默认关闭（`white-list=false`），玩家可以直接加入。如需仅允许指定玩家进入，可通过以下任一方式设置：
 
-- 在 `server.properties` 中设置 `white-list=false` 关闭白名单；
+- 在服务端控制台执行 `whitelist on` 和 `whitelist add <玩家名>`（使用 `op <玩家名>` 可设为管理员）；
 - 在下载页[预先配置服务端](/zh/download#setup)时填写玩家名，页面会自动向 Mojang 查询并生成 `whitelist.json`，以及将设为管理员的玩家写入 `ops.json`；或
-- 按原版格式手动将玩家添加到 `whitelist.json`：
+- 在 `server.properties` 中设置 `white-list=true`，并按原版格式手动将玩家添加到 `whitelist.json`：
 
   ```json
   [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
   ```
 
-这些列表在服务端启动时读取，修改后需重启生效。管理员名单以同样方式写入 `ops.json` 并附带 `level` 权限等级；使用 `pregen` 命令需要 4 级权限或在控制台中执行。
+控制台命令会立即保存列表；如果手动编辑了 `whitelist.json`，可执行 `whitelist reload` 或重启服务端生效。管理员名单以同样方式写入 `ops.json` 并附带 `level` 权限等级；使用 `pregen` 命令需要 4 级权限或在控制台中执行。
 
 ## 加入服务器 {#join}
 

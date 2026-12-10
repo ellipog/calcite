@@ -138,7 +138,7 @@ export const CLIENT_ZH: ClientDict = {
 		startFrom: '选择预设',
 		changed: '{name}（已修改）',
 		presets: {
-			vanilla: { name: '原版默认', about: '与原版默认一致：简单难度生存，20 人上限，开启白名单。' },
+			vanilla: { name: '原版默认', about: 'Calcite 默认设置：简单难度生存，20 人上限，关闭白名单。' },
 			friends: { name: '好友联机', about: '普通难度生存，适合几个熟人一起玩。开启白名单，关闭出生点保护。' },
 			creative: { name: '创造建造', about: '和平难度超平坦建筑世界。所有玩家进入即为创造模式并允许飞行。' },
 			hardcore: { name: '极限模式', about: '困难难度、每人一条命。开启白名单。' },

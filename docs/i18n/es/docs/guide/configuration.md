@@ -20,7 +20,7 @@ Los ajustes que Calcite lee hasta ahora:
 | `server-ip`, `server-port` | Dónde escucha. 25565 por defecto |
 | `online-mode` | Verifica las cuentas de los jugadores con Mojang. Activado por defecto |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Qué muestra la lista de servidores |
-| `white-list` | Deja entrar solo a los jugadores de `whitelist.json` y a los operadores. Activado por defecto |
+| `white-list` | Deja entrar solo a los jugadores de `whitelist.json` y a los operadores. Desactivado por defecto |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | La carpeta del mundo y cómo se crea uno nuevo |
 | `gamemode`, `difficulty`, `hardcore` | Un nombre, como `creative`, o el número de vanilla |
 | `view-distance`, `simulation-distance` | Hasta dónde ven los jugadores y hasta dónde se simula el mundo, en chunks |

@@ -20,7 +20,7 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 | `server-ip`, `server-port` | 待ち受けアドレスとポート。デフォルトは 25565 |
 | `online-mode` | Mojang でプレイヤーのアカウントを検証します。デフォルトは有効 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | サーバーリストに表示される情報 |
-| `white-list` | `whitelist.json` に載っているプレイヤーと OP のみ参加を許可します。デフォルトは有効 |
+| `white-list` | `whitelist.json` に載っているプレイヤーと OP のみ参加を許可します。デフォルトは無効 |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | ワールドのフォルダ名と、新規ワールド生成時の設定 |
 | `gamemode`, `difficulty`, `hardcore` | `creative` などの名前、またはバニラの数値 |
 | `view-distance`, `simulation-distance` | プレイヤーの描画距離とワールドのシミュレーション距離（チャンク単位） |

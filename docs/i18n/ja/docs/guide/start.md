@@ -103,17 +103,17 @@ cd server
 
 ## プレイヤーの参加を許可する {#let-players-in}
 
-バニラのデフォルトと同様にホワイトリストが有効になっています。また、Calcite にはそれを変更するコマンドがまだありません。以下のいずれかを行ってください。
+ホワイトリストはデフォルトで無効（`white-list=false`）のため、すぐに誰でも参加できます。特定のプレイヤーのみに制限するには、以下のいずれかを行ってください。
 
-- `server.properties` で `white-list=false` に設定してホワイトリストを無効にする
+- サーバーコンソールで `whitelist on` と `whitelist add <プレイヤー名>` を実行する（OP 権限を付与するには `op <プレイヤー名>`）
 - [ダウンロードページのセットアップ](/ja/download#setup)でプレイヤーを指定する（各プレイヤー名を Mojang に問い合わせて `whitelist.json` を生成し、OP 指定したプレイヤーには `ops.json` も生成します）
-- バニラと同じ形式で `whitelist.json` に各プレイヤーを追加する
+- `server.properties` で `white-list=true` を設定し、バニラと同じ形式で `whitelist.json` に各プレイヤーを追加する
 
   ```json
   [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
   ```
 
-これらのリストはサーバー起動時に読み込まれるため、変更後はサーバーを再起動してください。OP は同様に `level` を指定して `ops.json` に記載します。`pregen` にはレベル 4 またはコンソールからの実行が必要です。
+コンソールコマンドは即座にリストへ保存されます。`whitelist.json` を手動で編集した場合は `whitelist reload` を実行するかサーバーを再起動してください。OP は同様に `level` を指定して `ops.json` に記載します。`pregen` にはレベル 4 またはコンソールからの実行が必要です。
 
 ## 参加する {#join}
 

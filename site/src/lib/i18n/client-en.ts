@@ -402,7 +402,7 @@ export const CLIENT_EN: ClientDict = {
 		startFrom: 'Start from',
 		changed: '{name}, changed',
 		presets: {
-			vanilla: { name: 'Vanilla', about: "Vanilla's own defaults: survival on easy, 20 players, whitelist on." },
+			vanilla: { name: 'Vanilla', about: "Calcite's defaults: survival on easy, 20 players, whitelist off." },
 			friends: { name: 'Friends', about: 'Survival on normal for a few people you know. Whitelist on, and no spawn protection to argue over.' },
 			creative: { name: 'Creative', about: 'A flat, peaceful world to build in. Everyone joins in creative and can fly.' },
 			hardcore: { name: 'Hardcore', about: 'One life each, on hard. Whitelist on.' },

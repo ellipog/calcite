@@ -138,7 +138,7 @@ export const CLIENT_JA: ClientDict = {
 		startFrom: 'プリセット',
 		changed: '{name}（変更済み）',
 		presets: {
-			vanilla: { name: 'バニラ標準', about: 'バニラの既定値：イージーのサバイバル、最大 20 人、ホワイトリスト有効。' },
+			vanilla: { name: 'バニラ標準', about: 'Calcite の既定値：イージーのサバイバル、最大 20 人、ホワイトリスト無効。' },
 			friends: { name: 'フレンド向け', about: '身内向けのノーマル・サバイバル。ホワイトリスト有効、スポーン保護なし。' },
 			creative: { name: 'クリエイティブ', about: '建築用のフラット＆ピースフル世界。全員クリエイティブ参加・飛行可。' },
 			hardcore: { name: 'ハードコア', about: 'ハード固定、ライフ 1 つ。ホワイトリスト有効。' },

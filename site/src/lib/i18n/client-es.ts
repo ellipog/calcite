@@ -138,7 +138,7 @@ export const CLIENT_ES: ClientDict = {
 		startFrom: 'Partir de',
 		changed: '{name}, modificado',
 		presets: {
-			vanilla: { name: 'Vanilla', about: 'Valores predeterminados de vanilla: supervivencia en fácil, 20 jugadores y whitelist activada.' },
+			vanilla: { name: 'Vanilla', about: 'Valores predeterminados de Calcite: supervivencia en fácil, 20 jugadores y whitelist desactivada.' },
 			friends: { name: 'Amigos', about: 'Supervivencia en normal para un grupo pequeño. Whitelist activada y sin protección de spawn.' },
 			creative: { name: 'Creativo', about: 'Mundo plano y pacífico para construir. Todos entran en creativo y pueden volar.' },
 			hardcore: { name: 'Extremo', about: 'Una vida por jugador, en difícil. Whitelist activada.' },
