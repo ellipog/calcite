@@ -7,7 +7,6 @@
 module server.network
 
 import server.profile_cache.{ProfileCache}
-import std.memory.{trim}
 import auth.profile.{GameProfile, is_valid_name}
 import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
 import auth.session.{Joined, SessionKeys, iv_pair, x25519_public_der}
@@ -6474,6 +6473,23 @@ impl Network {
         return n
     }
 
+    /// The teleport ID the player named `name` is awaiting acknowledgement for, or `none` when
+    /// they are not online or not awaiting a teleport (CAL-1532).
+    pub fn player_awaiting_teleport(self, name: String) -> i32? {
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if let p = c.profile {
+                if p.name == name {
+                    return if c.player.awaiting { some(c.player.teleport_id) } else { none }
+                }
+            }
+        }
+        return none
+    }
+
     /// `max-players`, as the server list says it.
     pub fn max_players(self) -> i32 {
         return self.world.settings.max_players
@@ -8087,9 +8103,9 @@ impl Network {
         }
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         self.journal_tick()
-        // Periodically seal the main thread's cutting pages (cheap, ~5 us) every 40 ticks;
-        // full global `trim()` runs off-thread on GenThread and when transitioning to empty so
-        // `Server thread` never incurs `trim_class` latency spikes.
+        // Periodically seal the main thread's cutting pages and return fully-free pages every 40
+        // ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding `std.memory.trim()` (`trim_all(1)`)
+        // while worker threads are active (CLX-607, CAL-1508).
         if self.world.game_time > 0 and self.world.game_time % 40 == 0 {
             unsafe { cx_alloc_idle() }
         }
@@ -9043,8 +9059,10 @@ impl Network {
         if self.empty_ticks == threshold {
             self.logs.push(Entry.info("Server empty for {self.pause_when_empty} seconds, pausing"))
             self.autosave()
+            // Use `cx_alloc_idle()` (`trim_all(0)`) instead of `std.memory.trim()` (`trim_all(1)`)
+            // because `autosave()` just dispatched async saves and worker threads are still running
+            // (CLX-607, CAL-1508).
             unsafe { cx_alloc_idle() }
-            trim()
         }
         return true
     }
