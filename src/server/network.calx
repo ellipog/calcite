@@ -3404,6 +3404,10 @@ pub struct Network {
     pause_when_empty: i32 = 0
     empty_ticks: i32 = 0
     player_info_in: i32 = 0
+    // Per-dimension cached bitmasks of which biomes set each of the 12 tick_place environment
+    // attributes (1 u32 per biome), built lazily and cleared on reload so tick_place does 0
+    // `Environment.sets()` JavaHashMap string hashes per tick.
+    tick_attr_masks: List<List<(usize, u32)>> = List<List<(usize, u32)>>()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
     // from another time, by their dimensions' names (CAL-167).
@@ -7862,11 +7866,11 @@ impl Network {
         }
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         self.journal_tick()
-        // Periodically seal the main thread's cutting pages and punch freed 4 KiB slab holes
-        // every 100 ticks (~5s) so standing-still and sustained-flight RSS stay lean.
-        if self.world.game_time > 0 and self.world.game_time % 100 == 0 {
+        // Periodically seal the main thread's cutting pages (cheap, ~5 us) every 40 ticks;
+        // full global `trim()` runs off-thread on GenThread and when transitioning to empty so
+        // `Server thread` never incurs `trim_class` latency spikes.
+        if self.world.game_time > 0 and self.world.game_time % 40 == 0 {
             unsafe { cx_alloc_idle() }
-            trim()
         }
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
@@ -9082,10 +9086,11 @@ impl Network {
             // tick, for the container entity in front of it, and put back while a command block
             // runs (CAL-585); and the maps there's data for where a crafter is, for a map it
             // extends (CAL-495).
-            let lends = self.levels[d].ticks_droppers()
+            let drop_pos = self.levels[d].dropper_positions()
+            let lends = not drop_pos.is_empty()
             if lends {
                 let es = self.take_entities(d)
-                self.levels[d].hopper_world = some(es.list.hopper_world())
+                self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
                 self.put_entities(d, es)
             }
             let crafting = self.levels[d].ticks_any_of(["minecraft:crafter"])
@@ -9131,7 +9136,7 @@ impl Network {
                     self.relend_world()
                     if lends {
                         let es = self.take_entities(d)
-                        self.levels[d].hopper_world = some(es.list.hopper_world())
+                        self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
                         self.put_entities(d, es)
                     }
                     self.levels[d].items = self.items.take()
@@ -9150,7 +9155,7 @@ impl Network {
                     self.relend_world()
                     if lends {
                         let es = self.take_entities(d)
-                        self.levels[d].hopper_world = some(es.list.hopper_world())
+                        self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
                         self.put_entities(d, es)
                     }
                     self.levels[d].items = self.items.take()
@@ -9276,10 +9281,11 @@ impl Network {
             self.refresh_listeners(d)
             // What hoppers reach of the level's entities, given it as its block entities tick and
             // put back after (CAL-277).
-            let hopping = self.levels[d].ticks_hoppers()
+            let hop_pos = self.levels[d].hopper_positions()
+            let hopping = not hop_pos.is_empty()
             if hopping {
                 let es = self.take_entities(d)
-                self.levels[d].hopper_world = some(es.list.hopper_world())
+                self.levels[d].hopper_world = some(es.list.hopper_world_near(hop_pos))
                 self.put_entities(d, es)
             }
             // Each spawner in its place among them, with what the hoppers did put back first and
@@ -9359,8 +9365,9 @@ impl Network {
                 self.relend_world()
                 self.refresh_entity_place(d)
                 if hopping {
+                    let cur_hop = self.levels[d].hopper_positions()
                     let es = self.take_entities(d)
-                    self.levels[d].hopper_world = some(es.list.hopper_world())
+                    self.levels[d].hopper_world = some(es.list.hopper_world_near(cur_hop))
                     self.put_entities(d, es)
                 }
                 self.maps_to(d, watery)
@@ -9757,6 +9764,9 @@ impl Network {
     // removal sent.
     fn hopper_world_back(mut self, d: usize) {
         let w = self.levels[d].hopper_world.take() else return
+        if w.items.is_empty() and w.boxes.is_empty() {
+            return
+        }
         var es = self.take_entities(d)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             es.list.cart_unpacked(cart, slots)
@@ -12046,43 +12056,96 @@ impl Network {
     fn track_stand(mut self, d: usize, id: i32) {
         var es = self.take_entities(d)
         let kept = es.trackers.remove(id)
-        if es.list.is_mob(id) {
-            let lent = es.list.lend_mob(id)
+        if let tr_in = kept {
+            if let st = es.list.living_track_state(id) {
+                let sx = i32.saturate(st.x.floor()) >> 4
+                let sy = i32.saturate(st.y.floor()) >> 4
+                let sz = i32.saturate(st.z.floor()) >> 4
+                let (ox, oy, oz) = tr_in.section
+                let moved = sx != ox or sy != oy or sz != oz
+                if not st.needs_mut and not moved {
+                    var tr = tr_in
+                    if self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
+                        var out = List<Sent>()
+                        tr.send_living_state(st.x, st.y, st.z, st.vx, st.vy, st.vz, st.y_rot, st.x_rot, st.y_head_rot, st.on_ground, st.precise, st.fall_flying, st.vehicle, st.passengers, mut out)
+                        let has_viewers = not tr.seen_by.is_empty()
+                        var send_attrs: List<Snapshot>? = none
+                        var need_send = false
+                        for s in out {
+                            match s {
+                                Sent.Dirty => {
+                                    let changed = es.list.take_synced_attributes(id)
+                                    if has_viewers and not changed.is_empty() {
+                                        send_attrs = some(changed)
+                                        need_send = true
+                                    }
+                                },
+                                _ => {
+                                    if has_viewers {
+                                        need_send = true
+                                    }
+                                },
+                            }
+                        }
+                        if not need_send {
+                            es.trackers.insert(id, tr)
+                            self.put_entities(d, es)
+                            return
+                        }
+                        self.put_entities(d, es)
+                        for s in out {
+                            match s {
+                                Sent.Dirty => {
+                                    if let changed = send_attrs.take() {
+                                        self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
+                                    }
+                                },
+                                _ => {
+                                    let packet = self.sent_packet(id, s)
+                                    self.send_to_seen(tr.seen_by, packet)
+                                },
+                            }
+                        }
+                        var back = self.take_entities(d)
+                        back.trackers.insert(id, tr)
+                        self.put_entities(d, back)
+                        return
+                    }
+                    es.trackers.insert(id, tr)
+                    self.put_entities(d, es)
+                    return
+                }
+            }
+            if es.list.is_mob(id) {
+                let lent = es.list.lend_mob(id)
+                self.put_entities(d, es)
+                var mb = lent else {
+                    self.keep_tracker(d, id, some(tr_in))
+                    return
+                }
+                var tr = tr_in
+                self.track_living(d, id, mut tr, mut mb.living)
+                var after = self.take_entities(d)
+                after.trackers.insert(id, tr)
+                after.list.give_back_mob(mb)
+                self.put_entities(d, after)
+                return
+            }
+            let lent = es.list.lend_stand(id)
             self.put_entities(d, es)
-            var mb = lent else {
-                self.keep_tracker(d, id, kept)
+            var a = lent else {
+                self.keep_tracker(d, id, some(tr_in))
                 return
             }
-            var tr = kept else {
-                var back = self.take_entities(d)
-                back.list.give_back_mob(mb)
-                self.put_entities(d, back)
-                return
-            }
-            self.track_living(d, id, mut tr, mut mb.living)
+            var tr = tr_in
+            self.track_living(d, id, mut tr, mut a.living)
             var after = self.take_entities(d)
             after.trackers.insert(id, tr)
-            after.list.give_back_mob(mb)
+            after.list.give_back_stand(a)
             self.put_entities(d, after)
             return
         }
-        let lent = es.list.lend_stand(id)
         self.put_entities(d, es)
-        var a = lent else {
-            self.keep_tracker(d, id, kept)
-            return
-        }
-        var tr = kept else {
-            var back = self.take_entities(d)
-            back.list.give_back_stand(a)
-            self.put_entities(d, back)
-            return
-        }
-        self.track_living(d, id, mut tr, mut a.living)
-        var after = self.take_entities(d)
-        after.trackers.insert(id, tr)
-        after.list.give_back_stand(a)
-        self.put_entities(d, after)
     }
 
     // Puts back the tracker of an entity that wasn't there to run it.
@@ -12126,21 +12189,26 @@ impl Network {
             let dirty = l.data.is_dirty()
             let head = l.y_head_rot
             tr.send_living_changes(mut l.body, dirty, head, mut out)
+            let has_viewers = not tr.seen_by.is_empty()
             for s in out {
                 match s {
                     Sent.Dirty => {
                         if let packed = l.data.pack_dirty() {
                             tr.values = l.data.pack_non_default()
-                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            if has_viewers {
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
                         }
                         let changed = l.attributes.take_synced()
-                        if not changed.is_empty() {
+                        if has_viewers and not changed.is_empty() {
                             self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
                         }
                     },
                     _ => {
-                        let packet = self.sent_packet(id, s)
-                        self.send_to_seen(tr.seen_by, packet)
+                        if has_viewers {
+                            let packet = self.sent_packet(id, s)
+                            self.send_to_seen(tr.seen_by, packet)
+                        }
                     },
                 }
             }
@@ -13405,18 +13473,23 @@ impl Network {
                 }
                 let bottom = min_y + 16 * i32.wrap(index)
                 index += 1
+                var any_ticked = false
                 for _ in 0..speed {
                     let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
+                    var ticked_here = false
                     if let t = ticks {
-                        self.levels[d].random_tick(t, x, y, z)
+                        ticked_here = self.levels[d].random_tick_active(t, x, y, z)
                     }
-                    self.flush_level_work(d)
-                    if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                        self.portal_piglin(d, px, py, pz)
+                    if ticked_here {
+                        any_ticked = true
+                        self.flush_level_work(d)
+                        if let (px, py, pz) = self.levels[d].portal_spawned.take() {
+                            self.portal_piglin(d, px, py, pz)
+                        }
                     }
                 }
                 // Refresh mask in case a random tick grew into a higher section (CAL-1394).
-                if index < sec_count {
+                if any_ticked and index < sec_count {
                     if let (_, _, refreshed) = self.levels[d].ticking_chunk_mask(pos) {
                         mask = refreshed
                     } else {
@@ -13784,138 +13857,117 @@ impl Network {
         let thunder = self.world.dims[d].weather.thunder_level()
         let evaporating = water_evaporates()
         let evaporates = self.world.dims[d].environment.flag(evaporating, self.world.clocks, rain, thunder)
-        var evaporates_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    evaporates_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(evaporating, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let at = increased_fire_burnout()
         let burnout = self.world.dims[d].environment.flag(at, self.world.clocks, rain, thunder)
-        var burnout_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    burnout_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let piglin = nether_portal_spawns_piglin()
         let piglins = self.world.dims[d].environment.flag(piglin, self.world.clocks, rain, thunder)
-        var piglin_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    piglin_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(piglin, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let zombifying = piglins_zombify()
         let zombify = self.world.dims[d].environment.flag(zombifying, self.world.clocks, rain, thunder)
-        var zombify_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    zombify_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(zombifying, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let melting = snow_golem_melts()
         let melts = self.world.dims[d].environment.flag(melting, self.world.clocks, rain, thunder)
-        var melts_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    melts_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(melting, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
-        // `BEES_STAY_IN_HIVE` in each biome that sets it, which a bee reads where it is and a hive
-        // at its block, `getValue(BEES_STAY_IN_HIVE, position())` (CAL-1408).
         let staying = bees_stay_in_hive()
-        var bees_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    bees_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(staying, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let creaking_at = creaking_active()
         let creaking = self.world.dims[d].environment.flag(creaking_at, self.world.clocks, rain, thunder)
-        var creaking_biomes = List<(i32, bool)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    creaking_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(creaking_at, biome, self.world.clocks, rain, thunder).flag))
-                }
-            }
-        }
         let hatching = turtle_egg_hatch_chance()
         let hatch = self.world.dims[d].environment.number(hatching, self.world.clocks, rain, thunder)
-        var hatch_biomes = List<(i32, f32)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    hatch_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(hatching, biome, self.world.clocks, rain, thunder).number))
-                }
-            }
-        }
         let gifting = cat_waking_up_gift_chance()
         let gift = self.world.dims[d].environment.number(gifting, self.world.clocks, rain, thunder)
-        var gift_biomes = List<(i32, f32)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    gift_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(gifting, biome, self.world.clocks, rain, thunder).number))
-                }
-            }
-        }
-        // The clouds' alpha and height in each biome that sets either, which `isInClouds` reads at
-        // an entity's noise biome, `getValue(attribute, position)` with no interpolator (CAL-676).
-        var cloud_biomes = List<(i32, f32, f32)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[b].copy()
-                if self.world.dims[d].environment.sets(cloud_alpha(), biome.copy()) or self.world.dims[d].environment.sets(cloud_height(), biome.copy()) {
-                    let alpha = self.world.dims[d].environment.value_at(cloud_alpha(), biome.copy(), self.world.clocks, rain, thunder).number
-                    let height = self.world.dims[d].environment.value_at(cloud_height(), biome, self.world.clocks, rain, thunder).number
-                    cloud_biomes.push((i32.wrap(b), alpha, height))
-                }
-            }
-        }
         let sun = sun_angle()
         let sun_degrees = self.world.dims[d].environment.number(sun, self.world.clocks, rain, thunder)
+        let c_alpha = cloud_alpha()
+        let c_height = cloud_height()
+        let v_act = villager_activity()
+        let bv_act = baby_villager_activity()
+        var evaporates_biomes = List<(i32, bool)>()
+        var burnout_biomes = List<(i32, bool)>()
+        var piglin_biomes = List<(i32, bool)>()
+        var zombify_biomes = List<(i32, bool)>()
+        var melts_biomes = List<(i32, bool)>()
+        var bees_biomes = List<(i32, bool)>()
+        var creaking_biomes = List<(i32, bool)>()
+        var hatch_biomes = List<(i32, f32)>()
+        var gift_biomes = List<(i32, f32)>()
+        var cloud_biomes = List<(i32, f32, f32)>()
         var sun_biomes = List<(i32, f32)>()
-        if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes[b]) {
-                    let biome = self.world.mobs[d].attributes[b].copy()
-                    sun_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(sun, biome, self.world.clocks, rain, thunder).number))
-                }
-            }
-        }
-        // The villager schedules' activities in each biome that sets either, which a villager
-        // reads at its noise biome, `getValue(schedule, position())` (CAL-697).
         var villager_biomes = List<(i32, i32, i32)>()
+        // Cached sparse `(biome_idx, attr_bitmask)` list per dimension so `tick_place` does zero
+        // `Environment.sets()` JavaHashMap string-hash lookups per tick.
         if d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[b].copy()
-                if self.world.dims[d].environment.sets(villager_activity(), biome.copy()) or self.world.dims[d].environment.sets(baby_villager_activity(), biome.copy()) {
-                    let adult = self.world.dims[d].environment.value_at(villager_activity(), biome.copy(), self.world.clocks, rain, thunder).number
-                    let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), biome, self.world.clocks, rain, thunder).number
-                    villager_biomes.push((i32.wrap(b), i32.saturate(f64(adult)), i32.saturate(f64(baby))))
+            while self.tick_attr_masks.len() <= d {
+                self.tick_attr_masks.push(List<(usize, u32)>())
+            }
+            if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.is_empty() {
+                var built = List<(usize, u32)>()
+                for b in 0..self.world.mobs[d].attributes.len() {
+                    var mask = 0u32
+                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes[b]) { mask |= 1u32 }
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) { mask |= 2u32 }
+                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes[b]) { mask |= 4u32 }
+                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes[b]) { mask |= 8u32 }
+                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes[b]) { mask |= 16u32 }
+                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes[b]) { mask |= 32u32 }
+                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes[b]) { mask |= 64u32 }
+                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes[b]) { mask |= 128u32 }
+                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes[b]) { mask |= 256u32 }
+                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes[b]) { mask |= 512u32 }
+                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes[b]) { mask |= 1024u32 }
+                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes[b]) { mask |= 2048u32 }
+                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes[b]) { mask |= 4096u32 }
+                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes[b]) { mask |= 8192u32 }
+                    if mask != 0u32 {
+                        built.push((b, mask))
+                    }
+                }
+                // Sentinel `(0, 0)` when no biome overrides any attribute so we never rescan.
+                if built.is_empty() {
+                    built.push((0usize, 0u32))
+                }
+                self.tick_attr_masks[d] = built
+            }
+            for (b, mask) in self.tick_attr_masks[d] {
+                if mask == 0u32 or b >= self.world.mobs[d].attributes.len() {
+                    continue
+                }
+                let bi = i32.wrap(b)
+                if (mask & 1u32) != 0u32 {
+                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 2u32) != 0u32 {
+                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 4u32) != 0u32 {
+                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 8u32) != 0u32 {
+                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 16u32) != 0u32 {
+                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 32u32) != 0u32 {
+                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 64u32) != 0u32 {
+                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                }
+                if (mask & 128u32) != 0u32 {
+                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                }
+                if (mask & 256u32) != 0u32 {
+                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                }
+                if (mask & 512u32) != 0u32 {
+                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    cloud_biomes.push((bi, alpha, height))
+                }
+                if (mask & 1024u32) != 0u32 {
+                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                }
+                if (mask & 2048u32) != 0u32 {
+                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    villager_biomes.push((bi, i32.saturate(f64(adult)), i32.saturate(f64(baby))))
                 }
             }
         }
@@ -14035,13 +14087,25 @@ impl Network {
         }
         let peaceful = self.world.settings.difficulty == Difficulty.Peaceful
         var chances = List<f32>()
-        if not peaceful and spawning.contains(MONSTER) {
+        if not peaceful and spawning.contains(MONSTER) and d < self.world.mobs.len() {
             let at = surface_slime_spawn_chance()
             let rain = self.world.dims[d].weather.rain_level()
             let thunder = self.world.dims[d].weather.thunder_level()
-            for b in 0..self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[b].copy()
-                chances.push(self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder).number)
+            let nb = self.world.mobs[d].attributes.len()
+            let base = self.world.dims[d].environment.number(at, self.world.clocks, rain, thunder)
+            chances = [base; nb]
+            if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
+                for (b, mask) in self.tick_attr_masks[d] {
+                    if (mask & 4096u32) != 0u32 and b < nb {
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    }
+                }
+            } else {
+                for b in 0..nb {
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    }
+                }
             }
         }
         // Local difficulty's (CAL-156): the overworld clock's ticks, the moon's brightness as the
@@ -14097,10 +14161,18 @@ impl Network {
         let at = moon_phase()
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
+        if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
+            for (b, mask) in self.tick_attr_masks[d] {
+                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.len() {
+                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
+                }
+            }
+            return moon
+        }
         for b in 0..self.world.mobs[d].attributes.len() {
             if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                let biome = self.world.mobs[d].attributes[b].copy()
-                let phase = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder).number
+                let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
                 moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
             }
         }
@@ -22149,6 +22221,11 @@ impl Network {
             none => return none,
         }
         var fresh_loot = Loot.new(shared)
+        if self.items_ready() {
+            if let it = self.items {
+                fresh_loot.items = it.copy()
+            }
+        }
         // A reading of its own, as each reload decodes the tables and item modifiers again, their
         // `set_components` predicates new (CAL-665).
         fresh_loot.epoch = self.adventure_kept.fresh()
@@ -25019,14 +25096,14 @@ impl Network {
         if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.len() {
             return none
         }
-        let biome = self.world.mobs[d].attributes[usize.wrap(b)].copy()
-        if not self.world.dims[d].environment.sets(villager_activity(), biome.copy()) and not self.world.dims[d].environment.sets(baby_villager_activity(), biome.copy()) {
+        let bi = usize.wrap(b)
+        if not self.world.dims[d].environment.sets(villager_activity(), self.world.mobs[d].attributes[bi]) and not self.world.dims[d].environment.sets(baby_villager_activity(), self.world.mobs[d].attributes[bi]) {
             return none
         }
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
-        let adult = self.world.dims[d].environment.value_at(villager_activity(), biome.copy(), self.world.clocks, rain, thunder).number
-        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), biome, self.world.clocks, rain, thunder).number
+        let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
+        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
         return some((i32.saturate(f64(adult)), i32.saturate(f64(baby))))
     }
 
@@ -36080,6 +36157,15 @@ impl Network {
         if d >= self.entities.len() {
             return
         }
+        if self.world.dims[d].raids.raids.is_empty() {
+            if let cur = self.entities[d] {
+                if cur.list.raiders_left.is_empty() and cur.list.raids.is_empty() {
+                    return
+                }
+            } else {
+                return
+            }
+        }
         var es = self.entities[d].take() else return
         if not es.list.raiders_left.is_empty() {
             var stale = List<i32>()
@@ -46941,35 +47027,39 @@ impl Network {
         }
         // The hoglins told of what hurt one of them while its level's entities were out, as
         // `broadcastAttackTarget` tells them then and there (CAL-200).
-        var left = List<HoglinAlert>()
-        for a in self.hoglin_alerts.copy() {
-            if a.dim == d {
-                all = self.hoglins_told(all, a.hoglins.copy(), a.target, a.at)
-            } else {
-                left.push(a.copy())
-            }
-        }
-        self.hoglin_alerts = left
-        var piglins_left = List<PiglinAlert>()
-        for a in self.piglin_alerts.copy() {
-            if a.dim == d {
-                for p in a.piglins {
-                    var told = all.list.lend_mob(p) else continue
-                    let (current, player) = self.told_reads(all, d, told)
-                    var random = self.levels[d].lend_level_random()
-                    if a.retreat {
-                        told.piglin_retreat(a.target, mut random)
-                    } else {
-                        told.piglin_told(a.target, a.universal, current, player, mut random)
-                    }
-                    self.levels[d].give_back_level_random(random)
-                    all.list.give_back_mob(told)
+        if not self.hoglin_alerts.is_empty() {
+            var left = List<HoglinAlert>()
+            for a in self.hoglin_alerts.copy() {
+                if a.dim == d {
+                    all = self.hoglins_told(all, a.hoglins.copy(), a.target, a.at)
+                } else {
+                    left.push(a.copy())
                 }
-            } else {
-                piglins_left.push(a.copy())
             }
+            self.hoglin_alerts = left
         }
-        self.piglin_alerts = piglins_left
+        if not self.piglin_alerts.is_empty() {
+            var piglins_left = List<PiglinAlert>()
+            for a in self.piglin_alerts.copy() {
+                if a.dim == d {
+                    for p in a.piglins {
+                        var told = all.list.lend_mob(p) else continue
+                        let (current, player) = self.told_reads(all, d, told)
+                        var random = self.levels[d].lend_level_random()
+                        if a.retreat {
+                            told.piglin_retreat(a.target, mut random)
+                        } else {
+                            told.piglin_told(a.target, a.universal, current, player, mut random)
+                        }
+                        self.levels[d].give_back_level_random(random)
+                        all.list.give_back_mob(told)
+                    }
+                } else {
+                    piglins_left.push(a.copy())
+                }
+            }
+            self.piglin_alerts = piglins_left
+        }
         var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
         for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
             if dim == d {
@@ -77262,6 +77352,7 @@ impl Network {
     // their crafting grids last made. The functions take the library's place once nothing
     // running holds the places of those it has, `replaceLibrary`.
     fn reload_packs(mut self, source: Source, repository: own Repository, names: List<String>) {
+        self.tick_attr_masks.clear()
         let old = self.world.registries.copy() else return
         var lines = List<Entry>()
         let selection = repository.reselect(names)
@@ -77351,6 +77442,7 @@ impl Network {
         if self.items != none {
             var items = ItemCodecs.new(registries.copy())
             items.set_language(self.lang.copy())
+            items.bind_defaults()
             self.items = some(items)
         }
         if self.loot != none {

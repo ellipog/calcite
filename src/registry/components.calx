@@ -242,9 +242,7 @@ impl ItemCodecs {
     /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
     /// it was where they don't read.
     pub fn bind_defaults(mut self) {
-        if let ok(d) = read_item_defaults(self.codecs, self.registries.value) {
-            self.codecs.item_defaults = Shared(d)
-        }
+        self.codecs.item_defaults = Shared(read_item_defaults_best_effort(self.codecs, self.registries.value))
     }
 
     /// `ComponentSerialization.CODEC` of `t`, a block entity's name, written back, or `none`
@@ -493,6 +491,44 @@ impl ItemCodecs {
     /// `ItemStack.getMaxStackSize` of `stack`, as `stack` gives it: its `max_stack_size`, 1 where
     /// it has none.
     pub fn max_stack_size(self, stack: Tag) -> i32 {
+        let Tag.Compound(m) = stack else return 1
+        if m.contains(String("components")) {
+            match m[String("components")] {
+                Tag.Compound(patch) => {
+                    if patch.contains(String("minecraft:max_stack_size")) {
+                        return match patch[String("minecraft:max_stack_size")] {
+                            Tag.Int(n) => n,
+                            _ => 1,
+                        }
+                    }
+                    if patch.contains(String("!minecraft:max_stack_size")) {
+                        return 1
+                    }
+                },
+                _ => {},
+            }
+        }
+        if not m.contains(String("id")) {
+            return 1
+        }
+        let given = match m[String("id")] {
+            Tag.Str(s) => s.copy(),
+            _ => return 1,
+        }
+        if self.codecs.item_defaults.value.contains(given.copy()) {
+            return match self.codecs.item_defaults.value[given] {
+                Tag.Compound(d) => if d.contains(String("minecraft:max_stack_size")) {
+                    match d[String("minecraft:max_stack_size")] {
+                        Tag.Int(n) => n,
+                        _ => 1,
+                    }
+                } else { 1 },
+                _ => 1,
+            }
+        }
+        if let fast = fast_default_max_stack(self.registries.value, given.copy()) {
+            return fast
+        }
         return match self.component(stack, String("minecraft:max_stack_size")) {
             some(Tag.Int(n)) => n,
             _ => 1,
@@ -992,6 +1028,15 @@ impl ItemCodecs {
     /// The item `item_id`'s own component `name`, both whole IDs, as its default components have
     /// it, or none where it has none (CAL-153).
     pub fn default_component(self, item_id: String, name: String) -> Tag? {
+        if self.codecs.item_defaults.value.contains(item_id.copy()) {
+            return match self.codecs.item_defaults.value[item_id] {
+                Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
+                _ => none,
+            }
+        }
+        if not item_may_have_default(self.registries.value, item_id.copy(), name.copy()) {
+            return none
+        }
         let defaults = defaults_of(self.codecs, item_id, self.registries.value) else return none
         if defaults.contains(name.copy()) {
             return some(defaults[name].copy())
@@ -1035,6 +1080,9 @@ impl ItemCodecs {
                 Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
                 _ => none,
             }
+        }
+        if not item_may_have_default(self.registries.value, given.copy(), name.copy()) {
+            return none
         }
         let defaults = defaults_of(self.codecs, given, self.registries.value) else return none
         if defaults.contains(name.copy()) {
@@ -1377,6 +1425,102 @@ pub fn read_item_defaults(c: Codecs, r: Registries) -> Map<String, Tag> ! String
         }
         let defaults = try defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named)
         out.insert(names[i].to_string(), defaults)
+    }
+    return out
+}
+
+// Reads `minecraft:max_stack_size` straight out of `item_patches()[i]` without parsing full
+// item default JSON: shared default is 64 unless overridden or removed (`!minecraft:max_stack_size`).
+fn fast_default_max_stack(r: Registries, item_id: String) -> i32? {
+    let b = r.find_builtin(String("item")) else return none
+    let ident = match Identifier.parse(item_id) {
+        ok(n) => n,
+        err(_) => return none,
+    }
+    let i = r.builtin[b].id(ident) else return none
+    let patches = item_patches()
+    if usize.wrap(i) >= patches.len() {
+        return none
+    }
+    let p = String(patches[usize.wrap(i)])
+    if p.contains("\"!minecraft:max_stack_size\"") {
+        return some(1)
+    }
+    let needle = String("\"minecraft:max_stack_size\":")
+    if let pos = p.find(needle.copy()) {
+        var idx = pos + needle.len()
+        var val: i32 = 0
+        var any = false
+        while idx < p.len() {
+            let ch = p.byte_at(idx)
+            if ch >= 48u8 and ch <= 57u8 {
+                val = val * 10 + i32(ch - 48u8)
+                any = true
+                idx += 1
+            } else {
+                break
+            }
+        }
+        if any {
+            return some(val)
+        }
+        return none
+    }
+    return some(64)
+}
+
+// Fast negative filter before `defaults_of` parses JSON: if `name` is neither in
+// `shared_components()` nor `item_model`/`item_name` nor present in the item's raw JSON patch,
+// the item cannot have default component `name`.
+fn item_may_have_default(r: Registries, item_id: String, name: String) -> bool {
+    if name == "minecraft:item_model" or name == "minecraft:item_name" {
+        return true
+    }
+    let quoted = "\"{name}\""
+    if String(shared_components()).contains(quoted.copy()) {
+        return true
+    }
+    let b = r.find_builtin(String("item")) else return true
+    let ident = match Identifier.parse(item_id) {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    let i = r.builtin[b].id(ident) else return false
+    let patches = item_patches()
+    if usize.wrap(i) >= patches.len() {
+        return false
+    }
+    return String(patches[usize.wrap(i)]).contains(quoted)
+}
+
+// Pre-caches only the small set of hot default-component items (e.g. mob heads with
+// `minecraft:mob_visibility`) in <1 ms instead of parsing all 1,400+ item patches on join;
+// all other items use `item_may_have_default` fast negative filtering + `defaults_of`.
+fn read_item_defaults_best_effort(c: Codecs, r: Registries) -> Map<String, Tag> {
+    var out = Map<String, Tag>()
+    let at = c.find(String("component map")) else return out
+    let b = r.find_builtin(String("item")) else return out
+    let names = r.builtin[b].entries.copy()
+    let patches = item_patches()
+    let count = names.len().min(patches.len())
+    let shared = match parse(String(shared_components())) {
+        some(Json.Object(m)) => m,
+        _ => return out,
+    }
+    let blocks = block_named_items()
+    var next_block: usize = 0
+    for i in 0..count {
+        var block_named = false
+        if next_block < blocks.len() and usize(blocks[next_block]) == i {
+            block_named = true
+            next_block += 1
+        }
+        let p = String(patches[i])
+        if p.contains("mob_visibility") {
+            if let ok(defaults) = defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named) {
+                out.insert(names[i].to_string(), defaults)
+            }
+        }
     }
     return out
 }

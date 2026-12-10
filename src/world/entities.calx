@@ -34,7 +34,7 @@ import nbt.tag.{Tag}
 import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
 import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
-import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
+import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
 import server.log.{Entry}
 import world.uuids.{uuid_of}
@@ -476,6 +476,28 @@ pub struct ThrownPicked {
     pub by: LootEntity
 }
 
+/// Lightweight tracker-relevant snapshot of a mob or armor stand, read by immutable borrow
+/// without calling `lend_mob` / `lend_stand` (avoiding 4 KB `Mob` moves in `Network.track_stand`).
+/// `needs_mut` is true when `track_living` must mutate `Living`/`Body` (`effects_dirty`,
+/// `sync_position`, `needs_sync`, `sync_velocity`, non-zero `predicted`, or dirty `data`).
+pub struct LivingTrackState {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub y_rot: f32
+    pub x_rot: f32
+    pub y_head_rot: f32
+    pub on_ground: bool
+    pub precise: bool
+    pub fall_flying: bool
+    pub vehicle: i32?
+    pub passengers: List<i32>
+    pub needs_mut: bool
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -527,6 +549,16 @@ pub struct Entities {
     // The players in the sections, by their IDs, each where the server last placed them, as
     // vanilla keeps them among the rest, which `found` gives in their places (CAL-190).
     players_in: OpenHashSet<i32> = OpenHashSet<i32>()
+    // Incremental indices of cats, minecarts, arrows, creakings, copper golems, and llamas
+    // (added in `put_new`, pruned in `begin_tick`) so `place_snapshot`, `sitting_cats`,
+    // `cart_boxes`, `cart_outputs`, `arrow_places`, `creaking_homes`, `golem_chests`, and
+    // `llamas_of` never scan all 5,000+ entities in `self.all`.
+    cat_ids: List<i32> = List<i32>()
+    cart_ids: List<i32> = List<i32>()
+    arrow_ids: List<i32> = List<i32>()
+    creaking_ids: List<i32> = List<i32>()
+    copper_golem_ids: List<i32> = List<i32>()
+    llama_ids: List<i32> = List<i32>()
     // When each entity and player here came, by ID, counted up as they came, as vanilla's
     // `EntityLookup` keeps them in the order they were added, which selectors go through
     // (CAL-165).
@@ -1716,6 +1748,57 @@ impl Entities {
                     }
                 },
                 _ => {},
+            }
+        }
+        return w
+    }
+
+    /// Like `hopper_world()`, but spatially restricted via the section index to items, chest
+    /// minecarts, and chest boats within ±2 blocks of the given ticking hopper/dropper/crafter
+    /// `positions` — avoiding O(N^2) scans and deep-copying hundreds of distant item NBT maps.
+    pub fn hopper_world_near(self, positions: List<BlockPos>) -> HopperWorld {
+        var w = HopperWorld()
+        if positions.is_empty() {
+            return w
+        }
+        var seen = OpenHashSet<i32>()
+        let kinds = 1 | CARTS | BOATS
+        for p in positions {
+            let box = Aabb {
+                min_x: f64(p.x) - 2.0,
+                min_y: f64(p.y) - 2.0,
+                min_z: f64(p.z) - 2.0,
+                max_x: f64(p.x) + 3.0,
+                max_y: f64(p.y) + 3.0,
+                max_z: f64(p.z) + 3.0,
+            }
+            for id in self.found(box, -1, kinds) {
+                if seen.contains(id) {
+                    continue
+                }
+                seen.insert(id)
+                let idx = self.at.get(id) else continue
+                let e = self.all[idx] else continue
+                match e {
+                    Entity.Item(i) => {
+                        if not i.body.removed {
+                            w.items.push(ReachedItem { id: i.body.id, bounds: i.body.bounding_box(), stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() })
+                        }
+                    },
+                    Entity.Cart(c) => {
+                        if not c.body.removed and c.has_chest() {
+                            let (cx, cy, cz) = (c.body.x, c.body.y, c.body.z)
+                            let above = if c.is_hopper() { some(Aabb { min_x: cx - 0.5, min_y: cy + 1.0, min_z: cz - 0.5, max_x: cx + 0.5, max_y: cy + 2.0, max_z: cz + 0.5 }) } else { none }
+                            w.boxes.push(ReachedBox { id: c.body.id, bounds: c.body.bounding_box(), slots: c.items.copy(), loot: c.loot_table != none, order: self.order_of(c.body.id), above: above, loot_table: c.loot_table.copy(), loot_seed: c.loot_seed, at: (cx, cy, cz) })
+                        }
+                    },
+                    Entity.Boat(b) => {
+                        if not b.body.removed and b.has_chest() {
+                            w.boxes.push(ReachedBox { id: b.body.id, bounds: b.body.bounding_box(), slots: b.items.copy(), loot: b.loot_table != none, order: self.order_of(b.body.id), loot_table: b.loot_table.copy(), loot_seed: b.loot_seed, at: (b.body.x, b.body.y, b.body.z) })
+                        }
+                    },
+                    _ => {},
+                }
             }
         }
         return w
@@ -3582,13 +3665,34 @@ impl Entities {
         return some(k.body.copy())
     }
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
-        // A warden among the wardens here, whom what's taken out tells why (CAL-1206).
-        let warden = match e {
-            Entity.Mob(m) => m.species == WARDEN,
-            _ => false,
+        // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
+        // incremental per-kind indices so tick-hot lookups never scan `self.all`.
+        let (warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
+            Entity.Mob(m) => (m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
+            Entity.Cart(_) => (false, false, true, false, false, false, false),
+            Entity.Arrow(_) => (false, false, false, true, false, false, false),
+            _ => (false, false, false, false, false, false, false),
         }
-        if warden {
+        if warden and not self.warden_ids.contains(id) {
             self.warden_ids.push(id)
+        }
+        if is_cat and not self.cat_ids.contains(id) {
+            self.cat_ids.push(id)
+        }
+        if is_cart and not self.cart_ids.contains(id) {
+            self.cart_ids.push(id)
+        }
+        if is_arrow and not self.arrow_ids.contains(id) {
+            self.arrow_ids.push(id)
+        }
+        if is_creaking and not self.creaking_ids.contains(id) {
+            self.creaking_ids.push(id)
+        }
+        if is_copper_golem and not self.copper_golem_ids.contains(id) {
+            self.copper_golem_ids.push(id)
+        }
+        if is_llama and not self.llama_ids.contains(id) {
+            self.llama_ids.push(id)
         }
         // Keep `collider_ids` and `any_boats` live immediately on insertion so mid-tick spawned or
         // loaded Boats, Shulkers, and Happy Ghasts participate in collision/teleport checks before
@@ -4702,7 +4806,32 @@ impl Entities {
 
     /// What rides the entity `id`, in order, `getPassengers` (D708); none where it isn't here.
     pub fn passengers_of(self, id: i32) -> List<i32> {
-        let b = self.riding_body(id) else return List<i32>()
+        if let idx = self.at.get(id) {
+            let e = self.all[idx] else return List<i32>()
+            return match e {
+                Entity.Item(i) => if i.body.passengers.is_empty() { List<i32>() } else { i.body.passengers.copy() },
+                Entity.Orb(o) => if o.body.passengers.is_empty() { List<i32>() } else { o.body.passengers.copy() },
+                Entity.Stand(a) => if a.living.body.passengers.is_empty() { List<i32>() } else { a.living.body.passengers.copy() },
+                Entity.Mob(m) => if m.living.body.passengers.is_empty() { List<i32>() } else { m.living.body.passengers.copy() },
+                Entity.Arrow(a) => if a.body.passengers.is_empty() { List<i32>() } else { a.body.passengers.copy() },
+                Entity.Thrown(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Cloud(c) => if c.body.passengers.is_empty() { List<i32>() } else { c.body.passengers.copy() },
+                Entity.Crystal(c) => if c.body.passengers.is_empty() { List<i32>() } else { c.body.passengers.copy() },
+                Entity.Eye(eye) => if eye.body.passengers.is_empty() { List<i32>() } else { eye.body.passengers.copy() },
+                Entity.Fireball(b) => if b.body.passengers.is_empty() { List<i32>() } else { b.body.passengers.copy() },
+                Entity.Tnt(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Falling(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Boat(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Cart(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Knot(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Hanging(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Fangs(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Bolt(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Omen(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Prop(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+            }
+        }
+        let b = self.part_body(id) else return List<i32>()
         return b.passengers.copy()
     }
 
@@ -4792,6 +4921,66 @@ impl Entities {
             Entity.Prop(p) => (p.body.x, p.body.y, p.body.z, p.body.needs_sync),
         }
         return some((i32.saturate(x.floor()) >> 4, i32.saturate(y.floor()) >> 4, i32.saturate(z.floor()) >> 4, dirty))
+    }
+
+    /// Zero-copy tracker snapshot for a mob or armor stand (`Network.track_stand`), read by
+    /// immutable borrow without calling `lend_mob` / `lend_stand`.
+    pub fn living_track_state(self, id: i32) -> LivingTrackState? {
+        let idx = self.at.get(id) else return none
+        let e = self.all[idx] else return none
+        return match e {
+            Entity.Mob(m) => {
+                let (px, py, pz) = m.living.body.predicted
+                let needs_mut = m.living.effects_dirty or m.living.body.sync_position or m.living.body.needs_sync or m.living.body.sync_velocity or px != 0.0 or py != 0.0 or pz != 0.0 or m.living.data.is_dirty()
+                some(LivingTrackState {
+                    x: m.living.body.x, y: m.living.body.y, z: m.living.body.z,
+                    vx: m.living.body.vx, vy: m.living.body.vy, vz: m.living.body.vz,
+                    y_rot: m.living.body.y_rot, x_rot: m.living.body.x_rot, y_head_rot: m.living.y_head_rot,
+                    on_ground: m.living.body.on_ground, precise: m.living.body.precise, fall_flying: m.living.body.fall_flying,
+                    vehicle: m.living.body.vehicle,
+                    passengers: if m.living.body.passengers.is_empty() { List<i32>() } else { m.living.body.passengers.copy() },
+                    needs_mut: needs_mut,
+                })
+            },
+            Entity.Stand(s) => {
+                let (px, py, pz) = s.living.body.predicted
+                let needs_mut = s.living.effects_dirty or s.living.body.sync_position or s.living.body.needs_sync or s.living.body.sync_velocity or px != 0.0 or py != 0.0 or pz != 0.0 or s.living.data.is_dirty()
+                some(LivingTrackState {
+                    x: s.living.body.x, y: s.living.body.y, z: s.living.body.z,
+                    vx: s.living.body.vx, vy: s.living.body.vy, vz: s.living.body.vz,
+                    y_rot: s.living.body.y_rot, x_rot: s.living.body.x_rot, y_head_rot: s.living.y_head_rot,
+                    on_ground: s.living.body.on_ground, precise: s.living.body.precise, fall_flying: s.living.body.fall_flying,
+                    vehicle: s.living.body.vehicle,
+                    passengers: if s.living.body.passengers.is_empty() { List<i32>() } else { s.living.body.passengers.copy() },
+                    needs_mut: needs_mut,
+                })
+            },
+            _ => none,
+        }
+    }
+
+    /// Drains `living.attributes.take_synced()` for mob or armor stand `id`, for `track_stand`'s
+    /// fast path when `Sent.Dirty` is emitted.
+    pub fn take_synced_attributes(mut self, id: i32) -> List<Snapshot> {
+        let idx = self.at.get(id) else return List<Snapshot>()
+        let kind = match self.all[idx] {
+            some(Entity.Mob(m)) => if m.living.attributes.has_synced() { 1 } else { 0 },
+            some(Entity.Stand(s)) => if s.living.attributes.has_synced() { 2 } else { 0 },
+            _ => 0,
+        }
+        if kind == 1 {
+            var m = self.lend_mob(id) else return List<Snapshot>()
+            let out = m.living.attributes.take_synced()
+            self.give_back_mob(m)
+            return out
+        }
+        if kind == 2 {
+            var s = self.lend_stand(id) else return List<Snapshot>()
+            let out = s.living.attributes.take_synced()
+            self.give_back_stand(s)
+            return out
+        }
+        return List<Snapshot>()
     }
 
     /// Kind tag of entity `id` (`1..20`), or `0` if absent or currently lent.
@@ -5247,15 +5436,59 @@ impl Entities {
     // A copy of the body of the entity `id`, where it's here and not lent.
     /// The UUID of the entity `id`, where it's here.
     pub fn uuid_of(self, id: i32) -> (i64, i64)? {
-        let b = self.body_at(id) else return none
-        return some(b.uuid)
+        let idx = self.at.get(id) else return none
+        let e = self.all[idx] else return none
+        return some(match e {
+            Entity.Item(i) => i.body.uuid,
+            Entity.Orb(o) => o.body.uuid,
+            Entity.Stand(a) => a.living.body.uuid,
+            Entity.Mob(m) => m.living.body.uuid,
+            Entity.Arrow(a) => a.body.uuid,
+            Entity.Thrown(p) => p.body.uuid,
+            Entity.Cloud(c) => c.body.uuid,
+            Entity.Crystal(c) => c.body.uuid,
+            Entity.Eye(eye) => eye.body.uuid,
+            Entity.Fireball(b) => b.body.uuid,
+            Entity.Tnt(p) => p.body.uuid,
+            Entity.Falling(p) => p.body.uuid,
+            Entity.Boat(p) => p.body.uuid,
+            Entity.Cart(p) => p.body.uuid,
+            Entity.Knot(p) => p.body.uuid,
+            Entity.Hanging(p) => p.body.uuid,
+            Entity.Fangs(p) => p.body.uuid,
+            Entity.Bolt(p) => p.body.uuid,
+            Entity.Omen(p) => p.body.uuid,
+            Entity.Prop(p) => p.body.uuid,
+        })
     }
 
     /// Where the entity `id` is and how tall it is, `position` and `getBbHeight`, where it's here
     /// and not lent (CAL-944).
     pub fn place_and_height(self, id: i32) -> (f64, f64, f64, f64)? {
-        let b = self.body_at(id) else return none
-        return some((b.x, b.y, b.z, f64(b.height)))
+        let idx = self.at.get(id) else return none
+        let e = self.all[idx] else return none
+        return some(match e {
+            Entity.Item(i) => (i.body.x, i.body.y, i.body.z, f64(i.body.height)),
+            Entity.Orb(o) => (o.body.x, o.body.y, o.body.z, f64(o.body.height)),
+            Entity.Stand(a) => (a.living.body.x, a.living.body.y, a.living.body.z, f64(a.living.body.height)),
+            Entity.Mob(m) => (m.living.body.x, m.living.body.y, m.living.body.z, f64(m.living.body.height)),
+            Entity.Arrow(a) => (a.body.x, a.body.y, a.body.z, f64(a.body.height)),
+            Entity.Thrown(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Cloud(c) => (c.body.x, c.body.y, c.body.z, f64(c.body.height)),
+            Entity.Crystal(c) => (c.body.x, c.body.y, c.body.z, f64(c.body.height)),
+            Entity.Eye(eye) => (eye.body.x, eye.body.y, eye.body.z, f64(eye.body.height)),
+            Entity.Fireball(b) => (b.body.x, b.body.y, b.body.z, f64(b.body.height)),
+            Entity.Tnt(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Falling(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Boat(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Cart(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Knot(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Hanging(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Fangs(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Bolt(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Omen(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Prop(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+        })
     }
 
     fn body_at(self, id: i32) -> Body? {
@@ -6376,17 +6609,23 @@ impl Entities {
     /// for its level to do.
     pub fn golem_gift<W: Wearing>(mut self, id: i32, items: W, sounds: mut List<EntitySound>) -> List<Shown> {
         var out = List<Shown>()
+        let idx = self.at.get(id) else return out
+        let eligible = match self.all[idx] {
+            some(Entity.Mob(m)) => m.species == COPPER_GOLEM and m.living.equipment[7] == none,
+            _ => false,
+        }
+        if not eligible {
+            return out
+        }
         let lent = self.lend_mob(id) else return out
         var it = lent
-        if it.species == COPPER_GOLEM and it.living.equipment[7] == none {
-            let had = it.living.shown.len()
-            it.take_golem_gift(items, mut sounds)
-            for k in had..it.living.shown.len() {
-                out.push(it.living.shown[k].copy())
-            }
-            it.living.shown.truncate(had)
-            it.living.shown_after.truncate(had)
+        let had = it.living.shown.len()
+        it.take_golem_gift(items, mut sounds)
+        for k in had..it.living.shown.len() {
+            out.push(it.living.shown[k].copy())
         }
+        it.living.shown.truncate(had)
+        it.living.shown_after.truncate(had)
         self.give_back_mob(it)
         return out
     }
@@ -6403,7 +6642,32 @@ impl Entities {
     pub fn carries_player(self, vehicle: i32, player: i32) -> bool {
         // An ender dragon's part too, `riding_body`, which `ride` boards, so a player on one
         // stays there, untouched by the level's tick (CAL-1155).
-        let b = self.riding_body(vehicle) else return false
+        if let idx = self.at.get(vehicle) {
+            let e = self.all[idx] else return false
+            return match e {
+                Entity.Item(i) => not i.body.removed and i.body.passengers.contains(player),
+                Entity.Orb(o) => not o.body.removed and o.body.passengers.contains(player),
+                Entity.Stand(a) => not a.living.body.removed and a.living.body.passengers.contains(player),
+                Entity.Mob(m) => not m.living.body.removed and m.living.body.passengers.contains(player),
+                Entity.Arrow(a) => not a.body.removed and a.body.passengers.contains(player),
+                Entity.Thrown(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Cloud(c) => not c.body.removed and c.body.passengers.contains(player),
+                Entity.Crystal(c) => not c.body.removed and c.body.passengers.contains(player),
+                Entity.Eye(eye) => not eye.body.removed and eye.body.passengers.contains(player),
+                Entity.Fireball(b) => not b.body.removed and b.body.passengers.contains(player),
+                Entity.Tnt(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Falling(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Boat(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Cart(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Knot(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Hanging(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Fangs(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Bolt(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Omen(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Prop(p) => not p.body.removed and p.body.passengers.contains(player),
+            }
+        }
+        let b = self.part_body(vehicle) else return false
         return not b.removed and b.passengers.contains(player)
     }
 
@@ -8040,8 +8304,30 @@ impl Entities {
     /// Whether `id` is here, taken away by a portal or a crossing in its tick, its removal yet to
     /// be sent (CAL-1368).
     pub fn moving_away(self, id: i32) -> bool {
-        let b = self.body_at(id) else return false
-        return b.moved_away
+        let idx = self.at.get(id) else return false
+        let e = self.all[idx] else return false
+        return match e {
+            Entity.Item(i) => i.body.moved_away,
+            Entity.Orb(o) => o.body.moved_away,
+            Entity.Stand(a) => a.living.body.moved_away,
+            Entity.Mob(m) => m.living.body.moved_away,
+            Entity.Arrow(a) => a.body.moved_away,
+            Entity.Thrown(p) => p.body.moved_away,
+            Entity.Cloud(c) => c.body.moved_away,
+            Entity.Crystal(c) => c.body.moved_away,
+            Entity.Eye(eye) => eye.body.moved_away,
+            Entity.Fireball(b) => b.body.moved_away,
+            Entity.Tnt(p) => p.body.moved_away,
+            Entity.Falling(p) => p.body.moved_away,
+            Entity.Boat(p) => p.body.moved_away,
+            Entity.Cart(p) => p.body.moved_away,
+            Entity.Knot(p) => p.body.moved_away,
+            Entity.Hanging(p) => p.body.moved_away,
+            Entity.Fangs(p) => p.body.moved_away,
+            Entity.Bolt(p) => p.body.moved_away,
+            Entity.Omen(p) => p.body.moved_away,
+            Entity.Prop(p) => p.body.moved_away,
+        }
     }
 
     /// The mob or boat `id`'s leash let go as it changes dimension, `removeAfterChangingDimensions`'
@@ -9045,23 +9331,25 @@ impl Entities {
         var cats = List<Aabb>()
         var carts = List<Aabb>()
         var outputs = List<CartOutput>()
-        for slot in self.all {
-            let e = slot else continue
-            match e {
-                Entity.Mob(m) => {
-                    if m.species == CAT and not m.living.body.removed and m.in_sitting_pose() {
-                        cats.push(m.living.body.bounding_box())
+        for id in self.cat_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Mob(m) = slot {
+                if m.species == CAT and not m.living.body.removed and m.in_sitting_pose() {
+                    cats.push(m.living.body.bounding_box())
+                }
+            }
+        }
+        for id in self.cart_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Cart(c) = slot {
+                if not c.body.removed {
+                    carts.push(c.body.bounding_box())
+                    if let read = c.detector_entry(facts) {
+                        outputs.push(read)
                     }
-                },
-                Entity.Cart(c) => {
-                    if not c.body.removed {
-                        carts.push(c.body.bounding_box())
-                        if let read = c.detector_entry(facts) {
-                            outputs.push(read)
-                        }
-                    }
-                },
-                _ => {},
+                }
             }
         }
         return (cats, carts, outputs)
@@ -9070,20 +9358,22 @@ impl Entities {
     pub fn place_snapshot_plain(self) -> (List<Aabb>, List<Aabb>) {
         var cats = List<Aabb>()
         var carts = List<Aabb>()
-        for slot in self.all {
-            let e = slot else continue
-            match e {
-                Entity.Mob(m) => {
-                    if m.species == CAT and not m.living.body.removed and m.in_sitting_pose() {
-                        cats.push(m.living.body.bounding_box())
-                    }
-                },
-                Entity.Cart(c) => {
-                    if not c.body.removed {
-                        carts.push(c.body.bounding_box())
-                    }
-                },
-                _ => {},
+        for id in self.cat_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Mob(m) = slot {
+                if m.species == CAT and not m.living.body.removed and m.in_sitting_pose() {
+                    cats.push(m.living.body.bounding_box())
+                }
+            }
+        }
+        for id in self.cart_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Cart(c) = slot {
+                if not c.body.removed {
+                    carts.push(c.body.bounding_box())
+                }
             }
         }
         return (cats, carts)
@@ -9093,9 +9383,10 @@ impl Entities {
     /// `TickPlace.cart_outputs` (CAL-386, CAL-789).
     pub fn cart_outputs(self, f: Facts) -> List<CartOutput> {
         var out = List<CartOutput>()
-        for slot in self.all {
-            let e = slot else continue
-            if let Entity.Cart(c) = e {
+        for id in self.cart_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Cart(c) = slot {
                 if not c.body.removed {
                     if let read = c.detector_entry(f) {
                         out.push(read)
@@ -9136,9 +9427,10 @@ impl Entities {
     /// The boxes of the cats here in their sitting pose, as `TickPlace.sitting_cats` (CAL-429).
     pub fn sitting_cats(self) -> List<Aabb> {
         var out = List<Aabb>()
-        for slot in self.all {
-            let e = slot else continue
-            if let Entity.Mob(m) = e {
+        for id in self.cat_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Mob(m) = slot {
                 if m.species == CAT and not m.living.body.removed and m.in_sitting_pose() {
                     out.push(m.living.body.bounding_box())
                 }
@@ -9151,9 +9443,10 @@ impl Entities {
     /// `TickPlace.carts` (CAL-315).
     pub fn cart_boxes(self) -> List<Aabb> {
         var out = List<Aabb>()
-        for slot in self.all {
-            let e = slot else continue
-            if let Entity.Cart(c) = e {
+        for id in self.cart_ids {
+            let idx = self.at.get(id) else continue
+            let slot = self.all[idx] else continue
+            if let Entity.Cart(c) = slot {
                 if not c.body.removed {
                     out.push(c.body.bounding_box())
                 }
@@ -9581,6 +9874,60 @@ impl Entities {
             }
         }
         self.collider_ids.truncate(w)
+        var wc: usize = 0
+        for i in 0..self.cat_ids.len() {
+            let cid = self.cat_ids[i]
+            if self.at.contains(cid) {
+                self.cat_ids[wc] = cid
+                wc += 1
+            }
+        }
+        self.cat_ids.truncate(wc)
+        var wm: usize = 0
+        for i in 0..self.cart_ids.len() {
+            let cid = self.cart_ids[i]
+            if self.at.contains(cid) {
+                self.cart_ids[wm] = cid
+                wm += 1
+            }
+        }
+        self.cart_ids.truncate(wm)
+        var wa: usize = 0
+        for i in 0..self.arrow_ids.len() {
+            let cid = self.arrow_ids[i]
+            if self.at.contains(cid) {
+                self.arrow_ids[wa] = cid
+                wa += 1
+            }
+        }
+        self.arrow_ids.truncate(wa)
+        var wcr: usize = 0
+        for i in 0..self.creaking_ids.len() {
+            let cid = self.creaking_ids[i]
+            if self.at.contains(cid) {
+                self.creaking_ids[wcr] = cid
+                wcr += 1
+            }
+        }
+        self.creaking_ids.truncate(wcr)
+        var wcg: usize = 0
+        for i in 0..self.copper_golem_ids.len() {
+            let cid = self.copper_golem_ids[i]
+            if self.at.contains(cid) {
+                self.copper_golem_ids[wcg] = cid
+                wcg += 1
+            }
+        }
+        self.copper_golem_ids.truncate(wcg)
+        var wll: usize = 0
+        for i in 0..self.llama_ids.len() {
+            let cid = self.llama_ids[i]
+            if self.at.contains(cid) {
+                self.llama_ids[wll] = cid
+                wll += 1
+            }
+        }
+        self.llama_ids.truncate(wll)
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -9885,19 +10232,26 @@ impl Entities {
         let next_id = self.tick_list[self.cursor] else return false
         let i = self.at[next_id]
         self.enter(i)
+        let early_stop = match self.all[i] {
+            some(ref_e) => entered_of(ref_e) >= before,
+            none => true,
+        }
+        if early_stop {
+            return false
+        }
         let end_open = self.end_portal_open and not self.carries_unseen(next_id)
         // A nether portal that leads nowhere for it takes it nowhere, this tick alone (CAL-687).
         let open = self.portal_open and self.stuck != some(next_id)
         if self.stuck == some(next_id) {
             self.stuck = none
         }
-        let held = self.all[i].take() else return false
-        let taken = opened(held, open, end_open, self.pearls_kept)
-        let (x, _, z) = place_of(taken)
-        if entered_of(taken) >= before {
-            self.all[i] = some(taken)
-            return false
+        let need_open = match self.all[i] {
+            some(ref_e) => needs_opened(ref_e, open, end_open),
+            none => false,
         }
+        let held = self.all[i].take() else return false
+        let taken = if need_open { opened(held, open, end_open, self.pearls_kept) } else { held }
+        let (x, _, z) = place_of(taken)
         self.cursor += 1
         self.heard = 0
         // What's in the tick list looks at whether it goes, `checkDespawn`, and of that, what's in
@@ -10276,10 +10630,14 @@ impl Entities {
     // What rides the mob `id` off it, last first, `ejectPassengers`, where it threw them off this
     // tick, a horse running around, each put off where it was as it did (D710).
     fn throw_riders(mut self, id: i32) {
-        if not self.at.contains(id) {
+        let i = self.at.get(id) else return
+        let has_thrown = match self.all[i] {
+            some(Entity.Mob(mb)) => mb.thrown_from != none,
+            _ => false,
+        }
+        if not has_thrown {
             return
         }
-        let i = self.at[id]
         let held = self.all[i].take() else return
         var from: Body? = none
         self.all[i] = some(match held {
@@ -10425,6 +10783,20 @@ impl Entities {
     // `positionRider`, and what's alive forgets its fall, `LivingEntity.rideTick`; then what rides
     // it ticks next, in order, `tickPassenger`.
     fn ride_done(mut self, id: i32, rode: i32?) {
+        if rode == none {
+            if let idx = self.at.get(id) {
+                let e = self.all[idx] else return
+                let (has_thrown, has_riders) = match e {
+                    Entity.Mob(mb) => (mb.thrown_from != none, not mb.living.body.passengers.is_empty()),
+                    other => (false, riding_of(other).2),
+                }
+                if not has_thrown and not has_riders {
+                    return
+                }
+            } else if not self.has_passengers(id) {
+                return
+            }
+        }
         self.throw_riders(id)
         if rode != none {
             // What it steered turned toward its target first, as its tick did (D710).
@@ -10478,11 +10850,13 @@ impl Entities {
             let at = self.at[id]
             self.trace_line(at, true)
         }
-        let riders = self.passengers_of(id)
-        var k = riders.len()
-        while k > 0 {
-            k -= 1
-            self.riders.push((id, riders[k]))
+        if self.has_passengers(id) {
+            let riders = self.passengers_of(id)
+            var k = riders.len()
+            while k > 0 {
+                k -= 1
+                self.riders.push((id, riders[k]))
+            }
         }
     }
 
@@ -12231,14 +12605,16 @@ impl Entities {
             if not self.mob_pushable(other, mine, lf, f, blocks) {
                 continue
             }
-            let m = self.lend_mob(other) else continue
-            let (my, mx, mz) = (m.living.body.bounding_box().min_y, m.living.body.x, m.living.body.z)
-            let fits = m.living.body.vehicle == none and m.living.body.width < 1.375f32 and not kept_off_boats(m.species)
-            self.give_back_mob(m)
-            let bt = self.lend_boat(id) else return
-            let seats: usize = if bt.has_chest() { 1 } else { 2 }
-            let seat_left = bt.body.passengers.len() < seats
-            self.give_back_boat(bt)
+            let oidx = self.at.get(other) else continue
+            let (my, mx, mz, fits) = match self.all[oidx] {
+                some(Entity.Mob(m)) => (m.living.body.bounding_box().min_y, m.living.body.x, m.living.body.z, m.living.body.vehicle == none and m.living.body.width < 1.375f32 and not kept_off_boats(m.species)),
+                _ => continue,
+            }
+            let bidx = self.at.get(id) else return
+            let seat_left = match self.all[bidx] {
+                some(Entity.Boat(bt)) => bt.body.passengers.len() < (if bt.has_chest() { 1usize } else { 2usize }),
+                _ => return,
+            }
             // `entity.startRiding(this)`, unforced, so `canRide`, its boarding cooldown and a
             // warden's or a wither's refusal, and the boat's `canAddPassenger` keep it off, and
             // one kept off isn't pushed (CAL-1395).
@@ -12355,10 +12731,11 @@ impl Entities {
             if not self.mob_pushable(other, mine, lf, f, blocks) {
                 continue
             }
-            let mob = self.lend_mob(other) else continue
-            let (my, mx, mz) = (mob.living.body.bounding_box().min_y, mob.living.body.x, mob.living.body.z)
-            let fits = mob.living.body.vehicle == none and mob.living.body.width < 1.375f32 and not kept_off_boats(mob.species)
-            self.give_back_mob(mob)
+            let oidx = self.at.get(other) else continue
+            let (my, mx, mz, fits) = match self.all[oidx] {
+                some(Entity.Mob(mob)) => (mob.living.body.bounding_box().min_y, mob.living.body.x, mob.living.body.z, mob.living.body.vehicle == none and mob.living.body.width < 1.375f32 and not kept_off_boats(mob.species)),
+                _ => continue,
+            }
             if fits {
                 continue
             }
@@ -14619,10 +14996,11 @@ impl Entities {
         a.on_warm_strider = false
         if let v = a.living.body.vehicle {
             a.in_boat = self.is_boat(v)
-            if self.is_mob(v) {
-                let ridden = self.mob(v)
-                a.on_warm_strider = ridden.species == STRIDER and not ridden.suffocating()
-                a.vehicle_kind = some(String(type_name(ridden.species)))
+            if let vidx = self.at.get(v) {
+                if let Entity.Mob(ridden) = self.all[vidx] {
+                    a.on_warm_strider = ridden.species == STRIDER and not ridden.suffocating()
+                    a.vehicle_kind = some(String(type_name(ridden.species)))
+                }
             }
         }
         a.riders.clear()
@@ -14645,7 +15023,13 @@ impl Entities {
             a.controlled = not a.no_ai() and a.species != MANNEQUIN and self.may_steer(first)
             // A ravager follows the steering of what rides it of `#raiders`, `updateControlFlags`
             // (CAL-1372).
-            a.raider_steers = a.controlled and raiders_tagged(lf.raiders.copy(), self.mob(first).living.kind, self.mob(first).species)
+            if a.controlled {
+                if let fidx = self.at.get(first) {
+                    if let Entity.Mob(fm) = self.all[fidx] {
+                        a.raider_steers = raiders_tagged(lf.raiders.copy(), fm.living.kind, fm.species)
+                    }
+                }
+            }
         }
         // What steers it moves its splash, `doWaterSplashEffect`'s `getControllingPassenger`
         // (CAL-530): a mob riding it, or the player steering it, `player_controller`, as their
@@ -14686,8 +15070,10 @@ impl Entities {
         a.owner_target = none
         if let o = a.vex_owner {
             if let oid = self.id_with_uuid(o) {
-                if self.is_mob(oid) {
-                    a.owner_target = self.mob(oid).target
+                if let oidx = self.at.get(oid) {
+                    if let Entity.Mob(om) = self.all[oidx] {
+                        a.owner_target = om.target
+                    }
                 }
             }
         }
@@ -15759,14 +16145,20 @@ impl Entities {
     // `putInInventory` (CAL-489). A function of its own, so the piglin lent isn't in a debug
     // build's frame of `tick_mob_rest` (CAL-1366).
     fn throw_scattered_of<B: CollisionBlocks + MobLight + NavLevel>(mut self, id: i32, lf: LivingFacts, f: Facts, blocks: B, min_y: i32, sounds: List<EntitySound>) {
+        let idx = self.at.get(id) else return
+        let has_scatter = match self.all[idx] {
+            some(Entity.Mob(m)) => not m.scatter.is_empty(),
+            _ => false,
+        }
+        if not has_scatter {
+            return
+        }
         if let borrowed = self.lend_mob(id) {
             var thrower = borrowed
-            if not thrower.scatter.is_empty() {
-                thrower.throw_scattered(lf, f, blocks, min_y, sounds)
-                // Kept with the rest of its tick's, as vanilla adds what it throws in its tick,
-                // `addFreshEntity`, before the next to tick shows anything (CAL-752).
-                _ = self.keep_shown(id, mut thrower)
-            }
+            thrower.throw_scattered(lf, f, blocks, min_y, sounds)
+            // Kept with the rest of its tick's, as vanilla adds what it throws in its tick,
+            // `addFreshEntity`, before the next to tick shows anything (CAL-752).
+            _ = self.keep_shown(id, mut thrower)
             self.give_back_mob(thrower)
         }
     }
@@ -15838,8 +16230,9 @@ impl Entities {
     // (CAL-201).
     fn llamas_of(self) -> List<CaravanLlama> {
         var out = List<CaravanLlama>()
-        for slot in self.all {
-            let e = slot else continue
+        for id in self.llama_ids {
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
             let Entity.Mob(o) = e else continue
             if not llama_kind(o.species) {
                 continue
@@ -15923,10 +16316,16 @@ impl Entities {
             if other == id {
                 continue
             }
-            var o = self.lend_mob(other) else continue
-            if o.panda_jumps() {
-                o.living.jump_from_ground(lf, f, m, t, blocks)
+            let oidx = self.at.get(other) else continue
+            let jumps = match self.all[oidx] {
+                some(Entity.Mob(o)) => o.panda_jumps(),
+                _ => false,
             }
+            if not jumps {
+                continue
+            }
+            var o = self.lend_mob(other) else continue
+            o.living.jump_from_ground(lf, f, m, t, blocks)
             self.give_back_mob(o)
         }
     }
@@ -16196,12 +16595,27 @@ impl Entities {
     // left. Taking up what a player threw tells them of it, `onItemPickup`, `thrown_picked`
     // (CAL-229).
     fn loot<W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, items: W, sounds: mut List<EntitySound>) {
-        var mob = self.lend_mob(id) else return
-        if not mob.loots() {
-            self.give_back_mob(mob)
+        let idx = self.at.get(id) else return
+        var can_loot = false
+        var has_shown = false
+        var pickup_box = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+        if let Entity.Mob(m_ref) = self.all[idx] {
+            can_loot = m_ref.loots()
+            if can_loot {
+                pickup_box = m_ref.pickup_box()
+                has_shown = not m_ref.living.shown.is_empty()
+            }
+        }
+        if not can_loot {
             return
         }
-        for item in self.find(mob.pickup_box(), -1) {
+        let nearby = self.find(pickup_box, -1)
+        if nearby.is_empty() and not has_shown {
+            self.heard = sounds.len()
+            return
+        }
+        var mob = self.lend_mob(id) else return
+        for item in nearby {
             var e = self.lend(item) else continue
             // What's gone, empty or not to be picked up yet isn't asked whether it's wanted, as
             // `aiStep` tests those first: an empty item a piglin threw among them (CAL-752).
@@ -16435,29 +16849,41 @@ impl Entities {
             }
         }
         for other in self.found(near, id, 8) {
+            let oidx = self.at.get(other) else continue
+            let should_alert = match self.all[oidx] {
+                some(Entity.Mob(o)) => {
+                    // A panda alerts only the aggressive ones, `PandaHurtByTargetGoal.alertOther` (CAL-201).
+                    let alike = if species == ZOMBIE { o.zombie_class() and o.species != ZOMBIFIED_PIGLIN } else if species == POLAR_BEAR { o.species == species and not o.baby() } else if species == PANDA { o.species == species and o.panda_aggressive() } else { o.species == species }
+                    if not alike {
+                        false
+                    } else {
+                        let allied = match hurter_side {
+                            some(s) => o.allegiance().allied(s),
+                            none => false,
+                        }
+                        var same_owner = true
+                        if let mine = owned {
+                            same_owner = o.owned_in(players) == some(mine)
+                        }
+                        not allied and same_owner
+                    }
+                },
+                _ => false,
+            }
+            if not should_alert {
+                continue
+            }
             var o = self.lend_mob(other) else continue
-            // A panda alerts only the aggressive ones, `PandaHurtByTargetGoal.alertOther` (CAL-201).
-            let alike = if species == ZOMBIE { o.zombie_class() and o.species != ZOMBIFIED_PIGLIN } else if species == POLAR_BEAR { o.species == species and not o.baby() } else if species == PANDA { o.species == species and o.panda_aggressive() } else { o.species == species }
-            let allied = match hurter_side {
-                some(s) => o.allegiance().allied(s),
-                none => false,
-            }
-            var same_owner = true
-            if let mine = owned {
-                same_owner = o.owned_in(players) == some(mine)
-            }
-            if alike and not allied and same_owner {
-                if let h = hurter {
-                    var known = false
-                    for p in o.prey {
-                        known = known or p.id == target
-                    }
-                    if not known {
-                        o.prey.push(h.copy())
-                    }
+            if let h = hurter {
+                var known = false
+                for p in o.prey {
+                    known = known or p.id == target
                 }
-                o.alerted_to(target, players)
+                if not known {
+                    o.prey.push(h.copy())
+                }
             }
+            o.alerted_to(target, players)
             self.give_back_mob(o)
         }
     }
@@ -16470,10 +16896,16 @@ impl Entities {
     fn reset_anger_near(mut self, id: i32, species: i32, x: f64, y: f64, z: f64, within: f64) {
         let near = Aabb { min_x: x - within, min_y: y - 10.0, min_z: z - within, max_x: x + 1.0 + within, max_y: y + 1.0 + 10.0, max_z: z + 1.0 + within }
         for other in self.found(near, id, 8) {
-            var o = self.lend_mob(other) else continue
-            if o.species == species {
-                o.forget_and_refresh_anger()
+            let oidx = self.at.get(other) else continue
+            let same = match self.all[oidx] {
+                some(Entity.Mob(o)) => o.species == species,
+                _ => false,
             }
+            if not same {
+                continue
+            }
+            var o = self.lend_mob(other) else continue
+            o.forget_and_refresh_anger()
             self.give_back_mob(o)
         }
     }
@@ -16494,20 +16926,28 @@ impl Entities {
             }
         }
         for other in self.found(near, id, 8) {
-            var o = self.lend_mob(other) else continue
-            let (dx, dy, dz) = (o.living.body.x - x, o.living.body.y - y, o.living.body.z - z)
-            if raider_kind(o.species) and o.living.alive() and dx * dx + dy * dy + dz * dz <= 64.0 {
-                if let h = hurter {
-                    var known = false
-                    for p in o.prey {
-                        known = known or p.id == target
-                    }
-                    if not known {
-                        o.prey.push(h.copy())
-                    }
-                }
-                o.shouted_at(target, aggressive, players)
+            let oidx = self.at.get(other) else continue
+            let heard = match self.all[oidx] {
+                some(Entity.Mob(o)) => {
+                    let (dx, dy, dz) = (o.living.body.x - x, o.living.body.y - y, o.living.body.z - z)
+                    raider_kind(o.species) and o.living.alive() and dx * dx + dy * dy + dz * dz <= 64.0
+                },
+                _ => false,
             }
+            if not heard {
+                continue
+            }
+            var o = self.lend_mob(other) else continue
+            if let h = hurter {
+                var known = false
+                for p in o.prey {
+                    known = known or p.id == target
+                }
+                if not known {
+                    o.prey.push(h.copy())
+                }
+            }
+            o.shouted_at(target, aggressive, players)
             self.give_back_mob(o)
         }
     }
@@ -16718,7 +17158,9 @@ impl Entities {
             if let found = self.living_follower(id) {
                 var p = found
                 if let l = codecs.copy() {
-                    p.masks = worn_masks(l.value.items, self.worn_of(id))
+                    if self.has_worn(id) {
+                        p.masks = worn_masks(l.value.items, self.worn_of(id))
+                    }
                 }
                 out.push(p)
             }
@@ -16747,6 +17189,17 @@ impl Entities {
             p.masks = worn_masks(l.value.items, self.worn_of(id))
         }
         return p.visibility(kind)
+    }
+
+    // Whether the mob or armor stand `id` wears any non-empty equipment slot.
+    fn has_worn(self, id: i32) -> bool {
+        let idx = self.at.get(id) else return false
+        let slot = self.all[idx] else return false
+        return match slot {
+            Entity.Mob(m) => wears_any(m.living.equipment),
+            Entity.Stand(s) => wears_any(s.living.equipment),
+            _ => false,
+        }
     }
 
     // What the mob or armor stand `id` wears, in `EquipmentSlot.VALUES`' order; none for another.
@@ -17099,7 +17552,7 @@ impl Entities {
     // Of the mobs and players `near`, the raiders alive whose squared distance to the middle of the
     // block x, y, z is under `most`, `isRaiderWithinRange`, of `#raiders` as `raiders` has it
     // (CAL-1372), the players of it those of `raider_players` still in the level (CAL-1374).
-    fn raiders_within(mut self, near: List<i32>, x: i32, y: i32, z: i32, most: f64, raiders: List<u32>?, raider_players: List<Follower>) -> List<i32> {
+    fn raiders_within(self, near: List<i32>, x: i32, y: i32, z: i32, most: f64, raiders: List<u32>?, raider_players: List<Follower>) -> List<i32> {
         var out = List<i32>()
         let (cx, cy, cz) = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
         for id in near {
@@ -17112,11 +17565,11 @@ impl Entities {
                 }
                 continue
             }
-            let m = self.lend_mob(id) else continue
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
+            let Entity.Mob(m) = e else continue
             let (dx, dy, dz) = (m.living.body.x - cx, m.living.body.y - cy, m.living.body.z - cz)
-            let raider = m.living.alive() and not m.living.body.removed and raiders_tagged(raiders.copy(), m.living.kind, m.species) and dx * dx + dy * dy + dz * dz < most
-            self.give_back_mob(m)
-            if raider {
+            if m.living.alive() and not m.living.body.removed and raiders_tagged(raiders.copy(), m.living.kind, m.species) and dx * dx + dy * dy + dz * dz < most {
                 out.push(id)
             }
         }
@@ -17206,11 +17659,11 @@ impl Entities {
         // A shulker's box from before its peek moved it, `push_box` (CAL-1003).
         let idx = self.at.get(id) else return
         var has_push_box = false
-        var bat = false
+        var species = -1
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
         if let Entity.Mob(me_ref) = self.all[idx] {
-            bat = me_ref.species == BAT
+            species = me_ref.species
             has_push_box = me_ref.push_box != none
             if not has_push_box {
                 b = me_ref.living.body.bounding_box()
@@ -17225,7 +17678,7 @@ impl Entities {
             mine = me.get_team()
             self.give_back_mob(me)
         }
-        if bat {
+        if species == BAT {
             return
         }
         // Each found, in turn: a mob, or a player, where they are and whether they ride; and the
@@ -17290,35 +17743,53 @@ impl Entities {
         }
         // A vex has no physics through its tick, its push among it, `Vex.tick`, so it pushes and
         // is pushed by none of them then, `Entity.push` (CAL-200).
-        let ghost = self.ghost(id, true)
-        let is_warden = self.is_species(id, WARDEN)
+        let ghost = if species == VEX { self.ghost(id, true) } else { false }
+        let is_warden = species == WARDEN and self.is_species(id, WARDEN)
         for (other, player, px, pz) in order {
             if is_warden {
                 self.warden_push(id, other, mut sounds)
             }
             if not player and self.is_cart(other) {
                 // `doPush` of a minecart, its `AbstractMinecart.push` of the mob (CAL-315).
-                let mb = self.body_at(id) else continue
-                self.cart_pushed(other, id, mb.x, mb.z, false)
-                self.cube_contact(id, other, false, sounds.len())
+                let midx = self.at.get(id) else continue
+                let (mx, mz) = match self.all[midx] {
+                    some(Entity.Mob(mm)) => (mm.living.body.x, mm.living.body.z),
+                    _ => continue,
+                }
+                self.cart_pushed(other, id, mx, mz, false)
+                if species == SULFUR_CUBE {
+                    self.cube_contact(id, other, false, sounds.len())
+                }
                 continue
             }
             if not player and self.is_boat(other) {
                 // `doPush` of a boat, its `AbstractBoat.push` of the mob (CAL-315).
-                let mb = self.body_at(id) else continue
-                self.boat_push(other, id, mb.bounding_box().min_y, mb.x, mb.z, lf, f, blocks)
-                self.cube_contact(id, other, false, sounds.len())
+                let midx = self.at.get(id) else continue
+                let (m_min_y, mx, mz) = match self.all[midx] {
+                    some(Entity.Mob(mm)) => (mm.living.body.bounding_box().min_y, mm.living.body.x, mm.living.body.z),
+                    _ => continue,
+                }
+                self.boat_push(other, id, m_min_y, mx, mz, lf, f, blocks)
+                if species == SULFUR_CUBE {
+                    self.cube_contact(id, other, false, sounds.len())
+                }
                 continue
             }
             if not player {
-                self.golem_push(id, other, players)
+                if species == IRON_GOLEM {
+                    self.golem_push(id, other, players)
+                }
                 self.push_pair(id, other, lf, f, blocks)
-                self.cube_contact(id, other, false, sounds.len())
-                self.cube_pushed(id, other, f, m, blocks, sounds.len())
+                if species == SULFUR_CUBE {
+                    self.cube_contact(id, other, false, sounds.len())
+                }
+                if species == IRON_GOLEM {
+                    self.cube_pushed(id, other, f, m, blocks, sounds.len())
+                }
                 continue
             }
             // A parrot doesn't push players, `Parrot.doPush` (CAL-201).
-            if self.mob(id).species == PARROT {
+            if species == PARROT {
                 continue
             }
             // `player.push(mob)`: the player, who may be pushed, pushed away from it, then it
@@ -17336,7 +17807,9 @@ impl Entities {
                 }
             }
             self.give_back_mob(mover)
-            self.cube_contact(id, other, true, sounds.len())
+            if species == SULFUR_CUBE {
+                self.cube_contact(id, other, true, sounds.len())
+            }
         }
         if ghost {
             _ = self.ghost(id, false)
@@ -17348,7 +17821,12 @@ impl Entities {
     // touches, its amount drawn from the cube's random, shown for its level to deal, caused by the
     // cube where `other` is a player, `player`, or the archetype says so, `attribute_to_source`.
     fn cube_contact(mut self, id: i32, other: i32, player: bool, heard: usize) {
-        if self.mob(id).species != SULFUR_CUBE or self.mob(id).sulfur.contacts.is_empty() {
+        let idx = self.at.get(id) else return
+        let has_contacts = match self.all[idx] {
+            some(Entity.Mob(m)) => m.species == SULFUR_CUBE and not m.sulfur.contacts.is_empty(),
+            _ => false,
+        }
+        if not has_contacts {
             return
         }
         var cube = self.lend_mob(id) else return
@@ -17400,8 +17878,9 @@ impl Entities {
 
     /// Whether a warden's in the box `b`, `WardenSpawnTracker.hasNearbyWarden` (CAL-207).
     pub fn warden_in(self, b: Aabb) -> bool {
-        for slot in self.all {
-            let e = slot else continue
+        for id in self.warden_ids {
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
             let Entity.Mob(m) = e else continue
             if m.species == WARDEN and not m.living.body.removed and m.living.body.bounding_box().intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 return true
@@ -17414,8 +17893,9 @@ impl Entities {
     /// (CAL-317).
     pub fn golem_chests(self) -> List<((f64, f64, f64), (i32, i32, i32))> {
         var out = List<((f64, f64, f64), (i32, i32, i32))>()
-        for slot in self.all {
-            let e = slot else continue
+        for id in self.copper_golem_ids {
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
             let Entity.Mob(m) = e else continue
             if m.species != COPPER_GOLEM or m.living.body.removed {
                 continue
@@ -17430,8 +17910,9 @@ impl Entities {
     /// The creakings bound to a heart, by ID, each with its heart's place and its UUID (CAL-412).
     pub fn creaking_homes(self) -> List<(i32, (i32, i32, i32), (i64, i64))> {
         var out = List<(i32, (i32, i32, i32), (i64, i64))>()
-        for slot in self.all {
-            let e = slot else continue
+        for id in self.creaking_ids {
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
             let Entity.Mob(m) = e else continue
             if m.species != CREAKING or m.living.body.removed {
                 continue
@@ -17454,29 +17935,30 @@ impl Entities {
     /// Whether the entity `id` is a creaking not removed, as a heart finds its creaking by UUID,
     /// `getEntity(uuid) instanceof Creaking` (CAL-412).
     pub fn is_creaking(self, id: i32) -> bool {
-        for slot in self.all {
-            let e = slot else continue
-            let Entity.Mob(m) = e else continue
-            if m.living.body.id == id {
-                return m.species == CREAKING and not m.living.body.removed
-            }
-        }
-        return false
+        return self.is_species(id, CREAKING)
     }
 
     // An iron golem's `doPush` of the mob `other` (CAL-201): an enemy but a creeper taken up as its
     // target 1 in 20, drawn, `setTarget`.
     fn golem_push(mut self, id: i32, other: i32, players: List<Follower>) {
-        let o = self.lend_mob(other) else return
-        let species = o.species
-        self.give_back_mob(o)
-        if not enemy_kind(species) or species == CREEPER {
+        let idx = self.at.get(id) else return
+        let is_golem = match self.all[idx] {
+            some(Entity.Mob(m)) => m.species == IRON_GOLEM,
+            _ => false,
+        }
+        if not is_golem {
+            return
+        }
+        let oidx = self.at.get(other) else return
+        let target_enemy = match self.all[oidx] {
+            some(Entity.Mob(o)) => enemy_kind(o.species) and o.species != CREEPER,
+            _ => false,
+        }
+        if not target_enemy {
             return
         }
         var g = self.lend_mob(id) else return
-        if g.species == IRON_GOLEM {
-            g.golem_pushed(other, players)
-        }
+        g.golem_pushed(other, players)
         self.give_back_mob(g)
     }
 
@@ -17486,16 +17968,18 @@ impl Entities {
     // its hit, `Shown.CubeHit`, shown by the golem after the sounds `heard`, as the push of the
     // next one comes after it.
     fn cube_pushed<B: CollisionBlocks>(mut self, id: i32, other: i32, f: Facts, m: MovementStates, blocks: B, heard: usize) {
-        let g = self.lend_mob(id) else return
-        let golem = g.species == IRON_GOLEM
-        let target = g.follower()
-        self.give_back_mob(g)
-        if not golem {
-            return
+        let idx = self.at.get(id) else return
+        let oidx = self.at.get(other) else return
+        var hits = false
+        if let Entity.Mob(g) = self.all[idx] {
+            if g.species == IRON_GOLEM {
+                if let Entity.Mob(c) = self.all[oidx] {
+                    if c.cube_hurts() {
+                        hits = c.cube_reaches(f, m, blocks, g.follower())
+                    }
+                }
+            }
         }
-        let c = self.lend_mob(other) else return
-        let hits = c.cube_hurts() and c.cube_reaches(f, m, blocks, target)
-        self.give_back_mob(c)
         if hits {
             self.shown.push(Shown.CubeHit(other))
             self.shown_by.push(id)
@@ -17514,13 +17998,18 @@ impl Entities {
     // Whether the mob `id` is a vex, which has no physics through its tick (CAL-200), that set to
     // `on` where it is.
     fn ghost(mut self, id: i32, on: bool) -> bool {
-        var m = self.lend_mob(id) else return false
-        let vex = m.species == VEX
-        if vex {
-            m.living.body.no_physics = on
+        let idx = self.at.get(id) else return false
+        let vex = match self.all[idx] {
+            some(Entity.Mob(m)) => m.species == VEX,
+            _ => false,
         }
+        if not vex {
+            return false
+        }
+        var m = self.lend_mob(id) else return false
+        m.living.body.no_physics = on
         self.give_back_mob(m)
-        return vex
+        return true
     }
 
     // `Entity.push(entity)` of the mob `other` by the mob `pusher`: where `other` isn't asleep,
@@ -17533,28 +18022,41 @@ impl Entities {
         if self.root_vehicle(pusher) == self.root_vehicle(other) {
             return
         }
-        var a = self.lend_mob(pusher) else return
-        var o = self.lend_mob(other) else {
-            self.give_back_mob(a)
+        let pidx = self.at.get(pusher) else return
+        let oidx = self.at.get(other) else return
+        let (ax, az, a_no_phys, a_empty) = match self.all[pidx] {
+            some(Entity.Mob(a_ref)) => (a_ref.living.body.x, a_ref.living.body.z, a_ref.living.body.no_physics, a_ref.living.body.passengers.is_empty()),
+            _ => return,
+        }
+        if a_no_phys {
             return
         }
-        if not o.sleeping() and o.species != SHULKER and not a.living.body.no_physics and not o.living.body.no_physics {
-            let pushed = push_between(o.living.body.x, o.living.body.z, a.living.body.x, a.living.body.z)
-            if let q = pushed {
-                let (xa, za) = q
-                // What something rides isn't moved by a push, `!isVehicle()` (D710).
-                let other_ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
-                if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, other_ticks) {
-                    o.living.body.push(-xa, 0.0, -za)
-                }
-                let pusher_ticks = ticking_at(blocks, a.living.body.x, a.living.body.z)
-                if a.living.body.passengers.is_empty() and a.pushable_pushing(lf, f, blocks, pusher_ticks) {
-                    a.living.body.push(xa, 0.0, za)
-                }
-            }
+        let (ox, oz, o_skip, o_empty) = match self.all[oidx] {
+            some(Entity.Mob(o_ref)) => (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty()),
+            _ => return,
         }
-        self.give_back_mob(o)
-        self.give_back_mob(a)
+        if o_skip or (not o_empty and not a_empty) {
+            return
+        }
+        let pushed = push_between(ox, oz, ax, az) else return
+        let (xa, za) = pushed
+        // What something rides isn't moved by a push, `!isVehicle()` (D710).
+        if o_empty {
+            var o = self.lend_mob(other) else return
+            let other_ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
+            if o.pushable(lf, f, blocks, other_ticks) {
+                o.living.body.push(-xa, 0.0, -za)
+            }
+            self.give_back_mob(o)
+        }
+        if a_empty {
+            var a = self.lend_mob(pusher) else return
+            let pusher_ticks = ticking_at(blocks, a.living.body.x, a.living.body.z)
+            if a.pushable_pushing(lf, f, blocks, pusher_ticks) {
+                a.living.body.push(xa, 0.0, za)
+            }
+            self.give_back_mob(a)
+        }
     }
 
     // How many of the mobs `mobs` and the players, less the `riders` of them riding, aren't riding
@@ -17579,12 +18081,50 @@ impl Entities {
         let idx = self.at.get(id) else return false
         var ticks = false
         if let Entity.Mob(m_ref) = self.all[idx] {
-            if not m_ref.living.alive() or not self.team_lets_push(by, m_ref.get_team()) {
+            if not self.team_lets_push(by, m_ref.get_team()) {
                 return false
             }
-            ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
-            if not ticks {
+            if m_ref.species == BAT {
                 return false
+            }
+            if m_ref.species == PARROT {
+                return true
+            }
+            if m_ref.equine() {
+                return m_ref.living.body.passengers.is_empty()
+            }
+            if m_ref.species != CREAKING and m_ref.species != WARDEN {
+                if not m_ref.living.alive() {
+                    return false
+                }
+                ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
+                if not ticks {
+                    return false
+                }
+                if m_ref.spider_kind() {
+                    return i32(m_ref.living.data.byte(MONSTER_OWN)) & 1 == 0
+                }
+                if m_ref.living.never_climbs {
+                    return true
+                }
+                if not m_ref.living.climber {
+                    if m_ref.living.flying {
+                        return true
+                    }
+                    let (bx, by_b, bz) = m_ref.living.body.block()
+                    let state = blocks.collision_state(bx, by_b, bz) ?? 0
+                    if state == 0 {
+                        return true
+                    }
+                    if m_ref.living.gliding and f.in_set(state, lf.glide_through) {
+                        return true
+                    }
+                    if not f.in_set(state, lf.climbable) and not f.is_a(f.block(state), String("TrapDoorBlock")) {
+                        return true
+                    }
+                }
+            } else {
+                ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
             }
         } else {
             return false
@@ -17744,8 +18284,9 @@ impl Entities {
     /// (CAL-159).
     pub fn arrow_places(self) -> List<(f64, f64, f64)> {
         var out = List<(f64, f64, f64)>()
-        for slot in self.all {
-            if let e = slot {
+        for id in self.arrow_ids {
+            let idx = self.at.get(id) else continue
+            if let e = self.all[idx] {
                 if let Entity.Arrow(a) = e {
                     if not a.body.removed {
                         out.push((a.body.x, a.body.y, a.body.z))
@@ -20964,6 +21505,33 @@ fn due_of_living(out: mut List<PortalDue>, b: Body, allowed: bool, walks_on_snow
     let p = b.portal_process else return
     if p.inside {
         out.push(PortalDue { id: b.id, x: b.x, y: b.y, z: b.z, width: b.width, height: b.height, fall: b.fall, portal: p, walks_on_snow: walks_on_snow, falling_block: b.falling_block, stands_on_lava: b.stands_on_lava })
+    }
+}
+
+// Zero-copy check whether `opened(e, open, end, kept)` would actually mutate any field on `e`,
+// allowing `tick_next_in` to skip two 4.5 KB `Entity` moves on ~99.99% of entity ticks.
+fn needs_opened(e: Entity, open: bool, end: bool) -> bool {
+    return match e {
+        Entity.Item(i) => i.body.portal_open != open or i.body.end_open != end,
+        Entity.Orb(o) => o.body.portal_open != open or o.body.end_open != end,
+        Entity.Stand(a) => a.living.body.portal_open != open or a.living.body.end_open != end,
+        Entity.Mob(m) => m.living.body.portal_open != open or m.living.body.end_open != end,
+        Entity.Arrow(a) => a.body.portal_open != open or a.body.end_open != end,
+        Entity.Thrown(_) => true,
+        Entity.Cloud(_) => false,
+        Entity.Crystal(c) => c.body.portal_open != open or c.body.end_open != end,
+        Entity.Eye(eye) => eye.body.portal_open != open or eye.body.end_open != end,
+        Entity.Fireball(b) => b.body.portal_open != open or b.body.end_open != end,
+        Entity.Tnt(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Falling(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Boat(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Cart(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Knot(_) => false,
+        Entity.Hanging(_) => false,
+        Entity.Fangs(_) => false,
+        Entity.Bolt(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Omen(_) => false,
+        Entity.Prop(p) => p.body.portal_open != open or p.body.end_open != end,
     }
 }
 

@@ -126,14 +126,21 @@ const TERRAIN_BATCH: usize = 4
 // outside the marked cells, the scheduler starts again.
 const CELL_SHIFT: i32 = 4
 const REACH: i32 = 10
-const RECENT: usize = 256
+const RECENT: usize = 128
 const RECENT_NANOS: u64 = 3000000000
 // The most chunks kept as read again, a few at most.
 const MOST_REREAD: usize = 1024
 // The most chunks kept as let go before they came to the generator's thread (D243).
 const MOST_DROPPED: usize = 1024
-const CHECK_EVERY: usize = 128
-const MOST_FAR: usize = 256
+const CHECK_EVERY: usize = 64
+const MOST_FAR: usize = 192
+// Maximum wanted chunks expanded inside `Scheduler` at one time: keeps all 32 workers
+// saturated while bounding `Scheduler.protos` to ~160–280 RegionChunks (~25–35 MB) instead of
+// thousands (~1+ GB) during sustained high-speed flight.
+const MAX_SCHED_ACTIVE: usize = 144
+// Cap disk-reader and zlib-saver ChunkWorker pools so high `chunk-workers=32` configs keep all
+// 32 GenWorkers at full speed without spawning 64 extra IO threads that pin ~160 MB of slab pages.
+const MAX_IO_WORKERS: usize = 6
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -1254,11 +1261,11 @@ enum Work {
 // Bounded in-memory cache of recently saved full chunks on the IO thread so neighbor
 // `Ask.Proto`, `Ask.Chunk`, and `Ask.Peek` reloads during pregen/scrolling avoid forced disk flushes,
 // `cx_inflate`, NBT loading, and palette unpacking while still writing identical region files.
-const RECENT_FULL_MAX: usize = 64
+const RECENT_FULL_MAX: usize = 16
 // Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk) for recently saved
 // zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and `Ask.Peek`
 // never decompress from disk even across large pregen spirals.
-const RECENT_PROTO_MAX: usize = 256
+const RECENT_PROTO_MAX: usize = 64
 
 struct RecentFull {
     chunk: Shared<Chunk>
@@ -1364,7 +1371,7 @@ impl Task for IoThread {
         var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
             // Drain pending writes proactively when a large backlog builds up during rapid flight
-            // without interrupting normal 128-chunk bursts with synchronous fsyncs.
+            // without interrupting normal bursts with mid-flight synchronous fsyncs.
             if not s.sealed and s.writes.len() >= WRITE_BATCH * 4 and s.ready() {
                 s.write_ready()
                 continue
@@ -3457,6 +3464,15 @@ struct GenState {
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
     epoch: u32 = 0
+    // Bounded active-wants window fed into `Scheduler`: extra wants (both `init` and full) wait in
+    // `want_queue` until an active chunk completes or drops, bounding `Scheduler.protos` RAM.
+    want_queue: Deque<(i32, i32, bool)> = Deque<(i32, i32, bool)>()
+    want_queued: OpenHashSet<i64> = OpenHashSet<i64>()
+    want_full: OpenHashSet<i64> = OpenHashSet<i64>()
+    sched_active: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Periodic trim counter on GenThread so freed `Filled.states` large blocks don't pile up in
+    // `calx_alloc`'s 256 MiB large-block cache during sustained high-speed flight.
+    finished_since_trim: usize = 0
     // How many tasks of jobs are out, of whatever epoch: a batch of terrain jobs is one (D298).
     tasks_out: usize = 0
     // Lazy GenWorker pool state: workers are spawned on demand up to `self.workers` so idle
@@ -3714,9 +3730,12 @@ impl GenOut {
                 } else if s.asked.contains(key) {
                     // Wanted finished, where it may have been wanted only decorated (CAL-901).
                     if not w.init {
-                        if let g = s.sched.take() {
+                        if s.want_queued.contains(key) {
+                            s.want_full.insert(key)
+                        } else if let g = s.sched.take() {
                             var sched = g
                             sched.want(x, z)
+                            s.sched_active.insert(key)
                             s.sched = some(sched)
                         }
                     }
@@ -3738,6 +3757,9 @@ impl GenOut {
                         _ = s.reread.remove(key)
                         _ = s.full_unwritten.remove(key)
                         s.renew_due = true
+                    } else if init and not s.closing and s.sched_active.len() >= MAX_SCHED_ACTIVE {
+                        s.want_queue.push_last((x, z, init))
+                        s.want_queued.insert(key)
                     } else if let g = s.sched.take() {
                         var sched = g
                         if init {
@@ -3745,6 +3767,7 @@ impl GenOut {
                         } else {
                             sched.want(x, z)
                         }
+                        s.sched_active.insert(key)
                         s.sched = some(sched)
                     }
                     wanted(mut s, x, z)
@@ -4134,6 +4157,27 @@ impl GenOut {
                 progressed = true
             }
         }
+        // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
+        while s.sched_active.len() < MAX_SCHED_ACTIVE and (sched.proto_count() < 320usize or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
+            let next_w = s.want_queue.pop_first() else break
+            let (wx, wz, winit) = next_w
+            let wk = chunk_key(wx, wz)
+            if not s.want_queued.contains(wk) or not s.asked.contains(wk) {
+                s.want_queued.remove(wk)
+                s.want_full.remove(wk)
+                continue
+            }
+            s.want_queued.remove(wk)
+            let full = not winit or s.want_full.contains(wk)
+            s.want_full.remove(wk)
+            if full {
+                sched.want(wx, wz)
+            } else {
+                sched.want_decorated(wx, wz, true)
+            }
+            s.sched_active.insert(wk)
+            progressed = true
+        }
         if self.spawn_next(mut s, mut sched) {
             progressed = true
         }
@@ -4213,8 +4257,9 @@ impl GenOut {
             // neighbours ask for again, as the aquifers' surface levels (D297), is that worker's
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
-            let batch = if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1 }
-            while s.tasks_out < s.workers * 3 and not s.renew_due and not s.closing {
+            let batch = if sched.proto_count() >= 96usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let task_cap = s.workers
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing {
                 let job = sched.next() else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
@@ -4327,6 +4372,15 @@ impl GenOut {
     // would look for it, and kept until it's written; one made again after it was handed back, by
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
+        let fkey = chunk_key(x, z)
+        s.sched_active.remove(fkey)
+        s.want_queued.remove(fkey)
+        s.want_full.remove(fkey)
+        s.finished_since_trim += 1
+        if s.finished_since_trim >= 48usize {
+            s.finished_since_trim = 0
+            trim()
+        }
         // A chunk saved full, which the scheduler finished from its save read through, as only the
         // spawn's search asks one finished: its save is the chunk, which vanilla's `getChunk`
         // loads, so what was made of it is checked for the spawn and goes, never saved over the
@@ -4364,6 +4418,8 @@ impl GenOut {
             }
         }
         let key = chunk_key(x, z)
+        s.sched_active.remove(key)
+        s.want_queued.remove(key)
         var works = s.asked.remove(key) ?? List<GenWork>()
         let spawn_here = spawn_tries(s, x, z)
         if works.is_empty() and not spawn_here {
@@ -4412,6 +4468,12 @@ impl GenOut {
     fn drop_chunk(mut self, s: mut GenState, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         _ = s.init_asks.remove(key)
+        s.sched_active.remove(key)
+        s.want_full.remove(key)
+        let was_queued = s.want_queued.contains(key)
+        if was_queued {
+            s.want_queued.remove(key)
+        }
         if s.finished.contains(key) {
             return
         }
@@ -4424,6 +4486,9 @@ impl GenOut {
         }
         while not works.is_empty() {
             self.withdraw(works.remove(0))
+        }
+        if was_queued {
+            return
         }
         if spawn_tries(s, pos.x, pos.z) {
             return
@@ -4473,10 +4538,13 @@ impl GenOut {
                         upgraded.push(nw)
                     }
                     s.asked.insert(key, upgraded)
-                    if let g = s.sched.take() {
+                    if s.want_queued.contains(key) {
+                        s.want_full.insert(key)
+                    } else if let g = s.sched.take() {
                         var sched = g
                         sched.unwant_decorated(pos.x, pos.z)
                         sched.want(pos.x, pos.z)
+                        s.sched_active.insert(key)
                         s.sched = some(sched)
                     }
                 }
@@ -4485,7 +4553,12 @@ impl GenOut {
                     var sched = g
                     sched.mark_finishing(pos.x, pos.z)
                     if s.asked.contains(key) {
-                        sched.want(pos.x, pos.z)
+                        if s.want_queued.contains(key) {
+                            s.want_full.insert(key)
+                        } else {
+                            sched.want(pos.x, pos.z)
+                            s.sched_active.insert(key)
+                        }
                     }
                     s.sched = some(sched)
                 }
@@ -4551,6 +4624,9 @@ impl GenOut {
             }
             if not needs_init and not s.init_held.contains(key) {
                 continue
+            }
+            if needs_init {
+                s.sched_active.remove(key)
             }
             any = true
             if s.light == none {
@@ -4664,9 +4740,22 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
         order.push((i64(away) << 32) | i64.wrap(i))
     }
     order.sort()
+    s.sched_active.clear()
+    s.want_queued.clear()
+    s.want_full.clear()
+    s.want_queue.clear()
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
-        fresh.want(i32.wrap(k), i32.wrap(k >> 32))
+        let kx = i32.wrap(k)
+        let kz = i32.wrap(k >> 32)
+        if s.sched_active.len() < MAX_SCHED_ACTIVE {
+            fresh.want(kx, kz)
+            s.sched_active.insert(k)
+        } else {
+            s.want_queue.push_last((kx, kz, false))
+            s.want_queued.insert(k)
+            s.want_full.insert(k)
+        }
     }
     if let find = s.spawn {
         if find.asked {
@@ -5173,7 +5262,8 @@ impl ChunkJobs {
     /// made where `starts` and none are saved (CAL-526): it comes back as `Done.Proto`.
     pub fn ask_proto(mut self, pos: ChunkPos, starts: bool) {
         self.start()
-        if self.chunks_away >= self.started and self.started < self.most {
+        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
         self.to_asks.send(Ask.Proto(pos, starts))
@@ -5184,7 +5274,8 @@ impl ChunkJobs {
     /// generator starts as `StructureManager.fillStartsForStructure` does.
     pub fn read_starts_now(mut self, pos: ChunkPos) -> Proto {
         self.start()
-        if self.started == 0 or (self.chunks_away >= self.started and self.started < self.most) {
+        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        if self.started == 0 or (self.chunks_away >= self.started and self.started < reader_cap) {
             self.add_worker()
         }
         var reply = Receiver<Proto>()
@@ -5195,7 +5286,8 @@ impl ChunkJobs {
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
     pub fn ask_chunk(mut self, pos: ChunkPos) {
         self.start()
-        if self.chunks_away >= self.started and self.started < self.most {
+        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
         self.to_asks.send(Ask.Chunk(pos))
@@ -5204,12 +5296,12 @@ impl ChunkJobs {
 
     /// Saves the chunk at `pos`, which the server holds whole, with `light`, the engine's, once
     /// it's lit, or unlit if it's `none`: a saver encodes it and the IO thread writes it, and a
-    /// read of it asked for after this reads it (D258). The savers are threads of their own, as
-    /// many as there can be chunk workers, so the reads that feed the generator never wait
-    /// behind a tick's worth of saves.
+    /// read of it asked for after this reads it (D258). The savers are threads of their own, so
+    /// the reads that feed the generator never wait behind a tick's worth of saves.
     pub fn save_chunk(mut self, pos: ChunkPos, whole: own Whole, light: own LightData?) {
         self.start()
-        if self.savers < self.most {
+        let saver_cap = self.most.min(MAX_IO_WORKERS)
+        if self.savers < saver_cap {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
             self.savers += 1
         }

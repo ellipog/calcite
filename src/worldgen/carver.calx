@@ -35,11 +35,14 @@ const RANGE: i32 = 8
 /// The blocks under the top of the generated world no carver reaches: `protectedBlocksOnTop`.
 const PROTECTED_ON_TOP: i32 = 7
 // The side of the window of chunks whose corners' biomes `Corners` keeps, and its places.
-const CORNER_SIDE: i32 = 64
-const CORNER_PLACES: usize = 4096
+const CORNER_SIDE: i32 = 32
+const CORNER_PLACES: usize = 1024
 // The side of the window of chunks whose simulated carver paths `Corners` keeps, and its places.
-const CARVE_SIDE: i32 = 32
-const CARVE_PLACES: usize = 1024
+// 8x8 = 64 slots covers neighborhood carver reuse while `CARVE_ELL_BUDGET` caps retained
+// memory to <= 96 KB/worker (~3 MB max across 32 workers instead of ~750 MB).
+const CARVE_SIDE: i32 = 8
+const CARVE_PLACES: usize = 64
+const CARVE_ELL_BUDGET: usize = 2048
 const NO_CARVE_KEY: i64 = i64(i32.MIN) << 32
 /// `(float) (Math.PI * 2)`, `(float) (Math.PI / 2)` and `(float) Math.PI`.
 const TURN: f32 = 6.2831855f32
@@ -356,6 +359,7 @@ pub struct Corners {
     carve_min_y: i32 = 0
     carve_depth: i32 = 0
     carve_ready: bool = false
+    carve_ells: usize = 0
     carve_slots: List<CarveSlot> = List<CarveSlot>()
     mask_words: List<u64>? = none
 }
@@ -366,20 +370,32 @@ impl Corners {
         return Corners {}
     }
 
+    /// Releases cached carver ellipsoid slots (called when a worker leaves Terrain jobs or exceeds
+    /// `CARVE_ELL_BUDGET`) so non-terrain workers pin 0 bytes of carver buffers.
+    pub fn clear_carve_cache(mut self) {
+        if not self.carve_slots.is_empty() {
+            self.carve_slots.clear()
+            self.carve_keys.clear()
+            self.carve_ready = false
+            self.carve_ells = 0
+        }
+    }
+
     fn ensure_carve_cache(mut self, seed: i64, min_y: i32, depth: i32) {
         if self.carve_ready and self.carve_seed == seed and self.carve_min_y == min_y and self.carve_depth == depth {
-            return
+            if self.carve_ells <= CARVE_ELL_BUDGET {
+                return
+            }
         }
         self.carve_seed = seed
         self.carve_min_y = min_y
         self.carve_depth = depth
         self.carve_ready = true
+        self.carve_ells = 0
         self.carve_keys = [NO_CARVE_KEY; CARVE_PLACES]
-        if self.carve_slots.len() != CARVE_PLACES {
-            self.carve_slots.clear()
-            for _ in 0..CARVE_PLACES {
-                self.carve_slots.push(CarveSlot {})
-            }
+        self.carve_slots.clear()
+        for _ in 0..CARVE_PLACES {
+            self.carve_slots.push(CarveSlot {})
         }
     }
 
@@ -414,7 +430,9 @@ fn corner_place(x: i32, z: i32) -> usize {
 }
 
 fn carve_place(x: i32, z: i32) -> usize {
-    return usize.wrap((x & (CARVE_SIDE - 1)) | ((z & (CARVE_SIDE - 1)) * CARVE_SIDE))
+    let mx = ((x % CARVE_SIDE) + CARVE_SIDE) % CARVE_SIDE
+    let mz = ((z % CARVE_SIDE) + CARVE_SIDE) % CARVE_SIDE
+    return usize.wrap(mx + mz * CARVE_SIDE)
 }
 
 /// `buildTerrain` of the chunk at `cx`, `cz` saved before the world grew down, `f` holding what was
@@ -535,9 +553,16 @@ pub fn generate_carving_mask(functions: Functions, mat: Materials, ctx: Context,
                     if key != NO_CARVE_KEY {
                         corners.carve_keys[slot_idx] = key
                     }
+                    corners.carve_ells += corners.carve_slots[slot_idx].ells.len()
                 }
                 if cx >= corners.carve_slots[slot_idx].min_cx and cx <= corners.carve_slots[slot_idx].max_cx and cz >= corners.carve_slots[slot_idx].min_cz and cz <= corners.carve_slots[slot_idx].max_cz {
                     replay_slot(corners.carve_slots[slot_idx], mut c)
+                }
+                // Evict single mega-cave outlier (>1024 ellipsoids, ~48 KB+) after replay;
+                // normal caves stay cached up to `CARVE_ELL_BUDGET` (~192 KB/worker).
+                if corners.carve_slots[slot_idx].ells.len() > 1024usize {
+                    corners.carve_keys[slot_idx] = NO_CARVE_KEY
+                    corners.carve_slots[slot_idx] = CarveSlot {}
                 }
             }
         }

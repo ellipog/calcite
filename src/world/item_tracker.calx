@@ -538,6 +538,136 @@ impl Tracker {
         self.run(mut e, dirty, Changed {}, y_head_rot, mut out)
     }
 
+    /// Zero-copy fast path of `send_living_changes` when the living entity's `Body` needs no
+    /// mutation (`effects_dirty == false`, `sync_position == false`, `needs_sync == false`,
+    /// `sync_velocity == false`, `predicted == (0, 0, 0)`, and `data.is_dirty() == false`).
+    /// Produces the exact same `Tracker` state transitions and `Sent` list without moving a 4 KB
+    /// `Mob` out of `Entities.all`.
+    pub fn send_living_state(mut self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, y_rot_f: f32, x_rot_f: f32, y_head_rot: f32, on_ground: bool, precise: bool, fall_flying: bool, vehicle: i32?, passengers: List<i32>, out: mut List<Sent>) {
+        if passengers != self.passengers {
+            out.push(Sent.Passengers(passengers.copy()))
+            self.passengers = passengers.copy()
+        }
+        if self.living and not self.no_steps {
+            self.since_step += 1
+        }
+        let due = not self.never and self.tick_count % self.interval == 0
+        if due and vehicle != none {
+            let y_rot = pack_degrees(y_rot_f)
+            let x_rot = pack_degrees(x_rot_f)
+            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+                out.push(Sent.Rot(y_rot, x_rot, on_ground))
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.steps.clear()
+            self.since_step = 0
+            self.base_x = x
+            self.base_y = y
+            self.base_z = z
+            self.send_dirty(false, Changed {}, mut out)
+            self.was_riding = true
+            self.send_head(y_head_rot, mut out)
+        } else if due {
+            let y_rot = pack_degrees(y_rot_f)
+            let x_rot = pack_degrees(x_rot_f)
+            let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            self.teleport_delay += 1
+            var path = List<PathStep>()
+            if self.living and not self.no_steps {
+                self.add_step(x, y, z)
+                path = self.steps.copy()
+                self.steps.clear()
+                self.since_step = 0
+            }
+            let dx = x - self.base_x
+            let dy = y - self.base_y
+            let dz = z - self.base_z
+            let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
+            let send_position = self.arrow or changed or self.tick_count % 60 == 0
+            let mx = vx - self.sent_vx
+            let my = vy - self.sent_vy
+            let mz = vz - self.sent_vz
+            let diff = mx * mx + my * my + mz * mz
+            let still = vx * vx + vy * vy + vz * vz == 0.0
+            var moved = List<Sent>()
+            var has_position = false
+            var has_rotation = false
+            let head_rot = if self.living { y_head_rot } else { 0.0f32 }
+            var sent_head_in_sync = false
+            if precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != on_ground {
+                self.was_on_ground = on_ground
+                self.teleport_delay = 0
+                if path.is_empty() {
+                    moved.push(Sent.Sync(x, y, z, y_rot_f, x_rot_f, head_rot, on_ground))
+                } else {
+                    moved.push(Sent.StepsSync(path, false, y_rot_f, x_rot_f, head_rot, on_ground))
+                }
+                has_position = true
+                has_rotation = true
+                sent_head_in_sync = true
+            } else if send_position and not path.is_empty() {
+                if let deltas = deltas_of(self.base_x, self.base_y, self.base_z, path) {
+                    if turned {
+                        moved.push(Sent.StepsPosRot(deltas, false, y_rot, x_rot, on_ground))
+                        has_rotation = true
+                    } else {
+                        moved.push(Sent.StepsPos(deltas, false, on_ground))
+                    }
+                } else {
+                    moved.push(Sent.StepsSync(path, false, y_rot_f, x_rot_f, head_rot, on_ground))
+                    has_rotation = true
+                    sent_head_in_sync = true
+                }
+                has_position = true
+            } else if send_position {
+                let xa = round(x * 4096.0) - round(self.base_x * 4096.0)
+                let ya = round(y * 4096.0) - round(self.base_y * 4096.0)
+                let za = round(z * 4096.0) - round(self.base_z * 4096.0)
+                let big = xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767
+                if big {
+                    moved.push(Sent.Sync(x, y, z, y_rot_f, x_rot_f, head_rot, on_ground))
+                    has_rotation = true
+                    sent_head_in_sync = true
+                } else if turned {
+                    moved.push(Sent.PosRot(i16.wrap(xa), i16.wrap(ya), i16.wrap(za), y_rot, x_rot, on_ground))
+                    has_rotation = true
+                } else {
+                    moved.push(Sent.Pos(i16.wrap(xa), i16.wrap(ya), i16.wrap(za), on_ground))
+                }
+                has_position = true
+            } else if turned {
+                moved.push(Sent.Rot(y_rot, x_rot, on_ground))
+                has_rotation = true
+            }
+            if sent_head_in_sync and self.living {
+                self.sent_head = pack_degrees(head_rot)
+            }
+            if (self.deltas or fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
+                self.sent_vx = vx
+                self.sent_vy = vy
+                self.sent_vz = vz
+                out.push(Sent.Motion(vx, vy, vz))
+            }
+            for m in moved {
+                out.push(m.copy())
+            }
+            self.send_dirty(false, Changed {}, mut out)
+            if has_position {
+                self.base_x = x
+                self.base_y = y
+                self.base_z = z
+            }
+            if has_rotation {
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.was_riding = false
+            self.send_head(y_head_rot, mut out)
+        }
+        self.tick_count += 1
+    }
+
     /// `sendChanges` of a thrown potion, as of an arrow, `dirty` whether its values changed (D527);
     /// and of a cloud (D529).
     pub fn send_thrown_changes(mut self, e: mut Body, dirty: bool, out: mut List<Sent>) {
