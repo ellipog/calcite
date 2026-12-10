@@ -6,16 +6,16 @@ export const PAGES = {
 	benchmarks: {
 		path: '/benchmarks',
 		title: 'Benchmarks',
-		description: "Calcite with 100 players and Mojang's client, generating worlds beside vanilla, Paper and C2ME and lighting them beside vanilla, each number with its source.",
+		description: 'Worldgen, lighting, and tick benchmarks against Vanilla, Paper, and C2ME.',
 	},
 	plugins: {
 		path: '/plugins',
 		title: 'Plugins',
-		description: "Calcite's plugin API: native Calx plugins at full speed, WASM plugins in a sandbox, where a plugin's code runs, and the five samples it was designed with.",
+		description: 'Native Calx and sandboxed WASM plugin API.',
 	},
 	download: {
 		path: '/download',
 		title: 'Download',
-		description: "Calcite's nightly builds for Windows, Linux and macOS: the newest commit whose tests passed, built each night, with how to start one and what it does first.",
+		description: 'Nightly builds for Windows, Linux, and macOS.',
 	},
 } as const;

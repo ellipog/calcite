@@ -1,6 +1,6 @@
 ---
 title: Profiling
-description: Profiling a Calcite server with perf on Linux, and building Calcite with frame pointers.
+description: Profiling a Calcite server with perf on Linux.
 ---
 
 # Profiling

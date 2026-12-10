@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: server.properties as vanilla reads it, calcite.properties for Calcite's own settings, the server icon, and the lists of who may join.
+description: server.properties, calcite.properties, server icon, and access lists.
 ---
 
 # Configuration
@@ -65,3 +65,15 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 ## Tries to log in
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
+
+## Heartbeat
+
+To count active Calcite servers without collecting metrics, a server sends one small HTTPS POST to `https://calcitemc.com/api/heartbeat` 3 minutes after startup and once per hour after that. The request body contains only a random per-install UUID stored in `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window.
+
+The heartbeat runs on a background thread with short timeouts, fails silently when offline, and never runs during `--replay` or test rig sessions. To disable it, set `heartbeat=false` in `calcite.properties`.

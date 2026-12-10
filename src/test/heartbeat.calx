@@ -1,0 +1,77 @@
+/// Checks the opt-out hourly server heartbeat (CAL-1530): random install UUID persistence,
+/// immediate shutdown before the initial delay without touching disk or network, and minimal
+/// JSON payload `{"id":"<uuid>"}` sent to a local HTTP listener.
+module test.heartbeat
+
+import server.config.{CalciteConfig, default_text}
+import server.heartbeat.{Heartbeat, load_or_create_id}
+import java.properties.{Properties}
+import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.http.server.{Response, Server}
+import std.json.{Json, parse}
+import std.uuid.{Uuid}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+pub fn main() {
+    // Default config has heartbeat=true; heartbeat=false disables it; default_text documents it.
+    check("{CalciteConfig.defaults().heartbeat}", "true")
+    var p = Properties.new()
+    p.set("heartbeat", "false")
+    check("{CalciteConfig.from(p).heartbeat}", "false")
+    if default_text().find("heartbeat=true") == none {
+        panic("default_text missing heartbeat=true")
+    }
+
+    let dir = "{temp_dir()!}/calcite-heartbeat-test"
+    if is_file("{dir}/id") {
+        remove_dir_all(dir)!
+    }
+    make_dir_all(dir)!
+
+    // First call generates a valid v4 UUID and persists it; second call reuses the exact same one.
+    let id_file = "{dir}/id"
+    let first = load_or_create_id(id_file.copy())
+    let parsed = Uuid.parse(first.copy()) ?? panic("invalid generated uuid: {first}")
+    check("{parsed.version()}", "4")
+    let second = load_or_create_id(id_file.copy())
+    check(second, first)
+
+    // Corrupt file is replaced with a fresh valid v4 UUID.
+    write_text(id_file.copy(), String("not-a-uuid\n"))!
+    let repaired = load_or_create_id(id_file.copy())
+    let parsed2 = Uuid.parse(repaired.copy()) ?? panic("invalid repaired uuid: {repaired}")
+    check("{parsed2.version()}", "4")
+
+    // Stopping before the initial delay exits immediately without creating the ID file.
+    let unused_id = "{dir}/never-created"
+    let quick = Heartbeat.start(String("http://127.0.0.1:1/api/heartbeat"), unused_id.copy(), 60000, 60000, 1000)
+    quick.stop()
+    check("{is_file(unused_id)}", "false")
+
+    // Live ping against a local loopback server sends ONLY `{"id":"<uuid>"}` with zero extra fields.
+    var srv = Server.listen(0)!
+    srv.log = false
+    let ping_id_file = "{dir}/live-id"
+    let hb = Heartbeat.start("{srv.url()}api/heartbeat", ping_id_file.copy(), 10, 60000, 2000)
+    let req = srv.next(3000) ?? panic("expected heartbeat POST within 3s")
+    check(req.method.copy(), String("POST"))
+    check(req.path.copy(), String("/api/heartbeat"))
+    let body = req.text() ?? panic("missing body")
+    let root = parse(body.copy())!
+    let Json.Object(obj) = root else panic("expected json object, got {body}")
+    check("{obj.len()}", "1")
+    let Json.Str(sent_id) = obj.find(String("id")) else panic("missing id key in {body}")
+    let saved_id = load_or_create_id(ping_id_file)
+    check(sent_id, saved_id)
+    srv.respond(req, Response.new(204, String("text/plain"), List<u8>()))
+    hb.stop()
+    srv.shutdown(1000)
+
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,6 +1,6 @@
 ---
 title: Primeros pasos
-description: Descarga una compilación nightly de Calcite o compílalo desde el código fuente, inícialo y conéctate con Minecraft: Java Edition.
+description: Descarga una compilación nightly o compila desde el código fuente, inicia el servidor y entra con Minecraft.
 ---
 
 # Primeros pasos

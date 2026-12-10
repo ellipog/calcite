@@ -65,3 +65,15 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 ## 登录频率限制 {#tries-to-log-in}
 
 原版不对单个地址的登录尝试频率设限。在公开服务器上，可以在 `calcite.properties` 中设置 `login-throttle=4000`，拒绝距离上次尝试不足 4 秒的同一地址登录请求，并提示玩家稍候重试。
+
+## 心跳检测 {#heartbeat}
+
+为了在不收集任何指标的情况下统计活跃的 Calcite 服务端数量，服务端会在启动 3 分钟后及之后每小时向 `https://calcitemc.com/api/heartbeat` 发送一次极小的 HTTPS POST 请求。请求体仅包含保存在 `cache/heartbeat-id` 中的随机实例 UUID：
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+不会发送其他任何信息：不包含操作系统或硬件信息、玩家数量或名称、世界名、MOTD 或端口地址。接收端已关闭 HTTP 访问日志并移除转发 IP 请求头，仅记录 `(id, last_seen)` 用于统计 90 分钟窗口内的活跃服务端数。
+
+心跳在后台线程中运行并设有短超时，离线时静默失败，且不会在 `--replay` 或测试套件中运行。如需关闭，可在 `calcite.properties` 中设置 `heartbeat=false`。

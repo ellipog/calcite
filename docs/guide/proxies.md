@@ -1,6 +1,6 @@
 ---
 title: Behind a proxy
-description: Run Calcite behind a Velocity proxy with modern forwarding, as Paper does.
+description: Running Calcite behind a Velocity proxy with modern forwarding.
 ---
 
 # Behind a proxy

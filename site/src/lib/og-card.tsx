@@ -17,7 +17,7 @@ export const CARD = { width: 1200, height: 630 };
 
 const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 
-export async function card({ kicker, title, line, cam = 'social' }: { kicker: string; title: string; line: string; cam?: keyof typeof CAMS }) {
+export async function card({ kicker = '', title, line, cam = 'social' }: { kicker?: string; title: string; line: string; cam?: keyof typeof CAMS }) {
 	const fonts = join(process.cwd(), 'src/app/fonts');
 	const [display, mono] = await Promise.all([readFile(join(fonts, 'BricolageGrotesque-ExtraBold.ttf')), readFile(join(fonts, 'DMMono-Regular.ttf'))]);
 
@@ -28,6 +28,7 @@ export async function card({ kicker, title, line, cam = 'social' }: { kicker: st
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// a long title steps down a size, so it stays on a line and the words under it clear the world
 	const big = title.length > 16 ? 84 : 112;
+	const showKicker = kicker.trim().length > 0 && kicker.trim().toLowerCase() !== title.trim().toLowerCase();
 
 	return new ImageResponse(
 		(
@@ -38,7 +39,9 @@ export async function card({ kicker, title, line, cam = 'social' }: { kicker: st
 					{/* eslint-disable-next-line @next/next/no-img-element */}
 					<img src={mark} width={64} height={64} alt="" />
 					<div style={{ fontFamily: 'Bricolage', fontSize: 64, lineHeight: 0.86, letterSpacing: '-0.05em' }}>calcite</div>
-					<div style={{ fontFamily: 'DM Mono', fontSize: 24, letterSpacing: '0.08em', textTransform: 'uppercase', marginLeft: 'auto' }}>{kicker}</div>
+					{showKicker ? (
+						<div style={{ fontFamily: 'DM Mono', fontSize: 24, letterSpacing: '0.08em', textTransform: 'uppercase', marginLeft: 'auto' }}>{kicker}</div>
+					) : null}
 				</div>
 				<div style={{ display: 'flex', padding: '56px 72px 0', fontFamily: 'Bricolage', fontSize: big, lineHeight: 0.92, letterSpacing: '-0.045em', maxWidth: 1100 }}>{title}</div>
 				<div style={{ display: 'flex', padding: '28px 76px 0', fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4, maxWidth: 1080 }}>{snippet(line, 160)}</div>

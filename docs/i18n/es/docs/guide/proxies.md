@@ -1,6 +1,6 @@
 ---
 title: Detrás de un proxy
-description: Ejecuta Calcite detrás de un proxy Velocity con reenvío moderno, igual que Paper.
+description: Ejecutar Calcite detrás de un proxy Velocity con reenvío moderno.
 ---
 
 # Detrás de un proxy

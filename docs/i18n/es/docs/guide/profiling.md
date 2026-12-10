@@ -1,6 +1,6 @@
 ---
 title: Perfilado
-description: Perfilado de un servidor Calcite con perf en Linux y compilación de Calcite con frame pointers.
+description: Perfilado de un servidor Calcite con perf en Linux.
 ---
 
 # Perfilado

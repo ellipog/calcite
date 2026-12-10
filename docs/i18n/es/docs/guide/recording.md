@@ -1,6 +1,6 @@
 ---
 title: Grabación y reproducción
-description: Graba todo lo que recibe un servidor y reprodúcelo después para volver a ver un error o confirmar que una corrección lo eliminó.
+description: Grabar entradas del servidor y reproducirlas de forma determinista.
 ---
 
 # Grabación y reproducción

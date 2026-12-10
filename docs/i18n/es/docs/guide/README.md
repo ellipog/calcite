@@ -1,6 +1,6 @@
 ---
 title: Ejecutar Calcite
-description: Cómo ejecutar un servidor Calcite, desde compilarlo hasta dejar entrar jugadores, pregenerar chunks, usar proxies, la consola, grabaciones y perfilado.
+description: Instalación, configuración, pregeneración, proxies, consola y perfilado.
 ---
 
 # Ejecutar Calcite

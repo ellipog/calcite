@@ -1,6 +1,6 @@
 ---
 title: Restarts, crashes and hosting
-description: Hot restarts with every player still connected, players back in play a second after a crash, the rescue journal, and hosting Calcite.
+description: Hot restarts, crash recovery, the rescue journal, and hosting.
 ---
 
 # Hosting Calcite

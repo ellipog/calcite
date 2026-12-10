@@ -1,6 +1,6 @@
 ---
 title: The console
-description: Calcite's console, its two styles, the dashboard, the commands it takes and its log files.
+description: Console styles, dashboard, commands, and log files.
 ---
 
 # The console

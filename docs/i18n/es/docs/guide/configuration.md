@@ -1,6 +1,6 @@
 ---
 title: Configuración
-description: server.properties tal como lo lee vanilla, calcite.properties para los ajustes propios de Calcite, el icono del servidor y las listas de quién puede entrar.
+description: server.properties, calcite.properties, icono del servidor y listas de acceso.
 ---
 
 # Configuración
@@ -65,3 +65,15 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 ## Intentos de inicio de sesión {#tries-to-log-in}
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
+
+## Heartbeat {#heartbeat}
+
+Para contar servidores Calcite activos sin recopilar métricas, el servidor envía una pequeña petición HTTPS POST a `https://calcitemc.com/api/heartbeat` 3 minutos después de iniciarse y una vez por hora después. El cuerpo contiene únicamente un UUID aleatorio por instalación guardado en `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
+
+Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.

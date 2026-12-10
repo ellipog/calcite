@@ -1,6 +1,6 @@
 ---
 title: Worlds and vanilla
-description: How Calcite matches vanilla, how that's checked, where it deliberately differs, and moving worlds between them.
+description: Vanilla parity checks, intentional differences, and moving worlds.
 ---
 
 # Worlds and vanilla

@@ -1,6 +1,6 @@
 ---
 title: Mundos y vanilla
-description: Cómo coincide Calcite con vanilla, cómo se verifica, dónde difiere a propósito y cómo mover mundos entre ambos.
+description: Paridad con vanilla, diferencias intencionadas y migración de mundos.
 ---
 
 # Mundos y vanilla
