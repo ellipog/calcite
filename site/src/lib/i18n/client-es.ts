@@ -81,7 +81,7 @@ export const CLIENT_ES: ClientDict = {
 		chunksPerSec: '{v} chunks/s',
 		atCommit: 'en {commit}',
 		asFast: '{x}× más rápido',
-		threadsChartLabel: 'Gráfico de líneas: chunks por segundo de generación vanilla según hilos, ahora y en {commit}',
+		threadsChartLabel: 'Gráfico de líneas: chunks por segundo de generación vanilla según hilos, Calcite junto a C2ME',
 		atMost: '{v} MiB máx.',
 		ofCpu: '{v} s de CPU',
 		secondsOfCpu: '{v} segundos de CPU',

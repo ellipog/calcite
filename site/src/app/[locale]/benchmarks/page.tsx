@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { CpuBars, FlightChart, LightBars, MemoryBars, ThreadsChart } from '@/components/site/bench-charts';
+import { CpuBars, FlightChart, LightBars, ThreadsChart } from '@/components/site/bench-charts';
 import { PageNav } from '@/components/site/page-nav';
 import { PageHead, SectionHead, SPLIT_XL, Stats } from '@/components/site/parts';
 import { WorldgenRace } from '@/components/site/worldgen-race';
@@ -91,6 +91,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 	const M = DATA.machine, P = DATA.packs, W = DATA.worldgen, C = DATA.flight, B = DATA.bots;
 	const f25 = C.runs['25'], f100 = C.runs['100'];
 	const ratio = (th: number) => P.calcite.find((r) => r.threads === th)!.cps / P.c2me.find((r) => r.threads === th)!.cps;
+	const wgRatio = (th: number) => W.runs.find((r) => r.threads === th)!.cps / W.c2me.find((r) => r.threads === th)!.cps;
 	const others = phases().phases.find((p) => p.n === 8)?.state !== 'done';
 
 	return (
@@ -245,13 +246,13 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 									{ label: bm.packs.cols[4], num: true },
 									{ label: bm.packs.cols[5], num: true },
 								]}
-								rows={P.calcite.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, f1(P.c2me[i].cps), f1(P.paper[i].cps), f1(P.vanilla[i].cps), n0(r.mem)])}
+								rows={P.calcite.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, f1(P.c2me[i].cps), f1(P.paper[i].cps), f1(P.vanilla[i].cps), r.cpu])}
 							/>
 						</div>
 						<div className="mt-8 grid grid-cols-1 gap-8 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-x-10">
 							<Points
 								items={bm.packs.pointsLeft.map((pt) =>
-									tpl(pt, { packs: P.packs.join(' & '), seed: P.seed, warmup: P.warmup, radius: n0(P.radius), chunks: n0(P.chunks) }),
+									tpl(pt, { packs: P.packs.join(' & '), seed: P.seed, warmup: P.warmup, radius: n0(P.radius), chunks: n0(P.chunks), passes: P.passes }),
 								)}
 							/>
 							<Points
@@ -267,46 +268,49 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 								)}
 							/>
 						</div>
-						<Src file="terralith-windows.json" commit={P.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
+						<Src file="terralith-linux.json" commit={P.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
 					</Section>
 
 					{/* ---- vanilla's own worldgen ---- */}
 					<Section>
-						<SectionHead split id="worldgen" title={bm.worldgen.title} lead={<p>{tpl(bm.worldgen.lead, { beforeCommit: W.before.commit })}</p>} />
+						<SectionHead split id="worldgen" title={bm.worldgen.title} lead={<p>{tpl(bm.worldgen.lead, { r1: f2(wgRatio(1)), r32: f2(wgRatio(32)) })}</p>} />
 						<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:gap-x-10">
 							<Fig title={bm.worldgen.figCpsTitle} note={bm.worldgen.figCpsNote}>
 								<div className="mb-3 flex flex-wrap gap-[18px] font-mono text-xs leading-none">
 									<span>
 										<i className="mr-[7px] inline-block h-0.5 w-4 bg-ink align-[3px]" />
-										{tpl(bm.worldgen.legendNow, { commit: W.commit })}
+										{tpl(bm.worldgen.legendCalcite, { commit: W.commit })}
 									</span>
 									<span>
 										<i className="mr-[7px] inline-block h-0.5 w-4 bg-(image:--u50) bg-size-[8px_2px] align-[3px]" />
-										{tpl(bm.worldgen.legendBefore, { commit: W.before.commit })}
+										{bm.worldgen.legendC2me}
 									</span>
 								</div>
 								<ThreadsChart />
 							</Fig>
-							<Fig title={bm.worldgen.figMemTitle} note={bm.worldgen.figMemNote}>
-								<MemoryBars which="worldgen" />
+							<Fig title={bm.packs.figCpuTitle} note={bm.packs.figCpuNote}>
+								<p className="mb-2 font-mono text-xs">{bm.packs.oneThread}</p>
+								<CpuBars t={1} which="worldgen" />
+								<p className="mt-5 mb-2 font-mono text-xs">{bm.packs.eightThreads}</p>
+								<CpuBars t={8} which="worldgen" />
 							</Fig>
 						</div>
 						<div className="mt-10 overflow-x-auto">
 							<Table
-								className="max-sm:text-[12px]"
+								className={NUMS}
 								columns={[
 									{ label: bm.worldgen.cols[0] },
 									{ label: bm.worldgen.cols[1], num: true },
 									{ label: bm.worldgen.cols[2], num: true },
-									{ label: tpl(bm.worldgen.cols[3], { beforeCommit: W.before.commit }), num: true },
+									{ label: bm.worldgen.cols[3], num: true },
 									{ label: bm.worldgen.cols[4], num: true },
 									{ label: bm.worldgen.cols[5], num: true },
 								]}
-								rows={W.runs.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, r.steady ? f1(r.steady) : '–', f1(W.before.cps[i]), r.cpu, n0(r.mem)])}
+								rows={W.runs.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, f1(W.c2me[i].cps), f1(W.paper[i].cps), f1(W.vanilla[i].cps), r.cpu])}
 							/>
 						</div>
-						<p className="mt-4 max-w-[80ch] font-mono text-xs leading-normal">{bm.worldgen.steadyNote}</p>
-						<Src file="worldgen-windows.json" commit={W.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
+						<p className="mt-4 max-w-[80ch] font-mono text-xs leading-normal">{tpl(bm.worldgen.note, { passes: W.passes })}</p>
+						<Src file="worldgen-linux.json" commit={W.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
 					</Section>
 
 					{/* ---- light ---- */}
@@ -336,8 +340,8 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 						</div>
 						<p className="mt-5 font-mono text-xs leading-normal">
 							{bm.light.runBy}
-							<a href={`${SITE.blob}rig/runner/light_timing.py`} className="link">
-								rig/runner/light_timing.py
+							<a href={`${SITE.blob}rig/runner/light_timing.calx`} className="link">
+								rig/runner/light_timing.calx
 							</a>
 							{tpl(bm.light.atCommitPrefix, { commit: DATA.light.commit })}
 							<a href={`${SITE.blob}bench/README.md#light`} className="link">
@@ -359,8 +363,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 									bm.run.comments[1],
 									'calx bench/client.calx --record',
 									bm.run.comments[2],
-									'calx bench/terralith.calx --record',
-									'calx bench/others.calx --record',
+									'calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record',
 									bm.run.comments[3],
 									'calx bench/terralith.calx --no-packs --record',
 									bm.run.comments[4],
@@ -371,11 +374,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 								<a href={`${SITE.blob}bench/README.md`} className="link">
 									bench/README.md
 								</a>
-								{bm.run.proseAfter1}
-								<code className="font-mono text-[0.9em]">python3</code>
-								{bm.run.proseAfter2}
-								<code className="font-mono text-[0.9em]">py</code>
-								{bm.run.proseAfter3}
+								{bm.run.proseAfter}
 							</p>
 						</div>
 					</Section>

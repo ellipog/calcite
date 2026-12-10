@@ -347,7 +347,7 @@ export const CLIENT_EN: ClientDict = {
 		chunksPerSec: '{v} chunks a second',
 		atCommit: 'at {commit}',
 		asFast: '{x}× as fast',
-		threadsChartLabel: "Line chart: chunks a second of vanilla's worldgen by threads, now and at {commit}",
+		threadsChartLabel: "Line chart: chunks a second of vanilla's worldgen by threads, Calcite beside C2ME",
 		atMost: '{v} MiB at most',
 		ofCpu: '{v} s of CPU',
 		secondsOfCpu: '{v} seconds of CPU',

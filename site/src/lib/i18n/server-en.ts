@@ -191,12 +191,10 @@ export interface ServerDict {
 			lead: string;
 			figCpsTitle: string;
 			figCpsNote: string;
-			legendNow: string;
-			legendBefore: string;
-			figMemTitle: string;
-			figMemNote: string;
+			legendCalcite: string;
+			legendC2me: string;
 			cols: [string, string, string, string, string, string];
-			steadyNote: string;
+			note: string;
 		};
 		light: {
 			title: string;
@@ -215,9 +213,7 @@ export interface ServerDict {
 			title: string;
 			lead: string;
 			comments: [string, string, string, string, string];
-			proseAfter1: string;
-			proseAfter2: string;
-			proseAfter3: string;
+			proseAfter: string;
 		};
 	};
 	plugins: {
@@ -525,31 +521,29 @@ export const SERVER_EN: ServerDict = {
 			figCpuNote: 'seconds, warm-up included · less is better',
 			oneThread: '1 thread',
 			eightThreads: '8 threads',
-			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', "Calcite's memory, MiB"],
+			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
 			pointsLeft: [
-				"The packs are {packs}, on C2ME's seed, {seed}.",
+				"The packs are {packs}, on C2ME's seed, {seed}, on Minecraft 26.3 (Linux, median of {passes} rotating passes, one server at a time).",
 				'Each launch starts on a new world with a {warmup}-block warm-up around the origin, then measures a {radius}-block radius around 1,000,000, 1,000,000: {chunks} chunks.',
 				'The Java servers run on JDK 25 with C2ME’s flags and a 16 GiB heap touched up front, so their peak memory is that heap and isn’t compared.',
 				'On a long run, vanilla with Chunky fills its heap, so it’s given vanilla’s own save-all flush every 120 seconds, which costs it about 8%. C2ME’s benchmark gives vanilla a patched Chunky that isn’t published.',
 			],
 			pointsRight: [
 				'Calcite at {commit}. Vanilla on Fabric {fabric}, Paper {paper} and C2ME {c2me}, each with Chunky {chunky}, at {othersCommit}.',
-				'Paper used the 16 and 32 worker threads it was given, as its log says, and made no more chunks than with 8. Vanilla made about 100 a second at every count from 8 up.',
+				'Paper peaked around 408 chunks a second at 16 threads and stayed flat at 32. Vanilla leveled off around 90 a second from 8 threads up.',
 				'The rig checks a sample of 264 of the chunks Calcite generates with the packs, and every one has what must be vanilla’s.',
-				'C2ME’s own benchmark uses a 3,072-block radius, which takes vanilla hours on one thread. This one is smaller, so the whole comparison takes about an hour and a half.',
+				'C2ME’s own benchmark uses a 3,072-block radius, which takes vanilla hours on one thread. This one is smaller so all four servers can run across six thread counts over three passes.',
 			],
 		},
 		worldgen: {
 			title: "Vanilla's worldgen",
-			lead: "The same benchmark without the packs, through the whole server, the way a player's chunks are made: each chunk is generated, lit, saved to its region file and compressed, and kept until it's let go. The dotted line is the same runs at {beforeCommit}.",
+			lead: "The same benchmark without the packs, through the whole server, the way a player's chunks are made: each chunk is generated, lit, saved to its region file and compressed, and kept until it's let go. Calcite made {r1} times C2ME's rate on one thread and {r32} times on 32.",
 			figCpsTitle: 'Chunks a second, by threads',
 			figCpsNote: 'higher is better',
-			legendNow: 'now, at {commit}',
-			legendBefore: 'at {commit}',
-			figMemTitle: 'Peak memory',
-			figMemNote: 'MiB · less is better',
-			cols: ['threads', 'chunks a second', 'steady', 'at {beforeCommit}', 'CPU time, s', 'memory, MiB'],
-			steadyNote: 'The steady rate counts from 10% done to 90%. At 16 and 32 threads the run is over before there are two progress lines between those, so it has none.',
+			legendCalcite: 'Calcite, at {commit}',
+			legendC2me: 'C2ME',
+			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
+			note: 'Median of {passes} rotating passes on Linux (Minecraft 26.3, one server process at a time). Java server runs are recorded in bench/results/others-worldgen-linux.json.',
 		},
 		light: {
 			title: 'Light',
@@ -566,17 +560,15 @@ export const SERVER_EN: ServerDict = {
 		},
 		run: {
 			title: 'Running them',
-			lead: 'From the repo, with Python 3.10 or later and nothing else. Each one builds the release server with Calx first. The client benchmark needs a desktop with Minecraft: Java Edition installed.',
+			lead: 'From the repo, with Calx. Each one builds the release server first. The client benchmark needs a desktop with Minecraft: Java Edition installed.',
 			comments: [
 				'# 100 players',
 				'# a real client, joining and flying',
-				'# worldgen with the packs: Calcite, then vanilla, Paper and C2ME',
-				"# vanilla's own worldgen",
+				'# full rotating worldgen suite: Calcite, C2ME, Paper and vanilla, with and without packs',
+				"# Calcite alone on vanilla's own worldgen",
 				"# light, beside vanilla's engine",
 			],
-			proseAfter1: ' has how each one is set up, and the history of every number. On Linux, use ',
-			proseAfter2: ' in place of ',
-			proseAfter3: ". The site reads the results files when it's built, so a newly recorded run shows up here with the next deploy.",
+			proseAfter: " has how each one is set up, and the history of every number. The site reads the results files when it's built, so a newly recorded run shows up here with the next deploy.",
 		},
 	},
 	plugins: {
