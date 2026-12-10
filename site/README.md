@@ -26,6 +26,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `bun run data` | Regenerates `src/lib/data.ts` only |
 | `bun run tiles` | Redraws the Bayer tiles in `src/styles/tiles.css` and the icons in `src/app/` |
 | `bun run banner` | Redraws the repo README's banner, `assets/logo/calcite-banner.png` |
+| `bun run chart` | Renders Calcite-styled PNG charts (12 panel types, multi-panel/custom grids, CSV & CLI modes) for PRs and benchmarks |
 
 ## Where each page comes from
 
