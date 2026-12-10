@@ -100,6 +100,10 @@ enum Ask {
     Prune(u64)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
+    // What's handed over from here to `Release` is one group, `Saving.hold`: the saver waits for
+    // all of it before it writes (CAL-909). Neither is counted among the saves handed over.
+    Hold
+    Release
 }
 
 // The saver: it writes what it's handed, in order, then sends back what each save logged and
@@ -145,9 +149,12 @@ impl Task for Saver {
             }
             let head = first else return
             var group = Deque<Ask>()
-            group.push_last(head)
-            while let more = me.asks.next() {
-                group.push_last(more)
+            var held = false
+            var done = grouped(mut group, head, mut held)
+            while not done {
+                let more = if held { me.asks.wait() } else { me.asks.next() }
+                let next = more else break
+                done = grouped(mut group, next, mut held)
             }
             me.run_group(group)
         }
@@ -239,6 +246,7 @@ impl Saver {
                     }
                     self.reply(lines)
                 },
+                Ask.Hold | Ask.Release => {},
                 Ask.Clean => {
                     self.flush(tick, entries, held)
                     entries = []
@@ -276,6 +284,11 @@ impl Saver {
     }
 
     // The batch written to the journal, synced, then each save held for it written to its file.
+    // The files are written side by side, each on a lane of its own, as each is written
+    // crash-safely, by itself, and what's saved twice to one file stays in the order it was
+    // handed over; what each logged goes back in that order (CAL-909). Once the files are written
+    // and every writer thread has joined, the levels' chunk IO threads are told how far the
+    // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
     fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
@@ -290,16 +303,30 @@ impl Saver {
             unsafe { cx_alloc_idle() }
         }
         var waiting = held
-        while let (ask, journaled) = waiting.pop_first() {
-            var lines = List<Entry>()
+        var journaled = List<bool>()
+        var saves = Deque<(usize, Save)>()
+        while let (ask, j) = waiting.pop_first() {
             match ask {
-                Ask.Live(save, _) => {
-                    self.write(save, mut lines)
-                    if journaled and not lines.is_empty() {
-                        self.failed = true
-                    }
-                },
+                Ask.Live(save, _) => saves.push_last((journaled.len(), save)),
                 _ => {},
+            }
+            journaled.push(j)
+        }
+        var logged = List<List<Entry>?>()
+        for _ in 0..journaled.len() {
+            logged.push(none)
+        }
+        write_all(self.players, self.world, saves, mut logged)
+        if entry_count > 0 {
+            self.tell_gates(tick)
+        }
+        for i in 0..journaled.len() {
+            var lines = List<Entry>()
+            if let written = logged[i].take() {
+                lines = written
+                if journaled[i] and not lines.is_empty() {
+                    self.failed = true
+                }
             }
             for e in journal_lines {
                 lines.push(e.copy())
@@ -316,26 +343,6 @@ impl Saver {
     fn reply(mut self, lines: own List<Entry>) {
         self.done.send(lines)
         self.waker.wake()
-    }
-
-    // Writes `save` to its file.
-    fn write(self, save: own Save, lines: mut List<Entry>) {
-        match save {
-            Save.Player(id, name, data) => self.players.save(id, name, data, mut lines),
-            Save.Level(data) => save_level_in(self.world, data, mut lines),
-            Save.Data(id, data) => match SavedFiles.at(join(self.world, "data")).save(id, data, mut lines) {
-                ok => {},
-                err(e) => lines.push(Entry.error(e)),
-            },
-            Save.DimensionData(dim, id, data) => match SavedFiles.at(dimension_data(self.world, dim)).save(id, data, mut lines) {
-                ok => {},
-                err(e) => lines.push(Entry.error(e)),
-            },
-            Save.Progress(files, path, members) => files.save(path, members, mut lines),
-            Save.Properties(p) => store_properties(p, mut lines),
-            Save.Chunk(_, _, _) => {},
-            Save.Entities(_, _, _) => {},
-        }
     }
 
     // The journal's record of `save`: its file's path in the world's folder, and the bytes the
@@ -379,6 +386,165 @@ impl Saver {
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
             },
+        }
+    }
+}
+
+// Puts `ask` at the end of `group`, or, for a hold or its release, notes whether the group waits
+// for more. Returns `true` when the current group should flush immediately (`Release`, `Barrier`,
+// or `Clean`), so a crash-keeper barrier or clean stop can never deadlock waiting for a missing
+// `Release`, and a second `Hold` cannot swallow an already-released group.
+fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
+    match ask {
+        Ask.Hold => {
+            held = true
+            return false
+        },
+        Ask.Release => {
+            held = false
+            return true
+        },
+        Ask.Barrier(to) => {
+            group.push_last(Ask.Barrier(to))
+            held = false
+            return true
+        },
+        Ask.Clean => {
+            group.push_last(Ask.Clean)
+            held = false
+            return true
+        },
+        Ask.Open(setup) => {
+            group.push_last(Ask.Open(setup))
+            held = false
+            return false
+        },
+        other => {
+            group.push_last(other)
+            return false
+        },
+    }
+}
+
+// How many threads at most write a group's files side by side.
+const WRITERS: usize = 8
+
+// Writes `save` to its file, with the players' data in `players` and the world's folder at
+// `world`.
+fn write_save(players: PlayerFiles, world: String, save: own Save, lines: mut List<Entry>) {
+    match save {
+        Save.Player(id, name, data) => players.save(id, name, data, mut lines),
+        Save.Level(data) => save_level_in(world, data, mut lines),
+        Save.Data(id, data) => match SavedFiles.at(join(world, "data")).save(id, data, mut lines) {
+            ok => {},
+            err(e) => lines.push(Entry.error(e)),
+        },
+        Save.DimensionData(dim, id, data) => match SavedFiles.at(dimension_data(world, dim)).save(id, data, mut lines) {
+            ok => {},
+            err(e) => lines.push(Entry.error(e)),
+        },
+        Save.Progress(files, path, members) => files.save(path, members, mut lines),
+        Save.Properties(p) => store_properties(p, mut lines),
+        Save.Chunk(_, _, _) => {},
+        Save.Entities(_, _, _) => {},
+    }
+}
+
+// The file `save` writes, as a key: saves with the same key go to the same file.
+fn file_key(save: Save) -> String {
+    return match save {
+        Save.Player(id, _, _) => "player {id.to_string()}",
+        Save.Level(_) => String("level"),
+        Save.Data(id, _) => "data {id.to_string()}",
+        Save.DimensionData(dim, id, _) => "dimension {dim.to_string()} {id.to_string()}",
+        Save.Progress(_, path, _) => "progress {path}",
+        Save.Properties(_) => String("properties"),
+        Save.Chunk(_, _, _) => String("none"),
+        Save.Entities(_, _, _) => String("none"),
+    }
+}
+
+// Writes `saves`, each by its place among what was handed over, putting what each logged in
+// `logged` at that place. Saves to one file are written in the order given, on one lane; the
+// lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the
+// disk by itself.
+fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>) {
+    var left = saves
+    var keys = List<String>()
+    var lanes = List<Deque<(usize, Save)>>()
+    while let (at, save) = left.pop_first() {
+        let key = file_key(save)
+        var lane: usize? = none
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                lane = some(i)
+                break
+            }
+        }
+        match lane {
+            some(i) => lanes[i].push_last((at, save)),
+            none => {
+                keys.push(key)
+                var fresh = Deque<(usize, Save)>()
+                fresh.push_last((at, save))
+                lanes.push(fresh)
+            },
+        }
+    }
+    if lanes.len() <= 1 {
+        for i in 0..lanes.len() {
+            while let (at, save) = lanes[i].pop_first() {
+                var lines = List<Entry>()
+                write_save(players, world, save, mut lines)
+                logged[at] = some(lines)
+            }
+        }
+        return
+    }
+    let threads = if lanes.len() < WRITERS { lanes.len() } else { WRITERS }
+    var shares = List<Deque<(usize, Save)>>()
+    for _ in 0..threads {
+        shares.push(Deque<(usize, Save)>())
+    }
+    for i in 0..lanes.len() {
+        while let s = lanes[i].pop_first() {
+            shares[i % threads].push_last(s)
+        }
+    }
+    var back = Receiver<(usize, List<Entry>)>()
+    var handles = List<Thread>()
+    var count: usize = 0
+    while let share = shares.pop() {
+        count += share.len()
+        handles.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), saves: share, back: back.sender() }) })
+    }
+    var got: usize = 0
+    while got < count {
+        let (at, lines) = back.wait() else break
+        logged[at] = some(lines)
+        got += 1
+    }
+    while let h = handles.pop() {
+        h.join()
+    }
+}
+
+// A thread writing its share of a group's saves, in the order given, sending back what each
+// logged with its place.
+struct Writer {
+    players: PlayerFiles
+    world: String
+    saves: Deque<(usize, Save)>
+    back: Sender<(usize, List<Entry>)>
+}
+
+impl Task for Writer {
+    fn run(own self) {
+        var me = self
+        while let (at, save) = me.saves.pop_first() {
+            var lines = List<Entry>()
+            write_save(me.players, me.world, save, mut lines)
+            me.back.send((at, lines))
         }
     }
 }
@@ -432,6 +598,8 @@ pub struct Saving {
     pub tick: u64 = 0
     /// Whether the rescue journal's open.
     pub journaling: bool = false
+    // Whether the saver's told to hold what's handed over, `hold`, till `release`.
+    holding: bool = false
 }
 
 impl Saving {
@@ -450,6 +618,24 @@ impl Saving {
     /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).
     pub fn flusher(self) -> SaverFlush {
         return SaverFlush { to: self.to.copy() }
+    }
+
+    /// Has the saver wait for what's handed over from now on till `release`, so it takes it in one
+    /// go: one batch for the journal, then the files side by side, rather than what came first by
+    /// itself while the rest is made, as a hot restart's freeze saves (CAL-909).
+    pub fn hold(mut self) {
+        if not self.holding {
+            self.holding = true
+            self.to.send(Ask.Hold)
+        }
+    }
+
+    /// Hands over what was held since `hold`, as one.
+    pub fn release(mut self) {
+        if self.holding {
+            self.holding = false
+            self.to.send(Ask.Release)
+        }
     }
 
     /// Hands `save` to the saver.
@@ -545,6 +731,7 @@ impl Saving {
 
     /// Waits until every save handed over is written, keeping what they logged for `take_done`.
     pub fn wait(mut self) {
+        self.release()
         while self.held.len() < self.pending {
             let lines = self.done.wait() else return
             self.held.push_last(lines)

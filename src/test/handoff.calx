@@ -12,15 +12,22 @@ import java.uuid.{Uuid}
 import protocol.chat.{ChatSession, MessageSignature}
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
 import server.handoff.{FORMAT, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
-import server.restart.{Restarter}
+import server.restart.{Restarter, holds_all, snapshot_files, unchanged}
+import server.saving.{Save, Saving}
+import std.bytes.{hex}
 import std.c.{CLibrary}
 import std.crypto.{RsaKey, random_bytes}
 import std.env.{os}
+import std.fs.{is_file, make_dir_all, metadata, read, remove_dir_all, remove_file, set_mode, write}
 import std.net.{Event, Net}
 import std.signal.{Signal}
+import storage.players.{PlayerFiles}
+import storage.world.{replace_file}
 import world.cooldowns.{ItemCooldowns}
 import world.digging.{Digging}
 import world.pos.{ChunkPos}
@@ -332,6 +339,95 @@ fn shared_holder_close() {
     hnet.free()
 }
 
+// What a pre-warmed restart checks once the old server froze, before it hands the new process
+// the server (CAL-909): whether anyone joined since the new process was handed the world's
+// players, and whether a file it read as it warmed changed since; and that a file that holds what
+// a save would write already is left as it is, without the syncs the freeze would wait on.
+fn prewarm() {
+    let had: List<(i64, i32)> = [(7i64, 1i32), (9i64, 2i32)]
+    check("{holds_all(had, [(7i64, 1i32)])} {holds_all(had, [])} {holds_all(had, [(9i64, 2i32), (7i64, 1i32)])}", "true true true", "players who stayed or left")
+    check("{holds_all(had, [(7i64, 1i32), (11i64, 3i32)])} {holds_all(had, [(9i64, 4i32)])}", "false false", "a player who joined, even on a socket that came again")
+    let root = String("build/test/handoff_prewarm")
+    match remove_dir_all(root) {
+        ok => {},
+        err(_) => {},
+    }
+    make_dir_all(root)!
+    let props = "{root}/server.properties"
+    let ops = "{root}/ops.json"
+    write(props, "motd=A\n".to_bytes())!
+    let files = snapshot_files([props.copy(), ops.copy()])
+    check("{unchanged(files)}", "true", "files as they were")
+    write(props, "motd=A\n".to_bytes())!
+    check("{unchanged(files)}", "true", "a file written again as it was")
+    write(ops, "[]".to_bytes())!
+    check("{unchanged(files)}", "false", "a file made since")
+    remove_file(ops)!
+    write(props, "motd=B\n".to_bytes())!
+    check("{unchanged(files)}", "false", "a file changed since")
+    write(props, "motd=A\n".to_bytes())!
+    remove_file(props)!
+    check("{unchanged(files)}", "false", "a file removed since")
+
+    let saved = "{root}/data.dat"
+    replace_file(saved, [1u8, 2, 3])!
+    check(hex(read(saved)!), "010203", "a file made")
+    if os() != "windows" {
+        // A file replaced is a new one, with the mode a new file gets; one left as it was keeps its own.
+        set_mode(saved, 0o640)!
+        replace_file(saved, [1u8, 2, 3])!
+        let kept = metadata(saved)!
+        check("{kept.mode & 0o777}", "{0o640u32}", "a file that holds the bytes already, left")
+    }
+    replace_file(saved, [4u8, 5])!
+    check(hex(read(saved)!), "0405", "a file that doesn't, replaced")
+    remove_dir_all(root)!
+    println("ok prewarm")
+}
+
+// Grouped saver writes across multiple lanes (`Saving.hold`/`release`, `write_all` joining every
+// `Writer` thread) and crash-keeper `Ask.Barrier` not deadlocking if a crash arrives while held.
+fn saving_hold_barrier() {
+    let root = String("build/test/handoff_saving")
+    match remove_dir_all(root) {
+        ok => {},
+        err(_) => {},
+    }
+    make_dir_all("{root}/players/data")!
+    make_dir_all("{root}/data/minecraft")!
+    let net = Net.new()!
+    let waker = net.waker()!
+    var saving = Saving.start(PlayerFiles { folder: "{root}/players/data" }, root.copy(), waker)
+    let flusher = saving.flusher()
+
+    // Multi-lane grouped write: 4 distinct files written in parallel + same-file order kept.
+    saving.hold()
+    saving.save(Save.Data(Identifier { namespace: String("minecraft"), path: String("a") }, Tag.Compound(JavaHashMap<String, Tag>())))
+    saving.save(Save.Data(Identifier { namespace: String("minecraft"), path: String("b") }, Tag.Compound(JavaHashMap<String, Tag>())))
+    saving.save(Save.Data(Identifier { namespace: String("minecraft"), path: String("c") }, Tag.Compound(JavaHashMap<String, Tag>())))
+    saving.save(Save.Data(Identifier { namespace: String("minecraft"), path: String("a") }, Tag.Compound(JavaHashMap<String, Tag>())))
+    saving.release()
+    saving.wait()
+    let done1 = saving.take_done()
+    check("{done1.len()}", "4", "grouped parallel saves return one entry list per save")
+    check("{is_file("{root}/data/minecraft/a.dat")} {is_file("{root}/data/minecraft/b.dat")} {is_file("{root}/data/minecraft/c.dat")}", "true true true", "grouped parallel saves wrote every file")
+
+    // Crash-keeper barrier arriving while held without a matching Release must flush and reply,
+    // never deadlock waiting for Release.
+    saving.hold()
+    saving.save(Save.Data(Identifier { namespace: String("minecraft"), path: String("d") }, Tag.Compound(JavaHashMap<String, Tag>())))
+    var f = flusher
+    var reply = f.ask()
+    let ok_barrier = unsafe { reply.wait_for(5000000000u64) } ?? false
+    check("{ok_barrier}", "true", "crash-keeper barrier flushes instead of deadlocking while held")
+    saving.release()
+    saving.wait()
+    _ = saving.take_done()
+    check("{is_file("{root}/data/minecraft/d.dat")}", "true", "save held before barrier reached disk")
+    remove_dir_all(root)!
+    println("ok saving_hold_barrier")
+}
+
 pub fn main() {
     blob()
     streams()
@@ -340,5 +436,7 @@ pub fn main() {
     contract()
     holder()
     shared_holder_close()
+    prewarm()
+    saving_hold_barrier()
     println("ok")
 }

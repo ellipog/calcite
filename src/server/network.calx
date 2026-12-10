@@ -104,6 +104,7 @@ import std.bytes.{hex as bytes_hex}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.thread
+import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.time.{Instant, Timestamp}
 import std.panic.{pop_context, push_context_values}
@@ -3066,6 +3067,49 @@ struct Check {
     join: JoinCheck
 }
 
+/// The item codecs, farm animals' facts and loot tables a pre-warmed process makes from the
+/// world's registries before its handoff, which the players it's handed would otherwise wait on
+/// after the old server's frozen, as their items and the mobs around them are first read
+/// (CAL-909).
+pub struct ReadyFacts {
+    items: ItemCodecs?
+    mobs: MobFacts?
+    problem: String?
+    loot: Loot?
+}
+
+/// Makes the facts `take_facts` takes, as `items_ready`, `mob_facts_ready` and `loot_of` would
+/// make them.
+pub fn ready_facts(registries: Shared<Registries>?, lang: Language) -> ReadyFacts {
+    let shared = registries else return ReadyFacts { items: none, mobs: none, problem: none, loot: none }
+    let items = codecs_of(shared.copy(), lang)
+    let (mobs, problem) = mobs_of(registries)
+    let loot = Loot.new(shared.copy())
+    return ReadyFacts { items: some(items), mobs: some(mobs), problem: problem, loot: some(loot) }
+}
+
+// The item codecs of the registries, with the language's names and each item's default components
+// read once, which ticks look up (CAL-570).
+fn codecs_of(shared: own Shared<Registries>, lang: Language) -> ItemCodecs {
+    var items = ItemCodecs.new(shared)
+    items.set_language(lang.copy())
+    items.bind_defaults()
+    return items
+}
+
+// The farm animals' facts of the registries, or vanilla's where there are none or they don't read,
+// with why. Their structure conditions' tags as the registry binds them, which a cat's in a swamp
+// hut reads as it's finalized (CAL-1067).
+fn mobs_of(registries: Shared<Registries>?) -> (MobFacts, String?) {
+    if let shared = registries {
+        match mob_facts_of(shared.value) {
+            ok(f) => return (with_registry_structure_tags(f, shared.copy()), none),
+            err(e) => return (MobFacts.vanilla(0, List<i32>(), List<i32>()), some(e)),
+        }
+    }
+    return (MobFacts.vanilla(0, List<i32>(), List<i32>()), none)
+}
+
 /// Every connection the server accepted, on a `Net` that may hold other connections too, such
 /// as a test's client, through a link that may record what comes in or replay it.
 pub struct Network {
@@ -3455,6 +3499,9 @@ pub struct Network {
     // its registries, and which level has the random sequences, lent to it as it runs, or none
     // where the world has them (CAL-153).
     loot: Shared<Loot>? = none
+    // The world's loot a pre-warmed process read before its handoff, which `loot_of` takes as
+    // it'd make it (CAL-909).
+    ready_loot: Loot? = none
     sequences_at: usize? = none
     // What the world's loot reads of the world anywhere in it, worked out the first time a level's
     // lent what its own rolls read, `loot_reads` (CAL-678).
@@ -3832,6 +3879,30 @@ struct Carried {
     // themselves, which goes to them again, holds it: one without would leave their client
     // nothing to check their own messages with.
     session: ChatSession? = none
+    // In the new process, the advancements of a player it carries on, read as their chunks load,
+    // which their join takes, and what reading them logged.
+    advancements: (PlayerAdvancements, List<Entry>)? = none
+}
+
+// A player's advancements made from their file on a thread of its own, as a hot restart stages
+// them (CAL-909): `PlayerAdvancements.loaded`, which reads nothing of the server's.
+struct ProgressLoad {
+    id: Uuid
+    advancements: Shared<Advancements>
+    json: Json?
+    path: String
+    lines: List<Entry>
+    out: Sender<(Uuid, PlayerAdvancements, List<Entry>)>
+}
+
+impl ThreadTask for ProgressLoad {
+    fn run(own self) {
+        let ProgressLoad { id: id, advancements: a, json: json, path: path, lines: logged, out: back } = self
+        var lines = logged
+        var to = back
+        let made = PlayerAdvancements.loaded(a.value, json, path, mut lines)
+        to.send((id, made, lines))
+    }
 }
 
 /// A hot restart in the server (CAL-909): the restart asked for, and, in the new process, the
@@ -3839,6 +3910,10 @@ struct Carried {
 struct HotRestart {
     asked: RestartAsk? = none
     staged: List<Connection> = List<Connection>()
+    // The staged players' advancements being made, `load_progress`, and how many are to come.
+    progress: Receiver<(Uuid, PlayerAdvancements, List<Entry>)>? = none
+    progress_due: usize = 0
+    progress_threads: List<Thread> = List<Thread>()
     // Whether it's adopting them, when nothing of their joins is told the others.
     adopting: bool = false
     // The port the server listens on, which a restart by transfer stops listening on before it
@@ -4139,6 +4214,12 @@ impl Network {
         for d in self.all_levels() {
             self.broadcast_changes(d)
         }
+        // Handed to the saver as one, so it writes them in one go (CAL-909).
+        if let held = self.saving.take() {
+            var saving = held
+            saving.hold()
+            self.saving = some(saving)
+        }
         self.logs.push(Entry.info(String("Saving players")).calcite(Look.Quiet))
         self.save_players()
         if self.pregen_touched {
@@ -4156,6 +4237,11 @@ impl Network {
         }
         self.save_level()
         self.journal_base()
+        if let held = self.saving.take() {
+            var saving = held
+            saving.release()
+            self.saving = some(saving)
+        }
         self.rpc_notify("server/saved", none)
         self.flush()
     }
@@ -4192,15 +4278,26 @@ impl Network {
                 }
             }
         }
+        // Every level's IO threads asked at once, then waited on, as each writes by itself.
+        var asked = List<Receiver<bool>>()
         for d in self.all_levels() {
-            self.levels[d].flush_saves()
+            var mine = self.levels[d].flush_saves_asked()
+            while let r = mine.pop() {
+                asked.push(r)
+            }
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
                 var jobs = held
-                jobs.flush()
+                if let r = jobs.flush_probe() {
+                    asked.push(r)
+                }
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
+        }
+        while let r = asked.pop() {
+            var reply = r
+            _ = reply.wait()
         }
         return true
     }
@@ -4326,6 +4423,25 @@ impl Network {
         return out.to_bytes()
     }
 
+    /// Each player in the world's socket, as `handed` hands it, with their entity ID, in the order
+    /// they joined: what a hot restart's new process started before the freeze is handed, and
+    /// whom it can take over once it's warm (CAL-909).
+    pub fn in_world_sockets(self, sockets: Net) -> List<(i64, i32)> {
+        var fds = List<(i64, i32)>()
+        for slot in self.by_joining() {
+            if let con = self.connections[slot] {
+                if in_world(con) and not con.closing and not con.gone {
+                    if let fd = sockets.socket(con.conn) {
+                        if fd >= 0 {
+                            fds.push((fd, con.player.entity_id))
+                        }
+                    }
+                }
+            }
+        }
+        return fds
+    }
+
     /// The handoff, once `restart_settled` (CAL-909): each player in the world, in the order they
     /// joined, as their client has them, what they sent that's arrived taken from `sockets` into
     /// their decoder first, unread; and the counts the new process goes on from. `now` is the
@@ -4391,6 +4507,71 @@ impl Network {
         }
     }
 
+    // A player's advancements, as `getPlayerAdvancements` makes them with the player: their file
+    // read, then each criterion listened for (CAL-164); with what reading them logged.
+    fn advancements_of(mut self, id: Uuid) -> (PlayerAdvancements, List<Entry>)? {
+        let a = self.world.advancements.copy() else return none
+        let (path, json, logged) = self.progress_file(id)
+        var lines = logged
+        let made = PlayerAdvancements.loaded(a.value, json, path, mut lines)
+        return some((made, lines))
+    }
+
+    // A player's advancements file as `getPlayerAdvancements` reads it, where it was read from,
+    // and what reading it logged.
+    fn progress_file(mut self, id: Uuid) -> (String, Json?, List<Entry>) {
+        var lines = List<Entry>()
+        var path = String()
+        var file_json: Json? = none
+        if let files = self.progress_files {
+            path = files.file(id.to_string())
+            file_json = files.load(path, mut lines)
+        }
+        let (read_path, json) = self.link.json_file(path, file_json, mut lines)
+        return (read_path, json, lines)
+    }
+
+    // A staged player's advancements, their file read here and made from it on a thread of their
+    // own, which `progress_in` takes as it comes (CAL-909).
+    fn load_progress(mut self, id: Uuid) {
+        let a = self.world.advancements.copy() else return
+        let (path, json, lines) = self.progress_file(id)
+        let inbox = match self.hot.progress.take() {
+            some(r) => r,
+            none => Receiver<(Uuid, PlayerAdvancements, List<Entry>)>(),
+        }
+        self.hot.progress_threads.push(unsafe { Thread.spawn(ProgressLoad { id: id, advancements: a, json: json, path: path, lines: lines, out: inbox.sender() }) })
+        self.hot.progress = some(inbox)
+        self.hot.progress_due += 1
+    }
+
+    // The staged players' advancements made so far, each given to its player's connection.
+    fn progress_in(mut self) {
+        let held = self.hot.progress.take() else return
+        var inbox = held
+        while let (id, made, lines) = inbox.next() {
+            self.hot.progress_due -= 1
+            var got: (PlayerAdvancements, List<Entry>)? = some((made, lines))
+            for i in 0..self.hot.staged.len() {
+                let mine = match self.hot.staged[i].profile {
+                    some(profile) => profile.id == id,
+                    none => false,
+                }
+                if mine {
+                    self.hot.staged[i].carried.advancements = got.take()
+                    break
+                }
+            }
+        }
+        if self.hot.progress_due > 0 {
+            self.hot.progress = some(inbox)
+        } else {
+            while let h = self.hot.progress_threads.pop() {
+                h.join()
+            }
+        }
+    }
+
     /// Whether each staged player's place is found and the chunks around it are full with their
     /// entities in, the spawn ticket put where it isn't yet, as the spawn task's tick has it
     /// (CAL-909).
@@ -4400,6 +4581,7 @@ impl Network {
         self.entities_wait()
         var all = true
         var staged = List<Connection>()
+        var fresh = List<usize>()
         while self.hot.staged.len() > 0 {
             var con = self.hot.staged.remove(0)
             if not con.prepare.found {
@@ -4414,8 +4596,12 @@ impl Network {
                     self.levels[d].want_spawn_light(chunk)
                     self.level_lines()
                     self.levels[d].dispatch()
+                    fresh.push(staged.len())
                 }
-                if not (self.levels[d].around_done(chunk, SPAWN_RADIUS) and self.entities_around(d, chunk, SPAWN_RADIUS)) {
+                // Each full chunk's entities are asked for as it comes, not once they all have.
+                let around = self.levels[d].around_done(chunk, SPAWN_RADIUS)
+                let ents = self.entities_around(d, chunk, SPAWN_RADIUS)
+                if not (around and ents) {
                     all = false
                 }
             } else {
@@ -4424,7 +4610,25 @@ impl Network {
             staged.push(con)
         }
         self.hot.staged = staged
-        return all
+        // What their joins and the entities around them read, made as their chunks load, the old
+        // server frozen and its files as they'll be: each player's advancements, made on a
+        // thread of their own, which their join takes as it'd have made them, then the facts the
+        // living entities are read with, which the first read would make.
+        for i in fresh {
+            let id = match self.hot.staged[i].profile {
+                some(profile) => some(profile.id),
+                none => none,
+            }
+            if let u = id {
+                self.load_progress(u)
+            }
+        }
+        if not fresh.is_empty() {
+            let d = self.hot.staged[fresh[0]].prepare.dim
+            _ = self.living_ready(d)
+        }
+        self.progress_in()
+        return all and self.hot.progress_due == 0
     }
 
     /// In the new process, once the old one lets go (CAL-909): each staged player's socket taken
@@ -4444,18 +4648,18 @@ impl Network {
         let reconfigure = needs_configuring(changes)
         var reconfigured: usize = 0
         var joined = List<(Connection, HandedPlayer)>()
-        var staged = List<Connection>()
-        while self.hot.staged.len() > 0 {
-            staged.push(self.hot.staged.remove(0))
+        var staged = Deque<Connection>()
+        while let c = self.hot.staged.pop() {
+            staged.push_first(c)
         }
         self.hot.adopting = true
         for i in 0..players.len() {
             let p = players[i].copy()
-            if i >= staged.len() {
+            let next = staged.pop_first() else {
                 close_socket(p.socket)
                 continue
             }
-            var con = staged[i].copy()
+            var con = next
             let decoder = Decoder.from_handed(p.decoder.copy())
             let outbox = Outbox.from_handed(p.encoder.copy())
             if decoder == none or outbox == none {
@@ -4599,14 +4803,19 @@ impl Network {
         // Each in the world, then each told what differs, as one: nothing of the joins went to the
         // others, who had them all along.
         var slots = List<(usize, HandedPlayer)>()
-        for (con, p) in joined {
+        var placing = Deque<(Connection, HandedPlayer)>()
+        while let pair = joined.pop() {
+            placing.push_first(pair)
+        }
+        while let (con, p) = placing.pop_first() {
             let slot = con.conn.slot()
             while self.connections.len() <= slot {
                 self.connections.push(none)
             }
-            self.connections[slot] = some(con.copy())
-            slots.push((slot, p.copy()))
+            self.connections[slot] = some(con)
+            slots.push((slot, p))
         }
+        let names = packet_names(State.Play, Bound.Clientbound)
         for (slot, p) in slots {
             var con = self.connections[slot].take() else continue
             if not p.entities.is_empty() {
@@ -4618,7 +4827,7 @@ impl Network {
             let captured = con.carried.captured.copy()
             con.carried.captured.clear()
             for packet in captured {
-                if resent_after_adopting(packet) {
+                if resent_after_adopting(packet, names) {
                     self.send_bytes(mut con, packet.copy())
                 }
             }
@@ -4725,6 +4934,11 @@ impl Network {
     /// over that it won't take, closed here, which the old server sends their transfers on.
     pub fn close_handed(mut self, sockets: List<i64>) {
         self.hot.staged.clear()
+        self.hot.progress = none
+        self.hot.progress_due = 0
+        while let h = self.hot.progress_threads.pop() {
+            h.join()
+        }
         for s in sockets {
             close_socket(s)
         }
@@ -4778,9 +4992,8 @@ fn bar_of(packet: List<u8>) -> (Uuid, i32) ! DecodeError {
 const RESENT: [str; 18] = ["boss_event", "commands", "change_difficulty", "player_abilities", "update_recipes", "entity_event", "server_data", "player_info_update", "set_time", "initialize_border", "set_default_spawn_position", "ticking_state", "ticking_step", "recipe_book_settings", "recipe_book_add", "update_advancements", "set_health", "set_experience"]
 const RESENT_TOO: [str; 2] = ["update_attributes", "update_mob_effect"]
 
-fn resent_after_adopting(packet: List<u8>) -> bool {
+fn resent_after_adopting(packet: List<u8>, names: List<String>) -> bool {
     let id = leading_varint(packet)
-    let names = packet_names(State.Play, Bound.Clientbound)
     if id < 0 or usize.wrap(id) >= names.len() {
         return false
     }
@@ -13622,16 +13835,7 @@ impl Network {
         if made {
             return true
         }
-        var facts = MobFacts.vanilla(0, List<i32>(), List<i32>())
-        var problem: String? = none
-        if let shared = self.world.registries {
-            // Their structure conditions' tags as the registry binds them, which a cat's in a
-            // swamp hut reads as it's finalized (CAL-1067).
-            match mob_facts_of(shared.value) {
-                ok(f) => facts = with_registry_structure_tags(f, shared.copy()),
-                err(e) => problem = some(e),
-            }
-        }
+        let (facts, problem) = mobs_of(self.world.registries)
         if let e = problem {
             self.logs.push(Entry.error("The farm animals' variants don't read: {e}"))
         }
@@ -16178,18 +16382,14 @@ impl Network {
         for e in stats_lines {
             self.logs.push(e.copy())
         }
-        // Their advancements, as `getPlayerAdvancements` makes them with the player: their file
-        // read, then each criterion listened for (CAL-164).
-        if let a = self.world.advancements.copy() {
-            var lines = List<Entry>()
-            var path = String()
-            var file_json: Json? = none
-            if let files = self.progress_files {
-                path = files.file(profile.id.to_string())
-                file_json = files.load(path, mut lines)
-            }
-            let (read_path, json) = self.link.json_file(path, file_json, mut lines)
-            con.player.advancements = PlayerAdvancements.loaded(a.value, json, read_path, mut lines)
+        // Their advancements, as `getPlayerAdvancements` makes them with the player, or as a hot
+        // restart's staging made them so, with what reading them logged (CAL-164, CAL-909).
+        let got = match con.carried.advancements.take() {
+            some(ready) => some(ready),
+            none => self.advancements_of(profile.id),
+        }
+        if let (made, lines) = got {
+            con.player.advancements = made
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -22430,7 +22630,10 @@ impl Network {
             some(r) => r.copy(),
             none => return none,
         }
-        var fresh_loot = Loot.new(shared)
+        var fresh_loot = match self.ready_loot.take() {
+            some(made) => made,
+            none => Loot.new(shared),
+        }
         if self.items_ready() {
             if let it = self.items {
                 fresh_loot.items = it.copy()
@@ -23068,13 +23271,33 @@ impl Network {
             some(r) => r.copy(),
             none => return false,
         }
-        var items = ItemCodecs.new(shared)
-        items.set_language(self.lang.copy())
-        // Each item's default components read once, which ticks look up (CAL-570).
-        items.bind_defaults()
-        self.items = some(items)
+        self.items = some(codecs_of(shared, self.lang))
         self.streams = some(Streams.new())
         return true
+    }
+
+    /// Takes the item codecs, farm animals' facts and loot tables a pre-warmed process made before
+    /// its handoff, as they'd be made the first time they're asked for, from the same registries
+    /// (CAL-909).
+    pub fn take_facts(mut self, facts: own ReadyFacts) {
+        let ReadyFacts { items: items, mobs: mobs, problem: problem, loot: loot } = facts
+        if self.loot == none {
+            self.ready_loot = loot
+        }
+        if self.items == none {
+            if let made = items {
+                self.items = some(made)
+                self.streams = some(Streams.new())
+            }
+        }
+        if self.mob_facts == none {
+            if let made = mobs {
+                if let e = problem {
+                    self.logs.push(Entry.error("The farm animals' variants don't read: {e}"))
+                }
+                self.mob_facts = some(made)
+            }
+        }
     }
 
     // A click's slots and what its cursor carries, read as the packet's codec reads them.
@@ -114074,6 +114297,56 @@ impl Network {
     /// `server/started`, as `initServer` ends.
     pub fn server_started(mut self) {
         self.rpc_notify("server/started", none)
+    }
+
+    /// The files a hot restart's new process reads as it starts that this server may write as it
+    /// runs: server.properties and calcite.properties, the access lists and usercache.json.
+    /// One pre-warmed is let go where the freeze finds any changed since it began (CAL-909).
+    pub fn kept_files(self) -> List<String> {
+        let folder = self.access.server_folder()
+        var out = List<String>()
+        out.push(String("server.properties"))
+        out.push(String("calcite.properties"))
+        for name in ["ops.json", "whitelist.json", "banned-players.json", "banned-ips.json"] {
+            out.push(join_path(folder.copy(), String(name)))
+        }
+        out.push(self.users.file_path())
+        return out
+    }
+
+    /// A hot restart's old server, as it lets the new process go on with its players (CAL-909): the
+    /// management server's clients told what a stop tells them, `server/stopping`, then each player's
+    /// leaving, `players/left`, in the order they joined, as the process they were on ends. The new
+    /// process tells its own of their joining, `rejoined_notes`.
+    pub fn restart_stopping_notes(mut self) {
+        self.rpc_notify("server/stopping", none)
+        for p in self.in_world_profiles() {
+            self.rpc_notify("players/left", some(player_json(p)))
+        }
+    }
+
+    /// A hot restart's new process, once its management server's started and the server with it
+    /// (CAL-909): each player it carried over, `players/joined`, in the order they joined, as each
+    /// joined this process, which ran their join as a login runs it.
+    pub fn rejoined_notes(mut self) {
+        for p in self.in_world_profiles() {
+            self.rpc_notify("players/joined", some(player_json(p)))
+        }
+    }
+
+    // Each player in the world, by their UUID and name, in the order they joined.
+    fn in_world_profiles(self) -> List<Named> {
+        var out = List<Named>()
+        for slot in self.by_joining() {
+            if let con = self.connections[slot] {
+                if in_world(con) and not con.closing and not con.gone {
+                    if let p = con.profile {
+                        out.push(Named { id: p.id, name: p.name.copy() })
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in

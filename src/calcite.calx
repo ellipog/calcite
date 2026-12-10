@@ -77,7 +77,7 @@ import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
 import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
 import server.rpc.{notification}
-import server.network.{LoginSettings, Network, StatusInfo}
+import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, ready_facts}
 import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
@@ -87,8 +87,8 @@ import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
-import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, program_path, receive}
-import server.handoff.{hold}
+import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
+import server.handoff.{Control, hold}
 import server.commands.{RestartAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
@@ -101,7 +101,7 @@ import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
-import std.net.{Net, Event, NetError, Udp, Waker}
+import std.net.{Net, Event, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
 import std.process.{exit, processors}
 import std.signal.{Signal, handle, take}
@@ -1651,8 +1651,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
+    // A hot restart's new process started before the old server froze writes nothing till it's
+    // handed the server: the file, written back as vanilla's start does, waits till then, as
+    // the old server may write it meanwhile (CAL-909).
+    let warm_early = not arguments.is_empty() and flag(arguments, "--handoff") != none and arguments.contains("--prewarm")
+    var props_later: Properties? = none
     if replaying == none {
-        if store_properties(mut out, written) and first_start {
+        if warm_early {
+            props_later = some(written.copy())
+        } else if store_properties(mut out, written) and first_start {
             first_files.push(String("server.properties"))
         }
     }
@@ -1718,6 +1725,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let gated_fd = i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1
     let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
+    let handoff_flag = flag(arguments, "--handoff")
+    // A pre-warmed hot restart's new process (CAL-909): started while the old server still runs,
+    // it boots as far as what that server won't change, then says it's warm and waits for the
+    // handoff, which comes as the old one freezes.
+    // One that records its inputs takes the handoff first, as without, so its recording has the
+    // world as the old server left it.
+    let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
+    let prewarming = warm_asked and not config.record_inputs
+    var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
     var recorder: Sender<List<u8>>? = none
@@ -1746,18 +1762,38 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
         // A program a hot restart started takes the handoff first, as the old server sends it at
         // once (CAL-909).
-        if let fd = flag(arguments, "--handoff") {
-            adoption = receive(i64.parse(fd) ?? -1, holder_fd)
-            if adoption == none {
-                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
-                return
+        if let fd = handoff_flag {
+            if prewarming {
+                // Its lines wait till it has the server, so the log reads as a restart's.
+                warm_control = adopt_control(i64.parse(fd) ?? -1)
+                if warm_control == none {
+                    return
+                }
+                out.hold()
+            } else if warm_asked {
+                let control = adopt_control(i64.parse(fd) ?? -1) else return
+                control.say(String("warm"))
+                let (handed, dropped) = receive_prewarmed(control, holder_fd) else return
+                for d in dropped {
+                    close_socket(d)
+                }
+                adoption = some(handed)
+                if let p = props_later.take() {
+                    _ = store_properties(mut out, p)
+                }
+            } else {
+                adoption = receive(i64.parse(fd) ?? -1, holder_fd)
+                if adoption == none {
+                    out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
+                    return
+                }
             }
         }
         // Vanilla reads the console on a thread of its own from the start, and runs what's typed
         // once its loop runs. A hot restart's program starts reading it once the old server, which
         // reads it till then and passes on what's typed, has gone: two reading it at once would
         // each take parts of lines (CAL-909).
-        if adoption == none {
+        if handoff_flag == none {
             _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
         } else {
             restarter.console_later(config.console_dashboard.copy())
@@ -1807,7 +1843,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var management: Managing? = none
     // A hot restart's program starts it once the old server, which has its port, has gone
     // (CAL-909).
-    if managed and replaying == none and adoption == none {
+    if managed and replaying == none and handoff_flag == none {
         if let n = net {
             let started = start_management(written, n, mut out) else return
             management = some(started)
@@ -1827,7 +1863,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if replaying == none {
         var opened = List<Entry>()
         var failed: String? = none
-        match WorldFolder.open(universe.copy(), level_id.copy(), mut opened) {
+        // Pre-warming, the old server holds its lock till it hands the server over.
+        match WorldFolder.open_with(universe.copy(), level_id.copy(), prewarming, mut opened) {
             ok(f) => folder = some(f),
             err(message) => failed = some(message),
         }
@@ -1843,7 +1880,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
     // A hot restart's new process leaves it, as the old server may yet run on.
     let rescue_level = if level_id.is_empty() { String("world") } else { level_id.copy() }
-    if adoption == none {
+    if handoff_flag == none {
         if let f = folder {
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
@@ -1865,10 +1902,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var stop: (Level, String)? = none
     // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
     // it may yet run on, still has open, before it touches it (CAL-909).
-    let adopting = match adoption {
-        some(_) => true,
-        none => false,
-    }
+    let adopting = handoff_flag != none
     // What the upgrade tells the management server's clients, sent once it's done (CAL-1170).
     var upgrade_notes = List<UpgradeNote>()
     if let held = folder.take() {
@@ -1986,6 +2020,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags }
+    // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
+    // new process checks are the same once the old server's frozen (CAL-909).
+    let booted_gen = older_gen.copy()
     var allow = AllowList.nothing()
     if let f = folder {
         allow = f.allow.copy()
@@ -2157,6 +2194,93 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             }
         }
     }
+    // A pre-warmed new process has booted as far as what the old server doesn't change while it
+    // runs: it says it's warm and waits for the handoff, which the old one sends once it's
+    // frozen and saved, then takes the world's folder and reads level.dat again, as the freeze
+    // left it (CAL-909). The data packs, features and generator's settings the boot read of it
+    // are the same, or it can't go on with what it made of them, and the old server runs on.
+    var warm_facts: ReadyFacts? = none
+    if let control = warm_control.take() {
+        // What the players' items and the mobs around them are read with, made now rather
+        // than after the old server's frozen, natural spawning's block facts among them.
+        _ = world.natural_ready()
+        warm_facts = some(ready_facts(world.registries, language))
+        control.say(String("warm"))
+        let got = receive_prewarmed(control, holder_fd) else {
+            // Told it's not wanted, or the old server's gone: it ends without a trace.
+            out.discard()
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            return
+        }
+        let (handed, dropped) = got
+        // The sockets of players who left as it warmed, which the old server closed.
+        for fd in dropped {
+            close_socket(fd)
+        }
+        adoption = some(handed)
+        out.release()
+        if let p = props_later.take() {
+            _ = store_properties(mut out, p)
+        }
+        var warm_problem: String? = none
+        if let held = folder.take() {
+            var f = held
+            match f.relock() {
+                ok => {},
+                err(e) => warm_problem = some(e),
+            }
+            if warm_problem == none {
+                var lines = List<Entry>()
+                match reread_level(mut f, mut lines) {
+                    ok(data) => {
+                        let parsed = LevelData.parse(data)
+                        let packs = parsed.packs.copy() ?? DataPacks { enabled: ["vanilla"], disabled: [] }
+                        var gen: JavaHashMap<String, Tag>? = none
+                        if data.contains("WorldGenSettings") {
+                            if let Tag.Compound(g) = data["WorldGenSettings"] {
+                                gen = some(g.copy())
+                            }
+                        }
+                        if init or packs.enabled != setup.config.enabled or packs.disabled != setup.config.disabled or parsed.features != setup.features or not same_gen(gen, booted_gen) {
+                            warm_problem = some(String("the world's data packs, features or generator settings changed as the new process started"))
+                        } else if let booted = level_data.take() {
+                            // As the boot made it: the packs and features it loaded, and the
+                            // difficulty server.properties gives, unless it's hardcore.
+                            var fresh = parsed.copy()
+                            fresh.packs = booted.packs.copy()
+                            fresh.features = booted.features
+                            fresh.difficulty.difficulty = booted.difficulty.difficulty
+                            if fresh.difficulty.hardcore {
+                                fresh.difficulty.difficulty = Difficulty.Hard
+                            }
+                            spawn = parsed.spawn.copy()
+                            level_name = parsed.name.copy()
+                            level_data = some(fresh)
+                        }
+                    },
+                    err(e) => warm_problem = some(e),
+                }
+                for e in lines {
+                    main_log(mut out, e)
+                }
+            }
+            folder = some(f)
+        }
+        if let why = warm_problem {
+            if let a = adoption.take() {
+                a.give_up(why.copy())
+            }
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {why}")
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            return
+        }
+    }
     // `--forceUpgrade` and `--recreateRegionFiles`, as `Main.forceUpgrade` runs before the server
     // starts, each dimension's chunks gone through (CAL-507).
     if options.has("forceUpgrade") or options.has("recreateRegionFiles") {
@@ -2257,6 +2381,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+    if let facts = warm_facts.take() {
+        network.take_facts(facts)
+    }
     network.set_restart_into_from_rcon(config.restart_into_from_rcon)
     // The packs the repository has from the start, as `configurePackRepository` found them, till
     // `/reload` or `datapack list` finds them again (CAL-1178).
@@ -2531,6 +2658,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // A hot restart's program: the players readied and taken over, then the management server,
     // whose port the old one freed as it said go (CAL-909).
+    let carried = adoption != none
     if let a = adoption.take() {
         var taking = a
         // Settings the management server can't start with fail the restart before the players
@@ -2613,6 +2741,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the start (CAL-170).
     network.save_everything()
     network.server_started()
+    // And a hot restart's players, each joined this process as a login joins them (CAL-909).
+    if carried {
+        network.rejoined_notes()
+    }
     let accounts = if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
     out.show_card(Card {
         version: game_version(),
@@ -3027,6 +3159,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
             // while this server is still the new process of the last, and the old one is still there
             // to take it back, waits till the old one's gone.
+            // One that stops before the new process warming for its restart is warm lets it go.
+            if network.stopping() and restarter.prewarming() {
+                restarter.cancel_prewarm()
+            }
             if network.stopping() or not restarter.can_restart() {
                 // Kept asked for.
             } else if let ask = network.take_restart() {
@@ -3036,6 +3172,18 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
+                next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
+                last_warning = next
+            }
+            // A new process warming for a restart asked for, which ran on till it's warm: the restart
+            // runs now, between ticks as one asked for does (CAL-909).
+            if restarter.prewarm_ready() {
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    watch = some(s)
+                }
+                restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut out)
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
                 last_warning = next
             }
@@ -3222,5 +3370,47 @@ fn record(network: mut Network, recorder: mut Sender<List<u8>>?) {
         var pieces = to
         pieces.send(network.take_log())
         recorder = some(pieces)
+    }
+}
+
+// The world's level.dat read again by a pre-warmed hot restart's new process, once the old server
+// has frozen and saved it, as the boot reads it (CAL-909): its data, fixed as this build reads it,
+// or why it can't be read. One this build would upgrade can't be, as the boot found before.
+fn reread_level(f: mut WorldFolder, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
+    if not f.has_level() {
+        fail String("the world's level.dat is gone")
+    }
+    let now = unsafe { Timestamp.now() }
+    let data = f.load_level(now.date_time(unsafe { now.local_offset() }), mut lines) else {
+        fail String("the world's level.dat can't be read")
+    }
+    match openable(data) {
+        ok(Openable.Yes) => {},
+        ok(_) => {
+            fail String("the world's level.dat is of another version")
+        },
+        err(message) => {
+            fail message
+        },
+    }
+    if needs_file_fixing(data) {
+        fail String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")
+    }
+    var notes = List<UpgradeNote>()
+    return try fix_world(mut f, data, now.unix_ms, mut lines, mut notes)
+}
+
+// Whether the generator's settings level.dat holds, `WorldGenSettings`, are the same in `a` and `b`.
+fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) -> bool {
+    return match (a, b) {
+        (none, none) => true,
+        (some(x), some(y)) => {
+            var left = List<u8>()
+            Tag.Compound(x.copy()).write_unnamed(mut left)
+            var right = List<u8>()
+            Tag.Compound(y.copy()).write_unnamed(mut right)
+            left == right
+        },
+        _ => false,
     }
 }

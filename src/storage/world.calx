@@ -49,6 +49,14 @@ impl WorldFolder {
     /// '.\world'. Found forbidden symlinks: .\world\region->D:\elsewhere` for a link that isn't
     /// allowed. What vanilla logs on the way goes into `lines`.
     pub fn open(universe: String, name: String, lines: mut List<Entry>) -> WorldFolder ! String {
+        return try WorldFolder.open_with(universe, name, false, mut lines)
+    }
+
+    /// Opens the folder as `open` does, but, `later`, where another process holds its lock, without
+    /// it, for `relock` to take once that one lets go: a pre-warmed hot restart's new process, which
+    /// reads what the old server won't change while it runs, and takes the folder once it's handed
+    /// the server (CAL-909).
+    pub fn open_with(universe: String, name: String, later: bool, lines: mut List<Entry>) -> WorldFolder ! String {
         var allow = read_allow_list(join(universe, "allowed_symlinks.txt"), mut lines)
         let path = try level_path(universe, name)
         match forbidden_links_at(path, mut allow, mut lines) {
@@ -79,15 +87,18 @@ impl WorldFolder {
         let lock_path = join(path, "session.lock")
         let snowman: List<u8> = [226, 152, 131]
         let lock = match try_lock(lock_path, snowman) {
-            ok(some(l)) => l,
+            ok(some(l)) => some(l),
             ok(none) => {
-                fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
+                if not later {
+                    fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
+                }
+                none
             },
             err(e) => {
                 fail exception(e, lock_path)
             },
         }
-        return WorldFolder { path: path, name: name.copy(), allow: allow, lock: some(lock) }
+        return WorldFolder { path: path, name: name.copy(), allow: allow, lock: lock }
     }
 
     /// Lets the lock go, as `safeClose` does, logging vanilla's warning if it can't.
@@ -271,8 +282,14 @@ pub fn write_compressed(root: Tag, path: String) ! FsError {
 /// if that fails. The file is opened to write first, as vanilla opens it to write in place, so
 /// what vanilla can't write, such as a folder or a read-only file, this can't replace, and
 /// leaves as it was. Calcite replaces a file this way wherever vanilla writes one in place (D188).
+/// One that holds `bytes` already is left as it is, as the rewrite would leave it but for its
+/// time, without the syncs: a saved data file or a player's stats or advancements that didn't
+/// change since the last save, which a hot restart's freeze waits on (CAL-909).
 pub fn replace_file(path: String, bytes: own List<u8>) ! FsError {
     try write_parts(path, [], false)
+    if holds(path, bytes) {
+        return
+    }
     let temp = temp_path("{path}-", ".tmp")
     match write_parts(temp, [(0, bytes)], true) {
         ok => {},
@@ -287,6 +304,14 @@ pub fn replace_file(path: String, bytes: own List<u8>) ! FsError {
             remove_quietly(temp)
             fail e
         },
+    }
+}
+
+// Whether the file at `path` holds `bytes`, and nothing else.
+fn holds(path: String, bytes: List<u8>) -> bool {
+    return match read(path) {
+        ok(now) => now == bytes,
+        err(_) => false,
     }
 }
 
