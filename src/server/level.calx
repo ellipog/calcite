@@ -51,6 +51,8 @@
 /// each read it (D179).
 module server.level
 
+import world.environment.{Reading as EnvReading, find as find_attribute}
+import registry.codecs.{environment_attributes}
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
@@ -1719,9 +1721,12 @@ pub struct Level {
     // The same of the chunks saved with points of interest, for `locate poi` (CAL-450).
     pois_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
     saved_pois_read: List<List<(ChunkPos, Tag)>> = List<List<(ChunkPos, Tag)>>()
-    // The same of the synchronous `STRUCTURE_STARTS` reads `load_starts_now` makes (CAL-1450).
+    // The same of the synchronous `STRUCTURE_STARTS` reads `load_starts_now` makes (CAL-1450),
+    // plus a channel so immutable `BlockLevel` queries can record synchronous reads too (CAL-29).
     fetched_starts_answers: Deque<(ChunkPos, Tag?)> = Deque<(ChunkPos, Tag?)>()
     fetched_starts_read: List<(ChunkPos, Tag?)> = List<(ChunkPos, Tag?)>()
+    fetched_starts_rx: Receiver<(ChunkPos, Tag?)>
+    fetched_starts_tx: Sender<(ChunkPos, Tag?)>
     /// A nether portal past its random tick's draw, `portal_spawn` (CAL-448).
     pub portal_spawned: (i32, i32, i32)? = none
     // How much of `events` each of `dropped` came after, which the network sends before it
@@ -1992,7 +1997,9 @@ impl Level {
         dm.set_most_in_execution(PLAYER_LOADS)
         dm.update_player_tickets(view)
         dm.update_simulation_distance(simulation)
-        return Level { dm: dm, asked_chunks: ChunkReads.new(), random: some(TapedRandom.new(0)) }
+        let fetched_starts_rx = Receiver<(ChunkPos, Tag?)>()
+        let fetched_starts_tx = fetched_starts_rx.sender()
+        return Level { dm: dm, asked_chunks: ChunkReads.new(), random: some(TapedRandom.new(0)), fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
@@ -7708,7 +7715,6 @@ impl Level {
         return out
     }
 
-
     /// The block entity of the creaking heart at x, y, z as it runs, taken out, a new one's where
     /// it's `first` ticked or there's none (CAL-412).
     pub fn take_heart(mut self, x: i32, y: i32, z: i32, first: bool) -> HeartState {
@@ -8648,6 +8654,7 @@ impl Level {
     /// `addTicket` (CAL-525). Vanilla adds each as it reads; they wait until the distance
     /// manager next runs, purges, or has its tickets traced, which is all that could tell.
     pub fn take_reads(mut self) {
+        self.drain_fetched_starts()
         let n = self.asked_chunks.pending()
         if n == 0 {
             return
@@ -12254,6 +12261,7 @@ impl Level {
             self.marked_unsaved(k)
         }
         self.columns.put(k, Body.Saved(saved))
+        self.ensure_start_workers(k)
         self.set_waiting(k)
         self.wait_to_promote(k, waiting)
         self.full_maybe.push(k)
@@ -13963,6 +13971,7 @@ impl Level {
                 }
                 if not self.lighting {
                     self.columns.put(k, Body.Saved(saved))
+                    self.ensure_start_workers(k)
                     self.set_waiting(k)
                     self.wait_to_promote(k, waiting)
                     return
@@ -13978,6 +13987,7 @@ impl Level {
                 let shape = LightBody.Saved(saved.chunk.value.without_packed().into_shared(), sources)
                 let lighted = saved.lighted
                 self.columns.put(k, Body.Saved(saved))
+                self.ensure_start_workers(k)
                 self.set_waiting(k)
                 self.wait_to_promote(k, waiting)
                 self.came(k, shape, sky, block, lighted)
@@ -15395,9 +15405,33 @@ impl Level {
     /// The synchronous `STRUCTURE_STARTS` reads `load_starts_now` made since this was last asked,
     /// for the link to record (CAL-1450).
     pub fn take_fetched_starts_read(mut self) -> List<(ChunkPos, Tag?)> {
+        self.drain_fetched_starts()
         let out = self.fetched_starts_read.copy()
         self.fetched_starts_read.clear()
         return out
+    }
+
+    fn ensure_start_workers(mut self, k: i64) {
+        if self.columns.rests.index.contains(k) and not self.columns.rests.index[k].references.is_empty() {
+            if let held = self.jobs.take() {
+                var jobs = held
+                jobs.ensure_workers()
+                self.jobs = some(jobs)
+            }
+        }
+    }
+
+    fn drain_fetched_starts(mut self) {
+        while let (pos, starts) = self.fetched_starts_rx.next() {
+            let key = pos.pack()
+            if not self.fetched_starts.contains(key) {
+                self.fetched_starts_read.push((pos, starts.copy()))
+                if self.fetched_starts.len() >= 256usize {
+                    self.fetched_starts.clear()
+                }
+                self.fetched_starts.insert(key, starts)
+            }
+        }
     }
 
     /// The template `id` a structure block saved, or let go of where `t` is none, given this
@@ -15630,6 +15664,7 @@ impl Level {
     // else from what was read or made of it for `STRUCTURE_STARTS`, `protos`, as its holder from
     // level 35 to 44 has it (CAL-832), else synchronously loaded at `STRUCTURE_STARTS`.
     fn start_in(mut self, key: i64, id: String) -> (bool, HeldStart?) {
+        self.drain_fetched_starts()
         let (there, held) = self.start_held(key, id.copy())
         if there {
             return (true, held)
@@ -15644,6 +15679,41 @@ impl Level {
             }
         }
         return (true, none)
+    }
+
+    // `start_in` from immutable `BlockLevel` queries (CAL-29): checks held chunks/protos/cache,
+    // then replay answers or running `ChunkJobs` via `read_starts_running` (recording the fetched
+    // starts through `fetched_starts_tx`).
+    fn start_read_imm(self, key: i64, id: String) -> HeldStart? {
+        let (there, held) = self.start_held(key, id.copy())
+        if there {
+            return held
+        }
+        if not self.opened or self.region != none {
+            return none
+        }
+        let pos = unpacked(key)
+        var starts: Tag? = none
+        if self.starts_from_log {
+            for entry in self.fetched_starts_answers {
+                if entry.0.x == pos.x and entry.0.z == pos.z {
+                    starts = entry.1.copy()
+                    break
+                }
+            }
+        } else if let jobs = self.jobs {
+            if let proto = jobs.read_starts_running(pos) {
+                starts = proto.starts.copy()
+                var tx = self.fetched_starts_tx.share()
+                tx.send((pos, proto.starts))
+            }
+        }
+        if let Tag.Compound(m) = starts ?? Tag.End {
+            if let s = m.find(id) {
+                return some(held_start(id, s.copy()))
+            }
+        }
+        return none
     }
 
     fn start_held(self, key: i64, id: String) -> (bool, HeldStart?) {
@@ -17444,6 +17514,39 @@ impl BlockLevel for Level {
         return loan.world.copy()
     }
 
+    // The environment attribute `name` at `origin` worked out from the dimension's environment
+    // last lent the level (CAL-29).
+    fn roll_attribute(self, name: String, origin: (f64, f64, f64)?) -> EnvReading? {
+        let loan = self.loot_loan else return none
+        let lent = loan.environment else return none
+        let at = find_attribute(name.copy()) else return none
+        var positional = true
+        for (n, _type, flags) in environment_attributes() {
+            if name == "minecraft:{n}" {
+                positional = not flags.contains("n")
+            }
+        }
+        var biome: Tag? = none
+        if positional {
+            if let (x, y, z) = origin {
+                var by_biomes = false
+                for each in lent.value.biomes.value {
+                    if lent.value.env.value.sets(at, each) {
+                        by_biomes = true
+                        break
+                    }
+                }
+                let b = self.attribute_biome_at(by_biomes, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+                if b >= 0 and usize.wrap(b) < lent.value.biomes.value.len() {
+                    biome = some(lent.value.biomes.value[usize.wrap(b)].copy())
+                }
+            }
+        }
+        var env = lent.value.env.value.copy()
+        env.invalidate()
+        return some(env.reading(at, biome, lent.value.clocks, lent.value.rain, lent.value.thunder))
+    }
+
     fn chunks_tick_around(self, cx: i32, cz: i32) -> bool {
         for x in (cx - 1)..(cx + 2) {
             for z in (cz - 1)..(cz + 2) {
@@ -18057,6 +18160,7 @@ impl BlockLevel for Level {
     // thread for `STRUCTURE_REFERENCES`, `getChunk`, which tickets it at 36 where it isn't among
     // the 4 last asked for (CAL-525).
     fn structures_referred_at(self, x: i32, z: i32) -> List<String> {
+        self.read_references(x, z)
         return self.referenced_ids_at(x, z)
     }
 
@@ -18064,40 +18168,23 @@ impl BlockLevel for Level {
         self.read_starts_of(x, z, id)
     }
 
-    fn structures_with_piece_at(self, x: i32, y: i32, z: i32) -> List<String>? {
-        var out = List<String>()
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        let k = pos.pack()
-        if self.region == none and not self.asked_chunks.hit(k, READ_STRUCTURES, true) {
-            self.asked_chunks.miss(k, READ_STRUCTURES, self.full(pos), true)
-        }
-        if not self.columns.rests.has(k) {
-            if self.columns.slots.contains(k) {
-                match self.columns.slots[k] {
-                    Body.Flat => return some(out),
-                    _ => {},
-                }
-            }
-            return none
-        }
-        // Read from each chunk's index, which holds what its saved `structures` do (CAL-570).
+    fn structure_has_piece_at(self, x: i32, y: i32, z: i32, id: String) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if not self.columns.rests.index.contains(k) {
-            return some(out)
+            return false
         }
-        for (id, keys) in self.columns.rests.index[k].references {
+        for (refers, keys) in self.columns.rests.index[k].references {
+            if refers != id {
+                continue
+            }
             for key in keys {
-                let (there, held) = self.start_held(key, id)
-                if not there {
-                    return none
-                }
-                let start = held else continue
+                let start = self.start_read_imm(key, id.copy()) else continue
                 if start.piece_at(x, y, z) {
-                    out.push(id.copy())
-                    break
+                    return true
                 }
             }
         }
-        return some(out)
+        return false
     }
 
     fn place_components(mut self, x: i32, y: i32, z: i32, stack: own Tag) ! String {
@@ -19492,7 +19579,6 @@ impl RandomSource for Level {
         return v
     }
 }
-
 
 fn live_block_entity(pos: BlockPos, tag: Tag) -> BlockEntity? {
     let Tag.Compound(m) = tag else return none
