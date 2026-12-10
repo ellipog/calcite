@@ -69,7 +69,8 @@ import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
-import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS}
+import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
@@ -89,7 +90,7 @@ import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
 import server.handoff.{Control, hold}
-import server.commands.{RestartAsk}
+import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
 import server.crash.{CrashReport, ReportKind, crash_file}
@@ -103,7 +104,7 @@ import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.net.{Net, Event, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
-import std.process.{exit, processors}
+import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
@@ -2797,11 +2798,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     restarter.folder = folder.take()
     restarter.watch_holder(net!)
     var heartbeat: Heartbeat? = none
-    if config.heartbeat and not config.rig_gate {
+    if config.heartbeat and not config.rig_gate and config.level_random_seed.is_empty() and not heartbeat_suppressed_by_env() {
         say(mut out, Level.Info, "Sending hourly anonymous heartbeat to {HEARTBEAT_URL} (set heartbeat=false in calcite.properties to disable)", Look.Plain)
         heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut out)
+    let update_exe = restarter.target_program(config.restart_binary.copy())
+    let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
+    var updater: Updater? = some(Updater.start(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade))
+    var cold_exec = false
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if let u = updater.take() {
+        u.stop()
+    }
     if let h = heartbeat.take() {
         h.stop()
     }
@@ -2840,6 +2848,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // The holder, where one holds the server's place, ends with it (CAL-909).
     restarter.say_exit(net!, 0)
+    if cold_exec {
+        say(mut out, Level.Info, "Launching upgraded binary {update_exe}", Look.Plain)
+        match Command.new(update_exe).args(restarter.clean_args()).spawn() {
+            ok(_) => {},
+            err(e) => say(mut out, Level.Error, "Failed to launch updated binary: {e}", Look.Plain),
+        }
+    }
 }
 
 // Runs RCON's commands that came, one at a time, between ticks, as vanilla's server thread runs
@@ -3033,10 +3048,12 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
+    var waiting_empty_update: String? = none
+    var update_restart_pending = false
     var timed = match bar {
         some(_) => true,
         none => tick_times != none,
@@ -3155,6 +3172,63 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 rpc_jobs = some(queue)
             }
             network.management_turn()
+            // Forward `update` / `upgrade` commands to the background updater and apply ready
+            // events (CAL-1544, CAL-1545).
+            if let u = updater.take() {
+                var up = u
+                if let ask = network.take_update() {
+                    match ask {
+                        UpdateAsk.Check => up.send(UpdateMsg.CheckUpdate),
+                        UpdateAsk.Rollback => up.send(UpdateMsg.Rollback),
+                        UpdateAsk.Apply(tag, include_plugins, force) => up.send(UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }),
+                    }
+                }
+                if let ask = network.take_upgrade() {
+                    match ask {
+                        UpgradeAsk.Check => up.send(UpdateMsg.CheckUpgrade),
+                        UpgradeAsk.Apply(ver, backup, include_plugins, force) => up.send(UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }),
+                    }
+                }
+                while let ev = up.next_event() {
+                    match ev {
+                        UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
+                        UpdateEvent.ReadyHotRestart { tag, commit: _, auto } => {
+                            if os() == "windows" {
+                                if auto and auto_update_when == "empty" and network.players_online() > 0 {
+                                    waiting_empty_update = some(tag.copy())
+                                    say(mut out, Level.Info, "Update {tag} is staged and waiting for 0 players online to restart", Look.Plain)
+                                } else {
+                                    cold_exec = true
+                                    network.stop_for_upgrade(String("The server updated. Join again in a moment."))
+                                }
+                            } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
+                                waiting_empty_update = some(tag.copy())
+                                say(mut out, Level.Info, "Update {tag} is staged and waiting for 0 players online to hot-restart", Look.Plain)
+                            } else {
+                                update_restart_pending = true
+                                network.ask_restart(RestartAsk.Here)
+                            }
+                        },
+                        UpdateEvent.ReadyColdUpgrade { target_version: _, tag: _, reason } => {
+                            cold_exec = true
+                            network.stop_for_upgrade(reason)
+                        },
+                    }
+                }
+                updater = some(up)
+            }
+            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 {
+                let tag = waiting_empty_update.take() ?? String()
+                if os() == "windows" {
+                    say(mut out, Level.Info, "Server is empty; restarting into staged update {tag}", Look.Plain)
+                    cold_exec = true
+                    network.stop_for_upgrade(String("The server updated. Join again in a moment."))
+                } else {
+                    say(mut out, Level.Info, "Server is empty; hot-restarting into staged update {tag}", Look.Plain)
+                    update_restart_pending = true
+                    network.ask_restart(RestartAsk.Here)
+                }
+            }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
             // while this server is still the new process of the last, and the old one is still there
@@ -3172,6 +3246,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
+                if update_restart_pending and not restarter.prewarming() and not network.stopping() {
+                    update_restart_pending = false
+                    match rollback_binary(update_exe.copy()) {
+                        ok(_) => say(mut out, Level.Warn, "Updated binary failed to start; rolled back to previous binary", Look.Plain),
+                        err(e) => say(mut out, Level.Error, "Updated binary failed to start and rollback failed: {e}", Look.Plain),
+                    }
+                }
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
                 last_warning = next
             }
@@ -3184,6 +3265,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut out)
+                if update_restart_pending and not network.stopping() {
+                    update_restart_pending = false
+                    match rollback_binary(update_exe.copy()) {
+                        ok(_) => say(mut out, Level.Warn, "Updated binary failed probation; rolled back to previous binary", Look.Plain),
+                        err(e) => say(mut out, Level.Error, "Updated binary failed probation and rollback failed: {e}", Look.Plain),
+                    }
+                }
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
                 last_warning = next
             }

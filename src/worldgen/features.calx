@@ -279,12 +279,19 @@ impl Catalog {
     }
 
     /// `PlacedFeature.LIST_CODEC`, or with `force_list` the lists of `LIST_OF_LISTS_CODEC`: a tag,
-    /// a list of placed features, or without `force_list` one alone. Vanilla's pack has no
-    /// placed feature tags, so every tag is missing.
+    /// a list of placed features, or without `force_list` one alone (CAL-1441).
     pub fn read_placed_set(mut self, zip: Data, facts: Facts, rd: Readers, value: Json, force_list: bool) -> List<usize> ! String {
         if let text = as_string(value) {
             if text.starts_with("#") {
-                fail "Missing tag: '{text[1..]}' in 'minecraft:worldgen/placed_feature'"
+                let tag_id = (try Identifier.read_codec(text[1..])).to_string()
+                var ids = List<String>()
+                var visiting = List<String>()
+                try worldgen_tag_into(zip, "placed_feature", "minecraft:worldgen/placed_feature", tag_id, mut ids, mut visiting)
+                var out = List<usize>()
+                for id in ids {
+                    out.push(try self.read_placed(zip, facts, rd, Json.Str(id.copy())))
+                }
+                return out
             }
         }
         let items = match value {
@@ -1523,26 +1530,83 @@ impl Decorating {
 /// The features' IDs in the feature tag `id` from the pack, the tags it names read in their
 /// place, `#`.
 fn feature_tag(zip: Data, id: String) -> List<String> ! String {
-    let colon = id.find(":") else fail "`{id}` isn't an identifier"
-    let path = "data/{id[..colon]}/tags/worldgen/feature/{id[colon + 1..]}.json"
-    if zip.find(path) == none {
-        fail "Missing tag: '{id}' in 'minecraft:worldgen/feature'"
-    }
-    let bytes = try zip.read_named(path)
-    let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
-    let value = parse(text) else fail "{path} isn't JSON"
-    let m = try map_of(value)
-    let values = field(m, "values") else fail "{path} has no `values`"
     var ids = List<String>()
-    for v in try list_of(values) {
-        let named = as_string(v) else fail "{path}: a value isn't a string"
-        if named.starts_with("#") {
-            ids.extend(try feature_tag(zip, (try Identifier.read_codec(named[1..])).to_string()))
-        } else {
-            ids.push((try Identifier.read_codec(named)).to_string())
+    var visiting = List<String>()
+    try worldgen_tag_into(zip, "feature", "minecraft:worldgen/feature", id, mut ids, mut visiting)
+    return ids
+}
+
+// Resolves a worldgen tag `id` under `tags/worldgen/<dir>/` across pack layers with `replace`,
+// `required`, nested `#tag`, and cycle checks (CAL-1441).
+fn worldgen_tag_into(zip: Data, dir: str, registry_name: str, id: String, out: mut List<String>, visiting: mut List<String>) ! String {
+    if visiting.contains(id) {
+        fail "Tag {id} is part of a cycle"
+    }
+    visiting.push(id.copy())
+    let colon = id.find(":") else fail "`{id}` isn't an identifier"
+    let path = "data/{id[..colon]}/tags/worldgen/{dir}/{id[colon + 1..]}.json"
+    let layers = zip.find_layers(path.copy())
+    if layers.is_empty() {
+        fail "Missing tag: '{id}' in '{registry_name}'"
+    }
+    var raw = List<(String, bool)>()
+    for place in layers {
+        let bytes = try zip.read_place(place)
+        let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
+        let value = parse(text) else fail "{path} isn't JSON"
+        let m = try map_of(value)
+        if let rep_val = field(m, "replace") {
+            if let Json.Bool(rep) = rep_val {
+                if rep {
+                    raw.clear()
+                }
+            }
+        }
+        let values = field(m, "values") else fail "{path} has no `values`"
+        for v in try list_of(values) {
+            var named = as_string(v)
+            var required = true
+            if named == none {
+                if let Json.Object(em) = v {
+                    if let ev = field(em, "id") {
+                        named = as_string(ev)
+                    }
+                    if let rv = field(em, "required") {
+                        if let Json.Bool(b) = rv {
+                            required = b
+                        }
+                    }
+                }
+            }
+            let entry_name = named else fail "{path}: a value isn't a tag entry"
+            raw.push((entry_name, required))
         }
     }
-    return ids
+    for (entry_name, required) in raw {
+        if entry_name.starts_with("#") {
+            let sub = (try Identifier.read_codec(entry_name[1..])).to_string()
+            match worldgen_tag_into(zip, dir, registry_name, sub, mut out, mut visiting) {
+                ok => {},
+                err(e) => {
+                    if required {
+                        fail e
+                    }
+                },
+            }
+        } else {
+            let full = (try Identifier.read_codec(entry_name)).to_string()
+            let elem_colon = full.find(":") else fail "`{full}` isn't an identifier"
+            let elem_path = "data/{full[..elem_colon]}/worldgen/{dir}/{full[elem_colon + 1..]}.json"
+            if zip.find(elem_path) != none {
+                if not out.contains(full) {
+                    out.push(full)
+                }
+            } else if required {
+                fail "Missing element '{full}' in tag '{id}'"
+            }
+        }
+    }
+    _ = visiting.pop()
 }
 
 /// `FeaturePlacer.place`: the placed feature `p` from `x`, `y`, `z`, its modifiers run on a
