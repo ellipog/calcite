@@ -1,0 +1,1004 @@
+/// Self-update (`update` / `auto-update`) and cross-version upgrade (`upgrade`) engine
+/// (CAL-1543, CAL-1544, CAL-1545).
+///
+/// Discovery reads a cached JSON index from `https://calcitemc.com/api/releases.json` so servers on
+/// shared hosting IPs avoid GitHub's 60 req/hr unauthenticated API limit. Download URLs are never
+/// trusted from that JSON: Calcite strictly validates release tag format and fetches both
+/// `SHA256SUMS` and the platform archive directly over HTTPS from
+/// `https://github.com/ellipog/calcite/releases/download/<tag>/`, verifying SHA-256 before
+/// extracting or swapping the binary.
+module server.updater
+
+import protocol.ids.{game_version}
+import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
+import server.log.{Level}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{copy, is_dir, is_file, make_dir_all, remove_file, rename, set_mode, walk, write, write_text}
+import std.hash.{sha256}
+import std.http.{Header, Version, get}
+import std.json.{Json, parse}
+import std.path
+import std.tar.{Kind as TarKind, Tar}
+import std.thread
+import std.thread.{Task}
+import std.time.{Timestamp}
+import std.zip.{Zip}
+
+/// Rate-limit-free release manifest endpoint (tag discovery only; never supplies download URLs).
+pub const DEFAULT_MANIFEST_URL: str = "https://calcitemc.com/api/releases.json"
+
+/// Pinned GitHub Releases download base URL for archives and `SHA256SUMS`.
+pub const DEFAULT_RELEASE_BASE: str = "https://github.com/ellipog/calcite/releases/download"
+
+/// Wait 15 seconds after startup before the first automatic update check.
+pub const AUTO_CHECK_INITIAL_MS: u64 = 15000
+
+/// Check for updates every 6 hours when `auto-update` is `check` or `apply`.
+pub const AUTO_CHECK_INTERVAL_MS: u64 = 21600000
+
+/// Maximum downloaded release archive size (128 MiB).
+pub const MAX_ARCHIVE_BYTES: usize = 134217728
+
+/// Maximum `releases.json` or `SHA256SUMS` response size (2 MiB).
+const MAX_META_BYTES: usize = 2097152
+
+/// One release entry listed under a Minecraft version line.
+pub struct BuildEntry {
+    pub tag: String
+    pub commit: String
+    pub built: String
+    pub changes: i64
+}
+
+/// One Minecraft version line from `releases.json` (e.g. `26.4` nightly or `26.3` maintenance).
+pub struct VersionLine {
+    pub version: String
+    pub kind: String
+    pub tag: String
+    pub commit: String
+    pub built: String
+    pub changes: i64
+    pub builds: List<BuildEntry>
+}
+
+/// Parsed release manifest from `/api/releases.json`.
+pub struct ReleaseManifest {
+    pub latest_version: String
+    pub lines: List<VersionLine>
+}
+
+/// Archive filename for a target triple (`linux-x64` -> `calcite-linux-x64.tar.gz`).
+pub fn archive_name(target: String) -> String? {
+    if target == "windows-x64" {
+        return some(String("calcite-windows-x64.zip"))
+    }
+    if target == "windows-arm64" {
+        return some(String("calcite-windows-arm64.zip"))
+    }
+    if target == "linux-x64" {
+        return some(String("calcite-linux-x64.tar.gz"))
+    }
+    if target == "linux-arm64" {
+        return some(String("calcite-linux-arm64.tar.gz"))
+    }
+    if target == "macos-arm64" {
+        return some(String("calcite-macos-arm64.tar.gz"))
+    }
+    return none
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    return b >= 48 and b <= 57
+}
+
+fn is_all_digits(s: String) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        if not is_ascii_digit(s.byte_at(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_dated_suffix(s: String) -> bool {
+    // `YYYY-MM-DD` or `YYYY-MM-DD.<digits>`
+    if s.len() < 10 {
+        return false
+    }
+    if not is_all_digits(s[0..4].copy()) or s.byte_at(4) != 45 or not is_all_digits(s[5..7].copy()) or s.byte_at(7) != 45 or not is_all_digits(s[8..10].copy()) {
+        return false
+    }
+    if s.len() == 10 {
+        return true
+    }
+    return s.byte_at(10) == 46 and is_all_digits(s[11..].copy())
+}
+
+fn is_mc_version(s: String) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    var parts = 0
+    var seg_start: usize = 0
+    var i: usize = 0
+    while i <= s.len() {
+        if i == s.len() or s.byte_at(i) == 46 {
+            if not is_all_digits(s[seg_start..i].copy()) {
+                return false
+            }
+            parts += 1
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    return parts == 2 or parts == 3
+}
+
+/// Validates a GitHub Release tag so untrusted manifest data can never inject path traversal,
+/// query strings, or arbitrary tags (`nightly`, `nightly-YYYY-MM-DD(.N)`, `nightly-<ver>`, or
+/// `<ver>-YYYY-MM-DD(.N)`).
+pub fn valid_release_tag(tag: String) -> bool {
+    if tag == "nightly" {
+        return true
+    }
+    if tag.starts_with("nightly-") {
+        let rest = tag[8..].copy()
+        return is_dated_suffix(rest.copy()) or is_mc_version(rest)
+    }
+    if let dash = tag.find("-") {
+        let ver = tag[..dash].copy()
+        let rest = tag[dash + 1..].copy()
+        return is_mc_version(ver) and is_dated_suffix(rest)
+    }
+    return false
+}
+
+/// Compares two dot-separated Minecraft version strings (`"26.4"` vs `"26.5"` -> `-1`).
+pub fn compare_mc_versions(a: String, b: String) -> i32 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let count = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    var i: usize = 0
+    while i < count {
+        let na = if i < pa.len() { i64.parse(pa[i]) ?? 0 } else { 0 }
+        let nb = if i < pb.len() { i64.parse(pb[i]) ?? 0 } else { 0 }
+        if na < nb {
+            return -1
+        }
+        if na > nb {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn json_str(obj: LinkedMap<String, Json>, key: str) -> String {
+    if let Json.Str(v) = obj.find(String(key)) {
+        return v.copy()
+    }
+    return String()
+}
+
+fn json_int(obj: LinkedMap<String, Json>, key: str) -> i64 {
+    if let Json.Int(v) = obj.find(String(key)) {
+        return v
+    }
+    return 0
+}
+
+/// Parses `/api/releases.json` into a `ReleaseManifest`, skipping any invalid tag entries.
+pub fn parse_manifest(text: String) -> ReleaseManifest? {
+    let ok(root) = parse(text) else return none
+    let Json.Object(obj) = root else return none
+    let latest_version = json_str(obj, "latest_version")
+    let Json.Array(raw_lines) = obj.find(String("lines")) else return none
+    var lines = List<VersionLine>()
+    for item in raw_lines {
+        let Json.Object(lo) = item else continue
+        let version = json_str(lo, "version")
+        let tag = json_str(lo, "tag")
+        if version.is_empty() or not valid_release_tag(tag.copy()) {
+            continue
+        }
+        var builds = List<BuildEntry>()
+        if let Json.Array(raw_builds) = lo.find(String("builds")) {
+            for b in raw_builds {
+                let Json.Object(bo) = b else continue
+                let bt = json_str(bo, "tag")
+                if not valid_release_tag(bt.copy()) {
+                    continue
+                }
+                builds.push(BuildEntry {
+                    tag: bt,
+                    commit: json_str(bo, "commit"),
+                    built: json_str(bo, "built"),
+                    changes: json_int(bo, "changes"),
+                })
+            }
+        }
+        lines.push(VersionLine {
+            version: version,
+            kind: json_str(lo, "kind"),
+            tag: tag,
+            commit: json_str(lo, "commit"),
+            built: json_str(lo, "built"),
+            changes: json_int(lo, "changes"),
+            builds: builds,
+        })
+    }
+    return some(ReleaseManifest { latest_version: latest_version, lines: lines })
+}
+
+fn is_hex_64(s: String) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    var i: usize = 0
+    while i < 64 {
+        let b = s.byte_at(i)
+        let valid = (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+        if not valid {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Extracts the expected lowercase 64-hex SHA-256 checksum for `filename` from a `SHA256SUMS` file.
+pub fn parse_sha256sums(text: String, filename: String) -> String? {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len() < 66 {
+            continue
+        }
+        let hash = line[..64].copy()
+        if not is_hex_64(hash.copy()) {
+            continue
+        }
+        var rest = line[64..].trim().copy()
+        if rest.starts_with("*") {
+            rest = rest[1..].copy()
+        }
+        if rest == filename {
+            return some(hash.to_lower_root())
+        }
+    }
+    return none
+}
+
+/// Constructs the pinned download URL for `file` inside release `tag`.
+pub fn release_asset_url(base: String, tag: String, file: String) -> String {
+    let trimmed = if base.ends_with("/") { base[..base.len() - 1].copy() } else { base.copy() }
+    return "{trimmed}/{tag}/{file}"
+}
+
+/// Returns the `.prev` backup binary path beside `exe_path`.
+pub fn prev_binary_path(exe_path: String) -> String {
+    if exe_path.ends_with(".exe") {
+        return "{exe_path[..exe_path.len() - 4]}.prev.exe"
+    }
+    return "{exe_path}.prev"
+}
+
+/// Returns the `.new` staging binary path beside `exe_path`.
+pub fn staging_binary_path(exe_path: String) -> String {
+    if exe_path.ends_with(".exe") {
+        return "{exe_path[..exe_path.len() - 4]}.new.exe"
+    }
+    return "{exe_path}.new"
+}
+
+fn base_name(entry_path: String) -> String {
+    var s = entry_path.replace("\\", "/")
+    while s.ends_with("/") and s.len() > 0 {
+        s = s[..s.len() - 1].copy()
+    }
+    var last_slash: usize = 0
+    var found = false
+    var i: usize = 0
+    while i < s.len() {
+        if s.byte_at(i) == 47 {
+            last_slash = i
+            found = true
+        }
+        i += 1
+    }
+    return if found { s[last_slash + 1..].copy() } else { s }
+}
+
+fn path_has_parent_ref(entry_path: String) -> bool {
+    let norm = entry_path.replace("\\", "/")
+    for seg in norm.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+/// Extracts only the `calcite` (or `calcite.exe`) executable from a `.tar.gz` or `.zip` release
+/// archive to `out_path` and marks it executable on POSIX.
+pub fn extract_binary(archive_bytes: own List<u8>, is_zip: bool, out_path: String) -> bool ! String {
+    var bin_bytes: List<u8>? = none
+    if is_zip {
+        let z = match Zip.open(archive_bytes) {
+            ok(v) => v,
+            err(e) => fail ("corrupt zip archive: {e}"),
+        }
+        let entries = z.entries()
+        var i: usize = 0
+        while i < entries.len() {
+            let e = entries[i].copy()
+            if not e.is_dir() and not path_has_parent_ref(e.name.copy()) {
+                let name = base_name(e.name.copy())
+                if name == "calcite.exe" or name == "calcite" {
+                    match z.read(i) {
+                        ok(data) => {
+                            bin_bytes = some(data)
+                            break
+                        },
+                        err(err_msg) => fail ("can't read {e.name} from zip: {err_msg}"),
+                    }
+                }
+            }
+            i += 1
+        }
+    } else {
+        let t = match Tar.open(archive_bytes) {
+            ok(v) => v,
+            err(e) => fail ("corrupt tar.gz archive: {e}"),
+        }
+        let entries = t.entries()
+        var i: usize = 0
+        while i < entries.len() {
+            let e = entries[i].copy()
+            if e.kind == TarKind.File and not path_has_parent_ref(e.name.copy()) {
+                let name = base_name(e.name.copy())
+                if name == "calcite" or name == "calcite.exe" {
+                    bin_bytes = some(t.read(i))
+                    break
+                }
+            }
+            i += 1
+        }
+    }
+    let data = bin_bytes else fail ("release archive doesn't contain a calcite binary")
+    if data.is_empty() {
+        fail ("extracted calcite binary is empty")
+    }
+    if let parent = path.parent_dir(out_path.copy()) {
+        match make_dir_all(parent) {
+            ok => {},
+            err(e) => fail ("can't create directory for {out_path}: {e}"),
+        }
+    }
+    match write(out_path.copy(), data) {
+        ok => {},
+        err(e) => fail ("can't write staged binary {out_path}: {e}"),
+    }
+    if os() != "windows" {
+        match set_mode(out_path, 0o755) {
+            ok => {},
+            err(e) => fail ("can't mark staged binary executable: {e}"),
+        }
+    }
+    return true
+}
+
+/// Checks whether the folder containing `exe_path` is writable before downloading an archive.
+pub fn check_writable_dir(exe_path: String) -> bool ! String {
+    let dir = path.parent_dir(exe_path.copy()) ?? String(".")
+    let probe = path.join(dir.copy(), ".calcite-update-probe-{unsafe { Timestamp.now() }.unix_ms}")
+    match write_text(probe.copy(), String("ok")) {
+        ok => {
+            match remove_file(probe) {
+                ok => {},
+                err(_) => {},
+            }
+            return true
+        },
+        err(e) => fail ("binary folder {dir} isn't writable ({e}); update the container/package or set restart-binary in calcite.properties"),
+    }
+}
+
+/// Atomically swaps `staged_path` into `exe_path`, saving the old executable at `prev_binary_path`
+/// for instant rollback. Works on Linux/macOS (atomic rename over running inode) and Windows
+/// (renaming the running `.exe` aside first).
+pub fn swap_in_binary(staged_path: String, exe_path: String) -> String ! String {
+    let prev = prev_binary_path(exe_path.copy())
+    if os() == "windows" {
+        if is_file(prev.copy()) {
+            match remove_file(prev.copy()) {
+                ok => {},
+                err(_) => {
+                    let older = "{prev}.old"
+                    match remove_file(older.copy()) {
+                        ok => {},
+                        err(_) => {},
+                    }
+                    match rename(prev.copy(), older) {
+                        ok => {},
+                        err(e) => fail ("can't move old backup {prev} aside: {e}"),
+                    }
+                },
+            }
+        }
+        match rename(exe_path.copy(), prev.copy()) {
+            ok => {},
+            err(e) => fail ("can't move running binary {exe_path} to {prev}: {e}"),
+        }
+        match rename(staged_path.copy(), exe_path.copy()) {
+            ok => return prev,
+            err(e) => {
+                match rename(prev.copy(), exe_path) {
+                    ok => {},
+                    err(_) => {},
+                }
+                fail ("can't move staged binary into place: {e}")
+            },
+        }
+    }
+    let prev_tmp = "{prev}.tmp"
+    match copy(exe_path.copy(), prev_tmp.copy()) {
+        ok => {},
+        err(e) => fail ("can't back up current binary to {prev}: {e}"),
+    }
+    match set_mode(prev_tmp.copy(), 0o755) {
+        ok => {},
+        err(_) => {},
+    }
+    match rename(prev_tmp, prev.copy()) {
+        ok => {},
+        err(e) => fail ("can't finalize binary backup {prev}: {e}"),
+    }
+    match rename(staged_path, exe_path) {
+        ok => return prev,
+        err(e) => fail ("can't swap new binary into place: {e}"),
+    }
+}
+
+/// Restores `prev_binary_path(exe_path)` back over `exe_path`.
+pub fn rollback_binary(exe_path: String) -> bool ! String {
+    let prev = prev_binary_path(exe_path.copy())
+    if not is_file(prev.copy()) {
+        fail ("no previous binary found at {prev}")
+    }
+    if os() == "windows" {
+        let failed = "{exe_path}.rollback.old"
+        match remove_file(failed.copy()) {
+            ok => {},
+            err(_) => {},
+        }
+        match rename(exe_path.copy(), failed.copy()) {
+            ok => {},
+            err(e) => fail ("can't move current binary aside for rollback: {e}"),
+        }
+        match rename(prev.copy(), exe_path) {
+            ok => return true,
+            err(e) => {
+                match rename(failed, prev) {
+                    ok => {},
+                    err(_) => {},
+                }
+                fail ("can't restore {prev}: {e}")
+            },
+        }
+    }
+    let tmp = "{exe_path}.rollback.tmp"
+    match copy(prev.copy(), tmp.copy()) {
+        ok => {},
+        err(e) => fail ("can't copy {prev} for rollback: {e}"),
+    }
+    match set_mode(tmp.copy(), 0o755) {
+        ok => {},
+        err(_) => {},
+    }
+    match rename(tmp, exe_path) {
+        ok => return true,
+        err(e) => fail ("can't restore previous binary: {e}"),
+    }
+}
+
+/// Snapshots `world_dir` into `{backups_root}/pre-upgrade-{from_version}-{unix_sec}/`, skipping
+/// `session.lock`, before a cross-version Minecraft upgrade runs DataFixers (CAL-1545).
+pub fn backup_world(world_dir: String, from_version: String, backups_root: String) -> String ! String {
+    if not is_dir(world_dir.copy()) {
+        fail ("world folder {world_dir} doesn't exist")
+    }
+    let stamp = unsafe { Timestamp.now() }.unix_ms / 1000
+    let dest = path.join(backups_root, "pre-upgrade-{from_version}-{stamp}")
+    match make_dir_all(dest.copy()) {
+        ok => {},
+        err(e) => fail ("can't create backup folder {dest}: {e}"),
+    }
+    let entries = match walk(world_dir.copy()) {
+        ok(list) => list,
+        err(e) => fail ("can't walk world folder {world_dir}: {e}"),
+    }
+    let prefix_len = world_dir.len()
+    for entry in entries {
+        if entry.path.len() <= prefix_len {
+            continue
+        }
+        var rel = entry.path[prefix_len..].copy()
+        while rel.starts_with("/") or rel.starts_with("\\") {
+            rel = rel[1..].copy()
+        }
+        if rel.is_empty() or rel == "session.lock" or rel.ends_with("/session.lock") or rel.ends_with("\\session.lock") {
+            continue
+        }
+        let target = path.join(dest.copy(), rel)
+        if is_dir(entry.path.copy()) {
+            match make_dir_all(target) {
+                ok => {},
+                err(e) => fail ("can't create backup subfolder: {e}"),
+            }
+        } else if is_file(entry.path.copy()) {
+            if let p = path.parent_dir(target.copy()) {
+                match make_dir_all(p) {
+                    ok => {},
+                    err(_) => {},
+                }
+            }
+            match copy(entry.path.copy(), target) {
+                ok => {},
+                err(e) => fail ("can't copy {entry.path} into backup: {e}"),
+            }
+        }
+    }
+    return dest
+}
+
+fn http_get_bytes(url: String, timeout_ms: u32, limit: usize) -> List<u8> ! String {
+    let headers: List<Header> = [
+        Header { name: String("User-Agent"), value: String("calcite-updater") },
+    ]
+    var req = get(url.copy(), headers, timeout_ms, limit, Version.Http1, 10, 10000, timeout_ms)
+    let resp = match req.wait() {
+        ok(r) => r,
+        err(e) => fail ("HTTP request to {url} failed: {e}"),
+    }
+    if resp.status < 200u32 or resp.status >= 300u32 {
+        fail ("{url} returned HTTP {resp.status}")
+    }
+    return resp.body
+}
+
+fn http_get_text(url: String, timeout_ms: u32) -> String ! String {
+    let bytes = try http_get_bytes(url.copy(), timeout_ms, MAX_META_BYTES)
+    let text = String.from_utf8(bytes) else fail ("{url} wasn't valid UTF-8")
+    return text
+}
+
+/// Fetches a release's `SHA256SUMS` and platform archive directly from `release_base`, verifies
+/// SHA-256, extracts the binary to `staging_binary_path(exe_path)`, and swaps it into place.
+pub fn download_verify_and_swap(release_base: String, tag: String, target: String, exe_path: String) -> String ! String {
+    if not valid_release_tag(tag.copy()) {
+        fail ("invalid release tag `{tag}`")
+    }
+    let file = archive_name(target.copy()) else fail ("unsupported platform target `{target}`")
+    _ = try check_writable_dir(exe_path.copy())
+
+    let sums_url = release_asset_url(release_base.copy(), tag.copy(), String("SHA256SUMS"))
+    let sums_text = try http_get_text(sums_url, 15000)
+    let expected = parse_sha256sums(sums_text, file.copy()) else fail ("SHA256SUMS for {tag} has no entry for {file}")
+
+    let asset_url = release_asset_url(release_base, tag.copy(), file.copy())
+    let archive = try http_get_bytes(asset_url, 120000, MAX_ARCHIVE_BYTES)
+    let actual = hex(sha256(archive))
+    if actual != expected {
+        fail ("SHA-256 mismatch for {file} in {tag}: expected {expected}, got {actual}")
+    }
+
+    let staged = staging_binary_path(exe_path.copy())
+    let is_zip = file.ends_with(".zip")
+    _ = try extract_binary(archive, is_zip, staged.copy())
+    return try swap_in_binary(staged, exe_path)
+}
+
+/// Future Phase 7 hook for updating plugins from the official Calcite plugin store.
+/// `update` leaves plugins pinned unless `--plugins` is passed; `upgrade` includes plugins by
+/// default unless `--no-plugins` is passed.
+fn plugin_sync_note(is_upgrade: bool, include_plugins: bool) -> String? {
+    if is_upgrade and not include_plugins {
+        return some(String("Skipping plugin upgrades (--no-plugins)"))
+    }
+    if not is_upgrade and include_plugins {
+        return some(String("Plugin store updates (--plugins) aren't active yet; updating the Calcite server binary only"))
+    }
+    return none
+}
+
+fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
+    for line in manifest.lines {
+        if line.version == mc_version {
+            return some(line.copy())
+        }
+    }
+    return none
+}
+
+fn find_newest_line(manifest: ReleaseManifest) -> VersionLine? {
+    var best: VersionLine? = none
+    for line in manifest.lines {
+        var better = true
+        if let cur = best {
+            better = compare_mc_versions(line.version.copy(), cur.version.copy()) > 0
+        }
+        if better {
+            best = some(line.copy())
+        }
+    }
+    return best
+}
+
+fn is_newer_same_version(line: VersionLine, current_commit: String, current_tag: String) -> bool {
+    if current_commit.is_empty() {
+        return true
+    }
+    if not line.commit.is_empty() and line.commit == current_commit {
+        return false
+    }
+    if not current_tag.is_empty() and line.tag == current_tag {
+        return false
+    }
+    return true
+}
+
+/// Commands queued from the server thread to the background `Updater` worker.
+pub enum UpdateMsg {
+    CheckUpdate
+    CheckUpgrade
+    ApplyUpdate { tag: String, include_plugins: bool, force: bool }
+    ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
+    Rollback
+    Stop
+}
+
+/// Events sent back from the background `Updater` worker to the server main loop.
+pub enum UpdateEvent {
+    Log(Level, String)
+    ReadyHotRestart { tag: String, commit: String, auto: bool }
+    ReadyColdUpgrade { target_version: String, tag: String, reason: String }
+}
+
+/// Runtime settings handed to the background `Updater` worker.
+pub struct UpdaterSetup {
+    pub manifest_url: String
+    pub release_base: String
+    pub exe_path: String
+    pub world_dir: String
+    pub backups_dir: String
+    pub auto_update: String
+    pub auto_upgrade: bool
+    pub initial_delay_ms: u64
+    pub check_interval_ms: u64
+    pub current_version: String
+    pub current_commit: String
+    pub current_tag: String
+    pub target: String
+}
+
+struct UpdaterWorker {
+    setup: UpdaterSetup
+    inbox: Receiver<UpdateMsg>
+    out: Sender<UpdateEvent>
+}
+
+impl UpdaterWorker {
+    fn log(self, level: Level, msg: String) {
+        var o = self.out.copy()
+        o.send(UpdateEvent.Log(level, msg.copy()))
+    }
+
+    fn fetch_manifest(self) -> ReleaseManifest ! String {
+        let text = try http_get_text(self.setup.manifest_url.copy(), 15000)
+        let parsed = parse_manifest(text) else fail ("couldn't parse release manifest from {self.setup.manifest_url}")
+        return parsed
+    }
+
+    fn handle_check_update(self, quiet_when_current: bool) {
+        let manifest = match self.fetch_manifest() {
+            ok(m) => m,
+            err(e) => {
+                if not quiet_when_current {
+                    self.log(Level.Warn, "Update check failed: {e}")
+                }
+                return
+            },
+        }
+        let line = match find_line(manifest.copy(), self.setup.current_version.copy()) {
+            some(l) => l,
+            none => {
+                if not quiet_when_current {
+                    self.log(Level.Info, "No published builds found for Minecraft {self.setup.current_version}")
+                }
+                return
+            },
+        }
+        let newer_mc = find_newest_line(manifest)
+        let cur_short = if self.setup.current_commit.len() >= 7 { self.setup.current_commit[..7].copy() } else if not self.setup.current_commit.is_empty() { self.setup.current_commit.copy() } else { String("dev") }
+        let lat_short = if line.commit.len() >= 7 { line.commit[..7].copy() } else { line.commit.copy() }
+        if is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
+            let changes_note = if line.changes > 0 { ", {line.changes} changes" } else { String() }
+            self.log(Level.Info, "Update available for Minecraft {self.setup.current_version}: {line.tag} ({lat_short}{changes_note}; running {cur_short}). Run 'update' to hot-restart.")
+        } else if not quiet_when_current {
+            self.log(Level.Info, "Calcite is up to date on Minecraft {self.setup.current_version} ({line.tag}, {lat_short})")
+        }
+        if let newest = newer_mc {
+            if compare_mc_versions(newest.version.copy(), self.setup.current_version.copy()) > 0 {
+                self.log(Level.Info, "Newer Minecraft version available: {newest.version} ({newest.tag}). Run 'upgrade {newest.version}' to upgrade.")
+            }
+        }
+    }
+
+    fn handle_check_upgrade(self) {
+        let manifest = match self.fetch_manifest() {
+            ok(m) => m,
+            err(e) => {
+                self.log(Level.Warn, "Upgrade check failed: {e}")
+                return
+            },
+        }
+        var newer = List<String>()
+        for line in manifest.lines {
+            if compare_mc_versions(line.version.copy(), self.setup.current_version.copy()) > 0 {
+                newer.push("{line.version} ({line.tag})")
+            }
+        }
+        if newer.is_empty() {
+            self.log(Level.Info, "Minecraft {self.setup.current_version} is already the newest available Calcite version")
+        } else {
+            self.log(Level.Info, "Available Minecraft upgrades from {self.setup.current_version}: {newer.join(", ")}. Run 'upgrade' or 'upgrade <version>'.")
+        }
+    }
+
+    fn handle_apply_update(mut self, tag_override: String, include_plugins: bool, force: bool, auto: bool) {
+        if self.setup.target.is_empty() {
+            self.log(Level.Error, "Can't update: this platform has no published Calcite release archive")
+            return
+        }
+        if self.setup.current_commit.is_empty() and not force {
+            if not auto {
+                self.log(Level.Warn, "This is a local development build (not a stamped release). Run 'update --force' to replace it with the latest Minecraft {self.setup.current_version} build.")
+            }
+            return
+        }
+        let manifest = match self.fetch_manifest() {
+            ok(m) => m,
+            err(e) => {
+                if not auto {
+                    self.log(Level.Error, "Update failed: {e}")
+                }
+                return
+            },
+        }
+        var chosen_tag = tag_override.copy()
+        var chosen_commit = String()
+        if chosen_tag.is_empty() {
+            let line = match find_line(manifest, self.setup.current_version.copy()) {
+                some(l) => l,
+                none => {
+                    if not auto {
+                        self.log(Level.Error, "No published builds found for Minecraft {self.setup.current_version}")
+                    }
+                    return
+                },
+            }
+            if not force and not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
+                if not auto {
+                    self.log(Level.Info, "Already on the latest Minecraft {self.setup.current_version} build ({line.tag})")
+                }
+                return
+            }
+            chosen_tag = line.tag
+            chosen_commit = line.commit
+        } else if not valid_release_tag(chosen_tag.copy()) {
+            self.log(Level.Error, "Refusing invalid release tag `{chosen_tag}`")
+            return
+        }
+        if let note = plugin_sync_note(false, include_plugins) {
+            self.log(Level.Info, note)
+        }
+        self.log(Level.Info, "Downloading {chosen_tag} ({self.setup.target}) from GitHub Releases...")
+        match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
+            ok(prev) => {
+                self.log(Level.Info, "Verified SHA-256 and staged {chosen_tag} (previous binary saved at {prev})")
+                self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
+            },
+            err(e) => self.log(Level.Error, "Update failed: {e}"),
+        }
+    }
+
+    fn handle_apply_upgrade(mut self, target_version: String, do_backup: bool, include_plugins: bool, force: bool) {
+        if self.setup.target.is_empty() {
+            self.log(Level.Error, "Can't upgrade: this platform has no published Calcite release archive")
+            return
+        }
+        let manifest = match self.fetch_manifest() {
+            ok(m) => m,
+            err(e) => {
+                self.log(Level.Error, "Upgrade failed: {e}")
+                return
+            },
+        }
+        let chosen = if target_version.is_empty() {
+            find_newest_line(manifest)
+        } else {
+            find_line(manifest, target_version.copy())
+        }
+        let line = match chosen {
+            some(l) => l,
+            none => {
+                if target_version.is_empty() {
+                    self.log(Level.Error, "No upgrade releases found")
+                } else {
+                    self.log(Level.Error, "No published Calcite release found for Minecraft {target_version}")
+                }
+                return
+            },
+        }
+        let cmp = compare_mc_versions(line.version.copy(), self.setup.current_version.copy())
+        if cmp < 0 {
+            self.log(Level.Error, "Refusing to downgrade from Minecraft {self.setup.current_version} to {line.version}: Minecraft world saves can't safely downgrade")
+            return
+        }
+        if cmp == 0 and not force {
+            self.log(Level.Info, "Already on Minecraft {self.setup.current_version}. Use 'update' for same-version builds.")
+            return
+        }
+        if let note = plugin_sync_note(true, include_plugins) {
+            self.log(Level.Info, note)
+        }
+        if do_backup {
+            self.log(Level.Info, "Backing up world {self.setup.world_dir} before upgrading to Minecraft {line.version}...")
+            match backup_world(self.setup.world_dir.copy(), self.setup.current_version.copy(), self.setup.backups_dir.copy()) {
+                ok(dest) => self.log(Level.Info, "World backup saved to {dest}"),
+                err(e) => {
+                    self.log(Level.Error, "Pre-upgrade backup failed ({e}); aborting upgrade (use --no-backup to skip)")
+                    return
+                },
+            }
+        }
+        self.log(Level.Info, "Downloading Minecraft {line.version} ({line.tag}, {self.setup.target}) from GitHub Releases...")
+        match download_verify_and_swap(self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
+            ok(prev) => {
+                self.log(Level.Info, "Verified SHA-256 and staged Minecraft {line.version} ({line.tag}; previous binary saved at {prev})")
+                let reason = "Server upgraded to Minecraft {line.version}. Update your client and rejoin."
+                self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
+            },
+            err(e) => self.log(Level.Error, "Upgrade failed: {e}"),
+        }
+    }
+
+    fn handle_rollback(mut self) {
+        match rollback_binary(self.setup.exe_path.copy()) {
+            ok(_) => {
+                self.log(Level.Info, "Restored previous binary; hot-restarting...")
+                self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
+            },
+            err(e) => self.log(Level.Error, "Rollback failed: {e}"),
+        }
+    }
+
+    fn run_auto_tick(mut self) {
+        if self.setup.auto_update == "apply" {
+            self.handle_apply_update(String(), false, false, true)
+        } else if self.setup.auto_update == "check" {
+            self.handle_check_update(true)
+        }
+    }
+}
+
+impl Task for UpdaterWorker {
+    fn run(own self) {
+        var me = self
+        thread.set_name("updater")
+        let auto_enabled = me.setup.auto_update == "check" or me.setup.auto_update == "apply"
+        var next_auto_ms: i64 = if auto_enabled {
+            unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.initial_delay_ms)
+        } else {
+            0
+        }
+        loop {
+            if unsafe { thread.stopping() } {
+                return
+            }
+            let msg: UpdateMsg? = if auto_enabled {
+                let now = unsafe { Timestamp.now() }.unix_ms
+                if now >= next_auto_ms {
+                    me.run_auto_tick()
+                    next_auto_ms = unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.check_interval_ms)
+                    me.inbox.next()
+                } else {
+                    let wait_ms = next_auto_ms - now
+                    let cap_ms: i64 = if wait_ms > 5000i64 { 5000i64 } else { wait_ms }
+                    unsafe { me.inbox.wait_for(u64.wrap(cap_ms) * 1000000) }
+                }
+            } else {
+                me.inbox.wait()
+            }
+            let m = msg else continue
+            match m {
+                UpdateMsg.Stop => return,
+                UpdateMsg.CheckUpdate => me.handle_check_update(false),
+                UpdateMsg.CheckUpgrade => me.handle_check_upgrade(),
+                UpdateMsg.ApplyUpdate { tag, include_plugins, force } => me.handle_apply_update(tag, include_plugins, force, false),
+                UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => me.handle_apply_upgrade(target_version, backup, include_plugins, force),
+                UpdateMsg.Rollback => me.handle_rollback(),
+            }
+        }
+    }
+}
+
+/// Running background updater service owned by the server main loop.
+pub struct Updater {
+    to: Sender<UpdateMsg>
+    from: Receiver<UpdateEvent>
+    worker: Thread
+}
+
+impl Updater {
+    /// Spawns the background updater thread with default endpoints for the running binary.
+    pub fn start(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool) -> Updater {
+        return Updater.start_with(UpdaterSetup {
+            manifest_url: String(DEFAULT_MANIFEST_URL),
+            release_base: String(DEFAULT_RELEASE_BASE),
+            exe_path: exe_path.copy(),
+            world_dir: world_dir.copy(),
+            backups_dir: String("backups"),
+            auto_update: auto_update.copy(),
+            auto_upgrade: auto_upgrade,
+            initial_delay_ms: AUTO_CHECK_INITIAL_MS,
+            check_interval_ms: AUTO_CHECK_INTERVAL_MS,
+            current_version: game_version(),
+            current_commit: String(BUILD_COMMIT),
+            current_tag: String(BUILD_TAG),
+            target: current_target() ?? String(),
+        })
+    }
+
+    /// Spawns the background updater thread with explicit setup (for tests).
+    pub fn start_with(setup: own UpdaterSetup) -> Updater {
+        let inbox = Receiver<UpdateMsg>()
+        let to = inbox.sender()
+        let from = Receiver<UpdateEvent>()
+        let out = from.sender()
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out }) }
+        return Updater { to: to, from: from, worker: worker }
+    }
+
+    /// Queues a command for the background updater thread.
+    pub fn send(mut self, msg: own UpdateMsg) {
+        self.to.send(msg)
+    }
+
+    /// Takes the next completed event without blocking.
+    pub fn next_event(mut self) -> UpdateEvent? {
+        return self.from.next()
+    }
+
+    /// Signals the background worker to exit and joins it cleanly.
+    pub fn stop(own self) {
+        var me = self
+        me.to.send(UpdateMsg.Stop)
+        me.to.close()
+        me.worker.join()
+    }
+}
+
+/// Human-readable build identity line (used by startup/check helpers).
+pub fn current_build_summary() -> String {
+    if is_release_build() {
+        return "{game_version()} ({BUILD_TAG}, {short_commit()}, {BUILD_CHANNEL})"
+    }
+    return "{game_version()} (dev)"
+}

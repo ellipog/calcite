@@ -1,0 +1,36 @@
+import { fetchReleaseCatalog } from '@/lib/releases';
+
+// Lightweight edge-cached release index for Calcite's self-updater (`update` and `upgrade`,
+// CAL-1543). Exposes only version lines, tags, commits, and metadata so servers on shared hosting
+// IPs avoid GitHub's 60 req/hr unauthenticated API limit. Download URLs are intentionally omitted:
+// Calcite validates tags itself and fetches archives and SHA256SUMS directly over HTTPS from
+// https://github.com/ellipog/calcite/releases/download/<tag>/.
+
+export async function GET() {
+	const lines = await fetchReleaseCatalog();
+	const payload = {
+		latest_version: lines[0]?.version ?? null,
+		lines: lines.map((line) => {
+			const newest = line.builds[0] ?? null;
+			return {
+				version: line.version,
+				kind: line.kind,
+				tag: line.tag,
+				commit: newest?.nightly?.commit ?? '',
+				built: newest?.nightly?.built ?? newest?.publishedAt ?? '',
+				changes: newest?.nightly?.changes?.length ?? 0,
+				builds: line.builds.slice(0, 10).map((b) => ({
+					tag: b.tag,
+					commit: b.nightly?.commit ?? '',
+					built: b.nightly?.built ?? b.publishedAt,
+					changes: b.nightly?.changes?.length ?? 0,
+				})),
+			};
+		}),
+	};
+	return Response.json(payload, {
+		headers: {
+			'Cache-Control': 'public, max-age=60, s-maxage=300',
+		},
+	});
+}
