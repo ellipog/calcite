@@ -1,0 +1,155 @@
+/// Tests for standalone docs/parity/ gaps closed in CAL-29:
+/// 1. `build_perf_zip` and `/perf start` + `/perf stop`: writes `system.txt`,
+///    `server/profiling.txt`, `server/metrics/ticking.csv`,
+///    `server/metrics/event-loops.csv`, and `server/ticks.csv`.
+/// 2. `Entities.snap_at` for `BlockAttachedEntity` (`Hanging` and `LeashKnot`)
+///    summoned by `SummonEntityEffect`.
+/// 3. `Entities.remove` recording `GoneName` for non-mob damage entities so
+///    `CombatTracker` preserves names even when level entities were taken out.
+/// 4. Cross-dimension `/waypoint modify` + `/waypoint list` tracking a non-player
+///    entity in another dimension.
+/// 5. `ServerboundDebugSubscriptionRequest` (`game_event_listeners`) delivering
+///    an allay's listener radius immediately when moved across sections via `/ride`.
+module test.cal_29_parity
+
+import protocol.play.{ServerboundDebugSubscriptionRequest}
+import protocol.state.{State}
+import server.access.{Access}
+import server.log.{Entry}
+import server.network.{build_perf_zip}
+import std.crypto.{RsaKey}
+import std.fs.{glob, read, remove_dir_all, temp_dir}
+import std.zip.{Zip}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.crystal.{EndCrystal}
+import world.entities.{Entities}
+import world.hanging.{FRAME, Hanging, SOUTH}
+import world.knot.{LeashKnot}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("cal_29_parity: {msg}")
+    }
+}
+
+fn entry_text(z: Zip, name: str) -> String {
+    let bytes = z.read_named(String(name))!
+    return String.from_utf8(bytes) ?? panic("non-UTF-8 zip entry {name}")
+}
+
+fn test_perf_report_zip() {
+    let raw = build_perf_zip(String("26.4"), 20, 100, 1.0, [1000000u64, 2500000u64])
+    let z = Zip.open(raw)!
+    check(z.find(String("system.txt")) != none, String("missing system.txt"))
+    check(z.find(String("server/profiling.txt")) != none, String("missing server/profiling.txt"))
+    check(z.find(String("server/metrics/ticking.csv")) != none, String("missing server/metrics/ticking.csv"))
+    check(z.find(String("server/metrics/event-loops.csv")) != none, String("missing server/metrics/event-loops.csv"))
+    check(z.find(String("server/ticks.csv")) != none, String("missing server/ticks.csv"))
+
+    let prof = entry_text(z, "server/profiling.txt")
+    check(prof.contains("---- Minecraft Profiler Results ----"), String("profiling.txt missing header"))
+    check(prof.contains("Version: 26.4\n"), String("profiling.txt missing version"))
+    check(prof.contains("Time span: 1000 ms\n"), String("profiling.txt missing time span"))
+    check(prof.contains("Tick span: 20 ticks\n"), String("profiling.txt missing tick span"))
+    check(prof.contains("[00] tick(20/1) - 100.00%/100.00%\n"), String("profiling.txt missing tick entry"))
+
+    let ticking = entry_text(z, "server/metrics/ticking.csv")
+    check(ticking == "@tick,ticktime\r\n100,1000000.0\r\n101,2500000.0\r\n", "unexpected ticking.csv: {ticking}")
+
+    let loops = entry_text(z, "server/metrics/event-loops.csv")
+    check(loops == "@tick,Server-pending-tasks\r\n100,0.0\r\n101,0.0\r\n", "unexpected event-loops.csv: {loops}")
+}
+
+fn test_snap_at_block_attached() {
+    var es = Entities.new()
+    es.add_hanging(Hanging.frame(1, 11, FRAME, (0, 0, 0), SOUTH))
+    es.add_knot(LeashKnot.made(2, 22, (0, 0, 0)))
+
+    es.snap_at(1, 12.25, 65.5, -4.75)
+    es.snap_at(2, 7.2, 70.1, 3.8)
+
+    let h = es.hanging_of(1) ?? panic("missing frame 1")
+    check(h.at == (12, 65, -5), "frame block_pos did not update on snap_at: {h.at}")
+
+    let k = es.lend_knot(2) ?? panic("missing knot 2")
+    check(k.at == (7, 70, 3), "knot block_pos did not update on snap_at: {k.at}")
+    check(k.body.x == 7.5 and k.body.y == 70.375 and k.body.z == 3.5, String("knot body pos did not snap"))
+    es.give_back_knot(k)
+}
+
+fn test_gone_names_non_mob() {
+    var es = Entities.new()
+    let c = EndCrystal.placed(42, 99, 1.5, 64.0, 2.5)
+    es.add_crystal(c)
+    es.remove(42)
+    let g = es.gone_name(42) ?? panic("expected gone_name for removed end crystal")
+    check(g.kind == "minecraft:end_crystal", "unexpected gone_name kind: {g.kind}")
+}
+
+fn test_live_server_parity(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal-29-live"), String("Tester"))
+    var rig = made
+    rig.console(String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // 1. Cross-dimension `/waypoint modify` + `/waypoint list` for a non-player mob.
+    rig.console(String("execute in minecraft:the_nether run summon minecraft:cow 8 70 8 \{NoAI:1b,CustomName:\"NetherCow\",attributes:[\{id:\"minecraft:waypoint_transmit_range\",base:100.0\}]\}"))
+    rig.tick_n(2)
+    let mod_reply = answer(mut rig, String("execute in minecraft:overworld run waypoint modify @e[type=minecraft:cow,limit=1] color red"))
+    check(mod_reply.contains("Waypoint color is now red"), "expected waypoint modify success, got: {mod_reply}")
+    let list_reply = answer(mut rig, String("execute in minecraft:overworld run waypoint list"))
+    check(list_reply.contains("NetherCow") and not list_reply.contains("No waypoints"), "expected cross-dim cow in waypoint list, got: {list_reply}")
+
+    // 2. `game_event_listeners` (ID 13) receives `debug_entity_value` immediately when a vehicle
+    //    carrying an allay is teleported across a chunk section boundary.
+    rig.console(String("op Tester"))
+    rig.tick()
+    rig.send_fast(c, packet(ServerboundDebugSubscriptionRequest { subscriptions: [13] }, State.Play))
+    rig.tick_n(3)
+    rig.console(String("summon minecraft:allay 0.5 -60 0.5 \{NoAI:1b,Tags:[\"cal29_allay\"]\}"))
+    rig.console(String("summon minecraft:oak_boat 4.5 -60 0.5 \{Tags:[\"cal29_boat\"]\}"))
+    rig.tick_n(2)
+    let ride_reply = answer(mut rig, String("ride @e[tag=cal29_allay,limit=1] mount @e[tag=cal29_boat,limit=1]"))
+    check(ride_reply.contains("started riding"), "expected ride mount success, got: {ride_reply}")
+    rig.tick_n(2)
+    rig.clients[c].heard.clear()
+    rig.clients[c].listening = true
+    let tp_reply = answer(mut rig, String("tp @e[tag=cal29_boat,limit=1] 20.5 -60 0.5"))
+    check(tp_reply.contains("Teleported"), "expected boat tp success, got: {tp_reply}")
+    check(rig.clients[c].heard.contains("debug/entity_value"), "expected immediate debug/entity_value when riding allay moves across sections, heard: {rig.clients[c].heard}")
+
+    // 3. `/perf start` + `/perf stop` writes vanilla profiling report zip.
+    let perf_dir = temp_dir()!
+    var access_lines = List<Entry>()
+    rig.server.set_access(Access.load(perf_dir.copy(), false, mut access_lines))
+    let perf_start = answer(mut rig, String("perf start"))
+    check(perf_start.contains("10-second performance profiling"), "expected perf start, got: {perf_start}")
+    rig.tick_n(3)
+    _ = answer(mut rig, String("perf stop"))
+    rig.tick_n(2)
+    let zips = glob("{perf_dir}/debug/profiling/*.zip")!
+    check(not zips.is_empty(), String("expected perf report zip in debug/profiling"))
+    let zbytes = read(zips[0].copy())!
+    let z = Zip.open(zbytes)!
+    check(z.find(String("server/profiling.txt")) != none, String("live perf zip missing server/profiling.txt"))
+    check(z.find(String("server/metrics/ticking.csv")) != none, String("live perf zip missing server/metrics/ticking.csv"))
+    check(z.find(String("server/metrics/event-loops.csv")) != none, String("live perf zip missing server/metrics/event-loops.csv"))
+    remove_dir_all(perf_dir)!
+
+    let logs = rig.server.take_logs()
+    for e in logs {
+        check(not e.message.contains("isn't in Calcite yet"), "unexpected missing notice: {e.message}")
+    }
+    stopped(mut rig)
+}
+
+pub fn main() {
+    test_perf_report_zip()
+    test_snap_at_block_attached()
+    test_gone_names_non_mob()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_live_server_parity(v, rsa)
+    println("ok")
+}

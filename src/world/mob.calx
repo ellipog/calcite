@@ -1015,6 +1015,26 @@ pub fn raiders_tagged(raiders: List<u32>?, kind: u32, species: i32) -> bool {
     }
 }
 
+/// Whether the entity type `kind`, of the kind `species`, is of `#candidate_for_iron_golem_gift`
+/// (`OfferFlowerGoal.canUse`): as `candidates` has it, the world's, or vanilla's (`villager` and
+/// `copper_golem`) where that's none (CAL-1448).
+pub fn iron_golem_gift_candidate(candidates: List<u32>?, kind: u32, species: i32) -> bool {
+    return match candidates {
+        some(types) => types.contains(kind),
+        none => species == VILLAGER or species == COPPER_GOLEM,
+    }
+}
+
+/// Whether the entity type `kind`, of the kind `species`, is of `#accepts_iron_golem_gift`
+/// (`OfferFlowerGoal.stop`): as `acceptors` has it, the world's, or vanilla's (`copper_golem`)
+/// where that's none (CAL-1448).
+pub fn iron_golem_gift_acceptor(acceptors: List<u32>?, kind: u32, species: i32) -> bool {
+    return match acceptors {
+        some(types) => types.contains(kind),
+        none => species == COPPER_GOLEM,
+    }
+}
+
 /// Whether the kind `species` is an illager, `AbstractIllager`: a vindicator, a pillager or an
 /// evoker (CAL-200), or an illusioner (CAL-486).
 pub fn illager_kind(species: i32) -> bool {
@@ -2418,11 +2438,12 @@ impl Mob {
             if species == WITHER_BOSS {
                 // `WitherBoss` (CAL-401): its boss bar made as its fields are, its UUID drawn from
                 // its own random, `createInsecureUUID`; its health its most, 300; and 50 experience,
-                // `xpReward`.
+                // `xpReward`. `WitherBoss.addEffect` always returns false (CAL-1422).
                 mb.wither.bar = insecure_uuid(mut mb.living.body.random)
                 mb.living.body.bar = some(mb.wither.bar)
                 // Its bar named as it is as it's made, `getDisplayName` (CAL-694).
                 mb.living.body.bar_name = some(entity_display_name(String("minecraft:wither"), JavaUuid.new(mb.living.body.uuid.0, mb.living.body.uuid.1), none))
+                mb.living.takes_effects = false
             }
             if species == PIGLIN {
                 // `AbstractPiglin`'s constructor (CAL-200): it may pick up loot; its brain, as a
@@ -24541,7 +24562,7 @@ impl Mob {
             },
             Goal.Flower(g) => {
                 var s = g
-                answer = self.flower_goal(mut s, call, f, m, blocks, sounds.len())
+                answer = self.flower_goal(mut s, call, lf, f, m, blocks, players, sounds.len())
                 self.put_goal(t, i, Goal.Flower(s))
             },
             Goal.Defend(g) => {
@@ -30107,7 +30128,7 @@ impl Mob {
         if e.id != INSTANT_HEALTH and e.id != INSTANT_DAMAGE {
             return
         }
-        let amplifier = e.amplifier()
+        let amplifier = e.amplifier() & 31
         if (e.id == INSTANT_DAMAGE) == self.living.inverted(lf) {
             let amount = i32.saturate(f64(4 << amplifier) + 0.5)
             self.living.heal(lf, f32.nearest(amount))
@@ -34440,7 +34461,7 @@ impl Mob {
     // the copper golem the poppy, `IronGolemGift`. Within 6 is 6 by how visible they are to it,
     // 2 at least, and they must be in its sight, `OFFER_TARGET_CONTEXT`'s `forNonCombat().range(6)`
     // (CAL-714).
-    fn flower_goal<B: CollisionBlocks + MobLight>(mut self, g: mut Flower, call: i32, f: Facts, m: MovementStates, blocks: B, heard: usize) -> bool {
+    fn flower_goal<B: CollisionBlocks + MobLight>(mut self, g: mut Flower, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, heard: usize) -> bool {
         if call == GOAL_CAN_USE {
             if not blocks.bright_outside() or self.living.body.random.next_int_below(8000) != 0 {
                 return false
@@ -34450,8 +34471,9 @@ impl Mob {
             var best = f64.INFINITY
             g.entity = none
             let kind = i32.wrap(self.living.kind)
+            let me = self.looker()
             for p in self.prey.copy() {
-                if (p.species != VILLAGER and p.species != COPPER_GOLEM) or p.dead or p.spectator {
+                if not iron_golem_gift_candidate(lf.iron_golem_gift_candidates, p.kind, p.species) or p.dead or p.spectator or p.elsewhere {
                     continue
                 }
                 let pb = p.bounds ?? b
@@ -34463,13 +34485,35 @@ impl Mob {
                 if d > within * within {
                     continue
                 }
-                let me = self.looker()
                 if not sees_player(m, f, blocks, mut self.sensing, me, p) {
                     continue
                 }
                 if d < best {
                     best = d
                     g.entity = some(p.id)
+                }
+            }
+            if iron_golem_gift_candidate(lf.iron_golem_gift_candidates, lf.player_kind, -1) {
+                for p in players {
+                    if p.dead or p.spectator or p.elsewhere {
+                        continue
+                    }
+                    let pb = p.bounds ?? b
+                    if not pb.intersects(b.min_x - 6.0, b.min_y - 2.0, b.min_z - 6.0, b.max_x + 6.0, b.max_y + 2.0, b.max_z + 6.0) {
+                        continue
+                    }
+                    let d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) + (p.z - z) * (p.z - z)
+                    let within = (6.0 * p.visibility(kind)).max(2.0)
+                    if d > within * within {
+                        continue
+                    }
+                    if not sees_player(m, f, blocks, mut self.sensing, me, p) {
+                        continue
+                    }
+                    if d < best {
+                        best = d
+                        g.entity = some(p.id)
+                    }
                 }
             }
             self.offered_to = g.entity
@@ -34488,7 +34532,7 @@ impl Mob {
                     if let at = player_at(self.prey, id) {
                         let p = self.prey[at].copy()
                         let b = self.living.body.bounding_box()
-                        if p.species == COPPER_GOLEM and (p.bounds ?? b).intersects(b.min_x - 6.0, b.min_y - 2.0, b.min_z - 6.0, b.max_x + 6.0, b.max_y + 2.0, b.max_z + 6.0) {
+                        if p.species >= 0 and iron_golem_gift_acceptor(lf.iron_golem_gift_acceptors, p.kind, p.species) and (p.bounds ?? b).intersects(b.min_x - 6.0, b.min_y - 2.0, b.min_z - 6.0, b.max_x + 6.0, b.max_y + 2.0, b.max_z + 6.0) {
                             self.living.show(Shown.IronGolemGift(id), heard)
                         }
                     }
@@ -34503,6 +34547,9 @@ impl Mob {
             if let id = g.entity {
                 if let at = player_at(self.prey, id) {
                     let p = self.prey[at].copy()
+                    g.seen = some((p.x, p.y + f64(p.eyes), p.z))
+                } else if let at = player_at(players, id) {
+                    let p = players[at].copy()
                     g.seen = some((p.x, p.y + f64(p.eyes), p.z))
                 }
                 if let (x, y, z) = g.seen {
@@ -35622,7 +35669,7 @@ impl Mob {
         // A wither's bar named so too, `WitherBoss.setCustomName` (CAL-694).
         _ = self.bar_named()
         self.persistence_required = true
-        return Interaction { result: INTERACT_SUCCESS, used: true }
+        return Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true }
     }
 
     /// `bossEvent.setName(getDisplayName())` of a wither with a bar, as `setCustomName` and
@@ -36868,7 +36915,7 @@ impl Mob {
             bounds: some(self.living.body.bounding_box()), y_rot: self.living.y_head_rot,
             x_rot: self.living.body.x_rot, vx: vx, vz: vz, health: self.living.health(),
             effects: effects, invisible: invisible, armor_cover: f32.nearest(worn) / 4.0f32,
-            mob: true, species: self.species, baby: self.baby(), in_water: self.living.body.in_water,
+            mob: true, species: self.species, kind: self.living.kind, baby: self.baby(), in_water: self.living.body.in_water,
             color: if self.species == SHEEP { self.color() } else { -1 },
             scared: self.scared(),
             // Whether it sleeps, `isSleeping`, a villager in its bed or a fox (CAL-201); and the
@@ -42600,6 +42647,11 @@ impl Mob {
             // `startConverting` broadcasts event 16 as it loads, which those watching it hear
             // where `data` changes it; a fresh one's, `loaded`, no one does (CAL-1034).
             self.living.show(Shown.Event(16), 0)
+        } else {
+            // `ZombieVillager.readAdditionalSaveData`: clear converting state when `ConversionTime`
+            // is `-1`, e.g. via `/data` on an already-converting zombie villager (CAL-1448).
+            self.living.data.set(MONSTER_OWN + 4, Value.Bool(false))
+            self.cure_time = -1
         }
         self.villager_xp = int_or(tag, "Xp", 0)
     }

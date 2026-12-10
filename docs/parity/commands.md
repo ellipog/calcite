@@ -5,8 +5,6 @@ Checked against `oracle/decompiled/26.3` and Calcite at `0061b505`. Every execut
 | vanilla thing (class or command form) | what Calcite lacks | where in Calcite (file:line, or "none") | rough size |
 | --- | --- | --- | --- |
 | **Commands: forms that run but only partly** | | | |
-| `jfr start` / `jfr stop` (`JfrCommand`, registered when `JvmProfiler.INSTANCE.isAvailable()`) | Calcite registers the node but always answers as a JVM without Flight Recorder: `commands.jfr.start.failed` and `commands.jfr.dump.failed`. No recording is made | `src/server/network.calx:53365-53368` | m |
-| `perf start` / `perf stop` (`PerfCommand`, `MetricsRecorder` -> `saveResults`) | The report zip holds `system.txt` and Calcite's own `server/ticks.csv`; vanilla's `server/profiling.txt`, metric CSVs and sampler output aren't written | `src/server/network.calx:53420-53426` | s |
 | **Execute** | | | |
 | `execute if\|unless predicate <predicate>` (`checkCustomPredicate`) | Runs with the source's entity, a player or another, and the scores, storages, attributes and clocks the predicate reads; inherits the loot-condition and entity-predicate gaps below | `src/server/network.calx:54657` (`command_params`) | (counted below) |
 | **Loot conditions / predicates (`LootItemConditionTypes`)** | | | |
