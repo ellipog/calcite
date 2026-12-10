@@ -171,7 +171,7 @@ export default function Components() {
 							<Accordion
 								items={[
 									{ q: 'Is it vanilla?', a: "It's a new server that aims to match vanilla to the tick, and the oracle rig checks it against the real thing." },
-									{ q: 'How fast is its worldgen?', a: "150.6 chunks a second on one thread and 2,022 on 32, with vanilla's worldgen, on our benchmark." },
+									{ q: 'How fast is its worldgen?', a: "484.9 chunks a second on one thread and 3,824 on 32, with vanilla's worldgen, on our benchmark." },
 									{ q: 'Where does progress show?', a: 'In the terminal, and in chat now and then. Never in a boss bar.' },
 								]}
 							/>
@@ -220,12 +220,12 @@ export default function Components() {
 					<Sub>Data</Sub>
 					<Panel label="Table · point at a row">
 						<Table
-							columns={[{ label: 'threads' }, { label: 'chunks/s', num: true }, { label: 'peak memory', num: true }]}
-							rows={DATA.worldgen.runs.map((r) => [r.threads, fmt(r.cps), `${Math.round(r.mem)} MiB`])}
+							columns={[{ label: 'threads' }, { label: 'chunks/s', num: true }, { label: 'CPU time', num: true }]}
+							rows={DATA.worldgen.runs.map((r) => [r.threads, fmt(r.cps), `${r.cpu} s`])}
 							strong={DATA.worldgen.runs.length - 1}
 						/>
 						<Disclosure summary="Where these come from" className="mt-4">
-							<p className="note">bench/results/worldgen-windows.json at {DATA.worldgen.commit}: vanilla&apos;s worldgen through the whole server, on the reference machine.</p>
+							<p className="note">bench/results/worldgen-linux.json at {DATA.worldgen.commit}: vanilla&apos;s worldgen through the whole server, on the reference machine.</p>
 						</Disclosure>
 					</Panel>
 				</section>

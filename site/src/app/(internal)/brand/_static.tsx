@@ -183,7 +183,7 @@ export function Type() {
 						<b className="block font-medium">Mono</b>DM Mono 400 / 500 · 13
 					</div>
 					<div className="font-mono text-[13px] leading-[1.8]">
-						150.6 · 1,014.1 · 2,022.1 chunks/s at 1 · 8 · 32 threads
+						484.9 · 3,012.7 · 3,824.4 chunks/s at 1 · 8 · 32 threads
 						<br />
 						LABELS IN CAPS, TRACKED 0.06EM
 					</div>

@@ -81,7 +81,7 @@ export const CLIENT_JA: ClientDict = {
 		chunksPerSec: '毎秒 {v} チャンク',
 		atCommit: '{commit} 時点',
 		asFast: '{x}× 高速',
-		threadsChartLabel: '折れ線グラフ：スレッド数ごとのバニラワールド生成速度（チャンク/秒）、現在と {commit} の比較',
+		threadsChartLabel: '折れ線グラフ：スレッド数ごとのバニラワールド生成速度（チャンク/秒）、Calcite と C2ME の比較',
 		atMost: '最大 {v} MiB',
 		ofCpu: 'CPU {v} 秒',
 		secondsOfCpu: 'CPU 時間 {v} 秒',

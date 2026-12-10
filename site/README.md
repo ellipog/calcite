@@ -39,9 +39,9 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 
 ### Benchmark numbers
 
-`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` and from two places in `bench/README.md`: the light table, and the line that starts "At 868e0a0 these were". If either moves or changes shape the script stops with an error saying which, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json` and `others-worldgen-linux.json`, plus the Windows client and bot runs) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
 
-A newly recorded run (`py -I bench/<name>.py --record`) shows on the site with the next build.
+A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/run.calx --record`, etc.) shows on the site with the next build.
 
 ### The guide
 

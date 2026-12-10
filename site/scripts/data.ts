@@ -9,15 +9,16 @@ const read = (f: string) => JSON.parse(readFileSync(`../bench/results/${f}`, 'ut
 const r1 = (v: number) => Math.round(v * 10) / 10;
 const short = (c: string) => String(c).slice(0, 7);
 
-const client = read('client-windows.json'), gen = read('worldgen-windows.json'), packs = read('terralith-windows.json');
-const others = read('others-windows.json'), botsW = read('bots-windows.json'), botsL = read('bots-linux.json');
+const client = read('client-windows.json'), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json');
+const packs = read('terralith-linux.json'), others = read('others-linux.json');
+const botsW = read('bots-windows.json'), botsL = read('bots-linux.json');
 
 const machine = {
-	cpu: String(gen.machine.cpu).replace(/^13th Gen Intel\(R\) Core\(TM\) /, ''),
-	cores: gen.machine.cores,
-	threads: gen.machine.threads,
-	memory: Math.round(gen.machine.memory_gib),
-	os: String(gen.machine.os).startsWith('Windows-11') ? 'Windows 11' : String(gen.machine.os),
+	cpu: String(client.machine.cpu).replace(/^13th Gen Intel\(R\) Core\(TM\) /, ''),
+	cores: client.machine.cores,
+	threads: client.machine.threads,
+	memory: Math.round(client.machine.memory_gib),
+	os: 'Windows 11 / Linux',
 };
 
 const flights: Record<string, unknown> = {};
@@ -58,11 +59,6 @@ const light = [...readme.slice(lightAt).matchAll(/^\| ([^|]+?) \| ([\d.]+) ms \|
 const lightCommit = /at commit (\w{7})/.exec(readme.slice(lightAt))?.[1] ?? '';
 if (light.length < 2) throw new Error('bench/README.md: the light table moved; fix the pattern in scripts/data.ts');
 
-// Vanilla's own worldgen at the end of Phase 5, which the README gives beside the runs now.
-const was = /At (\w{7}) these were ([\d.,]+), ([\d.,]+), ([\d.,]+) and ([\d.,]+)\./.exec(readme);
-if (!was) throw new Error("bench/README.md: the worldgen 'At ... these were' line moved; fix the pattern in scripts/data.ts");
-const before = { commit: was[1], cps: was.slice(2, 6).map((v) => +v.replace(/,/g, '')) };
-
 const bots = (b: Record<string, Record<string, number>>) => {
 	const m = b.medians;
 	return {
@@ -84,10 +80,19 @@ const bots = (b: Record<string, Record<string, number>>) => {
 const data = {
 	machine,
 	flight: { commit: short(client.commit), view: client.view, seconds: client.flight_seconds, runs: flights },
-	worldgen: { commit: short(gen.commit), runs: calciteRuns(gen.runs), before },
+	worldgen: {
+		commit: short(gen.commit),
+		othersCommit: short(genOthers.commit),
+		passes: gen.passes ?? 1,
+		runs: calciteRuns(gen.runs),
+		c2me: javaRuns(genOthers.servers.c2me.runs),
+		paper: javaRuns(genOthers.servers.paper.runs),
+		vanilla: javaRuns(genOthers.servers.vanilla.runs),
+	},
 	packs: {
 		commit: short(packs.commit),
 		othersCommit: short(others.commit),
+		passes: packs.passes ?? 1,
 		packs: packs.packs.map((p: { name: string; version: string }) => `${p.name} ${p.version}`),
 		seed: packs.seed,
 		radius: packs.measured.radius,

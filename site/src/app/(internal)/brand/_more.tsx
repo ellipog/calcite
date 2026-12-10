@@ -27,9 +27,9 @@ import { Cap, Section, Wm } from './_parts';
 
 const fmt = (v: number, d = 1) => v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const threads = (n: number) => `${n} thread${n > 1 ? 's' : ''}`;
-// Vanilla's own worldgen through the whole server, now (data.ts) and at 868e0a0 (bench/README.md).
-const BEFORE: Record<number, number> = Object.fromEntries(DATA.worldgen.runs.map((r, i) => [r.threads, DATA.worldgen.before.cps[i]]));
-const GEN = DATA.worldgen.runs.map((r) => ({ th: r.threads, now: r.cps, then: BEFORE[r.threads], steady: r.steady, mem: Math.round(r.mem) }));
+// Vanilla's own worldgen through the whole server, Calcite beside C2ME (data.ts).
+const C2 = Object.fromEntries(DATA.worldgen.c2me.map((r) => [r.threads, r.cps]));
+const GEN = DATA.worldgen.runs.map((r) => ({ th: r.threads, now: r.cps, c2me: C2[r.threads], cpu: r.cpu }));
 const FLY = DATA.flight.runs;
 
 /* ---- 08 · UI: a few of them, and the sheet with all of them ----------------------------------- */
@@ -78,26 +78,27 @@ export function Charts() {
 		});
 		return { '25': cfg('25'), '100': cfg('100') };
 	}, []);
+	const last = GEN[GEN.length - 1];
 	const gen = useMemo<LineCfg>(
 		() => ({
 			x: [0, 32],
-			y: [0, 2100],
-			xTicks: [1, 8, 16, 32],
-			yTicks: [0, 500, 1000, 1500, 2000],
+			y: [0, 4100],
+			xTicks: [1, 4, 8, 16, 32],
+			yTicks: [0, 1000, 2000, 3000, 4000],
 			xFmt: (v) => (v === 32 ? '32 threads' : `${v}`),
 			yFmt: (v) => v.toLocaleString('en-US'),
 			series: [
-				{ pts: GEN.map((r) => [r.th, r.now] as const), area: 0.62, markers: true, end: `<b>now</b> · ${fmt(GEN[3].now, 0)}` },
-				{ pts: GEN.map((r) => [r.th, r.then] as const), dotted: true, markers: true, end: `868e0a0 · ${fmt(GEN[3].then, 0)}` },
+				{ pts: GEN.map((r) => [r.th, r.now] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(last.now, 0)}` },
+				{ pts: GEN.map((r) => [r.th, r.c2me] as const), dotted: true, markers: true, end: `C2ME · ${fmt(last.c2me, 0)}` },
 			],
 			endW: 128,
-			tip: (x, v) => `<b>${threads(x)}</b><br>now ${fmt(v[0][1])} chunks/s<br>868e0a0 ${fmt(v[1][1])}<br>${fmt(v[0][1] / v[1][1], 2)}× as fast`,
+			tip: (x, v) => `<b>${threads(x)}</b><br>Calcite ${fmt(v[0][1])} chunks/s<br>C2ME ${fmt(v[1][1])}<br>${fmt(v[0][1] / v[1][1], 2)}× as fast`,
 		}),
-		[],
+		[last],
 	);
 	const fig = 'flex items-baseline justify-between gap-4 rule-b pb-2.5 mb-3';
 	const tiles: [string, string, string][] = [
-		['One thread', '150.6', 'chunks a second, each lit, saved and deflated'],
+		['One thread', fmt(GEN[0].now), 'chunks a second, each lit, saved and deflated'],
 		['Join', '3.1 s', "3,725 chunks to Mojang's client at view 32"],
 		['Flying at 25×', '97.9%', 'of its view the client had, on average'],
 	];
@@ -106,7 +107,7 @@ export function Charts() {
 			<div className="grid grid-cols-2 rule lg:grid-cols-[1.4fr_1fr_1fr_1fr]">
 				<div className="rule-r px-[22px] py-5 max-lg:rule-b">
 					<span className="label leading-none">Worldgen · 32 threads</span>
-					<b className="mt-2.5 mb-2 block font-display text-[64px] leading-none font-extrabold tracking-[-0.035em]">2,022</b>
+					<b className="mt-2.5 mb-2 block font-display text-[64px] leading-none font-extrabold tracking-[-0.035em]">{fmt(last.now, 0)}</b>
 					<span className="block font-mono text-xs leading-normal">chunks a second of vanilla&apos;s worldgen, through the whole server</span>
 				</div>
 				{tiles.map(([l, v, s], i) => (
@@ -142,32 +143,32 @@ export function Charts() {
 					<div className="mb-2.5 flex flex-wrap gap-[18px] font-mono text-xs leading-none">
 						<span>
 							<i className="mr-[7px] inline-block h-0.5 w-4 bg-ink align-[3px]" />
-							now
+							Calcite
 						</span>
 						<span>
 							<i className="mr-[7px] inline-block h-0.5 w-4 bg-(image:--u50) bg-size-[8px_2px] align-[3px]" />
-							at 868e0a0
+							C2ME
 						</span>
 					</div>
-					<LineChart cfg={gen} className="h-[260px]" label="Line chart: chunks a second by thread count, now and at 868e0a0" />
+					<LineChart cfg={gen} className="h-[260px]" label="Line chart: chunks a second by thread count, Calcite and C2ME" />
 				</figure>
 				<figure className="m-0">
 					<figcaption className={fig}>
-						<b className="font-display text-lg leading-tight font-bold">Peak memory</b>
-						<span className="text-right font-mono text-[11px] leading-[1.4]">MiB · lower is better</span>
+						<b className="font-display text-lg leading-tight font-bold">CPU time</b>
+						<span className="text-right font-mono text-[11px] leading-[1.4]">seconds · lower is better</span>
 					</figcaption>
 					<div className="mb-2.5 font-mono text-xs leading-none">
 						<i className="mr-[7px] inline-block h-2.5 w-4 tint-38 align-[-1px]" />
-						now
+						Calcite
 					</div>
-					<BarChart rows={GEN.map((r) => ({ name: threads(r.th), v: r.mem, label: `${r.mem}`, aria: `${threads(r.th)}: ${r.mem} MiB at most`, tip: `<b>${threads(r.th)}</b><br>${r.mem} MiB at most` }))} />
+					<BarChart rows={GEN.map((r) => ({ name: threads(r.th), v: r.cpu, label: `${r.cpu} s`, aria: `${threads(r.th)}: ${r.cpu} s of CPU`, tip: `<b>${threads(r.th)}</b><br>${r.cpu} s of CPU` }))} />
 				</figure>
 			</div>
 			<Disclosure summary="Table view" className="mt-7">
-				<Table className="mt-2" columns={[{ label: 'threads' }, { label: 'chunks/s', num: true }, { label: 'at 868e0a0', num: true }, { label: 'steady', num: true }, { label: 'peak memory', num: true }]} rows={GEN.map((r) => [r.th, fmt(r.now), fmt(r.then), r.steady ? fmt(r.steady) : '–', `${r.mem} MiB`])} />
+				<Table className="mt-2" columns={[{ label: 'threads' }, { label: 'Calcite', num: true }, { label: 'C2ME', num: true }, { label: 'CPU time', num: true }]} rows={GEN.map((r) => [r.th, fmt(r.now), fmt(r.c2me), `${r.cpu} s`])} />
 				<Table className="mt-5" columns={[{ label: 'flight' }, { label: 'on average', num: true }, { label: 'at least', num: true }, { label: 'samples', num: true }]} rows={Object.entries(FLY).map(([v, f]) => [`${v}× vanilla's speed`, `${fmt(f.had[0])}%`, `${fmt(f.had[1])}%`, f.samples.length])} />
 			</Disclosure>
-			<Cap>The real-client flights from bench/results/client-windows.json, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-windows.json: both on the reference machine, an i9-13900K.</Cap>
+			<Cap>The real-client flights from bench/results/client-windows.json, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-linux.json and others-worldgen-linux.json: all on the reference machine, an i9-13900K.</Cap>
 			<Rules className="mt-[22px]" items={['Lines are one dot thick, 2 px, with square ends and corners. Bars are square at both ends.', "A bar chart's longest bar fills its width, less room for its value, so a chart that switches what it shows rescales to it.",'Light gridlines of sparse dots, labels in mono outside the plot, values at the line ends. Where a gridline crosses the dense part of an area it turns to paper dots.', 'The reveal is a front of the 8×8 matrix rising from the baseline in 50 ms steps, once. With reduced motion, the chart is simply there.', 'Hover or focus a chart for its values; arrow keys step through them. Every chart has a table view.', 'Two measures, two charts. Never a second axis.']} />
 		</Section>
 	);
@@ -324,7 +325,7 @@ export function InUse() {
 				<div className="grid grid-cols-1 rule-t md:grid-cols-3">
 					{(
 						[
-							['chunk', '2,022 chunks a second on 32 threads'],
+							['chunk', '3,824 chunks a second on 32 threads'],
 							['parity', 'Worldgen checked against vanilla’s'],
 							['plugin', 'Native Calx and WASM plugins'],
 						] as const

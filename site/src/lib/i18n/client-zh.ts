@@ -81,7 +81,7 @@ export const CLIENT_ZH: ClientDict = {
 		chunksPerSec: '{v} 区块/秒',
 		atCommit: '于 {commit}',
 		asFast: '快 {x}×',
-		threadsChartLabel: '折线图：按线程数统计的原版世界生成速度（区块/秒），对比当前与 {commit}',
+		threadsChartLabel: '折线图：按线程数统计的原版世界生成速度（区块/秒），对比 Calcite 与 C2ME',
 		atMost: '峰值 {v} MiB',
 		ofCpu: 'CPU 耗时 {v} 秒',
 		secondsOfCpu: 'CPU 耗时 {v} 秒',
