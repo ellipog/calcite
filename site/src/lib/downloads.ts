@@ -22,8 +22,8 @@ export const RELEASE_LINES: readonly ReleaseLine[] = [
 
 export const DEFAULT_RELEASE_LINE: ReleaseLine = RELEASE_LINES.find((r) => r.latest) ?? RELEASE_LINES[0];
 
-const RELEASE_TAG_RE = /^(?:nightly(?:-(?:\d{4}-\d{2}-\d{2}|\d+\.\d+(?:\.\d+)?))?|\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?)$/;
-const DATED_NIGHTLY_RE = /^nightly-\d{4}-\d{2}-\d{2}$/;
+const RELEASE_TAG_RE = /^(?:nightly(?:-(?:\d{4}-\d{2}-\d{2}(?:\.\d+)?|\d+\.\d+(?:\.\d+)?))?|\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?)$/;
+const DATED_NIGHTLY_RE = /^nightly-\d{4}-\d{2}-\d{2}(?:\.\d+)?$/;
 
 export function isValidReleaseTag(tag: string): boolean {
 	return RELEASE_TAG_RE.test(tag);

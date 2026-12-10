@@ -1,0 +1,199 @@
+/// Unit tests for CAL-1499:
+/// On a player's very first End portal ride into an unloaded End chunk `(6, 0)`, the chunk's
+/// `scheduleFullChunkPromotion` (`onFullChunkStatusChange`) is queued on the main-thread executor
+/// (`self.opening`) and does not run during `addDuringTeleport(newVehicle)` or `ServerLevel.tick`
+/// (`entityManager.tick`). As in Vanilla, the arriving vehicle is therefore not paired before
+/// `startRiding` (`player_position` / `set_passengers`) or `set_experience`; instead, the end-of-tick
+/// main-thread poll (`settle_between`) opens `(6, 0)` and emits a bundled `add_entity` +
+/// `set_passengers` immediately after `set_experience`.
+module test.cal_1499
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, load_vanilla_data, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    first_end_portal_minecart_ride(v, rsa)
+    first_end_portal_boat_ride(v, rsa)
+    first_end_portal_horse_ride(v, rsa)
+    println("ok")
+}
+
+fn find_heard(heard: List<String>, needle: str, from: usize) -> usize? {
+    var i = from
+    while i < heard.len() {
+        if heard[i] == needle {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+// Verifies the exact packet ordering on the first End portal ride crossing tick:
+// `respawn` -> `level_event` -> `player_position` -> `set_passengers` -> `set_health`
+// -> `set_experience` -> `bundle_delimiter` -> `add_entity` -> ... -> `set_passengers`
+// -> `bundle_delimiter`, with no `add_entity` before `set_experience`.
+fn assert_bundled_after_experience(heard: List<String>, label: str) {
+    let seq = heard.join(" ")
+    let resp = find_heard(heard, "respawn", 0) ?? panic("{label}: missing respawn in: {seq}")
+    let lvl_ev = find_heard(heard, "level_event", resp + 1) ?? panic("{label}: missing level_event after respawn in: {seq}")
+    let seat_pos = find_heard(heard, "player_position", lvl_ev + 1) ?? panic("{label}: missing seat player_position after level_event in: {seq}")
+    let seat_pass = find_heard(heard, "set_passengers", seat_pos + 1) ?? panic("{label}: missing seat set_passengers after player_position in: {seq}")
+    let health = find_heard(heard, "set_health", seat_pass + 1) ?? panic("{label}: missing set_health after set_passengers in: {seq}")
+    let xp = find_heard(heard, "set_experience", health + 1) ?? panic("{label}: missing set_experience after set_health in: {seq}")
+
+    // No `add_entity` may be emitted between `respawn` and `set_experience`.
+    for i in resp + 1..xp {
+        assert(heard[i] != "add_entity", "{label}: unexpected add_entity at index {i} before set_experience ({xp}): {seq}")
+    }
+    // No duplicate `set_passengers` or `move_entity_pos` from `send_entity_changes` before `set_experience`.
+    for i in seat_pass + 1..xp {
+        assert(heard[i] != "set_passengers", "{label}: unexpected extra set_passengers at index {i} before set_experience ({xp}): {seq}")
+        assert(heard[i] != "move_entity_pos", "{label}: unexpected move_entity_pos at index {i} before set_experience ({xp}): {seq}")
+    }
+
+    // Immediately after `set_experience`, the arriving vehicle must be paired in a bundle
+    // containing `add_entity` and `set_passengers`.
+    let b_open = find_heard(heard, "bundle_delimiter", xp + 1) ?? panic("{label}: missing opening bundle_delimiter after set_experience in: {seq}")
+    assert(b_open == xp + 1, "{label}: expected bundle_delimiter directly after set_experience ({xp}), got index {b_open}: {seq}")
+    let b_close = find_heard(heard, "bundle_delimiter", b_open + 1) ?? panic("{label}: missing closing bundle_delimiter after {b_open} in: {seq}")
+    let add_ent = find_heard(heard, "add_entity", b_open + 1) ?? panic("{label}: missing add_entity inside bundle in: {seq}")
+    assert(add_ent == b_open + 1, "{label}: expected add_entity first inside bundle ({b_open + 1}), got {add_ent}: {seq}")
+    let b_pass = find_heard(heard, "set_passengers", add_ent + 1) ?? panic("{label}: missing set_passengers inside bundle in: {seq}")
+    assert(b_pass < b_close, "{label}: expected set_passengers ({b_pass}) before closing bundle_delimiter ({b_close}): {seq}")
+}
+
+fn first_end_portal_minecart_ride(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1499-first-cart"), String("Rider"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Rider"))
+    rig.console(String("gamemode creative Rider"))
+    rig.console(String("fill -4 -61 -4 8 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 8 -54 8 minecraft:air"))
+    rig.console(String("tp Rider 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:minecart 0.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1499_cart\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c1499_cart,limit=1]"))
+    rig.accept_pending(c)
+
+    var crossed = false
+    for _ in 0..4 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if find_heard(rig.clients[c].heard, "respawn", 0) != none {
+            assert_bundled_after_experience(rig.clients[c].heard, "first-cart")
+            crossed = true
+            break
+        }
+    }
+    assert(crossed, "first-cart: player-ridden minecart must cross End portal")
+
+    // Control: second ride into the now-loaded End chunk `(6, 0)` must also never emit
+    // `add_entity` before `player_position` / `set_passengers` (chunk is pending in sender).
+    rig.console(String("ride Rider dismount"))
+    rig.console(String("execute in minecraft:the_end run kill @e[type=!minecraft:player]"))
+    rig.console(String("execute in minecraft:overworld run tp Rider 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console(String("summon minecraft:minecart 0.5 -60.0 0.5 \{Motion:[0.35d,0.0d,0.0d],Tags:[\"c1499_cart2\"]\}"))
+    rig.console(String("ride Rider mount @e[tag=c1499_cart2,limit=1]"))
+    rig.accept_pending(c)
+    var crossed2 = false
+    for _ in 0..4 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if let resp = find_heard(rig.clients[c].heard, "respawn", 0) {
+            let seq = rig.clients[c].heard.join(" ")
+            let xp = find_heard(rig.clients[c].heard, "set_experience", resp + 1) ?? panic("second-cart: missing set_experience: {seq}")
+            for i in resp + 1..xp {
+                assert(rig.clients[c].heard[i] != "add_entity", "second-cart: unexpected add_entity before set_experience: {seq}")
+            }
+            crossed2 = true
+            break
+        }
+    }
+    assert(crossed2, "second-cart: second player-ridden minecart must cross End portal")
+
+    stopped(mut rig)
+    println("ok 1 first End portal minecart ride bundles add_entity + set_passengers after set_experience")
+}
+
+fn first_end_portal_boat_ride(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1499-first-boat"), String("Boater"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Boater"))
+    rig.console(String("gamemode creative Boater"))
+    rig.console(String("fill -4 -61 -4 8 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 8 -54 8 minecraft:air"))
+    rig.console(String("tp Boater 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60.0 0.5 \{Tags:[\"c1499_boat\"]\}"))
+    rig.console(String("ride Boater mount @e[tag=c1499_boat,limit=1]"))
+    rig.accept_pending(c)
+
+    var crossed = false
+    for _ in 0..4 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if find_heard(rig.clients[c].heard, "respawn", 0) != none {
+            assert_bundled_after_experience(rig.clients[c].heard, "first-boat")
+            crossed = true
+            break
+        }
+    }
+    assert(crossed, "first-boat: player-ridden boat must cross End portal")
+
+    stopped(mut rig)
+    println("ok 2 first End portal boat ride bundles add_entity + set_passengers after set_experience")
+}
+
+fn first_end_portal_horse_ride(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1499-first-horse"), String("Jockey"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Jockey"))
+    rig.console(String("gamemode creative Jockey"))
+    rig.console(String("fill -4 -61 -4 8 -61 8 minecraft:stone"))
+    rig.console(String("fill -4 -60 -4 8 -54 8 minecraft:air"))
+    rig.console(String("tp Jockey 0.5 -60 4.5 180 0"))
+    rig.accept_pending(c)
+    rig.tick()
+
+    rig.console(String("setblock 0 -60 0 minecraft:end_portal"))
+    rig.console(String("summon minecraft:horse 0.5 -60.0 0.5 \{Tame:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\},Tags:[\"c1499_horse\"]\}"))
+    rig.console(String("ride Jockey mount @e[tag=c1499_horse,limit=1]"))
+    rig.accept_pending(c)
+
+    var crossed = false
+    for _ in 0..4 {
+        rig.clients[c].heard = List<String>()
+        rig.clients[c].listening = true
+        rig.tick()
+        rig.clients[c].listening = false
+        if find_heard(rig.clients[c].heard, "respawn", 0) != none {
+            assert_bundled_after_experience(rig.clients[c].heard, "first-horse")
+            crossed = true
+            break
+        }
+    }
+    assert(crossed, "first-horse: player-ridden horse must cross End portal")
+
+    stopped(mut rig)
+    println("ok 3 first End portal horse ride bundles add_entity + set_passengers after set_experience")
+}
