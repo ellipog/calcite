@@ -150,9 +150,11 @@ impl Task for Saver {
             let head = first else return
             var group = Deque<Ask>()
             var held = false
-            grouped(mut group, head, mut held)
-            while let more = if held { me.asks.wait() } else { me.asks.next() } {
-                grouped(mut group, more, mut held)
+            var done = grouped(mut group, head, mut held)
+            while not done {
+                let more = if held { me.asks.wait() } else { me.asks.next() }
+                let next = more else break
+                done = grouped(mut group, next, mut held)
             }
             me.run_group(group)
         }
@@ -282,11 +284,11 @@ impl Saver {
     }
 
     // The batch written to the journal, synced, then each save held for it written to its file.
-    // Once the batch is on the disk the levels' chunk IO threads are told, so they write the
-    // chunks it holds while the files are written: no chunk is then ahead of the journal, which is
-    // all the gate keeps (CAL-1040). The files are written side by side, each on a lane of its own,
-    // as each is written crash-safely, by itself, and what's saved twice to one file stays in the
-    // order it was handed over; what each logged goes back in that order (CAL-909).
+    // The files are written side by side, each on a lane of its own, as each is written
+    // crash-safely, by itself, and what's saved twice to one file stays in the order it was
+    // handed over; what each logged goes back in that order (CAL-909). Once the files are written
+    // and every writer thread has joined, the levels' chunk IO threads are told how far the
+    // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
     fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
@@ -296,7 +298,6 @@ impl Saver {
                 journal.add(tick, entries, mut journal_lines)
                 self.journal = some(journal)
             }
-            self.tell_gates(tick)
         }
         if entry_count >= 32usize {
             unsafe { cx_alloc_idle() }
@@ -316,6 +317,9 @@ impl Saver {
             logged.push(none)
         }
         write_all(self.players, self.world, saves, mut logged)
+        if entry_count > 0 {
+            self.tell_gates(tick)
+        }
         for i in 0..journaled.len() {
             var lines = List<Entry>()
             if let written = logged[i].take() {
@@ -387,12 +391,38 @@ impl Saver {
 }
 
 // Puts `ask` at the end of `group`, or, for a hold or its release, notes whether the group waits
-// for more.
-fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) {
+// for more. Returns `true` when the current group should flush immediately (`Release`, `Barrier`,
+// or `Clean`), so a crash-keeper barrier or clean stop can never deadlock waiting for a missing
+// `Release`, and a second `Hold` cannot swallow an already-released group.
+fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
     match ask {
-        Ask.Hold => held = true,
-        Ask.Release => held = false,
-        other => group.push_last(other),
+        Ask.Hold => {
+            held = true
+            return false
+        },
+        Ask.Release => {
+            held = false
+            return true
+        },
+        Ask.Barrier(to) => {
+            group.push_last(Ask.Barrier(to))
+            held = false
+            return true
+        },
+        Ask.Clean => {
+            group.push_last(Ask.Clean)
+            held = false
+            return true
+        },
+        Ask.Open(setup) => {
+            group.push_last(Ask.Open(setup))
+            held = false
+            return false
+        },
+        other => {
+            group.push_last(other)
+            return false
+        },
     }
 }
 
@@ -482,17 +512,20 @@ fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)
         }
     }
     var back = Receiver<(usize, List<Entry>)>()
+    var handles = List<Thread>()
     var count: usize = 0
     while let share = shares.pop() {
         count += share.len()
-        // Each ends once it's sent what its last save logged, which this waits for.
-        _ = unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), saves: share, back: back.sender() }) }
+        handles.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), saves: share, back: back.sender() }) })
     }
     var got: usize = 0
     while got < count {
         let (at, lines) = back.wait() else break
         logged[at] = some(lines)
         got += 1
+    }
+    while let h = handles.pop() {
+        h.join()
     }
 }
 
