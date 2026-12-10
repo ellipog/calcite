@@ -1,0 +1,188 @@
+name: Build macOS nightly
+description: Build and package Calcite macOS ARM64 nightly archive
+inputs:
+  sha:
+    required: true
+  branch:
+    required: true
+  minecraft:
+    required: true
+  committed:
+    required: true
+  calx:
+    required: true
+  calx_release:
+    required: false
+    default: ""
+  calx_version:
+    required: false
+    default: ""
+  token:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.sha }}
+        path: calcite
+    - name: Find the last build's objects
+      id: objects
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BRANCH: ${{ inputs.branch }}
+        TARGET: macos-arm64
+      run: |
+        set -euo pipefail
+        find_objects() {
+          local artifact="$1"
+          local branch_filter="$2"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=20" \
+            | jq -r --arg b "$branch_filter" '[.artifacts[] | select((.expired | not) and (.workflow_run.head_branch == $b or .workflow_run.head_branch == "main"))][0].workflow_run.id // ""'
+        }
+        name="nightly-objects-$BRANCH-$TARGET"
+        run=$(find_objects "$name" "$BRANCH")
+        if [ -z "$run" ] && [ "$BRANCH" != "main" ]; then
+          name="nightly-objects-main-$TARGET"
+          run=$(find_objects "$name" "main")
+        fi
+        if [ -z "$run" ]; then
+          name="nightly-objects-$TARGET"
+          run=$(find_objects "$name" "main")
+        fi
+        if [ -z "$run" ]; then
+          name=""
+        fi
+        {
+          echo "run=$run"
+          echo "name=$name"
+        } >> "$GITHUB_OUTPUT"
+        echo "${run:+From run $run ($name)}${run:-None yet}"
+    - uses: actions/download-artifact@v4
+      if: steps.objects.outputs.run != ''
+      with:
+        name: ${{ steps.objects.outputs.name }}
+        path: calx-cache
+        run-id: ${{ steps.objects.outputs.run }}
+        github-token: ${{ inputs.token }}
+    - name: Install calx ${{ inputs.calx_version }}
+      if: inputs.calx_release != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        RELEASE: ${{ inputs.calx_release }}
+        ARCHIVE: calx-${{ inputs.calx_version }}-macos-arm64.tar.gz
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/calx-release"
+        mkdir -p "$dir"
+        cd "$dir"
+        gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+        shasum -a 256 -c "$ARCHIVE.sha256"
+        tar -xzf "$ARCHIVE"
+        echo "$dir/calx/bin" >> "$GITHUB_PATH"
+    - uses: actions/checkout@v4
+      if: inputs.calx_release == ''
+      with:
+        repository: ellipog/calx
+        ref: ${{ inputs.calx }}
+        path: calx
+    - name: Install Ninja
+      if: inputs.calx_release == ''
+      shell: bash
+      run: command -v ninja || brew install ninja
+    - uses: actions/cache/restore@v4
+      if: inputs.calx_release == ''
+      id: calx-build
+      with:
+        path: calx/build/compiler/macos-arm64
+        key: calx-build-macos-arm64-${{ inputs.calx }}
+    - name: Build calx
+      if: inputs.calx_release == '' && steps.calx-build.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmake -S calx/compiler -B "calx/build/compiler/macos-arm64" -G Ninja -DCMAKE_CXX_COMPILER=clang++
+        ninja -C "calx/build/compiler/macos-arm64"
+    - name: Put calx on the path
+      if: inputs.calx_release == ''
+      shell: bash
+      run: echo "$GITHUB_WORKSPACE/calx/build/compiler/macos-arm64" >> "$GITHUB_PATH"
+    - name: Build Calcite
+      shell: bash
+      working-directory: calcite
+      run: |
+        set -euo pipefail
+        echo "$(command -v calx): $(calx --version)"
+        echo "$(command -v clang): $(clang --version | sed -n 1p)"
+        mkdir -p "$GITHUB_WORKSPACE/out/calcite"
+        sysctl -n machdep.cpu.brand_string || true
+        touch "$RUNNER_TEMP/build-start"
+        sleep 1
+        calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite"
+    - name: Keep the objects this build used
+      shell: bash
+      run: |
+        set -euo pipefail
+        obj="$GITHUB_WORKSPACE/calx-cache/obj"
+        if [ -d "$obj" ]; then
+          find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
+        fi
+        du -sh "$GITHUB_WORKSPACE/calx-cache"/*
+    - uses: actions/upload-artifact@v4
+      id: objects-saved
+      continue-on-error: true
+      with:
+        name: nightly-objects-${{ inputs.branch }}-macos-arm64
+        path: |
+          calx-cache/obj
+          calx-cache/lto
+        retention-days: 30
+        overwrite: true
+    - name: Delete the older objects
+      if: steps.objects-saved.outputs.artifact-id != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        NAME: nightly-objects-${{ inputs.branch }}-macos-arm64
+        KEEP: ${{ steps.objects-saved.outputs.artifact-id }}
+      run: |
+        set -euo pipefail
+        for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=100" --jq ".artifacts[] | select(.id != $KEEP) | .id"); do
+          echo "Deleting artifact $id"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+        done
+    - name: Pack it
+      shell: bash
+      env:
+        ASSET: calcite-macos-arm64.tar.gz
+        BRANCH: ${{ inputs.branch }}
+        MINECRAFT: ${{ inputs.minecraft }}
+        SHA: ${{ inputs.sha }}
+        CALX: ${{ inputs.calx }}
+        CALX_VERSION: ${{ inputs.calx_version }}
+        COMMITTED: ${{ inputs.committed }}
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/out"
+        cp calcite/LICENSE calcite/NOTICE "$out/calcite/"
+        sed \
+          -e "s|MINECRAFT|$MINECRAFT|g" \
+          -e "s|BRANCH|$BRANCH|g" \
+          -e "s|DATE|${COMMITTED%%T*}|g" \
+          -e "s|COMMIT|$SHA|g" \
+          -e "s|CALXVERSION|${CALX_VERSION:-built from source}|g" \
+          -e "s|CALX|$CALX|g" \
+          workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
+        mkdir -p dist
+        # ustar avoids PAX headers so the download page's browser setup repacker handles the archive directly.
+        COPYFILE_DISABLE=1 tar --format ustar -czf "dist/$ASSET" -C "$out" calcite
+        ls -l dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: nightly-dist-macos-arm64
+        path: dist/
+        retention-days: 3
