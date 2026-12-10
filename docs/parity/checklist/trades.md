@@ -30,7 +30,7 @@
 | `butcher/3/mutton_emerald` | mutton → emerald | none | no | 0 | L | M |
 | `butcher/4/dried_kelp_block_emerald` | dried_kelp_block → emerald | none | no | 0 | L | M |
 | `butcher/5/sweet_berries_emerald` | sweet_berries → emerald | none | no | 0 | L | M |
-| `cartographer/1/emerald_map` | emerald → map | `nether-water`, `cartographer-maps` | no | 0 | L | M |
+| `cartographer/1/emerald_map` | emerald → map | `nether-water`, `cartographer-maps`, `mansion-maps` | no | 0 | L | M |
 | `cartographer/1/paper_emerald` | paper → emerald | none | no | 0 | L | M |
 | `cartographer/2/emerald_and_compass_explorer_jungle_map` | emerald → jungle_pyramid_map | none | no | 0 | L | M |
 | `cartographer/2/emerald_and_compass_explorer_swamp_map` | emerald → swamp_hut_map | none | no | 0 | L | M |
@@ -59,29 +59,29 @@
 | `cartographer/4/emerald_red_banner` | emerald → red_banner | none | no | 0 | L | M |
 | `cartographer/4/emerald_white_banner` | emerald → white_banner | none | no | 0 | L | M |
 | `cartographer/4/emerald_yellow_banner` | emerald → yellow_banner | none | no | 0 | L | M |
-| `cartographer/5/emerald_and_compass_woodland_mansion_map` | emerald → woodland_mansion_map | none | no | 0 | L | M |
+| `cartographer/5/emerald_and_compass_woodland_mansion_map` | emerald → woodland_mansion_map | `mansion-maps` | no | 0 | L | M |
 | `cartographer/5/emerald_globe_banner_pattern` | emerald → globe_banner_pattern | none | no | 0 | L | M |
 | `cleric/1/emerald_redstone` | emerald → redstone | none | no | 0 | L | M |
-| `cleric/1/rotten_flesh_emerald` | rotten_flesh → emerald | none | no | 0 | L | M |
-| `cleric/2/emerald_lapis_lazuli` | emerald → lapis_lazuli | none | no | 0 | L | M |
-| `cleric/2/gold_ingot_emerald` | gold_ingot → emerald | none | no | 0 | L | M |
+| `cleric/1/rotten_flesh_emerald` | rotten_flesh → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
+| `cleric/2/emerald_lapis_lazuli` | emerald → lapis_lazuli | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
+| `cleric/2/gold_ingot_emerald` | gold_ingot → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
 | `cleric/3/emerald_glowstone` | emerald → glowstone | none | no | 0 | L | M |
-| `cleric/3/rabbit_foot_emerald` | rabbit_foot → emerald | none | no | 0 | L | M |
+| `cleric/3/rabbit_foot_emerald` | rabbit_foot → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
 | `cleric/4/emerald_ender_pearl` | emerald → ender_pearl | none | no | 0 | L | M |
-| `cleric/4/glass_bottle_emerald` | glass_bottle → emerald | none | no | 0 | L | M |
-| `cleric/4/turtle_scute_emerald` | turtle_scute → emerald | none | no | 0 | L | M |
+| `cleric/4/glass_bottle_emerald` | glass_bottle → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
+| `cleric/4/turtle_scute_emerald` | turtle_scute → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
 | `cleric/5/emerald_experience_bottle` | emerald → experience_bottle | none | no | 0 | L | M |
-| `cleric/5/nether_wart_emerald` | nether_wart → emerald | none | no | 0 | L | M |
-| `farmer/1/beetroot_emerald` | beetroot → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
-| `farmer/1/carrot_emerald` | carrot → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
-| `farmer/1/emerald_bread` | emerald → bread | `hero-discount`, `villager-hero` | no | 0 | L | M |
-| `farmer/1/potato_emerald` | potato → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
-| `farmer/1/wheat_emerald` | wheat → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
-| `farmer/2/emerald_apple` | emerald → apple | `cure` | no | 0 | L | M |
+| `cleric/5/nether_wart_emerald` | nether_wart → emerald | `cal1458-villagers`, `cal1470-items` | no | 0 | L | M |
+| `farmer/1/beetroot_emerald` | beetroot → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
+| `farmer/1/carrot_emerald` | carrot → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
+| `farmer/1/emerald_bread` | emerald → bread | `hero-discount`, `trade-display-heard`, `villager-hero` | no | 0 | L | M |
+| `farmer/1/potato_emerald` | potato → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
+| `farmer/1/wheat_emerald` | wheat → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
+| `farmer/2/emerald_apple` | emerald → apple | `cure`, `cal1447-villagers-raids` | no | 0 | L | M |
 | `farmer/2/emerald_pumpkin_pie` | emerald → pumpkin_pie | none | no | 0 | L | M |
-| `farmer/2/pumpkin_emerald` | pumpkin → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
+| `farmer/2/pumpkin_emerald` | pumpkin → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
 | `farmer/3/emerald_cookie` | emerald → cookie | none | no | 0 | L | M |
-| `farmer/3/melon_emerald` | melon → emerald | `traders`, `villager`, `hero-discount` +2 | no | 0 | L | M |
+| `farmer/3/melon_emerald` | melon → emerald | `traders`, `villager`, `hero-discount` +8 | no | 0 | L | M |
 | `farmer/4/emerald_cake` | emerald → cake | none | no | 0 | L | M |
 | `farmer/4/emerald_suspicious_stew` | emerald → suspicious_stew | `traders` | no | 0 | L | M |
 | `farmer/5/emerald_glistening_melon_slice` | emerald → glistering_melon_slice | none | no | 0 | L | M |
@@ -102,7 +102,7 @@
 | `fisherman/5/oak_boat_emerald` | oak_boat → emerald | none | no | 0 | L | M |
 | `fisherman/5/pufferfish_emerald` | pufferfish → emerald | none | no | 0 | L | M |
 | `fisherman/5/spruce_boat_emerald` | spruce_boat → emerald | none | no | 0 | L | M |
-| `fletcher/1/emerald_arrow` | emerald → arrow | `traders` | no | 0 | L | M |
+| `fletcher/1/emerald_arrow` | emerald → arrow | `traders`, `pack-trades` | no | 0 | L | M |
 | `fletcher/1/gravel_and_emerald_flint` | gravel → flint | none | no | 0 | L | M |
 | `fletcher/1/stick_emerald` | stick → emerald | `traders` | no | 0 | L | M |
 | `fletcher/2/emerald_bow` | emerald → bow | none | no | 0 | L | M |
@@ -116,14 +116,14 @@
 | `fletcher/5/tripwire_hook_emerald` | tripwire_hook → emerald | `traders` | no | 0 | L | M |
 | `leatherworker/1/emerald_dyed_leather_chestplate` | emerald → leather_chestplate | none | no | 0 | L | M |
 | `leatherworker/1/emerald_dyed_leather_leggings` | emerald → leather_leggings | none | no | 0 | L | M |
-| `leatherworker/1/leather_emerald` | leather → emerald | `traders` | no | 0 | L | M |
+| `leatherworker/1/leather_emerald` | leather → emerald | `traders`, `cal1440-world` | no | 0 | L | M |
 | `leatherworker/2/emerald_dyed_leather_boots` | emerald → leather_boots | none | no | 0 | L | M |
 | `leatherworker/2/emerald_dyed_leather_helmet` | emerald → leather_helmet | none | no | 0 | L | M |
-| `leatherworker/2/flint_emerald` | flint → emerald | `traders` | no | 0 | L | M |
+| `leatherworker/2/flint_emerald` | flint → emerald | `traders`, `cal1440-world` | no | 0 | L | M |
 | `leatherworker/3/emerald_dyed_leather_chestplate` | emerald → leather_chestplate | none | no | 0 | L | M |
-| `leatherworker/3/rabbit_hide_emerald` | rabbit_hide → emerald | `traders` | no | 0 | L | M |
+| `leatherworker/3/rabbit_hide_emerald` | rabbit_hide → emerald | `traders`, `cal1440-world` | no | 0 | L | M |
 | `leatherworker/4/emerald_dyed_leather_horse_armor` | emerald → leather_horse_armor | none | no | 0 | L | M |
-| `leatherworker/4/turtle_scute_emerald` | turtle_scute → emerald | `traders` | no | 0 | L | M |
+| `leatherworker/4/turtle_scute_emerald` | turtle_scute → emerald | `traders`, `cal1440-world` | no | 0 | L | M |
 | `leatherworker/5/emerald_dyed_leather_helmet` | emerald → leather_helmet | none | no | 0 | L | M |
 | `leatherworker/5/emerald_saddle` | emerald → saddle | none | no | 0 | L | M |
 | `librarian/1/emerald_and_book_enchanted_book` | emerald → enchanted_book | none | no | 0 | L | M |
@@ -289,7 +289,7 @@
 | `toolsmith/4/emerald_enchanted_diamond_axe` | emerald → diamond_axe | none | no | 0 | L | M |
 | `toolsmith/4/emerald_enchanted_diamond_shovel` | emerald → diamond_shovel | none | no | 0 | L | M |
 | `toolsmith/5/emerald_enchanted_diamond_pickaxe` | emerald → diamond_pickaxe | none | no | 0 | L | M |
-| `wandering_trader/baked_potato_emerald` | baked_potato → emerald | none | no | 0 | L | M |
+| `wandering_trader/baked_potato_emerald` | baked_potato → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
 | `wandering_trader/emerald_acacia_log` | emerald → acacia_log | none | no | 0 | L | M |
 | `wandering_trader/emerald_acacia_sapling` | emerald → acacia_sapling | none | no | 0 | L | M |
 | `wandering_trader/emerald_allium` | emerald → allium | none | no | 0 | L | M |
@@ -325,6 +325,8 @@
 | `wandering_trader/emerald_green_dye` | emerald → green_dye | none | no | 0 | L | M |
 | `wandering_trader/emerald_gunpowder` | emerald → gunpowder | none | no | 0 | L | M |
 | `wandering_trader/emerald_horn_coral_block` | emerald → horn_coral_block | none | no | 0 | L | M |
+| `wandering_trader/emerald_ice_crystal` | emerald → ice_crystal | none | no | 0 | L | M |
+| `wandering_trader/emerald_icicle` | emerald → icicle | none | no | 0 | L | M |
 | `wandering_trader/emerald_jungle_log` | emerald → jungle_log | none | no | 0 | L | M |
 | `wandering_trader/emerald_jungle_sapling` | emerald → jungle_sapling | none | no | 0 | L | M |
 | `wandering_trader/emerald_kelp` | emerald → kelp | none | no | 0 | L | M |
@@ -333,7 +335,7 @@
 | `wandering_trader/emerald_lily_of_the_valley` | emerald → lily_of_the_valley | none | no | 0 | L | M |
 | `wandering_trader/emerald_lily_pad` | emerald → lily_pad | none | no | 0 | L | M |
 | `wandering_trader/emerald_lime_dye` | emerald → lime_dye | none | no | 0 | L | M |
-| `wandering_trader/emerald_long_invisibility_potion` | emerald → potion | `wandering-trader` | no | 0 | L | M |
+| `wandering_trader/emerald_long_invisibility_potion` | emerald → potion | `wandering-trader`, `drinkers-heard` | no | 0 | L | M |
 | `wandering_trader/emerald_magenta_dye` | emerald → magenta_dye | none | no | 0 | L | M |
 | `wandering_trader/emerald_mangrove_log` | emerald → mangrove_log | none | no | 0 | L | M |
 | `wandering_trader/emerald_mangrove_propagule` | emerald → mangrove_propagule | none | no | 0 | L | M |
@@ -350,7 +352,7 @@
 | `wandering_trader/emerald_packed_ice` | emerald → packed_ice | none | no | 0 | L | M |
 | `wandering_trader/emerald_pale_hanging_moss` | emerald → pale_hanging_moss | none | no | 0 | L | M |
 | `wandering_trader/emerald_pale_moss_block` | emerald → pale_moss_block | none | no | 0 | L | M |
-| `wandering_trader/emerald_pale_oak_log` | emerald → pale_oak_log | none | no | 0 | L | M |
+| `wandering_trader/emerald_pale_oak_log` | emerald → pale_oak_log | `cal1475-spawning` | no | 0 | L | M |
 | `wandering_trader/emerald_pale_oak_sapling` | emerald → pale_oak_sapling | none | no | 0 | L | M |
 | `wandering_trader/emerald_pink_dye` | emerald → pink_dye | none | no | 0 | L | M |
 | `wandering_trader/emerald_pink_tulip` | emerald → pink_tulip | none | no | 0 | L | M |
@@ -368,7 +370,7 @@
 | `wandering_trader/emerald_red_sand` | emerald → red_sand | none | no | 0 | L | M |
 | `wandering_trader/emerald_red_tulip` | emerald → red_tulip | none | no | 0 | L | M |
 | `wandering_trader/emerald_rooted_dirt` | emerald → rooted_dirt | none | no | 0 | L | M |
-| `wandering_trader/emerald_sand` | emerald → sand | none | no | 0 | L | M |
+| `wandering_trader/emerald_sand` | emerald → sand | `trade-teleport` | no | 0 | L | M |
 | `wandering_trader/emerald_sea_pickle` | emerald → sea_pickle | none | no | 0 | L | M |
 | `wandering_trader/emerald_shelf_mushroom` | emerald → shelf_mushroom | none | no | 0 | L | M |
 | `wandering_trader/emerald_slime_ball` | emerald → slime_ball | none | no | 0 | L | M |
@@ -384,11 +386,11 @@
 | `wandering_trader/emerald_white_tulip` | emerald → white_tulip | none | no | 0 | L | M |
 | `wandering_trader/emerald_wildflowers` | emerald → wildflowers | none | no | 0 | L | M |
 | `wandering_trader/emerald_yellow_dye` | emerald → yellow_dye | none | no | 0 | L | M |
-| `wandering_trader/fermented_spider_eye_emerald` | fermented_spider_eye → emerald | none | no | 0 | L | M |
-| `wandering_trader/hay_block_emerald` | hay_block → emerald | none | no | 0 | L | M |
-| `wandering_trader/milk_bucket_emerald` | milk_bucket → emerald | none | no | 0 | L | M |
-| `wandering_trader/water_bottle_emerald` | potion → emerald | none | no | 0 | L | M |
-| `wandering_trader/water_bucket_emerald` | water_bucket → emerald | none | no | 0 | L | M |
+| `wandering_trader/fermented_spider_eye_emerald` | fermented_spider_eye → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
+| `wandering_trader/hay_block_emerald` | hay_block → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
+| `wandering_trader/milk_bucket_emerald` | milk_bucket → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
+| `wandering_trader/water_bottle_emerald` | potion → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
+| `wandering_trader/water_bucket_emerald` | water_bucket → emerald | `trade-teleport`, `trade-death`, `credits-kept` +2 | no | 0 | L | M |
 | `weaponsmith/1/emerald_enchanted_iron_sword` | emerald → iron_sword | none | no | 0 | L | M |
 | `weaponsmith/1/emerald_iron_axe` | emerald → iron_axe | none | no | 0 | L | M |
 | `weaponsmith/3/flint_emerald` | flint → emerald | none | no | 0 | L | M |

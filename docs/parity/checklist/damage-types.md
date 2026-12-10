@@ -4,54 +4,54 @@
 
 | Damage type | Sessions | coverage.md | Calcite | Differs | Seen |
 |---|---|---|---|---|---|
-| `arrow` | `use-containers`, `arrows`, `tipped` +52 | yes | 453 | L | M |
+| `arrow` | `use-containers`, `arrows`, `tipped` +120 | yes | 542 | L | M |
 | `bad_respawn_point` | none | no | 6 | L | M |
-| `cactus` | `dry-plants`, `thrown-blocks`, `rocket-blocks` +3 | yes | 55 | L | M |
-| `campfire` | `spill`, `stand-hits`, `douse` +8 | yes | 62 | L | M |
-| `cramming` | none | yes | 36 | L | M |
-| `dragon_breath` | `dragon-quench`, `world-commands`, `dragon-breath` +2 | yes | 14 | L | M |
-| `drown` | `cod`, `salmon`, `tropical-fish` +3 | yes | 14 | L | M |
+| `cactus` | `dry-plants`, `thrown-blocks`, `rocket-blocks` +20 | yes | 54 | L | M |
+| `campfire` | `spill`, `stand-hits`, `douse` +22 | yes | 78 | L | M |
+| `cramming` | `boat-crammed`, `cal1469-movement` | yes | 36 | L | M |
+| `dragon_breath` | `dragon-quench`, `world-commands`, `cal1468-redstone` +3 | yes | 15 | L | M |
+| `drown` | `nautilus-fight`, `cod`, `salmon` +4 | yes | 14 | L | M |
 | `dry_out` | `dolphin` | no | 7 | L | M |
-| `ender_pearl` | `charge-blocks`, `watched-uses`, `watched-uses-mate` +7 | yes | 16 | L | M |
-| `explosion` | `creeper-heads`, `dispense-rockets`, `rocket-blocks` +16 | yes | 256 | L | M |
-| `fall` | `place-creative`, `items`, `feed` +55 | yes | 508 | L | M |
-| `falling_anvil` | none | yes | 3 | L | M |
-| `falling_block` | `falling-rider`, `landing-data`, `egg-data` +3 | yes | 17 | L | M |
+| `ender_pearl` | `charge-blocks`, `watched-uses`, `watched-uses-mate` +10 | yes | 20 | L | M |
+| `explosion` | `creeper-heads`, `rocket-unsigned`, `dispense-rockets` +37 | yes | 294 | L | M |
+| `fall` | `place-creative`, `items`, `feed` +108 | yes | 580 | L | M |
+| `falling_anvil` | `creaking-dealt`, `falling-order`, `cal1487-enderman-shulker` | yes | 3 | L | M |
+| `falling_block` | `spear-unliving`, `spear-mob-unliving`, `falling-rider` +17 | yes | 48 | L | M |
 | `falling_stalactite` | none | no | 3 | L | M |
-| `fireball` | `ghast-reflect`, `arrow-thorns`, `thrown-blocks` +10 | yes | 149 | L | M |
-| `fireworks` | `dispense-rockets`, `rocket-blocks`, `component-predicates` +3 | yes | 39 | L | M |
-| `fly_into_wall` | none | no | 5 | L | M |
-| `freeze` | `frost`, `snow-ice`, `freeze-damage` +4 | yes | 47 | L | M |
-| `generic` | `entity-damage`, `shulker-rides`, `damage-things` | no | 88 | L | M |
-| `generic_kill` | none | no | 5 | L | M |
-| `hot_floor` | `zombie-reinforce` | yes | 6 | L | M |
-| `in_fire` | `stand-hits`, `entity-damage`, `shields` | yes | 13 | L | M |
-| `in_wall` | none | no | 23 | L | M |
+| `fireball` | `ghast-reflect`, `arrow-thorns`, `owner-thorns` +24 | yes | 165 | L | M |
+| `fireworks` | `rocket-unsigned`, `rocket-wire`, `dispense-rockets` +7 | yes | 51 | L | M |
+| `fly_into_wall` | none | no | 7 | L | M |
+| `freeze` | `frost`, `disk-provider`, `snow-ice` +9 | yes | 73 | L | M |
+| `generic` | `chest-vehicle-anger`, `totem-teleport`, `entity-damage` +41 | no | 96 | L | M |
+| `generic_kill` | `mobs-12`, `bolt-events` | no | 5 | L | M |
+| `hot_floor` | `zombie-reinforce` | yes | 7 | L | M |
+| `in_fire` | `stand-hits`, `entity-damage`, `shields` +2 | yes | 17 | L | M |
+| `in_wall` | `movement-gaps-28` | no | 24 | L | M |
 | `indirect_magic` | none | yes | 11 | L | M |
-| `lava` | `use-items`, `looting`, `fluid-mixing` +11 | yes | 405 | L | M |
-| `lightning_bolt` | `omen-convert`, `entity-data-items`, `tp-dimension-hanging` +2 | no | 10 | L | M |
-| `mace_smash` | none | yes | 12 | L | M |
-| `magic` | `enchant`, `raid-hurt`, `guardian-squid` +6 | yes | 77 | L | M |
-| `mob_attack` | `shield-types`, `body-armor-wear`, `entity-damage` +5 | yes | 35 | L | M |
-| `mob_attack_no_aggro` | none | no | 3 | L | M |
+| `lava` | `use-items`, `looting`, `fluid-mixing` +38 | yes | 439 | L | M |
+| `lightning_bolt` | `omen-convert`, `entity-data-items`, `tp-dimension-hanging` +17 | no | 15 | L | M |
+| `mace_smash` | `cal1446-world`, `cal1462-combat`, `cal1468-animals` +2 | yes | 13 | L | M |
+| `magic` | `enchant`, `raid-hurt`, `guardian-squid` +11 | yes | 117 | L | M |
+| `mob_attack` | `shield-types`, `death-gone`, `death-names` +31 | yes | 43 | L | M |
+| `mob_attack_no_aggro` | `goat-ram-push` | no | 4 | L | M |
 | `mob_projectile` | none | no | 4 | L | M |
-| `on_fire` | `arrows`, `arrow-vehicles`, `villager-thorns` +3 | yes | 40 | L | M |
-| `out_of_world` | `damage-unliving` | yes | 5 | L | M |
+| `on_fire` | `arrow-vehicles`, `camel-water`, `arrow-unliving` +10 | yes | 49 | L | M |
+| `out_of_world` | `death-gone`, `death-creeper`, `death-names` +6 | yes | 7 | L | M |
 | `outside_border` | none | yes | 3 | L | M |
-| `player_attack` | `raid-victory`, `piglin-drops`, `boat-woods` +15 | yes | 13 | L | M |
-| `player_explosion` | none | no | 12 | L | M |
-| `sonic_boom` | none | yes | 8 | L | M |
-| `spear` | `nightmares`, `zpiglins`, `piglin-spears` +17 | yes | 120 | L | M |
-| `spit` | `fox-items`, `llama-spit`, `llama-wolf` +1 | yes | 45 | L | M |
-| `stalagmite` | `falling` | yes | 52 | L | M |
-| `starve` | `vexes`, `vexbound` | yes | 5 | L | M |
-| `sting` | `bee-sting`, `beealert`, `pufferfish` +1 | yes | 19 | L | M |
-| `sulfur_cube_hot` | `hot-cube` | no | 1 | M | M |
-| `sweet_berry_bush` | `hive-shear`, `fox-berries`, `growth` +2 | yes | 21 | L | M |
-| `thorns` | `thorns`, `thorns-sword`, `requeue` +21 | yes | 35 | L | M |
-| `thrown` | `splash`, `linger`, `piglin-drops` +17 | yes | 858 | L | M |
-| `trident` | `riptide`, `riptide-hit`, `drowned-villager` +6 | yes | 186 | L | M |
-| `unattributed_fireball` | none | no | 6 | L | M |
-| `wind_charge` | `charge-blocks`, `tick-order`, `wind-deflect` +5 | yes | 22 | L | M |
-| `wither` | `creeper-heads`, `wither-roses`, `nether-water` +8 | yes | 187 | L | M |
-| `wither_skull` | `wither-roses`, `wither-skulls` | yes | 11 | L | M |
+| `player_attack` | `frame-refused`, `raid-celebrate`, `raid-victory` +45 | yes | 21 | L | M |
+| `player_explosion` | `enchant-gaps-20`, `cal1496-combat-villagers` | no | 13 | L | M |
+| `sonic_boom` | `warden-away` | yes | 8 | L | M |
+| `spear` | `duel`, `chest-vehicle-anger`, `spear-unliving` +42 | yes | 147 | L | M |
+| `spit` | `llama-spit-weapon`, `wolf-llama-anger`, `spit-bullet-splash` +4 | yes | 76 | L | M |
+| `stalagmite` | `falling` | yes | 90 | L | M |
+| `starve` | `camel-breed-hurt`, `vexes`, `vexbound` | yes | 5 | L | M |
+| `sting` | `puffer-team`, `bee-sting`, `beealert` +3 | yes | 19 | L | M |
+| `sulfur_cube_hot` | `hot-cube`, `cube-contact` | no | 1 | M | M |
+| `sweet_berry_bush` | `hive-shear`, `fox-berries`, `berry-heard` +6 | yes | 17 | L | M |
+| `thorns` | `thorns`, `thorns-sword`, `requeue-moves` +40 | yes | 36 | L | M |
+| `thrown` | `gossip-throw`, `piglin-drops`, `lectern-take` +27 | yes | 1189 | L | M |
+| `trident` | `riptide`, `riptide-hit`, `steam-wear` +25 | yes | 245 | L | M |
+| `unattributed_fireball` | none | no | 5 | L | M |
+| `wind_charge` | `portal-stuck`, `gateway-reads`, `charge-blocks` +13 | yes | 31 | L | M |
+| `wither` | `creeper-heads`, `wither-roses`, `nether-water` +28 | yes | 248 | L | M |
+| `wither_skull` | `wither-roses`, `wither-skulls`, `skull-fire` +5 | yes | 17 | L | M |
