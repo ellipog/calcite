@@ -47,6 +47,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`log-line-endings.md`](log-line-endings.md) | platform | logs/latest.log ends its lines with `\n` on Windows too |
 | [`log-second-roll.md`](log-second-roll.md) | bug | logs/latest.log rolls once at start, so an archive isn't lost |
+| [`log-standing-on-air.md`](log-standing-on-air.md) | bug | Support-block resends still send the packets, without logging vanilla's noisy `standing on air` line (MC-311474) |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` fails as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
