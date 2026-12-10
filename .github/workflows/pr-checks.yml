@@ -1,0 +1,155 @@
+# Enforces Calx formatting on changed files and website typecheck/lint/build
+# when site or site-consumed docs/data change (CAL-1536).
+name: pr-checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Find changed Calx files
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
+              base="$PUSH_BEFORE"
+            fi
+          fi
+          if [ -z "$base" ]; then
+            echo "No diff base available; skipping changed-file format check."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only --diff-filter=ACMR "$base" HEAD \
+            | grep -E '\.calx$' \
+            | grep -vE '^(plugins/samples/|docs/sketches/)' \
+            > "$RUNNER_TEMP/calx-files.txt" || true
+          if [ -s "$RUNNER_TEMP/calx-files.txt" ]; then
+            echo "Changed Calx files:"
+            cat "$RUNNER_TEMP/calx-files.txt"
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Calx files changed."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Put prebuilt Calx on PATH
+        if: steps.changed.outputs.has_files == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
+            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
+              | ($r.tag_name | ltrimstr("v")) as $v
+              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
+              | $r.tag_name
+            ][0] // ""')
+          if [ -z "$release" ]; then
+            echo "::error::Could not find a published Calx Linux release."
+            exit 1
+          fi
+          version=${release#v}
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$version-linux-x64.tar.gz"
+          gh release download "$release" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        if: steps.changed.outputs.has_files == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t files < "$RUNNER_TEMP/calx-files.txt"
+          if ! calx fmt --check "${files[@]}"; then
+            echo "::error::Unformatted Calx files found. Run 'calx fmt' on the changed files."
+            exit 1
+          fi
+
+  site:
+    name: Site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if site inputs changed
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
+              base="$PUSH_BEFORE"
+            fi
+          fi
+          if [ -z "$base" ]; then
+            echo "No diff base available; running site checks."
+            echo "run_site=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matched=$(git diff --name-only "$base" HEAD \
+            | grep -E '^(site/|docs/|README\.md$|plugins/api/HOST_API\.md$|plugins/samples/|rig/differences/|bench/results/|bench/README\.md$|cases/|src/server/config\.calx$|src/rig/session\.calx$|\.github/workflows/pr-checks\.yml$)' \
+            || true)
+          if [ -n "$matched" ]; then
+            echo "Site-relevant files changed:"
+            printf '%s\n' "$matched"
+            echo "run_site=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No site or site-data files changed; skipping site build."
+            echo "run_site=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.changed.outputs.run_site == 'true'
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install site dependencies
+        if: steps.changed.outputs.run_site == 'true'
+        working-directory: site
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck, lint, and build site
+        if: steps.changed.outputs.run_site == 'true'
+        working-directory: site
+        run: |
+          set -euo pipefail
+          bun run typecheck
+          bun run lint
+          bun run build
