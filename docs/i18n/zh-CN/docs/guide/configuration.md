@@ -20,7 +20,7 @@ Calcite 目前实际读取的配置项如下：
 | `server-ip`, `server-port` | 监听地址与端口，默认端口为 25565 |
 | `online-mode` | 通过 Mojang 验证玩家账号，默认开启 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | 服务器列表中展示的状态信息 |
-| `white-list` | 仅允许 `whitelist.json` 中的玩家与管理员加入，默认开启 |
+| `white-list` | 仅允许 `whitelist.json` 中的玩家与管理员加入，默认关闭 |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | 世界目录名以及新世界的生成参数 |
 | `gamemode`, `difficulty`, `hardcore` | 支持名称（如 `creative`）或原版数字编号 |
 | `view-distance`, `simulation-distance` | 玩家的视距与世界模拟距离（单位：区块） |

@@ -82,7 +82,7 @@ export const DEFAULTS: Setup = {
 	viewDistance: 10,
 	simulationDistance: 10,
 	onlineMode: true,
-	whitelist: true,
+	whitelist: false,
 	players: [],
 	port: 25565,
 	pauseWhenEmpty: 60,
@@ -109,12 +109,12 @@ export interface Preset {
 
 const base = RULES(DEFAULTS);
 export const PRESETS: Preset[] = [
-	{ id: 'vanilla', name: 'Vanilla', about: "Vanilla's own defaults: survival on easy, 20 players, whitelist on.", rules: base },
+	{ id: 'vanilla', name: 'Vanilla', about: "Calcite's defaults: survival on easy, 20 players, whitelist off.", rules: base },
 	{
 		id: 'friends',
 		name: 'Friends',
 		about: 'Survival on normal for a few people you know. Whitelist on, and no spawn protection to argue over.',
-		rules: { ...base, difficulty: 'normal', maxPlayers: 10, spawnProtection: 0, viewDistance: 12 },
+		rules: { ...base, difficulty: 'normal', whitelist: true, maxPlayers: 10, spawnProtection: 0, viewDistance: 12 },
 	},
 	{
 		id: 'creative',
@@ -126,7 +126,7 @@ export const PRESETS: Preset[] = [
 		id: 'hardcore',
 		name: 'Hardcore',
 		about: 'One life each, on hard. Whitelist on.',
-		rules: { ...base, hardcore: true, difficulty: 'hard', maxPlayers: 10, spawnProtection: 0 },
+		rules: { ...base, hardcore: true, difficulty: 'hard', whitelist: true, maxPlayers: 10, spawnProtection: 0 },
 	},
 	{
 		id: 'public',

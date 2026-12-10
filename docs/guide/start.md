@@ -103,17 +103,17 @@ A file or a pipe, which is how hosting panels run a server, gets vanilla's exact
 
 ## Let players in
 
-The whitelist is on, as vanilla's is by default, and Calcite has no command to change it yet. Either:
+The whitelist is off by default (`white-list=false`), so anyone can join right away. To limit the server to specific players:
 
-- turn it off, with `white-list=false` in `server.properties`;
+- run `whitelist on` and `whitelist add <name>` in the server console (and `op <name>` to make someone an operator);
 - list the players when you [set it up on the download page](https://calcitemc.com/download#setup), which looks each name up with Mojang and writes `whitelist.json`, and `ops.json` for those you mark op; or
-- add each player to `whitelist.json`, as vanilla writes it:
+- set `white-list=true` in `server.properties` and add each player to `whitelist.json`, as vanilla writes it:
 
   ```json
   [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
   ```
 
-The lists are read as the server starts, so restart it after changing one. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
+Console commands save the lists right away; if you edit `whitelist.json` by hand, run `whitelist reload` or restart the server. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
 
 ## Join
 

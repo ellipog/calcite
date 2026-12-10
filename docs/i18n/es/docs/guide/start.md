@@ -103,17 +103,17 @@ Un archivo o una tubería, que es como los paneles de alojamiento ejecutan un se
 
 ## Permitir la entrada de jugadores {#let-players-in}
 
-La whitelist está activada por defecto, igual que en vanilla, y Calcite todavía no tiene un comando para cambiarla. Puedes:
+La whitelist está desactivada por defecto (`white-list=false`), así que cualquiera puede entrar de inmediato. Para limitar el servidor a jugadores concretos:
 
-- desactivarla con `white-list=false` en `server.properties`;
-- indicar los jugadores al [configurarlo en la página de descarga](/es/download#setup), que consulta cada nombre con Mojang y escribe `whitelist.json`, y `ops.json` para los que marques como op; o
-- añadir cada jugador a `whitelist.json`, igual que lo escribe vanilla:
+- ejecuta `whitelist on` y `whitelist add <nombre>` en la consola del servidor (y `op <nombre>` para dar permisos de operador);
+- indica los jugadores al [configurarlo en la página de descarga](/es/download#setup), que consulta cada nombre con Mojang y escribe `whitelist.json`, y `ops.json` para los que marques como op; o
+- pon `white-list=true` en `server.properties` y añade cada jugador a `whitelist.json`, igual que lo escribe vanilla:
 
   ```json
   [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
   ```
 
-Las listas se leen al iniciar el servidor, así que reinícialo después de modificar alguna. Los operadores se añaden a `ops.json` de la misma manera, con un campo `level`; `pregen` requiere nivel 4 o la consola.
+Los comandos de consola guardan las listas al instante; si editas `whitelist.json` a mano, ejecuta `whitelist reload` o reinicia el servidor. Los operadores se añaden a `ops.json` de la misma manera, con un campo `level`; `pregen` requiere nivel 4 o la consola.
 
 ## Conectarse {#join}
 

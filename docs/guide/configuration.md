@@ -20,7 +20,7 @@ The settings Calcite reads so far:
 | `server-ip`, `server-port` | Where it listens. 25565 by default |
 | `online-mode` | Checks players' accounts with Mojang. On by default |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | What the server list shows |
-| `white-list` | Lets in only the players on `whitelist.json` and operators. On by default |
+| `white-list` | Lets in only the players on `whitelist.json` and operators. Off by default |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | The world's folder, and how a new one is made |
 | `gamemode`, `difficulty`, `hardcore` | A name, such as `creative`, or vanilla's number |
 | `view-distance`, `simulation-distance` | How far players see, and how far the world runs, in chunks |
