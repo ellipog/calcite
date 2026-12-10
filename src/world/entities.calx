@@ -1908,7 +1908,13 @@ impl Entities {
                         out.push(Shearable { id: k.body.id, bounds: bounds, species: -1, leashes: true, ready: false, order: self.order_of(k.body.id) })
                     }
                 },
-                _ => {},
+                _ => {
+                    let b = body_of(e)
+                    let bounds = b.bounding_box()
+                    if not b.removed and holders.contains(b.id) and not self.leashed_to(b.id, false, 0u64, leash_area(bounds)).is_empty() {
+                        out.push(Shearable { id: b.id, bounds: bounds, species: -1, leashes: true, ready: false, order: self.order_of(b.id) })
+                    }
+                },
             }
         }
         return out
@@ -3186,7 +3192,6 @@ impl Entities {
         let key = section_key(p.body.x, p.body.y, p.body.z)
         self.put_new(id, key, Entity.Tnt(p))
     }
-
 
     /// Adds the fangs `p`, as `add` adds an item (CAL-200).
     pub fn add_fangs(mut self, p: own EvokerFangs) {
@@ -4904,6 +4909,21 @@ impl Entities {
         return b.passengers.copy()
     }
 
+    /// Entities currently mounted directly on the player with entity ID `pid` (e.g. via command or
+    /// NBT) so `showEndCredits` and `Player.causeFallDamage` can eject or propagate fall damage to
+    /// them (CAL-1441).
+    pub fn riders_of_player(self, pid: i32) -> List<i32> {
+        var out = List<i32>()
+        for slot in self.all {
+            let e = slot else continue
+            let b = body_of(e)
+            if not b.removed and b.vehicle == some(pid) {
+                out.push(b.id)
+            }
+        }
+        return out
+    }
+
     /// Zero-copy check whether any entity rides `id`.
     pub fn has_passengers(self, id: i32) -> bool {
         if let idx = self.at.get(id) {
@@ -5123,7 +5143,7 @@ impl Entities {
     /// `getControllingPassenger`, a player first riding a saddled horse or pig or a boat, or a mob
     /// first riding one with AI that may steer; and `origin`, a `TraceableEntity`'s owner, a projectile's, an item's thrower, TNT's,
     /// fangs', a cloud's and a vex's.
-    pub fn related(self, id: i32, relation: String) -> Related {
+    pub fn related(self, id: i32, relation: String, non_controlling: List<u32>?) -> Related {
         if not self.at.contains(id) {
             return Related.Nothing
         }
@@ -5165,7 +5185,7 @@ impl Entities {
                     if m.player_steers(first, true, true) {
                         return if m.species == PIG { Related.Pig(first) } else if m.species == STRIDER { Related.Strider(first) } else { Related.Ids([first]) }
                     }
-                    if not m.no_ai() and self.may_steer(first) {
+                    if not m.no_ai() and self.may_steer(first, non_controlling) {
                         return Related.Ids([first])
                     }
                     return Related.Nothing
@@ -9027,7 +9047,7 @@ impl Entities {
     /// `#not_affected_by_geysers`, and going up slower than `below`, 0.2 more up,
     /// `addDeltaMovement`, which its tracker sends as it does its motion. Players, whose bodies
     /// the network keeps, `sulfur_launch` launches (CAL-1159).
-    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>) {
+    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, not_affected: List<String>?) {
         for id in self.in_box_order(b) {
             if self.players_in.contains(id) or not self.at.contains(id) {
                 continue
@@ -9038,11 +9058,11 @@ impl Entities {
             var body = body_of(e)
             var alive = true
             var steered = false
-            var dragon = false
+            var geyser_immune = false
             match e {
                 Entity.Mob(m) => {
                     alive = m.living.alive()
-                    dragon = m.species == ENDER_DRAGON
+                    geyser_immune = m.species == ENDER_DRAGON
                     if not m.living.body.passengers.is_empty() {
                         let first = m.living.body.passengers[0]
                         if self.players_in.contains(first) {
@@ -9063,6 +9083,9 @@ impl Entities {
                 Entity.Boat(p) => steered = not p.body.passengers.is_empty() and self.players_in.contains(p.body.passengers[0]),
                 _ => {},
             }
+            if let list = not_affected {
+                geyser_immune = list.contains(String(type_of(e)))
+            }
             if not alive {
                 self.all[i] = some(e)
                 continue
@@ -9070,7 +9093,7 @@ impl Entities {
             if body.vy > -0.5 and body.fall > 1.0 {
                 body.fall = 1.0
             }
-            if not steered and vehicle == none and not dragon and not body.still and body.vy < below {
+            if not steered and vehicle == none and not geyser_immune and not body.still and body.vy < below {
                 body.vy = body.vy + f64(0.2f32)
             }
             self.all[i] = some(with_body(e, body))
@@ -10613,7 +10636,7 @@ impl Entities {
         // column there, `dismountsUnderwater` (D710): partway through its tick, as its air's done,
         // `LivingEntity.baseTick`'s `stopRiding`, so its fluids and air are where it rode
         // (CAL-1230).
-        let gets_off = self.dismounts_underwater_at(vehicle)
+        let gets_off = self.dismounts_underwater_at(vehicle, lf)
         let lent = self.steering_for(vehicle, rider, lf)
         let mount = match self.body_at(vehicle) {
             some(vb) => some(vb.bounding_box()),
@@ -10666,14 +10689,21 @@ impl Entities {
         return opened(given, self.portal_open, self.end_portal_open, self.pearls_kept)
     }
 
-    // Whether the mob `vehicle` gets what rides it off as its eyes go under water, of
-    // `#dismounts_underwater`, `dismountsUnderwater` (D710), which its rider's tick reads, as
-    // `LivingEntity.baseTick` does once its air's done (CAL-1230).
-    fn dismounts_underwater_at(self, vehicle: i32) -> bool {
+    // Whether the entity `vehicle` gets what rides it off as its eyes go under water, of
+    // `#dismounts_underwater`, `dismountsUnderwater` (D710, CAL-1441), which its rider's tick
+    // reads, as `LivingEntity.baseTick` does once its air's done (CAL-1230).
+    pub fn dismounts_underwater_of(self, vehicle: i32, lf: LivingFacts) -> bool {
+        return self.dismounts_underwater_at(vehicle, lf)
+    }
+
+    fn dismounts_underwater_at(self, vehicle: i32, lf: LivingFacts) -> bool {
         if not self.at.contains(vehicle) {
             return false
         }
         let ve = self.all[self.at[vehicle]] else return false
+        if let names = lf.dismounts_underwater {
+            return names.contains(String(type_of(ve)))
+        }
         let Entity.Mob(v) = ve else return false
         return dismounts_underwater(v.species)
     }
@@ -10765,7 +10795,7 @@ impl Entities {
 
     // What the mob `rider` steers of the mob `vehicle` it rides, where it does (D710), `steers`.
     fn steering_for(self, vehicle: i32, rider: i32, lf: LivingFacts) -> Steering? {
-        if not self.steers(vehicle, rider) {
+        if not self.steers(vehicle, rider, lf.non_controlling_rider) {
             return none
         }
         let slot = self.all[self.at[vehicle]] else return none
@@ -10775,8 +10805,8 @@ impl Entities {
 
     // Whether the mob `rider` steers the mob `vehicle` it rides (D710): `vehicle` with AI and
     // `rider` first of what rides it and a mob that may steer, `getControllingPassenger`.
-    fn steers(self, vehicle: i32, rider: i32) -> bool {
-        if not self.at.contains(vehicle) or not self.may_steer(rider) {
+    fn steers(self, vehicle: i32, rider: i32, non_controlling: List<u32>?) -> bool {
+        if not self.at.contains(vehicle) or not self.may_steer(rider, non_controlling) {
             return false
         }
         let slot = self.all[self.at[vehicle]] else return false
@@ -10788,7 +10818,7 @@ impl Entities {
     // The mob whose navigation the mob `id` has, `Mob.getNavigation` (CAL-1129): the mob it rides
     // where it steers it, `getControlledVehicle`, that one's where it steers what it rides in
     // turn, else its own.
-    fn navigation_owner(self, id: i32) -> i32 {
+    fn navigation_owner(self, id: i32, non_controlling: List<u32>?) -> i32 {
         var at = id
         var seen = List<i32>()
         while not seen.contains(at) {
@@ -10796,7 +10826,7 @@ impl Entities {
             let slot = self.all[self.at[at]] else return at
             let Entity.Mob(m) = slot else return at
             let v = m.living.body.vehicle else return at
-            if not self.steers(v, at) {
+            if not self.steers(v, at, non_controlling) {
                 return at
             }
             at = v
@@ -10804,16 +10834,22 @@ impl Entities {
         return at
     }
 
-    // Whether the entity `id` is a mob that may steer what it rides (D710), `canControlVehicle`:
-    // not of `#non_controlling_rider`, of which Calcite makes only the slime; nor a mannequin,
-    // which is no mob, `Mob.getControllingPassenger` (CAL-485).
-    fn may_steer(self, id: i32) -> bool {
+    // Whether the entity `id` is a mob that may steer what it rides (D710, CAL-1441),
+    // `canControlVehicle`: not of `#non_controlling_rider`, nor a mannequin, which is no mob,
+    // `Mob.getControllingPassenger` (CAL-485).
+    fn may_steer(self, id: i32, non_controlling: List<u32>?) -> bool {
         if not self.at.contains(id) {
             return false
         }
         let slot = self.all[self.at[id]] else return false
         let Entity.Mob(m) = slot else return false
-        return not cube_kind(m.species) and m.species != MANNEQUIN
+        if m.species == MANNEQUIN {
+            return false
+        }
+        return match non_controlling {
+            some(list) => not list.contains(m.living.kind),
+            none => not cube_kind(m.species),
+        }
     }
 
     // The mob `vehicle`'s navigation and move control as the mob that steered it left them
@@ -11274,7 +11310,7 @@ impl Entities {
                 }
             }
         }
-        let reach =b.body.vx.abs() + b.body.vy.abs() + b.body.vz.abs() + 0.5
+        let reach = b.body.vx.abs() + b.body.vy.abs() + b.body.vz.abs() + 0.5
         b.body.others = self.boat_others(lf, f, blocks, b.body, b.body.bounding_box().inflate(reach, reach, reach), players)
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
@@ -12701,7 +12737,7 @@ impl Entities {
             }
             let oidx = self.at.get(other) else continue
             let (my, mx, mz, fits) = match self.all[oidx] {
-                some(Entity.Mob(m)) => (m.living.body.bounding_box().min_y, m.living.body.x, m.living.body.z, m.living.body.vehicle == none and m.living.body.width < 1.375f32 and not kept_off_boats(m.species)),
+                some(Entity.Mob(m)) => (m.living.body.bounding_box().min_y, m.living.body.x, m.living.body.z, m.living.body.vehicle == none and m.living.body.width < 1.375f32 and not kept_off_boats_of(lf, m.living.kind, m.species)),
                 _ => continue,
             }
             let bidx = self.at.get(id) else return
@@ -12827,7 +12863,7 @@ impl Entities {
             }
             let oidx = self.at.get(other) else continue
             let (my, mx, mz, fits) = match self.all[oidx] {
-                some(Entity.Mob(mob)) => (mob.living.body.bounding_box().min_y, mob.living.body.x, mob.living.body.z, mob.living.body.vehicle == none and mob.living.body.width < 1.375f32 and not kept_off_boats(mob.species)),
+                some(Entity.Mob(mob)) => (mob.living.body.bounding_box().min_y, mob.living.body.x, mob.living.body.z, mob.living.body.vehicle == none and mob.living.body.width < 1.375f32 and not kept_off_boats_of(lf, mob.living.kind, mob.species)),
                 _ => continue,
             }
             if fits {
@@ -14894,7 +14930,7 @@ impl Entities {
         }
         var going = List<i32>()
         for id in ids {
-            let owner = self.navigation_owner(id)
+            let owner = self.navigation_owner(id, lf.non_controlling_rider)
             let slot = self.all[self.at[owner]] else continue
             let Entity.Mob(mob) = slot else continue
             if mob.navigating() {
@@ -14958,9 +14994,10 @@ impl Entities {
                     if let Entity.Boat(o) = slot {
                         return some(boat_holding(h, o, players))
                     }
-                }
-                if let k = self.knot_hold(h.id) {
-                    return some(k)
+                    if let Entity.Knot(k) = slot {
+                        return some(knot_holding(h, k))
+                    }
+                    return some(entity_holding(h, slot))
                 }
             }
             return some(Holding { held: h, here: false, interacts: false })
@@ -14983,15 +15020,28 @@ impl Entities {
         }
         for slot in self.all {
             let e = slot else continue
-            if let Entity.Mob(o) = e {
-                if o.living.body.uuid == u and not o.living.body.removed {
-                    return some(mob_holding(Held { id: o.living.body.id, uuid: u }, o, players))
-                }
-            }
-            if let Entity.Boat(o) = e {
-                if o.body.uuid == u and not o.body.removed {
-                    return some(boat_holding(Held { id: o.body.id, uuid: u }, o, players))
-                }
+            match e {
+                Entity.Mob(o) => {
+                    if o.living.body.uuid == u and not o.living.body.removed {
+                        return some(mob_holding(Held { id: o.living.body.id, uuid: u }, o, players))
+                    }
+                },
+                Entity.Boat(o) => {
+                    if o.body.uuid == u and not o.body.removed {
+                        return some(boat_holding(Held { id: o.body.id, uuid: u }, o, players))
+                    }
+                },
+                Entity.Knot(k) => {
+                    if k.body.uuid == u and not k.body.removed {
+                        return some(knot_holding(Held { id: k.body.id, uuid: u }, k))
+                    }
+                },
+                _ => {
+                    let b = body_of(e)
+                    if b.uuid == u and not b.removed {
+                        return some(entity_holding(Held { id: b.id, uuid: u }, e))
+                    }
+                },
             }
         }
         return none
@@ -15118,7 +15168,7 @@ impl Entities {
         if a.living.body.passengers.len() > 0 {
             let first = a.living.body.passengers[0]
             a.carries_mob = self.is_mob(first)
-            a.controlled = not a.no_ai() and a.species != MANNEQUIN and self.may_steer(first)
+            a.controlled = not a.no_ai() and a.species != MANNEQUIN and self.may_steer(first, lf.non_controlling_rider)
             // A ravager follows the steering of what rides it of `#raiders`, `updateControlFlags`
             // (CAL-1372).
             if a.controlled {
@@ -15848,10 +15898,10 @@ impl Entities {
                     }
                 },
                 Entity.Mob(o) => {
-                    // A primed sulfur cube, though it can't be hurt, is one a spear hits,
-                    // `SulfurCube.isInvulnerableToPiercingWeapon` (CAL-1138).
-                    let pierced = not o.living.body.invulnerable or (o.species == SULFUR_CUBE and o.sulfur.fuse >= 0)
-                    if not o.living.body.removed and o.living.alive() and o.pickable() and pierced and o.living.invulnerable_time <= 0 {
+                    // A primed sulfur cube, though it can't be hurt (even with invulnerable_time > 0),
+                    // is one a spear hits, `SulfurCube.isInvulnerableToPiercingWeapon` (CAL-1138, CAL-1441).
+                    let pierced = (not o.living.body.invulnerable and o.living.invulnerable_time <= 0) or (o.species == SULFUR_CUBE and o.sulfur.fuse >= 0)
+                    if not o.living.body.removed and o.living.alive() and o.pickable() and pierced {
                         found.push((id, o.living.body.bounding_box(), false, self.kinetic_known(id, o.living.body.vehicle, players) ?? (o.living.body.known_dx, o.living.body.known_dy, o.living.body.known_dz), true, false))
                     }
                 },
@@ -17402,75 +17452,75 @@ impl Entities {
                 Entity.Mob(e) => {
                     let (profession, xp, site, here, seeks) = e.job_seen(site_dimension)
                     out.push(Near {
-                    id: o,
-                    uuid: e.living.body.uuid,
-                    species: e.species,
-                    x: e.living.body.x,
-                    y: e.living.body.y,
-                    z: e.living.body.z,
-                    eyes: e.living.body.eyes,
-                    bounds: e.living.body.bounding_box(),
-                    hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
-                    alive: e.living.alive() and not e.living.body.removed,
-                    // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
-                    // (CAL-207).
-                    enemy: not e.living.body.invulnerable and not e.playing_dead(),
-                    invulnerable: e.living.body.invulnerable,
-                    baby: e.baby(),
-                    undead: e.undead(),
-                    panicking: e.panicking(),
-                    in_love: e.in_love > 0,
-                    variant: e.breed_variant(),
-                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
-                    axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: lf.nautilus_hostiles.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
-                    category: e.category,
-                    profession: profession,
-                    villager_xp: xp,
-                    job_site: site,
-                    job_site_shared: here,
-                    seeks_job_site: seeks,
-                    through: e.path_about(),
-                    food: e.food_points(),
-                    sleeping: e.sleeping(),
-                    interacting: e.interaction_target(),
-                    can_breed: e.can_breed(),
-                    villager_type: e.villager_kind(),
-                    passenger: e.living.body.vehicle != none,
-                    huntable: e.species == HOGLIN and not e.cannot_be_hunted,
-                    hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
-                    hurt_by: e.brain_has(MEMORY_HURT_BY),
-                    in_water: e.living.body.in_water,
-                    head_y_rot: e.living.y_head_rot,
-                    side: e.allegiance(),
-                    // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
-                    visibility: self.visibility_to(o, kind, lf),
-                })
+                        id: o,
+                        uuid: e.living.body.uuid,
+                        species: e.species,
+                        x: e.living.body.x,
+                        y: e.living.body.y,
+                        z: e.living.body.z,
+                        eyes: e.living.body.eyes,
+                        bounds: e.living.body.bounding_box(),
+                        hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
+                        alive: e.living.alive() and not e.living.body.removed,
+                        // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
+                        // (CAL-207).
+                        enemy: not e.living.body.invulnerable and e.living.invulnerable_time <= 0 and not e.playing_dead(),
+                        invulnerable: e.living.body.invulnerable or e.living.invulnerable_time > 0,
+                        baby: e.baby(),
+                        undead: e.undead(),
+                        panicking: e.panicking(),
+                        in_love: e.in_love > 0,
+                        variant: e.breed_variant(),
+                        horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
+                        axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: lf.nautilus_hostiles.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
+                        category: e.category,
+                        profession: profession,
+                        villager_xp: xp,
+                        job_site: site,
+                        job_site_shared: here,
+                        seeks_job_site: seeks,
+                        through: e.path_about(),
+                        food: e.food_points(),
+                        sleeping: e.sleeping(),
+                        interacting: e.interaction_target(),
+                        can_breed: e.can_breed(),
+                        villager_type: e.villager_kind(),
+                        passenger: e.living.body.vehicle != none,
+                        huntable: e.species == HOGLIN and not e.cannot_be_hunted,
+                        hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
+                        hurt_by: e.brain_has(MEMORY_HURT_BY),
+                        in_water: e.living.body.in_water,
+                        head_y_rot: e.living.y_head_rot,
+                        side: e.allegiance(),
+                        // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
+                        visibility: self.visibility_to(o, kind, lf),
+                    })
                 },
                 Entity.Stand(s) => {
                     // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
                     // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
                     let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
                     out.push(Near {
-                    id: o,
-                    uuid: s.living.body.uuid,
-                    species: OTHER,
-                    x: s.living.body.x,
-                    y: s.living.body.y,
-                    z: s.living.body.z,
-                    eyes: s.living.body.eyes,
-                    bounds: s.living.body.bounding_box(),
-                    alive: s.living.alive() and not s.living.body.removed,
-                    seen: seen,
-                    enemy: seen and not s.living.body.invulnerable,
-                    invulnerable: s.living.body.invulnerable,
-                    visibility: self.visibility_to(o, kind, lf),
-                    side: self.stand_side(s.living.body.uuid),
-                    axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
-                    axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
-                    frog_food: lf.frog_food.contains(s.living.kind),
-                    followable: lf.followable_friendly.contains(s.living.kind),
-                    nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
-                })
+                        id: o,
+                        uuid: s.living.body.uuid,
+                        species: OTHER,
+                        x: s.living.body.x,
+                        y: s.living.body.y,
+                        z: s.living.body.z,
+                        eyes: s.living.body.eyes,
+                        bounds: s.living.body.bounding_box(),
+                        alive: s.living.alive() and not s.living.body.removed,
+                        seen: seen,
+                        enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
+                        invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
+                        visibility: self.visibility_to(o, kind, lf),
+                        side: self.stand_side(s.living.body.uuid),
+                        axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
+                        axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
+                        frog_food: lf.frog_food.contains(s.living.kind),
+                        followable: lf.followable_friendly.contains(s.living.kind),
+                        nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
+                    })
                 },
                 _ => {},
             }
@@ -17583,9 +17633,10 @@ impl Entities {
         if fresh {
             let (fx, fy, fz) = (f64(x), f64(y), f64(z))
             let b = Aabb { min_x: fx - 48.0, min_y: fy - 48.0, min_z: fz - 48.0, max_x: fx + 49.0, max_y: fy + 49.0, max_z: fz + 49.0 }
-            // `getEntitiesOfClass(LivingEntity)`: the players among the mobs, in their sections'
-            // order, whose boxes meet it, as a pack may put them in `#raiders` (CAL-1374).
-            for id in self.found(b, -1, 8 | PLAYERS) {
+            // `getEntitiesOfClass(LivingEntity)`: the players, mobs, and armor stands, in their
+            // sections' order, whose boxes meet it, as a pack may put any living entity in
+            // `#raiders` (CAL-1374, CAL-1441).
+            for id in self.found(b, -1, 4 | 8 | PLAYERS) {
                 if self.players_in.contains(id) and not follower_meets(players, id, b) {
                     continue
                 }
@@ -17698,10 +17749,24 @@ impl Entities {
             }
             let idx = self.at.get(id) else continue
             let e = self.all[idx] else continue
-            let Entity.Mob(m) = e else continue
-            let (dx, dy, dz) = (m.living.body.x - cx, m.living.body.y - cy, m.living.body.z - cz)
-            if m.living.alive() and not m.living.body.removed and raiders_tagged(raiders.copy(), m.living.kind, m.species) and dx * dx + dy * dy + dz * dz < most {
-                out.push(id)
+            match e {
+                Entity.Mob(m) => {
+                    let (dx, dy, dz) = (m.living.body.x - cx, m.living.body.y - cy, m.living.body.z - cz)
+                    if m.living.alive() and not m.living.body.removed and raiders_tagged(raiders.copy(), m.living.kind, m.species) and dx * dx + dy * dy + dz * dz < most {
+                        out.push(id)
+                    }
+                },
+                Entity.Stand(s) => {
+                    let (dx, dy, dz) = (s.living.body.x - cx, s.living.body.y - cy, s.living.body.z - cz)
+                    let in_tag = match raiders {
+                        some(list) => list.contains(s.living.kind),
+                        none => false,
+                    }
+                    if s.living.alive() and not s.living.body.removed and in_tag and dx * dx + dy * dy + dz * dz < most {
+                        out.push(id)
+                    }
+                },
+                _ => {},
             }
         }
         return out
@@ -18001,7 +18066,7 @@ impl Entities {
         let id = self.id_of_uuid(u) else return false
         let slot = self.all[self.at[id]] else return false
         return match slot {
-            Entity.Mob(m) => m.species == WARDEN or m.living.body.invulnerable or not m.living.alive() or side.allied(m.allegiance()) or not box_within_border(border, m.living.body.bounding_box()),
+            Entity.Mob(m) => m.species == WARDEN or m.living.body.invulnerable or m.living.invulnerable_time > 0 or not m.living.alive() or side.allied(m.allegiance()) or not box_within_border(border, m.living.body.bounding_box()),
             Entity.Stand(_) => true,
             _ => false,
         }
@@ -18432,6 +18497,43 @@ impl Entities {
     /// the level's tick begins: in one last tick and able to go through it, `canUsePortal`, a
     /// nether portal's wait being none for what isn't a player (D578). The server's thread loads
     /// what their ways read as their ticks go; Calcite's tick holds for it as it begins.
+    /// Whether `prepare_next_rider` has a pending `ticking` completion or queued passenger (CAL-1441).
+    pub fn has_pending_rider(self) -> bool {
+        if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none {
+            return false
+        }
+        return self.ticking != none or not self.riders.is_empty()
+    }
+
+    /// Finishes the previous entity's `ride_done` if nothing is paused and returns the entity ID of
+    /// the next riding entity that `ride_tick` will tick, so `tick_one` can run
+    /// `EnchantmentHelper.tickEffects` before `LivingEntity.rideTick` (CAL-1441).
+    pub fn prepare_next_rider<B: CollisionBlocks + EntityTicking>(mut self, f: Facts, m: MovementStates, blocks: B) -> i32? {
+        if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none {
+            return none
+        }
+        if let done = self.ticking.take() {
+            let (done_id, rode) = done
+            self.ride_done(done_id, rode)
+            if not self.unseated.is_empty() {
+                self.seat_off(f, m, blocks)
+            }
+        }
+        if self.riders.is_empty() {
+            return none
+        }
+        let (vehicle, rider) = self.riders[self.riders.len() - 1]
+        if not self.at.contains(rider) or self.landing.contains(vehicle) {
+            return none
+        }
+        let i = self.at[rider]
+        let (_, rides, _, removed, _) = self.riding_at(i) else return none
+        if removed or rides != some(vehicle) {
+            return none
+        }
+        return some(rider)
+    }
+
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
@@ -22450,6 +22552,16 @@ fn knot_holding(h: Held, k: LeashKnot) -> Holding {
     return Holding { held: h, interacts: not k.body.removed, x: k.body.x, y: k.body.y, z: k.body.z, bounds: k.body.bounding_box(), width: k.body.width, height: k.body.height, y_rot: 0.0f32 }
 }
 
+// Any other entity `e` holding a leash as `h`, `Leashable.restoreLeashFromSave` (CAL-1441).
+fn entity_holding(h: Held, e: Entity) -> Holding {
+    let b = body_of(e)
+    let interacts = match e {
+        Entity.Stand(a) => a.living.alive() and not a.living.body.removed,
+        _ => not b.removed,
+    }
+    return Holding { held: h, interacts: interacts, x: b.x, y: b.y, z: b.z, bounds: b.bounding_box(), width: b.width, height: b.height, y_rot: b.y_rot, moving: (b.vx, b.vy, b.vz) }
+}
+
 /// Whether riders of a mob of `species` get off it with their eyes under water,
 /// `#dismounts_underwater` (CAL-492).
 pub fn dismounts_underwater(species: i32) -> bool {
@@ -22460,6 +22572,13 @@ pub fn dismounts_underwater(species: i32) -> bool {
 // the tag's others, players aren't mobs here.
 fn kept_off_boats(species: i32) -> bool {
     return species == ELDER_GUARDIAN or species == COD or species == PUFFERFISH or species == SALMON or species == TROPICAL_FISH or species == DOLPHIN or species == SQUID or species == GLOW_SQUID or species == TADPOLE or species == CREAKING or nautilus_kind(species) or species == SULFUR_CUBE
+}
+
+fn kept_off_boats_of(lf: LivingFacts, kind: u32, species: i32) -> bool {
+    return match lf.cannot_be_pushed_onto_boats {
+        some(list) => list.contains(kind),
+        none => kept_off_boats(species),
+    }
 }
 
 // `AbstractBoat.positionRider`'s turn of its rider `e`, the entity `id`, by a boat turning by
@@ -22757,6 +22876,7 @@ fn player_near(p: Follower, kind: i32, lf: LivingFacts) -> Near {
         bounds: p.bounds ?? point,
         hitbox: p.hitbox,
         alive: not p.dead,
+        invulnerable: p.invulnerable,
         visibility: p.visibility(kind),
         spectator: p.spectator,
         sprinting: p.sprinting,
