@@ -159,7 +159,7 @@ export function TickTimeline({
 		return Math.ceil((m * 1.1) / 5) * 5;
 	}, [bins, budgetMs, soloPhase]);
 
-	const W = 960;
+	const W = 1280;
 	const H = 220;
 	const ML = 48;
 	const MR = 14;

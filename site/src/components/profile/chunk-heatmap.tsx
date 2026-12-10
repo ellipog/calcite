@@ -212,7 +212,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 				<div className="overflow-x-auto rule">
 					<table className="w-full border-collapse">
 						<thead>
-							<tr className="rule-b tint-6">
+							<tr className="border-b border-ink bg-paper">
 								<th className="label py-2.5 pl-3 text-left font-normal">Chunk (X, Z)</th>
 								<th className="label py-2.5 pr-3 text-right font-normal">ms / tick</th>
 								<th className="label py-2.5 pr-3 text-right font-normal">Entities</th>
@@ -227,16 +227,16 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 									<tr
 										key={`${c.x},${c.z}`}
 										onClick={() => setSelected(c)}
-										className={cn('cursor-pointer rule-b hover:tint-6', isSel && 'tint-12 font-semibold')}
+										className={cn('cursor-pointer rule-b', isSel ? 'bg-ink text-paper' : 'hover:bg-ink/5')}
 									>
-										<td className="py-2 pl-3 font-mono text-xs text-ink tabular-nums">
+										<td className={cn('py-2 pl-3 font-mono text-xs tabular-nums', isSel ? 'font-semibold text-paper' : 'text-ink')}>
 											({c.x}, {c.z})
 										</td>
-										<td className="py-2 pr-3 text-right font-mono text-xs text-ink tabular-nums">
+										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'font-semibold text-paper' : 'text-ink')}>
 											{(c.total_ns / 1e6 / tickDiv).toFixed(2)} ms
 										</td>
-										<td className="py-2 pr-3 text-right font-mono text-xs text-deep tabular-nums">{c.entities}</td>
-										<td className="py-2 pr-3 text-right font-mono text-xs text-deep tabular-nums">{c.block_entities}</td>
+										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'text-paper' : 'text-deep')}>{c.entities}</td>
+										<td className={cn('py-2 pr-3 text-right font-mono text-xs tabular-nums', isSel ? 'text-paper' : 'text-deep')}>{c.block_entities}</td>
 										<td className="py-2 pr-3 text-right">
 											<button
 												type="button"
@@ -244,7 +244,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 													e.stopPropagation();
 													copyTp(c);
 												}}
-												className="link font-mono text-[11px]"
+												className={cn('font-mono text-[11px] underline', isSel ? 'text-paper' : 'link no-underline')}
 											>
 												/tp
 											</button>

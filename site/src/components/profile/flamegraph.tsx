@@ -136,7 +136,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 		if (needle && !isMatch && childNodes.length === 0) return [];
 
 		return [
-			<tr key={key} className={cn('rule-b hover:tint-6', isMatch && needle && 'tint-12')}>
+			<tr key={key} className={cn('rule-b', isMatch && needle && 'bg-ink/8 font-medium')}>
 				<td className="py-2 pr-3 font-mono text-xs text-deep" style={{ paddingLeft: `${depth * 18 + 8}px` }}>
 					<div className="flex items-center gap-1.5">
 						{hasKids ? (
@@ -292,7 +292,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 				<div className="overflow-x-auto rule">
 					<table className="w-full border-collapse">
 						<thead>
-							<tr className="rule-b tint-6">
+							<tr className="border-b border-ink bg-paper">
 								<th className="label py-2.5 pl-2 text-left font-normal">Scope</th>
 								<th className="label py-2.5 pr-3 text-right font-normal">% Tick</th>
 								<th className="label py-2.5 pr-3 text-right font-normal">% Parent</th>

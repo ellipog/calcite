@@ -380,28 +380,31 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 								if (file) void loadFile(file, false);
 							}}
 							className={cn(
-								'grid place-items-center gap-4 rule p-10 text-center transition-none',
+								'grid place-items-center rule p-6 transition-none',
 								dragOver ? 'tint-25 [border-style:solid]' : 'tint-6',
 							)}
 						>
-							<div className="font-display text-2xl font-bold text-ink">Drop a profile file</div>
-							<p className="max-w-[44ch] font-mono text-xs text-soft">
-								Accepts `.calcite-profile.json` and `/perf` `.zip` archives. Parsed locally in your browser.
-							</p>
-							<div className="flex flex-wrap justify-center gap-3">
-								<Button variant="primary" onClick={() => fileInputRef.current?.click()}>
-									Choose file
-								</Button>
-								<Button
-									variant="secondary"
-									onClick={() => {
-										setProfile(makeSampleProfile('base'));
-										setMode('local');
-										setIsSample(true);
-									}}
-								>
-									Load sample profile
-								</Button>
+							<div className="grid w-full place-items-center gap-4 rule bg-paper px-6 py-8 text-center">
+								<div className="font-display text-2xl font-bold text-ink">Drop a profile file</div>
+								<p className="max-w-[44ch] font-mono text-xs text-soft">
+									Accepts <code className="text-ink">.calcite-profile.json</code> and <code className="text-ink">/perf</code>{' '}
+									<code className="text-ink">.zip</code> archives. Parsed locally in your browser.
+								</p>
+								<div className="flex flex-wrap justify-center gap-3">
+									<Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+										Choose file
+									</Button>
+									<Button
+										variant="secondary"
+										onClick={() => {
+											setProfile(makeSampleProfile('base'));
+											setMode('local');
+											setIsSample(true);
+										}}
+									>
+										Load sample profile
+									</Button>
+								</div>
 							</div>
 							<input
 								ref={fileInputRef}
@@ -527,7 +530,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 							<div className="overflow-x-auto rule">
 								<table className="w-full border-collapse">
 									<thead>
-										<tr className="rule-b tint-6">
+										<tr className="border-b border-ink bg-paper">
 											<th className="label py-2.5 pl-3 text-left font-normal">Function</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">% Tick</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">ms / tick</th>
@@ -542,7 +545,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 											const pct = (f.total_ns / totalWorkNs) * 100;
 											const usCall = f.calls > 0 ? f.total_ns / 1e3 / f.calls : 0;
 											return (
-												<tr key={f.id} className="rule-b hover:tint-6">
+												<tr key={f.id} className="rule-b [&_td]:hover:border-b-solid">
 													<td className="py-2 pl-3 font-mono text-xs text-ink">{f.id}</td>
 													<td className="py-2 pr-3 text-right font-mono text-xs text-deep tabular-nums">{pct.toFixed(1)}%</td>
 													<td className="py-2 pr-3 text-right font-mono text-xs font-medium text-ink tabular-nums">{msTick.toFixed(3)} ms</td>
@@ -562,7 +565,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 						<div className="overflow-x-auto rule">
 							<table className="w-full border-collapse">
 								<thead>
-									<tr className="rule-b tint-6">
+									<tr className="border-b border-ink bg-paper">
 										<th className="label py-2.5 pl-3 text-left font-normal">Type</th>
 										<th className="label py-2.5 pr-3 text-left font-normal">Dimension</th>
 										<th className="label py-2.5 pr-3 text-right font-normal">% Tick</th>
@@ -578,7 +581,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 										const pct = (e.total_ns / totalWorkNs) * 100;
 										const usEach = e.calls > 0 ? e.total_ns / 1e3 / e.calls : 0;
 										return (
-											<tr key={`${e.dim}|${e.type}`} className="rule-b hover:tint-6">
+											<tr key={`${e.dim}|${e.type}`} className="rule-b">
 												<td className="py-2 pl-3 font-mono text-xs font-medium text-ink">{shortId(e.type)}</td>
 												<td className="py-2 pr-3 font-mono text-xs text-soft">{shortId(e.dim)}</td>
 												<td className="py-2 pr-3 text-right font-mono text-xs tabular-nums">
@@ -620,7 +623,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 					<div className="overflow-x-auto rule">
 						<table className="w-full border-collapse">
 							<thead>
-								<tr className="rule-b tint-6">
+								<tr className="border-b border-ink bg-paper">
 									<th className="label py-2.5 pl-3 text-left font-normal">Tick</th>
 									<th className="label py-2.5 pr-3 text-right font-normal">Duration</th>
 									<th className="label py-2.5 pr-3 text-left font-normal">Dominant</th>
@@ -635,7 +638,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 									const totalP = sp.p.reduce((a, b) => a + b, 0) || 1;
 									const inTimeline = profile.ticks.some((tk) => tk.t === sp.t);
 									return (
-										<tr key={`${sp.t}-${i}`} className="rule-b hover:tint-6">
+										<tr key={`${sp.t}-${i}`} className="rule-b">
 											<td className="py-2.5 pl-3 font-mono text-xs text-ink tabular-nums">#{sp.t}</td>
 											<td className="py-2.5 pr-3 text-right font-mono text-xs font-semibold text-[#9c2c2c] tabular-nums">
 												{ms.toFixed(1)} ms
@@ -697,7 +700,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 							<div className="overflow-x-auto rule">
 								<table className="w-full border-collapse">
 									<thead>
-										<tr className="rule-b tint-6">
+										<tr className="border-b border-ink bg-paper">
 											<th className="label py-2.5 pl-3 text-left font-normal">Dimension</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">Loaded Chunks</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">Ticking Chunks</th>
@@ -830,7 +833,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 						<div className="overflow-x-auto rule">
 							<table className="w-full border-collapse">
 								<thead>
-									<tr className="rule-b tint-6">
+									<tr className="border-b border-ink bg-paper">
 										<th className="label py-2.5 pl-3 text-left font-normal">Phase</th>
 										<th className="label py-2.5 pr-3 text-right font-normal">Base</th>
 										<th className="label py-2.5 pr-3 text-right font-normal">Compare</th>
@@ -862,7 +865,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 							<div className="overflow-x-auto rule">
 								<table className="w-full border-collapse">
 									<thead>
-										<tr className="rule-b tint-6">
+										<tr className="border-b border-ink bg-paper">
 											<th className="label py-2.5 pl-3 text-left font-normal">Entity</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">Base</th>
 											<th className="label py-2.5 pr-3 text-right font-normal">Compare</th>
@@ -1037,7 +1040,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 			{findings.length > 0 && (
 				<div className="mt-6 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
 					{findings.map((f, i) => (
-						<div key={i} className={cn('grid content-between gap-2 rule p-4', f.severity === 'high' && 'tint-12')}>
+						<div key={i} className={cn('grid content-between gap-2 rule bg-paper p-4', f.severity === 'high' && 'border-l-[3px] border-l-[#9c2c2c] [border-left-style:solid]')}>
 							<div className="grid gap-1">
 								<div className="flex items-center justify-between gap-2">
 									<span className={cn('font-display text-sm font-bold', f.severity === 'high' ? 'text-[#9c2c2c]' : 'text-ink')}>
