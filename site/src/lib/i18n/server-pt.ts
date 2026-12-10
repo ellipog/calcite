@@ -1,4 +1,4 @@
-import { SERVER_EN, type ServerDict } from './server-en';
+import type { ServerDict } from './server-en';
 
 export const SERVER_PT: ServerDict = {
 	site: {
@@ -86,7 +86,23 @@ export const SERVER_PT: ServerDict = {
 			leadBefore: 'Execute ',
 			leadAfter: ' e uma nova build assume com todos os jogadores ainda no mundo. Depois de um crash, um supervisor segura todas as conexões e devolve cada jogador ao ponto em que estava. O vanilla desconecta todo mundo nos dois casos. No Windows, o reinício reconecta os jogadores sozinho, com um instante de tela de carregamento, e um crash derruba o servidor como no vanilla.',
 			howItWorks: 'Como funciona',
-			strip: SERVER_EN.home.uptime.strip,
+			strip: {
+				caption: 'Cada barra é um tick, desenhado enquanto acontece, 20 por segundo, e a linha abaixo é a conexão dos jogadores. Um reinício e um crash levam aqui o tempo que foi medido. A faixa de baixo para e salva como o vanilla faz, e precisa ser iniciada de novo na mão.',
+				restart: 'restart',
+				crash: 'Simular crash',
+				calcite: 'Calcite',
+				vanilla: 'Vanilla',
+				ticking: 'rodando',
+				held: 'segurando todos os jogadores',
+				stopped: 'parado',
+				startAgain: 'Iniciar de novo',
+				started: 'iniciado de novo na mão',
+				gapRestart: '{ms} ms',
+				gapCrash: 'de volta em {s} s, {lost} s de jogo perdidos',
+				vanillaStop: 'todos desconectados',
+				vanillaCrash: 'todos desconectados, até {lost} s de jogo perdidos',
+				label: 'Duas faixas de ticks do servidor desenhadas ao vivo. Depois de um reinício ou crash, a faixa do Calcite continua com os jogadores conectados, e a que funciona como o vanilla fica parada.',
+			},
 			statRestartLabel: 'Reinício sem queda',
 			statRestartNote: 'do congelamento até a nova compilação ter todos os jogadores, sem ninguém desconectar',
 			statCrashLabel: 'Volta após um crash',
@@ -126,7 +142,15 @@ export const SERVER_PT: ServerDict = {
 			statMemNote: 'usada por um servidor ocioso, e {still} MiB com um jogador parado, na distância de renderização {view}',
 			statLightLabel: 'Luz',
 			statLightNote: 'a velocidade do motor do vanilla em terreno, com a mesma luz em cada bloco',
-			race: SERVER_EN.home.performance.race,
+			race: {
+				unit: 'chunks por segundo',
+				progress: '{n} de {total}',
+				done: 'todos os {total} em {s} s',
+				again: 'Gerar de novo',
+				clock: '{s} s',
+				caption: 'Cada quadrado mostra os {total} chunks do benchmark de um mundo visto de cima, um ponto por chunk, gerados um arquivo de região por vez. Cada um preenche na taxa medida daquele servidor, em tempo real, na mesma máquina: um {cpu}, Minecraft 26.3, mediana de {passes} execuções.',
+				aria: '{name}: {v} chunks por segundo em {threads}',
+			},
 		},
 		parity: {
 			title: 'Paridade com o vanilla',

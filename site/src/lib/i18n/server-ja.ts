@@ -1,4 +1,4 @@
-import { SERVER_EN, type ServerDict } from './server-en';
+import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
@@ -86,7 +86,23 @@ export const SERVER_JA: ServerDict = {
 			leadBefore: '',
 			leadAfter: ' を実行すると、全員がワールドに残ったまま新しいビルドへ切り替わります。クラッシュ時もスーパーバイザーが全接続を保持し、プレイヤーを元の状態へ戻します。バニラではどちらも全員切断されます。Windows では再起動時に短いロード画面を挟んで自動再接続され、クラッシュ時はバニラ同様に停止します。',
 			howItWorks: '仕組みを読む',
-			strip: SERVER_EN.home.uptime.strip,
+			strip: {
+				caption: '各バーは毎秒 20 回の 1 tick をリアルタイムに描いたもので、下の線はプレイヤーの接続を表します。再起動とクラッシュの所要時間は実測値のままです。下のレーンはバニラ同様に停止・保存し、手動で再起動する必要があります。',
+				restart: 'restart',
+				crash: 'クラッシュさせる',
+				calcite: 'Calcite',
+				vanilla: 'バニラ',
+				ticking: '稼働中',
+				held: '全員の接続を保持中',
+				stopped: '停止中',
+				startAgain: 'もう一度起動',
+				started: '手動で再起動',
+				gapRestart: '{ms} ms',
+				gapCrash: '{s} 秒で復帰、失われたプレイは {lost} 秒',
+				vanillaStop: '全員切断',
+				vanillaCrash: '全員切断、最大 {lost} 秒のプレイが消失',
+				label: 'リアルタイムに描かれる 2 本のサーバー tick レーン。再起動やクラッシュ後も Calcite のレーンはプレイヤーを接続したまま続き、バニラ相当のレーンは停止したままになります。',
+			},
 			statRestartLabel: 'ホットリスタート',
 			statRestartNote: 'フリーズから新ビルドが全プレイヤーを引き継ぐまで、切断ゼロ',
 			statCrashLabel: 'クラッシュ後の復帰',
@@ -126,7 +142,15 @@ export const SERVER_JA: ServerDict = {
 			statMemNote: 'アイドル時；描画距離 {view} のプレイヤー 1 人で {still} MiB',
 			statLightLabel: 'ライト',
 			statLightNote: '地形でのバニラのライトエンジン比の速度、全ブロックで同じ明るさ',
-			race: SERVER_EN.home.performance.race,
+			race: {
+				unit: 'チャンク／秒',
+				progress: '{n} / {total}',
+				done: '全 {total} を {s} 秒で完了',
+				again: 'もう一度生成',
+				clock: '{s} 秒',
+				caption: '各正方形は同じワールドを上空から見たベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、リージョンファイル単位で生成されます。同一マシン（{cpu}、Minecraft 26.3、{passes} 回の中央値）で記録した各サーバーの速度そのままにリアルタイムで埋まります。',
+				aria: '{name}: {threads} で毎秒 {v} チャンク',
+			},
 		},
 		parity: {
 			title: 'バニラ互換性',

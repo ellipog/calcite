@@ -1,4 +1,4 @@
-import { SERVER_EN, type ServerDict } from './server-en';
+import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
@@ -86,7 +86,23 @@ export const SERVER_ZH: ServerDict = {
 			leadBefore: '执行 ',
 			leadAfter: ' 后，新版本会直接接管服务端，所有玩家留在原地不掉线。发生崩溃时，守护进程会保持全部连接，并在瞬间让玩家回到原位继续游玩。原版在这两种情况下都会断开所有人。在 Windows 上，重启会自动重连玩家（伴随短暂加载界面），崩溃则与原版一样停止服务。',
 			howItWorks: '了解实现原理',
-			strip: SERVER_EN.home.uptime.strip,
+			strip: {
+				caption: '每一条竖杠代表一次实时绘制的 tick（每秒 20 次），下方的线代表玩家连接。这里的重启和崩溃耗时均按实测时间呈现。下方轨道按原版方式停止和保存，需要手动重新启动。',
+				restart: 'restart',
+				crash: '模拟崩溃',
+				calcite: 'Calcite',
+				vanilla: '原版',
+				ticking: '运行中',
+				held: '保持所有玩家连接',
+				stopped: '已停止',
+				startAgain: '重新启动',
+				started: '已手动重启',
+				gapRestart: '{ms} ms',
+				gapCrash: '{s} 秒恢复，损失 {lost} 秒进度',
+				vanillaStop: '所有玩家断开连接',
+				vanillaCrash: '所有玩家断开连接，最多损失 {lost} 秒进度',
+				label: '两条实时绘制的服务端 tick 轨道。重启或崩溃后，Calcite 轨道在保持玩家连接的情况下继续运行，按原版方式运行的轨道则保持停止。',
+			},
 			statRestartLabel: '热重启',
 			statRestartNote: '从冻结到新构建接管全部玩家的耗时，零掉线',
 			statCrashLabel: '崩溃后恢复',
@@ -126,7 +142,15 @@ export const SERVER_ZH: ServerDict = {
 			statMemNote: '空载常驻内存；1 名 {view} 视距玩家在线时为 {still} MiB',
 			statLightLabel: '光照',
 			statLightNote: '地形场景下相对原版光照引擎的速度，每个方块的光照完全一致',
-			race: SERVER_EN.home.performance.race,
+			race: {
+				unit: '区块／秒',
+				progress: '{n} / {total}',
+				done: '全部 {total} 用时 {s} 秒',
+				again: '重新生成',
+				clock: '{s} 秒',
+				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按区域文件逐块生成，并按各服务端在同一台机器（{cpu}、Minecraft 26.3、{passes} 轮中位数）上的实测速率实时填充。',
+				aria: '{name}：{threads} 下每秒 {v} 个区块',
+			},
 		},
 		parity: {
 			title: '原版一致性',
