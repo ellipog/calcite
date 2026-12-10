@@ -369,24 +369,39 @@ impl Harness {
 
     fn send(mut self, idx: usize, payload: own List<u8>) {
         self.clients[idx].send(self.net, payload)
-        var first = List<Event>()
-        self.net.poll(0i64, mut first)
-        if first.is_empty() {
-            self.net.poll(1i64, mut first)
-        }
-        for e in first {
-            if self.server.handle(e, self.now) {
-                continue
+        let client_conn = self.clients[idx].conn
+        var server_got = false
+        for _ in 0..20 {
+            var batch = List<Event>()
+            self.net.poll(0i64, mut batch)
+            if batch.is_empty() {
+                if server_got {
+                    break
+                }
+                self.net.poll(50i64, mut batch)
+                if batch.is_empty() {
+                    break
+                }
             }
-            match e {
-                Event.Received(conn) => {
-                    for i in 0..self.clients.len() {
-                        if self.clients[i].conn == conn {
-                            _ = self.clients[i].codec.read_from(self.net, conn)
+            for e in batch {
+                if self.server.handle(e, self.now) {
+                    server_got = true
+                    continue
+                }
+                match e {
+                    Event.Received(conn) => {
+                        if conn == client_conn {
+                            _ = self.clients[idx].codec.read_from(self.net, conn)
+                        } else {
+                            for i in 0..self.clients.len() {
+                                if self.clients[i].conn == conn {
+                                    _ = self.clients[i].codec.read_from(self.net, conn)
+                                }
+                            }
                         }
-                    }
-                },
-                _ => {},
+                    },
+                    _ => {},
+                }
             }
         }
         self.settle()
@@ -397,8 +412,7 @@ impl Harness {
             self.clients[idx].pending_tp = false
             let (tx, ty, tz) = self.clients[idx].at
             let tid = self.clients[idx].teleport_id
-            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
-            self.settle()
+            self.send(idx, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
         }
     }
 
@@ -816,6 +830,9 @@ fn run_all(v: Vanilla) {
     _ = h.console(String("gamerule advance_weather false"))
     _ = h.console(String("kill @e[type=minecraft:trident]"))
     _ = h.console(String("kill @e[tag=zap_boat]"))
+    // Channeling lightning spawns random fire blocks around the strike; clear them so later tests
+    // (10c pet_wolf at 0.5 -60 2.5) cannot summon onto residual fire (CAL-1531).
+    _ = h.console(String("fill -4 -60 -4 4 -58 4 minecraft:air replace minecraft:fire"))
     _ = h.console(String("clear Alice"))
     println("ok 8 channeled_lightning converted villager and non-mob boat")
 
@@ -939,16 +956,28 @@ fn run_all(v: Vanilla) {
     let cross_msg = h.clients[bob].kill_messages[h.clients[bob].kill_messages.len() - 1].copy()
     assert(cross_msg.contains("Nether Axe") and cross_msg.contains("red"), "cross-dim killer death message skipped live name/weapon refresh: {cross_msg}")
     h.respawn(bob)
-    _ = h.console(String("execute in minecraft:overworld run tp Alice 0.5 -60 0.5 0 0"))
+    _ = h.console(String("tp Bob 15.5 -60 0.5 0 0"))
     h.tick()
-    h.ack_tp(alice)
+    h.ack_tp(bob)
+    _ = h.console(String("execute in minecraft:overworld run tp Alice 0.5 -60 0.5 0 0"))
+    for _ in 0..20 {
+        h.tick()
+        if h.clients[alice].pending_tp {
+            h.ack_tp(alice)
+            break
+        }
+    }
     h.send(alice, named_packet(String("player_loaded"), Writer.new()))
     for _ in 0..200 {
         h.tick()
+        if h.clients[alice].pending_tp {
+            h.ack_tp(alice)
+        }
         if h.console(String("execute in minecraft:overworld if loaded 0 -60 0")).contains("Test passed") {
             break
         }
     }
+    h.tick_n(3)
     _ = h.console(String("team remove red"))
 
     // 10c: `lent_death_message` live weapon refresh when killing a tame wolf owned by Alice.
@@ -959,6 +988,7 @@ fn run_all(v: Vanilla) {
     _ = h.console(String("summon minecraft:wolf 0.5 -60 2.5 \{Health:5.0f,Sitting:1b,NoAI:1b,Tags:[\"pet_wolf\"]\}"))
     _ = h.console(String("data modify entity @e[tag=pet_wolf,limit=1] Owner set from entity Alice UUID"))
     h.tick()
+    assert(not h.clients[alice].added_entities.is_empty(), "pet_wolf was not sent to Alice")
     let pet_id = h.clients[alice].added_entities[h.clients[alice].added_entities.len() - 1]
     h.tick_n(20)
     // Alice hits pet with First Stick (non-fatal, records combat entry), switches to Final Blade, and kills pet.
@@ -968,7 +998,12 @@ fn run_all(v: Vanilla) {
     h.tick_n(15)
     h.clients[alice].clear_logs()
     h.send(alice, make_packet(ServerboundAttack { entity_id: pet_id }, State.Play))
-    h.tick()
+    for _ in 0..10 {
+        h.tick()
+        if not h.clients[alice].chats.is_empty() {
+            break
+        }
+    }
     assert(has_substring(h.clients[alice].chats, "Final Blade"), "lent_death_message omitted live weapon refresh for killing player: {h.clients[alice].chats}")
     println("ok 10 death message live name and weapon refresh")
 
