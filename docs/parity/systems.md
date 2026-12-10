@@ -12,4 +12,3 @@ Checked against `oracle/decompiled/26.3/net/minecraft/` and Calcite's `src/` at 
 | **Server lifecycle** | | | |
 | **Game rules** | | | |
 | **Advancements** | | | |
-| Trigger conditions through `LootItemCondition` (inventory_changed, item_used_on_block, location, bee_nest_destroyed, item_durability_changed, entity-and-item, killed_by_arrow, damage, brewed_potion, enchanted_item) | Any condition the predicate evaluator can't test is reported, and the criterion doesn't fire for it. How much is missing depends on the predicate. | src/server/network.calx:10680, 10712, 10773, 10813, 10930, 11394, 11427, 11498, 11760, 12613, 13390 | s |
