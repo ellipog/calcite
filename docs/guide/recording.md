@@ -1,6 +1,6 @@
 ---
 title: Recording and replay
-description: Record everything a server is handed, and play it back later to see a bug again, or that a fix took it away.
+description: Recording server inputs and replaying them deterministically.
 ---
 
 # Recording and replay

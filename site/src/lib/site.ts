@@ -3,7 +3,7 @@
 export const SITE = {
 	name: 'calcite',
 	title: 'calcite · a multithreaded Minecraft server written in Calx',
-	description: 'A Minecraft: Java Edition server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
+	description: 'A Minecraft server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',

@@ -1,6 +1,6 @@
 ---
 title: La consola
-description: La consola de Calcite, sus dos estilos, el panel de estado, los comandos que acepta y sus archivos de registro.
+description: Estilos de consola, panel de estado, comandos y archivos de registro.
 ---
 
 # La consola

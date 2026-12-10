@@ -1,6 +1,6 @@
 ---
 title: 快速开始
-description: 下载 Calcite 每夜构建或从源码构建，启动服务端并使用 Minecraft: Java Edition 加入。
+description: 下载每夜构建或从源码构建，启动服务端并使用 Minecraft 加入。
 ---
 
 # 快速开始

@@ -1,6 +1,6 @@
 ---
 title: Running Calcite
-description: How to run a Calcite server, from building it to letting players in, pregenerating chunks, proxies, the console, recordings and profiling.
+description: Setup, configuration, pregen, proxies, console, and profiling.
 ---
 
 # Running Calcite

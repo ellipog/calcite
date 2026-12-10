@@ -2,27 +2,27 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'calcite · Calx で書かれたマルチスレッド Minecraft サーバー',
-		description: 'Calx でゼロから書かれた Minecraft: Java Edition サーバー。全コアでワールドを並列処理し、再起動やクラッシュ時にもプレイヤーを切断しません。',
+		title: 'calcite · Calx で書かれた Minecraft サーバー',
+		description: 'Calx でゼロから書かれた Minecraft サーバー。全コアでワールドを並列処理し、再起動やクラッシュ時にもプレイヤーを切断しません。',
 		lead: 'Calx でゼロから書かれた Minecraft サーバーです。全コアでワールドを動かし、誰も切断せずにアップデートでき、クラッシュから 1 秒でプレイに復帰できます。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
 		skipToPage: '本文へ移動',
-		softwareSubCategory: 'Minecraft: Java Edition サーバー',
-		softwareRequirements: '参加には Minecraft: Java Edition が必要です',
+		softwareSubCategory: 'Minecraft サーバー',
+		softwareRequirements: '参加には Minecraft が必要です',
 	},
 	pages: {
 		benchmarks: {
 			title: 'ベンチマーク',
-			description: '100 プレイヤーおよび Mojang 公式クライアントでの計測結果、バニラ・Paper・C2ME とのワールド生成およびライティング比較（すべて出典付き）。',
+			description: 'Vanilla・Paper・C2ME とのワールド生成・ライティング・ティックのベンチマーク。',
 		},
 		plugins: {
 			title: 'プラグイン',
-			description: 'Calcite のプラグイン API：ネイティブ Calx プラグインとサンドボックス化 WASM プラグイン、実行モデル、設計の土台となった 5 つのサンプル。',
+			description: 'ネイティブ Calx およびサンドボックス化 WASM プラグイン API。',
 		},
 		download: {
 			title: 'ダウンロード',
-			description: 'Windows・Linux・macOS 向け Calcite ナイトリービルド：テストを通過した最新コミットを毎晩ビルド。起動方法とブラウザ上の事前セットアップ付き。',
+			description: 'Windows・Linux・macOS 向けのナイトリービルド。',
 		},
 		docs: {
 			title: 'ドキュメント：サーバーの運用',
@@ -31,7 +31,7 @@ export const SERVER_JA: ServerDict = {
 		},
 	},
 	footer: {
-		blurb: 'Calx でゼロから書かれた Minecraft: Java Edition サーバーです。',
+		blurb: 'Calx でゼロから書かれた Minecraft サーバーです。',
 		theSite: 'サイト内',
 		elsewhere: '外部リンク',
 		calxTheLanguage: 'Calx 言語',
@@ -76,7 +76,7 @@ export const SERVER_JA: ServerDict = {
 		sectionLinkAria: 'このセクションへのリンク',
 	},
 	home: {
-		srSubtitle: '、Calx で書かれた Minecraft: Java Edition サーバー',
+		srSubtitle: '、Calx で書かれた Minecraft サーバー',
 		download: 'ダウンロード',
 		benchmarks: 'ベンチマーク',
 		preRelease: 'プレリリース',

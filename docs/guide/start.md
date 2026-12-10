@@ -1,6 +1,6 @@
 ---
 title: Getting started
-description: Download a nightly build of Calcite or build it from source, start it and join it with Minecraft: Java Edition.
+description: Download a nightly build or build from source, start a server, and join with Minecraft.
 ---
 
 # Getting started

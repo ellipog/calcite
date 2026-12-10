@@ -271,27 +271,27 @@ export interface ServerDict {
 
 export const SERVER_EN: ServerDict = {
 	site: {
-		title: 'calcite · a multithreaded Minecraft server written in Calx',
-		description: 'A Minecraft: Java Edition server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
+		title: 'calcite · a Minecraft server written in Calx',
+		description: 'A Minecraft server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
 		lead: 'A Minecraft server written from scratch in Calx. It runs the world on every core, updates without disconnecting anyone, and has players back in play a second after a crash.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
 		skipToPage: 'Skip to the page',
-		softwareSubCategory: 'Minecraft: Java Edition server',
-		softwareRequirements: 'Minecraft: Java Edition to join',
+		softwareSubCategory: 'Minecraft server',
+		softwareRequirements: 'Minecraft to join',
 	},
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: "Calcite with 100 players and Mojang's client, generating worlds beside vanilla, Paper and C2ME and lighting them beside vanilla, each number with its source.",
+			description: 'Worldgen, lighting, and tick benchmarks against Vanilla, Paper, and C2ME.',
 		},
 		plugins: {
 			title: 'Plugins',
-			description: "Calcite's plugin API: native Calx plugins at full speed, WASM plugins in a sandbox, where a plugin's code runs, and the five samples it was designed with.",
+			description: 'Native Calx and sandboxed WASM plugin API.',
 		},
 		download: {
 			title: 'Download',
-			description: "Calcite's nightly builds for Windows, Linux and macOS: the newest commit whose tests passed, built each night, with how to start one and what it does first.",
+			description: 'Nightly builds for Windows, Linux, and macOS.',
 		},
 		docs: {
 			title: 'Docs: running a server',
@@ -300,7 +300,7 @@ export const SERVER_EN: ServerDict = {
 		},
 	},
 	footer: {
-		blurb: 'A Minecraft: Java Edition server written from scratch in Calx.',
+		blurb: 'A Minecraft server written from scratch in Calx.',
 		theSite: 'The site',
 		elsewhere: 'Elsewhere',
 		calxTheLanguage: 'Calx, the language',
@@ -345,7 +345,7 @@ export const SERVER_EN: ServerDict = {
 		sectionLinkAria: 'Link to this section',
 	},
 	home: {
-		srSubtitle: ', a Minecraft: Java Edition server written in Calx',
+		srSubtitle: ', a Minecraft server written in Calx',
 		download: 'Download',
 		benchmarks: 'Benchmarks',
 		preRelease: 'pre-release',

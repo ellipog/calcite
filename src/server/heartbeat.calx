@@ -1,0 +1,133 @@
+/// Minimal, opt-out hourly server heartbeat (CAL-1530).
+/// Sends only a random per-install UUID to count active servers, with zero metrics.
+/// Disabled via `heartbeat=false` in `calcite.properties`, or automatically during replays and rig
+/// sessions. Never delays startup, ticks, or shutdown, and fails silently when offline.
+module server.heartbeat
+
+import std.fs.{make_dir_all, read_text, write_text}
+import std.http.{Header, Version, post}
+import std.path
+import std.thread
+import std.thread.{Task}
+import std.uuid.{Uuid}
+
+/// Endpoint that records `(id -> last_seen)` without storing or logging client IPs.
+pub const DEFAULT_URL: str = "https://calcitemc.com/api/heartbeat"
+
+/// Relative path inside the server folder holding this server's random install UUID.
+pub const ID_FILE: str = "cache/heartbeat-id"
+
+/// Wait 3 minutes after startup before the first ping so short tests and restarts aren't counted.
+pub const INITIAL_DELAY_MS: u64 = 180000
+
+/// Interval between heartbeats: 1 hour.
+pub const INTERVAL_MS: u64 = 3600000
+
+/// Reads the persisted random UUID at `file`, or generates and saves a new v4 UUID if missing or
+/// invalid. Never fails; falls back to an ephemeral v4 UUID if the disk isn't writable.
+pub fn load_or_create_id(file: String) -> String {
+    if let ok(some(text)) = read_text(file.copy()) {
+        if let parsed = Uuid.parse(text.trim().copy()) {
+            return "{parsed}"
+        }
+    }
+    let fresh = "{Uuid.random()}"
+    if let parent = path.parent_dir(file.copy()) {
+        match make_dir_all(parent) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+    match write_text(file, "{fresh}\n") {
+        ok => {},
+        err(_) => {},
+    }
+    return fresh
+}
+
+/// Sends one anonymous heartbeat containing only `{"id":"<uuid>"}`. Returns true on a 2xx answer.
+pub fn send_once(url: String, id: String, timeout_ms: u32) -> bool {
+    let body = "\{\"id\":\"{id}\"\}"
+    let headers: List<Header> = [
+        Header { name: String("Content-Type"), value: String("application/json") },
+        Header { name: String("User-Agent"), value: String("calcite") },
+    ]
+    var req = post(url, headers, body.to_bytes(), timeout_ms, 256, Version.Http1, 2, timeout_ms, timeout_ms)
+    return match req.wait() {
+        ok(resp) => resp.status >= 200u32 and resp.status < 300u32,
+        err(_) => false,
+    }
+}
+
+struct HeartbeatWorker {
+    url: String
+    id_path: String
+    initial_delay_ms: u64
+    interval_ms: u64
+    timeout_ms: u32
+    stop: Receiver<bool>
+}
+
+impl Task for HeartbeatWorker {
+    fn run(own self) {
+        var me = self
+        thread.set_name("heartbeat")
+        if me.initial_delay_ms > 0 {
+            if unsafe { me.stop.wait_for(me.initial_delay_ms * 1000000) } != none {
+                return
+            }
+            if me.stop.next() != none {
+                return
+            }
+        }
+        let id = load_or_create_id(me.id_path.copy())
+        loop {
+            if unsafe { thread.stopping() } {
+                return
+            }
+            _ = send_once(me.url.copy(), id.copy(), me.timeout_ms)
+            if me.interval_ms == 0 {
+                return
+            }
+            if unsafe { me.stop.wait_for(me.interval_ms * 1000000) } != none {
+                return
+            }
+            if me.stop.next() != none {
+                return
+            }
+        }
+    }
+}
+
+/// Running background heartbeat worker; call `stop()` on server shutdown to exit cleanly.
+pub struct Heartbeat {
+    stop_tx: Sender<bool>
+    worker: Thread
+}
+
+impl Heartbeat {
+    /// Spawns the background heartbeat thread.
+    pub fn start(url: String, id_path: String, initial_delay_ms: u64, interval_ms: u64, timeout_ms: u32 = 5000) -> Heartbeat {
+        let stop_rx = Receiver<bool>()
+        let stop_tx = stop_rx.sender()
+        let worker = unsafe {
+            Thread.spawn(HeartbeatWorker {
+                url: url.copy(),
+                id_path: id_path.copy(),
+                initial_delay_ms: initial_delay_ms,
+                interval_ms: interval_ms,
+                timeout_ms: timeout_ms,
+                stop: stop_rx,
+            })
+        }
+        return Heartbeat { stop_tx: stop_tx, worker: worker }
+    }
+
+    /// Signals the background thread to stop immediately and joins it.
+    pub fn stop(own self) {
+        var me = self
+        me.stop_tx.send(true)
+        me.stop_tx.close()
+        me.worker.join()
+    }
+}

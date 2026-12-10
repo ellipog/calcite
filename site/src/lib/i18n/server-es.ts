@@ -2,27 +2,27 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ES: ServerDict = {
 	site: {
-		title: 'calcite · servidor multihilo de Minecraft escrito en Calx',
-		description: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx que ejecuta el mundo en todos los núcleos y mantiene a los jugadores conectados tras reinicios y fallos.',
+		title: 'calcite · servidor de Minecraft escrito en Calx',
+		description: 'Un servidor de Minecraft escrito desde cero en Calx que ejecuta el mundo en todos los núcleos y mantiene a los jugadores conectados tras reinicios y fallos.',
 		lead: 'Un servidor de Minecraft escrito desde cero en Calx. Ejecuta el mundo en todos los núcleos, se actualiza sin desconectar a nadie y devuelve a los jugadores a la partida un segundo después de un fallo.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.',
 		skipToPage: 'Saltar al contenido',
-		softwareSubCategory: 'Servidor de Minecraft: Java Edition',
-		softwareRequirements: 'Requiere Minecraft: Java Edition para conectarse',
+		softwareSubCategory: 'Servidor de Minecraft',
+		softwareRequirements: 'Requiere Minecraft para conectarse',
 	},
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Calcite con 100 jugadores y el cliente de Mojang, generando mundos frente a vanilla, Paper y C2ME e iluminándolos frente a vanilla, cada cifra con su fuente.',
+			description: 'Benchmarks de generación, iluminación y ticks frente a Vanilla, Paper y C2ME.',
 		},
 		plugins: {
 			title: 'Plugins',
-			description: 'API de plugins de Calcite: plugins nativos en Calx a máxima velocidad, plugins WASM en sandbox, dónde se ejecuta el código y los cinco ejemplos de diseño.',
+			description: 'API de plugins nativos en Calx y WASM en sandbox.',
 		},
 		download: {
 			title: 'Descargar',
-			description: 'Compilaciones nightly de Calcite para Windows, Linux y macOS: el último commit con pruebas superadas cada noche, cómo iniciarlo y configurador en el navegador.',
+			description: 'Compilaciones nightly para Windows, Linux y macOS.',
 		},
 		docs: {
 			title: 'Documentación: ejecutar un servidor',
@@ -31,7 +31,7 @@ export const SERVER_ES: ServerDict = {
 		},
 	},
 	footer: {
-		blurb: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx.',
+		blurb: 'Un servidor de Minecraft escrito desde cero en Calx.',
 		theSite: 'El sitio',
 		elsewhere: 'Otros enlaces',
 		calxTheLanguage: 'Calx, el lenguaje',
@@ -76,7 +76,7 @@ export const SERVER_ES: ServerDict = {
 		sectionLinkAria: 'Enlace a esta sección',
 	},
 	home: {
-		srSubtitle: ', un servidor de Minecraft: Java Edition escrito en Calx',
+		srSubtitle: ', un servidor de Minecraft escrito en Calx',
 		download: 'Descargar',
 		benchmarks: 'Benchmarks',
 		preRelease: 'pre-lanzamiento',

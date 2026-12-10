@@ -30,12 +30,10 @@ export default async function Image() {
 		(
 			<div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: PAPER, color: INK, position: 'relative' }}>
 				<div style={{ display: 'flex', alignItems: 'center', padding: '72px 72px 0', gap: 34 }}>
-					{/* eslint-disable-next-line @next/next/no-img-element */}
 					<img src={mark} width={128} height={128} alt="" />
 					<div style={{ fontFamily: 'Bricolage', fontSize: 168, lineHeight: 0.86, letterSpacing: '-0.05em' }}>calcite</div>
 				</div>
-				<div style={{ display: 'flex', padding: '40px 76px 0', fontFamily: 'DM Mono', fontSize: 30, lineHeight: 1.4 }}>a Minecraft: Java Edition server written in Calx</div>
-				{/* eslint-disable-next-line @next/next/no-img-element */}
+				<div style={{ display: 'flex', padding: '40px 76px 0', fontFamily: 'DM Mono', fontSize: 30, lineHeight: 1.4 }}>a Minecraft server written in Calx</div>
 				<img src={world} width={1200} height={340} alt="" style={{ position: 'absolute', left: 0, bottom: 0 }} />
 			</div>
 		),

@@ -1,6 +1,6 @@
 ---
 title: Reinicios, fallos y alojamiento
-description: Reinicios en caliente con todos los jugadores conectados, jugadores de vuelta en la partida un segundo después de un fallo, el diario de rescate y alojamiento de Calcite.
+description: Reinicios en caliente, recuperación ante fallos, diario de rescate y alojamiento.
 ---
 
 # Alojamiento de Calcite

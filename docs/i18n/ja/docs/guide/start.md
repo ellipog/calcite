@@ -1,6 +1,6 @@
 ---
 title: はじめに
-description: Calcite のナイトリービルドをダウンロードするかソースからビルドして起動し、Minecraft: Java Edition から参加する手順です。
+description: ナイトリービルドのダウンロードまたはソースからのビルド、起動、Minecraft からの参加手順。
 ---
 
 # はじめに

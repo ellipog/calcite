@@ -2,27 +2,27 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'calcite · 使用 Calx 编写的多线程 Minecraft 服务端',
-		description: '一个使用 Calx 从零编写的 Minecraft: Java 版服务端，在所有核心上并行运行世界，并在热重启与崩溃时保持玩家在线。',
+		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
+		description: '一个使用 Calx 从零编写的 Minecraft 服务端，在所有核心上并行运行世界，并在热重启与崩溃时保持玩家在线。',
 		lead: '一个使用 Calx 从零编写的 Minecraft 服务端。在每个核心上并行运行世界，更新重启不断开玩家连接，崩溃后一秒即可恢复游玩。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
 		skipToPage: '跳至正文',
-		softwareSubCategory: 'Minecraft: Java 版服务端',
-		softwareRequirements: '需使用 Minecraft: Java 版加入',
+		softwareSubCategory: 'Minecraft 服务端',
+		softwareRequirements: '需使用 Minecraft 加入',
 	},
 	pages: {
 		benchmarks: {
 			title: '基准测试',
-			description: 'Calcite 在 100 名玩家与 Mojang 客户端下的实测表现，以及与原版、Paper 和 C2ME 的世界生成和光照对比，每项数据均附来源。',
+			description: '与 Vanilla、Paper 和 C2ME 的世界生成、光照和 tick 基准测试对比。',
 		},
 		plugins: {
 			title: '插件',
-			description: 'Calcite 插件 API：全速运行的原生 Calx 插件、沙盒化 WASM 插件、代码运行模型以及作为设计依据的五个示例插件。',
+			description: '原生 Calx 与沙盒化 WASM 插件 API。',
 		},
 		download: {
 			title: '下载',
-			description: 'Calcite 面向 Windows、Linux 和 macOS 的每夜构建：每晚由通过测试的最新提交构建，附启动说明与在线配置打包工具。',
+			description: 'Windows、Linux 和 macOS 每夜构建。',
 		},
 		docs: {
 			title: '文档：运行服务端',
@@ -31,7 +31,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 	},
 	footer: {
-		blurb: '一个使用 Calx 从零编写的 Minecraft: Java 版服务端。',
+		blurb: '一个使用 Calx 从零编写的 Minecraft 服务端。',
 		theSite: '站内导航',
 		elsewhere: '外部链接',
 		calxTheLanguage: 'Calx 编程语言',
