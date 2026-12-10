@@ -1,0 +1,164 @@
+/// Unit tests for CAL-1449: `Entity.push` respects `noPhysics` for players who just switched
+/// out of spectator mode before their own `Player.tick` runs, matching Vanilla's boat-player,
+/// player-player, mob-player, and minecart-player push trajectories bit-for-bit.
+module test.cal_1449
+
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    spectator_to_survival_boat_overlap_matches_vanilla(v, rsa)
+    spectator_to_survival_mob_and_cart_no_early_push(v, rsa)
+    println("ok")
+}
+
+fn vehicle_move_ground(x: f64, y: f64, z: f64, ground: bool) -> List<u8> {
+    var w = Writer.new()
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.bool(ground)
+    return named(String("move_vehicle"), w)
+}
+
+fn chat_cmd(cmd: str) -> List<u8> {
+    var w = Writer.new()
+    w.string(cmd, 256)
+    return named(String("chat_command"), w)
+}
+
+fn tick_end() -> List<u8> {
+    return named(String("client_tick_end"), Writer.new())
+}
+
+// Reproduces CAL-1449 (`cal1444-pair` batch 14601): a passive player (`Mate`) switches from
+// spectator to survival while already overlapping a boat (`z=1.5`) ridden by `Bot`.
+// On the transition tick before `Mate.doTick()` runs, `Mate.noPhysics` is still `true`, so
+// neither the boat's `AbstractBoat.push(Mate)` nor `Bot`'s `pushEntities()` pushes `Mate` (or
+// `Bot`). `Mate.doTick()` then clears `noPhysics`, travels with `vz=0.0` (staying off-ground for
+// that tick), and receives the boat + Bot pushes from `z=2.0`, yielding exact Vanilla `vz` on
+// tick 1 (`0.07071067917232596`), tick 2 (`0.16873783321350982`), and approaching steady state
+// from below (`0.18049186629055922` at tick 18) instead of overshooting from above.
+fn spectator_to_survival_boat_overlap_matches_vanilla(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1449-boat"), String("Bot"))
+    var rig = made
+    let b = rig.join(String("Mate"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Bot"))
+    rig.console(String("gamemode survival Bot"))
+    rig.console(String("gamemode survival Mate"))
+    rig.console(String("tp Bot 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Mate 0.5 -60 2.0 0 0"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 0.5"))
+    rig.console(String("ride Bot mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.accept_pending(c)
+    rig.accept_pending(b)
+    rig.tick()
+    rig.tick()
+
+    // Put Mate in spectator long enough for vy to decay to 0.0, then steer boat to z=1.5.
+    rig.console(String("gamemode spectator Mate"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    for k in 1..=4 {
+        rig.send(c, vehicle_move_ground(0.5, -60.0, 0.5 + 0.25 * f64(k), true))
+        rig.send(c, tick_end())
+        rig.tick()
+    }
+    for _ in 0..10 {
+        rig.tick()
+    }
+
+    // Switch Mate back to survival while overlapping boat [0.8125, 2.1875] and Bot [1.2, 1.8].
+    rig.send(c, chat_cmd("gamemode survival Mate"))
+
+    // Tick 1: Boat and Bot must NOT push Mate before Mate.doTick() clears noPhysics, so only
+    // Mate.doTick()'s pushEntities pushes Mate (2 * push(0.5)) and Bot (1 * -push(0.5), not
+    // pushed twice to -0.073128 as before the fix).
+    rig.tick()
+    let mot1 = answer(mut rig, String("data get entity Mate Motion"))
+    let bmot1 = answer(mut rig, String("data get entity Bot Motion"))
+    let og1 = answer(mut rig, String("data get entity Mate OnGround"))
+    assert(mot1.contains("0.07071067917232596d"), "tick 1 Mate vz mismatch (noPhysics leaked push): {mot1}")
+    assert(bmot1.contains("-0.03535533958616298d"), "tick 1 Bot vz must only be pushed once (by Mate.doTick, not earlier while Mate.noPhysics was true): {bmot1}")
+    assert(og1.ends_with(": 0b"), "tick 1 Mate must still be off-ground (dy=0): {og1}")
+
+    // Tick 2: Mate starts off-ground (air drag 0.91f32), lands on ground, and ends at
+    // Vanilla's exact 0.16873783321350982 (below steady state, not overshooting to 0.233797).
+    rig.tick()
+    let mot2 = answer(mut rig, String("data get entity Mate Motion"))
+    let og2 = answer(mut rig, String("data get entity Mate OnGround"))
+    assert(mot2.contains("0.16873783321350982d"), "tick 2 Mate vz mismatch: {mot2}")
+    assert(og2.ends_with(": 1b"), "tick 2 Mate must land on ground: {og2}")
+
+    // Ticks 3..18: approaches Vanilla's exact steady state from below.
+    for _ in 3..=18 {
+        rig.tick()
+    }
+    let mot18 = answer(mut rig, String("data get entity Mate Motion"))
+    assert(mot18.contains("0.18049186629055922d"), "tick 18 Mate vz mismatch against Vanilla: {mot18}")
+
+    stopped(mut rig)
+    println("ok spectator to survival boat overlap matches vanilla")
+}
+
+// Verify mob-player (`push_entities_from`) and minecart-player (`cart_pushes`) also respect
+// stale `noPhysics` on the tick a spectator switches to survival before their own tick runs.
+fn spectator_to_survival_mob_and_cart_no_early_push(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1449-mob-cart"), String("Op"))
+    var rig = made
+    let b = rig.join(String("Ghost"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("op Op"))
+    rig.console(String("gamemode survival Op"))
+    rig.console(String("gamemode spectator Ghost"))
+    rig.console(String("tp Op 20.5 -60 20.5 0 0"))
+    rig.console(String("tp Ghost 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.accept_pending(b)
+    rig.tick()
+    rig.tick()
+
+    // Summon a NoAI cow overlapping Ghost at z=0.3 (dz=0.2) and a moving minecart at z=0.2.
+    rig.console(String("summon minecraft:cow 0.5 -60 0.3 \{NoAI:1b\}"))
+    rig.tick()
+
+    // Switch Ghost to survival before level tick; cow ticks BEFORE Ghost.doTick().
+    // During cow's tick, Ghost.noPhysics is still true -> cow must NOT be pushed (-Z) by Ghost,
+    // and Ghost must NOT be pushed (+Z) by cow before Ghost.doTick() runs!
+    rig.console(String("gamemode survival Ghost"))
+    rig.tick()
+    // After tick 1: cow did NOT push Ghost during cow.tick(), then Ghost.doTick() ran with
+    // noPhysics=false and pushed cow once, so cow's vz is -push(0.2) (not doubled by cow.tick()).
+    let cow_mot = answer(mut rig, String("data get entity @e[type=minecraft:cow,limit=1] Motion"))
+    let ghost_mot = answer(mut rig, String("data get entity Ghost Motion"))
+    // push(0.2) = (0.2 / sqrt(0.2)) * 1.0 * f64(0.05f32) = 0.022360680108197993
+    assert(cow_mot.contains("-0.022360680108197993d"), "cow must only be pushed once (by Ghost.doTick, not earlier while Ghost.noPhysics was true): {cow_mot}")
+    assert(ghost_mot.contains("0.022360680108197993d"), "Ghost must only be pushed once on transition tick: {ghost_mot}")
+
+    // Same check for a moving minecart (`cart_pushes` -> `pushed_off_cart`):
+    rig.console(String("kill @e[type=minecraft:cow]"))
+    rig.console(String("gamemode spectator Ghost"))
+    for _ in 0..25 {
+        rig.tick()
+    }
+    rig.console(String("summon minecraft:minecart 0.5 -60 0.2 \{Motion:[0.0d,0.0d,0.15d]\}"))
+    rig.console(String("gamemode survival Ghost"))
+    rig.tick()
+    // During cart.tick(), Ghost.noPhysics is still true so cart_pushes skips Ghost.
+    // Then Ghost.doTick() runs with noPhysics=false and calls minecart.push(Ghost) once.
+    // With cart moving from 0.2 by 0.15 -> ~0.35, Ghost stays at z=0.5 (only 1 push, not 2).
+    let ghost_cart_mot = answer(mut rig, String("data get entity Ghost Motion"))
+    // If cart_pushes had pushed Ghost while noPhysics=true, Ghost would have moved during
+    // travel (changing dz) and accumulated ~0.04+ instead of a single minecart push (~0.0125).
+    assert(ghost_cart_mot.contains("0.012500000186264515d"), "Ghost must only receive single minecart.push(Ghost) after noPhysics clears: {ghost_cart_mot}")
+
+    stopped(mut rig)
+    println("ok spectator to survival mob and cart no early push")
+}
