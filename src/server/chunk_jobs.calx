@@ -127,20 +127,23 @@ const TERRAIN_BATCH: usize = 4
 const CELL_SHIFT: i32 = 4
 const REACH: i32 = 10
 const RECENT: usize = 128
+const RECENT_BULK: usize = 2048
 const RECENT_NANOS: u64 = 3000000000
 // The most chunks kept as read again, a few at most.
 const MOST_REREAD: usize = 1024
 // The most chunks kept as let go before they came to the generator's thread (D243).
 const MOST_DROPPED: usize = 1024
 const CHECK_EVERY: usize = 64
+const CHECK_EVERY_BULK: usize = 512
 const MOST_FAR: usize = 192
-// Maximum wanted chunks expanded inside `Scheduler` at one time: keeps all 32 workers
-// saturated while bounding `Scheduler.protos` to ~160–280 RegionChunks (~25–35 MB) instead of
-// thousands (~1+ GB) during sustained high-speed flight.
+const MOST_FAR_BULK: usize = 2048
+// Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
+// during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 144
-// Cap disk-reader and zlib-saver ChunkWorker pools so high `chunk-workers=32` configs keep all
-// 32 GenWorkers at full speed without spawning 64 extra IO threads that pin ~160 MB of slab pages.
+// Cap disk-reader and zlib-saver ChunkWorker pools during live play so high `chunk-workers`
+// configs don't pin excess slab pages; bulk pregen scales up to `MAX_IO_WORKERS_BULK`.
 const MAX_IO_WORKERS: usize = 6
+const MAX_IO_WORKERS_BULK: usize = 16
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -1262,10 +1265,10 @@ enum Work {
 // `Ask.Proto`, `Ask.Chunk`, and `Ask.Peek` reloads during pregen/scrolling avoid forced disk flushes,
 // `cx_inflate`, NBT loading, and palette unpacking while still writing identical region files.
 const RECENT_FULL_MAX: usize = 16
-// Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk) for recently saved
-// zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and `Ask.Peek`
-// never decompress from disk even across large pregen spirals.
-const RECENT_PROTO_MAX: usize = 64
+// Compact evicted-proto cache holding only `starts: Tag?` (~48 B/chunk, ~390 KB max) for recently
+// saved zero-POI, zero-piece chunks so `Ask.Proto` (levels 35..44, up to 11 rings away) and
+// `Ask.Peek` never decompress from disk even across large pregen spirals.
+const RECENT_PROTO_MAX: usize = 8192
 
 struct RecentFull {
     chunk: Shared<Chunk>
@@ -3004,6 +3007,8 @@ enum GenIn {
     Claim(i32, i32, String)
     /// The running level's time, which decorations made after carry (CAL-266).
     Time(GenTime)
+    /// Whether bulk idle pregeneration is active (disables flight-trail throttling).
+    Bulk(bool)
     // A feature to place into the running level (CAL-362).
     Place(PlaceAsk)
     // A chunk's starts to give their boxes with the templates (CAL-1213).
@@ -3460,6 +3465,8 @@ struct GenState {
     // random source, for the chunks saved lit (D584).
     mobs: bool = false
     legacy: bool = false
+    // Whether idle bulk pregeneration is active (CAL-1512).
+    bulk: bool = false
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -3637,7 +3644,7 @@ impl Task for GenThread {
             // What's come, without waiting.
             while let m = inbox.next() {
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) => false,
+                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3677,7 +3684,7 @@ impl Task for GenThread {
                 }
                 let m = next else return
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) => false,
+                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3803,6 +3810,9 @@ impl GenOut {
                     sched.set_time(t)
                     s.sched = some(sched)
                 }
+            },
+            GenIn.Bulk(active) => {
+                s.bulk = active
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
@@ -4130,9 +4140,12 @@ impl GenOut {
             return any
         }
         var progressed = false
-        if s.wants >= CHECK_EVERY {
+        let bulk = s.bulk
+        let check_every = if bulk { CHECK_EVERY_BULK } else { CHECK_EVERY }
+        let most_far = if bulk { MOST_FAR_BULK } else { MOST_FAR }
+        if s.wants >= check_every {
             s.wants = 0
-            if sched.kept_outside(s.hot, CELL_SHIFT) > MOST_FAR {
+            if sched.kept_outside(s.hot, CELL_SHIFT) > most_far {
                 s.renew_due = true
             }
         }
@@ -4158,7 +4171,9 @@ impl GenOut {
             }
         }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        while s.sched_active.len() < MAX_SCHED_ACTIVE and (sched.proto_count() < 320usize or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
+        let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+        let proto_cap = if bulk { (s.workers * 24).max(320usize).min(1024usize) } else { 320usize }
+        while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
             let next_w = s.want_queue.pop_first() else break
             let (wx, wz, winit) = next_w
             let wk = chunk_key(wx, wz)
@@ -4257,8 +4272,8 @@ impl GenOut {
             // neighbours ask for again, as the aquifers' surface levels (D297), is that worker's
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
-            let batch = if sched.proto_count() >= 96usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
-            let task_cap = s.workers
+            let batch = if not bulk and sched.proto_count() >= 96usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let task_cap = if bulk { s.workers * 3 } else { s.workers }
             while s.tasks_out < task_cap and not s.renew_due and not s.closing {
                 let job = sched.next() else break
                 var spots = List<(i32, i32)>()
@@ -4377,7 +4392,8 @@ impl GenOut {
         s.want_queued.remove(fkey)
         s.want_full.remove(fkey)
         s.finished_since_trim += 1
-        if s.finished_since_trim >= 48usize {
+        let trim_every = if s.bulk { 2048usize } else { 48usize }
+        if s.finished_since_trim >= trim_every {
             s.finished_since_trim = 0
             trim()
         }
@@ -4744,11 +4760,13 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     s.want_queued.clear()
     s.want_full.clear()
     s.want_queue.clear()
+    let bulk = s.bulk
+    let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
         let kx = i32.wrap(k)
         let kz = i32.wrap(k >> 32)
-        if s.sched_active.len() < MAX_SCHED_ACTIVE {
+        if s.sched_active.len() < active_cap {
             fresh.want(kx, kz)
             s.sched_active.insert(k)
         } else {
@@ -4965,9 +4983,10 @@ fn wanted(s: mut GenState, x: i32, z: i32) {
     let now = unsafe { Instant.now() }.nanos_since(s.began)
     s.recent.push_last((chunk_key(x, z), now))
     mark(mut s.hot, x, z, true)
+    let recent_limit = if s.bulk { RECENT_BULK } else { RECENT }
     while let r = s.recent.first() {
         let (k, when) = r
-        if s.recent.len() <= RECENT and when + RECENT_NANOS >= now {
+        if s.recent.len() <= recent_limit and when + RECENT_NANOS >= now {
             break
         }
         _ = s.recent.pop_first()
@@ -5058,6 +5077,8 @@ pub struct ChunkJobs {
     // The server's one templates' service, which its generator asks, or none for one of its own
     // (CAL-1000).
     templates: Sender<TemplateAsk>? = none
+    // Whether idle bulk pregeneration is active (CAL-1512).
+    bulk: bool = false
 }
 
 impl ChunkJobs {
@@ -5210,6 +5231,19 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Toggles bulk idle pregeneration mode so pregen avoids flight-trail throttling while
+    /// keeping live-play/flight RAM tightly bounded (CAL-1512).
+    pub fn set_gen_bulk(mut self, active: bool) {
+        if self.bulk == active {
+            return
+        }
+        self.bulk = active
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.Bulk(active))
+        self.to_gen = some(g)
+    }
+
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -5262,7 +5296,8 @@ impl ChunkJobs {
     /// made where `starts` and none are saved (CAL-526): it comes back as `Done.Proto`.
     pub fn ask_proto(mut self, pos: ChunkPos, starts: bool) {
         self.start()
-        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
+        let reader_cap = self.most.min(io_limit)
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
@@ -5274,7 +5309,8 @@ impl ChunkJobs {
     /// generator starts as `StructureManager.fillStartsForStructure` does.
     pub fn read_starts_now(mut self, pos: ChunkPos) -> Proto {
         self.start()
-        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
+        let reader_cap = self.most.min(io_limit)
         if self.started == 0 or (self.chunks_away >= self.started and self.started < reader_cap) {
             self.add_worker()
         }
@@ -5286,7 +5322,8 @@ impl ChunkJobs {
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
     pub fn ask_chunk(mut self, pos: ChunkPos) {
         self.start()
-        let reader_cap = self.most.min(MAX_IO_WORKERS)
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
+        let reader_cap = self.most.min(io_limit)
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
@@ -5300,7 +5337,8 @@ impl ChunkJobs {
     /// the reads that feed the generator never wait behind a tick's worth of saves.
     pub fn save_chunk(mut self, pos: ChunkPos, whole: own Whole, light: own LightData?) {
         self.start()
-        let saver_cap = self.most.min(MAX_IO_WORKERS)
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
+        let saver_cap = self.most.min(io_limit)
         if self.savers < saver_cap {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
             self.savers += 1
