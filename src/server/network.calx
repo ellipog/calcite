@@ -2032,7 +2032,6 @@ impl MobMaker for MobMaking {
         return mob.variant_reads_structures(facts)
     }
 
-
     fn unobstructed(self, b: Aabb) -> bool {
         if self.region {
             return true
@@ -2399,7 +2398,6 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32 {
     }
     return m[key].number_int() ?? 0
 }
-
 
 fn air_stack() -> Tag {
     var m = JavaHashMap<String, Tag>()
@@ -19628,7 +19626,6 @@ impl Network {
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
 
-
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
     // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
@@ -20611,7 +20608,6 @@ impl Network {
         return slots
     }
 
-
     // `MerchantMenu.updateSellItem` of the merchant's menu the player has open, as its offers
     // change (CAL-160): what its payments buy made again; what that tells the merchant.
     fn resold(mut self, con: mut Connection) -> List<Effect> {
@@ -20676,7 +20672,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
     }
-
 
     // `handlePlaceRecipe` (CAL-339): not as a spectator, on the menu they have open, by its ID,
     // where it's still valid, the recipe of the recipe book's display they name, where there's
@@ -46770,6 +46765,29 @@ impl Network {
         return false
     }
 
+    // Whether chunk `k` of level `d` came to be full in a main-thread pass (`managedBlock`) and
+    // is still waiting for the main thread's next `pollTask` to run `onFullChunkStatusChange`
+    // (CAL-782, CAL-1499).
+    fn chunk_opening(self, d: usize, k: i64) -> bool {
+        for (at, ck) in self.opening {
+            if at == d and ck == k {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the entities of chunk `k` in level `d` are accessible, `Visibility.isAccessible`
+    // (CAL-1418, CAL-1499).
+    fn chunk_entities_accessible(self, d: usize, k: i64) -> bool {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.chunk_accessible(k)
+            }
+        }
+        return true
+    }
+
     // Whether the player `con` is in sight of an entity of the tracker `tr` at `x`, `z`: no further
     // across than the lesser of its range, or the farthest of what rides it where that's farther,
     // the mobs read with it and not yet added among them (`group_range`, CAL-742),
@@ -46781,7 +46799,10 @@ impl Network {
         let dz = con.player.z - z
         let range = f64(min(self.world.settings.entity_broadcast_range_percentage * (tr.reach().max(self.group_range(tr.id)) * 16) / 100, con.player.view * 16))
         let chunk = ChunkPos.containing(x, z)
-        return dx * dx + dz * dz <= range * range and self.levels[con.player.dim].accessible(chunk) and self.chunk_tracked(con, chunk)
+        let d = con.player.dim
+        let k = chunk.pack()
+        let open = self.coming_full == some((d, k)) or not self.chunk_opening(d, k)
+        return dx * dx + dz * dz <= range * range and self.levels[d].accessible(chunk) and open and self.chunk_tracked(con, chunk)
     }
 
     // Whether `updatePlayer` of the tracker `tr` of the entity `id` in `list` would leave the player
@@ -50286,7 +50307,7 @@ impl Network {
     // read come in, `processPendingLoads`; then each chunk to unload that's still not accessible
     // is saved, and its items go, `processUnloads`.
     fn tick_entity_chunks(mut self, d: usize) {
-        self.entity_visibility(d)
+        self.entity_visibility_with(d, false)
         _ = self.take_in_entities(d)
         if d >= self.entities.len() {
             return
@@ -50356,8 +50377,15 @@ impl Network {
     // move loaded it sees it from their view moved since, the chunk not yet ready to send, though
     // in the pass their view hadn't come to it (CAL-1378).
     fn entity_visibility(mut self, d: usize) {
+        self.entity_visibility_with(d, true)
+    }
+
+    // `entity_visibility`, draining `self.opening` only on a main-thread `pollTask` (`poll == true`),
+    // not inside `ServerLevel.tick`'s `entityManager.tick` (`poll == false`), as Vanilla queues
+    // `onFullChunkStatusChange` via `thenRunAsync(..., mainThreadExecutor)` (CAL-1378, CAL-1499).
+    fn entity_visibility_with(mut self, d: usize, poll: bool) {
         self.generation_spawns(d)
-        if not self.opening.is_empty() {
+        if poll and not self.opening.is_empty() {
             var later = List<(usize, i64)>()
             var opened = List<ChunkPos>()
             var es = self.take_entities(d)
@@ -50440,6 +50468,7 @@ impl Network {
             // again.
             if full and self.passing {
                 self.opening.push((d, k))
+                es.list.set_accessible(k, false)
             } else if change != FullChange.Hidden {
                 es.list.set_accessible(k, full)
             }
@@ -52115,17 +52144,23 @@ impl Network {
         var boat = b
         boat.body.entered = self.entries
         let id = boat.body.id
+        let boat_chunk = ChunkPos { x: mth_floor(boat.body.x) >> 4, z: mth_floor(boat.body.z) >> 4 }.pack()
+        let accessible = self.chunk_entities_accessible(d, boat_chunk)
         var tr = Tracker.of_boat(boat.body, boat.data.pack_non_default())
-        for slot in self.level_slots(d) {
-            var con = self.connections[slot].take() else continue
-            if except != some(con.player.entity_id) {
-                self.boat_seen(mut tr, boat, mut con)
+        if accessible {
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                if except != some(con.player.entity_id) {
+                    self.boat_seen(mut tr, boat, mut con)
+                }
+                self.connections[slot] = some(con)
             }
-            self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
-        es.track_add(id, false)
-        es.trackers.insert(id, tr)
+        if accessible or self.coming_full == some((d, boat_chunk)) {
+            es.track_add(id, false)
+            es.trackers.insert(id, tr)
+        }
         es.list.add_boat(boat)
         self.put_entities(d, es)
     }
@@ -52142,18 +52177,24 @@ impl Network {
         boat.body.entered = self.entries
         boat.tnt_explodes = self.world.explosions.tnt_explodes
         let id = boat.body.id
+        let cart_chunk = ChunkPos { x: mth_floor(boat.body.x) >> 4, z: mth_floor(boat.body.z) >> 4 }.pack()
+        let accessible = self.chunk_entities_accessible(d, cart_chunk)
         var tr = Tracker.of_cart(boat.body, boat.data.pack_non_default())
-        for slot in self.level_slots(d) {
-            var con = self.connections[slot].take() else continue
-            if except != some(con.player.entity_id) {
-                self.cart_seen(mut tr, boat, mut con)
+        if accessible {
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                if except != some(con.player.entity_id) {
+                    self.cart_seen(mut tr, boat, mut con)
+                }
+                self.connections[slot] = some(con)
             }
-            self.connections[slot] = some(con)
         }
         var es = self.take_entities(d)
         es.list.tnt_explodes = self.world.explosions.tnt_explodes
-        es.track_add(id, false)
-        es.trackers.insert(id, tr)
+        if accessible or self.coming_full == some((d, cart_chunk)) {
+            es.track_add(id, false)
+            es.trackers.insert(id, tr)
+        }
         es.list.add_cart(boat)
         self.put_entities(d, es)
     }
@@ -53526,7 +53567,6 @@ impl Network {
         return self.blast_hurt(all, d, source, id, kinds.kind, 5.0f32)
     }
 
-
     // `addFreshEntity` of the evoker fangs `p` in the level `d` (CAL-200), as `add_knot` adds a
     // leash knot, their tracker a fangs', `of_fangs`.
     fn add_fangs(mut self, d: usize, p: own EvokerFangs) {
@@ -54186,7 +54226,6 @@ impl Network {
         }
         return ids
     }
-
 
     // `updateNeighbourForOutputSignal` of a frame's block `at` in the level `d` as its item or
     // turn changes (CAL-354), from air.
@@ -90623,7 +90662,7 @@ impl Network {
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
-        let tp =TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
+        let tp = TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
         var lines = List<Entry>()
         let found = self.levels[d].template_bounds_kept(tp.copy(), x, y, z, mut lines, true)
         for e in lines {
@@ -92514,7 +92553,6 @@ impl Network {
         return self.world.dims[d].id.to_string()
     }
 
-
     // `tellraw`, `TellRawCommand`: the message, resolved for each player named in turn, sent
     // them as a system message, giving how many (CAL-165).
     fn tellraw(mut self, source: Source, targets: own Selector, message: own Component) -> i32 ! Failure {
@@ -92877,7 +92915,6 @@ impl Network {
         return none
     }
 
-
     // The players in the level `d`, in the order they came into it, as `ServerLevel.players()`
     // has them.
     fn level_order(self, d: usize) -> List<usize> {
@@ -93162,7 +93199,6 @@ impl Network {
             },
         }
     }
-
 
     // `pregen`, as Chunky's commands: starting, pausing, carrying on with and cancelling the
     // tasks, a dimension's each, saying how they go, and choosing what the source's next one
@@ -110674,7 +110710,6 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
-
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
 fn advancement_holder_name(a: Advancements, i: usize) -> Component {
@@ -113249,7 +113284,6 @@ fn shown_of(h: HolderFound) -> Tag? {
         none => none,
     }
 }
-
 
 // `Objective.getFormattedDisplayName`: the objective's display name, pointed at showing its name,
 // in brackets.
