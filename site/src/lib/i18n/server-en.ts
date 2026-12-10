@@ -136,7 +136,7 @@ export interface ServerDict {
 		onThisPage: string;
 		recordedIn: string;
 		atCommit: string;
-		contents: { bots: string; client: string; packs: string; worldgen: string; light: string; run: string };
+		contents: { bots: string; client: string; worldgen: string; light: string; run: string };
 		bots: {
 			title: string;
 			lead: string;
@@ -172,29 +172,30 @@ export interface ServerDict {
 			wholeTable: string;
 			rows: [string, string, string, string, string, string, string, string, string, string, string];
 		};
-		packs: {
+		worldgen: {
 			title: string;
-			leadBefore: string;
-			leadAfter: string;
+			switchLabel: string;
+			leadVanillaBefore: string;
+			leadVanillaAfter: string;
+			leadPacksBefore: string;
+			leadPacksAfter: string;
 			figCpsTitle: string;
 			figCpsNote: string;
 			figCpuTitle: string;
 			figCpuNote: string;
+			figScaleTitle: string;
+			figScaleNote: string;
+			legendCalcite: string;
+			legendC2me: string;
 			oneThread: string;
 			eightThreads: string;
 			cols: [string, string, string, string, string, string];
-			pointsLeft: [string, string, string, string];
-			pointsRight: [string, string, string, string];
-		};
-		worldgen: {
-			title: string;
-			lead: string;
-			figCpsTitle: string;
-			figCpsNote: string;
-			legendCalcite: string;
-			legendC2me: string;
-			cols: [string, string, string, string, string, string];
-			note: string;
+			memCol: string;
+			pointsLeftVanilla: [string, string, string, string];
+			pointsLeftPacks: [string, string, string, string];
+			pointsRightVanilla: [string, string, string, string];
+			pointsRightPacks: [string, string, string, string];
+			andOthers: string;
 		};
 		light: {
 			title: string;
@@ -449,8 +450,7 @@ export const SERVER_EN: ServerDict = {
 		contents: {
 			bots: '100 players',
 			client: 'Joining and flying',
-			packs: 'Worldgen with data packs',
-			worldgen: "Vanilla's worldgen",
+			worldgen: 'Worldgen',
 			light: 'Light',
 			run: 'Running them',
 		},
@@ -511,39 +511,50 @@ export const SERVER_EN: ServerDict = {
 				'Memory, at the most',
 			],
 		},
-		packs: {
-			title: 'Worldgen with data packs',
-			leadBefore: 'C2ME publishes a benchmark that generates a world with Terralith and Terratonic, beside Paper and vanilla. Calcite runs it with its own ',
-			leadAfter: ", and vanilla, Paper and C2ME run it with Chunky, on the same machine and set up as C2ME's is. Calcite made {r1} times as many chunks a second as C2ME on one thread, and {r32} times as many on 32.",
+		worldgen: {
+			title: 'Worldgen',
+			switchLabel: 'Data packs',
+			leadVanillaBefore: "Vanilla's own worldgen through the whole server — generated, lit, saved and compressed — beside C2ME, Paper and vanilla on the same machine. Calcite runs it with its own ",
+			leadVanillaAfter: ", and vanilla, Paper and C2ME run it with Chunky. Calcite made {r1} times C2ME's rate on one thread, and {r32} times as many on 32.",
+			leadPacksBefore: 'C2ME publishes a benchmark that generates a world with Terralith and Terratonic, beside Paper and vanilla. Calcite runs it with its own ',
+			leadPacksAfter: ", and vanilla, Paper and C2ME run it with Chunky, on the same machine and set up as C2ME's is. Calcite made {r1} times as many chunks a second as C2ME on one thread, and {r32} times as many on 32.",
 			figCpsTitle: 'Chunks a second',
 			figCpsNote: 'higher is better',
 			figCpuTitle: 'CPU time for the whole launch',
 			figCpuNote: 'seconds, warm-up included · less is better',
+			figScaleTitle: 'Chunks a second, by threads',
+			figScaleNote: 'higher is better',
+			legendCalcite: 'Calcite, at {commit}',
+			legendC2me: 'C2ME',
 			oneThread: '1 thread',
 			eightThreads: '8 threads',
 			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
-			pointsLeft: [
+			memCol: "Calcite's memory, MiB",
+			pointsLeftVanilla: [
+				"Vanilla terrain with no data packs, on C2ME's seed, {seed}, on Minecraft 26.3 (Linux, median of {passes} rotating passes, one server at a time).",
+				'Each launch starts on a new world with a {warmup}-block warm-up around the origin, then measures a {radius}-block radius around 1,000,000, 1,000,000: {chunks} chunks.',
+				'The Java servers run on JDK 25 with C2ME’s flags and a 16 GiB heap touched up front, so their peak memory is that heap and isn’t compared.',
+				'On a long run, vanilla with Chunky fills its heap, so it’s given vanilla’s own save-all flush every 120 seconds, which costs it about 8%. C2ME’s benchmark gives vanilla a patched Chunky that isn’t published.',
+			],
+			pointsLeftPacks: [
 				"The packs are {packs}, on C2ME's seed, {seed}, on Minecraft 26.3 (Linux, median of {passes} rotating passes, one server at a time).",
 				'Each launch starts on a new world with a {warmup}-block warm-up around the origin, then measures a {radius}-block radius around 1,000,000, 1,000,000: {chunks} chunks.',
 				'The Java servers run on JDK 25 with C2ME’s flags and a 16 GiB heap touched up front, so their peak memory is that heap and isn’t compared.',
 				'On a long run, vanilla with Chunky fills its heap, so it’s given vanilla’s own save-all flush every 120 seconds, which costs it about 8%. C2ME’s benchmark gives vanilla a patched Chunky that isn’t published.',
 			],
-			pointsRight: [
+			pointsRightVanilla: [
+				'Calcite at {commit}. Vanilla on Fabric {fabric}, Paper {paper} and C2ME {c2me}, each with Chunky {chunky}, at {othersCommit}.',
+				'Paper peaked around 827 chunks a second at 16 threads and dipped slightly at 32. Vanilla leveled off around 230 to 253 a second from 8 threads up.',
+				'The rig checks Calcite’s Overworld, Nether and End generation against vanilla block for block on its seed grid.',
+				'C2ME’s own benchmark uses a 3,072-block radius, which takes vanilla hours on one thread. This one is smaller so all four servers can run across six thread counts over three passes.',
+			],
+			pointsRightPacks: [
 				'Calcite at {commit}. Vanilla on Fabric {fabric}, Paper {paper} and C2ME {c2me}, each with Chunky {chunky}, at {othersCommit}.',
 				'Paper peaked around 408 chunks a second at 16 threads and stayed flat at 32. Vanilla leveled off around 90 a second from 8 threads up.',
 				'The rig checks a sample of 264 of the chunks Calcite generates with the packs, and every one has what must be vanilla’s.',
 				'C2ME’s own benchmark uses a 3,072-block radius, which takes vanilla hours on one thread. This one is smaller so all four servers can run across six thread counts over three passes.',
 			],
-		},
-		worldgen: {
-			title: "Vanilla's worldgen",
-			lead: "The same benchmark without the packs, through the whole server, the way a player's chunks are made: each chunk is generated, lit, saved to its region file and compressed, and kept until it's let go. Calcite made {r1} times C2ME's rate on one thread and {r32} times on 32.",
-			figCpsTitle: 'Chunks a second, by threads',
-			figCpsNote: 'higher is better',
-			legendCalcite: 'Calcite, at {commit}',
-			legendC2me: 'C2ME',
-			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
-			note: 'Median of {passes} rotating passes on Linux (Minecraft 26.3, one server process at a time). Java server runs are recorded in bench/results/others-worldgen-linux.json.',
+			andOthers: ' and ',
 		},
 		light: {
 			title: 'Light',

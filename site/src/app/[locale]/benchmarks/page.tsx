@@ -1,10 +1,10 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { CpuBars, FlightChart, LightBars, ThreadsChart } from '@/components/site/bench-charts';
+import { FlightChart, LightBars } from '@/components/site/bench-charts';
 import { PageNav } from '@/components/site/page-nav';
 import { PageHead, SectionHead, SPLIT_XL, Stats } from '@/components/site/parts';
-import { WorldgenRace } from '@/components/site/worldgen-race';
+import { WorldgenBench } from '@/components/site/worldgen-bench';
 import { Disclosure, Table } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
@@ -54,17 +54,6 @@ const Section = ({ children }: { children: React.ReactNode }) => (
 	</section>
 );
 
-const Points = ({ items }: { items: string[] }) => (
-	<ul className="grid content-start gap-3 text-[15px] leading-normal">
-		{items.map((item) => (
-			<li key={item} className="relative pl-6">
-				<span aria-hidden className="absolute top-[0.55em] left-0 size-[6px] bg-ink" />
-				{item}
-			</li>
-		))}
-	</ul>
-);
-
 const NUMS = 'max-sm:text-[13px]';
 
 export default async function Benchmarks({ params }: { params: Promise<{ locale: string }> }) {
@@ -82,16 +71,13 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 	const CONTENTS = [
 		['bots', bm.contents.bots],
 		['client', bm.contents.client],
-		['packs', bm.contents.packs],
 		['worldgen', bm.contents.worldgen],
 		['light', bm.contents.light],
 		['run', bm.contents.run],
 	] as const;
 
-	const M = DATA.machine, P = DATA.packs, W = DATA.worldgen, C = DATA.flight, B = DATA.bots;
+	const M = DATA.machine, C = DATA.flight, B = DATA.bots;
 	const f25 = C.runs['25'], f100 = C.runs['100'];
-	const ratio = (th: number) => P.calcite.find((r) => r.threads === th)!.cps / P.c2me.find((r) => r.threads === th)!.cps;
-	const wgRatio = (th: number) => W.runs.find((r) => r.threads === th)!.cps / W.c2me.find((r) => r.threads === th)!.cps;
 	const others = phases().phases.find((p) => p.n === 8)?.state !== 'done';
 
 	return (
@@ -208,109 +194,9 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 						<Src file="client-windows.json" commit={C.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
 					</Section>
 
-					{/* ---- packs ---- */}
+					{/* ---- worldgen (vanilla & data packs) ---- */}
 					<Section>
-						<SectionHead
-							split
-							id="packs"
-							title={bm.packs.title}
-							lead={
-								<p>
-									{bm.packs.leadBefore}
-									<Link href={lp('/docs/pregen')} className="link">
-										<code className="font-mono text-[0.9em]">pregen</code>
-									</Link>
-									{tpl(bm.packs.leadAfter, { r1: f2(ratio(1)), r32: f2(ratio(32)) })}
-								</p>
-							}
-						/>
-						<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:gap-x-10">
-							<Fig title={bm.packs.figCpsTitle} note={bm.packs.figCpsNote}>
-								<WorldgenRace />
-							</Fig>
-							<Fig title={bm.packs.figCpuTitle} note={bm.packs.figCpuNote}>
-								<p className="mb-2 font-mono text-xs">{bm.packs.oneThread}</p>
-								<CpuBars t={1} />
-								<p className="mt-5 mb-2 font-mono text-xs">{bm.packs.eightThreads}</p>
-								<CpuBars t={8} />
-							</Fig>
-						</div>
-						<div className="mt-10 overflow-x-auto">
-							<Table
-								className={NUMS}
-								columns={[
-									{ label: bm.packs.cols[0] },
-									{ label: bm.packs.cols[1], num: true },
-									{ label: bm.packs.cols[2], num: true },
-									{ label: bm.packs.cols[3], num: true },
-									{ label: bm.packs.cols[4], num: true },
-									{ label: bm.packs.cols[5], num: true },
-								]}
-								rows={P.calcite.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, f1(P.c2me[i].cps), f1(P.paper[i].cps), f1(P.vanilla[i].cps), r.cpu])}
-							/>
-						</div>
-						<div className="mt-8 grid grid-cols-1 gap-8 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-x-10">
-							<Points
-								items={bm.packs.pointsLeft.map((pt) =>
-									tpl(pt, { packs: P.packs.join(' & '), seed: P.seed, warmup: P.warmup, radius: n0(P.radius), chunks: n0(P.chunks), passes: P.passes }),
-								)}
-							/>
-							<Points
-								items={bm.packs.pointsRight.map((pt) =>
-									tpl(pt, {
-										commit: P.commit,
-										fabric: P.versions.fabric,
-										paper: P.versions.paper,
-										c2me: P.versions.c2me,
-										chunky: P.versions.chunky,
-										othersCommit: P.othersCommit,
-									}),
-								)}
-							/>
-						</div>
-						<Src file="terralith-linux.json" commit={P.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
-					</Section>
-
-					{/* ---- vanilla's own worldgen ---- */}
-					<Section>
-						<SectionHead split id="worldgen" title={bm.worldgen.title} lead={<p>{tpl(bm.worldgen.lead, { r1: f2(wgRatio(1)), r32: f2(wgRatio(32)) })}</p>} />
-						<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:gap-x-10">
-							<Fig title={bm.worldgen.figCpsTitle} note={bm.worldgen.figCpsNote}>
-								<div className="mb-3 flex flex-wrap gap-[18px] font-mono text-xs leading-none">
-									<span>
-										<i className="mr-[7px] inline-block h-0.5 w-4 bg-ink align-[3px]" />
-										{tpl(bm.worldgen.legendCalcite, { commit: W.commit })}
-									</span>
-									<span>
-										<i className="mr-[7px] inline-block h-0.5 w-4 bg-(image:--u50) bg-size-[8px_2px] align-[3px]" />
-										{bm.worldgen.legendC2me}
-									</span>
-								</div>
-								<ThreadsChart />
-							</Fig>
-							<Fig title={bm.packs.figCpuTitle} note={bm.packs.figCpuNote}>
-								<p className="mb-2 font-mono text-xs">{bm.packs.oneThread}</p>
-								<CpuBars t={1} which="worldgen" />
-								<p className="mt-5 mb-2 font-mono text-xs">{bm.packs.eightThreads}</p>
-								<CpuBars t={8} which="worldgen" />
-							</Fig>
-						</div>
-						<div className="mt-10 overflow-x-auto">
-							<Table
-								className={NUMS}
-								columns={[
-									{ label: bm.worldgen.cols[0] },
-									{ label: bm.worldgen.cols[1], num: true },
-									{ label: bm.worldgen.cols[2], num: true },
-									{ label: bm.worldgen.cols[3], num: true },
-									{ label: bm.worldgen.cols[4], num: true },
-									{ label: bm.worldgen.cols[5], num: true },
-								]}
-								rows={W.runs.map((r, i) => [r.threads, <b key="c">{f1(r.cps)}</b>, f1(W.c2me[i].cps), f1(W.paper[i].cps), f1(W.vanilla[i].cps), r.cpu])}
-							/>
-						</div>
-						<p className="mt-4 max-w-[80ch] font-mono text-xs leading-normal">{tpl(bm.worldgen.note, { passes: W.passes })}</p>
-						<Src file="worldgen-linux.json" commit={W.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
+						<WorldgenBench copy={bm.worldgen} pregenHref={lp('/docs/pregen')} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
 					</Section>
 
 					{/* ---- light ---- */}

@@ -32,18 +32,18 @@ export function FlightChart({ speed }: { speed: '25' | '100' }) {
 	return <LineChart cfg={cfg} label={t(bc.flightLabel, { speed })} />;
 }
 
-/** Vanilla's own worldgen through the whole server, by threads: Calcite beside C2ME. */
-export function ThreadsChart() {
-	const W = DATA.worldgen.runs;
-	const C2 = DATA.worldgen.c2me;
+/** Worldgen through the whole server, by threads: Calcite beside C2ME. */
+export function ThreadsChart({ which = 'worldgen' }: { which?: 'worldgen' | 'packs' }) {
+	const W = which === 'packs' ? DATA.packs.calcite : DATA.worldgen.runs;
+	const C2 = which === 'packs' ? DATA.packs.c2me : DATA.worldgen.c2me;
 	const { dict, intl } = useLocale();
 	const bc = dict.benchCharts;
 	const cfg = useMemo<LineCfg>(
 		() => ({
 			x: [0, 32],
-			y: [0, 4100],
+			y: which === 'packs' ? [0, 2000] : [0, 4100],
 			xTicks: [1, 4, 8, 16, 32],
-			yTicks: [0, 1000, 2000, 3000, 4000],
+			yTicks: which === 'packs' ? [0, 500, 1000, 1500, 2000] : [0, 1000, 2000, 3000, 4000],
 			xFmt: (v) => (v === 32 ? bc.threadsAxis : `${v}`),
 			yFmt: (v) => v.toLocaleString(intl),
 			series: [
@@ -54,9 +54,9 @@ export function ThreadsChart() {
 			tip: (x, v) =>
 				`<b>${t(x === 1 ? bc.threadsOne : bc.threadsMany, { n: x })}</b><br>Calcite ${t(bc.chunksPerSec, { v: fmt(v[0][1], intl) })}<br>C2ME ${fmt(v[1][1], intl)}<br>${t(bc.asFast, { x: fmt(v[0][1] / v[1][1], intl, 2) })}`,
 		}),
-		[W, C2, intl, bc],
+		[W, C2, which, intl, bc],
 	);
-	return <LineChart cfg={cfg} className="h-[300px]" label={bc.threadsChartLabel} />;
+	return <LineChart cfg={cfg} className="h-[260px]" label={bc.threadsChartLabel} />;
 }
 
 /** CPU time over a whole launch, warm-up included, at one thread count. */
