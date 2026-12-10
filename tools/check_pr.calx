@@ -1,0 +1,406 @@
+module tools.check_pr
+
+// Validates PR titles and descriptions against CONTRIBUTING.md and
+// .github/PULL_REQUEST_TEMPLATE.md (CAL-1536).
+//
+//     calx tools/check_pr.calx --title-file PATH --body-file PATH
+//                              [--draft] [--summary PATH]
+
+import std.cli.{cli}
+import std.fs.{read_text, write_text}
+import std.process.{exit}
+import std.regex.{Regex}
+import tools.repo.{die}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.new(pattern) {
+        ok(re) => re,
+        err(e) => die("check_pr: invalid regex '{pattern}': {e}"),
+    }
+}
+
+fn strip_html_comments(text: String) -> String {
+    var re = regex(String(#"(?s)<!--.*?-->"#))
+    return re.replace_all(text, String(""))
+}
+
+fn is_fence(trimmed: String) -> bool {
+    return trimmed.starts_with("```") or trimmed.starts_with("~~~")
+}
+
+/// Parses level-2 Markdown headings (`## Name`) outside fenced code blocks into a map of
+/// lowercased section names to their trimmed body text.
+fn parse_sections(body: String) -> Map<String, String> {
+    let cleaned = strip_html_comments(body.replace("\r\n", "\n"))
+    var sections = Map<String, String>()
+    var current: String? = none
+    var lines: List<String> = []
+    var in_fence = false
+
+    for raw in cleaned.lines() {
+        let trimmed = raw.trim()
+        if is_fence(trimmed.copy()) {
+            in_fence = not in_fence
+            if current != none {
+                lines.push(raw.copy())
+            }
+            continue
+        }
+        if not in_fence and raw.starts_with("## ") {
+            if let name = current {
+                sections.insert(name, lines.join("\n").trim())
+            }
+            let heading = raw[3..].trim().to_lower_root()
+            current = some(heading)
+            lines = []
+            continue
+        }
+        if current != none {
+            lines.push(raw.copy())
+        }
+    }
+    if let name = current {
+        sections.insert(name, lines.join("\n").trim())
+    }
+    return sections
+}
+
+fn first_char_is_upper_or_tick(s: String) -> bool {
+    for ch in s.chars() {
+        return (ch >= 'A' and ch <= 'Z') or ch == '`'
+    }
+    return false
+}
+
+fn check_title(title: String, draft: bool) -> List<String> {
+    var errors: List<String> = []
+    let t = title.trim()
+    if t.is_empty() {
+        errors.push(String("PR title is empty."))
+        return errors
+    }
+    if t.len() < 8 {
+        errors.push("PR title is too short ({t.len()} chars); use a short, imperative description.")
+    }
+    if t.len() > 120 {
+        errors.push("PR title is too long ({t.len()} chars, max 120); keep it concise for the nightly changelog.")
+    }
+    if not draft {
+        var wip_re = regex(String(#"(?i)^(\[?wip\]?|\[?draft\]?)([:\s-]|$)"#))
+        if wip_re.is_match(t.copy()) {
+            errors.push(String("Ready PR title must not start with WIP or Draft."))
+        }
+    }
+    if not first_char_is_upper_or_tick(t.copy()) {
+        errors.push(String("PR title must start with an uppercase imperative verb (e.g. Add, Fix, Optimize)."))
+    }
+    var default_web_re = regex(String(#"^(Update|Create|Delete)\s+\S+\.(md|yml|yaml|ts|tsx|calx|json|txt)$"#))
+    if default_web_re.is_match(t.copy()) {
+        errors.push(String("PR title looks like a default file-edit title; describe what changed instead."))
+    }
+    return errors
+}
+
+/// Removes URLs and issue/task closing trailer lines (`Fixes CAL-123`, `Closes #45`) before
+/// checking plain-English prose in `## Summary`.
+fn summary_prose(summary: String) -> String {
+    var fix_re = regex(String(#"(?i)^\s*(fixes|closes|resolves)\s+(cal-\d+|#\d+)([.,\s]*)$"#))
+    var kept: List<String> = []
+    for line in summary.lines() {
+        if fix_re.is_match(line.copy()) {
+            continue
+        }
+        kept.push(line.copy())
+    }
+    var url_re = regex(String(#"https?://[^\s)\]>\"']+"#))
+    return url_re.replace_all(kept.join("\n"), String("")).trim()
+}
+
+fn is_ignored_dotted_suffix(suffix: String) -> bool {
+    let s = suffix.to_lower_root()
+    return s == "com" or s == "org" or s == "net" or s == "io" or s == "dev" or s == "no" or s == "gg" or s == "exe" or s == "zip" or s == "tar" or s == "gz" or s == "jar" or s == "png" or s == "json" or s == "txt" or s == "md" or s == "properties" or s == "toml" or s == "calx" or s == "ts" or s == "tsx" or s == "js" or s == "jsx" or s == "mjs" or s == "cjs" or s == "java" or s == "c" or s == "h" or s == "cpp" or s == "hpp" or s == "yml" or s == "yaml" or s == "rs" or s == "py" or s == "sh"
+}
+
+fn check_summary(summary: String) -> List<String> {
+    var errors: List<String> = []
+    let prose = summary_prose(summary.copy())
+    if prose.len() < 20 {
+        errors.push(String("`## Summary` needs a short plain-English explanation of what changed (at least 20 characters, excluding `Fixes ...` lines)."))
+        return errors
+    }
+
+    var fence_re = regex(String(#"(?m)^\s*(```|~~~)"#))
+    if fence_re.is_match(summary.copy()) {
+        errors.push(String("`## Summary` must stay plain English: move fenced code blocks to `## Details` or `## Verification`."))
+    }
+
+    var path_re = regex(String(#"(?:^|[\s(`"'])((?:\.github|src|site|docs|rig|oracle|tools|plugins|cases|bench|expected)/[A-Za-z0-9._/-]+)"#))
+    if let c = path_re.captures(prose.copy()) {
+        let hit = c.get(1) ?? String("")
+        errors.push("`## Summary` contains a repository path ({hit}); keep `## Summary` plain English and put file paths under `## Details`.")
+    }
+
+    var ext_re = regex(String(#"\b[A-Za-z0-9_.-]+\.(calx|tsx?|jsx?|mjs|cjs|java|c|h|cpp|hpp|yml|yaml|rs|py|sh)\b"#))
+    if let m = ext_re.find(prose.copy()) {
+        errors.push("`## Summary` names a source/config file ({m.text}); keep `## Summary` plain English and put filenames under `## Details`.")
+    }
+
+    var call_re = regex(String(#"\b[A-Za-z_][A-Za-z0-9_]*\(\)"#))
+    if let m = call_re.find(prose.copy()) {
+        errors.push("`## Summary` contains a function call ({m.text}); keep `## Summary` plain English and put symbol names under `## Details`.")
+    }
+
+    var ticked_call_re = regex(String(#"`[^`\n]*[A-Za-z_][A-Za-z0-9_]*\([^`\n]*\)[^`\n]*`"#))
+    if let m = ticked_call_re.find(prose.copy()) {
+        errors.push("`## Summary` contains a symbol call ({m.text}); move code references under `## Details`.")
+    }
+
+    var snake_re = regex(String(#"\b[a-z][a-z0-9]*_[a-z0-9_]+\b"#))
+    if let m = snake_re.find(prose.copy()) {
+        errors.push("`## Summary` contains a code identifier ({m.text}); keep `## Summary` plain English and move symbol names under `## Details`.")
+    }
+
+    var dotted_sym_re = regex(String(#"\b([A-Z][A-Za-z0-9]*)\.([a-z_][A-Za-z0-9_]*)\b"#))
+    for c in dotted_sym_re.captures_all(prose.copy()) {
+        let suffix = c.get(2) ?? String("")
+        if not is_ignored_dotted_suffix(suffix) {
+            let full = c.get(0) ?? String("")
+            errors.push("`## Summary` contains a class/method symbol ({full}); move symbol names under `## Details`.")
+            break
+        }
+    }
+
+    var decision_re = regex(String(#"\bD\d{2,}\b"#))
+    if let m = decision_re.find(prose.copy()) {
+        errors.push("`## Summary` contains a decision ID ({m.text}); move decision IDs under `## Details`.")
+    }
+
+    return errors
+}
+
+fn check_checklist(checklist: String) -> List<String> {
+    var errors: List<String> = []
+    var unchecked_re = regex(String(#"^\s*[-*]\s+\[\s\]\s*(.*)$"#))
+    var checked_re = regex(String(#"(?i)^\s*[-*]\s+\[x\]\s*(.*)$"#))
+    var unchecked = 0usize
+    var checked = 0usize
+    var has_summary_item = false
+    var has_mojang_item = false
+
+    for line in checklist.lines() {
+        if unchecked_re.is_match(line.copy()) {
+            unchecked += 1
+        } else if let m = checked_re.captures(line.copy()) {
+            checked += 1
+            let item = (m.get(1) ?? String("")).to_lower_root()
+            if item.contains("summary") {
+                has_summary_item = true
+            }
+            if item.contains("mojang") {
+                has_mojang_item = true
+            }
+        }
+    }
+
+    if unchecked > 0 {
+        errors.push("`## Checklist` has {unchecked} unchecked item(s); check completed items (or mark inapplicable ones with `(N/A)`).")
+    }
+    if checked == 0 {
+        errors.push(String("`## Checklist` must include checked checklist items from `.github/PULL_REQUEST_TEMPLATE.md`."))
+    } else {
+        if not has_summary_item {
+            errors.push(String("`## Checklist` must confirm the plain-English summary item (`- [x] Plain-English summary at the top`)."))
+        }
+        if not has_mojang_item {
+            errors.push(String("`## Checklist` must confirm clean-room code (`- [x] No Mojang code or assets included`)."))
+        }
+    }
+    return errors
+}
+
+pub fn validate_pr(title: String, body: String, draft: bool) -> List<String> {
+    var errors = check_title(title, draft)
+    let sections = parse_sections(body)
+
+    if sections.contains(String("summary")) {
+        for e in check_summary(sections[String("summary")].copy()) {
+            errors.push(e.copy())
+        }
+    } else {
+        errors.push(String("PR description is missing a `## Summary` section (see `.github/PULL_REQUEST_TEMPLATE.md`)."))
+    }
+
+    if sections.contains(String("verification")) {
+        let ver = sections[String("verification")].trim()
+        if ver.len() < 10 {
+            errors.push(String("`## Verification` is empty; list the checks you ran (and anything you didn't run)."))
+        }
+    } else {
+        errors.push(String("PR description is missing a `## Verification` section (list commands run and results, or note anything not run)."))
+    }
+
+    if sections.contains(String("checklist")) {
+        for e in check_checklist(sections[String("checklist")].copy()) {
+            errors.push(e.copy())
+        }
+    } else {
+        errors.push(String("PR description is missing a `## Checklist` section (see `.github/PULL_REQUEST_TEMPLATE.md`)."))
+    }
+
+    return errors
+}
+
+/// Validates a PR title and description against CONTRIBUTING.md rules.
+@cli(name: "check_pr")
+struct Args {
+    /// PR title string.
+    title: String?
+    /// File containing the PR title.
+    title_file: String?
+    /// File containing the PR description body.
+    body_file: String?
+    /// Whether the PR is currently a draft.
+    draft: bool = false
+    /// Optional path to append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY).
+    summary: String?
+}
+
+fn read_or_die(path_str: String, label: str) -> String {
+    return match read_text(path_str.copy()) {
+        ok(t) => t ?? String(""),
+        err(e) => die("check_pr: reading {label} {path_str}: {e}"),
+    }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let title = if let tf = args.title_file {
+        read_or_die(tf.copy(), "title file")
+    } else if let t = args.title {
+        t.copy()
+    } else {
+        die(String("check_pr: pass --title or --title-file"))
+    }
+    let body = if let bf = args.body_file {
+        read_or_die(bf.copy(), "body file")
+    } else {
+        die(String("check_pr: pass --body-file"))
+    }
+
+    let errors = validate_pr(title, body, args.draft)
+    if let sum_path = args.summary {
+        let existing = match read_text(sum_path.copy()) {
+            ok(t) => t ?? String(""),
+            err(_) => String(""),
+        }
+        var md = "{existing}### PR Standards Check\n\n"
+        if errors.is_empty() {
+            md.push_str("All PR title, plain-English summary, verification, and checklist checks passed.\n\n")
+        } else {
+            md.push_str("Please update the PR title/description to match `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`:\n\n")
+            for e in errors {
+                md.push_str("- {e}\n")
+            }
+            md.push_str("\n")
+        }
+        if let err(e) = write_text(sum_path.copy(), md) {
+            die("check_pr: writing summary {sum_path}: {e}")
+        }
+    }
+
+    if errors.is_empty() {
+        println("PR standards check passed.")
+        return
+    }
+
+    eprintln("PR standards check failed ({errors.len()} issue(s)):")
+    for e in errors {
+        eprintln("  - {e}")
+    }
+    eprintln("See CONTRIBUTING.md and .github/PULL_REQUEST_TEMPLATE.md.")
+    exit(1)
+}
+
+fn valid_body() -> String {
+    return String(
+        "## Summary\n\nAdds a Brazilian Portuguese translation of the README, docs, and website so Portuguese visitors get localized pages and settings descriptions. Configurable via `calcite.properties`.\n\nFixes CAL-1536\n\n## Details\n\n- Updated `src/server/config.calx` and `docs/i18n/README.pt-BR.md`.\n\n## Verification\n\n- `cd site && bun run typecheck && bun run lint && bun run build`: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] Added or updated tests covering the change\n- [x] Ran the relevant tests and checks to verify nothing broke\n- [x] `calx fmt --check` passes on changed Calx files (N/A)\n- [x] No Mojang code or assets included\n",
+    )
+}
+
+@test
+fn accepts_valid_pr() {
+    let errs = validate_pr(String("Add Brazilian Portuguese translation of the website"), valid_body(), false)
+    assert(errs.is_empty(), "expected no errors, got: {errs}")
+}
+
+@test
+fn accepts_pr42_and_pr43_style_summaries() {
+    let body = String(
+        "Fixes CAL-1535\n\n## Summary\n\nPull requests now start with a plain-English summary before technical details so anyone can scan what changed without reading symbol names and file paths first. Performance pull requests also have a one-command chart generator (`bun run chart` in `site/`) that renders PNG charts in Calcite's cobalt-on-paper website style.\n\n## Verification\n\n- `cd site && bun run typecheck && bun run lint && bun run build`: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Add plain-English PR summary requirement (CAL-1535)"), body, false)
+    assert(errs.is_empty(), "expected no errors, got: {errs}")
+}
+
+@test
+fn rejects_missing_template_sections() {
+    let body = String("Adds Portuguese docs under `docs/i18n/pt-BR/`. Tested locally with bun run build.")
+    let errs = validate_pr(String("Add Portuguese docs"), body, false)
+    assert(errs.len() == 3, "expected 3 missing-section errors, got: {errs}")
+}
+
+@test
+fn rejects_html_comment_only_sections() {
+    let body = String(
+        "## Summary\n\n<!-- Plain English: what changed -->\n\n## Verification\n\n<!-- Commands run -->\n\n## Checklist\n\n- [ ] Plain-English summary at the top\n- [ ] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Add something useful"), body, false)
+    assert(errs.len() >= 4, "expected empty summary/verification and unchecked checklist errors, got: {errs}")
+}
+
+@test
+fn rejects_code_paths_and_symbols_in_summary() {
+    let body = String(
+        "## Summary\n\nUpdated `src/world/goals.calx` (`GoalSelector.ranged_target()` and `player_gone`) for D2267 and `client-pt.ts`.\n\n## Verification\n\n- `calx src/test/audit_r45.calx`: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Fix ranged attack targeting"), body, false)
+    assert(errs.any(|e| e.contains("repository path")), "should flag repo path: {errs}")
+    assert(errs.any(|e| e.contains("source/config file")), "should flag source filename: {errs}")
+    assert(errs.any(|e| e.contains("function call")), "should flag function call: {errs}")
+    assert(errs.any(|e| e.contains("code identifier")), "should flag snake_case symbol: {errs}")
+    assert(errs.any(|e| e.contains("class/method symbol")), "should flag Class.method symbol: {errs}")
+    assert(errs.any(|e| e.contains("decision ID")), "should flag decision ID: {errs}")
+}
+
+@test
+fn rejects_bad_titles_and_allows_wip_when_draft() {
+    let wip_ready = validate_pr(String("WIP: add feature"), valid_body(), false)
+    assert(wip_ready.any(|e| e.contains("WIP")), "ready WIP title should fail: {wip_ready}")
+
+    let wip_draft = validate_pr(String("WIP: Add feature"), valid_body(), true)
+    assert(wip_draft.is_empty(), "draft WIP title should pass: {wip_draft}")
+
+    let web_default = validate_pr(String("Update README.md"), valid_body(), false)
+    assert(web_default.any(|e| e.contains("default file-edit")), "default web title should fail: {web_default}")
+
+    let lowercase = validate_pr(String("fix broken link in docs"), valid_body(), false)
+    assert(lowercase.any(|e| e.contains("uppercase")), "lowercase title should fail: {lowercase}")
+}
+
+@test
+fn accepts_domains_and_user_filenames_in_summary() {
+    let body = String(
+        "## Summary\n\nDownload links now point to GitHub.com and Calcite.exe starts cleanly with `calcite.properties` and `server.properties`.\n\n## Verification\n\n- Ran local smoke test: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Update Windows download links"), body, false)
+    assert(errs.is_empty(), "domains and user-facing filenames should pass: {errs}")
+}
+
+@test
+fn ignores_headings_inside_fenced_code_blocks() {
+    let body = String(
+        "## Summary\n\nImproves startup speed when loading saved worlds.\n\n## Details\n\n```md\n## Summary\nfake src/foo.calx\n```\n\n## Verification\n\n- Ran `calx src/test/boot.calx`: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Speed up saved world startup"), body, false)
+    assert(errs.is_empty(), "fenced heading should be ignored: {errs}")
+}

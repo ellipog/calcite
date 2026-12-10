@@ -17,7 +17,7 @@
 ## Checklist
 
 - [ ] Plain-English summary at the top
-- [ ] Added or updated tests covering the change
+- [ ] Added or updated tests covering the change (or N/A for docs-only changes)
 - [ ] Ran the relevant tests and checks to verify nothing broke
-- [ ] `calx fmt --check` passes on changed Calx files
+- [ ] `calx fmt --check` passes on changed Calx files (or N/A)
 - [ ] No Mojang code or assets included

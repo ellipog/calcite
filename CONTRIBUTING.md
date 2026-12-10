@@ -13,6 +13,7 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
 - For performance changes (tick time, throughput, memory or startup), include before/after measurements and, when possible, a chart in Calcite's site style rendered with `cd site && bun run chart` (attach the PNG to the PR on GitHub or put it on the `media` branch; don't commit PR chart PNGs to `main`).
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
+- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
 
 ## Performance charts
 
