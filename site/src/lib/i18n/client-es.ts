@@ -131,6 +131,8 @@ export const CLIENT_ES: ClientDict = {
 		catFeature: 'Novedades',
 		catFix: 'Correcciones',
 		catOther: 'Pruebas, herramientas y docs ({n})',
+		showMore: 'Ver los {n} cambios',
+		showLess: 'Mostrar menos',
 	},
 	setup: {
 		startFrom: 'Partir de',

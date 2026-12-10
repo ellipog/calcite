@@ -127,6 +127,8 @@ export interface ClientDict {
 		catFeature: string;
 		catFix: string;
 		catOther: string;
+		showMore: string;
+		showLess: string;
 	};
 	setup: {
 		startFrom: string;
@@ -393,6 +395,8 @@ export const CLIENT_EN: ClientDict = {
 		catFeature: 'Features',
 		catFix: 'Fixes',
 		catOther: 'Tests, tooling & docs ({n})',
+		showMore: 'Show all {n} changes',
+		showLess: 'Show less',
 	},
 	setup: {
 		startFrom: 'Start from',

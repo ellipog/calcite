@@ -9,6 +9,7 @@ import { useLocale } from '@/components/locale-provider';
 import { Downloads } from '@/components/site/downloads';
 import { Band, SectionHead } from '@/components/site/parts';
 import { Setup } from '@/components/site/setup/setup';
+import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/feedback';
 import {
 	DEFAULT_RELEASE_LINE,
@@ -66,6 +67,7 @@ function ChangeList({ items }: { items: NightlyChange[] }) {
 function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetId }) {
 	const { dict } = useLocale();
 	const d = dict.downloads;
+	const [expanded, setExpanded] = useState(false);
 	const n = build.nightly;
 	const target = TARGETS[targetId];
 	const asset = n?.assets.find((a) => a.name === target.file) ?? null;
@@ -76,6 +78,8 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 	const other = changes.filter((c) => c.category === 'other');
 	const hasServerChanges = perf.length > 0 || feat.length > 0 || fix.length > 0;
 	const prevCommit = n?.previous?.commit;
+	const foldable = changes.length > 3;
+	const folded = foldable && !expanded;
 
 	return (
 		<div className="grid gap-5">
@@ -108,36 +112,51 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 			</div>
 
 			{changes.length > 0 && (
-				<div className="grid gap-4">
-					{perf.length > 0 && (
-						<div className="grid gap-2">
-							<span className="label">{d.catPerf}</span>
-							<ChangeList items={perf} />
-						</div>
-					)}
-					{feat.length > 0 && (
-						<div className="grid gap-2">
-							<span className="label">{d.catFeature}</span>
-							<ChangeList items={feat} />
-						</div>
-					)}
-					{fix.length > 0 && (
-						<div className="grid gap-2">
-							<span className="label">{d.catFix}</span>
-							<ChangeList items={fix} />
-						</div>
-					)}
-					{other.length > 0 &&
-						(hasServerChanges ? (
-							<Disclosure summary={t(d.catOther, { n: other.length })}>
-								<ChangeList items={other} />
-							</Disclosure>
-						) : (
+				<div className="grid gap-3">
+					<div
+						className={
+							folded
+								? 'grid max-h-[106px] gap-4 overflow-hidden [mask-image:linear-gradient(to_bottom,#000_0%,#000_58%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,#000_0%,#000_58%,transparent_100%)]'
+								: 'grid gap-4'
+						}
+					>
+						{perf.length > 0 && (
 							<div className="grid gap-2">
-								<span className="label">{t(d.catOther, { n: other.length })}</span>
-								<ChangeList items={other} />
+								<span className="label">{d.catPerf}</span>
+								<ChangeList items={perf} />
 							</div>
-						))}
+						)}
+						{feat.length > 0 && (
+							<div className="grid gap-2">
+								<span className="label">{d.catFeature}</span>
+								<ChangeList items={feat} />
+							</div>
+						)}
+						{fix.length > 0 && (
+							<div className="grid gap-2">
+								<span className="label">{d.catFix}</span>
+								<ChangeList items={fix} />
+							</div>
+						)}
+						{other.length > 0 &&
+							(hasServerChanges ? (
+								<Disclosure summary={t(d.catOther, { n: other.length })}>
+									<ChangeList items={other} />
+								</Disclosure>
+							) : (
+								<div className="grid gap-2">
+									<span className="label">{t(d.catOther, { n: other.length })}</span>
+									<ChangeList items={other} />
+								</div>
+							))}
+					</div>
+					{foldable && (
+						<div>
+							<Button variant="secondary" size="sm" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+								{expanded ? d.showLess : t(d.showMore, { n: changes.length })}
+							</Button>
+						</div>
+					)}
 				</div>
 			)}
 		</div>

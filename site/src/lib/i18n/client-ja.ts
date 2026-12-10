@@ -131,6 +131,8 @@ export const CLIENT_JA: ClientDict = {
 		catFeature: '新機能・更新',
 		catFix: '修正・互換性',
 		catOther: 'テスト・ツール・ドキュメント（{n}）',
+		showMore: '全 {n} 件の変更を表示',
+		showLess: '折りたたむ',
 	},
 	setup: {
 		startFrom: 'プリセット',

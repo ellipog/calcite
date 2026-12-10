@@ -131,6 +131,8 @@ export const CLIENT_ZH: ClientDict = {
 		catFeature: '新功能与更新',
 		catFix: '修复与一致性',
 		catOther: '测试、工具与文档（{n}）',
+		showMore: '展开全部 {n} 项变更',
+		showLess: '收起',
 	},
 	setup: {
 		startFrom: '选择预设',
