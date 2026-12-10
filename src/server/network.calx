@@ -110,7 +110,7 @@ import std.time.{Instant, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
-import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn}
+import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, VANILLA_FEATURES}
 import storage.chunk.{piece_box}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, StartsScan, unpack_root}
@@ -2032,7 +2032,6 @@ impl MobMaker for MobMaking {
         return mob.variant_reads_structures(facts)
     }
 
-
     fn unobstructed(self, b: Aabb) -> bool {
         if self.region {
             return true
@@ -2399,7 +2398,6 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32 {
     }
     return m[key].number_int() ?? 0
 }
-
 
 fn air_stack() -> Tag {
     var m = JavaHashMap<String, Tag>()
@@ -3530,6 +3528,11 @@ pub struct Network {
     server_swing: bool = false
     // Whether the use on a block took the click without a swing, `CONSUME` (CAL-285).
     quiet_use: bool = false
+    // Whether `use_on_block` replaced the hand slot with a different `ItemStack` reference, and
+    // what the original `itemStack` reference held when that happened, for `ANY_BLOCK_USE`
+    // (CAL-1422).
+    any_use_replaced: bool = false
+    any_use_stack: Tag? = none
     // Whether the item the player used, not on a block or an entity, came to `SUCCESS`, which
     // swings their hand for those who see them (D579), or to `SUCCESS_SERVER`, which swings it
     // for them too, as an eye of ender thrown does (D599).
@@ -5192,8 +5195,11 @@ impl Network {
             self.levels[d].game_time = self.world.game_time
             self.levels[d].clocks = self.clock_totals()
             self.levels[d].max_chained = max_chained
-            // The experimental redstone, where the world has `redstone_experiments` (CAL-704).
-            self.levels[d].experimental_redstone = self.world_features() & REDSTONE_EXPERIMENTS != 0
+            // The experimental redstone, where the world has `redstone_experiments` (CAL-704),
+            // and the world's enabled feature flags (CAL-1422).
+            let features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
+            self.levels[d].experimental_redstone = features & REDSTONE_EXPERIMENTS != 0
+            self.levels[d].features = features
             self.levels[d].water_source_conversion = water_converts
             self.levels[d].lava_source_conversion = lava_converts
             let seed = if seeds.is_empty() { 0i64 } else { seeds.remove(0) }
@@ -10950,6 +10956,19 @@ impl Network {
                         if all.list.mob(id).living.alive() and i64(bx) * i64(bx) + i64(by) * i64(by) + i64(bz) * i64(bz) < 64 {
                             next = some(u)
                         }
+                    } else if all.list.is_stand(id) {
+                        let b = all.list.stand(id).living.body.copy()
+                        let (bx, by, bz) = (i32.saturate(b.x.floor()) - x, i32.saturate(b.y.floor()) - y, i32.saturate(b.z.floor()) - z)
+                        if all.list.stand(id).living.alive() and i64(bx) * i64(bx) + i64(by) * i64(by) + i64(bz) * i64(bz) < 64 {
+                            next = some(u)
+                        }
+                    }
+                } else if let slot = self.slot_of_uuid(d, u) {
+                    if let c = self.connections[slot] {
+                        let (bx, by, bz) = (i32.saturate(c.player.x.floor()) - x, i32.saturate(c.player.y.floor()) - y, i32.saturate(c.player.z.floor()) - z)
+                        if player_alive(c) and i64(bx) * i64(bx) + i64(by) * i64(by) + i64(bz) * i64(bz) < 64 {
+                            next = some(u)
+                        }
                     }
                 }
             } else {
@@ -10985,7 +11004,35 @@ impl Network {
                         let (back, _, _) = self.shoot_mob(all, d, id, source, 4.0f32, none, none, false, false, none)
                         all = back
                     }
+                } else if all.list.is_stand(id) {
+                    let b = all.list.stand(id).living.body.copy()
+                    self.levels[d].play_sound_from_source(String("block.conduit.attack.target"), b.x, b.y, b.z, BLOCKS_SOURCE, 1.0f32, 1.0f32)
+                    self.send_level_events(d)
+                    let magic = match self.living_facts { some(lf) => lf.damage.id("magic"), none => -1 }
+                    if magic >= 0 {
+                        let source = Damage { kind: magic }
+                        let (back, _) = self.shoot_stand(all, d, id, source, StandHurter {}, false, false)
+                        all = back
+                    }
                 }
+            } else if let slot = self.slot_of_uuid(d, u) {
+                self.put_entities(d, all)
+                if let taken = self.connections[slot].take() {
+                    var con = taken
+                    self.levels[d].play_sound_from_source(String("block.conduit.attack.target"), con.player.x, con.player.y, con.player.z, BLOCKS_SOURCE, 1.0f32, 1.0f32)
+                    self.send_level_events_with(d, mut con)
+                    if let lf = self.living_facts.take() {
+                        let magic = lf.damage.id("magic")
+                        if magic >= 0 {
+                            let source = Damage { kind: magic }
+                            _ = self.hurt_player(mut con, lf, source, 4.0f32)
+                        }
+                        self.living_facts = some(lf)
+                    }
+                    self.connections[slot] = some(con)
+                    self.grants_due_slots()
+                }
+                all = self.take_entities(d)
             }
         }
         self.put_entities(d, all)
@@ -19628,7 +19675,6 @@ impl Network {
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
 
-
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
     // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
@@ -20611,7 +20657,6 @@ impl Network {
         return slots
     }
 
-
     // `MerchantMenu.updateSellItem` of the merchant's menu the player has open, as its offers
     // change (CAL-160): what its payments buy made again; what that tells the merchant.
     fn resold(mut self, con: mut Connection) -> List<Effect> {
@@ -20676,7 +20721,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
     }
-
 
     // `handlePlaceRecipe` (CAL-339): not as a spectator, on the menu they have open, by its ID,
     // where it's still valid, the recipe of the recipe book's display they name, where there's
@@ -26666,7 +26710,7 @@ impl Network {
         }
         if f.is_a(block, String("ConcretePowderBlock")) {
             let touches = match touches_liquid(f, self.levels[d], x, y, z) { ok(v) => v, err(_) => false }
-            if f.is_water(replaced) or touches {
+            if f.fluid_in(replaced, "minecraft:water") or touches {
                 if let ok(hard) = concrete_of(f, block) {
                     let lent_maps = self.maps_acquire(d)
                     _ = self.levels[d].set_block(x, y, z, f.default_state(hard), 3)
@@ -40362,6 +40406,7 @@ impl Network {
         var all = es
         let contents = self.stack_component(s.item.copy(), String("minecraft:potion_contents")) ?? Tag.Compound(JavaHashMap<String, Tag>())
         var potion: String? = none
+        var has_custom_effects = false
         match contents {
             Tag.Str(name) => potion = some(name.copy()),
             Tag.Compound(m) => {
@@ -40370,14 +40415,21 @@ impl Network {
                         potion = some(name.copy())
                     }
                 }
+                if m.contains("custom_effects") {
+                    if let Tag.List(list) = m["custom_effects"] {
+                        has_custom_effects = not list.is_empty()
+                    }
+                }
             },
             _ => {},
         }
-        // What its potion does by the potion tags, `PotionContents.is` (CAL-863).
-        let douses = self.potion_in(potion.copy(), "#minecraft:douses_fire")
-        let hurts = self.potion_in(potion.copy(), "#minecraft:hurts_water_sensitive_entities")
-        let puts_out = self.potion_in(potion.copy(), "#minecraft:extinguishes_entities")
-        let rehydrates = self.potion_in(potion.copy(), "#minecraft:rehydrates_axolotls")
+        // What its potion does by the potion tags, `PotionContents.is` (CAL-863, CAL-1422):
+        // requires `isPotionWithoutCustomEffects`, i.e. empty `custom_effects`.
+        let plain_potion: String? = if has_custom_effects { none } else { potion.copy() }
+        let douses = self.potion_in(plain_potion.copy(), "#minecraft:douses_fire")
+        let hurts = self.potion_in(plain_potion.copy(), "#minecraft:hurts_water_sensitive_entities")
+        let puts_out = self.potion_in(plain_potion.copy(), "#minecraft:extinguishes_entities")
+        let rehydrates = self.potion_in(plain_potion.copy(), "#minecraft:rehydrates_axolotls")
         if douses {
             if let (bx, by, bz, face) = s.block {
                 if self.douses_any(d, bx, by, bz, face) {
@@ -41671,7 +41723,7 @@ impl Network {
         }
         var mob = lent
         let harm = e.id == INSTANT_DAMAGE
-        let amplifier = e.amplifier()
+        let amplifier = e.amplifier() & 31
         if harm == mob.living.inverted(lf) {
             let amount = i32.saturate(scale * f64(4 << amplifier) + 0.5)
             mob.living.heal(lf, f32.nearest(amount))
@@ -41713,7 +41765,7 @@ impl Network {
             let es = self.take_entities(d)
             let (source, _, blame) = self.splash_source(d, es.list, s, kind, tx, tz)
             self.put_entities(d, es)
-            let amount = f32.nearest(i32.saturate(scale * f64(6 << e.amplifier()) + 0.5))
+            let amount = f32.nearest(i32.saturate(scale * f64(6 << (e.amplifier() & 31)) + 0.5))
             var con = self.connections[slot].take() else return
             if let held = self.living_facts.take() {
                 _ = self.hurt_player_by(mut con, held, source, amount, blame)
@@ -41751,7 +41803,7 @@ impl Network {
                 _ = self.give_effect(mut con, lf, longer, from)
             }
         } else if e.id == INSTANT_HEALTH or e.id == INSTANT_DAMAGE {
-            let amount = i32.saturate(scale * f64(4 << e.amplifier()) + 0.5)
+            let amount = i32.saturate(scale * f64(4 << (e.amplifier() & 31)) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
             heal(mut con.player.entity_data, f32.nearest(amount), max_health)
         } else {
@@ -53526,7 +53578,6 @@ impl Network {
         return self.blast_hurt(all, d, source, id, kinds.kind, 5.0f32)
     }
 
-
     // `addFreshEntity` of the evoker fangs `p` in the level `d` (CAL-200), as `add_knot` adds a
     // leash knot, their tracker a fangs', `of_fangs`.
     fn add_fangs(mut self, d: usize, p: own EvokerFangs) {
@@ -54186,7 +54237,6 @@ impl Network {
         }
         return ids
     }
-
 
     // `updateNeighbourForOutputSignal` of a frame's block `at` in the level `d` as its item or
     // turn changes (CAL-354), from air.
@@ -60615,8 +60665,11 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
             let (kind, duration) = self.interact_animation(con, hand)
+            let before_hand = held_in(con, hand)
             self.server_swing = false
             self.quiet_use = false
+            self.any_use_replaced = false
+            self.any_use_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
@@ -60625,11 +60678,21 @@ impl Network {
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
             if consumed {
-                // `ANY_BLOCK_USE` of the block clicked, the tool what the hand holds now, a stack
-                // the use replaced as its replacement (CAL-164).
-                let now = held_in(con, hand)
-                self.location_trigger(mut con, "minecraft:any_block_use", x, y, z, true, now)
+                // `ANY_BLOCK_USE` of the block clicked: vanilla passes the `ItemStack` reference
+                // captured from the hand before `useItemOn` (CAL-164, CAL-1422). When the hand was
+                // empty it stays empty; when a replacement stack was placed in the hand
+                // (`setItemInHand`), it stays the original stack as mutated up to replacement.
+                let tool: Tag? = if before_hand == none {
+                    none
+                } else if self.any_use_replaced {
+                    self.any_use_stack.copy()
+                } else {
+                    held_in(con, hand)
+                }
+                self.location_trigger(mut con, "minecraft:any_block_use", x, y, z, true, tool)
             }
+            self.any_use_replaced = false
+            self.any_use_stack = none
             let swing = self.server_swing
             self.server_swing = false
             let predicted = consumed and not swing and not self.quiet_use
@@ -60942,7 +61005,12 @@ impl Network {
             // `applyAfterUseComponentSideEffects` of what it was (CAL-495).
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
+            let pre_after = held_in(con, hand)
             self.after_use(mut con, hand, used.copy())
+            if not self.any_use_replaced and held_in(con, hand) != pre_after {
+                self.any_use_replaced = true
+                self.any_use_stack = pre_after
+            }
             self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(used))
             return true
         }
@@ -61098,6 +61166,8 @@ impl Network {
                     } else if let s = held {
                         let left = if who.infinite { some(s.copy()) } else { shrunk(s, 1) }
                         if left == none {
+                            self.any_use_replaced = true
+                            self.any_use_stack = none
                             set_held(mut con, hand, some(result.copy()))
                         } else {
                             set_held(mut con, hand, left)
@@ -61111,6 +61181,8 @@ impl Network {
                     if let s = held {
                         let left = shrunk(s, 1)
                         if left == none {
+                            self.any_use_replaced = true
+                            self.any_use_stack = none
                             set_held(mut con, hand, some(result.copy()))
                         } else {
                             set_held(mut con, hand, left)
@@ -61162,10 +61234,20 @@ impl Network {
                     // `swapSingleItem`: a player with infinite materials given nothing keeps
                     // what they held (CAL-143).
                     if taken != none or not who.infinite {
+                        if not self.any_use_replaced {
+                            self.any_use_replaced = true
+                            self.any_use_stack = held.copy()
+                        }
                         set_held(mut con, hand, taken.copy())
                     }
                 },
-                Handed.Slot(slot, stack) => set_slot_keeping_pick(mut con, usize.wrap(36 + slot), stack.copy()),
+                Handed.Slot(slot, stack) => {
+                    if hand == 0 and slot == con.player.selected and not self.any_use_replaced {
+                        self.any_use_replaced = true
+                        self.any_use_stack = held.copy()
+                    }
+                    set_slot_keeping_pick(mut con, usize.wrap(36 + slot), stack.copy())
+                },
                 Handed.Swing => self.server_swing = true,
                 Handed.Quiet => self.quiet_use = true,
                 Handed.Open(o) => {
@@ -64385,7 +64467,7 @@ impl Network {
             }
             self.make_drops_for(mut con)
         }
-        let stackable = if let items = self.items { items.max_stack_size(held.copy()) > 1 } else { false }
+        let stackable = if let items = self.items { items.max_stack_size(held.copy()) > 1 and not is_damaged(held.copy(), items) } else { false }
         if stackable {
             if t.consume and not con.player.abilities.instabuild {
                 set_held(mut con, hand, shrunk(held.copy(), 1))
@@ -65422,6 +65504,8 @@ impl Network {
         }
         if not con.player.abilities.instabuild {
             if kind == "SolidBucketItem" {
+                self.any_use_replaced = true
+                self.any_use_stack = shrunk(held, 1)
                 set_held(mut con, hand, some(bucket_stack()))
             } else {
                 set_held(mut con, hand, shrunk(held, 1))
@@ -74219,7 +74303,7 @@ impl Network {
                     self.items = some(items)
                 }
                 if equipped {
-                    camel_equipped = some(Interaction { result: INTERACT_SUCCESS, used: true, sounds: sounds })
+                    camel_equipped = some(Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true, sounds: sounds })
                 }
             }
         }
@@ -74402,7 +74486,7 @@ impl Network {
                 }
             }
             // A nautilus ridden as it is, `doPlayerRide` (CAL-316).
-            done = if equipped { Interaction { result: INTERACT_SUCCESS, used: true, sounds: sounds } } else if nautilus_kind(mob.species) { Interaction { result: INTERACT_SUCCESS, used: false, rides: true } } else { mob.player_ride() }
+            done = if equipped { Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true, sounds: sounds } } else if nautilus_kind(mob.species) { Interaction { result: INTERACT_SUCCESS, used: false, rides: true } } else { mob.player_ride() }
         }
         if done.result == INTERACT_PASS and hatch_missing == none {
             if let s = held {
@@ -74417,13 +74501,13 @@ impl Network {
                 let dye_item = item.starts_with("minecraft:") and item.ends_with("_dye")
                 let dye = if dye_item { self.stack_component(s.copy(), String("minecraft:dye")) } else { none }
                 if equipped {
-                    done = Interaction { result: INTERACT_SUCCESS, used: true, sounds: sounds }
+                    done = Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true, sounds: sounds }
                 } else if let Tag.Str(color) = dye ?? Tag.End {
                     let c = dye_id(color.trim_prefix("minecraft:")) ?? -1
                     if c >= 0 and mob.dyed(c) {
                         self.levels[d].play_from_entity(String("item.dye.use"), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
                         extra_heard = true
-                        done = Interaction { result: INTERACT_SUCCESS, used: true }
+                        done = Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true }
                     }
                 }
             }
@@ -90623,7 +90707,7 @@ impl Network {
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
-        let tp =TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
+        let tp = TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
         var lines = List<Entry>()
         let found = self.levels[d].template_bounds_kept(tp.copy(), x, y, z, mut lines, true)
         for e in lines {
@@ -92514,7 +92598,6 @@ impl Network {
         return self.world.dims[d].id.to_string()
     }
 
-
     // `tellraw`, `TellRawCommand`: the message, resolved for each player named in turn, sent
     // them as a system message, giving how many (CAL-165).
     fn tellraw(mut self, source: Source, targets: own Selector, message: own Component) -> i32 ! Failure {
@@ -92877,7 +92960,6 @@ impl Network {
         return none
     }
 
-
     // The players in the level `d`, in the order they came into it, as `ServerLevel.players()`
     // has them.
     fn level_order(self, d: usize) -> List<usize> {
@@ -93162,7 +93244,6 @@ impl Network {
             },
         }
     }
-
 
     // `pregen`, as Chunky's commands: starting, pausing, carrying on with and cancelling the
     // tasks, a dimension's each, saying how they go, and choosing what the source's next one
@@ -100968,8 +101049,9 @@ impl Network {
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         // Its ambient sound heard first, as vanilla sends it at once.
         self.send_level_events_with(d, mut con)
-        // `ItemStack.use`'s (CAL-495).
+        // `ItemStack.use`'s (CAL-495), and `SpawnEggItem.use` returns `SUCCESS` (CAL-1422).
         self.after_use(mut con, hand, held)
+        self.use_swung = true
         if not con.player.abilities.instabuild {
             self.send_inventory(mut con)
         }
@@ -105466,10 +105548,12 @@ impl Network {
             return
         }
         let tag = self.stack_component(used.copy(), String("minecraft:consumable")) else {
+            self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
         }
         let c = read_consumable(tag) else {
+            self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
         }
@@ -105751,7 +105835,7 @@ impl Network {
         }
         let harms = if players_inverted(lf) { e.id == INSTANT_HEALTH } else { e.id == INSTANT_DAMAGE }
         if not harms {
-            let amount = i32.saturate(f64(4 << amplifier) + 0.5)
+            let amount = i32.saturate(f64(4 << (amplifier & 31)) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
             heal(mut con.player.entity_data, f32.nearest(amount), max_health)
             return
@@ -105760,7 +105844,7 @@ impl Network {
         let me = con.player.entity_id
         let source = Damage { kind: lf.damage.id("indirect_magic"), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.mode == GameType.Creative }
         let blame = self.blame_of(con)
-        _ = self.hurt_player_by(mut con, lf, source, f32.nearest(i32.saturate(f64(6 << amplifier) + 0.5)), blame)
+        _ = self.hurt_player_by(mut con, lf, source, f32.nearest(i32.saturate(f64(6 << (amplifier & 31)) + 0.5)), blame)
     }
 
     // `Player.actuallyHurt` of the player by `damage` of `source` (D418): not where it `spares`
@@ -110674,7 +110758,6 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
-
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
 fn advancement_holder_name(a: Advancements, i: usize) -> Component {
@@ -113249,7 +113332,6 @@ fn shown_of(h: HolderFound) -> Tag? {
         none => none,
     }
 }
-
 
 // `Objective.getFormattedDisplayName`: the objective's display name, pointed at showing its name,
 // in brackets.
