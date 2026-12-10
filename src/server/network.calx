@@ -137,8 +137,9 @@ import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
+import world.block_entity_updates.{be_after_pre_remove}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
-import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
 import world.entity_classes.{entity_simple_name}
@@ -2032,7 +2033,6 @@ impl MobMaker for MobMaking {
         return mob.variant_reads_structures(facts)
     }
 
-
     fn unobstructed(self, b: Aabb) -> bool {
         if self.region {
             return true
@@ -2399,7 +2399,6 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32 {
     }
     return m[key].number_int() ?? 0
 }
-
 
 fn air_stack() -> Tag {
     var m = JavaHashMap<String, Tag>()
@@ -3530,6 +3529,11 @@ pub struct Network {
     server_swing: bool = false
     // Whether the use on a block took the click without a swing, `CONSUME` (CAL-285).
     quiet_use: bool = false
+    // Whether `use_on_block` replaced the player's hand slot with a new `ItemStack` instead of
+    // mutating the pre-call stack in place, and the mutated pre-call stack for `ANY_BLOCK_USE`
+    // (CAL-1434).
+    use_on_replaced: bool = false
+    use_on_stack: Tag? = none
     // Whether the item the player used, not on a block or an entity, came to `SUCCESS`, which
     // swings their hand for those who see them (D579), or to `SUCCESS_SERVER`, which swings it
     // for them too, as an eye of ender thrown does (D599).
@@ -17043,10 +17047,9 @@ impl Network {
             return
         }
         if read_id(group[0]) == none {
-            for e in group {
-                self.add_read(d, e.copy())
-            }
-            self.levels[d].unimplemented(String("Riding a vehicle Calcite keeps but doesn't run"))
+            // An unsimulated root vehicle cannot attach the player, matching
+            // `ServerPlayer.loadAndSpawnParentVehicle`'s discard when `!this.isPassenger()` (CAL-1434).
+            self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
             return
         }
         for e in group {
@@ -19628,7 +19631,6 @@ impl Network {
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
 
-
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
     // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
@@ -20611,7 +20613,6 @@ impl Network {
         return slots
     }
 
-
     // `MerchantMenu.updateSellItem` of the merchant's menu the player has open, as its offers
     // change (CAL-160): what its payments buy made again; what that tells the merchant.
     fn resold(mut self, con: mut Connection) -> List<Effect> {
@@ -20676,7 +20677,6 @@ impl Network {
         }
         self.menu_effects(mut con, fx)
     }
-
 
     // `handlePlaceRecipe` (CAL-339): not as a spectator, on the menu they have open, by its ID,
     // where it's still valid, the recipe of the recipe book's display they name, where there's
@@ -30413,7 +30413,7 @@ impl Network {
         // Its weapon's armor effectiveness against their armor (CAL-675).
         if enchanted {
             if let stack = held.copy() {
-                self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))))
+                self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)))
             }
         }
         self.lent_mob = some((id, this.copy()))
@@ -30432,7 +30432,7 @@ impl Network {
         self.living_facts = some(lf)
         self.connections[slot] = some(con)
         if hurt {
-            mob = self.mob_hurt_player_after(d, slot, target, mob, held, enchanted, smash)
+            mob = self.mob_hurt_player_after(d, slot, target, mob, held, enchanted, smash, source.kind)
         } else {
             // `postPiercingAttack`, as `Mob.doHurtTarget` ends hurt or not (CAL-493).
             mob = self.lent_mob_piercing(d, mob)
@@ -30443,7 +30443,7 @@ impl Network {
     // What `mob_attack_player` does once the mob `hitter` in the level `d`, holding `held`, has
     // hurt the player `target` in `slot`, in a function of its own, so its locals aren't in a debug
     // build's frame while the player's hurt (CAL-1375).
-    fn mob_hurt_player_after(mut self, d: usize, slot: usize, target: i32, hitter: own Mob, held: Tag?, enchanted: bool, smash: bool) -> Mob {
+    fn mob_hurt_player_after(mut self, d: usize, slot: usize, target: i32, hitter: own Mob, held: Tag?, enchanted: bool, smash: bool, kind: i32) -> Mob {
         var mob = hitter
         if let back = self.connections[slot].take() {
             var c = back
@@ -30468,7 +30468,7 @@ impl Network {
             }
             // What they wear does to it, then what its weapon's enchantments do to them,
             // `doPostAttackEffects`, before it's hurt them last.
-            let context = mob_damage_context(c, self.brief_of(c), self.mob_brief(c.player.dim, mob))
+            let context = mob_damage_context(c, self.brief_of(c), self.mob_brief(c.player.dim, mob), self.damage_types(), kind)
             mob = self.victim_post_attack(mut c, d, mob, context)
             if enchanted {
                 if let stack = held.copy() {
@@ -30577,7 +30577,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, hoglin, con), hoglin)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, hoglin, con), hoglin, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((hoglin.living.body.id, this.copy()))
         // Lent out as it's `striking`, where their shield finds it, `Hoglin.blockedByItem` (CAL-214).
         self.striking = some(hoglin)
@@ -30594,7 +30594,7 @@ impl Network {
         if not hurt {
             return hoglin
         }
-        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, hoglin, con))
+        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, hoglin, con), self.damage_types(), source.kind)
         hoglin = self.victim_post_attack(mut con, d, hoglin, context)
         if hoglin.baby() {
             return hoglin
@@ -30751,7 +30751,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this.copy()))
         let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
         self.lent_mob = none
@@ -30763,7 +30763,7 @@ impl Network {
             }
         }
         if hurt {
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), self.damage_types(), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
         }
         if power > 0.0f32 {
@@ -30788,7 +30788,7 @@ impl Network {
         let (back, hurt) = self.shoot_stand(es, d, target, source, stand_by, false, false)
         var all = back
         if hurt and all.list.is_stand(target) {
-            let params = stand_hit_context(all.list.stand(target), self.listed_brief(d, all, target), this)
+            let params = stand_hit_context(all.list.stand(target), self.listed_brief(d, all, target), this, self.damage_types(), source.kind)
             all = self.stand_worn_against(all, d, target, some(id), some(id), params)
         }
         let lent = all.list.lend_stand(target) else return (all, false)
@@ -30872,7 +30872,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this.copy()))
         let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
         self.lent_mob = none
@@ -30883,7 +30883,7 @@ impl Network {
             }
         }
         if hurt {
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
         }
         // What they block of it again as a mob's attack, `applyItemBlocking`, which halves how far
@@ -30925,7 +30925,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, golem, con), golem)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, golem, con), golem, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((golem.living.body.id, this.copy()))
         let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
         self.lent_mob = none
@@ -30940,7 +30940,7 @@ impl Network {
             let resistance = con.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
             let scale = (1.0 - resistance).max(0.0)
             con.player.vy = con.player.vy + f64(0.4f32) * scale
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, golem, con))
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, golem, con), self.damage_types(), source.kind)
             golem = self.victim_post_attack(mut con, d, golem, context)
         }
         if not golem.living.silent() {
@@ -31085,7 +31085,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, bee, con), bee)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, bee, con), bee, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((bee.living.body.id, this.copy()))
         let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
         self.lent_mob = none
@@ -31099,7 +31099,7 @@ impl Network {
         if not hurt {
             return bee
         }
-        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, bee, con))
+        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, bee, con), self.damage_types(), source.kind)
         bee = self.victim_post_attack(mut con, d, bee, context)
         let stingers = con.player.entity_data.number(STINGER_COUNT)
         con.player.entity_data.set(STINGER_COUNT, Value.Number(stingers + 1))
@@ -31735,7 +31735,7 @@ impl Network {
             return (all, false)
         }
         let seen = all.list.stab_unliving_seen(s.target)
-        let (body, silent, interaction) = seen else return (all, false)
+        let (body, silent, _) = seen else return (all, false)
         let attacker = all.list.mob(id)
         let held = attacker.living.equipment[0].copy()
         let uuid = attacker.living.body.uuid
@@ -31768,7 +31768,7 @@ impl Network {
         // What it draws of the target's random, as the player's stab has it, from its body as it
         // was met.
         var it = body.copy()
-        let params = unliving_hit_context(body.copy(), this.copy(), them.copy())
+        let params = unliving_hit_context(body.copy(), this.copy(), them.copy(), self.damage_types(), kind)
         var damage = s.damage
         if enchanted {
             if let stack = held.copy() {
@@ -31805,9 +31805,15 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and not interaction and all.list.vehicle_of(s.target) != none {
-            all = self.dismounted_in(all, d, s.target)
-            dismounted = true
+        if s.dismounts and all.list.vehicle_of(s.target) != none {
+            let blocked = match self.entity_type_id(this.kind.copy()) {
+                some(tk) => not self.can_stab_dismount_kind(tk),
+                none => false,
+            }
+            if not blocked {
+                all = self.dismounted_in(all, d, s.target)
+                dismounted = true
+            }
         }
         if hurt and enchanted and all.list.is_mob(id) {
             if let stack = held.copy() {
@@ -31881,7 +31887,7 @@ impl Network {
             // Its spear's armor effectiveness against their armor (CAL-675).
             if enchanted {
                 if let stack = held.copy() {
-                    self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))))
+                    self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)))
                 }
             }
             self.lent_mob = some((id, this.copy()))
@@ -31916,12 +31922,12 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and con.player.vehicle != none {
+        if s.dismounts and con.player.vehicle != none and self.can_stab_dismount_player() {
             self.stop_riding_now(d, mut con)
             dismounted = true
         }
         if hurt {
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), self.damage_types(), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
             if enchanted {
                 if let stack = held.copy() {
@@ -32400,7 +32406,7 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and rides and all.list.is_mob(s.target) {
+        if s.dismounts and rides and all.list.is_mob(s.target) and self.can_stab_dismount_kind(all.list.mob(s.target).living.kind) {
             all = self.dismounted_in(all, d, s.target)
             dismounted = true
         }
@@ -32492,7 +32498,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief(con.player.dim, mob), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this.copy()))
         _ = self.hurt_player_by(mut con, lf, source, damage, blame)
         self.lent_mob = none
@@ -32504,7 +32510,7 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
-        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), self.damage_types(), source.kind)
         mob = self.victim_post_attack(mut con, d, mob, context)
         self.connections[slot] = some(con)
         return self.mob_back(d, mob)
@@ -32579,7 +32585,7 @@ impl Network {
         // `doPostAttackEffects`, hurt or not (CAL-675, CAL-676): what the stand wears, against the
         // dragon.
         if back.list.is_stand(target) {
-            let params = stand_hit_context(back.list.stand(target), self.listed_brief(d, back, target), this.copy())
+            let params = stand_hit_context(back.list.stand(target), self.listed_brief(d, back, target), this.copy(), self.damage_types(), source.kind)
             return self.stand_worn_against(back, d, target, some(id), some(id), params)
         }
         return back
@@ -38076,7 +38082,7 @@ impl Network {
         let saved = self.armor_pending.take()
         if let weapon = held {
             if let attacker = them {
-                self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), attacker)))
+                self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), attacker, some(lf.damage.copy()), source.kind)))
             }
         }
         _ = self.hurt_player_by(mut con, lf, source, amount, Blame())
@@ -41906,7 +41912,7 @@ impl Network {
                     var es3 = self.take_entities(d)
                     if let lent = es3.list.lend_mob(o.id) {
                         self.put_entities(d, es3)
-                        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
+                        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con), self.damage_types(), source.kind)
                         let touched = self.victim_post_attack_by(mut con, d, lent, context, some(b.id))
                         es3 = self.take_entities(d)
                         es3.list.give_back_mob(touched)
@@ -43727,7 +43733,11 @@ impl Network {
         }
         // `dropFromLootTable(level, source, false, CHARGED_CREEPER, ...)`: no player's luck, each
         // where it died, `spawnAtLocation`, and the creeper's skull dropped once one is.
-        let params = LootParams { origin: some((death.x, death.y, death.z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct }
+        let damage_tags: u32? = match self.damage_types() {
+            some(types) => some(types.tags_of(death.damage)),
+            none => none,
+        }
+        let params = LootParams { origin: some((death.x, death.y, death.z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct, damage_tags: damage_tags, damage_kind: death.damage }
         var dropped = false
         for s in self.roll_entity_loot(d, String("minecraft:charged_creeper/root"), params, 0) {
             if let stack = s {
@@ -46082,6 +46092,7 @@ impl Network {
             // world's packs (CAL-1328, CAL-1505).
             lf.freeze_immune_types = entity_tag_kinds(r.value, "immune_to_freezing") ?? List<u32>()
             lf.freeze_hurts_extra = entity_tag_kinds(r.value, "freeze_hurts_extra_types") ?? List<u32>()
+            lf.cannot_dismount_by_item = entity_tag_kinds(r.value, "cannot_be_dismounted_by_item_usage") ?? List<u32>()
             var immune_effects = List<(u32, i32)>()
             let effect_tags: List<(str, i32)> = [
                 ("immune_to_infested", INFESTED),
@@ -48198,7 +48209,6 @@ impl Network {
                 let (e, under) = group[k].copy()
                 if k == 0 {
                     if read_id(e) == none {
-                        self.levels[d].unimplemented(String("A passenger Calcite doesn't run riding one it does"))
                         out.push((e, none))
                     } else {
                         out.push((e, some(0usize)))
@@ -48350,6 +48360,19 @@ impl Network {
         // On peaceful one of a type not allowed there isn't made, nor its passengers, and takes
         // no ID, as `EntityType.create` asks `canSpawn` (CAL-548).
         if not made_on_named(self.world.settings.difficulty, type_id.copy()) {
+            lines.push(Entry.warn("Skipping Entity with id {saved_id}"))
+            return none
+        }
+        // Unknown types and `minecraft:player` (`createNothing`) are skipped by `EntityType.create`
+        // without allocating an ID or loading passengers (CAL-1434).
+        if type_id == "minecraft:player" or not self.entity_type_known(type_id.copy()) {
+            if type_id != "minecraft:player" {
+                let wrong = match Identifier.read_codec(saved_id.copy()) {
+                    ok(id) => "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {id.to_string()}",
+                    err(e) => e,
+                }
+                self.reading_problem("Failed to decode value '{given["id"].to_snbt()}' from field 'id': {wrong}", mut lines)
+            }
             lines.push(Entry.warn("Skipping Entity with id {saved_id}"))
             return none
         }
@@ -49902,7 +49925,7 @@ impl Network {
                 name = s.copy()
             }
         }
-        if not self.entity_type_known(name) {
+        if name == "minecraft:player" or not self.entity_type_known(name) {
             return 0
         }
         // Nor one of a type peaceful doesn't allow, on peaceful (CAL-548).
@@ -53526,7 +53549,6 @@ impl Network {
         return self.blast_hurt(all, d, source, id, kinds.kind, 5.0f32)
     }
 
-
     // `addFreshEntity` of the evoker fangs `p` in the level `d` (CAL-200), as `add_knot` adds a
     // leash knot, their tracker a fangs', `of_fangs`.
     fn add_fangs(mut self, d: usize, p: own EvokerFangs) {
@@ -54186,7 +54208,6 @@ impl Network {
         }
         return ids
     }
-
 
     // `updateNeighbourForOutputSignal` of a frame's block `at` in the level `d` as its item or
     // turn changes (CAL-354), from air.
@@ -56223,7 +56244,7 @@ impl Network {
         var again = self.take_entities(d)
         if let lent_again = again.list.lend_mob(id) {
             self.put_entities(d, again)
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent_again, con))
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent_again, con), self.damage_types(), self.damage_id("mob_attack"))
             let touched = self.victim_post_attack(mut con, d, lent_again, context)
             again = self.take_entities(d)
             again.list.give_back_mob(touched)
@@ -56240,7 +56261,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else return amount
         let env = self.levels[d].shared_env() else return amount
         let Env { facts: f, .. } = env.value
-        let params = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+        let params = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), self.damage_types(), self.mob_attack_kind(mob, some(held.copy())))
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
@@ -56273,7 +56294,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        let params = dealt_through(mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con)), through.copy())
+        let params = dealt_through(mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), self.damage_types(), self.mob_attack_kind(mob, some(held.copy()))), through.copy())
         var missing = List<String>()
         var cursor = EffectCursor {}
         var here = true
@@ -60615,8 +60636,11 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
             let (kind, duration) = self.interact_animation(con, hand)
+            let pre_held = held_in(con, hand)
             self.server_swing = false
             self.quiet_use = false
+            self.use_on_replaced = false
+            self.use_on_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
@@ -60624,11 +60648,16 @@ impl Network {
             // follows (CAL-142).
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
+            let replaced = self.use_on_replaced
+            let replaced_stack = self.use_on_stack.take()
+            self.use_on_replaced = false
             if consumed {
-                // `ANY_BLOCK_USE` of the block clicked, the tool what the hand holds now, a stack
-                // the use replaced as its replacement (CAL-164).
-                let now = held_in(con, hand)
-                self.location_trigger(mut con, "minecraft:any_block_use", x, y, z, true, now)
+                // `ANY_BLOCK_USE` passes the pre-call `ItemStack` reference
+                // (`ServerGamePacketListenerImpl.handleUseItemOn`, CAL-164, CAL-1434): `none` if
+                // the hand started empty, the mutated pre-call stack if the slot was replaced, else
+                // what the hand holds now.
+                let used_stack: Tag? = if pre_held == none { none } else if replaced { replaced_stack } else { held_in(con, hand) }
+                self.location_trigger(mut con, "minecraft:any_block_use", x, y, z, true, used_stack)
             }
             let swing = self.server_swing
             self.server_swing = false
@@ -60942,7 +60971,12 @@ impl Network {
             // `applyAfterUseComponentSideEffects` of what it was (CAL-495).
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
+            let before_after = held_in(con, hand)
             self.after_use(mut con, hand, used.copy())
+            if not self.use_on_replaced and held_in(con, hand) != before_after {
+                self.use_on_replaced = true
+                self.use_on_stack = before_after
+            }
             self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(used))
             return true
         }
@@ -61098,6 +61132,10 @@ impl Network {
                     } else if let s = held {
                         let left = if who.infinite { some(s.copy()) } else { shrunk(s, 1) }
                         if left == none {
+                            if not self.use_on_replaced {
+                                self.use_on_replaced = true
+                                self.use_on_stack = none
+                            }
                             set_held(mut con, hand, some(result.copy()))
                         } else {
                             set_held(mut con, hand, left)
@@ -61111,6 +61149,10 @@ impl Network {
                     if let s = held {
                         let left = shrunk(s, 1)
                         if left == none {
+                            if not self.use_on_replaced {
+                                self.use_on_replaced = true
+                                self.use_on_stack = none
+                            }
                             set_held(mut con, hand, some(result.copy()))
                         } else {
                             set_held(mut con, hand, left)
@@ -61162,10 +61204,20 @@ impl Network {
                     // `swapSingleItem`: a player with infinite materials given nothing keeps
                     // what they held (CAL-143).
                     if taken != none or not who.infinite {
+                        if not self.use_on_replaced {
+                            self.use_on_replaced = true
+                            self.use_on_stack = held.copy()
+                        }
                         set_held(mut con, hand, taken.copy())
                     }
                 },
-                Handed.Slot(slot, stack) => set_slot_keeping_pick(mut con, usize.wrap(36 + slot), stack.copy()),
+                Handed.Slot(slot, stack) => {
+                    if hand == 0 and slot == con.player.selected and not self.use_on_replaced {
+                        self.use_on_replaced = true
+                        self.use_on_stack = held.copy()
+                    }
+                    set_slot_keeping_pick(mut con, usize.wrap(36 + slot), stack.copy())
+                },
                 Handed.Swing => self.server_swing = true,
                 Handed.Quiet => self.quiet_use = true,
                 Handed.Open(o) => {
@@ -63592,7 +63644,7 @@ impl Network {
             wet = wet or self.water_would_flow(d, f, x + dx, y, z + dz)
         }
         if let above = self.block_at(d, f, x, y + 1, z) {
-            wet = wet or f.is_water(above)
+            wet = wet or f.fluid_in(above, "minecraft:water")
         }
         let calculator = if wet { Calculator.Anchor(BlockPos { x: x, y: y, z: z }) } else { Calculator.Plain }
         self.bad_respawn_point(mut con, d, f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, calculator)
@@ -63602,7 +63654,7 @@ impl Network {
     // or of 2 or more with no water under it.
     fn water_would_flow(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32) -> bool {
         let state = self.block_at(d, f, x, y, z) else return false
-        if not f.is_water(state) {
+        if not f.fluid_in(state, "minecraft:water") {
             return false
         }
         if f.is_source(state) {
@@ -63612,7 +63664,7 @@ impl Network {
             return false
         }
         let below = self.block_at(d, f, x, y - 1, z) else return true
-        return not f.is_water(below)
+        return not f.fluid_in(below, "minecraft:water")
     }
 
     // The explosion a bed or a respawn anchor makes where it doesn't work (CAL-182),
@@ -65422,6 +65474,10 @@ impl Network {
         }
         if not con.player.abilities.instabuild {
             if kind == "SolidBucketItem" {
+                if not self.use_on_replaced {
+                    self.use_on_replaced = true
+                    self.use_on_stack = shrunk(held.copy(), 1)
+                }
                 set_held(mut con, hand, some(bucket_stack()))
             } else {
                 set_held(mut con, hand, shrunk(held, 1))
@@ -66292,7 +66348,7 @@ impl Network {
             }
             if f.has(upper, "waterlogged") {
                 let above = try self.levels[d].state(f, x, y + 1, z)
-                upper = try f.with_bool(upper, "waterlogged", f.is_water(above))
+                upper = try f.with_bool(upper, "waterlogged", f.fluid_in(above, "minecraft:water"))
             }
             _ = self.levels[d].set_block_limited(x, y + 1, z, upper, 3, UPDATE_LIMIT)
             return
@@ -67248,10 +67304,15 @@ impl Network {
                 con.player.status.exhaust(0.005f32)
             }
             if not f.is_a(f.block(adjusted), "DoublePlantBlock") {
-                // The player its `THIS_ENTITY`, as loot reads them (CAL-678).
+                // The player its `THIS_ENTITY`, as loot reads them (CAL-678), with the block entity
+                // as `preRemoveSideEffects` left it (emptied slots on spilling containers, CAL-1434).
+                let drop_be: Tag? = match be.copy() {
+                    some(t) => some(be_after_pre_remove(t)),
+                    none => none,
+                }
                 let dropping = self.drop_tables(d, adjusted, x, y, z)
                 self.lend_breaking_player(con, d, dropping)
-                self.levels[d].drop_resources(f, adjusted, x, y, z, be.copy(), some(con.player.entity_id), held.copy())
+                self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.take_back_entity(d)
             }
             // Then the block's own: a turtle egg's one fewer, ice melting and a beehive's bees,
@@ -68697,7 +68758,7 @@ impl Network {
         var armor: (Tag, LootParams)? = none
         if s.enchanted {
             if let held = weapon_item(con) {
-                armor = some((held, damage_context(self.brief_of(con), view, this)))
+                armor = some((held, damage_context(self.brief_of(con), view, this, self.damage_types(), s.source.kind)))
             }
         }
         self.view_back(t, view, enchanted)
@@ -68836,7 +68897,7 @@ impl Network {
         }
         let looted = self.looted_at(t) ?? player_loot(view, self.profile_at(t))
         let this = self.enchant_asked_at(d, t, looted)
-        let params = damage_context(self.brief_of(con), view, this)
+        let params = damage_context(self.brief_of(con), view, this, self.damage_types(), self.player_attack_kind(con, held.copy()))
         var missing = List<String>()
         for slot in 0..worn.len() {
             let each = worn[slot].copy() else continue
@@ -69095,7 +69156,7 @@ impl Network {
         let saved = self.armor_pending.take()
         if let weapon = held {
             if let attacker = them {
-                self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), attacker)))
+                self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), attacker, some(lf.damage.copy()), source.kind)))
             }
         }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
@@ -69117,7 +69178,7 @@ impl Network {
         let blame = self.blame_of(owner)
         let saved = self.armor_pending.take()
         if let weapon = weapon_item(owner) {
-            self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), self.brief_of(owner))))
+            self.armor_pending = some((weapon, mob_damage_context(con, self.brief_of(con), self.brief_of(owner), some(lf.damage.copy()), source.kind)))
         }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
         self.armor_pending = saved
@@ -69364,7 +69425,7 @@ impl Network {
                         let looted = self.looted_at(p) ?? player_loot(view, self.profile_at(p))
                         let this = self.enchant_asked_at(d, p, looted)
                         amount = self.enchanted(d, con, w.copy(), "minecraft:damage", mut view, this, raw)
-                        armor = some((w, damage_context(self.brief_of(con), view, this)))
+                        armor = some((w, damage_context(self.brief_of(con), view, this, self.damage_types(), s.source.kind)))
                         self.view_back(p, view, true)
                     }
                 }
@@ -69612,7 +69673,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else return amount
         let env = self.levels[d].shared_env() else return amount
         let Env { facts: f, .. } = env.value
-        let params = body_damage_context(self.brief_of(con), body, this)
+        let params = body_damage_context(self.brief_of(con), body, this, self.damage_types(), self.player_attack_kind(con, some(held.copy())))
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let out = enchanted_amount(shared.value, f, self.levels[d], mut random, mut body.random, held, name, params, amount, mut missing)
@@ -69650,7 +69711,7 @@ impl Network {
             return
         }
         let Env { facts: f, .. } = env.value
-        let params = damage_context(self.brief_of(con), living, this)
+        let params = damage_context(self.brief_of(con), living, this, self.damage_types(), self.player_attack_kind(con, attack_weapon(con)))
         var missing = List<String>()
         // The sounds and particles its effects make held back, as the player's connection is out
         // of its slot, then sent them with the others, `send_level_events_with` (CAL-584).
@@ -70039,7 +70100,7 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
         let saved = self.armor_pending.take()
         if let held = living.equipment[0].copy() {
-            self.armor_pending = some((held, mob_damage_context(con, self.brief_of(con), this.copy())))
+            self.armor_pending = some((held, mob_damage_context(con, self.brief_of(con), this.copy(), some(lf.damage.copy()), source.kind)))
         }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
         self.armor_pending = saved
@@ -70807,7 +70868,8 @@ impl Network {
         if result == INTERACT_PASS {
             return false
         }
-        if used and not con.player.abilities.instabuild {
+        // `Entity.interact`: lead tying calls `itemStack.shrink(1)` unconditionally, even in Creative (CAL-1434).
+        if used {
             if let s = held.copy() {
                 set_held(mut con, hand, shrunk(s, 1))
             }
@@ -71866,7 +71928,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        let params = body_damage_context(self.brief_of(con), body, this)
+        let params = body_damage_context(self.brief_of(con), body, this, self.damage_types(), self.player_attack_kind(con, some(held.copy())))
         var missing = List<String>()
         // What the effects play and show is held back, then sent with the player among the others,
         // who'd miss it while they're out of their slot, as `post_attack` holds it (CAL-702).
@@ -72167,6 +72229,7 @@ impl Network {
                 if let hit = b.damage {
                     if let lf = self.living_facts.take() {
                         params.damage_tags = some(lf.damage.tags_of(hit.kind))
+                        params.damage_kind = hit.kind
                         self.living_facts = some(lf)
                     }
                     let (cause, dealt) = blame
@@ -72260,7 +72323,7 @@ impl Network {
         if let held = weapon_item(con) {
             if not items.enchantments(held.copy()).is_empty() {
                 let it = self.mob_brief_in_by(d, es.list, mob, con)
-                ward.weapon = some((held, damage_context(self.brief_of(con), mob.living, it)))
+                ward.weapon = some((held, damage_context(self.brief_of(con), mob.living, it, some(lf.damage.copy()), source.kind)))
             }
         }
         // Whether the player has a payment in the menu of the merchant they hurt, which is told
@@ -74190,7 +74253,8 @@ impl Network {
                         rides_tied.push(mob.living.body.id)
                     }
                     leash_steps.push(LeashStep { source: mob.living.body.id, dest: lead_holder.id, off: off })
-                    var out = Interaction { result: INTERACT_SERVER, used: true }
+                    // `Entity.interact`: calls `itemStack.shrink(1)` unconditionally, even in Creative (CAL-1434).
+                    var out = Interaction { result: INTERACT_SERVER, used: false, shrinks: true }
                     mob.living.play(mut out.sounds, String("item.lead.tied"), 1.0f32, 1.0f32)
                     leash_done = some(out)
                 }
@@ -90623,7 +90687,7 @@ impl Network {
         // One a structure block saved first, as the server holds it (CAL-415), or else one in the
         // world's `generated` folder, which `get` tries before the packs (CAL-965).
         let made = self.saved_template(d, id.to_string())
-        let tp =TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
+        let tp = TemplatePlacement { id: id.to_string(), mirror: flip, rotation: turn, integrity: integrity, seed: i64(seed), millis: millis(self.now), strict: strict, made: made }
         var lines = List<Entry>()
         let found = self.levels[d].template_bounds_kept(tp.copy(), x, y, z, mut lines, true)
         for e in lines {
@@ -92514,7 +92578,6 @@ impl Network {
         return self.world.dims[d].id.to_string()
     }
 
-
     // `tellraw`, `TellRawCommand`: the message, resolved for each player named in turn, sent
     // them as a system message, giving how many (CAL-165).
     fn tellraw(mut self, source: Source, targets: own Selector, message: own Component) -> i32 ! Failure {
@@ -92877,7 +92940,6 @@ impl Network {
         return none
     }
 
-
     // The players in the level `d`, in the order they came into it, as `ServerLevel.players()`
     // has them.
     fn level_order(self, d: usize) -> List<usize> {
@@ -93162,7 +93224,6 @@ impl Network {
             },
         }
     }
-
 
     // `pregen`, as Chunky's commands: starting, pausing, carrying on with and cancelling the
     // tasks, a dimension's each, saying how they go, and choosing what the source's next one
@@ -96998,7 +97059,7 @@ impl Network {
         let saved = self.armor_pending.take()
         if let weapon = weapon_item(con) {
             let me_brief = self.brief_of(con)
-            self.armor_pending = some((weapon, mob_damage_context(con, me_brief.copy(), me_brief)))
+            self.armor_pending = some((weapon, mob_damage_context(con, me_brief.copy(), me_brief, some(lf.damage.copy()), source.kind)))
         }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
         self.armor_pending = saved
@@ -97031,7 +97092,7 @@ impl Network {
         let shown = self.mob_shown(con.player.dim, living_display_name(mob.living, mob.loot_entity().kind), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: self.weapon_name(mob.living.equipment[0].copy()) }
         let saved = self.armor_pending.take()
-        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), mob)
+        self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), mob, some(lf.damage.copy()), source.kind)
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
         self.armor_pending = saved
         self.living_facts = some(lf)
@@ -97933,6 +97994,109 @@ impl Network {
         return not client_loaded(con)
     }
 
+    // The `LootEntity` of the entity `id` in the level `d` for `player_ward_context`, checking
+    // players, lent mobs, and loaded entities (CAL-1434).
+    fn damage_entity_brief(mut self, d: usize, id: i32) -> LootEntity? {
+        if id <= 0 {
+            return none
+        }
+        if let slot = self.slot_of_entity(id) {
+            if let c = self.connections[slot].take() {
+                let brief = self.brief_of(c)
+                self.connections[slot] = some(c)
+                return some(brief)
+            }
+        }
+        if self.lent_direct(id) {
+            if let (_, seen) = self.lent_mob {
+                return some(seen.copy())
+            }
+        }
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return level_looted(es.list, id)
+            }
+        }
+        return none
+    }
+
+    // `player_ward_context` with `attacker` and `direct_attacker` resolved from `source` (CAL-1434).
+    fn ward_context_of(mut self, con: Connection, types: DamageTypes, source: Damage) -> LootParams {
+        let d = con.player.dim
+        let me = self.brief_of(con)
+        let cause = if source.cause == con.player.entity_id {
+            some(me.copy())
+        } else {
+            self.damage_entity_brief(d, source.cause)
+        }
+        let direct = if source.direct == source.cause {
+            cause.copy()
+        } else if source.direct == con.player.entity_id {
+            some(me.copy())
+        } else {
+            self.damage_entity_brief(d, source.direct)
+        }
+        return player_ward_context(con, me, types, source, cause, direct)
+    }
+
+    // The loaded damage type registry, where living facts are present (falling back to
+    // `kept_living_facts` while `living_facts` is lent out, CAL-1434).
+    fn damage_types(self) -> DamageTypes? {
+        if let lf = self.living_facts {
+            return some(lf.damage.copy())
+        }
+        if let kept = self.kept_living_facts {
+            return some(kept.value.damage.copy())
+        }
+        return none
+    }
+
+    // The damage type ID named `name` in the loaded damage types, or -1.
+    fn damage_id(self, name: str) -> i32 {
+        let types = self.damage_types() else return -1
+        return types.id(name)
+    }
+
+    // The damage type ID of a player melee attack with `held`: custom `minecraft:damage_type`,
+    // `mace_smash` when smashing with a mace, or `player_attack` (CAL-1434).
+    fn player_attack_kind(self, con: Connection, held: Tag?) -> i32 {
+        let types = self.damage_types() else return -1
+        if let items = self.items {
+            if let s = held.copy() {
+                if let Tag.Str(typed) = items.component(s, String("minecraft:damage_type")) ?? Tag.End {
+                    let item_kind = types.id_named(typed.copy())
+                    if item_kind >= 0 {
+                        return item_kind
+                    }
+                }
+            }
+        }
+        if stack_item(held) == "minecraft:mace" and can_smash(con) {
+            return types.id("mace_smash")
+        }
+        return types.id("player_attack")
+    }
+
+    // The damage type ID of a mob melee attack with `held`: custom `minecraft:damage_type`,
+    // `mace_smash` when smashing with a mace, or `mob_attack` (CAL-1434).
+    fn mob_attack_kind(self, mob: Mob, held: Tag?) -> i32 {
+        let types = self.damage_types() else return -1
+        if let items = self.items {
+            if let s = held.copy() {
+                if let Tag.Str(typed) = items.component(s, String("minecraft:damage_type")) ?? Tag.End {
+                    let item_kind = types.id_named(typed.copy())
+                    if item_kind >= 0 {
+                        return item_kind
+                    }
+                }
+            }
+        }
+        if stack_item(held) == "minecraft:mace" and mob.living.body.fall > 1.5 and not mob.living.gliding {
+            return types.id("mace_smash")
+        }
+        return types.id("mob_attack")
+    }
+
     // Whether what the player wears and holds, enchanted, makes them immune to the damage `source`
     // of `types`, as their level works it out, `Warding` (D439), its requirements drawing from the
     // level's random (CAL-681); not where nothing they have is enchanted.
@@ -97942,7 +98106,7 @@ impl Network {
             return false
         }
         let d = con.player.dim
-        let params = player_ward_context(con, self.brief_of(con), types, source)
+        let params = self.ward_context_of(con, types, source)
         if not self.levels[d].has_random() {
             var none_drawn = Drawless()
             let (immune, why) = self.levels[d].immune(worn, params, mut none_drawn)
@@ -97977,7 +98141,7 @@ impl Network {
             return 0.0f32
         }
         let d = con.player.dim
-        let params = player_ward_context(con, self.brief_of(con), types, source)
+        let params = self.ward_context_of(con, types, source)
         var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         if not self.levels[d].has_random() {
             var none_drawn = Drawless()
@@ -98152,6 +98316,14 @@ impl Network {
         let (blocked, warded, used_up) = self.shield_block(mut con, lf, source, damage)
         let in_use: Tag? = if used_up { none } else { used }
         damage = damage - warded
+        // `LivingEntity.hurtServer`: five times freezing damage for `#freeze_hurts_extra_types` (CAL-1434).
+        if lf.damage.is(kind, IS_FREEZING) {
+            if let pk = self.entity_type_id(String("minecraft:player")) {
+                if lf.freeze_hurts_extra.contains(pk) {
+                    damage = damage * 5.0f32
+                }
+            }
+        }
         if lf.damage.is(kind, DAMAGES_HELMET) and worn_in(con, 5) != none {
             self.hurt_equipment(mut con, lf.damage, source, damage, [5usize])
             damage = damage * 0.75f32
@@ -99049,7 +99221,7 @@ impl Network {
             return
         }
         let state = self.block_at(d, f, hit.bx, hit.by, hit.bz) ?? f.ids.air_state
-        if not f.is_water(state) {
+        if not f.fluid_in(state, "minecraft:water") {
             return
         }
         self.levels[d].play_sound_except(String("item.bottle.fill"), con.player.x, con.player.y, con.player.z, NEUTRAL_SOURCE, 1.0f32, 1.0f32, con.player.entity_id)
@@ -100454,17 +100626,29 @@ impl Network {
         }
         // `INSTRUMENT_PLAY` where they are, by them, `play` (CAL-635).
         self.post_by_player(mut con, "minecraft:instrument_play")
+        // Flush the instrument sound before `wear_worn` sends any break entity event (CAL-1434).
+        self.send_level_events_with(d, mut con)
+        var worn_changed = false
         if found.durability_damage > 0 {
+            let before = held_in(con, hand)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, found.durability_damage)
+            worn_changed = held_in(con, hand) != before
         }
         if found.use_duration > 0.0f32 {
-            let group = self.cooldown_group(held.copy())
+            let group = match held_in(con, hand) {
+                some(after) => self.cooldown_group(after),
+                none => String("minecraft:air"),
+            }
             self.add_cooldown(mut con, group, ticks)
         }
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
-        // One used in no ticks, `getUseDuration`, is used at once, so `ItemStack.use`'s (CAL-495).
+        // One used in no ticks, `getUseDuration`, is used at once, so `ItemStack.use`'s (CAL-495);
+        // send inventory when `ticks <= 0` and durability changed (`ServerPlayerGameMode.useItem`, CAL-1434).
         if ticks <= 0 {
             self.after_use(mut con, hand, held.copy())
+            if worn_changed {
+                self.send_inventory(mut con)
+            }
         }
     }
 
@@ -100546,7 +100730,8 @@ impl Network {
                     // `playEmptySound`, by all but them from the block's middle: a fish bucket's
                     // its own among the neutral sounds, `MobBucketItem.playEmptySound`, a tadpole's its
                     // own (CAL-207).
-                    let (sound, source) = if fish == some("minecraft:tadpole") { ("item.bucket.empty_tadpole", NEUTRAL_SOURCE) } else if fish == some("minecraft:axolotl") { ("item.bucket.empty_axolotl", NEUTRAL_SOURCE) } else if fish != none { ("item.bucket.empty_fish", NEUTRAL_SOURCE) } else if lava { ("item.bucket.empty_lava", BLOCKS_SOURCE) } else { ("item.bucket.empty", BLOCKS_SOURCE) }
+                    let content_state = if lava { f.ids.lava_state } else { f.ids.water_state }
+                    let (sound, source) = if fish == some("minecraft:tadpole") { ("item.bucket.empty_tadpole", NEUTRAL_SOURCE) } else if fish == some("minecraft:axolotl") { ("item.bucket.empty_axolotl", NEUTRAL_SOURCE) } else if fish != none { ("item.bucket.empty_fish", NEUTRAL_SOURCE) } else if f.fluid_in(content_state, "minecraft:lava") { ("item.bucket.empty_lava", BLOCKS_SOURCE) } else { ("item.bucket.empty", BLOCKS_SOURCE) }
                     self.levels[d].play_sound_except(String(sound), f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, source, 1.0f32, 1.0f32, con.player.entity_id)
                     // Then `FLUID_PLACE` there, made by them, but for a fish bucket's own sound,
                     // which makes none (CAL-275).
@@ -103173,7 +103358,7 @@ impl Network {
                     let them = self.listed_brief(d, all, llama)
                     let this = self.listed_brief(d, all, target)
                     let bullet = if all.list.is_fireball(target) and all.list.fireball_kind(target) == SHULKER_BULLET { some(all.list.event_source(target)) } else { none }
-                    let params = dealt_through(unliving_hit_context(body.copy(), this, them), some(spit.copy()))
+                    let params = dealt_through(unliving_hit_context(body.copy(), this, them, self.damage_types(), source.kind), some(spit.copy()))
                     unliving_post = some((body, silent, params, bullet))
                 }
             }
@@ -103298,7 +103483,7 @@ impl Network {
                         var spat = self.take_entities(d)
                         if let lent = spat.list.lend_mob(llama) {
                             self.put_entities(d, spat)
-                            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
+                            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con), self.damage_types(), source.kind)
                             var touched = self.victim_post_attack_by(mut con, d, lent, context, some(h.id))
                             // Then what its weapon's enchantments do to them (CAL-1306).
                             if let stack = weapon.copy() {
@@ -103314,7 +103499,7 @@ impl Network {
                                 var spat = self.take_entities(d)
                                 if let lent = spat.list.lend_mob(o.id) {
                                     self.put_entities(d, spat)
-                                    let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
+                                    let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con), self.damage_types(), source.kind)
                                     var touched = self.victim_post_attack_by(mut con, d, lent, context, some(h.id))
                                     if let stack = h.item.copy() {
                                         var has_enchants = false
@@ -103572,7 +103757,7 @@ impl Network {
     // those who see them, and their `spear_mobs` of all their use has met, `trigger_spear`.
     // Riding something they don't steer, their speed's its, or its steering player's, `player_known_speed`.
     fn player_kinetic(mut self, con: mut Connection, held: Tag, k: Kinetic, left: i32) {
-        let used = 72000 - left
+        let used = con.player.use_duration - left
         if used < k.delay {
             return
         }
@@ -104245,15 +104430,52 @@ impl Network {
         return true
     }
 
-    // A spear's dismounting of `id` in the level `d` where it rides anything (CAL-214),
-    // `stopRiding`, as `stabAttack` has it once it's knocked back, but for what's in
-    // `#cannot_be_dismounted_by_item_usage`, only interactions, which no spear meets here, put
-    // where it gets off then and there, `dismountVehicle`, `seat_off`, not as the next entity's
-    // tick begins, `dismounted_in`. Whether it got off.
+    // The entity type registry ID of `name`, or none where codecs aren't ready or it isn't registered.
+    fn entity_type_id(self, name: String) -> u32? {
+        let codecs = self.items else return none
+        let id = codecs.builtin_id("entity_type", name) else return none
+        return some(u32.wrap(id))
+    }
+
+    // Whether a spear dismount may dismount an entity of registry type ID `kind`, checking
+    // `#cannot_be_dismounted_by_item_usage` dynamically (CAL-1434).
+    fn can_stab_dismount_kind(self, kind: u32) -> bool {
+        if let lf = self.living_facts {
+            return not lf.cannot_dismount_by_item.contains(kind)
+        }
+        if let kept = self.kept_living_facts {
+            return not kept.value.cannot_dismount_by_item.contains(kind)
+        }
+        return true
+    }
+
+    // Whether a spear dismount may dismount a player (`#cannot_be_dismounted_by_item_usage`, CAL-1434).
+    fn can_stab_dismount_player(self) -> bool {
+        let pk = self.entity_type_id(String("minecraft:player")) else return true
+        return self.can_stab_dismount_kind(pk)
+    }
+
+    // A spear's dismounting of `id` in the level `d` where it rides anything (CAL-214, CAL-1434),
+    // `stopRiding`, as `stabAttack` has it once it's knocked back, skipping entities in
+    // `#cannot_be_dismounted_by_item_usage`, put where it gets off then and there,
+    // `dismountVehicle`, `seat_off`, not as the next entity's tick begins, `dismounted_in`.
+    // Whether it got off.
     fn stab_dismount(mut self, d: usize, id: i32) -> bool {
         let es = self.take_entities(d)
         let riding = es.list.vehicle_of(id) != none
         if not riding {
+            self.put_entities(d, es)
+            return false
+        }
+        var blocked = false
+        if let picked = es.list.picking(id) {
+            if let k = self.entity_type_id(picked.kind.copy()) {
+                if not self.can_stab_dismount_kind(k) {
+                    blocked = true
+                }
+            }
+        }
+        if blocked {
             self.put_entities(d, es)
             return false
         }
@@ -104405,7 +104627,7 @@ impl Network {
                 brief
             }
             let wearer = all.list.lend_mob(target) else break
-            var params = mob_on_mob_context(wearer.copy(), self.mob_brief(d, wearer), them)
+            var params = mob_on_mob_context(wearer.copy(), self.mob_brief(d, wearer), them, self.damage_types(), self.damage_id("mob_attack"))
             if let c = shot {
                 params = c.copy()
                 params.this_entity = true
@@ -104533,9 +104755,10 @@ impl Network {
             return (all, amount)
         }
         let them = self.listed_brief(d, all, id)
+        let attack_kind = self.mob_attack_kind(all.list.mob(id), some(held.copy()))
         let lent = all.list.lend_mob(target) else return (all, amount)
         var victim = lent
-        let params = mob_on_mob_context(victim, self.mob_brief(d, victim), them)
+        let params = mob_on_mob_context(victim, self.mob_brief(d, victim), them, self.damage_types(), attack_kind)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let out = enchanted_amount(shared.value, f, self.levels[d], mut random, mut victim.living.body.random, held, name, params, amount, mut missing)
@@ -104570,9 +104793,10 @@ impl Network {
             return all
         }
         let them = self.listed_brief(d, all, id)
+        let attack_kind = self.mob_attack_kind(all.list.mob(id), some(held.copy()))
         let lent = all.list.lend_mob(target) else return all
         let victim = lent
-        let params = dealt_through(mob_on_mob_context(victim, self.mob_brief(d, victim), them), through.copy())
+        let params = dealt_through(mob_on_mob_context(victim, self.mob_brief(d, victim), them, self.damage_types(), attack_kind), through.copy())
         all.list.give_back_mob(victim)
         var missing = List<String>()
         var cursor = EffectCursor {}
@@ -104753,13 +104977,13 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and all.list.is_stand(s.target) and all.list.vehicle_of(s.target) != none {
+        if s.dismounts and all.list.is_stand(s.target) and all.list.vehicle_of(s.target) != none and self.can_stab_dismount_kind(all.list.stand(s.target).living.kind) {
             all = self.dismounted_in(all, d, s.target)
             dismounted = true
         }
         // `doPostAttackEffects` where it hurt the stand (CAL-675).
         if hurt and all.list.is_stand(s.target) {
-            let params = stand_hit_context(all.list.stand(s.target), self.listed_brief(d, all, s.target), them.copy())
+            let params = stand_hit_context(all.list.stand(s.target), self.listed_brief(d, all, s.target), them.copy(), self.damage_types(), source.kind)
             all = self.stand_worn_against(all, d, s.target, some(id), some(id), params)
             if enchanted {
                 if let stack = held.copy() {
@@ -104865,9 +105089,10 @@ impl Network {
         }
         let them = self.listed_brief(d, all, id)
         let me = self.listed_brief(d, all, stand)
+        let attack_kind = self.mob_attack_kind(all.list.mob(id), some(held.copy()))
         let lent = all.list.lend_stand(stand) else return (all, amount)
         var victim = lent
-        let params = stand_hit_context(victim, me, them)
+        let params = stand_hit_context(victim, me, them, self.damage_types(), attack_kind)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let out = enchanted_amount(shared.value, f, self.levels[d], mut random, mut victim.living.body.random, held, name, params, amount, mut missing)
@@ -104892,7 +105117,8 @@ impl Network {
             return all
         }
         let them = self.listed_brief(d, all, id)
-        let params = stand_hit_context(all.list.stand(stand), self.listed_brief(d, all, stand), them)
+        let attack_kind = self.mob_attack_kind(all.list.mob(id), some(held.copy()))
+        let params = stand_hit_context(all.list.stand(stand), self.listed_brief(d, all, stand), them, self.damage_types(), attack_kind)
         let owner = self.shooter_of(d, all.list, some(all.list.mob(id).living.body.uuid))
         var missing = List<String>()
         var cursor = EffectCursor {}
@@ -105200,7 +105426,7 @@ impl Network {
             if let view = self.player_view(t, true) {
                 let looted = self.looted_at(t) ?? player_loot(view, self.profile_at(t))
                 let this = self.enchant_asked_at(d, t, looted)
-                armor = some((w, damage_context(self.brief_of(con), view, this)))
+                armor = some((w, damage_context(self.brief_of(con), view, this, self.damage_types(), source.kind)))
                 self.view_back(t, view, true)
             }
         }
@@ -105277,11 +105503,11 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and target.player.vehicle != none {
+        if s.dismounts and target.player.vehicle != none and self.can_stab_dismount_player() {
             self.stop_riding_now(d, mut target)
             dismounted = true
         }
-        let dealt = old_health - target.player.entity_data.float(HEALTH)
+        let initial_dealt = old_health - target.player.entity_data.float(HEALTH)
         let height = f64(scaled_pose_size(target.player.entity_data.number(POSE_ID), target.player.scale).1)
         let at = (target.player.x, target.player.y + height * 0.5, target.player.z)
         self.connections[t] = some(target)
@@ -105297,6 +105523,9 @@ impl Network {
         self.attack_looks(mut con, d, st)
         con.player.hurt_mob = some(s.target)
         con.player.hurt_mob_stamp = con.player.own_ticks
+        if let body = self.struck_body(t) {
+            self.hurt_enemy(mut con, d, body)
+        }
         // What the spear's enchantments and what they wear do after a hurt,
         // `doPostAttackEffectsWithItemSource`, and their explosions.
         if hurt {
@@ -105304,6 +105533,7 @@ impl Network {
             self.player_post_attack(mut con, t, d, w)
             self.stab_bursts(mut con, d)
         }
+        let dealt = if let tc = self.connections[t] { old_health - tc.player.entity_data.float(HEALTH) } else { initial_dealt }
         self.attack_after(mut con, d, st, dealt, at)
         return true
     }
@@ -105466,10 +105696,14 @@ impl Network {
             return
         }
         let tag = self.stack_component(used.copy(), String("minecraft:consumable")) else {
+            // `ItemStack.finishUsingItem` runs `applyAfterUseComponentSideEffects` on every item
+            // whose use finishes, not only spyglass and consumables (CAL-1434).
+            self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
         }
         let c = read_consumable(tag) else {
+            self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
         }
@@ -106188,6 +106422,10 @@ impl Network {
             }
         } else if d < self.entities.len() and self.entities[d] != none {
             let es = self.take_entities(d)
+            if es.list.is_species(direct, WARDEN) {
+                self.put_entities(d, es)
+                return 5.0f32
+            }
             held = es.list.active_item(direct)
             self.put_entities(d, es)
         }
@@ -110674,7 +110912,6 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
-
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
 fn advancement_holder_name(a: Advancements, i: usize) -> Component {
@@ -112332,9 +112569,21 @@ struct Struck {
 // against it (D439): them as `this`, where they are, and what caused it and dealt it as the same,
 // or not, but neither, which come with what hurts players.
 // `me`, the player of `con` as `brief_of` reads them, with what an enchantment's requirements ask
-// of them (CAL-825).
-fn player_ward_context(con: Connection, me: own LootEntity, types: DamageTypes, source: Damage) -> LootParams {
-    return LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me), damage_source: true, direct: source.cause == source.direct, damage_tags: some(types.tags_of(source.kind)), damage_kind: source.kind }
+// Populates `damage_tags` and `damage_kind` on `params` when `types` and `kind` are known (CAL-1434).
+fn with_damage_type(params: own LootParams, types: DamageTypes?, kind: i32) -> LootParams {
+    var p = params
+    if kind >= 0 {
+        if let t = types {
+            p.damage_tags = some(t.tags_of(kind))
+            p.damage_kind = kind
+        }
+    }
+    return p
+}
+
+// of them (CAL-825, CAL-1434).
+fn player_ward_context(con: Connection, me: own LootEntity, types: DamageTypes, source: Damage, attacker: own LootEntity?, direct_attacker: own LootEntity?) -> LootParams {
+    return LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me), damage_source: true, attacker: attacker, direct_attacker: direct_attacker, direct: source.cause == source.direct, damage_tags: some(types.tags_of(source.kind)), damage_kind: source.kind }
 }
 
 // What the mob `mob` holds in its main hand, `getWeaponItem`, and its damage context against the
@@ -112342,26 +112591,26 @@ fn player_ward_context(con: Connection, me: own LootEntity, types: DamageTypes, 
 // its own way, a hoglin's, golem's, bee's, goat's, nautilus's or the dragon's, whose armor
 // effectiveness `getDamageAfterAbsorb` reads of `mobAttack(mob)` (CAL-681), `armor_pending`'s
 // (CAL-721); none where it holds nothing.
-fn mob_hand_pending(con: Connection, me: own LootEntity, them: own LootEntity, mob: Mob) -> (Tag, LootParams)? {
+fn mob_hand_pending(con: Connection, me: own LootEntity, them: own LootEntity, mob: Mob, types: DamageTypes?, kind: i32) -> (Tag, LootParams)? {
     let held = mob.living.equipment[0].copy() else return none
-    return some((held, mob_damage_context(con, me, them)))
+    return some((held, mob_damage_context(con, me, them, types, kind)))
 }
 
 // The context of a mob's attack on the player `con`, `me` to loot, the mob `them`, `mob_brief`'s
-// (CAL-825).
-fn mob_damage_context(con: Connection, me: own LootEntity, them: own LootEntity) -> LootParams {
-    return LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me), damage_source: true, attacker: some(them.copy()), direct_attacker: some(them), direct: true }
+// (CAL-825, CAL-1434).
+fn mob_damage_context(con: Connection, me: own LootEntity, them: own LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return with_damage_type(LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me), damage_source: true, attacker: some(them.copy()), direct_attacker: some(them), direct: true }, types, kind)
 }
 
-fn damage_context(me: own LootEntity, living: Living, this: LootEntity) -> LootParams {
-    return body_damage_context(me, living.body, this)
+fn damage_context(me: own LootEntity, living: Living, this: LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return body_damage_context(me, living.body, this, types, kind)
 }
 
 // `damage_context` of what has the body `body`, living or not, `this` to loot (D590). The player's
-// what `brief_of` has of them, `me` (CAL-674, CAL-825), as wind burst's requirement reads their
+// what `brief_of` has of them, `me` (CAL-674, CAL-825, CAL-1434), as wind burst's requirement reads their
 // flags and fall (CAL-182).
-fn body_damage_context(me: own LootEntity, body: Body, this: LootEntity) -> LootParams {
-    return LootParams { origin: some((body.x, body.y, body.z)), this_entity: true, this: some(this.copy()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), direct: true }
+fn body_damage_context(me: own LootEntity, body: Body, this: LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return with_damage_type(LootParams { origin: some((body.x, body.y, body.z)), this_entity: true, this: some(this.copy()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), direct: true }, types, kind)
 }
 
 // An end crystal to loot's predicates, which it has nothing more of than its type (D590).
@@ -113250,7 +113499,6 @@ fn shown_of(h: HolderFound) -> Tag? {
     }
 }
 
-
 // `Objective.getFormattedDisplayName`: the objective's display name, pointed at showing its name,
 // in brackets.
 fn objective_shown(o: Objective) -> Component {
@@ -113606,23 +113854,23 @@ fn show_shoulders(con: mut Connection) {
 }
 
 // The loot context of the armor stand `stand`'s hurt by `attacker`, as `mob_on_mob_context` has
-// a mob's (CAL-675): the stand where it is, as this, `this` to loot, `listed_brief`'s, with what the
-// enchantments' requirements ask of it (CAL-825), the attacker as what caused and dealt it.
-fn stand_hit_context(stand: ArmorStand, this: own LootEntity, attacker: LootEntity) -> LootParams {
-    return LootParams { origin: some((stand.living.body.x, stand.living.body.y, stand.living.body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }
+// a mob's (CAL-675, CAL-1434): the stand where it is, as this, `this` to loot, `listed_brief`'s, with what the
+// enchantments' requirements ask of it (CAL-825), the attacker as what caused and dealt it, and the damage type's tags and kind.
+fn stand_hit_context(stand: ArmorStand, this: own LootEntity, attacker: LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return with_damage_type(LootParams { origin: some((stand.living.body.x, stand.living.body.y, stand.living.body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }, types, kind)
 }
 
 // The loot context of what isn't living, with the body `body`, `this` to loot, hurt by `attacker`, as
-// `stand_hit_context` has a stand's (CAL-895).
-fn unliving_hit_context(body: Body, this: own LootEntity, attacker: own LootEntity) -> LootParams {
-    return LootParams { origin: some((body.x, body.y, body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker), direct: true }
+// `stand_hit_context` has a stand's (CAL-895, CAL-1434).
+fn unliving_hit_context(body: Body, this: own LootEntity, attacker: own LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return with_damage_type(LootParams { origin: some((body.x, body.y, body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker), direct: true }, types, kind)
 }
 
 // The loot context of the mob `target`'s hurt by the mob `attacker`, as `damageSource` gives it
-// (CAL-214): the target where it is, as this, `this` to loot, `mob_brief`'s (CAL-825), the
-// attacker as what caused and dealt it.
-fn mob_on_mob_context(target: Mob, this: own LootEntity, attacker: LootEntity) -> LootParams {
-    return LootParams { origin: some((target.living.body.x, target.living.body.y, target.living.body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }
+// (CAL-214, CAL-1434): the target where it is, as this, `this` to loot, `mob_brief`'s (CAL-825),
+// the attacker as what caused and dealt it, and the damage type's tags and kind.
+fn mob_on_mob_context(target: Mob, this: own LootEntity, attacker: LootEntity, types: DamageTypes?, kind: i32) -> LootParams {
+    return with_damage_type(LootParams { origin: some((target.living.body.x, target.living.body.y, target.living.body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }, types, kind)
 }
 
 // The loot context `params` of a hit dealt through `through` where it's some, a projectile such as
