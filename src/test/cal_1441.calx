@@ -1,0 +1,1090 @@
+/// Regression tests for CAL-1441 (Audit Round 29 non-survival parity gaps across data packs,
+/// commands, creative mode, custom components, and custom saves):
+///  1. animals #4: TamableAnimal.readAdditionalSaveData clears Owner + tame flag (and resets Wolf
+///     max_health to 8.0) when Owner is removed via /data.
+///  2. animals #7: HappyGhast.mobInteract runs equip_on_use before mounting on harnessed adults.
+///  3. blocks-growth #2: TreeGrower.growTree checks Registries.FEATURE before removing saplings and
+///     falls through from a missing mega feature without deleting saplings.
+///  4. blocks-growth #4: WeatheringCopperGolemStatueBlock.useItemOn & revive_statue require a
+///     matching minecraft:copper_golem_statue block entity.
+///  5. bosses #3: EnderDragonFight exit podium and delayed gateway respect data-pack overrides of
+///     minecraft:end_podium_active, minecraft:end_podium_inactive, and minecraft:end_gateway_delayed.
+///  6. bosses #4: Warden.canTargetEntity & warden_deaf_to ignore invulnerable Survival players.
+///  7. combat #6: Player.attack skips post_piercing_attack when ArmorStand.skipAttackInteraction
+///     rejects a hit under spawn protection.
+///  8. combat #8: Primed SulfurCube stays hittable by piercing weapons even with invulnerable_time > 0.
+///  9. combat #10: MaceItem.canSmashAttack rejects fall-flying mobs (FallFlying:1b).
+/// 10. commands-advancements #4: LightningBolt.getHitEntities filters struck entities by isAlive().
+/// 11. commands-advancements #5: RespawnConfig.read accepts any NumericTag for yaw and pitch.
+/// 12. items-inventory #2: MapItem.onCraftedPostProcess only processes minecraft:filled_map stacks.
+/// 13. items-inventory #3: PotionItem.useOn returns PASS without invoking custom block_transformer.
+/// 14. items-inventory #4: SolidBucketItem.useOn returns an empty bucket when super.useOn consumes
+///     via custom consumable or block_transformer.
+/// 15. items-inventory #7: BundleContents.Mutable.tryInsert strips PICKED mark even when count > 1.
+/// 16. items-inventory #8: BundleItem.overrideOtherStackedOnMe resolves bundle_held before
+///     toggle_off on secondary click with non-empty cursor.
+/// 17. mining-placing #5: ApplyBonusCount normalizes unnamespaced formula and enchantment IDs.
+/// 18. mining-placing #7: PlaceOnFluidBlockItem.use falls back to consumable/block_transformer on
+///     miss and failed placement.
+/// 19. movement #9: Dynamic entity-type movement tags (#fall_damage_immune, #can_breathe_under_water,
+///     #powder_snow_walkable_mobs, #dismounts_underwater, #cannot_be_pushed_onto_boats,
+///     #non_controlling_rider, #can_float_while_ridden, #not_affected_by_geysers) including players.
+/// 20. movement #10: canUsePortal(false) blocks mounted non-mob entities from entering portals and
+///     end gateways.
+/// 21. movement #11: ServerPlayer.showEndCredits ejects passengers before removePlayerImmediately.
+/// 22. redstone #3: DispenserBlock/DropperBlock log warning and return early on missing/mismatched BE.
+/// 23. vehicles-leads #4: Creative-caused explosions discard boats and minecarts cleanly without drops.
+/// 24. vehicles-leads #5: Leashable.restoreLeashFromSave resolves leash UUIDs for any entity type.
+/// 25. vehicles-leads #6: Boat.load_onto resets knot_asked so /data leash changes create new knots.
+/// 26. vehicles-leads #7: Entity.interact shears leashes held by non-mob/non-boat/non-knot entities.
+/// 27. villagers #3: Villager.postDataManipulated updates open merchant menu and resends offers.
+/// 28. villagers #4: IronGolem.doHurtTarget runs mainhand weapon post_attack effects vs mobs & players.
+/// 29. villagers #5: BellBlockEntity checks ArmorStand against #minecraft:raiders and applies Glowing.
+/// 30. villagers #6: Raid.tick victory applies Hero of the Village to non-player LivingEntity heroes.
+/// 31. worldgen-spawning #5: /worldborder set and center refresh Level.place and Entities borders
+///     immediately mid-tick.
+/// 32. worldgen-spawning #7: Multi-pack structure tag merging (replace false/true), #tag placed
+///     features and carvers, and #cats_spawn_in structures without spawn_overrides.
+/// 33. Riding mob/stand minecraft:tick enchantment effects via prepare_next_rider.
+module test.cal_1441
+
+import java.uuid.{Uuid}
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import pack.data.{Data, Place}
+import pack.resources.{Pack, Resources}
+import pack.vanilla.{vanilla_jar}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import registry.components.{ItemCodecs}
+import registry.load.{load_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, write}
+import std.net.{Net}
+import std.time.{DateTime}
+import std.zip.{Zip}
+import storage.chunk.{ChunkFormat}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer_fast, entity_tagged, load_vanilla_data, one_player, open_server, packet, stopped, use_item, use_on, with_enchantment_effect, with_registries}
+import world.advancements.{Advancements}
+import world.block_use.{Handed, Used, User, use_item_on}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.digging.{AdventureKept}
+import world.dispenser.{dispense_from}
+import world.entities.{Entities, Stabber}
+import world.experience_orb.{Follower}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.inventory.{Inventory}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, StabDue}
+import world.loot.{Loot, LootParams, roll_given}
+import world.menu.{Clicker, Effect, Menu, PICKUP, Slots, bundle_pick, map_post_processed, select_bundle_item}
+import world.mob.{Mob, PIG, SULFUR_CUBE}
+import world.movement.{MovementStates, Mover}
+import world.placing.{PlaceFacts}
+import world.pos.{BlockPos, ChunkPos}
+import world.raids.{ONGOING, Raid}
+import world.states.{StateCodec}
+import world.trees.{grow_tree}
+import world.variants.{MobFacts}
+import worldgen.carver.{Carvers}
+import worldgen.facts.{Facts, UP}
+import worldgen.features.{Catalog}
+import worldgen.generator.{GenSetup}
+import worldgen.locate.{structure_tag}
+import worldgen.predicates.{Readers}
+import worldgen.providers.{GenContext}
+import worldgen.structures.{Structures}
+import worldgen.survive.{Env}
+
+const TEMP_ROOT: str = "build/test_cal_1441"
+
+pub fn main() {
+    if is_dir(String(TEMP_ROOT)) {
+        remove_dir_all(String(TEMP_ROOT))!
+    }
+    make_dir_all(String(TEMP_ROOT))!
+
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+
+    test_worldgen_tags_and_spawns(v)
+    test_menus_bundles_and_loot(v)
+    test_standalone_level_fixes(v)
+    test_entities_piercing_and_boat_load(v)
+    test_server_core(v, rsa)
+    test_server_respawn_numeric_tags(v, rsa)
+    test_server_spawn_protection_and_lightning(v, rsa)
+    test_server_dynamic_tags_and_raids(v, rsa)
+
+    if is_dir(String(TEMP_ROOT)) {
+        remove_dir_all(String(TEMP_ROOT))!
+    }
+    let hostile_dir = "{WORLDS}/cal1441"
+    if is_dir(hostile_dir.copy()) {
+        remove_dir_all(hostile_dir)!
+    }
+    println("ok")
+}
+
+// ---- Helpers ----
+
+fn interact_packet(entity_id: i32, hand: i32, sneak: bool) -> List<u8> {
+    var rest = List<u8>()
+    rest.push(0u8)
+    rest.push(if sneak { 1u8 } else { 0u8 })
+    return packet(ServerboundInteract { entity_id: entity_id, hand: hand, rest: rest }, State.Play)
+}
+
+fn move_pos(rig: mut Rig, c: usize, x: f64, y: f64, z: f64, flags: u8) {
+    rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+fn last_seen(rig: Rig, c: usize) -> i32 {
+    let n = rig.clients[c].seen.len()
+    assert(n > 0, "no entity seen by client")
+    return rig.clients[c].seen[n - 1]
+}
+
+fn count_heard(heard: List<String>, name: str) -> i32 {
+    var n = 0
+    for h in heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn parse_float_reply(reply: String) -> f64 {
+    var raw = if let colon = reply.find(": ") {
+        reply[colon + 2..]
+    } else if let is_at = reply.find_last(" is ") {
+        reply[is_at + 4..]
+    } else {
+        panic("unexpected numeric reply: {reply}")
+    }
+    if raw.ends_with("f") or raw.ends_with("d") {
+        raw = raw[..raw.len() - 1]
+    }
+    return f64.parse(raw) ?? panic("could not parse float from: {reply}")
+}
+
+fn with_advancement(v: Vanilla, ns: str, path: str, snbt: str) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let t = parse(String(snbt))!
+    var bytes = List<u8>()
+    t.write_any(mut bytes)!
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    regs.reloadable[at].add(Identifier { namespace: String(ns), path: String(path) }, none)
+    regs.reloadable[at].contents.push(bytes)
+    var out = with_registries(v, regs)
+    var logs = List<Entry>()
+    let adv = Shared(Advancements.of(out.registries.value, mut logs))
+    out.advancements = adv.copy()
+    out.world.advancements = some(adv)
+    return out
+}
+
+fn write_text_file(path: String, text: str) {
+    let slash = path.find_last("/") ?? panic("no parent dir in {path}")
+    make_dir_all(path[..slash])!
+    write(path, String(text).to_bytes())!
+}
+
+fn plain_biome_registry() -> Registry {
+    var r = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    r.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return r
+}
+
+fn pack_data(files: List<(str, str)>) -> Data {
+    var out = List<(String, Place)>()
+    for (path, text) in files {
+        out.push((String(path), Place.Bytes(String(text).to_bytes())))
+    }
+    return Data.new(List<Zip>(), out)
+}
+
+fn block_facts_of(v: Vanilla) -> Facts {
+    let bi = v.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = v.registries.value.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    return Facts.new(v.registries.value.builtin[bi].copy(), v.registries.value.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn standalone_flat_level(v: Vanilla, f: Facts) -> Level {
+    let format = ChunkFormat.new(v.registries.value.copy())!
+    let ctx = ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    let bedrock = f.default_state(f.named_block(String("bedrock"))!)
+    let dirt = f.default_state(f.named_block(String("dirt"))!)
+    let grass = f.default_state(f.named_block(String("grass_block"))!)
+    var fw = FlatWorld.new(FlatBlocks { bedrock: bedrock, dirt: dirt, grass_block: grass, biome: 0 }, BlockStates.new([1], [1], 1))
+    let chunk: FlatChunk = fw.take_chunk() ?? panic("no flat chunk")
+    var level = Level.new(10, 10)
+    level.ground(chunk)
+    level.open(none, ctx, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for cx in -reach..reach + 1 {
+        for cz in -reach..reach + 1 {
+            assert(level.read_chunk(ChunkPos { x: cx, z: cz }, [], Loaded.Generate, []), "spawn chunk not requested")
+        }
+    }
+    assert(level.full_around(spawn, SPAWN_RADIUS), "spawn not full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+// ---- 1. Worldgen tags, multi-pack structure tags, #tag features/carvers, #cats_spawn_in ----
+
+fn test_worldgen_tags_and_spawns(v: Vanilla) {
+    // 1a. Multi-pack structure tag merging (replace: false merges; replace: true resets).
+    let struct_a = #"{ "type": "minecraft:jigsaw", "biomes": "minecraft:plains", "step": "surface_structures", "spawn_overrides": {}, "size": 1, "start_height": { "absolute": 0 }, "max_distance_from_center": 80, "use_expansion_hack": false, "start_pool": { "fallback": { "fallback": "minecraft:empty", "elements": [] }, "elements": [] } }"#
+    let data = pack_data([
+        ("data/test/worldgen/structure/alpha.json", struct_a),
+        ("data/test/worldgen/structure/beta.json", struct_a),
+        ("data/test/worldgen/structure/gamma.json", struct_a),
+        ("data/test/tags/worldgen/structure/merged.json", #"{"values":["test:alpha"]}"#),
+        ("data/test/tags/worldgen/structure/merged.json", #"{"replace":false,"values":["test:beta"]}"#),
+        ("data/test/tags/worldgen/structure/replaced.json", #"{"values":["test:alpha"]}"#),
+        ("data/test/tags/worldgen/structure/replaced.json", #"{"replace":true,"values":["test:gamma"]}"#),
+    ])
+    let s = Structures.read(data, plain_biome_registry())!
+    let merged = structure_tag(data, s, String("test:merged"))!
+    assert(merged.len() == 2, "expected 2 merged structure tag entries, got {merged.len()}")
+    var merged_names = List<String>()
+    for idx in merged {
+        merged_names.push(s.structures[idx].id.copy())
+    }
+    assert(merged_names.contains(String("test:alpha")) and merged_names.contains(String("test:beta")), "merged structure tag missing entries: {merged_names}")
+    let replaced = structure_tag(data, s, String("test:replaced"))!
+    assert(replaced.len() == 1 and s.structures[replaced[0]].id == "test:gamma", "replaced structure tag should only contain test:gamma")
+
+    // 1b. #tag placed feature references in Catalog.read_placed_set.
+    let bi = v.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = v.registries.value.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = block_facts_of(v)
+    let rd = Readers { blocks: v.registries.value.builtin[bi].copy(), fluids: v.registries.value.builtin[fi].copy(), biomes: plain_biome_registry() }
+    let pf_data = pack_data([
+        ("data/test/worldgen/feature/noop.json", #"{"type":"minecraft:no_op","config":{}}"#),
+        ("data/test/worldgen/placed_feature/p1.json", #"{"feature":"test:noop","placement":[]}"#),
+        ("data/test/worldgen/placed_feature/p2.json", #"{"feature":"test:noop","placement":[]}"#),
+        ("data/test/tags/worldgen/placed_feature/group.json", #"{"values":["test:p1"]}"#),
+        ("data/test/tags/worldgen/placed_feature/group.json", #"{"values":["test:p2"]}"#),
+    ])
+    var cat = Catalog.new()
+    let placed_ids = cat.read_placed_set(pf_data, f, rd, Json.Str(String("#test:group")), false)!
+    assert(placed_ids.len() == 2, "expected 2 placed features from #test:group tag, got {placed_ids.len()}")
+
+    // 1c. #tag carver references in Carvers.written (`read_set`).
+    let cave_json = #"{"type":"minecraft:cave","probability":0.15,"y":{"type":"minecraft:uniform","min_inclusive":{"above_bottom":8},"max_inclusive":{"absolute":180}},"count":2,"thickness":1.0,"room_vertical_radius_multiplier":1.0,"horizontal_radius_multiplier":1.0,"vertical_radius_multiplier":1.0,"floor_level":-0.7}"#
+    let carver_data = pack_data([
+        ("data/test/worldgen/carver/c1.json", cave_json),
+        ("data/test/worldgen/carver/c2.json", cave_json),
+        ("data/test/tags/worldgen/carver/caves.json", #"{"values":["test:c1"]}"#),
+        ("data/test/tags/worldgen/carver/caves.json", #"{"values":["test:c2"]}"#),
+        ("data/test/tags/worldgen/carver/cycle.json", ##"{"values":["#test:cycle"]}"##),
+    ])
+    let codec = StateCodec.new(v.registries.value.builtin[bi].copy())
+    let ok_carvers = match Carvers.written(carver_data, plain_biome_registry(), codec, List<i32>(), Json.Str(String("#test:caves"))) {
+        ok(_) => true,
+        err(e) => panic("expected #test:caves carver tag to load: {e}"),
+    }
+    assert(ok_carvers, "carver tag #test:caves must load")
+    let cycle_failed = match Carvers.written(carver_data, plain_biome_registry(), codec, List<i32>(), Json.Str(String("#test:cycle"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(cycle_failed, "cyclic carver tag #test:cycle must fail")
+
+    // 1d. #minecraft:cats_spawn_in structure without spawn_overrides + Resources.data tag layers.
+    let pack_dir = "{TEMP_ROOT}/pack_cats"
+    write_text_file("{pack_dir}/data/test/worldgen/structure/cat_shack.json", #"{"type":"minecraft:jigsaw","biomes":"minecraft:plains","step":"surface_structures","size":1,"start_height":{"absolute":0},"max_distance_from_center":80,"use_expansion_hack":false,"start_pool":"minecraft:empty"}"#)
+    write_text_file("{pack_dir}/data/minecraft/tags/worldgen/structure/cats_spawn_in.json", #"{"replace":false,"values":["test:cat_shack"]}"#)
+    var logs = List<Entry>()
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let vanilla_pack = Pack.builtin(String("vanilla"), none, 0, jar)
+    let extra_pack = Pack.folder(String("file/pack_cats"), [pack_dir.copy()], none, List<Entry>())
+    let res = Resources.new([jar], [vanilla_pack, extra_pack], mut logs)
+    let regs = load_registries(res, some(v.lang.value.copy()), mut logs) ?? panic("registries with cat_shack pack failed")
+    let sp_idx = regs.find_reloadable(String("calcite:structure_spawns")) ?? panic("no calcite:structure_spawns")
+    let shack_id = regs.reloadable[sp_idx].id_named(String("test:cat_shack")) ?? panic("test:cat_shack missing from structure_spawns despite #cats_spawn_in")
+    var pos: usize = 0
+    var acc = Accounter.unlimited()
+    let Tag.Compound(sm) = read_any(regs.reloadable[sp_idx].contents[usize.wrap(shack_id)], mut pos, mut acc)! else panic("expected compound")
+    assert(sm["cats"].number_int() == some(1), "test:cat_shack must have cats=1 in structure_spawns")
+    // Verify Resources.data preserves both layers for tags/worldgen/structure/cats_spawn_in.json.
+    let collected = res.data([(String("tags/worldgen/structure"), String(".json"))])
+    let layers = collected.find_layers(String("data/minecraft/tags/worldgen/structure/cats_spawn_in.json"))
+    assert(layers.len() == 2, "expected 2 layers for merged cats_spawn_in.json, got {layers.len()}")
+    println("ok 1 worldgen tags, carvers, placed features, and cats_spawn_in")
+}
+
+// ---- 2. Maps, bundles, and ApplyBonusCount ----
+
+fn test_menus_bundles_and_loot(v: Vanilla) {
+    let items = ItemCodecs.new(v.registries.copy())
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+
+    // 2a. items-inventory #2: map_post_processed ignores non-filled_map carrying map_id + map_post_processing.
+    let fake_map = parse(String(#"{id:"minecraft:stone",count:1,components:{"minecraft:map_id":3,"minecraft:map_post_processing":"lock"}}"#))!
+    let (kept_stack, kept_made) = map_post_processed(some(fake_map.copy()), items, [(3, 0, false)], 7)
+    assert(kept_made == none, "non-filled_map must not allocate a map ID")
+    let kept_post: Tag? = items.component(kept_stack ?? Tag.End, String("minecraft:map_post_processing"))
+    assert(kept_post != none, "non-filled_map must keep map_post_processing untouched")
+    let real_map = parse(String(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":3,"minecraft:map_post_processing":"lock"}}"#))!
+    let (proc_stack, proc_made) = map_post_processed(some(real_map), items, [(3, 0, false)], 7)
+    assert(proc_made == some((7, 3, true)), "filled_map must allocate new locked map ID 7")
+    let proc_post: Tag? = items.component(proc_stack ?? Tag.End, String("minecraft:map_post_processing"))
+    assert(proc_post == none, "filled_map must strip map_post_processing")
+
+    // 2b. items-inventory #7: inserting a stacked nested bundle (count > 1, max_stack_size > 1)
+    //     with a selected item into another bundle strips the transient PICKED mark.
+    var s = Slots { inv: Inventory.empty() }
+    var menu = Menu()
+    var fx = List<Effect>()
+    let stacked_nested = parse(String(#"{id:"minecraft:bundle",count:2,components:{"minecraft:max_stack_size":4,"minecraft:bundle_contents":[{id:"minecraft:stone",count:1},{id:"minecraft:dirt",count:1}]}}"#))!
+    let outer_bundle = parse(String(#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[]}}"#))!
+    s.inv.set_menu_slot(9, some(stacked_nested))
+    s.inv.set_menu_slot(10, some(outer_bundle))
+    var sel_warn = List<String>()
+    _ = select_bundle_item(mut s, 9, 1, items, mut sel_warn)!
+    assert(bundle_pick(s, 9) == 1, "stacked nested bundle should initially select index 1")
+    // Pick up outer_bundle onto cursor and primary-click stacked_nested in slot 9 to insert it.
+    _ = menu.click(mut s, items, who, 10, 0, PICKUP, mut fx)
+    _ = menu.click(mut s, items, who, 9, 0, PICKUP, mut fx)
+    assert(s.inv.menu_slot(9) == none, "stacked nested bundle (count 2) should be fully inserted into outer bundle")
+    // Right-click carried outer_bundle onto empty slot 12 to extract the stacked nested bundle.
+    _ = menu.click(mut s, items, who, 12, 1, PICKUP, mut fx)
+    assert(s.inv.menu_slot(12) != none, "expected nested bundle extracted into slot 12")
+    assert(bundle_pick(s, 12) == -1, "extracted nested bundle must have PICKED mark stripped (got {bundle_pick(s, 12)})")
+
+    // 2c. items-inventory #8: overrideOtherStackedOnMe secondary click with non-empty cursor on a
+    //     bundle with invalid template emits 2 warnings (bundle_held before toggle_off).
+    var s2 = Slots { inv: Inventory.empty() }
+    var menu2 = Menu()
+    var fx2 = List<Effect>()
+    let bad_bundle = parse(String(#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:stone",count:99},{id:"minecraft:dirt",count:1}]}}"#))!
+    s2.inv.set_menu_slot(9, some(bad_bundle))
+    menu2.carried = some(parse(String(#"{id:"minecraft:stick",count:1}"#))!)
+    _ = menu2.click(mut s2, items, who, 9, 1, PICKUP, mut fx2)
+    var warnings = 0
+    for e in fx2 {
+        if let Effect.Warned(_) = e {
+            warnings += 1
+        }
+    }
+    assert(warnings == 2, "secondary click with non-empty cursor on invalid bundle must warn twice (asMutable + toggleSelectedItem), got {warnings}")
+
+    // 2d. mining-placing #5: ApplyBonusCount normalizes unnamespaced formula and enchantment IDs.
+    let loot = Loot.new(v.registries.copy())
+    let f = block_facts_of(v)
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot.copy()))
+    let tool = parse(String(#"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:enchantments":{"minecraft:fortune":3}}}"#))!
+    let table = parse(String(#"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",modifier:[{type:"minecraft:apply_bonus",enchantment:"fortune",formula:"uniform_bonus_count",parameters:{bonusMultiplier:2}}]}]}]}"#))!
+    var params = LootParams {}
+    params.has_tool = true
+    params.tool = some(tool)
+    var rng = LegacyRandom.new(12345i64)
+    var missing = List<String>()
+    var max_got = 0
+    for _ in 0..30 {
+        let got = roll_given(loot, f, level, mut rng, params.copy(), table.copy(), none, mut missing)
+        for st in got {
+            if let Tag.Compound(m) = st.copy() ?? Tag.End {
+                if m.contains("count") {
+                    if let c = m["count"].number_int() {
+                        if c > max_got {
+                            max_got = c
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(max_got > 1, "unnamespaced apply_bonus formula/enchantment must increase drop count above 1, got max {max_got}")
+    println("ok 2 maps, bundles, and apply_bonus")
+}
+
+fn overlay_vanilla(overrides: List<(str, str)>) -> Data {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() {
+        files.push((jar.name(i), Place.Archive(0, i)))
+    }
+    for (path, text) in overrides {
+        files.push((String(path), Place.Bytes(String(text).to_bytes())))
+    }
+    return Data.new([jar], files)
+}
+
+// ---- 3. Standalone Level fixes: missing tree features, statue missing BE, dispenser missing BE,
+//         EnderDragonFight custom features ----
+
+fn test_standalone_level_fixes(v: Vanilla) {
+    let f = block_facts_of(v)
+    var level = standalone_flat_level(v, f)
+    let env = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    let items = ItemCodecs.new(v.registries.copy())
+
+    // 3a. blocks-growth #2: grow_tree with missing mega + single tree features leaves 2x2 saplings intact.
+    let empty_data = Shared(pack_data([]))
+    if let given = v.world.dims[0].place_gen.copy() {
+        var setup: GenSetup = given
+        setup.data = some(empty_data)
+        level.place_with(some(setup))
+    }
+    let sap = f.default_state(f.named_block(String("spruce_sapling"))!)
+    for (sx, sz) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
+        _ = level.set_block(sx, -60, sz, sap, UPDATE_ALL)
+    }
+    let grew = grow_tree(f, mut level, sap, 2, -60, 2)!
+    assert(not grew, "grow_tree with missing feature must return false")
+    assert(level.spawn_state(2, -60, 2) == sap and level.spawn_state(3, -60, 3) == sap, "missing feature must leave 2x2 saplings intact")
+
+    // 3b. bosses #3: spawn_exit_portal and spawn_fight_gateway respect overridden configured features.
+    let override_data = Shared(overlay_vanilla([
+        ("data/minecraft/worldgen/feature/end_podium_active.json", #"{"type":"minecraft:simple_block","to_place":{"id":"minecraft:gold_block"}}"#),
+        ("data/minecraft/worldgen/feature/end_gateway_delayed.json", #"{"type":"minecraft:simple_block","to_place":{"id":"minecraft:diamond_block"}}"#),
+    ]))
+    if let given = v.world.dims[0].place_gen.copy() {
+        var setup: GenSetup = given
+        setup.data = some(override_data)
+        level.place_with(some(setup))
+    }
+    let gold = f.default_state(f.named_block(String("gold_block"))!)
+    let diamond = f.default_state(f.named_block(String("diamond_block"))!)
+    _ = level.spawn_exit_portal(some(BlockPos { x: 8, y: -59, z: 8 }), true)
+    assert(level.spawn_state(8, -59, 8) == gold, "spawn_exit_portal must place overridden minecraft:end_podium_active")
+    level.spawn_fight_gateway(10, -59, 10)
+    assert(level.spawn_state(10, -59, 10) == diamond, "spawn_fight_gateway must place overridden minecraft:end_gateway_delayed")
+
+    // 3c. blocks-growth #4: WeatheringCopperGolemStatueBlock.useItemOn returns PASS when BE is absent/mismatched.
+    let statue = f.default_state(f.named_block(String("copper_golem_statue"))!)
+    _ = level.set_block(0, -60, 2, statue, UPDATE_ALL)
+    // Overwrite its block entity tag with a mismatched ID (e.g. chest) to simulate missing/corrupt statue BE.
+    level.put_block_entity_tag(0, -60, 2, parse(String(#"{id:"minecraft:chest"}"#))!)
+    let pf = PlaceFacts.new()
+    var handed = List<Handed>()
+    var missing = List<String>()
+    var kept = AdventureKept {}
+    let stick_user = User { item: String("minecraft:stick"), held: some(parse(String(#"{id:"minecraft:stick",count:1}"#))!), item_id: -1, hand: 0, offhand: String(), may_build: true, game_master: false, can_eat: false, face: UP, at_y: 0.5, block_item: false, can_place: false, player: 1 }
+    let res_pose = use_item_on(f, pf, items, mut level, statue, 0, -60, 2, stick_user, mut handed, mut missing, mut kept)!
+    let passed_pose = match res_pose {
+        Used.Pass => true,
+        _ => false,
+    }
+    assert(passed_pose, "unwaxed copper golem statue without matching BE must return Used.Pass on pose click")
+    assert(level.spawn_state(0, -60, 2) == statue, "unwaxed copper golem statue without matching BE must not change pose")
+    let axe_user = User { item: String("minecraft:iron_axe"), held: some(parse(String(#"{id:"minecraft:iron_axe",count:1}"#))!), item_id: items.builtin_id("item", String("minecraft:iron_axe")) ?? -1, hand: 0, offhand: String(), may_build: true, game_master: false, can_eat: false, face: UP, at_y: 0.5, block_item: false, can_place: false, player: 1 }
+    handed.clear()
+    let res_axe = use_item_on(f, pf, items, mut level, statue, 0, -60, 2, axe_user, mut handed, mut missing, mut kept)!
+    let passed_axe = match res_axe {
+        Used.Pass => true,
+        _ => false,
+    }
+    assert(passed_axe and handed.is_empty(), "unwaxed copper golem statue without matching BE must return Used.Pass on axe click")
+
+    // 3d. redstone #3: DispenserBlock & DropperBlock without matching BE log warning and return early.
+    let disp = f.default_state(f.named_block(String("dispenser"))!)
+    _ = level.set_block(4, -60, 4, disp, UPDATE_ALL)
+    level.put_block_entity_tag(4, -60, 4, parse(String(#"{id:"minecraft:chest"}"#))!)
+    _ = level.take_lines()
+    _ = level.take_events()
+    dispense_from(env, mut level, disp, 4, -60, 4, false)!
+    assert(level.take_events().is_empty(), "dispenser without matching BE must not emit DISPENSER_FAIL level event")
+    var saw_disp_warn = false
+    for l in level.take_lines() {
+        if l.message.contains("without matching block entity") {
+            saw_disp_warn = true
+        }
+    }
+    assert(saw_disp_warn, "dispenser without matching BE must log warning")
+    let drop = f.default_state(f.named_block(String("dropper"))!)
+    _ = level.set_block(5, -60, 4, drop, UPDATE_ALL)
+    level.put_block_entity_tag(5, -60, 4, parse(String(#"{id:"minecraft:dispenser"}"#))!)
+    _ = level.take_lines()
+    _ = level.take_events()
+    dispense_from(env, mut level, drop, 5, -60, 4, true)!
+    assert(level.take_events().is_empty(), "dropper with mismatched dispenser BE must not emit level event")
+    var saw_drop_warn = false
+    for l in level.take_lines() {
+        if l.message.contains("minecraft:dropper") and l.message.contains("without matching block entity") {
+            saw_drop_warn = true
+        }
+    }
+    assert(saw_drop_warn, "dropper with mismatched BE must log warning")
+    println("ok 3 standalone level fixes (missing tree features, dragon features, statue BE, dispenser BE)")
+}
+
+// ---- 4. Direct entity checks: primed sulfur cube piercing + boat knot_asked ----
+
+fn test_entities_piercing_and_boat_load(v: Vanilla) {
+    let f = block_facts_of(v)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let m = MovementStates.new(f)
+
+    // 4a. combat #8: primed SulfurCube is hittable by piercing weapons even with invulnerable_time > 0.
+    var es = Entities.new()
+    var primed = Mob.made(lf, mf, SULFUR_CUBE, 1u32, 10, 100i64, 2.0, 0.0, 0.0)
+    primed.sulfur.fuse = 20
+    primed.living.invulnerable_time = 10
+    es.add_mob(primed)
+    var pig = Mob.made(lf, mf, PIG, 2u32, 11, 101i64, 2.0, 0.0, 0.0)
+    pig.living.invulnerable_time = 10
+    es.add_mob(pig)
+    let me = Stabber { id: 1, vehicle: none, mover: Mover.empty(), factor: 1.0, whole: false }
+    var kept_hits: List<(i32, i64)>? = none
+    var unliving = List<i32>()
+    let due = StabDue {
+        ticks: 1,
+        eye: (0.0, 0.5, 0.0),
+        look: (1.0, 0.0, 0.0),
+        head_look: (1.0, 0.0, 0.0),
+        speed: (10.0, 0.0, 0.0),
+        movement: (0.5, 0.0, 0.0),
+        reach: Reach { least: 0.0, most: 5.0, margin: 0.5 },
+        kinetic: Kinetic { damage: some(KineticCondition { max_ticks: 100 }) },
+        base_damage: 5.0,
+    }
+    let empty_level = Level.new(1, 1)
+    let hits = es.stabs_along(me, mut kept_hits, mut unliving, due, f, m, empty_level, List<Follower>())
+    var saw_cube = false
+    var saw_pig = false
+    for h in hits {
+        if h.target == 10 { saw_cube = true }
+        if h.target == 11 { saw_pig = true }
+    }
+    assert(saw_cube, "primed sulfur cube with invulnerable_time > 0 must be hit by stabs_along")
+    assert(not saw_pig, "non-primed mob with invulnerable_time > 0 must be skipped by stabs_along")
+
+    // 4b. vehicles-leads #6: Boat.load_onto resets knot_asked to false.
+    var boat = Boat.placed(20, 200i64, 0.0, 0.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    boat.knot_asked = true
+    var load_lines = List<Entry>()
+    let Tag.Compound(leash_tag) = parse(String(#"{leash:[I;5,-60,5]}"#))! else panic("bad tag")
+    _ = boat.load_onto(leash_tag, mut load_lines)
+    assert(not boat.knot_asked, "Boat.load_onto must reset knot_asked to false")
+    // 4c. movement #11 helper: Entities.riders_of_player finds entities mounted on a player.
+    var es_r = Entities.new()
+    var rider = Mob.made(lf, mf, PIG, 2u32, 50, 500i64, 0.0, 0.0, 0.0)
+    rider.living.body.vehicle = some(777)
+    es_r.add_mob(rider)
+    let found_riders = es_r.riders_of_player(777)
+    assert(found_riders.len() == 1 and found_riders[0] == 50, "riders_of_player must return entity mounted on player 777")
+    println("ok 4 primed sulfur cube piercing, boat knot_asked reset, riders_of_player")
+}
+
+// ---- 5. Core server integration tests ----
+
+fn test_server_core(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1441/core"), String("Tester"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("gamerule mob_griefing true"))
+    rig.console_fast(String("gamemode survival Tester"))
+    rig.console_fast(String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 5a. animals #4: removing Owner via /data clears Owner + tame flag (and Wolf max_health -> 8.0).
+    _ = answer_fast(mut rig, String(#"summon minecraft:wolf 2.5 -60 0.5 {Tags:["t_wolf"],Owner:[I;1,2,3,4],Health:40.0f,attributes:[{id:"minecraft:max_health",base:40.0d}]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:cat 3.5 -60 0.5 {Tags:["t_cat"],Owner:[I;1,2,3,4]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:parrot 4.5 -60 0.5 {Tags:["t_parrot"],Owner:[I;1,2,3,4]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:nautilus 5.5 -60 0.5 {Tags:["t_naut"],Owner:[I;1,2,3,4]}"#))
+    rig.tick()
+    _ = answer_fast(mut rig, String("data remove entity @e[tag=t_wolf,limit=1] Owner"))
+    _ = answer_fast(mut rig, String("data remove entity @e[tag=t_cat,limit=1] Owner"))
+    _ = answer_fast(mut rig, String("data remove entity @e[tag=t_parrot,limit=1] Owner"))
+    _ = answer_fast(mut rig, String("data remove entity @e[tag=t_naut,limit=1] Owner"))
+    rig.tick()
+    assert(answer_fast(mut rig, String("data get entity @e[tag=t_wolf,limit=1] Owner")).contains("Found no elements"), "wolf Owner should be cleared")
+    assert(answer_fast(mut rig, String("data get entity @e[tag=t_cat,limit=1] Owner")).contains("Found no elements"), "cat Owner should be cleared")
+    assert(answer_fast(mut rig, String("data get entity @e[tag=t_parrot,limit=1] Owner")).contains("Found no elements"), "parrot Owner should be cleared")
+    assert(answer_fast(mut rig, String("data get entity @e[tag=t_naut,limit=1] Owner")).contains("Found no elements"), "nautilus Owner should be cleared")
+    let wolf_hp = parse_float_reply(answer_fast(mut rig, String("attribute @e[tag=t_wolf,limit=1] minecraft:max_health base get")))
+    assert(wolf_hp == 8.0, "untamed wolf max_health must reset to 8.0, got {wolf_hp}")
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5b. animals #7: harnessed adult HappyGhast equips custom equippable item instead of mounting.
+    _ = answer_fast(mut rig, String(#"summon minecraft:happy_ghast 0.5 -60 3.5 {Tags:["hg"],NoAI:1b,equipment:{body:{id:"minecraft:blue_harness",count:1}}}"#))
+    _ = answer_fast(mut rig, String(#"item replace entity Tester hotbar.0 with minecraft:stick[minecraft:equippable={slot:"head",equip_on_interact:true}] 1"#))
+    rig.tick()
+    let hg_id = last_seen(rig, c)
+    rig.send(c, interact_packet(hg_id, 0, false))
+    rig.tick()
+    let hg_head = answer_fast(mut rig, String("data get entity @e[tag=hg,limit=1] equipment.head.id"))
+    assert(hg_head.contains("minecraft:stick"), "HappyGhast must equip custom head equippable instead of mounting: {hg_head}")
+    let riders = answer_fast(mut rig, String("data get entity @e[tag=hg,limit=1] Passengers"))
+    assert(riders.contains("Found no elements"), "player must not mount HappyGhast when custom equippable consumed interact: {riders}")
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5c. combat #10: Fall-flying mob holding a mace does not trigger mace smash.
+    _ = answer_fast(mut rig, String(#"summon minecraft:zombie 2.5 -60 0.5 {Tags:["fly_mace"],FallFlying:1b,fall_distance:20.0d,equipment:{mainhand:{id:"minecraft:mace",count:1}}}"#))
+    _ = answer_fast(mut rig, String("tp Tester 2.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    let hp_before = parse_float_reply(answer_fast(mut rig, String("data get entity Tester Health")))
+    for _ in 0..30 {
+        _ = answer_fast(mut rig, String(#"data merge entity @e[tag=fly_mace,limit=1] {FallFlying:1b,fall_distance:20.0d}"#))
+        rig.tick()
+        let hp_now = parse_float_reply(answer_fast(mut rig, String("data get entity Tester Health")))
+        if hp_now < hp_before {
+            let lost = hp_before - hp_now
+            assert(lost < 20.0, "fall-flying mob with mace must not smash (lost {lost} HP)")
+            break
+        }
+    }
+    _ = answer_fast(mut rig, String("effect give Tester minecraft:instant_health 1 10"))
+    _ = answer_fast(mut rig, String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5e. items-inventory #3: Potion with custom block_transformer does NOT transform oak_log.
+    _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:oak_log"))
+    _ = answer_fast(mut rig, String(#"item replace entity Tester hotbar.0 with minecraft:potion[minecraft:block_transformer={transforms:[{blocks:"minecraft:oak_log",result:"minecraft:stripped_oak_log"}]}] 1"#))
+    rig.tick()
+    rig.send(c, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let still_oak = answer_fast(mut rig, String("execute if block 0 -60 2 minecraft:oak_log"))
+    assert(still_oak.contains("Test passed"), "PotionItem.useOn must not invoke custom block_transformer: {still_oak}")
+
+    // 5f. items-inventory #4: SolidBucketItem (powder_snow_bucket) with custom consumable used on
+    //     a non-replaceable spot where powder snow cannot place turns into minecraft:bucket.
+    _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:bedrock"))
+    _ = answer_fast(mut rig, String("setblock 0 -59 2 minecraft:bedrock"))
+    _ = answer_fast(mut rig, String(#"item replace entity Tester hotbar.0 with minecraft:powder_snow_bucket[minecraft:consumable={consume_seconds:1.0f}] 1"#))
+    rig.tick()
+    rig.send(c, use_on(BlockPos { x: 0, y: -60, z: 2 }, 2))
+    rig.tick()
+    let after_bucket = answer_fast(mut rig, String("data get entity Tester SelectedItem.id"))
+    assert(after_bucket.contains("minecraft:bucket"), "SolidBucketItem consuming via custom consumable must turn into minecraft:bucket: {after_bucket}")
+
+    // 5g. mining-placing #7: PlaceOnFluidBlockItem (lily_pad) with custom consumable starts using
+    //     both on clip miss (looking at sky) and on hitting solid bedrock (where placement fails).
+    _ = answer_fast(mut rig, String(#"item replace entity Tester hotbar.0 with minecraft:lily_pad[minecraft:consumable={consume_seconds:0.1f}] 1"#))
+    rig.tick()
+    rig.send(c, use_item(3, 0.0f32, -80.0f32))
+    rig.tick_n(5)
+    let after_miss = answer_fast(mut rig, String("data get entity Tester SelectedItem"))
+    assert(after_miss.contains("Found no elements"), "consumable lily_pad used into air (miss) must be consumed: {after_miss}")
+    _ = answer_fast(mut rig, String(#"item replace entity Tester hotbar.0 with minecraft:lily_pad[minecraft:consumable={consume_seconds:0.1f}] 1"#))
+    rig.tick()
+    rig.send(c, use_item(4, 0.0f32, 30.0f32))
+    rig.tick_n(5)
+    let after_hit = answer_fast(mut rig, String("data get entity Tester SelectedItem"))
+    assert(after_hit.contains("Found no elements"), "consumable lily_pad hitting non-water block must fall back to consumable: {after_hit}")
+    _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:air"))
+    _ = answer_fast(mut rig, String("setblock 0 -59 2 minecraft:air"))
+    rig.tick()
+
+    // 5h. movement #10: Mounted non-mob entities do NOT trigger End Gateway cooldown / portal travel.
+    _ = answer_fast(mut rig, String("setblock 6 -60 6 minecraft:end_gateway"))
+    _ = answer_fast(mut rig, String(#"summon minecraft:pig 6.5 -61 6.5 {Tags:["gw_mount"],NoAI:1b,NoGravity:1b}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:armor_stand 6.5 -60 6.5 {Tags:["gw_stand"],NoGravity:1b}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:oak_boat 6.5 -60 6.5 {Tags:["gw_boat"],NoGravity:1b}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:minecart 6.5 -60 6.5 {Tags:["gw_cart"],NoGravity:1b}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:tnt 6.5 -60 6.5 {Tags:["gw_tnt"],fuse:200s,NoGravity:1b}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:end_crystal 6.5 -60 6.5 {Tags:["gw_crys"]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:arrow 6.5 -60 6.5 {Tags:["gw_arrow"],NoGravity:1b}"#))
+    rig.tick()
+    for tag in ["gw_stand", "gw_boat", "gw_cart", "gw_tnt", "gw_crys", "gw_arrow"] {
+        _ = answer_fast(mut rig, "ride @e[tag={tag},limit=1] mount @e[tag=gw_mount,limit=1]")
+    }
+    rig.tick_n(5)
+    let gw_cd = answer_fast(mut rig, String("data get block 6 -60 6 Age"))
+    // All mounted entities must still be riding gw_mount in the overworld (none teleported through gateway).
+    for tag in ["gw_stand", "gw_boat", "gw_cart", "gw_tnt", "gw_crys", "gw_arrow"] {
+        let still = answer_fast(mut rig, "execute if entity @e[tag={tag},x=6.5,y=-60,z=6.5,distance=..3]")
+        assert(still.contains("Test passed"), "mounted {tag} must not use end_gateway (Age={gw_cd}): {still}")
+    }
+    _ = answer_fast(mut rig, String("setblock 6 -60 6 minecraft:air"))
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5i. vehicles-leads #4: Creative player's explosion discards boat and chest minecart cleanly.
+    _ = answer_fast(mut rig, String("gamemode creative Tester"))
+    _ = answer_fast(mut rig, String(#"summon minecraft:oak_boat 5.5 -60 0.5 {Tags:["c_boat"]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:chest_minecart 5.5 -60 1.5 {Tags:["c_cart"],Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#))
+    _ = answer_fast(mut rig, String("setblock 5 -60 0 minecraft:tnt"))
+    _ = answer_fast(mut rig, String("item replace entity Tester hotbar.0 with minecraft:flint_and_steel 1"))
+    _ = answer_fast(mut rig, String("tp Tester 3.5 -60 0.5 270 20"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.send(c, use_on(BlockPos { x: 5, y: -60, z: 0 }, 7))
+    rig.tick_n(90)
+    assert(answer_fast(mut rig, String("execute if entity @e[tag=c_boat]")).contains("failed"), "Creative-caused blast must discard boat")
+    assert(answer_fast(mut rig, String("execute if entity @e[tag=c_cart]")).contains("failed"), "Creative-caused blast must discard chest minecart")
+    assert(answer_fast(mut rig, String(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:oak_boat"}}]"#)).contains("failed"), "Creative-caused blast must not drop boat item")
+    assert(answer_fast(mut rig, String(#"execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:chest_minecart"}}]"#)).contains("failed"), "Creative-caused blast must not drop chest minecart item")
+    _ = answer_fast(mut rig, String("gamemode survival Tester"))
+    _ = answer_fast(mut rig, String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5j. vehicles-leads #5 & #7: Mob leashed to MinecartTNT (non-mob/non-boat holder) resolves
+    //     via holding_of and stays leashed past 100 ticks; right-clicking MinecartTNT with shears
+    //     snips the leash, drops a lead, and wears the shears.
+    _ = answer_fast(mut rig, String(#"summon minecraft:tnt_minecart 0.5 -60 2.5 {Tags:["leash_cart"],UUID:[I;10,20,30,40]}"#))
+    rig.tick()
+    let cart_id = last_seen(rig, c)
+    _ = answer_fast(mut rig, String(#"summon minecraft:pig 0.5 -60 3.5 {Tags:["leashed_pig"],NoAI:1b,leash:{UUID:[I;10,20,30,40]}}"#))
+    rig.tick_n(110)
+    let still_leashed = answer_fast(mut rig, String("data get entity @e[tag=leashed_pig,limit=1] leash"))
+    assert(not still_leashed.contains("Found no elements"), "pig leashed to MinecartTNT must remain leashed past 100 ticks: {still_leashed}")
+    _ = answer_fast(mut rig, String("item replace entity Tester hotbar.0 with minecraft:shears 1"))
+    rig.tick()
+    rig.send(c, interact_packet(cart_id, 0, false))
+    rig.tick()
+    let after_snip = answer_fast(mut rig, String("data get entity @e[tag=leashed_pig,limit=1] leash"))
+    assert(after_snip.contains("Found no elements"), "right-clicking MinecartTNT with shears must snip its held leash: {after_snip}")
+    let lead_dropped = answer_fast(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(lead_dropped.contains("Test passed"), "shearing MinecartTNT leash must drop lead")
+    let shears_dmg = answer_fast(mut rig, String(#"data get entity Tester SelectedItem.components."minecraft:damage""#))
+    assert(shears_dmg.contains(": 1"), "shearing MinecartTNT leash must wear shears by 1: {shears_dmg}")
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5k. vehicles-leads #6: Boat leash updated via /data creates a new leash knot.
+    _ = answer_fast(mut rig, String("setblock 2 -60 2 minecraft:oak_fence"))
+    _ = answer_fast(mut rig, String("setblock 4 -60 2 minecraft:oak_fence"))
+    _ = answer_fast(mut rig, String(#"summon minecraft:oak_boat 3.5 -60 2.5 {Tags:["l_boat"],leash:[I;2,-60,2]}"#))
+    rig.tick_n(3)
+    _ = answer_fast(mut rig, String(#"data merge entity @e[tag=l_boat,limit=1] {leash:[I;4,-60,2]}"#))
+    rig.tick_n(3)
+    let knot_at_4 = answer_fast(mut rig, String("execute if entity @e[type=minecraft:leash_knot,x=4.5,y=-60,z=2.5,distance=..1.5]"))
+    assert(knot_at_4.contains("Test passed"), "updating boat leash via /data must create leash_knot at new fence: {knot_at_4}")
+    _ = answer_fast(mut rig, String("setblock 2 -60 2 minecraft:air"))
+    _ = answer_fast(mut rig, String("setblock 4 -60 2 minecraft:air"))
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5l. villagers #3: Villager.postDataManipulated updates open merchant menu and resends offers.
+    _ = answer_fast(mut rig, String(#"summon minecraft:villager 0.5 -60 2.5 {Tags:["tr_vil"],NoAI:1b,VillagerData:{level:1,profession:"minecraft:farmer",type:"minecraft:plains"},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:10},sell:{id:"minecraft:bread",count:1},maxUses:16,uses:0,priceMultiplier:0.05f}]}}"#))
+    rig.tick()
+    let vil_id = last_seen(rig, c)
+    rig.send(c, interact_packet(vil_id, 0, false))
+    rig.tick()
+    let player_uuid = answer_fast(mut rig, String("data get entity Tester UUID"))
+    let bracket = player_uuid.find("[I;") ?? panic("unexpected player UUID: {player_uuid}")
+    let uuid_arr = player_uuid[bracket..]
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    _ = answer_fast(mut rig, "data merge entity @e[tag=tr_vil,limit=1] \{Gossips:[\{Target:{uuid_arr},Type:\"major_positive\",Value:20\}]\}")
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(count_heard(rig.clients[c].heard, "merchant_offers") >= 1, "postDataManipulated must resend merchant_offers to trading player: {rig.clients[c].heard}")
+    let spec_price = answer_fast(mut rig, String("data get entity @e[tag=tr_vil,limit=1] Offers.Recipes[0].specialPrice"))
+    assert(spec_price.contains("-"), "postDataManipulated must apply negative specialPrice discount: {spec_price}")
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5m. villagers #4: IronGolem.doHurtTarget runs mainhand weapon post_attack effects vs mob & player.
+    _ = answer_fast(mut rig, String(#"summon minecraft:iron_golem 6.5 -60 0.5 {Tags:["fire_golem"],equipment:{mainhand:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:enchantments":{"minecraft:fire_aspect":2}}}}}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:pillager 7.0 -60 0.5 {Tags:["golem_target"],NoAI:1b,Health:200.0f,attributes:[{id:"minecraft:max_health",base:200.0d}]}"#))
+    var target_lit = false
+    for _ in 0..40 {
+        rig.tick()
+        let fire_s = answer_fast(mut rig, String("data get entity @e[tag=golem_target,limit=1] Fire"))
+        if let colon = fire_s.find(": ") {
+            let raw = fire_s[colon + 2..].trim_suffix("s")
+            if (i32.parse(raw) ?? 0) > 0 {
+                target_lit = true
+                break
+            }
+        }
+    }
+    assert(target_lit, "IronGolem holding fire_aspect sword must ignite attacked mob")
+    _ = answer_fast(mut rig, String("kill @e[tag=golem_target]"))
+    _ = answer_fast(mut rig, String("kill @e[tag=fire_golem]"))
+    _ = answer_fast(mut rig, String("effect give Tester minecraft:resistance 10 2"))
+    _ = answer_fast(mut rig, String("tp Tester 15.5 -60 15.5 180 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    _ = answer_fast(mut rig, String(#"summon minecraft:iron_golem 15.5 -60 14.5 {Tags:["fire_golem_p"],equipment:{mainhand:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:enchantments":{"minecraft:fire_aspect":2}}}}}"#))
+    rig.tick()
+    _ = answer_fast(mut rig, String("damage @e[tag=fire_golem_p,limit=1] 1 minecraft:player_attack by Tester"))
+    var player_lit = false
+    for _ in 0..40 {
+        rig.tick()
+        let fire_p = answer_fast(mut rig, String("data get entity Tester Fire"))
+        if let colon = fire_p.find(": ") {
+            let raw = fire_p[colon + 2..].trim_suffix("s")
+            if (i32.parse(raw) ?? 0) > 0 {
+                player_lit = true
+                break
+            }
+        }
+    }
+    let dbg_hp = answer_fast(mut rig, String("data get entity Tester Health"))
+    let dbg_fire = answer_fast(mut rig, String("data get entity Tester Fire"))
+    assert(player_lit, "IronGolem holding fire_aspect sword must ignite attacked player ({dbg_hp}, {dbg_fire})")
+    _ = answer_fast(mut rig, String("effect clear Tester"))
+    _ = answer_fast(mut rig, String("effect give Tester minecraft:instant_health 1 10"))
+    _ = answer_fast(mut rig, String("tp Tester 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    _ = answer_fast(mut rig, String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 5n. worldgen-spawning #5: /worldborder set and center refresh Level.place mid-tick:
+    //     shrink border around (20, 20) to size 2 so (0, -60, 2) is immediately outside the border
+    //     within the same tick (before any rig.tick()), blocking boat placement at (0.5, -60, 2.5).
+    _ = answer_fast(mut rig, String("worldborder center 20 20"))
+    _ = answer_fast(mut rig, String("worldborder set 2"))
+    _ = answer_fast(mut rig, String("item replace entity Tester hotbar.0 with minecraft:oak_boat 1"))
+    rig.send(c, use_item(9, 0.0f32, 30.0f32))
+    let placed_outside = answer_fast(mut rig, String("execute if entity @e[type=minecraft:oak_boat]"))
+    assert(placed_outside.contains("failed"), "boat placement must observe mid-tick /worldborder shrink immediately: {placed_outside}")
+    _ = answer_fast(mut rig, String("worldborder center 0 0"))
+    _ = answer_fast(mut rig, String("worldborder set 59999968"))
+    rig.tick()
+
+    // 5o. movement #11: ServerPlayer.showEndCredits runs unRide() before removePlayerImmediately.
+    _ = answer_fast(mut rig, String("execute in minecraft:the_end run tp Tester 0.5 65 0.5"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    _ = answer_fast(mut rig, String("execute in minecraft:the_end run setblock 0 65 0 minecraft:end_portal"))
+    rig.tick_n(3)
+    rig.clients[c].listening = false
+    assert(count_heard(rig.clients[c].heard, "game_event") >= 1, "entering End exit portal for the first time must trigger showEndCredits (game_event): {rig.clients[c].heard}")
+
+    stopped(mut rig)
+    println("ok 5 core server fixes")
+}
+
+// ---- 6. RespawnConfig.read non-Float numeric yaw/pitch ----
+
+fn test_server_respawn_numeric_tags(v: Vanilla, rsa: RsaKey) {
+    let folder = "{TEMP_ROOT}/respawn_save"
+    let players_dir = "{folder}/players/data"
+    let net1 = Net.new()!
+    var s1 = open_server(v, net1, rsa, folder.copy(), true)
+    make_dir_all(players_dir.copy())!
+    s1.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players_dir.copy() }))
+    s1.open_saving(PlayerFiles { folder: players_dir.copy() }, folder.copy())
+    let port1 = s1.listen("127.0.0.1", 0)!
+    var rig1 = Rig { net: net1, server: s1, port: port1, clients: [], now: 0, loud: false }
+    let c1 = rig1.join(String("Respawner"))
+    rig1.accept_pending(c1)
+    rig1.tick()
+    let uuid_reply = answer_fast(mut rig1, String("data get entity Respawner UUID"))
+    _ = answer_fast(mut rig1, String("spawnpoint Respawner 12 -60 34 90"))
+    _ = answer_fast(mut rig1, String("save-all flush"))
+    rig1.tick()
+    stopped(mut rig1)
+
+    let pf = PlayerFiles { folder: players_dir.copy() }
+    let bracket = uuid_reply.find("[I;") ?? panic("no uuid in {uuid_reply}")
+    let Tag.IntArray(ints) = parse(uuid_reply[bracket..])! else panic("bad uuid array")
+    let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFF_FFFFi64)
+    let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFF_FFFFi64)
+    let pid = Uuid.new(most, least)
+    var io_lines = List<Entry>()
+    let now_dt = DateTime { year: 2026, month: 12, day: 10, hour: 1, minute: 2, second: 3, milli: 0 }
+    let saved = pf.load(pid, String("Respawner"), now_dt, mut io_lines)! else panic("missing saved player file")
+    var patched = saved.copy()
+    var resp = JavaHashMap<String, Tag>()
+    resp.insert(String("pos"), Tag.IntArray([12, -60, 34]))
+    resp.insert(String("dimension"), Tag.Str(String("minecraft:overworld")))
+    resp.insert(String("yaw"), Tag.Int(90))
+    resp.insert(String("pitch"), Tag.Double(15.0))
+    resp.insert(String("forced"), Tag.Byte(1))
+    patched.insert(String("respawn"), Tag.Compound(resp))
+    // Also set Invulnerable:1b on Respawner (Survival) to test bosses #4 (Warden ignores invulnerable player).
+    patched.insert(String("Invulnerable"), Tag.Byte(1))
+    pf.save(pid, String("Respawner"), Tag.Compound(patched), mut io_lines)
+
+    let net2 = Net.new()!
+    var s2 = open_server(v, net2, rsa, folder.copy(), false)
+    s2.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players_dir.copy() }))
+    s2.open_saving(PlayerFiles { folder: players_dir }, folder)
+    let port2 = s2.listen("127.0.0.1", 0)!
+    var rig2 = Rig { net: net2, server: s2, port: port2, clients: [], now: 0, loud: false }
+    let c2 = rig2.join(String("Respawner"))
+    rig2.accept_pending(c2)
+    rig2.tick()
+    let got_resp = answer_fast(mut rig2, String("data get entity Respawner respawn"))
+    assert(not got_resp.contains("Found no elements"), "RespawnConfig with Int yaw and Double pitch must load: {got_resp}")
+    assert(got_resp.contains("12") and got_resp.contains("34"), "loaded respawn pos must match [12, -60, 34]: {got_resp}")
+    // bosses #4: Survival player with Invulnerable:1b is ignored by Warden vibrations and targeting.
+    _ = answer_fast(mut rig2, String("gamemode survival Respawner"))
+    _ = answer_fast(mut rig2, String("tp Respawner 0.5 -60 0.5 0 0"))
+    rig2.tick()
+    rig2.accept_pending(c2)
+    let inv_check = answer_fast(mut rig2, String("data get entity Respawner Invulnerable"))
+    assert(inv_check.contains(": 1b"), "Respawner must have Invulnerable:1b loaded: {inv_check}")
+    _ = answer_fast(mut rig2, String(#"summon minecraft:warden 4.5 -60 0.5 {Tags:["w_inv"]}"#))
+    rig2.tick()
+    move_pos(mut rig2, c2, 2.5, -60.0, 0.5, ON_GROUND)
+    move_pos(mut rig2, c2, 3.0, -59.0, 0.5, 0u8)
+    move_pos(mut rig2, c2, 3.0, -60.0, 0.5, ON_GROUND)
+    rig2.tick_n(25)
+    let w_anger = answer_fast(mut rig2, String("data get entity @e[tag=w_inv,limit=1] anger.suspects"))
+    assert(w_anger.contains("[]") or w_anger.contains("Found no elements"), "Warden must ignore Invulnerable:1b Survival player, got {w_anger}")
+    stopped(mut rig2)
+    println("ok 6 respawn numeric yaw/pitch and Warden vs Invulnerable:1b player")
+}
+
+// ---- 7. Spawn protection (combat #6) and lightning alive filter (commands-advancements #4) ----
+
+fn test_server_spawn_protection_and_lightning(v: Vanilla, rsa: RsaKey) {
+    // 7a. combat #6: Attacking a spawn-protected armor stand skips post_piercing_attack.
+    let v_pierce = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_piercing_attack", #"[{effect:{type:"minecraft:apply_mob_effect",to_apply:"minecraft:speed",min_duration:10.0f,max_duration:10.0f,min_amplifier:0.0f,max_amplifier:0.0f}}]"#)
+    var v_sp = v_pierce.copy()
+    v_sp.world.settings.spawn_protection = 16
+    let (made_sp, cs) = one_player(v_sp, rsa, String("cal1441/spawnprot"), String("NonOp"))
+    var rig_sp = made_sp
+    // Spawn protection activates only when the server has at least one op.
+    let op_client = rig_sp.join(String("Admin"))
+    _ = op_client
+    rig_sp.console_fast(String("op Admin"))
+    rig_sp.console_fast(String("gamemode survival NonOp"))
+    rig_sp.console_fast(String("tp NonOp 0.5 -60 0.5 0 0"))
+    rig_sp.console_fast(String(#"summon minecraft:armor_stand 0.5 -60 2.0 {Tags:["prot_stand"]}"#))
+    rig_sp.console_fast(String(#"item replace entity NonOp hotbar.0 with minecraft:diamond_sword[minecraft:enchantments={"minecraft:sharpness":1}] 1"#))
+    rig_sp.tick()
+    rig_sp.accept_pending(cs)
+    let stand_id = last_seen(rig_sp, cs)
+    rig_sp.send(cs, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    rig_sp.tick()
+    let got_speed = answer_fast(mut rig_sp, String("data get entity NonOp active_effects"))
+    assert(got_speed.contains("Found no elements") or not got_speed.contains("speed"), "spawn-protected armor stand attack must not trigger post_piercing_attack: {got_speed}")
+    // Deop Admin so spawn protection turns off and confirm the same attack now triggers post_piercing_attack.
+    rig_sp.console_fast(String("deop Admin"))
+    rig_sp.send(cs, packet(ServerboundAttack { entity_id: stand_id }, State.Play))
+    rig_sp.tick()
+    let got_speed_after = answer_fast(mut rig_sp, String("data get entity NonOp active_effects"))
+    assert(got_speed_after.contains("speed"), "unprotected armor stand attack must trigger post_piercing_attack: {got_speed_after}")
+    stopped(mut rig_sp)
+
+    // 7b. commands-advancements #4: lightning_strike entity_struck excludes entities killed by the bolt.
+    let v_bolt = with_advancement(v, "test", "bolt_struck_pig", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{lightning:{type_specific:{type:"minecraft:lightning",entity_struck:{type:"minecraft:pig"}}}}}},requirements:[["hit"]]}"#)
+    let (made_b, cb) = one_player(v_bolt, rsa, String("cal1441/bolt"), String("Zeus"))
+    var rig_b = made_b
+    rig_b.console_fast(String("gamemode survival Zeus"))
+    rig_b.console_fast(String("tp Zeus 0.5 -60 0.5 0 0"))
+    rig_b.console_fast(String("advancement revoke Zeus everything"))
+    rig_b.tick()
+    rig_b.accept_pending(cb)
+    _ = answer_fast(mut rig_b, String("difficulty peaceful"))
+    _ = answer_fast(mut rig_b, String(#"summon minecraft:pig 4.5 -60 0.5 {Tags:["fragile_pig"],NoAI:1b,Health:1.0f}"#))
+    _ = answer_fast(mut rig_b, String("summon minecraft:lightning_bolt 4.5 -60 0.5"))
+    rig_b.tick_n(12)
+    let struck_dead = answer_fast(mut rig_b, String(#"execute if entity @a[name=Zeus,advancements={test:bolt_struck_pig=true}]"#))
+    assert(not struck_dead.contains("Test passed"), "lightning_strike entity_struck must not match pig killed by bolt: {struck_dead}")
+    stopped(mut rig_b)
+    println("ok 7 spawn protection and lightning alive filter")
+}
+
+// ---- 8. Dynamic movement tags (movement #9), Bell ArmorStand raider (villagers #5),
+//         Raid non-player hero (villagers #6), and riding mob tick enchantments ----
+
+fn test_server_dynamic_tags_and_raids(v: Vanilla, rsa: RsaKey) {
+    var v_tags = entity_tagged(v, "minecraft:fall_damage_immune", "minecraft:player")
+    v_tags = entity_tagged(v_tags, "minecraft:can_breathe_under_water", "minecraft:player")
+    v_tags = entity_tagged(v_tags, "minecraft:raiders", "minecraft:armor_stand")
+    v_tags = with_enchantment_effect(v_tags, "minecraft:respiration", "minecraft:tick", #"[{effect:{type:"minecraft:apply_mob_effect",to_apply:"minecraft:speed",min_duration:2.0f,max_duration:2.0f,min_amplifier:0.0f,max_amplifier:0.0f}}]"#)
+
+    // Seed an ongoing raid at post_ticks == 40 with hero_pig's UUID (77, 88, 99, 111) so it wins
+    // on tick 1 immediately after hero_pig is summoned (before Tagger joins).
+    let hero_most = (77i64 << 32) | (88i64 & 0xFFFF_FFFFi64)
+    let hero_least = (99i64 << 32) | (111i64 & 0xFFFF_FFFFi64)
+    var raid = Raid.new(99, (2, -60, 0), 2, 1234i64)
+    raid.status = ONGOING
+    raid.active = true
+    raid.started = true
+    raid.groups = 1
+    raid.groups_spawned = 1
+    raid.omen = 1
+    raid.cooldown = 0
+    raid.post_ticks = 40
+    raid.add_hero((hero_most, hero_least))
+    v_tags.world.dims[0].raids.put(raid)
+
+    let net = Net.new()!
+    let server = open_server(v_tags, net, rsa, "{WORLDS}/cal1441/tags", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.settle()
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    // Summon hero_pig before Tagger joins (chunk (0, 0) isn't loaded yet, so the raid waits until
+    // Tagger joins and loads chunk (0, 0), then immediately awards Hero of the Village to hero_pig).
+    _ = answer_fast(mut rig, String(#"summon minecraft:pig 2.5 -60 0.5 {Tags:["hero_pig"],NoAI:1b,UUID:[I;77,88,99,111]}"#))
+    let c = rig.join(String("Tagger"))
+    rig.console_fast(String("gamemode survival Tagger"))
+    rig.console_fast(String("tp Tagger 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // 8a. villagers #6: Raid victory applies Hero of the Village to non-player LivingEntity hero.
+    let hero_fx = answer_fast(mut rig, String("data get entity @e[tag=hero_pig,limit=1] active_effects"))
+    assert(hero_fx.contains("hero_of_the_village"), "raid victory must apply hero_of_the_village to non-player LivingEntity hero: {hero_fx}")
+    _ = answer_fast(mut rig, String("kill @e[tag=hero_pig]"))
+
+    // 8b. movement #9: Player in #minecraft:fall_damage_immune takes 0 fall damage.
+    _ = answer_fast(mut rig, String("damage Tagger 10 minecraft:fall"))
+    rig.tick()
+    let hp_after_fall = parse_float_reply(answer_fast(mut rig, String("data get entity Tagger Health")))
+    assert(hp_after_fall == 20.0, "player in #fall_damage_immune must take 0 fall damage, got HP {hp_after_fall}")
+
+    // 8c. movement #9: Player in #minecraft:can_breathe_under_water does not lose Air underwater.
+    _ = answer_fast(mut rig, String("fill 0 -60 0 0 -58 0 minecraft:water"))
+    rig.tick_n(10)
+    let air_reply = answer_fast(mut rig, String("data get entity Tagger Air"))
+    assert(air_reply.contains(": 300"), "player in #can_breathe_under_water must stay at Air 300 underwater: {air_reply}")
+    _ = answer_fast(mut rig, String("fill 0 -60 0 0 -58 0 minecraft:air"))
+    rig.tick()
+
+    // 8d. villagers #5: BellBlockEntity checks ArmorStand against #minecraft:raiders and applies Glowing.
+    _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:bell"))
+    _ = answer_fast(mut rig, String(#"summon minecraft:armor_stand 4.5 -60 2.5 {Tags:["raider_stand"]}"#))
+    rig.tick()
+    _ = answer_fast(mut rig, String("setblock 0 -60 3 minecraft:redstone_block"))
+    rig.tick_n(50)
+    let stand_glow = answer_fast(mut rig, String("data get entity @e[tag=raider_stand,limit=1] active_effects"))
+    assert(stand_glow.contains("glowing"), "bell must apply glowing to ArmorStand in #minecraft:raiders: {stand_glow}")
+    _ = answer_fast(mut rig, String("setblock 0 -60 3 minecraft:air"))
+    _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:air"))
+    _ = answer_fast(mut rig, String("kill @e[tag=raider_stand]"))
+    rig.tick()
+
+    // 8e. Riding mob tick enchantments via prepare_next_rider: a pig riding a boat wearing a
+    //     respiration helmet gets speed from minecraft:tick while mounted.
+    _ = answer_fast(mut rig, String(#"summon minecraft:oak_boat 3.5 -60 0.5 {Tags:["ride_boat"]}"#))
+    _ = answer_fast(mut rig, String(#"summon minecraft:pig 3.5 -60 0.5 {Tags:["ride_pig"],NoAI:1b,equipment:{head:{id:"minecraft:iron_helmet",count:1,components:{"minecraft:enchantments":{"minecraft:respiration":1}}}}}"#))
+    rig.tick()
+    _ = answer_fast(mut rig, String("ride @e[tag=ride_pig,limit=1] mount @e[tag=ride_boat,limit=1]"))
+    rig.tick_n(4)
+    let pig_fx = answer_fast(mut rig, String("data get entity @e[tag=ride_pig,limit=1] active_effects"))
+    assert(pig_fx.contains("speed"), "riding mob must run minecraft:tick enchantment effects while mounted: {pig_fx}")
+
+    stopped(mut rig)
+    println("ok 8 dynamic tags, bell armor stand raider, raid non-player hero, riding tick enchantments")
+}
