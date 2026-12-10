@@ -71,7 +71,7 @@ import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, Message
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.contain.{Budget, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
-import server.commands.{RestartAsk, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
+import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.config.{RESTART_REJOIN}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
@@ -3906,6 +3906,8 @@ impl ThreadTask for ProgressLoad {
 /// connections it's readying to adopt, with no sockets yet.
 struct HotRestart {
     asked: RestartAsk? = none
+    update_asked: UpdateAsk? = none
+    upgrade_asked: UpgradeAsk? = none
     staged: List<Connection> = List<Connection>()
     // The staged players' advancements being made, `load_progress`, and how many are to come.
     progress: Receiver<(Uuid, PlayerAdvancements, List<Entry>)>? = none
@@ -4056,6 +4058,38 @@ impl Network {
     /// The restart asked for, taken.
     pub fn take_restart(mut self) -> RestartAsk? {
         return self.hot.asked.take()
+    }
+
+    /// Queues an `update` command for the server loop's background updater (CAL-1544).
+    pub fn ask_update(mut self, ask: own UpdateAsk) {
+        if self.hot.update_asked == none {
+            self.hot.update_asked = some(ask)
+        }
+    }
+
+    /// Takes a queued `update` command, if any.
+    pub fn take_update(mut self) -> UpdateAsk? {
+        return self.hot.update_asked.take()
+    }
+
+    /// Queues an `upgrade` command for the server loop's background updater (CAL-1545).
+    pub fn ask_upgrade(mut self, ask: own UpgradeAsk) {
+        if self.hot.upgrade_asked == none {
+            self.hot.upgrade_asked = some(ask)
+        }
+    }
+
+    /// Takes a queued `upgrade` command, if any.
+    pub fn take_upgrade(mut self) -> UpgradeAsk? {
+        return self.hot.upgrade_asked.take()
+    }
+
+    /// Cleanly disconnects all players with `reason`, saves the world, and halts the server so
+    /// the main loop can start the upgraded binary (CAL-1545).
+    pub fn stop_for_upgrade(mut self, reason: own String) {
+        self.hot.rejoin = reason
+        self.restart.restarting = true
+        self.stop()
     }
 
     /// Why a hot restart can't hand the players over, or none: a replay or a recording, which
@@ -76790,6 +76824,51 @@ impl Network {
                         _ => String("Restarting the server"),
                     }), true)
                     self.ask_restart(ask)
+                    result = 1
+                }
+            },
+            // Calcite's own: same-MC-version self-update with hot restart (CAL-1544).
+            Parsed.Update(ask) => {
+                let is_check = match ask {
+                    UpdateAsk.Check => true,
+                    _ => false,
+                }
+                let may_run = is_check or match source.output {
+                    Output.Console => true,
+                    Output.Rcon => self.hot.rcon_into,
+                    _ => true,
+                }
+                if not may_run {
+                    done = some(Failure.alone(Component.literal("update from RCON needs restart-into-from-rcon=true in calcite.properties")))
+                } else {
+                    self.success(source, Component.literal(match ask {
+                        UpdateAsk.Check => String("Checking for Calcite updates..."),
+                        UpdateAsk.Rollback => String("Rolling back to previous Calcite binary..."),
+                        UpdateAsk.Apply(_, _, _) => String("Checking and downloading Calcite update..."),
+                    }), not is_check)
+                    self.ask_update(ask)
+                    result = 1
+                }
+            },
+            // Calcite's own: cross-MC-version upgrade with backup and cold restart (CAL-1545).
+            Parsed.Upgrade(ask) => {
+                let is_check = match ask {
+                    UpgradeAsk.Check => true,
+                    _ => false,
+                }
+                let may_run = is_check or match source.output {
+                    Output.Console => true,
+                    Output.Rcon => self.hot.rcon_into,
+                    _ => true,
+                }
+                if not may_run {
+                    done = some(Failure.alone(Component.literal("upgrade from RCON needs restart-into-from-rcon=true in calcite.properties")))
+                } else {
+                    self.success(source, Component.literal(match ask {
+                        UpgradeAsk.Check => String("Checking for newer Minecraft versions..."),
+                        UpgradeAsk.Apply(_, _, _, _) => String("Starting Calcite upgrade..."),
+                    }), not is_check)
+                    self.ask_upgrade(ask)
                     result = 1
                 }
             },
