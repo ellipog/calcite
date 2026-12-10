@@ -1,0 +1,112 @@
+/// Audit Round 44 (CAL-1527): 26.4 live-session parity unit tests:
+/// - 26.4 `StructureStart` without `"id"` field (`StructureStart.createTag` / `SerializableChunkData`
+///   `unpackStructureStart`): `start_ids_read`, `read_structures`, `Scheduler.read_saved_starts`
+/// - `Living.detect_equipment` suppressing `Shown.Worn` / `Shown.Event(55)` when `body.removed`
+///   (Peaceful-despawned `VillageSiege` zombie)
+/// - `Living.check_fall_along` (`Entity.applyEffectsFromBlocks` 26.4 `stepOn` -> `inside` -> `fallOn`)
+module test.audit_r44
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import server.log.{Entry}
+import server.play.{block_states}
+import storage.chunk.{ChunkFormat}
+import test.support.hostile.{load_vanilla_data}
+import world.attributes.{Wearing}
+import world.body.{BodyFacts, EntitySound}
+import world.collision.{CollisionBlocks}
+import world.inside.{Movement}
+import world.living.{LivingFacts}
+import world.mob.{Mob, SILVERFISH, ZOMBIE}
+import world.movement.{MovementStates}
+import world.pos.{ChunkPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+import worldgen.jigsaw.{ElementChecks}
+import worldgen.pieces.{read_structures, start_ids_read}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("audit_r44: {msg}")
+    }
+}
+
+struct EggFloor {
+    egg: u32
+}
+
+impl CollisionBlocks for EggFloor {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= -60 { self.egg } else { 0u32 })
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        return none
+    }
+}
+
+struct NoWear {}
+
+impl Wearing for NoWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // 1. 26.4 `StructureStart` without `"id"` field loads via its map key (`cal1451-shapes`).
+    let fmt = ChunkFormat.new(v.registries.value)!
+    let saved_264 = parse(String(#"{starts:{"minecraft:mineshaft":{ChunkX:1,ChunkZ:6,references:0,Children:[{id:"minecraft:mscorridor",BB:[I;16,10,96,24,14,104],O:0,GD:0,MST:0,hr:0b,sc:0b,hps:0b,Num:0}]}},References:{}}"#))!
+    check(start_ids_read(fmt, saved_264.copy()), String("26.4 start without id must pass start_ids_read"))
+    var checks = ElementChecks {}
+    var logs = List<Entry>()
+    let reloaded = read_structures(fmt, saved_264, ChunkPos { x: 1, z: 6 }, mut checks, mut logs)!
+    let Tag.Compound(rm) = reloaded else panic("reloaded not compound")
+    let Tag.Compound(rs) = rm["starts"] else panic("reloaded missing starts")
+    check(rs.contains("minecraft:mineshaft"), String("26.4 start without id must survive read_structures"))
+
+    // 2. `Living.detect_equipment` suppresses `Shown.Worn` when `body.removed == true` (`cal1438-siege-peaceful`).
+    var z = Mob.made(lf, mf, ZOMBIE, 0u32, 237, 237i64, 0.5, -60.0, 0.5)
+    z.living.equipment[0] = some(parse(String(#"{id:"minecraft:iron_shovel",count:1}"#))!)
+    z.living.body.removed = true
+    z.living.detect_equipment(NoWear {}, 0)
+    check(z.living.shown.is_empty(), String("removed mob must not emit Shown.Worn from detect_equipment"))
+
+    // 3. `Living.move_self` defers fall checks to `Living.check_fall_along` (`Entity.java:962-983`, `cal1470-world`).
+    let egg = f.default_state(f.block_named(String("minecraft:turtle_egg")) ?? panic("turtle_egg"))
+    let floor = EggFloor { egg: egg }
+    var sf = Mob.made(lf, mf, SILVERFISH, 0u32, 13, 13i64, 4.5, -59.35, 0.5)
+    var sounds = List<EntitySound>()
+    sf.living.move_self(lf, f, m, t, floor, 0.0, -0.3, 0.0, false, mut sounds)
+    check(sf.living.shown.is_empty(), String("move_self must not emit EggFall before stepOn/applyEffectsFromBlocks"))
+    let landed_y = sf.living.body.y
+    sf.living.check_fall_along(lf, f, m, t, floor, [Movement { from: (4.5, -59.35, 0.5), to: (4.5, landed_y, 0.5) }], mut sounds)
+    check(not sf.living.shown.is_empty(), String("check_fall_along must emit EggFall after applyEffectsFromBlocks"))
+
+    println("ok")
+}
