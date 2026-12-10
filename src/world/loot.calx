@@ -22,6 +22,7 @@ import chat.component.{Component}
 import command.item_test.{ALWAYS, COUNT_IN, HAS, HOLDS, ITEM_IN, ITEM_IS, ItemTerm, ItemTest, VALUE_IS}
 import java.fraction.{Fraction, ONE, ZERO}
 import java.number.{parse_int}
+import java.uuid.{Uuid}
 import nbt.path.{compare_nbt, parse as parse_path}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, FLIGHT, HIDDEN, Tag, calcite_mark, calcite_mark_of, flight_duration, is_calcite_mark, read_any}
@@ -35,6 +36,7 @@ import world.be_components.{collect_components}
 import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
 import world.attributes.{group_has, slot_names}
 import world.block_level.{BlockLevel}
+import world.body.{Body}
 import world.lent_world.{LentWorld}
 import world.collision.{Aabb}
 import world.crafting.{dye_name, mixed_dyes}
@@ -164,8 +166,9 @@ impl Loot {
     /// `damage_type` registry, as in a test.
     pub fn damage_tagged(self, kind: i32, name: String) -> bool? {
         let at = self.registries.value.find(String("damage_type")) else return none
+        let full = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
         for tag in self.registries.value.synced[at].tags {
-            if tag.name.to_string() == name {
+            if tag.name.to_string() == full {
                 return some(tag.values.contains(kind))
             }
         }
@@ -177,8 +180,9 @@ impl Loot {
         return self.entry(TABLES, name)
     }
 
-    /// What every one of its tables, predicates, modifiers, providers, trades, slot sources and
-    /// trial spawner configs reads of the world, `WorldReads` (CAL-678).
+    /// What every one of its tables, predicates, modifiers, providers, trades, slot sources,
+    /// trial spawner configs and enchantment requirements reads of the world, `WorldReads`
+    /// (CAL-678, CAL-29).
     pub fn world_reads(self) -> WorldReads {
         var out = WorldReads()
         for kind in 0..self.places.len() {
@@ -187,6 +191,9 @@ impl Loot {
                     reads_in(t, mut out)
                 }
             }
+        }
+        for r in self.enchanting.requirements {
+            reads_in(r, mut out)
         }
         return out
     }
@@ -501,6 +508,11 @@ pub struct LootEntity {
     pub raider: (bool, bool)? = none
     /// Whether it's a `LivingEntity`, which an equipment predicate holds only of (CAL-519).
     pub living: bool = true
+    /// Whether this entity type has no inventory/container/equipment slots (`Entity.getSlot`
+    /// always returns null except optional slot 0 in `slot_zero`, such as fireballs and arrows),
+    /// so slot queries resolve without reporting missing (CAL-29).
+    pub no_slots: bool = false
+    pub slot_zero: Tag? = none
     pub slots: List<(String, List<Tag?>)>? = none
     /// A player's experience level; of the stats, recipes and advancements asked of them, each
     /// stat's type, ID and value, each recipe's ID and whether they know it, and each
@@ -512,6 +524,60 @@ pub struct LootEntity {
     pub recipes: List<(String, bool)>? = none
     pub advancements: List<(String, bool, List<(String, bool)>)>? = none
     pub input: u8? = none
+}
+
+/// Captures a complete `LootEntity` snapshot of a non-living entity of `kind` from its `Body` `b`
+/// and saved NBT `saved` before it is removed from its level (CAL-29), including `in_water`,
+/// `stepping_on`, `at`, `tags`, `holder`, `components`, `data` (without `id`), `no_slots`,
+/// optional slot 0 item `slot_zero` (for arrows and fireballs), `passengers`, and `vehicle`.
+pub fn nonliving_snapshot(kind: own String, b: Body, saved: Tag, slot_zero: own Tag?) -> LootEntity {
+    var e = LootEntity { kind: kind, living: false, id: some(b.id), at: some((b.x, b.y, b.z)), on_fire: b.burning(false), on_ground: b.on_ground, in_water: some(b.in_water), fall_flying: some(false), sneaking: some(false), sprinting: some(false), swimming: some(false) }
+    e.moved_x = b.vx
+    e.moved_y = b.vy
+    e.moved_z = b.vz
+    e.fall_distance = b.fall
+    e.stepping_on = some(b.stood_on())
+    e.tick_count = b.tick_count
+    e.name_known = true
+    e.custom_name = b.custom_name_tag()
+    var tags = List<String>()
+    if let held = b.extras.find("Tags") {
+        if let Tag.List(items) = held {
+            for t in items {
+                if let Tag.Str(s) = t {
+                    tags.push(s.copy())
+                }
+            }
+        }
+    }
+    e.tags = some(tags)
+    e.holder = some(Uuid.new(b.uuid.0, b.uuid.1).to_string())
+    e.has_vehicle = b.vehicle != none
+    e.effects = some(List<(String, i32, i32, bool, bool)>())
+    e.target = some(List<LootEntity>())
+    e.no_slots = true
+    e.slot_zero = slot_zero
+    var components = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = saved {
+        if m.contains("CustomName") {
+            components.insert(String("minecraft:custom_name"), m["CustomName"].copy())
+        }
+        if m.contains("data") {
+            components.insert(String("minecraft:custom_data"), m["data"].copy())
+        } else {
+            components.insert(String("minecraft:custom_data"), Tag.Compound(JavaHashMap<String, Tag>()))
+        }
+        var t = m.copy()
+        _ = t.remove("id")
+        e.data = some(Tag.Compound(t))
+    } else {
+        components.insert(String("minecraft:custom_data"), Tag.Compound(JavaHashMap<String, Tag>()))
+        e.data = some(Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    e.components = some(components)
+    e.passengers = some(List<LootEntity>())
+    e.vehicle = some(List<LootEntity>())
+    return e
 }
 
 // A stack as loot makes it, `ItemStack`: its item, its count, which a modifier can take to 0 and
@@ -3100,18 +3166,33 @@ fn slot_walk(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, depth:
                     }
                 } else {
                     let e = looted_entity(params, from) else return true
-                    let had = e.slots.copy() else {
-                        roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
-                        return true
-                    }
-                    var found = false
-                    for (name, stacks) in had {
-                        if name == range and not found {
-                            given = stacks.copy()
-                            found = true
+                    if let had = e.slots.copy() {
+                        var found = false
+                        for (name, stacks) in had {
+                            if name == range and not found {
+                                given = stacks.copy()
+                                found = true
+                            }
                         }
-                    }
-                    if not found {
+                        if not found {
+                            if e.no_slots {
+                                if let s0 = e.slot_zero.copy() {
+                                    if (range_slots(range.copy()) ?? List<i32>()).contains(0) {
+                                        given.push(some(s0))
+                                    }
+                                }
+                            } else {
+                                roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
+                                return true
+                            }
+                        }
+                    } else if e.no_slots {
+                        if let s0 = e.slot_zero.copy() {
+                            if (range_slots(range.copy()) ?? List<i32>()).contains(0) {
+                                given.push(some(s0))
+                            }
+                        }
+                    } else {
                         roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
                         return true
                     }
@@ -3325,7 +3406,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         }
     } else if kind == "minecraft:apply_bonus" {
         if params.has_tool {
-            let lv = enchantment_level(loot, params.tool, text_of(m, "enchantment"))
+            let lv = enchantment_level(loot, params.tool, whole_name(text_of(m, "enchantment")))
             s.count = bonus_count(m, mut random, s.count, lv)
         }
     } else if kind == "minecraft:enchanted_count_increase" {
@@ -3937,7 +4018,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:copy_custom_data" {
         // `CopyCustomDataFunction` (CAL-320): from the data of its `source`, each of its `ops`
         // copying what its `source` path finds into the stack's `custom_data` at its `target` path.
-        if let from = custom_source(mut roll, params, tag_field(m, "source") ?? Tag.End) {
+        if let from = custom_source(level.roll_world(), mut roll, params, tag_field(m, "source") ?? Tag.End) {
             s = copied_custom_data(loot, s, from, tag_field(m, "ops") ?? Tag.End)
         }
     } else if kind == "minecraft:set_attributes" {
@@ -4691,7 +4772,7 @@ fn smelted(loot: Loot, stack: own Stack, each: bool) -> Stack {
 
 // `ApplyBonusCount`'s formula on `count` at the enchantment's level `lv`.
 fn bonus_count<R: RandomSource>(m: JavaHashMap<String, Tag>, random: mut R, count: i32, lv: i32) -> i32 {
-    let formula = text_of(m, "formula")
+    let formula = whole_name(text_of(m, "formula"))
     let parameters = if m.contains("parameters") { m["parameters"].copy() } else { Tag.End }
     if formula == "minecraft:binomial_with_bonus_count" {
         let Tag.Compound(p) = parameters else return count
@@ -5085,10 +5166,6 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                 // `tags`, each a damage type tag, `#` and its name, its type's in or isn't,
                 // `TagPredicate`, of those world.damage keeps (D439), or, where its type's given,
                 // any the world's registry has, a pack's among them (CAL-675).
-                let known = params.damage_tags else {
-                    roll.miss(String("Damage type tags in loot"))
-                    return false
-                }
                 let Tag.List(wanted) = value else return false
                 for w in wanted {
                     let Tag.Compound(t) = w else return false
@@ -5099,6 +5176,10 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                     let held = match tagged {
                         some(h) => h,
                         none => {
+                            let known = params.damage_tags else {
+                                roll.miss(String("Damage type tags in loot"))
+                                return false
+                            }
                             let bit = damage_tag_bit(id.copy()) else {
                                 roll.miss("The damage type tag {id} in loot")
                                 return false
@@ -5814,33 +5895,68 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
                 return false
             }
         } else if key == "minecraft:team" {
-            // `TeamPredicate`: on a team of the name given (CAL-494).
-            if not e.team_known {
-                roll.miss(String("An entity's team, in loot, where it isn't known"))
-                return false
-            }
+            // `TeamPredicate`: on a team of the name given (CAL-494), falling back to the
+            // level's lent scoreboard teams when the caller didn't pre-populate teams (CAL-29).
             let Tag.Str(wanted) = value else return false
-            if e.team != some(wanted.copy()) {
+            if e.team_known {
+                if e.team != some(wanted.copy()) {
+                    return false
+                }
+            } else if let w = level.roll_world() {
+                let h = e.holder else return false
+                let team = w.value.teams.find(h) else return false
+                if team != wanted {
+                    return false
+                }
+            } else {
+                roll.miss(String("An entity's team, in loot, where it isn't known"))
                 return false
             }
         } else if key == "minecraft:slots" {
             // `EntitySlotsPredicate`: for each slot range, one of the slots of it the entity has,
             // `getSlot`, holding the item predicate (CAL-494).
             let Tag.Compound(ranges) = value else return false
+            if e.slots == none and e.no_slots {
+                for (range, wanted) in ranges {
+                    var any = false
+                    if let s0 = e.slot_zero.copy() {
+                        if (range_slots(range.copy()) ?? List<i32>()).contains(0) {
+                            if item_matches(loot, mut roll, wanted.copy(), some(s0)) {
+                                any = true
+                            }
+                        }
+                    }
+                    if not any {
+                        return false
+                    }
+                }
+                continue
+            }
             let had = e.slots.copy() else {
                 roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
                 return false
             }
             for (range, wanted) in ranges {
                 var any = false
+                var found_range = false
                 for (name, stacks) in had {
                     if name != range {
                         continue
                     }
+                    found_range = true
                     for st in stacks {
                         if item_matches(loot, mut roll, wanted.copy(), st.copy()) {
                             any = true
                             break
+                        }
+                    }
+                }
+                if not found_range and e.no_slots {
+                    if let s0 = e.slot_zero.copy() {
+                        if (range_slots(range.copy()) ?? List<i32>()).contains(0) {
+                            if item_matches(loot, mut roll, wanted.copy(), some(s0)) {
+                                any = true
+                            }
                         }
                     }
                 }
@@ -6264,21 +6380,27 @@ fn location_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B,
 // `structureManager().getStructureWithPieceAt(pos, structures).isValid()` at x, y, z (CAL-221):
 // whether one of `structures`, a holder set of structures, has a valid start, among those the
 // chunk there references, with a piece whose box holds the block, a structure tag's by the
-// `worldgen/structure` registry's tags in `items` (CAL-334). A chunk it reads that isn't held,
-// which vanilla would load, is said to be missing. `startsForStructure` reads each chunk
+// `worldgen/structure` registry's tags in `items` (CAL-334). `startsForStructure` reads each chunk
 // with a start of a structure of the set the block's chunk refers to, for `STRUCTURE_STARTS`, in
-// turn (CAL-828).
+// turn (CAL-828, CAL-29), synchronously reading unheld start chunks as vanilla does.
 fn structures_hold<B: BlockAccess + BlockLevel>(level: B, items: ItemCodecs, roll: mut Roll, given: Tag, x: i32, y: i32, z: i32) -> bool {
-    let found = level.structures_with_piece_at(x, y, z) else {
-        roll.miss(String("Structures in a chunk that isn't held"))
-        return false
-    }
-    for id in level.structures_referred_at(x, z) {
+    let referred = level.structures_referred_at(x, z)
+    var matched = false
+    for id in referred {
         if structure_among(items, mut roll, given, [id.copy()]) {
             level.read_structure_starts(x, z, id.copy())
+            if not matched and level.structure_has_piece_at(x, y, z, id.copy()) {
+                matched = true
+            }
         }
     }
-    return structure_among(items, mut roll, given, found)
+    if matched {
+        return true
+    }
+    if referred.is_empty() {
+        return structure_among(items, mut roll, given, List<String>())
+    }
+    return false
 }
 
 // Whether a structure of `found`, by ID, is in `set`, a structure `HolderSet`: an ID, a tag after
@@ -6808,7 +6930,7 @@ fn int_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
             if kind == "minecraft:storage" {
                 // `StorageValue`: the one number the path finds, `intValue`, else the fallback
                 // (CAL-364).
-                if let n = stored_number(params, m) {
+                if let n = stored_number(params, level.roll_world(), m) {
                     return some(n.number_int() ?? 0)
                 }
                 return int_field(loot, f, level, mut random, params, mut roll, m, "fallback")
@@ -6940,7 +7062,7 @@ fn float_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fac
             if kind == "minecraft:storage" {
                 // `StorageValue`: the one number the path finds in the storage, `floatValue`, else
                 // the fallback.
-                if let n = stored_number(params, m) {
+                if let n = stored_number(params, level.roll_world(), m) {
                     return some(n.number_float() ?? 0.0f32)
                 }
                 return float_input(loot, f, level, mut random, params, mut roll, m, "fallback")
@@ -7080,14 +7202,14 @@ fn weighted_pick<R: RandomSource>(random: mut R, m: JavaHashMap<String, Tag>) ->
 
 // `StoredNumberAccess.getNumericTag` (CAL-364): the one number `m`'s `path` finds in its
 // `storage`, as the context's command storage holds it, else `none`.
-fn stored_number(params: LootParams, m: JavaHashMap<String, Tag>) -> Tag? {
+fn stored_number(params: LootParams, lent: Shared<LentWorld>?, m: JavaHashMap<String, Tag>) -> Tag? {
     let id = text_of(m, "storage")
     let written = text_of(m, "path")
     let path = match parse_path(written) {
         ok(p) => p,
         err(_) => return none,
     }
-    let data = storage_of(params, id) ?? Tag.Compound(JavaHashMap<String, Tag>())
+    let data = storage_of(params, lent, id) ?? Tag.Compound(JavaHashMap<String, Tag>())
     let found = match path.get(data) {
         ok(list) => list,
         err(_) => return none,
@@ -7188,7 +7310,7 @@ fn nameable_block(f: Facts, state: u32?) -> bool {
 // no such entity; the block entity's, where it's given; a command storage's, as the caller gave
 // it (CAL-494). A storage the caller didn't give, a block entity's data the caller didn't give and
 // an entity's Calcite doesn't know are said to be missing.
-fn custom_source(roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
+fn custom_source(lent: Shared<LentWorld>?, roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
     var target = String()
     match source {
         Tag.Str(name) => target = name.copy(),
@@ -7198,7 +7320,7 @@ fn custom_source(roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
                 // `StorageNbtProvider`: the command storage `source`, as its caller gave it, empty
                 // where it's never been written (CAL-494).
                 let id = text_of(p, "source")
-                if let held = storage_of(params, id) {
+                if let held = storage_of(params, lent, id) {
                     return some(held)
                 }
                 roll.miss(String("A command storage in loot where its caller didn't give it"))
@@ -8398,10 +8520,10 @@ fn score_of(params: LootParams, lent: Shared<LentWorld>?, holder: String, object
 }
 
 // The command storage `id` as the context has it (CAL-802): what its caller gave, else what the
-// level was lent, an empty compound where nothing's stored as it, as `CommandStorage.get` gives
-// it. None where neither has it: its caller didn't give it, or its namespace wasn't read when the
-// level was lent the storage.
-fn storage_of(params: LootParams, id: String) -> Tag? {
+// level was lent, given the roll or via `BlockLevel.roll_world` (CAL-29), an empty compound where
+// nothing's stored as it, as `CommandStorage.get` gives it. None where neither has it: its caller
+// didn't give it, or its namespace wasn't read when the level was lent the storage.
+fn storage_of(params: LootParams, lent: Shared<LentWorld>?, id: String) -> Tag? {
     var found: Tag? = none
     for (name, held) in params.storages {
         if name == id {
@@ -8411,7 +8533,7 @@ fn storage_of(params: LootParams, id: String) -> Tag? {
     if found != none {
         return found
     }
-    let w = params.world else return none
+    let w = params.world.copy() ?? lent.copy() else return none
     let parsed = match Identifier.parse(id) {
         ok(i) => i,
         err(_) => return none,
@@ -8808,7 +8930,7 @@ pub struct LentEnvironment {
 // asked of the level only now, as vanilla reads it, its chunk asked for where some biome sets it
 // (CAL-1177); else the dimension's. None where there's no environment lent or no such attribute.
 fn lent_reading<B: BlockLevel>(level: B, params: LootParams, name: String) -> Reading? {
-    let lent = params.environment else return none
+    let lent = params.environment else return level.roll_attribute(name, params.origin)
     let at = find_attribute(name.copy()) else return none
     var positional = true
     for (n, _type, flags) in environment_attributes() {
@@ -8836,7 +8958,6 @@ fn lent_reading<B: BlockLevel>(level: B, params: LootParams, name: String) -> Re
     env.invalidate()
     return some(env.reading(at, biome, lent.value.clocks, lent.value.rain, lent.value.thunder))
 }
-
 
 /// An environment attribute as `getValue(context, attribute)` reads it where a roll is (CAL-678,
 /// CAL-849): the dimension.s value, `getDimensionValue`, and, where it.s positional, each biome.s

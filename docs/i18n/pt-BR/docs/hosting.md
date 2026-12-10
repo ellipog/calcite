@@ -40,20 +40,21 @@ Depois que o servidor antigo solta o controle, ele sai ou, se for o processo pel
 
 ### Quanto tempo leva {#how-long-it-takes}
 
-Medido no Linux com um i9-13900K que outras builds também estavam usando, em um mundo superplano novo com distância de renderização 4. "Congelamento até a entrega" vai de quando o servidor antigo parou de rodar ticks até quando o novo processo estava com os jogadores, como o servidor registra no log. "Intervalo" é o maior tempo que um cliente ficou sem receber um pacote.
+O novo processo começa enquanto o servidor antigo ainda está rodando, e o antigo só congela depois que o novo avisa que está aquecido ([D2268](decisions.md)). Assim, os jogadores esperam pelo salvamento e pela entrega, não pela inicialização de um servidor.
 
-| Jogadores | Modo | Congelamento até a entrega | Intervalo que um cliente viu |
-| --- | --- | --- | --- |
-| 2 | online, criptografado, comprimido (`src/rig/hot_restart.calx`), `restart` | 347 ms | 296 ms |
-| 2 | o mesmo, SIGUSR2 pelo retentor | 254 ms | 184 ms |
-| 2 | o mesmo, um jogador sem ler os pacotes, com 11 MB na fila para ele (o servidor espera até 1 s para a fila esvaziar) | 1280 ms | |
-| 2 | o mesmo, depois de `view-distance`, `simulation-distance` e `difficulty` mudarem, aplicados no jogo | 427 ms | |
-| 2 | o mesmo, depois de um datapack mudar os registros, os dois jogadores configurados de novo | 400 ms | |
-| 1 | como PID 1, com o salvamento forçado a demorar 25 s | 25297 ms | 10002 ms |
-| 8 | offline, comprimido, andando (`src/rig/swarm.calx`), primeiro `restart` | 446 ms | |
-| 8 | o mesmo, um segundo `restart` 10 s depois | 366 ms | |
+Medido com `src/rig/hot_restart.calx` na build de release, no Linux em Docker sob WSL 2 com 16 threads e a máquina ociosa: 2 jogadores online, criptografados e comprimidos, em um mundo superplano novo com distância de renderização 4. "Congelamento até a entrega" vai de quando o servidor antigo parou de rodar ticks até quando o novo processo estava com os jogadores, como o servidor registra no log, na mediana de 6 execuções.
 
-A maior parte do tempo vai para a inicialização do novo processo: ler os datapacks, montar os registros e carregar o mundo. Um mundo maior, mais datapacks ou mais chunks de jogadores para carregar deixam isso mais demorado. Um cliente desiste de um servidor do qual fica 30 segundos sem ouvir nada, então a espera pelo novo processo conta a partir da última vez que os clientes receberam a hora, depois do salvamento.
+| Jogadores | Modo | Congelamento até a entrega |
+| --- | --- | --- |
+| 2 | `restart` | 142 ms |
+| 2 | SIGUSR2 pelo retentor | 140 ms |
+| 2 | um jogador sem ler | 147 ms |
+| 2 | depois de `view-distance`, `simulation-distance` e `difficulty` mudarem, aplicados no jogo | 143 ms |
+| 2 | depois de mudarem configurações que os jogadores já conectados mantêm como estavam | 146 ms |
+| 2 | depois de um datapack mudar os registros, os dois jogadores configurados de novo | 140 ms |
+| 2 | para outra build | 143 ms |
+
+Antes da D2268 o novo processo só começava depois do congelamento, e os mesmos sete casos levavam de 386 a 871 ms. Um salvamento lento ainda faz o congelamento durar o tempo que precisar: com o salvamento forçado a demorar 25 s, medido antes da D2268, o congelamento foi de 25,3 s, e os clientes recebiam a hora a cada 10 segundos nesse intervalo. Um cliente desiste de um servidor do qual fica 30 segundos sem ouvir nada, então a espera pelo novo processo conta a partir da última vez que os clientes receberam a hora, depois do salvamento.
 
 Enquanto o novo processo carrega o mundo, o antigo ainda segura o seu, então, durante esses segundos, a máquina precisa de memória para dois servidores. Em um contêiner com limite de memória, deixe espaço para os dois, ou o OOM killer do kernel pode encerrar um deles. Se ele encerrar o novo processo, o antigo continua rodando com seus jogadores. Se encerrar o antigo primeiro, os jogadores dele são desconectados.
 

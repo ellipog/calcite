@@ -1,0 +1,291 @@
+/// Checks self-update (`update` / `auto-update`) and cross-version upgrade (`upgrade`) logic
+/// (CAL-1543, CAL-1544, CAL-1545): tag validation, MC version comparison, manifest and SHA256SUMS
+/// parsing, tar.gz and zip extraction, binary swap + rollback, pre-upgrade world backup, command
+/// parsing, and live loopback HTTP download + SHA-256 verification and mismatch rejection.
+module test.updater
+
+import command.dispatcher.{entity_types}
+import server.build_info.{current_target}
+import server.commands.{OWNERS, Parsed, UpdateAsk, UpgradeAsk, full_tree, parse_in}
+import server.config.{CalciteConfig, default_text}
+import server.updater.{
+    UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world, compare_mc_versions,
+    extract_binary, parse_manifest, parse_sha256sums, prev_binary_path,
+    rollback_binary, staging_binary_path, swap_in_binary, valid_release_tag,
+}
+import java.properties.{Properties}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path
+import std.tar.{Writer as TarWriter}
+import std.zip.{Writer as ZipWriter}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, want: bool, label: str) {
+    if got != want {
+        panic("{label}: got {got}, want {want}")
+    }
+}
+
+fn check_commands() {
+    let t = full_tree()
+    let types = entity_types()
+    match parse_in(t, String("update"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.Apply(tag, plugs, force))) => check("[{tag}] {plugs} {force}", "[] false false"),
+        _ => panic("failed to parse `update`"),
+    }
+    match parse_in(t, String("update check"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.Check)) => {},
+        _ => panic("failed to parse `update check`"),
+    }
+    match parse_in(t, String("update rollback"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.Rollback)) => {},
+        _ => panic("failed to parse `update rollback`"),
+    }
+    match parse_in(t, String("update --plugins"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.Apply(tag, plugs, force))) => check("[{tag}] {plugs} {force}", "[] true false"),
+        _ => panic("failed to parse `update --plugins`"),
+    }
+    match parse_in(t, String("update nightly-2026-12-10.2 --plugins --force"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.Apply(tag, plugs, force))) => check("[{tag}] {plugs} {force}", "[nightly-2026-12-10.2] true true"),
+        _ => panic("failed to parse `update <tag> --plugins --force`"),
+    }
+    match parse_in(t, String("upgrade"), OWNERS, types) {
+        ok(Parsed.Upgrade(UpgradeAsk.Apply(ver, bak, plugs, force))) => check("[{ver}] {bak} {plugs} {force}", "[] true true false"),
+        _ => panic("failed to parse `upgrade`"),
+    }
+    match parse_in(t, String("upgrade check"), OWNERS, types) {
+        ok(Parsed.Upgrade(UpgradeAsk.Check)) => {},
+        _ => panic("failed to parse `upgrade check`"),
+    }
+    match parse_in(t, String("upgrade 26.5 --no-backup --no-plugins"), OWNERS, types) {
+        ok(Parsed.Upgrade(UpgradeAsk.Apply(ver, bak, plugs, force))) => check("[{ver}] {bak} {plugs} {force}", "[26.5] false false false"),
+        _ => panic("failed to parse `upgrade 26.5 --no-backup --no-plugins`"),
+    }
+}
+
+pub fn main() {
+    // 1. Config defaults and parsing
+    let d = CalciteConfig.defaults()
+    check("{d.auto_update} {d.auto_update_when} {d.auto_upgrade}", "check anytime false")
+    var props = Properties.new()
+    props.set("auto-update", "apply")
+    props.set("auto-update-when", "empty")
+    props.set("auto-upgrade", "true")
+    let c = CalciteConfig.from(props)
+    check("{c.auto_update} {c.auto_update_when} {c.auto_upgrade}", "apply empty true")
+    if default_text().find("auto-update=check") == none {
+        panic("default_text missing auto-update=check")
+    }
+
+    // 2. Tag validation & version comparison
+    for good in ["nightly", "nightly-2026-12-10", "nightly-2026-12-10.2", "nightly-26.3", "26.3-2026-12-10", "26.3-2026-12-10.3"] {
+        check_bool(valid_release_tag(String(good)), true, good)
+    }
+    for bad in ["", "../evil", "nightly-2026-12-10.", "nightly-2026-12-10.abc", "nightly-2026-12-10?x=1", "v1.0.0", "nightly/foo"] {
+        check_bool(valid_release_tag(String(bad)), false, bad)
+    }
+    check("{compare_mc_versions(String("26.4"), String("26.5"))}", "-1")
+    check("{compare_mc_versions(String("26.10"), String("26.4"))}", "1")
+    check("{compare_mc_versions(String("26.4"), String("26.4"))}", "0")
+    check("{archive_name(String("linux-x64")) ?? String()}", "calcite-linux-x64.tar.gz")
+    check("{archive_name(String("windows-arm64")) ?? String()}", "calcite-windows-arm64.zip")
+
+    // 3. Manifest & SHA256SUMS parsing
+    let sample_manifest = "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-11\",\"commit\":\"1111111abcdef\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":4,\"builds\":[\{\"tag\":\"nightly-2026-12-11\",\"commit\":\"1111111abcdef\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":4\}]\},\{\"version\":\"26.4\",\"kind\":\"maintenance\",\"tag\":\"26.4-2026-12-11.2\",\"commit\":\"2222222abcdef\",\"built\":\"2026-12-11T05:00:00Z\",\"changes\":2,\"builds\":[]\},\{\"version\":\"26.9\",\"kind\":\"nightly\",\"tag\":\"../bad\",\"commit\":\"bad\",\"built\":\"\",\"changes\":0,\"builds\":[]\}]\}"
+    let m = parse_manifest(sample_manifest) ?? panic("failed to parse manifest")
+    check("{m.latest_version} {m.lines.len()} {m.lines[0].tag} {m.lines[1].tag}", "26.5 2 nightly-2026-12-11 26.4-2026-12-11.2")
+
+    let fake_hash = String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let sums = "{fake_hash}  calcite-linux-x64.tar.gz\n{fake_hash} *calcite-windows-x64.zip\n"
+    check(parse_sha256sums(sums.copy(), String("calcite-linux-x64.tar.gz")) ?? String(), fake_hash.copy())
+    check(parse_sha256sums(sums, String("calcite-windows-x64.zip")) ?? String(), fake_hash)
+
+    // 4. Command grammar
+    check_commands()
+
+    // 5. Extraction (tar.gz & zip), swap + rollback, world backup, and live loopback HTTP update/upgrade
+    let root = path.join(temp_dir()!, "calcite-updater-test")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    make_dir_all(root.copy())!
+
+    // Tar.gz extraction
+    var tw = TarWriter.new()
+    tw.add_dir(String("calcite"))
+    tw.add(String("calcite/calcite"), String("NEW_TAR_BINARY").to_bytes(), mode: 0o755)
+    let tar_gz = tw.finish_gz(6)
+    let tar_out = path.join(root.copy(), "extracted-tar")
+    _ = extract_binary(tar_gz.copy(), false, tar_out.copy())!
+    check(read_text(tar_out)! ?? String(), "NEW_TAR_BINARY")
+
+    // Zip extraction
+    var zw = ZipWriter.new()
+    zw.add(String("calcite/calcite.exe"), String("NEW_ZIP_BINARY").to_bytes(), level: 6, mode: 0o755)
+    let zip_bytes = zw.finish()
+    let zip_out = path.join(root.copy(), "extracted-zip.exe")
+    _ = extract_binary(zip_bytes.copy(), true, zip_out.copy())!
+    check(read_text(zip_out)! ?? String(), "NEW_ZIP_BINARY")
+
+    // Swap + rollback
+    let exe_name = if os() == "windows" { "calcite.exe" } else { "calcite" }
+    let fake_exe = path.join(root.copy(), exe_name)
+    write_text(fake_exe.copy(), String("OLD_V1"))!
+    let staged = staging_binary_path(fake_exe.copy())
+    write_text(staged.copy(), String("NEW_V2"))!
+    let prev = swap_in_binary(staged, fake_exe.copy())!
+    check(prev, prev_binary_path(fake_exe.copy()))
+    check(read_text(fake_exe.copy())! ?? String(), "NEW_V2")
+    check(read_text(prev)! ?? String(), "OLD_V1")
+    _ = rollback_binary(fake_exe.copy())!
+    check(read_text(fake_exe.copy())! ?? String(), "OLD_V1")
+
+    // World backup (skips session.lock)
+    let world_dir = path.join(root.copy(), "world")
+    make_dir_all(path.join(world_dir.copy(), "region"))!
+    write_text(path.join(world_dir.copy(), "level.dat"), String("LEVEL"))!
+    write_text(path.join(world_dir.copy(), "session.lock"), String("LOCK"))!
+    write_text(path.join(world_dir.copy(), "region/r.0.0.mca"), String("CHUNK"))!
+    let backups_dir = path.join(root.copy(), "backups")
+    let bak = backup_world(world_dir.copy(), String("26.4"), backups_dir)!
+    check(read_text(path.join(bak.copy(), "level.dat"))! ?? String(), "LEVEL")
+    check(read_text(path.join(bak.copy(), "region/r.0.0.mca"))! ?? String(), "CHUNK")
+    check_bool(is_file(path.join(bak, "session.lock")), false, "session.lock excluded")
+
+    // Live loopback HTTP download + SHA-256 verify + mismatch rejection + background Updater worker
+    let target = current_target() ?? String("linux-x64")
+    let arch_file = archive_name(target.copy())!
+    let payload_bytes = if arch_file.ends_with(".zip") { zip_bytes } else { tar_gz }
+    let good_hash = hex(sha256(payload_bytes))
+    let good_sums = "{good_hash}  {arch_file}\n"
+    let bad_sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  {arch_file}\n"
+
+    var srv = Server.listen(0)!
+    srv.log = false
+    let base_url = srv.url()
+    let manifest_json = "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3,\"builds\":[]\},\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-11\",\"commit\":\"aaaaaaa1234567\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
+
+    let up = Updater.start_with(UpdaterSetup {
+        manifest_url: "{base_url}api/releases.json",
+        release_base: "{base_url}releases/download",
+        exe_path: fake_exe.copy(),
+        world_dir: world_dir.copy(),
+        backups_dir: path.join(root.copy(), "upgrade-backups"),
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 60000,
+        check_interval_ms: 60000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: target.copy(),
+    })
+
+    // Serve requests until ReadyHotRestart arrives for `update`
+    var updater = up
+    updater.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    var got_hot_restart = false
+    var guard = 0
+    while not got_hot_restart and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-11/SHA256SUMS" {
+                srv.respond(req, Response.text(good_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-11/{arch_file}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag, commit: _, auto: _ } => {
+                    check(tag, "nightly-2026-12-11")
+                    got_hot_restart = true
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(got_hot_restart, true, "received ReadyHotRestart")
+    let expected_bin = if arch_file.ends_with(".zip") { "NEW_ZIP_BINARY" } else { "NEW_TAR_BINARY" }
+    check(read_text(fake_exe.copy())! ?? String(), expected_bin)
+
+    // Verify SHA-256 mismatch is rejected cleanly
+    var mismatch_rejected = false
+    updater.send(UpdateMsg.ApplyUpdate { tag: String("nightly-2026-12-11.2"), include_plugins: false, force: true })
+    guard = 0
+    while not mismatch_rejected and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-11.2/SHA256SUMS" {
+                srv.respond(req, Response.text(bad_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-11.2/{arch_file}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.Log(_, msg) => {
+                    if msg.contains("SHA-256 mismatch") {
+                        mismatch_rejected = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(mismatch_rejected, true, "rejected bad SHA-256")
+
+    // Verify cross-version upgrade backs up world and emits ReadyColdUpgrade
+    var got_cold_upgrade = false
+    updater.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: true, force: false })
+    guard = 0
+    while not got_cold_upgrade and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-12/SHA256SUMS" {
+                srv.respond(req, Response.text(good_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-12/{arch_file}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyColdUpgrade { target_version, tag, reason } => {
+                    check(target_version, "26.5")
+                    check(tag, "nightly-2026-12-12")
+                    check_bool(reason.contains("26.5"), true, "upgrade disconnect reason")
+                    got_cold_upgrade = true
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(got_cold_upgrade, true, "received ReadyColdUpgrade")
+
+    // Clean up any backups folder created in cwd by handle_apply_upgrade, and join worker cleanly.
+    updater.stop()
+    srv.shutdown(1000)
+    remove_dir_all(root)!
+    println("ok")
+}

@@ -1,0 +1,986 @@
+/// Unit and integration tests for CAL-1434 (Round 28 non-survival gaps across bosses, blocks-growth,
+/// fluids-lighting, redstone, mining-placing, combat, animals, items-inventory, and vehicles-leads):
+/// 1. `disabling_seconds`: non-lent Warden (`/damage ... by <warden>`) returns `5.0f32` and disables
+///    a blocking player's shield.
+/// 2. `TreeGrower.getMinimumHeight`: `sapling_can_grow` looks up `shortestTreeType` via
+///    `level.tree_height(...)` rather than hardcoded constants.
+/// 3. Fluids & lighting:
+///    - `Facts.legacy_block` clamps `LiquidBlock` level 9..15 to 8.
+///    - `FluidTags.WATER` / `FluidTags.LAVA` (`f.fluid_in`) drive coral/plant/cactus/water-block checks.
+///    - `Level.local_brightness` checks `x`/`z` in `[-30000000, 30000000)` instead of `in_height(y)`.
+/// 4. `ComparatorBlock.getItemFrame` (`Entities.frame_output`): intersects `AABB(at)` and returns
+///    `none` when 2+ same-facing item frames match.
+/// 5. Mining & placing:
+///    - `destroy_block`: `be_after_pre_remove` clears spilled container `Items`/`item`/`LootTable` and
+///      jukebox `RecordItem`/`ticks_since_song_started` before `drop_resources`, while keeping shulker
+///      boxes and lecterns intact.
+///    - `handleUseItemOn`: `ANY_BLOCK_USE` triggers with the pre-call `ItemStack` reference (empty on
+///      `SolidBucketItem` replacement, pre-swap stack on `ShelfBlock` swap).
+/// 6. Combat:
+///    - `damage_tags`/`damage_kind` populated in weapon/post-attack contexts and `attacker`/
+///      `direct_attacker` in `player_ward_context`.
+///    - `player_stab_player`: runs `hurt_enemy` and computes `dealt` after `player_post_attack`.
+///    - `player_kinetic`: uses `con.player.use_duration - left` for consumable kinetic items.
+///    - `hurt_player_by`: `IS_FREEZING` x5 multiplier for `#freeze_hurts_extra_types`.
+///    - Dynamic `#cannot_be_dismounted_by_item_usage` check on spear stab dismounts.
+/// 7. Animals:
+///    - `wolf_armor_absorbs` & `Mob.hurt_as_living` require `WOLF` species.
+///    - `Cat.mobInteract` sit toggle passes `without_item: false` to `player_interacted_with_entity`.
+///    - `consumed_only: true` on `ItemStack.consume(1, player)` sites (no `use_remainder`).
+/// 8. Items & inventory:
+///    - `use_goat_horn`: flushes sound before `wear_worn`, uses post-wear stack (`minecraft:air` if
+///      broken) for cooldown group, and calls `send_inventory` when `ticks <= 0` and durability changed.
+///    - `complete_using`: runs `after_use` (`applyAfterUseComponentSideEffects`) for custom non-consumable,
+///      non-spyglass items whose use duration finishes.
+/// 9. Vehicles & leads:
+///    - Creative lead `shrink(1)` unconditionally on mob and boat.
+///    - Unknown/`minecraft:player` `RootVehicle` and `Passengers` skip cleanly without `unimplemented`.
+module test.cal_1434
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundInteract, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import random.source.{RandomSource}
+import registry.registry.{Tag as RegTag}
+import registry.songs.{JukeboxSong}
+import resources.identifier.{Identifier}
+import server.level.{Level}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, answer_fast, check_before, entity_tagged, load_vanilla_data, one_player, open_server, packet, stopped, use_item, use_on, with_enchantment_effect, with_registries}
+import world.advancements.{Advancements}
+import world.block_entity_updates.{be_after_pre_remove}
+import world.block_level.{BlockLevel}
+import world.body.{EntitySound}
+import world.chunk.{BlockStates}
+import world.damage.{Damage}
+import world.digging.{STAB}
+import world.entities.{Entities}
+import world.hanging.{FRAME, Hanging}
+import world.living.{BODY_SLOT, LivingFacts, Ward, Warding}
+import world.loot.{LootParams}
+import world.mob.{Mob, PIG, WOLF}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{Facts, NORTH, SOUTH}
+import worldgen.interval.{Thrown}
+import worldgen.providers.{GenContext}
+import worldgen.shapes.{touches_water}
+import worldgen.survive.{Env, can_survive}
+
+struct DummyWard {}
+
+impl Warding for DummyWard {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        _ = theirs
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        return (false, List<String>())
+    }
+}
+
+struct MapBlocks {
+    air: u32
+    states: Map<i64, u32>
+}
+
+impl BlockAccess for MapBlocks {
+    fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+        _ = facts
+        return self.states.get(BlockPos { x: x, y: y, z: z }.pack()) ?? self.air
+    }
+    fn hive_fire(mut self, facts: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+        _ = facts
+        _ = (state, x, y, z)
+    }
+    fn schedule_block(mut self, block: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
+        _ = (block, x, y, z, delay, priority)
+    }
+    fn schedule_fluid(mut self, fluid: u32, x: i32, y: i32, z: i32) {
+        _ = (fluid, x, y, z)
+    }
+    fn has_block_tick(self, block: u32, x: i32, y: i32, z: i32) -> bool {
+        _ = (block, x, y, z)
+        return false
+    }
+    fn block_entity(mut self, facts: Facts, x: i32, y: i32, z: i32) -> String? ! Thrown {
+        _ = facts
+        _ = (x, y, z)
+        return none
+    }
+    fn block_entity_tag(self, x: i32, y: i32, z: i32) -> Tag? {
+        _ = (x, y, z)
+        return none
+    }
+    fn raw_brightness(self, sky_light: bool, x: i32, y: i32, z: i32) -> i32 {
+        _ = (sky_light, x, y, z)
+        return 15
+    }
+    fn jukebox_song(self, record: Tag) -> JukeboxSong? {
+        _ = record
+        return none
+    }
+    fn open_count(self, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, y, z)
+        return 0
+    }
+    fn frame_signal(self, x: i32, y: i32, z: i32, dir: i32) -> i32? {
+        _ = (x, y, z, dir)
+        return none
+    }
+    fn detector_output(self, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, y, z)
+        return 0
+    }
+}
+
+fn interact_packet(entity_id: i32, hand: i32, sneak: bool) -> List<u8> {
+    var rest = List<u8>()
+    rest.push(0u8)
+    rest.push(if sneak { 1u8 } else { 0u8 })
+    return packet(ServerboundInteract { entity_id: entity_id, hand: hand, rest: rest }, State.Play)
+}
+
+fn turn_packet(yaw: f32, pitch: f32) -> List<u8> {
+    return packet(ServerboundMovePlayerRot { y_rot: yaw, x_rot: pitch, flags: ON_GROUND }, State.Play)
+}
+
+fn stab_packet() -> List<u8> {
+    return packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play)
+}
+
+fn break_packets(pos: BlockPos, seq_start: i32, seq_stop: i32) -> (List<u8>, List<u8>) {
+    let start = packet(ServerboundPlayerAction { action: 0, pos: pos, direction: 1u8, sequence: seq_start }, State.Play)
+    let stop = packet(ServerboundPlayerAction { action: 2, pos: pos, direction: 1u8, sequence: seq_stop }, State.Play)
+    return (start, stop)
+}
+
+fn last_seen(rig: Rig, c: usize) -> i32 {
+    let n = rig.clients[c].seen.len()
+    assert(n > 0, "no entity seen by client")
+    return rig.clients[c].seen[n - 1]
+}
+
+fn has_packet(heard: List<String>, name: str) -> bool {
+    for h in heard {
+        if h == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn parse_float_reply(reply: String) -> f64 {
+    let colon = reply.find(": ") ?? panic("unexpected data reply: {reply}")
+    var raw = reply[colon + 2..]
+    if raw.ends_with("f") {
+        raw = raw[..raw.len() - 1]
+    } else if raw.ends_with("d") {
+        raw = raw[..raw.len() - 1]
+    }
+    return f64.parse(raw) ?? panic("could not parse float from: {reply}")
+}
+
+fn block_local_brightness<L: BlockLevel>(level: L, x: i32, y: i32, z: i32) -> i32 {
+    return level.local_brightness(x, y, z)
+}
+
+fn with_advancement(v: Vanilla, ns: str, path: str, snbt: str) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let t = parse(String(snbt))!
+    var bytes = List<u8>()
+    t.write_any(mut bytes)!
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    regs.reloadable[at].add(Identifier { namespace: String(ns), path: String(path) }, none)
+    regs.reloadable[at].contents.push(bytes)
+    var out = with_registries(v, regs)
+    var logs = List<Entry>()
+    let adv = Shared(Advancements.of(out.registries.value, mut logs))
+    out.advancements = adv.copy()
+    out.world.advancements = some(adv)
+    return out
+}
+
+fn with_loot_table(v: Vanilla, name: str, snbt: str) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let place = regs.find_reloadable(String("loot_table")) ?? panic("no loot_table registry")
+    let id = regs.reloadable[place].id_named(String(name)) ?? panic("no loot table {name}")
+    let t = parse(String(snbt))!
+    var bytes = List<u8>()
+    t.write_any(mut bytes)!
+    regs.reloadable[place].contents[usize.wrap(id)] = bytes
+    return with_registries(v, regs)
+}
+
+fn with_oak_feature_height(v: Vanilla, base_height: i32) -> Vanilla {
+    var out = v.copy()
+    let json = "\{\"type\":\"minecraft:tree\",\"trunk_placer\":\{\"type\":\"minecraft:straight_trunk_placer\",\"base_height\":{base_height},\"height_rand_a\":0,\"height_rand_b\":0\}\}"
+    let data = Shared(Data.new([], [(String("data/minecraft/worldgen/feature/oak.json"), Place.Bytes(json.to_bytes()))]))
+    if let given = out.world.dims[0].place_gen.take() {
+        var gen = given
+        gen.data = some(data)
+        out.world.dims[0].place_gen = some(gen)
+    }
+    return out
+}
+
+// 1. Non-lent Warden disables a blocking player's shield for 5s via `/damage ... by <warden>`.
+fn test_warden_disabling_seconds(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1434-warden"), String("Blocker"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode survival Blocker"))
+    rig.console_fast(String("tp Blocker 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("item replace entity Blocker weapon.mainhand with minecraft:shield"))
+    rig.console_fast(String("summon minecraft:warden 0.5 -60 3.0 \{NoAI:1b\}"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.send(c, turn_packet(0.0f32, 0.0f32))
+    rig.tick()
+
+    // Start blocking and wait past the 5-tick shield raise delay.
+    rig.send(c, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(7)
+
+    rig.clients[c].heard = List<String>()
+    rig.clients[c].listening = true
+    rig.console_fast(String("damage Blocker 4 minecraft:mob_attack by @e[type=minecraft:warden,limit=1]"))
+    rig.tick()
+    rig.clients[c].listening = false
+    assert(has_packet(rig.clients[c].heard, "cooldown"), "non-lent warden did not disable blocking shield: {rig.clients[c].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 1 warden disabling_seconds")
+}
+
+// 2. TreeGrower.getMinimumHeight looks up shortestTreeType via level.tree_height(id).
+fn test_tree_grower_minimum_height(v: Vanilla, rsa: RsaKey) {
+    // Vanilla oak has base_height = 4 -> at y = 310 (max_y = 319), 310 + 4 = 314 <= 319 -> bonemeal works.
+    let (made1, c1) = one_player(with_oak_feature_height(v, 4), rsa, String("cal1434-tree-4"), String("Grower"))
+    var rig1 = made1
+    rig1.console_fast(String("gamemode survival Grower"))
+    rig1.console_fast(String("setblock 0 309 2 minecraft:dirt"))
+    rig1.console_fast(String("setblock 0 310 2 minecraft:oak_sapling"))
+    rig1.console_fast(String("tp Grower 0.5 310 0.5 0 0"))
+    rig1.console_fast(String("item replace entity Grower weapon.mainhand with minecraft:bone_meal 5"))
+    rig1.tick()
+    rig1.accept_pending(c1)
+    rig1.tick()
+    rig1.send(c1, use_on(BlockPos { x: 0, y: 310, z: 2 }, 1))
+    rig1.tick()
+    let left4 = answer_fast(mut rig1, String("data get entity Grower SelectedItem.count"))
+    assert(left4.contains("4"), "expected bonemeal consumed with oak base_height=4 at y=310, got: {left4}")
+    stopped(mut rig1)
+
+    // Custom datapack oak with base_height = 15 -> 310 + 15 = 325 > 319 -> bonemeal rejected.
+    let (made2, c2) = one_player(with_oak_feature_height(v, 15), rsa, String("cal1434-tree-15"), String("Grower"))
+    var rig2 = made2
+    rig2.console_fast(String("gamemode survival Grower"))
+    rig2.console_fast(String("setblock 0 309 2 minecraft:dirt"))
+    rig2.console_fast(String("setblock 0 310 2 minecraft:oak_sapling"))
+    rig2.console_fast(String("tp Grower 0.5 310 0.5 0 0"))
+    rig2.console_fast(String("item replace entity Grower weapon.mainhand with minecraft:bone_meal 5"))
+    rig2.tick()
+    rig2.accept_pending(c2)
+    rig2.tick()
+    rig2.send(c2, use_on(BlockPos { x: 0, y: 310, z: 2 }, 1))
+    rig2.tick()
+    let left15 = answer_fast(mut rig2, String("data get entity Grower SelectedItem.count"))
+    assert(left15.contains("5"), "expected bonemeal rejected with oak base_height=15 at y=310, got: {left15}")
+    stopped(mut rig2)
+
+    println("ok 2 tree_grower getMinimumHeight")
+}
+
+// 3. Fluids & lighting: legacy_block level 9..15 clamp, FluidTags.WATER/LAVA, local_brightness.
+fn test_fluids_lighting(v: Vanilla) {
+    let regs = v.registries.value.copy()
+    let bi = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[bi].copy(), regs.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+
+    // 3a. Facts.legacy_block clamps water/lava level 9..15 to 8.
+    let water = f.default_state(f.ids.water)
+    let lava = f.default_state(f.ids.lava)
+    let w5 = f.with_int(water, "level", 5)!
+    let w12 = f.with_int(water, "level", 12)!
+    let l15 = f.with_int(lava, "level", 15)!
+    assert((f.get_int(f.legacy_block(water), "level") ?? -1) == 0, "water level 0 should stay 0")
+    assert((f.get_int(f.legacy_block(w5), "level") ?? -1) == 5, "water level 5 should stay 5")
+    assert((f.get_int(f.legacy_block(w12), "level") ?? -1) == 8, "water level 12 should clamp to 8")
+    assert((f.get_int(f.legacy_block(l15), "level") ?? -1) == 8, "lava level 15 should clamp to 8")
+
+    // 3b. FluidTags.WATER / FluidTags.LAVA via f.fluid_in: clear #minecraft:water and put water in #minecraft:lava.
+    var custom_fluids = regs.builtin[fi].copy()
+    var water_ids = List<i32>()
+    for i in 0..custom_fluids.entries.len() {
+        let name = custom_fluids.entries[i].to_string()
+        if name == "minecraft:water" or name == "minecraft:flowing_water" {
+            water_ids.push(i32.wrap(i))
+        }
+    }
+    var new_tags = List<RegTag>()
+    for t in custom_fluids.tags {
+        if t.name.is_named(String("minecraft:water")) {
+            new_tags.push(RegTag { name: t.name.copy(), values: List<i32>() })
+        } else if t.name.is_named(String("minecraft:lava")) {
+            new_tags.push(RegTag { name: t.name.copy(), values: water_ids.copy() })
+        } else {
+            new_tags.push(t.copy())
+        }
+    }
+    custom_fluids.tags = new_tags
+    let cf = Facts.new(regs.builtin[bi].copy(), custom_fluids, BlockStates.new([1], [1], 1))!
+    let cwater = cf.default_state(cf.ids.water)
+    let cstone = cf.default_state(cf.named_block(String("stone"))!)
+    let csand = cf.default_state(cf.named_block(String("sand"))!)
+    let ccactus = cf.default_state(cf.named_block(String("cactus"))!)
+    let cspore = cf.default_state(cf.named_block(String("spore_blossom"))!)
+
+    var blocks = MapBlocks { air: cf.ids.air_state, states: Map<i64, u32>() }
+    blocks.states.insert(BlockPos { x: 1, y: 0, z: 0 }.pack(), cwater)
+    blocks.states.insert(BlockPos { x: 0, y: -1, z: 0 }.pack(), csand)
+    blocks.states.insert(BlockPos { x: 0, y: 1, z: 0 }.pack(), cstone)
+    blocks.states.insert(BlockPos { x: 0, y: 0, z: 0 }.pack(), cwater)
+    let env = Env { facts: cf.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 }
+
+    // With #minecraft:water empty, touches_water is false even next to water.
+    assert(not touches_water(cf, blocks, 0, 0, 0)!, "touches_water should honor empty #minecraft:water")
+    // With #minecraft:water empty, spore_blossom can survive inside water.
+    assert(can_survive(env, blocks, cspore, 0, 0, 0)!, "spore_blossom should survive in water when #minecraft:water is empty")
+    // With water in #minecraft:lava, cactus beside water cannot survive.
+    assert(not can_survive(env, blocks, ccactus, 0, 0, 0)!, "cactus should fail beside fluid in #minecraft:lava")
+
+    // 3c. Level.local_brightness checks x/z in [-30000000, 30000000), not in_height(y).
+    var ctx = v.world.dims[0].context.copy() ?? panic("missing dim context")
+    ctx.sky_light = false
+    var nether = Level.new(10, 10)
+    nether.open(none, ctx, none)
+    assert(block_local_brightness(nether, 0, -70, 0) == 0, "local_brightness below build height should not short-circuit to 15")
+    assert(block_local_brightness(nether, 0, 325, 0) == 0, "local_brightness above build height should not short-circuit to 15")
+    assert(block_local_brightness(nether, 30000000, 70, 0) == 15, "local_brightness at x=30000000 should be 15")
+    assert(block_local_brightness(nether, -30000001, 70, 0) == 15, "local_brightness at x=-30000001 should be 15")
+    assert(block_local_brightness(nether, 0, 70, 30000000) == 15, "local_brightness at z=30000000 should be 15")
+    assert(block_local_brightness(nether, 0, 70, -30000001) == 15, "local_brightness at z=-30000001 should be 15")
+
+    println("ok 3 fluids_lighting")
+}
+
+// 4. ComparatorBlock.getItemFrame (Entities.frame_output): AABB(at) and none on 2+ same-facing frames.
+fn test_comparator_item_frames() {
+    var es = Entities.new()
+    let stick = parse(String("\{id:\"minecraft:stick\",count:1\}"))!
+
+    var f1 = Hanging.frame(1, 1i64, FRAME, (0, 64, 0), SOUTH)
+    f1.set_item(some(stick.copy()), List<u8>())
+    es.add_hanging(f1)
+    assert(es.frame_output((0, 64, 0), SOUTH) == some(1), "single item frame should output 1")
+
+    // Opposite-facing frame at same block does not conflict with SOUTH.
+    var f_north = Hanging.frame(2, 2i64, FRAME, (0, 64, 0), NORTH)
+    f_north.set_item(some(stick.copy()), List<u8>())
+    es.add_hanging(f_north)
+    assert(es.frame_output((0, 64, 0), SOUTH) == some(1), "different-facing frame should not conflict")
+
+    // Second same-facing frame intersecting AABB(0, 64, 0) makes comparator ignore both (none).
+    var f2 = Hanging.frame(3, 3i64, FRAME, (0, 64, 0), SOUTH)
+    f2.set_item(some(stick.copy()), List<u8>())
+    es.add_hanging(f2)
+    assert(es.frame_output((0, 64, 0), SOUTH) == none, "2+ same-facing item frames should return none")
+
+    println("ok 4 comparator_item_frames")
+}
+
+// 5. destroy_block passes post-preRemoveSideEffects BE tag to drop_resources.
+fn test_destroy_block_post_pre_remove_be(v: Vanilla, rsa: RsaKey) {
+    // 5a. Unit check on be_after_pre_remove.
+    let chest = be_after_pre_remove(parse(String("\{id:\"minecraft:chest\",CustomName:\"Box\",LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:42L,Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))!)
+    let Tag.Compound(cm) = chest else panic("chest not compound")
+    assert(not cm.contains("Items") and not cm.contains("LootTable") and not cm.contains("LootTableSeed"), "spilled chest should clear Items/LootTable")
+    assert(cm.contains("CustomName"), "chest should keep CustomName")
+
+    let pot = be_after_pre_remove(parse(String("\{id:\"minecraft:decorated_pot\",sherds:[\"minecraft:brick\"],item:\{id:\"minecraft:emerald\",count:1\}\}"))!)
+    let Tag.Compound(pm) = pot else panic("pot not compound")
+    assert(not pm.contains("item") and pm.contains("sherds"), "pot should clear item and keep sherds")
+
+    let jukebox = be_after_pre_remove(parse(String("\{id:\"minecraft:jukebox\",RecordItem:\{id:\"minecraft:music_disc_13\",count:1\},ticks_since_song_started:10L\}"))!)
+    let Tag.Compound(jm) = jukebox else panic("jukebox not compound")
+    assert(not jm.contains("RecordItem") and not jm.contains("ticks_since_song_started"), "jukebox should clear RecordItem and ticks_since_song_started")
+
+    let shulker = be_after_pre_remove(parse(String("\{id:\"minecraft:shulker_box\",Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))!)
+    let Tag.Compound(sm) = shulker else panic("shulker not compound")
+    assert(sm.contains("Items"), "shulker box should keep Items")
+
+    let lectern = be_after_pre_remove(parse(String("\{id:\"minecraft:lectern\",Book:\{id:\"minecraft:writable_book\",count:1\}\}"))!)
+    let Tag.Compound(lm) = lectern else panic("lectern not compound")
+    assert(lm.contains("Book"), "lectern should keep Book")
+
+    // 5b. Integration: custom chest loot table copying minecraft:container from block_entity must not
+    //     duplicate spilled chest contents.
+    let custom_chest_loot = #"{type:"minecraft:block",pools:[{rolls:1.0f,bonus_rolls:0.0f,entries:[{type:"minecraft:item",name:"minecraft:chest",functions:[{function:"minecraft:copy_components",source:"block_entity",include:["minecraft:container","minecraft:custom_name"]}]}]}]}"#
+    let v_loot = with_loot_table(v, "minecraft:blocks/chest", custom_chest_loot)
+    let (made, c) = one_player(v_loot, rsa, String("cal1434-be-drop"), String("Miner"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode survival Miner"))
+    rig.console_fast(String("tp Miner 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("item replace entity Miner weapon.mainhand with minecraft:netherite_axe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]"))
+    rig.console_fast(String("effect give Miner minecraft:haste 100 30 true"))
+    rig.console_fast(String("setblock 0 -60 2 minecraft:chest\{CustomName:\"Stash\",Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.send(c, turn_packet(0.0f32, 0.0f32))
+    rig.tick()
+
+    let (start_b, stop_b) = break_packets(BlockPos { x: 0, y: -60, z: 2 }, 1, 2)
+    rig.send(c, start_b)
+    rig.tick()
+    rig.send(c, stop_b)
+    rig.tick()
+
+    let chest_gone = answer_fast(mut rig, String("execute if block 0 -60 2 minecraft:air"))
+    assert(chest_gone.contains("Test passed"), "chest was not broken: {chest_gone}")
+    let dropped_chest = answer_fast(mut rig, String("data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:chest\"\}\},limit=1] Item"))
+    assert(dropped_chest.contains("minecraft:chest"), "chest drop missing: {dropped_chest}")
+    assert(not dropped_chest.contains("minecraft:diamond"), "chest drop duplicated spilled container items: {dropped_chest}")
+    let dropped_diamond = answer_fast(mut rig, String("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}]"))
+    assert(dropped_diamond.contains("Test passed"), "spilled diamond missing: {dropped_diamond}")
+
+    stopped(mut rig)
+
+    // 5c. handleUseItemOn ANY_BLOCK_USE uses the pre-call ItemStack reference:
+    //     - SolidBucketItem (powder_snow_bucket -> bucket) mutates original stack to empty, NOT bucket.
+    //     - ShelfBlock single swap (stick -> empty hand) keeps pre-call stick reference.
+    var v_use = with_advancement(
+        v,
+        "test",
+        "any_bucket",
+        #"{display:{icon:{id:"minecraft:bucket",count:1},title:"Any Bucket",description:"b",frame:"task",show_toast:0b,announce_to_chat:0b,hidden:0b},criteria:{u:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:bucket"}}}}},requirements:[["u"]]}"#,
+    )
+    v_use = with_advancement(
+        v_use,
+        "test",
+        "any_powder",
+        #"{display:{icon:{id:"minecraft:powder_snow_bucket",count:1},title:"Any Powder",description:"p",frame:"task",show_toast:0b,announce_to_chat:0b,hidden:0b},criteria:{u:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:powder_snow_bucket"}}}}},requirements:[["u"]]}"#,
+    )
+    v_use = with_advancement(
+        v_use,
+        "test",
+        "any_stick",
+        #"{display:{icon:{id:"minecraft:stick",count:1},title:"Any Stick",description:"s",frame:"task",show_toast:0b,announce_to_chat:0b,hidden:0b},criteria:{u:{trigger:"minecraft:any_block_use",conditions:{location:{type:"minecraft:match_tool",predicate:{items:"minecraft:stick"}}}}},requirements:[["u"]]}"#,
+    )
+    let (made_u, cu) = one_player(v_use, rsa, String("cal1434-any-use"), String("Placer"))
+    var rigu = made_u
+    rigu.console_fast(String("gamerule spawn_mobs false"))
+    rigu.console_fast(String("gamemode survival Placer"))
+    rigu.console_fast(String("tp Placer 0.5 -60 0.5 0 0"))
+    rigu.console_fast(String("advancement revoke Placer everything"))
+    rigu.console_fast(String("setblock 0 -61 2 minecraft:stone"))
+    rigu.console_fast(String("setblock 0 -60 2 minecraft:air"))
+    rigu.console_fast(String("item replace entity Placer weapon.mainhand with minecraft:powder_snow_bucket 1"))
+    rigu.tick()
+    rigu.accept_pending(cu)
+    rigu.tick()
+    rigu.send(cu, use_on(BlockPos { x: 0, y: -61, z: 2 }, 1))
+    rigu.tick()
+    let hand_now = answer_fast(mut rigu, String("data get entity Placer SelectedItem.id"))
+    assert(hand_now.contains("minecraft:bucket"), "powder snow bucket did not leave bucket in hand: {hand_now}")
+    let got_bucket = answer_fast(mut rigu, String("execute if entity @a[name=Placer,advancements=\{test:any_bucket=true\}]"))
+    assert(not got_bucket.contains("Test passed"), "ANY_BLOCK_USE wrongly matched replacement bucket instead of pre-call empty stack: {got_bucket}")
+    let got_powder = answer_fast(mut rigu, String("execute if entity @a[name=Placer,advancements=\{test:any_powder=true\}]"))
+    assert(not got_powder.contains("Test passed"), "ANY_BLOCK_USE wrongly matched unshrunk powder_snow_bucket instead of mutated empty stack: {got_powder}")
+
+    // Shelf single-slot swap: clicking an empty shelf facing north (towards z=0.5) on its north face
+    // with a stick puts the stick in the shelf and empties the hand, while ANY_BLOCK_USE still sees
+    // the pre-call stick.
+    rigu.console_fast(String("setblock 0 -60 2 minecraft:oak_shelf[facing=north,powered=false]"))
+    rigu.console_fast(String("item replace entity Placer weapon.mainhand with minecraft:stick 1"))
+    rigu.tick()
+    rigu.send(cu, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: NORTH, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 2 }, State.Play))
+    rigu.tick()
+    let got_stick = answer_fast(mut rigu, String("execute if entity @a[name=Placer,advancements=\{test:any_stick=true\}]"))
+    assert(got_stick.contains("Test passed"), "ANY_BLOCK_USE did not see pre-swap stick on shelf swap: {got_stick}")
+
+    stopped(mut rigu)
+    println("ok 5 mining_placing")
+}
+
+// 6. Combat: damage_tags/kind & ward attacker, player_stab_player dealt/hurt_enemy, player_kinetic
+//    use_duration, #freeze_hurts_extra_types, and #cannot_be_dismounted_by_item_usage.
+fn test_combat(v: Vanilla, rsa: RsaKey) {
+    // 6a. damage_tags in weapon enchantment (sharpness) and attacker in player_ward_context (protection).
+    var v_comb = with_enchantment_effect(
+        v,
+        "minecraft:sharpness",
+        "minecraft:damage",
+        #"[{requirements:{type:"minecraft:damage_source_properties",predicate:{tags:[{id:"minecraft:is_player_attack",expected:1b}]}},effect:{type:"minecraft:add",value:50.0f}}]"#,
+    )
+    v_comb = with_enchantment_effect(
+        v_comb,
+        "minecraft:protection",
+        "minecraft:damage_protection",
+        #"[{requirements:{type:"minecraft:damage_source_properties",predicate:{source_entity:{"minecraft:entity_type":"minecraft:husk"}}},effect:{type:"minecraft:add",value:20.0f}}]"#,
+    )
+    // 6b. Post-attack damage_entity on fire_aspect for PvP spear stab dealt stat check.
+    v_comb = with_enchantment_effect(
+        v_comb,
+        "minecraft:fire_aspect",
+        "minecraft:post_attack",
+        #"[{enchanted:"attacker",affected:"victim",effect:{type:"minecraft:damage_entity",damage_type:"minecraft:magic",min_damage:4.0f,max_damage:4.0f}}]"#,
+    )
+    // 6d & 6e. Tag minecraft:player in #freeze_hurts_extra_types, and pig+player in #cannot_be_dismounted_by_item_usage.
+    v_comb = entity_tagged(v_comb, "minecraft:freeze_hurts_extra_types", "minecraft:player")
+    v_comb = entity_tagged(v_comb, "minecraft:cannot_be_dismounted_by_item_usage", "minecraft:pig")
+    v_comb = entity_tagged(v_comb, "minecraft:cannot_be_dismounted_by_item_usage", "minecraft:player")
+
+    let (made, c1) = one_player(v_comb, rsa, String("cal1434-combat"), String("Fighter"))
+    var rig = made
+    let c2 = rig.join(String("Target"))
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("gamerule pvp true"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode survival Fighter"))
+    rig.console_fast(String("gamemode survival Target"))
+    rig.console_fast(String("tp Fighter 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Target 6.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    rig.tick()
+
+    // 6a(i): Weapon enchantment checking damage_source_properties tags (#is_player_attack).
+    rig.console_fast(String("item replace entity Fighter weapon.mainhand with minecraft:wooden_sword[minecraft:enchantments=\{\"minecraft:sharpness\":1\}]"))
+    rig.console(String("summon minecraft:husk 0.5 -60 2.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}]\}"))
+    rig.tick()
+    let husk_id = last_seen(rig, c1)
+    rig.tick_n(20)
+    rig.send(c1, packet(ServerboundAttack { entity_id: husk_id }, State.Play))
+    rig.tick()
+    let husk_hp = parse_float_reply(answer_fast(mut rig, String("data get entity @e[type=minecraft:husk,limit=1] Health")))
+    assert(husk_hp < 50.0, "expected sharpness damage_source_properties tag bonus (+50), got husk HP={husk_hp}")
+
+    // 6a(ii): Protection enchantment checking source_entity in player_ward_context.
+    rig.console_fast(String("item replace entity Target armor.chest with minecraft:iron_chestplate[minecraft:enchantments=\{\"minecraft:protection\":1\}]"))
+    rig.tick()
+    rig.console_fast(String("damage Target 10 minecraft:mob_attack by @e[type=minecraft:husk,limit=1]"))
+    rig.tick()
+    let target_hp = parse_float_reply(answer_fast(mut rig, String("data get entity Target Health")))
+    // With 20 EPF (80% protection) + iron chestplate (6 armor), 10 damage deals < 2 HP (without protection, iron chestplate alone takes > 7 HP).
+    assert(target_hp > 17.5, "expected player_ward_context attacker to trigger protection (HP > 17.5), got HP={target_hp}")
+
+    // 6d: #freeze_hurts_extra_types x5 multiplier on player.
+    rig.console_fast(String("item replace entity Target armor.chest with minecraft:air"))
+    rig.console_fast(String("effect give Target minecraft:instant_health 1 10"))
+    rig.tick_n(15)
+    rig.console_fast(String("damage Target 1 minecraft:freeze"))
+    rig.tick()
+    let freeze_hp = parse_float_reply(answer_fast(mut rig, String("data get entity Target Health")))
+    assert(freeze_hp <= 15.1 and freeze_hp >= 14.9, "expected 5.0 freezing damage for player in #freeze_hurts_extra_types, got HP={freeze_hp}")
+
+    // 6b: player_stab_player computes dealt after player_post_attack (DAMAGE_DEALT includes post_attack magic damage).
+    rig.console_fast(String("scoreboard objectives add dealt minecraft.custom:minecraft.damage_dealt"))
+    rig.console_fast(String("scoreboard players set Fighter dealt 0"))
+    rig.console_fast(String("effect give Target minecraft:instant_health 1 10"))
+    rig.console_fast(String("tp Fighter 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Target 0.5 -60 2.5 0 0"))
+    rig.console_fast(String("item replace entity Fighter weapon.mainhand with minecraft:wooden_spear[minecraft:enchantments=\{\"minecraft:fire_aspect\":1\}]"))
+    rig.tick()
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    rig.send(c1, turn_packet(0.0f32, 0.0f32))
+    rig.tick_n(25)
+    rig.send(c1, stab_packet())
+    rig.tick()
+    let dealt_reply = answer_fast(mut rig, String("scoreboard players get Fighter dealt"))
+    // Wooden spear base stab (~2-3) + post_attack magic damage (4.0) => total >= 6.0 => stat >= 60.
+    assert(dealt_reply.contains("dealt"), "missing dealt score: {dealt_reply}")
+    let has_pos = dealt_reply.find("has ") ?? panic("unexpected score reply: {dealt_reply}")
+    let after_has = dealt_reply[has_pos + 4..]
+    let sp = after_has.find(" ") ?? after_has.len()
+    let dealt_val = i32.parse(after_has[..sp]) ?? panic("could not parse score from: {dealt_reply}")
+    assert(dealt_val >= 50, "expected player_stab_player DAMAGE_DEALT to include post_attack damage (>=50), got {dealt_val} ({dealt_reply})")
+
+    // 6c: player_kinetic uses con.player.use_duration - left when item also has consumable (use_duration = 20, not 72000).
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("tp Target 10.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Fighter 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("summon minecraft:husk 0.5 -60 2.5 \{NoAI:1b,Health:50.0f,attributes:[\{id:\"minecraft:max_health\",base:50.0d\}]\}"))
+    rig.console_fast(String("item replace entity Fighter weapon.mainhand with minecraft:wooden_spear[minecraft:consumable=\{consume_seconds:1.0f\},minecraft:kinetic_weapon=\{contact_cooldown_ticks:10,delay_ticks:2,damage_conditions:\{max_duration_ticks:15,min_speed:0.0f\},damage_multiplier:1.0f\}]"))
+    rig.tick()
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    rig.send(c1, turn_packet(0.0f32, 0.0f32))
+    rig.tick()
+    rig.send(c1, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(5)
+    let kin_hp = parse_float_reply(answer_fast(mut rig, String("data get entity @e[type=minecraft:husk,limit=1] Health")))
+    assert(kin_hp < 50.0, "expected consumable kinetic_weapon to hit using use_duration - left, got husk HP={kin_hp}")
+    // Stop using before next test.
+    rig.send(c1, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+
+    // 6e: Dynamic #cannot_be_dismounted_by_item_usage blocks spear dismount for tagged pig and player.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("tp Fighter 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("summon minecraft:oak_boat 0.5 -60 2.5"))
+    rig.console_fast(String("summon minecraft:pig 0.5 -60 2.5 \{NoAI:1b\}"))
+    rig.console_fast(String("tp Target 0.5 -60 2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c1)
+    rig.accept_pending(c2)
+    rig.console_fast(String("ride @e[type=minecraft:pig,limit=1] mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.console_fast(String("ride Target mount @e[type=minecraft:oak_boat,limit=1]"))
+    rig.console_fast(String("item replace entity Fighter weapon.mainhand with minecraft:wooden_spear[minecraft:kinetic_weapon=\{contact_cooldown_ticks:10,delay_ticks:0,dismount_conditions:\{max_duration_ticks:40,min_speed:0.0f\}\}]"))
+    rig.tick_n(2)
+    rig.send(c1, turn_packet(0.0f32, 0.0f32))
+    rig.send(c1, use_item(2, 0.0f32, 0.0f32))
+    rig.tick_n(5)
+    let boat_riders = answer_fast(mut rig, String("data get entity @e[type=minecraft:oak_boat,limit=1] Passengers"))
+    assert(boat_riders.contains("minecraft:pig"), "pig in #cannot_be_dismounted_by_item_usage was dismounted: {boat_riders}")
+    let target_veh = answer_fast(mut rig, String("data get entity Target RootVehicle"))
+    assert(target_veh.contains("minecraft:oak_boat"), "player in #cannot_be_dismounted_by_item_usage was dismounted: {target_veh}")
+
+    stopped(mut rig)
+    println("ok 6 combat")
+}
+
+// 7. Animals: wolf_armor_absorbs requires WOLF, Cat sit toggle without_item: false, consumed_only: true.
+fn test_animals(v: Vanilla, rsa: RsaKey) {
+    // 7a. Direct unit test: wolf armor absorbs damage and plays item.wolf_armor.damage ONLY on WOLF, not PIG.
+    let regs = v.registries.value.copy()
+    let bi = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fi = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[bi].copy(), regs.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let dmg = Damage.of(lf.damage, "mob_attack")
+    let wolf_armor = parse(String("\{id:\"minecraft:wolf_armor\",count:1,components:\{\"minecraft:damage\":0\}\}"))!
+
+    var wolf = Mob.made(lf, mf, WOLF, 0u32, 10, 101i64, 0.5, 0.0, 0.5)
+    wolf.living.equipment[BODY_SLOT] = some(wolf_armor.copy())
+    let wolf_hp0 = wolf.living.health()
+    var wsounds = List<EntitySound>()
+    var wmiss = List<String>()
+    _ = wolf.hurt(lf, lf.damage, dmg, 4.0f32, 1i64, Ward {}, DummyWard {}, mut wsounds, mut wmiss)
+    assert(wolf.living.health() == wolf_hp0, "wolf wearing wolf armor should absorb damage")
+    assert(wsounds.len() >= 1 and wsounds[0].sound == "item.wolf_armor.damage", "wolf should play item.wolf_armor.damage")
+
+    var pig = Mob.made(lf, mf, PIG, 0u32, 11, 102i64, 0.5, 0.0, 0.5)
+    pig.living.equipment[BODY_SLOT] = some(wolf_armor.copy())
+    let pig_hp0 = pig.living.health()
+    var psounds = List<EntitySound>()
+    var pmiss = List<String>()
+    _ = pig.hurt(lf, lf.damage, dmg, 4.0f32, 1i64, Ward {}, DummyWard {}, mut psounds, mut pmiss)
+    assert(pig.living.health() < pig_hp0, "non-wolf wearing wolf armor must NOT absorb damage")
+    assert(psounds.len() >= 1 and psounds[0].sound != "item.wolf_armor.damage", "non-wolf must NOT play item.wolf_armor.damage: {psounds[0].sound}")
+
+    // 7b & 7c. Integration: Cat sit toggle triggers player_interacted_with_entity WITH held item, and
+    //          consume(1, player) mobInteract paths do NOT grant use_remainder.
+    let v_adv = with_advancement(
+        v,
+        "test",
+        "cat_sit_stick",
+        #"{display:{icon:{id:"minecraft:stick",count:1},title:"Cat Stick",description:"Sit",frame:"task",show_toast:0b,announce_to_chat:0b,hidden:0b},criteria:{sit:{trigger:"minecraft:player_interacted_with_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:cat"}},item:{items:"minecraft:stick"}}}},requirements:[["sit"]]}"#,
+    )
+    let (made, c) = one_player(v_adv, rsa, String("cal1434-animals"), String("Keeper"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode survival Keeper"))
+    rig.console_fast(String("tp Keeper 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("advancement revoke Keeper everything"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    let uuid_reply = answer_fast(mut rig, String("data get entity Keeper UUID"))
+    let lb = uuid_reply.find("[") ?? panic("missing UUID: {uuid_reply}")
+    let keeper_uuid = uuid_reply[lb..]
+
+    // 7b: Cat sit toggle with stick triggers test:cat_sit_stick.
+    rig.console("summon minecraft:cat 0.5 -60 2.0 \{NoAI:1b,Sitting:0b,Owner:{keeper_uuid}\}")
+    rig.tick()
+    let cat_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:stick 1"))
+    rig.tick()
+    rig.send(c, interact_packet(cat_id, 0, false))
+    rig.tick()
+    let sat = answer_fast(mut rig, String("data get entity @e[type=minecraft:cat,limit=1] Sitting"))
+    assert(sat.contains("1b"), "cat did not sit: {sat}")
+    let got_adv = answer_fast(mut rig, String("execute if entity @a[name=Keeper,advancements=\{test:cat_sit_stick=true\}]"))
+    assert(got_adv.contains("Test passed"), "cat sit toggle did not pass held item to player_interacted_with_entity: {got_adv}")
+
+    // 7c: ItemStack.consume(1, player) interactions must NOT grant minecraft:use_remainder.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.tick()
+
+    // Wild wolf + bone with use_remainder -> no diamond.
+    rig.console(String("summon minecraft:wolf 0.5 -60 2.0 \{NoAI:1b\}"))
+    rig.tick()
+    let wolf_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:bone[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(wolf_id, 0, false))
+    rig.tick()
+    let inv_wolf = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(not inv_wolf.contains("minecraft:diamond"), "wolf bone tame should not grant use_remainder: {inv_wolf}")
+
+    // Dolphin + cod with use_remainder -> no diamond.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.console(String("summon minecraft:dolphin 0.5 -60 2.0 \{NoAI:1b\}"))
+    rig.tick()
+    let dolphin_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:cod[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(dolphin_id, 0, false))
+    rig.tick()
+    let inv_dolphin = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(not inv_dolphin.contains("minecraft:diamond"), "dolphin fish feed should not grant use_remainder: {inv_dolphin}")
+
+    // Baby pig + golden_dandelion with use_remainder -> no diamond.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.console(String("summon minecraft:pig 0.5 -60 2.0 \{NoAI:1b,Age:-24000\}"))
+    rig.tick()
+    let baby_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:golden_dandelion[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(baby_id, 0, false))
+    rig.tick()
+    let inv_baby = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(not inv_baby.contains("minecraft:diamond"), "age lock should not grant use_remainder: {inv_baby}")
+
+    // Hurt horse + wheat with use_remainder -> no diamond.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.console(String("summon minecraft:horse 0.5 -60 2.0 \{NoAI:1b,Tame:1b,Health:10.0f\}"))
+    rig.tick()
+    let horse_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:wheat[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(horse_id, 0, false))
+    rig.tick()
+    let inv_horse = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(not inv_horse.contains("minecraft:diamond"), "horse fedFood should not grant use_remainder: {inv_horse}")
+
+    // Tamed donkey + chest with use_remainder -> no diamond.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.console(String("summon minecraft:donkey 0.5 -60 2.0 \{NoAI:1b,Tame:1b\}"))
+    rig.tick()
+    let donkey_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:chest[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(donkey_id, 0, false))
+    rig.tick()
+    let inv_donkey = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(not inv_donkey.contains("minecraft:diamond"), "donkey equipChest should not grant use_remainder: {inv_donkey}")
+
+    // Contrast: Animal breeding (Cow + wheat via usePlayerItem) DOES grant use_remainder.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("clear Keeper"))
+    rig.console(String("summon minecraft:cow 0.5 -60 2.0 \{NoAI:1b\}"))
+    rig.tick()
+    let cow_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Keeper weapon.mainhand with minecraft:wheat[minecraft:use_remainder=\{id:\"minecraft:diamond\",count:1\}] 1"))
+    rig.tick()
+    rig.send(c, interact_packet(cow_id, 0, false))
+    rig.tick()
+    let inv_cow = answer_fast(mut rig, String("data get entity Keeper Inventory"))
+    assert(inv_cow.contains("minecraft:diamond"), "cow usePlayerItem should still grant use_remainder: {inv_cow}")
+
+    stopped(mut rig)
+    println("ok 7 animals")
+}
+
+// 8. use_goat_horn: flushes sound before wear_worn, post-wear cooldown group (minecraft:air on break),
+//    and send_inventory when ticks <= 0 and durability changed.
+fn test_goat_horn_durability(v: Vanilla, rsa: RsaKey) {
+    let (made, user) = one_player(v, rsa, String("cal1434-horn"), String("Blower"))
+    var rig = made
+    let watcher = rig.join(String("Listener"))
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("gamemode survival Blower"))
+    rig.console_fast(String("tp Blower 0.5 -60 0.5 0 0"))
+    rig.console_fast(String("tp Listener 2.5 -60 0.5 90 0"))
+    rig.tick()
+    rig.accept_pending(user)
+    rig.accept_pending(watcher)
+    rig.tick()
+
+    // 8a. Breaking custom goat horn: sound_entity flushes BEFORE entity_event (47), and cooldown goes
+    //     to minecraft:air so a second goat horn can be used immediately.
+    rig.console_fast(String("item replace entity Blower weapon.mainhand with minecraft:goat_horn[minecraft:max_damage=1,minecraft:damage=0,minecraft:instrument=\{sound_event:\"minecraft:item.goat_horn.sound.0\",use_duration:1.0f,range:16.0f,durability_damage:1,description:\"break\"\}] 1"))
+    rig.tick()
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.clients[user].heard = List<String>()
+    rig.clients[user].listening = true
+    rig.send(user, use_item(1, 0.0f32, 0.0f32))
+    rig.tick()
+    rig.clients[watcher].listening = false
+    rig.clients[user].listening = false
+
+    let wh = rig.clients[watcher].heard.copy()
+    assert(has_packet(wh, "sound_entity"), "watcher did not receive horn sound_entity: {wh.join(" ")}")
+    assert(has_packet(wh, "entity_event"), "watcher did not receive break entity_event: {wh.join(" ")}")
+    check_before(wh, "sound_entity", "entity_event")
+    assert(has_packet(rig.clients[user].heard, "cooldown"), "user did not receive cooldown packet: {rig.clients[user].heard.join(" ")}")
+
+    // Give a normal goat horn and use it immediately: succeeds (another sound_entity) because the
+    // previous cooldown was added for minecraft:air, not minecraft:goat_horn.
+    rig.console_fast(String("item replace entity Blower weapon.mainhand with minecraft:goat_horn[minecraft:instrument=\"minecraft:ponder_goat_horn\"] 1"))
+    rig.tick()
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.send(user, use_item(2, 0.0f32, 0.0f32))
+    rig.tick()
+    rig.clients[watcher].listening = false
+    assert(has_packet(rig.clients[watcher].heard, "sound_entity"), "second goat horn was wrongly blocked by cooldown on goat_horn instead of air: {rig.clients[watcher].heard.join(" ")}")
+
+    // 8b. Instant horn (use_duration: 0.0f -> ticks <= 0) with durability_damage: 1 calls send_inventory.
+    rig.send(user, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(150)
+    rig.console_fast(String("item replace entity Blower weapon.mainhand with minecraft:goat_horn[minecraft:max_damage=10,minecraft:damage=0,minecraft:instrument=\{sound_event:\"minecraft:item.goat_horn.sound.0\",use_duration:0.0f,range:16.0f,durability_damage:1,description:\"instant\"\}] 1"))
+    rig.tick()
+    rig.clients[user].heard = List<String>()
+    rig.clients[user].listening = true
+    rig.send(user, use_item(3, 0.0f32, 0.0f32))
+    rig.tick()
+    rig.clients[user].listening = false
+    assert(has_packet(rig.clients[user].heard, "container_set_content"), "expected send_inventory (container_set_content) when ticks <= 0 and durability changed: {rig.clients[user].heard.join(" ")}")
+    let dmg_after = answer_fast(mut rig, String("data get entity Blower SelectedItem.components.\"minecraft:damage\""))
+    assert(dmg_after.contains("1"), "expected horn damage=1 after instant use, got: {dmg_after}")
+
+    // 8c. complete_using runs applyAfterUseComponentSideEffects (use_cooldown) for custom non-consumable,
+    //     non-spyglass items whose use duration finishes.
+    rig.send(user, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+    rig.console_fast(String("item replace entity Blower weapon.mainhand with minecraft:goat_horn[minecraft:instrument=\{sound_event:\"minecraft:item.goat_horn.sound.0\",use_duration:0.2f,range:16.0f,durability_damage:0,description:\"finish\"\},minecraft:use_cooldown=\{seconds:5.0f,cooldown_group:\"test:horn_finish\"\}] 1"))
+    rig.tick()
+    rig.send(user, use_item(4, 0.0f32, 0.0f32))
+    rig.tick()
+    // Initial use_goat_horn 4-tick cooldown already flushed; listen as the 4-tick use completes.
+    rig.clients[user].heard = List<String>()
+    rig.clients[user].listening = true
+    rig.tick_n(5)
+    rig.clients[user].listening = false
+    let finish_heard = rig.clients[user].heard.copy()
+    assert(has_packet(finish_heard, "entity_event"), "expected entity_event (9) on goat_horn finishUsingItem: {finish_heard.join(" ")}")
+    assert(has_packet(finish_heard, "cooldown"), "expected complete_using to run after_use use_cooldown on custom non-consumable item: {finish_heard.join(" ")}")
+    // Past the initial 4-tick instrument cooldown, the 5-second use_cooldown applied by complete_using
+    // must still block using the horn again.
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    rig.send(user, use_item(5, 0.0f32, 0.0f32))
+    rig.tick()
+    rig.clients[watcher].listening = false
+    assert(not has_packet(rig.clients[watcher].heard, "sound_entity"), "expected 5s use_cooldown from complete_using to block horn reuse: {rig.clients[watcher].heard.join(" ")}")
+
+    stopped(mut rig)
+    println("ok 8 items_inventory")
+}
+
+// 9. Vehicles & leads: Creative lead shrink(1) on mob and boat; unsimulated RootVehicle / Passengers.
+fn test_vehicles_leads(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1434-leads"), String("Builder"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.console_fast(String("gamemode creative Builder"))
+    rig.console_fast(String("tp Builder 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 9a(i). Creative lead shrink(1) on mob.
+    rig.console(String("summon minecraft:pig 0.5 -60 2.0 \{NoAI:1b\}"))
+    rig.tick()
+    let pig_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Builder weapon.mainhand with minecraft:lead 3"))
+    rig.tick()
+    rig.send(c, interact_packet(pig_id, 0, false))
+    rig.tick()
+    let mob_leads = answer_fast(mut rig, String("data get entity Builder SelectedItem.count"))
+    assert(mob_leads.contains("2"), "creative lead on mob should shrink(1) from 3 to 2, got: {mob_leads}")
+
+    // 9a(ii). Creative lead shrink(1) on boat.
+    rig.console(String("summon minecraft:oak_boat 2.5 -60 2.0"))
+    rig.tick()
+    let boat_id = last_seen(rig, c)
+    rig.console_fast(String("item replace entity Builder weapon.mainhand with minecraft:lead 3"))
+    rig.tick()
+    rig.send(c, interact_packet(boat_id, 0, false))
+    rig.tick()
+    let boat_leads = answer_fast(mut rig, String("data get entity Builder SelectedItem.count"))
+    assert(boat_leads.contains("2"), "creative lead on boat should shrink(1) from 3 to 2, got: {boat_leads}")
+
+    // 9b(i). Passengers with unknown entity type and minecraft:player skip cleanly without unimplemented.
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    let summon_reply = answer_fast(mut rig, String("summon minecraft:pig 0.5 -60 2.5 \{NoAI:1b,Passengers:[\{id:\"minecraft:bogus\"\},\{id:\"minecraft:player\"\}]\}"))
+    assert(summon_reply.contains("Summoned"), "summon with unsimulated passengers failed: {summon_reply}")
+    rig.tick()
+    let pig_pass = answer_fast(mut rig, String("data get entity @e[type=minecraft:pig,limit=1] Passengers"))
+    assert(pig_pass.contains("Found no elements"), "unsimulated passengers should be skipped: {pig_pass}")
+
+    // 9b(ii). RootVehicle with unknown entity type on player join skips cleanly without unimplemented.
+    let saved_folder = String("build/hostile/cal1434-rootveh")
+    if is_dir(saved_folder.copy()) {
+        remove_dir_all(saved_folder.copy())!
+    }
+    make_dir_all("{saved_folder}/players/data")!
+    let p_tag = parse(String("\{DataVersion:4772,Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,0.5d],Rotation:[0.0f,0.0f],Health:20.0f,RootVehicle:\{Attach:[I;1,2,3,4],Entity:\{id:\"minecraft:bogus\",UUID:[I;1,2,3,4],Pos:[0.5d,-60.0d,0.5d]\}\}\}"))!
+    let pf = PlayerFiles { folder: "{saved_folder}/players/data" }
+    let offline = Uuid.name_based(String("OfflinePlayer:Rejoiner").to_bytes())
+    var save_logs = List<Entry>()
+    pf.save(offline, String("Rejoiner"), p_tag, mut save_logs)
+    stopped(mut rig)
+
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, saved_folder.copy(), false)
+    server.open_saving(pf, saved_folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig2 = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let rc = rig2.join(String("Rejoiner"))
+    rig2.tick()
+    rig2.accept_pending(rc)
+    rig2.tick()
+    let rv = answer_fast(mut rig2, String("execute unless data entity Rejoiner RootVehicle"))
+    assert(rv.contains("Test passed"), "player with bogus RootVehicle should not be riding anything: {rv}")
+    stopped(mut rig2)
+
+    println("ok 9 vehicles_leads")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_warden_disabling_seconds(v, rsa)
+    test_tree_grower_minimum_height(v, rsa)
+    test_fluids_lighting(v)
+    test_comparator_item_frames()
+    test_destroy_block_post_pre_remove_be(v, rsa)
+    test_combat(v, rsa)
+    test_animals(v, rsa)
+    test_goat_horn_durability(v, rsa)
+    test_vehicles_leads(v, rsa)
+    println("ok")
+}
