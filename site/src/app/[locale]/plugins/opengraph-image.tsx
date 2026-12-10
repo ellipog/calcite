@@ -14,7 +14,7 @@ export function generateStaticParams() {
 
 export default async function Image({ params }: { params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
-	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es') ? locale : 'en';
+	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es' || locale === 'pt') ? locale : 'en';
 	const p = getServerDict(cardLocale).pages.plugins;
 	return card({ kicker: p.title, title: p.title, line: p.description, cam: 'poster' });
 }

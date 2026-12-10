@@ -1,6 +1,6 @@
 // Supported locales and URL/Accept-Language helpers. Shared between proxy, server and client.
 
-export const LOCALES = ['en', 'zh', 'ja', 'es'] as const;
+export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt'] as const;
 export type Locale = (typeof LOCALES)[number];
 
 export const DEFAULT_LOCALE: Locale = 'en';
@@ -11,6 +11,7 @@ export const HTML_LANG: Record<Locale, string> = {
 	zh: 'zh-CN',
 	ja: 'ja',
 	es: 'es',
+	pt: 'pt-BR',
 };
 
 export const INTL_LOCALE: Record<Locale, string> = {
@@ -18,6 +19,7 @@ export const INTL_LOCALE: Record<Locale, string> = {
 	zh: 'zh-CN',
 	ja: 'ja-JP',
 	es: 'es-ES',
+	pt: 'pt-BR',
 };
 
 export const OG_LOCALE: Record<Locale, string> = {
@@ -25,6 +27,7 @@ export const OG_LOCALE: Record<Locale, string> = {
 	zh: 'zh_CN',
 	ja: 'ja_JP',
 	es: 'es_ES',
+	pt: 'pt_BR',
 };
 
 export const HREFLANG: Record<Locale, string> = {
@@ -32,12 +35,14 @@ export const HREFLANG: Record<Locale, string> = {
 	zh: 'zh-CN',
 	ja: 'ja',
 	es: 'es',
+	pt: 'pt-BR',
 };
 
 export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
 	zh: 'zh-CN',
 	ja: 'ja',
 	es: 'es',
+	pt: 'pt-BR',
 };
 
 export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = {
@@ -45,10 +50,11 @@ export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = 
 	zh: { native: '简体中文', short: '中文' },
 	ja: { native: '日本語', short: '日本語' },
 	es: { native: 'Español', short: 'ES' },
+	pt: { native: 'Português', short: 'PT' },
 };
 
 export function isLocale(value: string | undefined | null): value is Locale {
-	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es';
+	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt';
 }
 
 /** Prefix a site path for `locale`. English stays unprefixed as the canonical URL. */
@@ -92,6 +98,7 @@ export function pickLocale(acceptLanguage: string | null | undefined): Locale {
 		if (base === 'zh') return 'zh';
 		if (base === 'ja') return 'ja';
 		if (base === 'es') return 'es';
+		if (base === 'pt') return 'pt';
 		if (base === 'en') return 'en';
 	}
 	return DEFAULT_LOCALE;

@@ -44,7 +44,7 @@ export function proxy(request: NextRequest) {
 		return redirectPath(request, pathname.slice(3) || '/', search, 308);
 	}
 
-	// Non-default locale routes (/zh, /ja, /es) pass straight through.
+	// Non-default locale routes (/zh, /ja, /es, /pt) pass straight through.
 	for (const l of LOCALES) {
 		if (l !== DEFAULT_LOCALE && (pathname === `/${l}` || pathname.startsWith(`/${l}/`))) {
 			return NextResponse.next();

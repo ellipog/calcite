@@ -1,0 +1,463 @@
+---
+title: Reinícios, crashes e hospedagem
+description: Reinícios sem queda, recuperação de crashes, o diário de resgate e hospedagem.
+---
+
+# Hospedando o Calcite
+
+O Calcite é código aberto sob a [Licença MIT](../LICENSE). Qualquer pessoa pode rodar ou oferecer o Calcite, inclusive empresas de hospedagem e painéis de controle, sem licença separada nem cadastro. Mantenha o `LICENSE` e o `NOTICE` junto com as cópias que você distribuir, como a Licença MIT exige.
+
+## Reinícios sem queda {#hot-restarts}
+
+Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
+
+Formas de iniciar um:
+
+- `restart` no console, ou `/restart` para quem é operador de nível 4;
+- `restart into <path>` no console, que inicia o programa nesse caminho no lugar do `restart-binary`. O RCON só pode usar esse comando com `restart-into-from-rcon=true`, e os jogadores não podem;
+- `restart transfer`, que manda os jogadores para o novo processo por transferência, como acontece quando não dá para levá-los junto (veja abaixo);
+- SIGUSR2, como em `kill -USR2 <pid>` ou `docker kill --signal USR2 <container>`.
+
+SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
+
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows, e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo).
+
+### O que acontece {#what-happens}
+
+1. Com `restart-messages` ligado, os jogadores recebem um aviso na hotbar: "Restarting… back in a moment". Por padrão, eles não recebem nenhum aviso de um reinício sem queda.
+2. O servidor para de rodar ticks e para de ler o que os jogadores enviam, que fica esperando, sem ser lido, nos buffers do sistema. O que ele já tinha lido e ainda não tinha processado é processado primeiro, como o próximo tick faria, e os blocos alterados desde o último tick são enviados. Ele também para de aceitar conexões, então as novas ficam esperando no backlog do sistema pelo processo que seguir em frente. A tela aberta de cada jogador é fechada, e o que estava no cursor ou na grade de craft volta para o inventário. As conexões que ainda estão fazendo login recebem o aviso para entrar de novo daqui a pouco.
+3. O mundo é salvo como o `stop` o salva, mas sem descarregar nada: jogadores, chunks, entidades, pontos de interesse, os dados do mundo e o `level.dat`. O servidor espera até que tudo esteja no disco e, enquanto isso, envia a hora aos clientes a cada 10 segundos, para que um salvamento demorado não faça a conexão deles dar timeout. Depois envia a hora mais uma vez. A partir daí, o servidor antigo não escreve nem lê os arquivos do mundo, inclusive para a geração de mundo, até que o reinício falhe e ele continue rodando, quando os lê de novo do zero. O diário de resgate dele é removido antes, como acontece numa parada limpa, e o novo processo começa o seu próprio; um servidor antigo que continua rodando começa o diário de novo.
+4. O servidor inicia o novo programa como filho dele. O filho herda o socket de escuta, o socket de cada jogador e um canal de controle privado. Por esse canal, ele recebe o estado da conexão de cada jogador: o estado da criptografia nas duas direções, no meio do fluxo, o limite de compressão, os pacotes que chegaram e não foram lidos, os bytes já enviados para a conexão do jogador que o sistema ainda não tinha aceitado (o filho os envia primeiro), o keep-alive, o ID de entidade do jogador, os chunks que o cliente dele tem, as confirmações de teletransporte e de alteração de bloco ainda pendentes, o bloco que ele está quebrando, os IDs de container, a sessão de chat e a cadeia de assinaturas, as assinaturas de chat que o cliente dele guarda e os tempos de recarga de itens.
+5. O filho carrega o mundo como qualquer inicialização, prepara os chunks de cada jogador e avisa que está pronto. Se ele não puder assumir, por exemplo porque as configurações do servidor de gerenciamento estão erradas ou porque precisaria atualizar os arquivos do mundo, ele diz o motivo em vez de assumir, antes de ter escrito qualquer coisa. Até esse ponto, só o servidor antigo lê ou escreve no socket de um jogador.
+6. O servidor antigo para o RCON, o listener de query e o servidor de gerenciamento, para que o filho possa escutar nas portas deles, e manda o filho assumir. O filho assume os sockets e coloca cada jogador no jogo do jeito que o cliente dele já está, sem reenviar nada que ele já tenha. O cliente recebe cópias novas das entidades ao redor, das boss bars, da árvore de comandos e do inventário, e de tudo o que mudou desde que ele entrou (veja abaixo). O que cada jogador enviou é lido quando os chunks ao redor dele estão carregados, para que nada do que ele faz caia em um chunk que o servidor ainda não tem. Com `restart-messages` ligado, os jogadores veem "Back! (restart took 312 ms)".
+7. O filho avisa que está rodando depois de rodar por 3 segundos. Até lá, o servidor antigo espera, sem rodar ticks, e continua lendo o console, repassando o que for digitado para o filho executar, inclusive comandos digitados durante o salvamento. O filho passa a ler o console por conta própria quando o servidor antigo sai, então os dois nunca o leem ao mesmo tempo. Um reinício pedido nesses segundos espera até o servidor antigo sair. Um stop para o filho, e o servidor antigo solta o controle.
+
+Se o filho disser que não pode assumir, ou não avisar que está pronto a tempo, ou sair antes, ou não puder ser iniciado, o servidor antigo o mata, retoma o bloqueio do mundo e continua rodando com todos os jogadores ainda conectados. O console diz o motivo em uma linha que começa com `**** RESTART FAILED`, e os jogadores veem "Restart failed, the server runs on". "A tempo" significa dentro de `restart-timeout` segundos depois que o salvamento termina, e nunca mais de 27 segundos depois da última vez que os clientes receberam a hora, para que eles não deem timeout.
+
+Se o filho terminar, ou não avisar que está rodando em até 60 segundos depois de receber a ordem de assumir, o servidor antigo retoma o servidor: mata o filho, retoma o bloqueio do mundo, volta a escutar e inicia o RCON e o listener de query de novo. O servidor de gerenciamento fica desligado até o próximo reinício. As conexões dos jogadores já tinham passado para o filho, e o servidor antigo não consegue continuar a partir daí, então elas são fechadas e os jogadores podem entrar de novo na hora. Com o supervisor segurando as conexões ([Jogadores durante um crash](#players-through-a-crash)), elas não são fechadas: ele segura os jogadores como num crash, e o servidor antigo os configura de novo e faz o login deles. O console diz o motivo em uma linha que começa com `**** RESTART FAILED after the new process took over`.
+
+Depois que o servidor antigo solta o controle, ele sai ou, se for o processo pelo qual o que iniciou o Calcite está esperando, vira um retentor (veja abaixo). O novo processo continua escrevendo no mesmo `logs/latest.log`. Uma build nova que dá crash depois de avisar que está rodando é um crash como qualquer outro: veja [Jogadores durante um crash](#players-through-a-crash).
+
+### Quanto tempo leva {#how-long-it-takes}
+
+Medido no Linux com um i9-13900K que outras builds também estavam usando, em um mundo superplano novo com distância de renderização 4. "Congelamento até a entrega" vai de quando o servidor antigo parou de rodar ticks até quando o novo processo estava com os jogadores, como o servidor registra no log. "Intervalo" é o maior tempo que um cliente ficou sem receber um pacote.
+
+| Jogadores | Modo | Congelamento até a entrega | Intervalo que um cliente viu |
+| --- | --- | --- | --- |
+| 2 | online, criptografado, comprimido (`src/rig/hot_restart.calx`), `restart` | 347 ms | 296 ms |
+| 2 | o mesmo, SIGUSR2 pelo retentor | 254 ms | 184 ms |
+| 2 | o mesmo, um jogador sem ler os pacotes, com 11 MB na fila para ele (o servidor espera até 1 s para a fila esvaziar) | 1280 ms | |
+| 2 | o mesmo, depois de `view-distance`, `simulation-distance` e `difficulty` mudarem, aplicados no jogo | 427 ms | |
+| 2 | o mesmo, depois de um datapack mudar os registros, os dois jogadores configurados de novo | 400 ms | |
+| 1 | como PID 1, com o salvamento forçado a demorar 25 s | 25297 ms | 10002 ms |
+| 8 | offline, comprimido, andando (`src/rig/swarm.calx`), primeiro `restart` | 446 ms | |
+| 8 | o mesmo, um segundo `restart` 10 s depois | 366 ms | |
+
+A maior parte do tempo vai para a inicialização do novo processo: ler os datapacks, montar os registros e carregar o mundo. Um mundo maior, mais datapacks ou mais chunks de jogadores para carregar deixam isso mais demorado. Um cliente desiste de um servidor do qual fica 30 segundos sem ouvir nada, então a espera pelo novo processo conta a partir da última vez que os clientes receberam a hora, depois do salvamento.
+
+Enquanto o novo processo carrega o mundo, o antigo ainda segura o seu, então, durante esses segundos, a máquina precisa de memória para dois servidores. Em um contêiner com limite de memória, deixe espaço para os dois, ou o OOM killer do kernel pode encerrar um deles. Se ele encerrar o novo processo, o antigo continua rodando com seus jogadores. Se encerrar o antigo primeiro, os jogadores dele são desconectados.
+
+### Configurações {#settings}
+
+No calcite.properties:
+
+| Configuração | Padrão | O que faz |
+| --- | --- | --- |
+| `hot-restart` | `true` | `false` faz o `restart` enviar os jogadores ao novo processo por transferência |
+| `restart-binary` | vazio | O programa que um reinício inicia. É lido de novo a cada reinício. Vazio significa o programa com que o servidor foi iniciado, no mesmo caminho |
+| `restart-into-from-rcon` | `false` | Permite que o RCON use `restart into <path>`. É lido quando o servidor inicia |
+| `restart-messages` | `false` | Avisa os jogadores na hotbar que o servidor está reiniciando, que ele voltou e quanto tempo levou, e que um reinício falhou, com os textos abaixo |
+| `restart-message-start` | `Restarting… back in a moment` | Mostrado quando o servidor congela. Vazio não mostra nada |
+| `restart-message-back` | `Back! (restart took {ms} ms)` | Mostrado quando o novo processo está com os jogadores. `{ms}` é quanto tempo o reinício levou. Vazio não mostra nada |
+| `restart-message-failed` | `Restart failed, the server runs on` | Mostrado quando um reinício falha e o servidor continua rodando. Vazio não mostra nada |
+| `restart-message-missing` | `Restart failed: the new build isn't there` | Mostrado quando o programa para o qual reiniciar não existe. Vazio não mostra nada |
+| `restart-rejoin-message` | `The server is restarting. Join again in a moment.` | O motivo da desconexão de um jogador quando um reinício não consegue mantê-lo conectado e ele precisa entrar de novo. É sempre mostrado; vazio usa o padrão |
+| `restart-timeout` | 15 | Segundos que o servidor espera o novo processo ficar pronto antes de pegar os jogadores de volta, de 1 a 25 |
+
+A resposta do próprio comando `restart`, "Restarting the server", é feedback de comando, assim como o "Stopping the server" do `stop`. O jogador que o executou a vê onde a gamerule `send_command_feedback` permite, e os outros operadores veem "[Name: Restarting the server]", como o vanilla mostra o comando de qualquer operador, ou o do console quando `broadcast-console-to-ops` está ligado.
+
+### Atualizando {#upgrading}
+
+Coloque a build nova no caminho de onde o servidor foi iniciado (ou onde o `restart-binary` indicar) e depois use `restart`. O Linux não deixa você sobrescrever um programa em execução ("Text file busy"), então copie a build nova ao lado e renomeie por cima: `cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`. O processo em execução mantém o arquivo antigo aberto, e o reinício inicia o novo. Um reinício inicia o próprio caminho, não o arquivo para o qual um link apontava quando o servidor iniciou, então mover um link para a build nova também funciona. Para testar uma build sem substituir nada, use `restart into /path/to/calcite`. Se ela falhar ao iniciar, o servidor antigo continua rodando.
+
+Uma build que precisaria atualizar os arquivos do mundo no disco não pode assumir enquanto o servidor antigo os mantém abertos, então o servidor antigo continua rodando e avisa: pare o servidor e inicie a build nova.
+
+### O que mudou desde que os jogadores entraram {#what-changed-since-the-players-joined}
+
+Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o novo processo dizer aos clientes algo diferente do que eles receberam ao entrar. Ele diz o que mudou em uma linha que começa com `Changed since the clients joined` e aplica cada mudança de uma de três maneiras. Nenhuma delas desconecta ninguém.
+
+**No jogo.** O novo processo envia os pacotes que o vanilla envia quando a mesma coisa muda em um servidor em execução:
+
+| O que mudou | O que os jogadores recebem |
+| --- | --- |
+| `view-distance`, `force-view-distance` | O novo raio, depois os chunks que uma visão mais ampla precisa; uma mais estreita descarta os que ficam além dela |
+| `simulation-distance` | A nova distância de simulação |
+| `difficulty` | A nova dificuldade |
+| `op-permission-level`, operadores | O nível de permissão deles e a árvore de comandos |
+| As gamerules `reduced_debug_info`, `immediate_respawn` e `limited_crafting` | O evento de entidade e os eventos de jogo delas |
+| `motd`, `server-icon.png` | Os dados do servidor |
+| `bug-report-link` | Os links do servidor |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
+| `max-world-size`, a borda do mundo | A borda do mundo |
+| Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e os conquistas |
+| Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
+
+Estas não avisam nada aos clientes e valem a partir do início do novo processo: `allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; os listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; e tudo no calcite.properties: `console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages` e seus textos, `restart-rejoin-message`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`, `rescue-journal`, `rescue-interval-ticks`, `rescue-journal-max-mb`.
+
+**Mantido para os jogadores já conectados.** Cada conexão mantém o que recebeu ao fazer login, e o novo valor vale para os logins seguintes:
+
+| O que mudou | Para os jogadores já conectados |
+| --- | --- |
+| `network-compression-threshold` | Cada um mantém o limite que recebeu |
+| `enforce-secure-profile` | Cada um mantém o que o login dele disse, e o chat dele é verificado por isso |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nada: eles já passaram do login |
+| `max-players` | Ninguém conectado é mandado embora |
+| `white-list`, `enforce-whitelist` | Ninguém conectado é mandado embora |
+| `gamemode`, `force-gamemode` | Nada: valem conforme os jogadores entram |
+| `enable-code-of-conduct` e seus textos | Nada: valem conforme os jogadores entram |
+| `server-port` | Eles ficam; as novas conexões vão para a nova porta |
+| `server-ip` | Eles ficam. O novo processo continua escutando onde recebeu o socket, e o novo endereço só vale na próxima vez que o servidor for parado e iniciado |
+| O par de chaves do servidor, gerado a cada inicialização | Cada um mantém a criptografia que configurou |
+| A marca (brand), que dá nome à build | Aparece na tela de debug dos jogadores que entram depois, ou que são configurados de novo |
+
+**Configurados de novo.** O que só a configuração e um novo login conseguem informar a um cliente. Cada jogador é chamado de volta à configuração, passa por ela de novo na mesma conexão, com o que o novo processo informa aos clientes, e depois faz login de novo: uma tela de carregamento rápida, sem desconexão, e ninguém recebe aviso de que alguém saiu ou entrou. Eles voltam no mesmo lugar, com o mesmo inventário e no mesmo veículo, a partir do que o servidor antigo salvou ao congelar. A tela aberta deles foi fechada, como em qualquer reinício sem queda.
+
+| O que mudou |
+| --- |
+| `hardcore` |
+| As dimensões, como um datapack que adiciona ou remove uma |
+| Os registros, como um datapack que muda uma variante de pintura, um bioma ou um tipo de dimensão, ou uma build nova com outros registros |
+| As feature flags ativadas, como um feature pack |
+| `level-name`, outro mundo |
+| Algo que a build antiga informou aos clientes e que esta build não conhece |
+
+`level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` só são usados quando um mundo é criado, então não mudam nada em um mundo que já existe. `use-native-transport` e `enable-jmx-monitoring` não fazem nada no Calcite.
+
+Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo).
+
+### O retentor {#the-holder}
+
+Com `crash-guard` ligado, que é o padrão no Linux e no macOS, o supervisor (veja [Iniciando de novo depois de um crash](#starting-again-after-a-crash)) é o retentor desde o começo: ele repassa os sinais, recolhe processos encerrados e termina com o último servidor, então nada do que vem a seguir é necessário.
+
+Com `crash-guard=false`, o servidor antigo do primeiro reinício sem queda não pode simplesmente sair se algo estiver esperando pelo processo dele: o PID 1 em um contêiner, um serviço do systemd ou um shell que o executa em um terminal. Então ele se substitui por um processo pequeno com o mesmo PID, que:
+
+- repassa SIGTERM, SIGINT, SIGHUP e SIGUSR2 ao servidor atual, para que `docker stop`, `systemctl stop` e Ctrl+C o parem como antes, e SIGUSR2 o reinicie;
+- repassa também um sinal de parada que chega enquanto um reinício faz a entrega: o sinal que o servidor antigo recebeu primeiro vai para o novo junto com a entrega, e o que chega enquanto o retentor assume o lugar espera por ele;
+- recolhe processos que terminam, como o PID 1 precisa fazer;
+- sai quando o último servidor sai, com o status com que esse servidor saiu.
+
+Ele usa cerca de 6 MB, não abre log e não escreve nada. Os reinícios seguintes o reaproveitam, então só existe um. Se o retentor for morto, o servidor percebe que o canal dele fechou e para de forma limpa.
+
+### Docker {#docker}
+
+Não é preciso nada extra em um contêiner onde o Calcite é o PID 1, com `restart: unless-stopped`:
+
+- o retentor mantém o PID 1 vivo entre os reinícios, e o `docker stop` chega ao servidor por meio dele;
+- um reinício não escreve nada que uma inicialização normal não escreva, nem nada fora da pasta do servidor, então um sistema de arquivos raiz somente leitura funciona;
+- com a build em um volume, por exemplo `restart-binary=/data/calcite`, copie a build nova para lá e use `docker kill --signal USR2 calcite`;
+- dê tempo ao `docker stop` para salvar, como antes: `--stop-timeout 60`.
+
+### Segurança {#security}
+
+O canal de controle é um par de sockets, não um arquivo nem um socket nomeado, então nenhum outro processo consegue se conectar a ele. A entrega, inclusive as chaves de conexão, nunca toca o disco, e nenhuma chave, estado de cifra ou chave de chat é registrada em log. Os sockets dos clientes ficam abertos apenas no servidor antigo e no novo processo. O retentor guarda só o próprio canal. O `restart into` executa o programa nesse caminho como o usuário do servidor, e é por isso que só o console pode usá-lo, e o RCON apenas com `restart-into-from-rcon=true`. Os caminhos são convertidos em absolutos a partir da pasta do servidor antes de serem verificados, então o arquivo verificado é o mesmo que é iniciado.
+
+### O que um reinício sem queda não preserva {#what-a-hot-restart-doesnt-carry-over}
+
+- Os containers de itens abertos são fechados, como em qualquer desconexão. O conteúdo deles é salvo.
+- O que o vanilla não salva é resetado como seria ao parar e iniciar o servidor: um item em uso, como um arco sendo puxado ou comida sendo comida, e o `/tick freeze`. Os clientes recebem a taxa de ticks do novo processo e a informação de que ele não está congelado.
+- As entidades que não são jogadores recebem IDs novos, já que o mundo é carregado do zero, então são enviadas de novo aos clientes. Elas podem dar um pulo de volta para a posição exata.
+- As conexões que ainda estão fazendo login ou sendo configuradas são avisadas para entrar de novo.
+
+## Reiniciando por transferência {#restarting-by-transfer}
+
+Quando um reinício não consegue entregar as conexões dos jogadores ao novo processo, o Calcite manda cada jogador de volta ao servidor com o pacote de transferência do vanilla, em vez de desconectá-lo. Isso acontece quando a build nova de um reinício sem queda não consegue ler o estado da antiga nem usar o protocolo dos clientes, com `restart transfer`, no Windows e enquanto grava as entradas. Todo o resto que mudou é aplicado aos jogadores que seguem junto (acima). Um novo processo que falha ou não consegue iniciar não leva a uma transferência: o servidor antigo retoma os jogadores dele e continua rodando. Em um reinício sem queda, o servidor antigo só passa os jogadores para o novo processo depois que ele rodou por 3 segundos; se ele falhar antes, o servidor antigo ainda está com eles. Os jogadores veem a tela "Connecting to the server" por um instante e voltam para onde estavam. Eles não veem "joined the game" nem "left the game", e ninguém mais vê também.
+
+O que acontece:
+
+1. A tela aberta de cada jogador é fechada como se ele a tivesse fechado, então o que estava no cursor ou na grade de craft volta para o inventário. Jogadores dormindo são acordados.
+2. O mundo é salvo: pelo reinício sem queda antes de iniciar o novo processo, ou pelo próprio reinício quando não há novo processo.
+3. Cada jogador no mundo, ou ainda em configuração, recebe um cookie `calcite:restart` e depois uma transferência para o host e a porta a que se conectou, ou para `restart-transfer-address`, se estiver definido. O servidor mantém cada conexão aberta até o cliente ler a transferência e fechá-la, por até 5 segundos, lendo e descartando o que o cliente enviar nesse meio-tempo. Uma conexão fechada com entrada não lida seria resetada, o que pode fazer a transferência se perder antes de o cliente lê-la.
+4. Eles se conectam de novo e são autenticados como de costume. O login então pede o cookie. Com um cookie válido, o jogador entra em silêncio, na posição e com a direção do olhar que tinha, de volta em cima do que estava montando.
+
+O que isso exige:
+
+- `accepts-transfers=true` no server.properties. Com ele desligado, o servidor recusaria os jogadores que voltam por transferência, então cada jogador é avisado para entrar de novo, com o texto de `restart-rejoin-message`.
+- Algo já precisa estar aceitando conexões nesse endereço quando a transferência sai. Um cliente vanilla se conecta uma vez, na hora, e mostra "Failed to connect to the server" se nada responder. O novo processo de um reinício sem queda já segura o socket de escuta nesse momento. Um reinício sem novo processo, como um em que o novo processo não pôde ser iniciado, só transfere jogadores quando `restart-transfer-address` aponta para um servidor que responde. Caso contrário, ele para o servidor com a mensagem acima, e quem executa o Calcite o inicia de novo: o `restart: unless-stopped` do Docker, ou uma unidade do systemd com `Restart=always`.
+
+Quem recebe a mensagem em vez de uma transferência:
+
+- jogadores que ainda estão fazendo login, porque o protocolo de login não tem pacote de transferência;
+- todos, quando `accepts-transfers` está desligado;
+- todos, atrás de um proxy Velocity (`velocity-forwarding=true`), porque uma transferência os levaria por fora do proxy.
+
+### restart-transfer-address {#restart-transfer-address}
+
+`restart-transfer-address` no calcite.properties é para onde os jogadores são enviados em vez do endereço a que se conectaram, como `host` ou `host:port`. A porta padrão é 25565, e um endereço IPv6 vai entre colchetes: `[2001:db8::1]:25565`. Defina-o quando o servidor voltar em outro lugar, ou quando o endereço que os jogadores digitam não for um para o qual o servidor consiga mandá-los de volta. Antes de enviar alguém para lá, um reinício sem novo processo para de escutar e depois verifica se o endereço aceita uma conexão, então um endereço que aponta de volta para este servidor falha na verificação em vez de responder por um servidor que está parando.
+
+O servidor nesse endereço precisa do mesmo `calcite-restart.secret` para deixar os jogadores entrarem em silêncio. Sem ele, eles entram como qualquer pessoa. Mantenha os relógios das duas máquinas a poucos segundos um do outro.
+
+### O cookie e o segredo {#the-cookie-and-the-secret}
+
+O cookie guarda um token com:
+
+- o UUID do jogador;
+- quando foi criado e quando expira (60 segundos depois);
+- um nonce aleatório;
+- onde o jogador estava: dimensão, posição, direção do olhar e o UUID do que ele estava montando.
+
+Ele é assinado com HMAC-SHA256 usando um segredo de 32 bytes em `calcite-restart.secret`, na pasta do servidor. Esse arquivo é criado na primeira vez que um reinício precisa dele, legível apenas pelo usuário do servidor (modo 0600), e mantido daí em diante. O Calcite não usa um arquivo de segredo que outros usuários possam ler. Ele avisa isso no log, e se você apagar o arquivo, o próximo reinício cria um novo. Nem o segredo nem um token são escritos no log. Com `record-inputs` ligado, a gravação de entradas guarda os tokens enviados, como já guarda a chave privada do servidor, então mantenha-a tão privada quanto o segredo.
+
+Um login só pede o cookie quando o jogador veio por transferência e o servidor tem um segredo. Um cookie é recusado se:
+
+- a assinatura dele não confere;
+- ele expirou, ou diz que foi criado mais de 5 segundos no futuro;
+- ele foi criado para outro jogador;
+- ele já foi usado antes (cada token vale uma única vez, e um reinício sem queda mantém os já usados);
+- ele nem é um token.
+
+Quando um cookie é recusado, o log diz o motivo e o jogador entra como qualquer pessoa. O cookie nunca substitui a autenticação: no modo online, cada jogador ainda é verificado no servidor de sessões da Mojang, e o UUID do cookie precisa bater com o perfil autenticado. Ele só decide se a entrada é silenciosa e onde cai um jogador cujos dados salvos não têm uma posição. O inventário dele e tudo o mais vêm dos dados salvos.
+
+## Depois de um crash {#after-a-crash}
+
+### O que um crash custa a um jogador {#what-a-crash-costs-a-player}
+
+Com as configurações como vêm de fábrica, no Linux ou no macOS, um jogador no mundo quando o servidor dá crash:
+
+1. vê a tela "Reconfiguring" do jogo. A conexão continua aberta, porque o [supervisor](#the-supervisor-holds-the-connections) a segura, e o chat é mantido;
+2. volta ao mundo cerca de um segundo depois, onde o servidor o tinha um instante antes do crash;
+3. perdeu no máximo cerca de um quarto de segundo do que fez, e nenhum item volta duas vezes nem some.
+
+Ninguém precisa entrar de novo, iniciar o servidor outra vez nem reparar o mundo. O crash report fica em `crash-reports/`, e o que derrubou o servidor fica fora do mundo até que um operador o deixe voltar.
+
+Medido com `src/rig/crash_guard.calx --shipped`: três jogadores colocando blocos, andando, enchendo um baú, renomeando um pet e largando itens, o console definindo uma pontuação e o horário, e o servidor dando crash entre 22 e 31 segundos depois, 10 vezes de cada jeito. A última coluna é um kill -9 com o supervisor e o diário desligados, que salvam como o vanilla, 20 execuções com o último salvamento de 20 a 35 segundos antes do kill. O vanilla faz autosave a cada 5 minutos, então pode perder até isso. Mediana / pior caso, em segundos:
+
+| | Panic na thread do servidor | Panic no tick de um mob | kill -9 do servidor | kill -9, como o vanilla |
+| --- | --- | --- | --- | --- |
+| De volta ao jogo | 0.93 / 1.54 | 1.02 / 1.76 | 0.64 / 0.93 | Desconectado |
+| Servidor rodando de novo | 0.55 / 0.95 | 0.63 / 1.12 | 0.26 / 0.45 | Quando algo o iniciar |
+| Maior tempo sem pacote | 0.41 / 0.61 | 0.55 / 0.81 | 0.45 / 0.75 | |
+| **Revertido** | | | | |
+| Blocos colocados | 0.0 / 0.2 | 0.1 / 0.2 | 0.0 / 0.1 | 7.5 / 9.4 |
+| Um baú que um jogador enche | 0.0 / 0.2 | 0.0 / 0.2 | 0.0 / 0.0 | 6.5 / 9.7 |
+| A posição de um jogador | 0.1 / 0.2 | 0.2 / 0.2 | 0.2 / 0.3 | 28.2 / 34.6 |
+| O inventário de um jogador | 0.0 / 0.2 | 0.0 / 0.2 | 0.0 / 0.0 | 27.7 / 34.2 |
+| O nome de um pet | 0.0 / 0.0 | 0.0 / 0.1 | 0.0 / 0.0 | 27.5 / 34.0 |
+| Itens largados | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 27.3 / 33.8 |
+| Uma pontuação | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.1 | 28.1 / 34.6 |
+| O horário | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 25.7 / 32.2 |
+| Itens duplicados ou perdidos | Nenhum | Nenhum | Nenhum | 15 a 25 de 36 duplicados |
+
+Uma reversão vai de quando o jogador viu a ação surtir efeito (o bloco aparecer, o espaço do baú se encher, o nome do pet mudar, a resposta do console) até o crash. Uma ação que ainda estava a caminho do servidor quando ele deu crash nunca apareceu, então não conta. Em todas as execuções, os três jogadores continuaram conectados, `calcite --check-world` não achou nada de errado e um crash report foi escrito. Nas execuções do mob, o diário trouxe o mob de volta e o novo servidor o tirou ao carregar.
+
+O que cada parte faz, e como desligá-la, no calcite.properties:
+
+| Parte | O que faz | Desligada |
+| --- | --- | --- |
+| [Supervisor](#starting-again-after-a-crash) | Inicia o servidor de novo depois de um crash e escreve o crash report de um kill ou de um travamento | `crash-guard=false`: um crash encerra o processo, como o do vanilla, e as partes abaixo que dependem dele também deixam de funcionar |
+| [Segurando os jogadores](#players-through-a-crash) | Mantém a conexão de cada jogador durante o crash | `crash-keep-players=false`: todos são desconectados e entram de novo quando o servidor voltar |
+| [Diário de resgate](#the-rescue-journal) | Guarda o último quarto de segundo de jogo | `rescue-journal=false`: um crash perde o mesmo que perderia no vanilla |
+| [Proteção contra travamento](#hangs) | Mata um servidor que parou de rodar ticks e o inicia de novo | `crash-hang-seconds=0` |
+| [Proteção contra loop de crashes](#crash-loops) | Deixa o servidor parado depois de 3 crashes em 10 minutos | Não pode ser desligada. `crash-loop-limit=100` é o que mais se aproxima |
+| [Quarentena](#the-crash-report-and-the-quarantine) | Mantém o que derrubou o servidor fora do mundo | Sem configuração. `quarantine release <id>` deixa uma coisa voltar |
+| Mensagens | Avisa os jogadores segurados que eles estão segurados e por que voltaram | Desligado por padrão. `crash-messages=true` liga |
+
+Diferente do vanilla:
+
+| | Vanilla | Calcite |
+| --- | --- | --- |
+| Depois de um crash | O processo termina. Outra coisa precisa iniciá-lo de novo | O supervisor o inicia de novo, em cerca de um segundo |
+| Jogadores | Desconectados. Entram de novo quando o servidor voltar | Segurados, e de volta ao jogo em cerca de um segundo |
+| Perdido num kill -9 ou no OOM killer | Blocos de cerca de 10 segundos, todo o resto desde o último autosave, até 5 minutos | Cerca de um quarto de segundo |
+| Perdido numa exceção na thread do servidor | Nada: ele salva o mundo depois da exceção, a partir do estado em que a exceção o deixou | Cerca de um quarto de segundo. Nada é salvo do mundo que a thread que deu crash estava alterando |
+| Itens movidos para um baú antes de um kill -9 | Voltam nos dois lugares | Onde estavam, uma vez |
+| O que o derrubou | Carrega de novo na próxima inicialização, e muitas vezes o derruba outra vez | Em quarentena |
+
+### O diário de resgate {#the-rescue-journal}
+
+O Calcite mantém um diário de resgate, para que um crash perca uma fração de segundo de jogo em vez de tudo desde o último autosave, e para que os itens nunca voltem em dois lugares nem em nenhum. Isso é uma melhoria deliberada em relação ao vanilla.
+
+A cada quarto de segundo, no fim de um tick, o servidor escreve o que mudou em `rescue/<level-name>/`, na pasta do servidor, ao lado do mundo e não dentro dele, tudo como aquele único tick deixou:
+
+- jogadores: posição, inventário, ender chest, XP, efeitos e o que eles montam, com as conquistas e estatísticas deles a cada 30 segundos;
+- `level.dat` e os dados salvos que mudaram: pontuações, mapas, armazenamento de comandos, raids, a borda, o horário e o resto;
+- cada chunk alterado no jogo: blocos colocados ou quebrados, baús e outras entidades de bloco alterados;
+- as entidades ao redor de cada jogador, as que passaram de um chunk para outro e toda entidade carregada a cada 10 segundos.
+
+Cada escrita é um lote com checksum, sincronizado com o disco. Como um jogador e o baú (ou os itens largados) para onde ele passou itens estão no mesmo lote, um crash os traz de volta juntos. Todo salvamento normal de um jogador ou dos dados do mundo vai para o diário antes de chegar ao arquivo, e os salvamentos de entidades de cada dimensão são registrados primeiro em um diário próprio, então o diário nunca é mais antigo que o mundo. A pasta do mundo em si é escrita exatamente como o vanilla a escreve. Uma parada limpa remove o diário, e um reinício sem queda também o remove, assim que o salvamento dele está no disco.
+
+Na próxima inicialização, antes de ler o mundo, o servidor devolve o diário ao mundo se todos os lotes forem lidos sem problemas: os checksums, cada arquivo e chunk sendo interpretados, o arquivo de cada jogador ser dele, cada chunk estar onde diz estar, a versão de dados deste servidor e o `level.dat` do mundo ser um que o diário viu, para que um mundo restaurado de um backup não seja sobrescrito. Um último lote cortado pelo crash fica de fora. Se qualquer coisa falhar, o diário inteiro é movido para `rescue/<level-name>/refused-<time>/`, um erro é registrado e o servidor inicia a partir do mundo como ele foi salvo pela última vez. Os arquivos e arquivos de região que o diário substitui são copiados antes para `rescue/<level-name>/applied-<time>/replaced/`, e os últimos 3 diários aplicados são mantidos. Os chunks voltam sem a iluminação, que é recalculada quando eles carregam. O log diz o que voltou:
+
+```
+Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files, 3 advancements and stats files, 9 chunks and 105 entity chunks, as of tick 800, 3 of the chunks put back from a save after the last batch. What they replaced is in ./rescue/world/applied-2026-12-05_16-19-52/replaced
+```
+
+Um chunk salvo depois do último lote é revertido para esse lote, para que combine com os jogadores. Quando o [supervisor](#starting-again-after-a-crash) inicia o servidor de novo, a linha cita o crash report.
+
+| Configuração (calcite.properties) | Padrão | O que faz |
+| --- | --- | --- |
+| `rescue-journal` | `true` | `false` desliga o diário, e um crash perde o mesmo que perderia no vanilla |
+| `rescue-interval-ticks` | 5 | Ticks entre as escritas do diário, de 1 a 1200. 5 é um quarto de segundo |
+| `rescue-journal-max-mb` | 256 | Tamanho em MiB acima do qual o diário é compactado para a última cópia de cada arquivo e chunk, de 16 a 65536 |
+
+O que isso custa, medido com 20 bots andando e alguns chunks mudando a cada segundo: no quarto de segundo padrão, cerca de 110 KiB/s escritos e 3.5 sincronizações por segundo; a cada segundo (`rescue-interval-ticks=20`), cerca de 45 KiB/s e 1 sincronização. Cada escrita consome cerca de um milissegundo do tick do servidor no padrão com 20 jogadores, e cerca de 5 a cada segundo, em que ela guarda mais. Os chunks são salvos no mundo quando o vanilla os salva, e cada um é escrito no disco quando a próxima escrita do diário é, um quarto de segundo depois no máximo, então o mundo nunca está à frente do diário.
+
+### O que um crash perde {#what-a-crash-loses}
+
+| O quê | Perdido num crash, no máximo |
+| --- | --- |
+| Jogadores: posição, inventário, ender chest, XP, efeitos | cerca de um quarto de segundo |
+| Conquistas e estatísticas | 30 segundos |
+| `level.dat` e dados salvos | cerca de um quarto de segundo |
+| Blocos e entidades de bloco alterados no jogo, o conteúdo de baús entre eles | cerca de um quarto de segundo |
+| Entidades perto de um jogador, ou que se moveram entre chunks: pets, itens largados, molduras, carrinhos de mina | cerca de um quarto de segundo |
+| Posição e estado de outras entidades, como um mob vagando dentro do seu chunk | 10 segundos |
+
+Com `rescue-journal=false`, um crash perde o mesmo que perderia no vanilla: blocos de cerca de 10 segundos, todo o resto desde o último autosave (até 5 minutos), e os itens movidos para um baú nos últimos minutos voltam nos dois lugares. Os números medidos, com e sem ele, estão em [O que um crash custa a um jogador](#what-a-crash-costs-a-player).
+
+### O crash report e a quarentena {#the-crash-report-and-the-quarantine}
+
+Quando o servidor dá panic, ou dá crash por um sinal como SIGSEGV ou SIGABRT, uma thread própria roda antes de ele terminar:
+
+1. Ela escreve `crash-reports/crash-<time>-server.txt` no formato do vanilla e registra `This crash report has been saved to: <path>`. A descrição e a categoria dizem o que o servidor estava fazendo: "Ticking entity" com o UUID e a posição da entidade, "Ticking block entity" com a posição dela, "Executing command block", um tick de bloco, fluido ou aleatório, uma função, ou um comando e quem o executou, com o nível. A exceção é a mensagem do panic e o stack trace do Calx como linhas `at` do Java.
+2. Ela deixa as threads de salvamento terminarem o que o servidor já tinha entregado a elas (jogadores, `level.dat`, dados salvos, chunks, entidades, pontos de interesse), por até 7 segundos. Nada é salvo do mundo que a thread que deu crash estava alterando, já que ele pode estar pela metade. O vanilla salva o mundo inteiro depois de um crash; o Calcite não faz isso, de propósito.
+3. Ela coloca em quarentena o que o crash report nomeia, e o servidor termina com status 101.
+
+O vanilla carrega de novo o que o derrubou na próxima inicialização, e dá crash de novo. O Calcite mantém isso de fora:
+
+| O que deu crash | Na próxima inicialização |
+| --- | --- |
+| Uma entidade | Não é carregada. Os dados dela são salvos em `debug/quarantine/entity-<uuid>.nbt` e a remoção é registrada |
+| Uma entidade de bloco | É carregada, mas não roda ticks |
+| Um tick de bloco, fluido ou aleatório | Descartado nesse local |
+| Um bloco de comando | Não executa |
+| Uma função | Não executa |
+
+A lista é o `calcite-quarantine.json`, ao lado do `server.properties`. Ela permanece entre reinícios e builds novas até que uma entrada seja liberada:
+
+- `quarantine list` mostra a lista, cada entrada com o seu número.
+- `quarantine release <id>` tira uma entrada da lista. Uma entidade liberada é recolocada a partir dos dados salvos dela, quando o chunk dela está carregado (`forceload add`, ou um jogador por perto).
+
+Ambos precisam de nível de permissão 4, como o `stop`. Um comando que um jogador ou o console digitou não é colocado em quarentena; o crash report diz quem o executou.
+
+Um kill -9, o OOM killer ou um crash antes de o mundo começar a carregar não executa essa thread. Um servidor iniciado com `--after-crash <report>`, como o supervisor o inicia, coloca em quarentena o que as linhas `while:` do crash report nomeiam.
+
+### Verificando os arquivos do mundo {#checking-the-worlds-files}
+
+```
+calcite --check-world <folder>
+```
+
+lê todos os arquivos do mundo em `<folder>`, a pasta que contém o `level.dat`, e imprime uma linha para cada arquivo que não consegue ler, depois um resumo. Ele termina com status 1 se algum arquivo não pôde ser lido e 0 se todos puderam. Ele verifica:
+
+- arquivos de região, de entidades e de POI: o cabeçalho, onde cada chunk está, que dois chunks não dividem espaço e que todo chunk é lido e é o chunk que a posição dele diz;
+- `level.dat`, dados de jogadores e dados salvos, inclusive as cópias `.dat_old`;
+- arquivos de conquistas e de estatísticas.
+
+Ele não altera nada e não bloqueia o mundo. Execute-o com o servidor parado: um arquivo que o servidor está escrevendo naquele momento pode aparecer como ausente. Os arquivos temporários que um salvamento deixou para trás (`*.tmp`) são contados, mas não contam como problema.
+
+## Iniciando de novo depois de um crash {#starting-again-after-a-crash}
+
+O vanilla termina quando dá crash, e o que o iniciou precisa iniciá-lo de novo. O Calcite reinicia sozinho. Com `crash-guard=true`, o padrão no Linux e no macOS, o processo que você inicia é um supervisor: ele roda o servidor como um processo separado e o inicia de novo depois de um crash. Ele mantém o ID de processo o tempo todo, então o PID 1 em um contêiner, um serviço do systemd ou um terminal continua esperando por ele, e ele é o [retentor](#the-holder) dos reinícios sem queda.
+
+- **Os sinais** passam por ele: SIGTERM, SIGINT e SIGHUP param o servidor, SIGUSR2 o reinicia, e o supervisor termina com o status com que o servidor parou.
+- **O console** é o do servidor, como antes. O supervisor repassa a saída de erro padrão do servidor para a sua própria e guarda os últimos 256 KB dela.
+- **`--pidFile`** recebe o ID de processo do supervisor, já que é ele que permanece.
+
+### Quando o servidor dá crash {#when-the-server-crashes}
+
+Um crash é o servidor terminando sem `stop` nem sinal de parada: um panic, um abort, um kill -9, o OOM killer ou a [proteção contra travamento](#hangs). O supervisor então:
+
+1. escreve um crash report no formato do vanilla em `crash-reports/crash-<time>-server.txt` e registra `This crash report has been saved to: <path>`. Para um panic, o crash report tem a mensagem do panic e o stack trace do Calx como linhas `at` do Java, na exceção e na parte `-- Head --`. Para um sinal, ele diz qual, com as últimas 20 linhas que o servidor escreveu na saída de erro padrão. Ambos têm os detalhes que o servidor enviou por último, a cada 5 segundos: a contagem de jogadores, os datapacks, as feature flags e a seed. Um crash report que o próprio servidor escreveu é usado como está: o guardião de crashes dele escreve um para um panic ou um crash por um sinal que ele captura ([O crash report e a quarentena](#the-crash-report-and-the-quarantine)), e o watchdog dele escreve um para `max-tick-time`;
+2. registra `**** The server crashed (<how>). The crash report is at <path>`, com o total de crashes até aqui;
+3. inicia o servidor de novo. O novo servidor registra que foi iniciado depois de um crash, e onde está o crash report.
+
+Os jogadores continuam conectados durante isso: veja [Jogadores durante um crash](#players-through-a-crash). Com `crash-keep-players=false`, eles são desconectados e podem entrar de novo assim que o servidor voltar, e com `crash-messages=true`, cada jogador que entra nos 2 minutos depois do reinício recebe `crash-message-back` no chat. Um crash enquanto o servidor está parando não é seguido de uma nova inicialização. O supervisor escreve o crash report e termina com status 1.
+
+O novo servidor devolve o que o [diário de resgate](#the-rescue-journal) guardou antes de ler o mundo, então só se perde uma fração de segundo de jogo.
+
+### Panics que não derrubam o servidor {#panics-that-dont-crash-it}
+
+Alguns panics derrubam só aquilo em que estavam, e o servidor continua. Isso vale onde o código que deu panic não pode ter alterado mais nada:
+
+| Onde | O que acontece |
+| --- | --- |
+| Lendo um chunk do arquivo de região | Os bytes do chunk são copiados para `debug/quarantine/<dimension>/<x>.<z>.chunk` e mantidos no arquivo de região: um novo é gerado no lugar dele, mas nunca é salvo por cima enquanto o servidor roda. O vanilla salva o chunk gerado por cima de um chunk que não consegue ler. |
+| Codificando um chunk para salvar | Ele não é salvo desta vez, e é salvo de novo no próximo salvamento |
+| Gerando um chunk | Tarefas pequenas são tentadas mais uma vez. Caso contrário, os chunks que a tarefa tinha viram ar e não são salvos, então a próxima inicialização os gera de novo |
+| Lendo um pacote de um jogador | Esse jogador é desconectado com `Internal Exception` |
+| Codificando pacotes para um jogador | A conexão desse jogador é fechada |
+| Interpretando um comando | Quem o enviou recebe "An unexpected error occurred while trying to execute that command" |
+| Iluminando chunks | A iluminação da dimensão recomeça e ilumina de novo todo chunk carregado; até lá, os chunks mantêm a luz que tinham. Os chunks salvos nesse meio-tempo são salvos sem iluminação e são iluminados de novo quando carregam outra vez. |
+
+Cada um escreve um crash report em `crash-reports/contained-<time>-<where>.txt`, ou, no caso de um chunk, em `debug/`, e registra onde ele está. Mais de 20 deles em um minuto no mesmo lugar é um crash, ou mais de 3 na iluminação. Um panic em qualquer outro lugar é um crash.
+
+### O supervisor segura as conexões {#the-supervisor-holds-the-connections}
+
+Com `crash-keep-players=true`, o padrão, o supervisor também segura a porta do servidor e a conexão de cada jogador. Ele aceita cada conexão e a passa ao servidor por um socket local privado, e devolve os bytes do servidor. O servidor continua fazendo a criptografia e a compressão. O supervisor lê uma cópia do que cada cliente envia, que é pouco, então sabe onde cada pacote termina e onde está a criptografia nas duas direções. Ele nunca descriptografa o que o servidor envia. O RCON, a porta de query e o servidor de gerenciamento continuam sendo do próprio servidor.
+
+O custo é baixo. Com 8 jogadores andando com distância de renderização 10, o supervisor usou cerca de 0.12 % de um núcleo por jogador, e um ping da lista de servidores levou de 13 a 17 µs a mais.
+
+Os reinícios sem queda também passam pelo supervisor: o servidor antigo entrega ao novo as conexões locais dele, como entregava sockets antes. Um cliente que para de ler durante um deles tem o que o servidor envia esperando no supervisor em vez de no servidor. Se o novo processo recusar a entrega, os jogadores são enviados de volta pela porta do supervisor por transferência, ou avisados para entrar de novo.
+
+`crash-keep-players=false` faz o servidor escutar na porta ele mesmo, e um crash desconecta todo mundo. Ele também fica desligado enquanto o servidor grava suas entradas (`record-inputs`), e onde `crash-guard` está desligado.
+
+### Jogadores durante um crash {#players-through-a-crash}
+
+Como o supervisor segura as conexões, um crash não derruba a conexão de ninguém. O vanilla não consegue fazer isso: um crash desconecta todo mundo. Quando o servidor dá crash, o supervisor:
+
+1. chama cada jogador em jogo de volta à configuração, do jeito que um servidor faz para enviar novos registros. O cliente mostra a tela "Reconfiguring", limpa o mundo dele e mantém o chat. Um servidor que está escrevendo um core dump tem os jogadores segurados assim que o dump começa, não depois dele;
+2. mantém esses clientes vivos com keep-alives enquanto escreve o crash report e inicia o servidor de novo, pelo tempo que isso levar;
+3. quando o novo servidor rodou um tick, entrega cada um a ele. O novo servidor os configura de novo e faz o login deles a partir dos dados salvos, sem mensagens de entrada ou saída.
+
+Os jogadores veem uma tela de carregamento por mais ou menos o tempo que o servidor leva para iniciar, e depois voltam ao mundo, onde o servidor os salvou pela última vez. Com `crash-messages=true`, eles também veem `crash-message-held` na hotbar enquanto são segurados, e `crash-message-back` no chat quando voltam. Medido com dois jogadores em um mundo superplano, eles voltaram ao jogo 0.8 segundo depois de um kill -9, 1.3 segundo depois de um panic e 2.2 segundos depois de um abort. Um travamento leva mais, porque o SIGQUIT da proteção contra travamento faz o sistema escrever primeiro um core dump: de 23 a 53 segundos aqui, em uma máquina ocupada, com um keep-alive a cada 10 segundos nesse meio-tempo.
+
+Algumas conexões não podem ser seguradas, porque o cliente está no meio de algo que não pode ser reiniciado:
+
+| Conexão | O que acontece |
+| --- | --- |
+| Em jogo | Segurada, depois com login feito de novo |
+| Fazendo login ou configurando, o servidor ainda não respondeu | Entregue ao novo servidor como uma nova conexão |
+| Fazendo login ou configurando, o servidor já respondeu | Recebe `crash-message-rejoin` e é fechada. O jogador pode entrar de novo na hora |
+| Ping da lista de servidores | Respondido com o último status que o servidor enviou enquanto não há servidor no ar |
+| Conectando enquanto não há servidor no ar | Espera, na tela de login do cliente, até o servidor estar no ar |
+
+Se o servidor der crash `crash-loop-limit` vezes e ficar parado, todos os segurados recebem `crash-loop-message` e são desconectados. Um jogador segurado durante 3 crashes sem voltar ao jogo é solto.
+
+Um travamento também conta como crash. A proteção contra travamento mata um servidor travado depois de `crash-hang-seconds`, 25 por padrão. Os clientes ficam todo esse tempo sem ouvir nada do servidor e desistem depois de 30 segundos, então mantenha esse valor abaixo de 28.
+
+Se o novo processo de um reinício sem queda morrer depois de assumir os jogadores, o supervisor os segura do mesmo jeito, e o servidor antigo, que retoma o servidor, os configura de novo e faz o login deles.
+
+
+### Loops de crashes {#crash-loops}
+
+Se o servidor der crash `crash-loop-limit` vezes dentro de `crash-loop-minutes`, 3 em 10 por padrão, o supervisor para de iniciá-lo. Ele continua rodando em vez de terminar, para que um contêiner ou um gerenciador de serviços não o reinicie em loop. Ele:
+
+- escreve `crash-reports/crash-loop-<time>.txt`, que lista os crash reports;
+- escuta na porta do servidor, onde a lista de servidores mostra `crash-loop-message` e cada login é recusado com ela. Por padrão, é "The server crashed 3 times in 10 minutes and has stopped. The crash reports are in crash-reports/." Isso não pode ser desligado, já que ninguém consegue entrar, mas o texto pode ser mudado;
+- inicia o servidor de novo com SIGUSR2 (`kill -USR2 <pid>`, `docker kill --signal USR2 <container>`), com a contagem zerada;
+- termina com status 1 com SIGTERM, SIGINT ou SIGHUP.
+
+### Travamentos {#hangs}
+
+Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla.
+
+### Configurações {#settings}
+
+No calcite.properties, lidas quando o servidor inicia e de novo antes de cada inicialização depois de um crash:
+
+| Configuração | Padrão | O que faz |
+| --- | --- | --- |
+| `crash-guard` | `true` | `false` executa o servidor no processo que você inicia, como o vanilla, sem reinício depois de um crash. Lido só quando o processo inicia |
+| `crash-loop-limit` | 3 | Quantos crashes dentro de `crash-loop-minutes` fazem o servidor deixar de ser iniciado de novo, de 1 a 100 |
+| `crash-loop-minutes` | 10 | Os minutos em que esses crashes são contados, de 1 a 1440 |
+| `crash-hang-seconds` | 25 | Quanto tempo o servidor pode ficar sem um tick enquanto há jogadores em jogo antes de ser morto e iniciado de novo, de 3 a 600. 0 desliga |
+| `crash-messages` | `false` | Avisa cada jogador que entra nos 2 minutos depois de um reinício por crash, ou por travamento, de que o servidor reiniciou depois de um crash |
+| `crash-message-back` | `The server restarted after a crash.` | O que `crash-messages` diz a eles |
+| `crash-loop-message` | `The server crashed {count} times in {minutes} minutes and has stopped. The crash reports are in crash-reports/.` | O que a lista de servidores e os logins dizem enquanto o servidor fica parado. `{count}` e `{minutes}` são preenchidos |
+| `crash-keep-players` | `true` | O supervisor segura a porta e as conexões dos jogadores, e mantém os jogadores conectados durante um crash ([acima](#players-through-a-crash)). Lido só quando o processo inicia |
+| `crash-message-held` | `Back in a moment` | Com `crash-messages`, o que os jogadores veem na hotbar enquanto são segurados durante um crash |
+| `crash-message-rejoin` | `The server restarted. Join again.` | O que é dito a um jogador que ainda estava entrando quando o servidor deu crash. Sempre mostrado |
+
+### Docker e systemd {#docker-and-systemd}
+
+Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata os crashes sozinho. Ele só termina quando o servidor para, com o status do servidor, ou com status 1 quando recebe a ordem de parar depois de ter deixado o servidor parado. Dê tempo ao `docker stop` para salvar, como antes: `--stop-timeout 60`.

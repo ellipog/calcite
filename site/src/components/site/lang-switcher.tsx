@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { cn } from '@/lib/cn';
-import { LOCALE_COOKIE, LOCALE_LABELS, localePath, LOCALES, stripLocale, type Locale } from '@/lib/i18n/config';
+import { HTML_LANG, LOCALE_COOKIE, LOCALE_LABELS, localePath, LOCALES, stripLocale, type Locale } from '@/lib/i18n/config';
 import { useLocale } from '@/components/locale-provider';
 
 function persistLocale(next: Locale) {
@@ -50,7 +50,7 @@ export function LangSwitcher({ variant = 'menu' }: { variant?: 'menu' | 'row' })
 						<button
 							key={l}
 							type="button"
-							lang={l === 'zh' ? 'zh-CN' : l}
+							lang={HTML_LANG[l]}
 							aria-current={active ? 'true' : undefined}
 							onClick={() => pick(l)}
 							className={cn(
@@ -88,7 +88,7 @@ export function LangSwitcher({ variant = 'menu' }: { variant?: 'menu' | 'row' })
 								type="button"
 								role="menuitemradio"
 								aria-checked={active}
-								lang={l === 'zh' ? 'zh-CN' : l}
+								lang={HTML_LANG[l]}
 								onClick={() => pick(l)}
 								className={cn(
 									'flex items-center justify-between gap-3 px-3.5 py-2.5 text-left font-mono text-[13px] leading-none whitespace-nowrap',

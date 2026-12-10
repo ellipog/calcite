@@ -1,7 +1,7 @@
 <img src="../../assets/logo/calcite-banner.png" alt="Calcite" width="100%">
 
 <p align="center">
-  <a href="../../README.md">English</a> · <strong>简体中文</strong> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a>
+  <a href="../../README.md">English</a> · <strong>简体中文</strong> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a>
 </p>
 
 一个使用 [Calx](https://calxlang.com) 从零编写的 Minecraft Java 版服务端。

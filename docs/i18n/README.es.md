@@ -1,7 +1,7 @@
 <img src="../../assets/logo/calcite-banner.png" alt="Calcite" width="100%">
 
 <p align="center">
-  <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <strong>Español</strong>
+  <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <strong>Español</strong> · <a href="README.pt-BR.md">Português</a>
 </p>
 
 Un servidor de Minecraft Java Edition escrito desde cero en [Calx](https://calxlang.com).

@@ -1,0 +1,79 @@
+---
+title: Configuração
+description: server.properties, calcite.properties, ícone do servidor e listas de acesso.
+---
+
+# Configuração
+
+A pasta de um servidor Calcite é parecida com a de um servidor vanilla, e o Calcite lê os arquivos do vanilla do mesmo jeito que o vanilla lê, então dá para mover a pasta de um servidor sem mudar nada. As configurações do próprio Calcite ficam em um arquivo separado, o `calcite.properties`.
+
+## server.properties {#serverproperties}
+
+O arquivo do vanilla, lido como o vanilla lê: UTF-8, ou ISO-8859-1 se não for, com as regras do Java para escapes, linhas continuadas e comentários. Uma configuração que não existe ou que não consegue ser interpretada fica no valor padrão.
+
+Ao iniciar, o servidor reescreve o arquivo como o vanilla faz, então um servidor novo ganha um arquivo com todas as configurações que o vanilla tem, nos valores padrão, byte a byte o que o jar do vanilla escreve, exceto pelo fim de linha. As chaves que o vanilla não lê são mantidas como estão.
+
+As configurações que o Calcite lê até agora:
+
+| Configuração | O que faz |
+| --- | --- |
+| `server-ip`, `server-port` | Onde ele escuta. 25565 por padrão |
+| `online-mode` | Confere as contas dos jogadores na Mojang. Ligado por padrão |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | O que aparece na lista de servidores |
+| `white-list` | Deixa entrar só os jogadores de `whitelist.json` e os operadores. Desligado por padrão |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | A pasta do mundo e como um mundo novo é criado |
+| `gamemode`, `difficulty`, `hardcore` | Um nome, como `creative`, ou o número do vanilla |
+| `view-distance`, `simulation-distance` | Até onde os jogadores enxergam e até onde o mundo roda, em chunks |
+| `network-compression-threshold`, `rate-limit` | Pacotes maiores que esse valor são comprimidos; o jogador que envia mais pacotes por segundo que `rate-limit` é expulso |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | Chat assinado, verificações de proxy e transferências, como no vanilla |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | A rajada de mensagens e de comandos que um jogador pode enviar |
+| `log-ips` | `false` registra `IP hidden` no lugar de todo endereço |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | O resource pack oferecido aos jogadores |
+| `enable-code-of-conduct` | Mostra a cada jogador, no idioma dele, os arquivos `.txt` de `codeofconduct/`, para ele aceitar antes de entrar |
+| `bug-report-link` | O link que o menu de pausa do jogo oferece para reportar um bug |
+| `region-file-compression`, `sync-chunk-writes` | Como os arquivos de região são escritos |
+| `entity-broadcast-range-percentage` | A que distância os jogadores veem entidades, como porcentagem do alcance de cada tipo |
+| `max-tick-time` | Se um tick atrasar esse tanto de milissegundos, o servidor para e escreve um crash report em `crash-reports/`. `-1` desliga |
+
+As demais são reescritas como o vanilla as escreve e passam a valer conforme o que elas controlam vai chegando ao Calcite.
+
+## calcite.properties {#calciteproperties}
+
+As configurações do próprio Calcite, no mesmo formato e lidas do mesmo jeito. Um servidor que não tem o arquivo escreve um, com cada configuração no valor padrão e um comentário explicando o que ela faz:
+
+<!-- calcite.properties -->
+
+Uma configuração que impede o servidor de iniciar, como o forwarding sem segredo, aparece no log como `Failed to start the minecraft server: ...`.
+
+## O ícone do servidor {#the-server-icon}
+
+`server-icon.png`, ao lado do `server.properties`, é a imagem da lista de servidores. Precisa ser um PNG de 64 × 64, como o vanilla confere.
+
+## Quem pode entrar {#who-may-join}
+
+O Calcite lê as listas do vanilla ao iniciar, no formato em que o vanilla as escreve, e cria uma lista vazia onde não houver:
+
+| Arquivo | O que guarda |
+| --- | --- |
+| `whitelist.json` | Os jogadores que `white-list=true` deixa entrar, por UUID e nome |
+| `ops.json` | Operadores, com o `level` deles e se podem entrar em um servidor cheio, `bypassesPlayerLimit` |
+| `banned-players.json` | Jogadores banidos, com o motivo e quando o banimento termina, se terminar |
+| `banned-ips.json` | Endereços banidos |
+
+Os jogadores recebem as mesmas mensagens que o vanilla mostra: que estão banidos, por quê e até quando, que não estão na whitelist ou que o servidor está cheio. `ban`, `pardon`, `whitelist`, `op` e `deop` alteram as listas e as salvam, como os do vanilla. Uma lista editada à mão é lida de novo quando o servidor inicia ou, no caso da whitelist, com `whitelist reload`.
+
+## Tentativas de login {#tries-to-log-in}
+
+O vanilla deixa um endereço tentar fazer login quantas vezes quiser. Em um servidor público, `login-throttle=4000` em `calcite.properties` recusa a tentativa de um endereço que tentou há menos de 4 segundos e pede ao jogador que espere um pouco.
+
+## Heartbeat {#heartbeat}
+
+Para contar quantos servidores Calcite estão ativos sem coletar métricas, o servidor manda um pequeno HTTPS POST para `https://calcitemc.com/api/heartbeat` 3 minutos depois de iniciar e depois uma vez por hora. O corpo da requisição tem só um UUID aleatório por instalação, guardado em `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+Nada mais é enviado: nenhuma informação do sistema ou do hardware, nem contagem ou nomes de jogadores, nem nome do mundo, MOTD, porta ou endereço. Quem recebe desliga os logs de acesso HTTP, descarta os cabeçalhos de IP encaminhado e guarda só `(id, last_seen)`, para contar os servidores únicos ativos numa janela de 90 minutos.
+
+O heartbeat roda numa thread em segundo plano com timeouts curtos, falha em silêncio quando está offline e nunca roda durante `--replay` nem em sessões do rig de testes. Para desligar, coloque `heartbeat=false` no `calcite.properties`.
