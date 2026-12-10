@@ -9,9 +9,23 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 ## Pull requests
 
 - Use a short, imperative title. Squash-merged PR titles feed directly into the nightly changelog (`Optimize`, `Speed up`, `Cut` and `Reduce` group under Performance; `Add`, `Implement`, `Support` and `Upgrade` under Features; others under Fixes).
+- Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names or file paths. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
-- For gameplay, protocol or worldgen changes, name the vanilla class or method the behavior matches.
+- For performance changes (tick time, throughput, memory or startup), include before/after measurements and, when possible, a chart in Calcite's site style rendered with `cd site && bun run chart` (attach the PNG to the PR on GitHub or put it on the `media` branch; don't commit PR chart PNGs to `main`).
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
+
+## Performance charts
+
+`site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode:
+
+```sh
+cd site
+bun run chart -- path/to/spec.json --out chart.png
+bun run chart -- --csv results.csv --type line --title "Scaling" --out scaling.png
+bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \
+  --series "main,This PR" --row "Done:664.8,34.3" --row "First list:766.3,139.1" --out boot.png
+bun run chart -- --help
+```
 
 ## Running checks
 
