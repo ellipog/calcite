@@ -15,7 +15,7 @@ export function generateStaticParams() {
 export default async function Image({ params }: { params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
 	// Bricolage + DM Mono cover Latin scripts (en/es); CJK locales reuse the crisp English card image while og:title/description stay localized.
-	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es') ? locale : 'en';
+	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es' || locale === 'pt') ? locale : 'en';
 	const p = getServerDict(cardLocale).pages.benchmarks;
 	return card({ kicker: p.title, title: p.title, line: p.description, cam: 'cmp' });
 }

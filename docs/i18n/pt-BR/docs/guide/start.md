@@ -1,0 +1,153 @@
+---
+title: Primeiros passos
+description: Baixe uma build nightly ou compile do código-fonte, inicie um servidor e entre com o Minecraft.
+---
+
+# Primeiros passos
+
+Ainda não saiu nenhuma versão do Calcite. Você pode baixar uma build nightly ou compilar a partir do código-fonte, o que é um único comando depois de instalar o Calx.
+
+## Baixar uma build nightly {#download-a-nightly}
+
+Toda noite, o commit mais recente da `main` cujos testes passaram é compilado para Windows, Linux e macOS (x86-64 e ARM64) como uma pré-release datada (`nightly-YYYY-MM-DD`, mantida por 30 dias), com um changelog automático. [calcitemc.com/download](https://calcitemc.com/download) tem a última build e as recentes, e o [GitHub Releases](https://github.com/ellipog/calcite/releases) guarda o commit, o changelog e os checksums de cada release. Os links da última build nightly não mudam de uma noite para a outra:
+
+- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
+- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
+
+Uma build nightly só passou nos testes do Calcite e mais nada, então faça backup do mundo antes de abrir com uma. Cada arquivo se descompacta em uma pasta, `calcite`, com o servidor, o `LICENSE`, o `NOTICE` e um readme curto. Inicie o servidor nessa pasta, ou copie-o para a pasta onde você quer os arquivos do servidor, e siga para [Iniciar](#start-it).
+
+A página de download também pode [configurar o servidor antes](/pt/download#setup). Escolha um preset, como survival com amigos ou um mundo superplano no criativo, mude o que quiser, liste os jogadores que podem entrar, e o arquivo já vem com `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` e um `server-icon.png`, descompactando em uma pasta com o nome do servidor. Tudo é montado no seu navegador.
+
+No Linux, a build precisa de:
+
+- uma glibc no mínimo tão recente quanto a que as notas da versão indicam;
+- libcurl (`libcurl.so.4`) e os certificados CA do sistema. O Calcite faz as requisições HTTPS pela libcurl: o download dos dados do vanilla no primeiro início e os servidores de sessão da Mojang no modo online. Sem ela, o primeiro início falha com "there's no HTTP client on this system for the request; on Linux, install libcurl".
+
+| Sistema | Instalação |
+| --- | --- |
+| Ubuntu 24.04 ou posterior, Debian 13 | `apt install libcurl4t64 ca-certificates` |
+| Ubuntu 22.04, Debian 12 | `apt install libcurl4 ca-certificates` |
+| Fedora, RHEL, Rocky, Alma | `dnf install libcurl ca-certificates` |
+| Arch | `pacman -S curl ca-certificates` |
+
+Instalações desktop e a maioria das imagens de servidor já vêm com os dois. Imagens mínimas de contêiner, como `ubuntu` e `debian`, não: veja [Docker](#docker).
+
+No macOS (Apple Silicon), a build tem assinatura ad hoc. Se você baixou o arquivo pelo navegador, remova o atributo de quarentena dele antes de iniciar:
+
+```sh
+xattr -dr com.apple.quarantine calcite
+```
+
+## O que você precisa para compilar {#what-you-need-to-build-it}
+
+- Windows ou Linux (x86-64 ou ARM64), ou macOS em Apple Silicon.
+- [Calx](https://calxlang.com), com clang e lld do LLVM 18 ou posterior (o instalador do Calx traz os dele; no macOS ele também usa as Command Line Tools da Apple). [Instalar o Calx](https://calxlang.com/guide/install/) explica como obtê-los.
+- Git.
+- Minecraft: Java Edition, para entrar no servidor.
+
+## Instalar o Calx {#install-calx}
+
+No Windows, no PowerShell:
+
+```powershell
+irm https://calxlang.com/install.ps1 | iex
+```
+
+No Linux ou macOS:
+
+```sh
+curl -fsSL https://calxlang.com/install.sh | sh
+```
+
+## Compilar o Calcite {#build-calcite}
+
+```sh
+git clone https://github.com/ellipog/calcite
+cd calcite
+calx build --release src/calcite.calx -o server/calcite
+```
+
+No Windows, use o nome `server/calcite.exe`. A build release é a que você deve rodar: uma build de debug é muitas vezes mais lenta.
+
+## Iniciar {#start-it}
+
+O Calcite lê e escreve seus arquivos na pasta em que é iniciado, como o vanilla:
+
+```sh
+cd server
+./calcite
+```
+
+Na primeira vez, ele escreve o `server.properties` com todas as configurações que o vanilla tem, no valor padrão, e o `eula.txt`, e para, como o vanilla. Para aceitar o [EULA do Minecraft](https://aka.ms/MinecraftEULA), coloque `eula=true` no `eula.txt` e inicie de novo. Então ele:
+
+- escreve `calcite.properties` com as configurações do próprio Calcite ([Configuração](configuration.md));
+- lê os dados do vanilla do jar do cliente do Minecraft: do jogo, se o launcher da Mojang, o Prism Launcher ou o Modrinth App o tiver instalado, ou, senão, baixando da Mojang só os 5.6 MB do jar que guardam esses dados, conferidos com o hash fixo e mantidos em `cache/`;
+- escreve `banned-players.json`, `banned-ips.json`, `ops.json` e `whitelist.json`, todos vazios;
+- cria o mundo em `world/`, ou na pasta indicada em `level-name`, a partir de `level-seed` e `level-type`.
+
+Quando fica pronto, o terminal mostra o cartão do servidor, aqui em um início posterior:
+
+```text
+   calcite   Minecraft 26.4 · ready in 4.8 ms
+
+  ›  Address    localhost:25565
+  ›  Accounts   checked with Mojang
+  ›  World      Default, 10 chunks in view, 10 simulated
+  ›  Players    up to 20
+```
+
+Um arquivo ou um pipe, que é como os painéis rodam um servidor, recebe no lugar as linhas exatas do vanilla ([O console](console.md)). O primeiro início cria o cache de boot, `cache/boot.bin`, o que leva cerca de 50 ms a mais, ou meio segundo com o download. Os inícios seguintes o leem e passam a escutar poucos milissegundos depois de começar.
+
+## Deixar os jogadores entrarem {#let-players-in}
+
+A whitelist vem desligada por padrão (`white-list=false`), então qualquer um pode entrar de cara. Para limitar o servidor a jogadores específicos:
+
+- rode `whitelist on` e `whitelist add <name>` no console do servidor (e `op <name>` para dar op a alguém);
+- liste os jogadores ao [configurar na página de download](/pt/download#setup), que consulta cada nome na Mojang e escreve o `whitelist.json`, e o `ops.json` para quem você marcar como op; ou
+- defina `white-list=true` no `server.properties` e adicione cada jogador ao `whitelist.json`, no formato que o vanilla escreve:
+
+  ```json
+  [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
+  ```
+
+Os comandos do console salvam as listas na hora; se você editar o `whitelist.json` à mão, rode `whitelist reload` ou reinicie o servidor. Os operadores entram no `ops.json` da mesma forma, com um `level`; o `pregen` exige nível 4, ou o console.
+
+## Entrar {#join}
+
+No Minecraft, abra Multijogador, Adicionar servidor e informe `localhost` ou, a partir de outra máquina, o endereço da máquina do servidor. O Calcite escuta na 25565, a menos que `server-port` diga outra.
+
+Para parar o servidor, digite `stop` no console dele ou pressione Ctrl+C. SIGTERM, que `docker stop`, `systemctl stop` e `kill` enviam, SIGINT e SIGHUP também o param: ele salva o mundo e os jogadores e sai com status 0. Outro sinal enquanto ele está parando não muda nada, então os saves sempre terminam.
+
+## Docker {#docker}
+
+Uma imagem mínima precisa de libcurl e dos certificados CA adicionados. Este `Dockerfile` roda a build nightly com os arquivos em `/data`, escolhendo `calcite-linux-x64.tar.gz` ou `calcite-linux-arm64.tar.gz` a partir do `TARGETARCH` do Docker, para que o mesmo arquivo funcione tanto em x86-64 quanto em ARM64:
+
+```dockerfile
+FROM ubuntu:26.04
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
+ && curl -fsSL "https://calcitemc.com/download/archive/calcite-linux-$arch.tar.gz" \
+    | tar -xz -C /opt
+WORKDIR /data
+EXPOSE 25565
+CMD ["/opt/calcite/calcite"]
+```
+
+```sh
+docker build -t calcite .
+docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 60 calcite
+```
+
+O primeiro início para no EULA, como em qualquer sistema: defina `eula=true` em `data/eula.txt` e inicie o contêiner de novo. O `docker stop` envia SIGTERM e espera 10 segundos por padrão antes de matar o servidor. Um mundo grande pode levar mais que isso para salvar, então `--stop-timeout` dá um minuto a ele.
+
+## Próximos passos {#next}
+
+- [Configuração](configuration.md): o que você pode definir e como.
+- [Pré-geração de chunks](../pregen.md): gere os chunks de um mundo antes que alguém passe por lá.
+- [Atrás de um proxy](proxies.md): rode o servidor atrás do Velocity.

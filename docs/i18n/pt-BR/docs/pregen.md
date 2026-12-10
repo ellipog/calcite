@@ -1,0 +1,60 @@
+# Pré-geração de chunks
+
+O Calcite pode gerar com antecedência os chunks de uma área, como o mod Chunky faz, para que os jogadores que forem explorar ali nunca esperem pela geração de mundo. Ele já vem embutido: não há nada para instalar. O comando é `/pregen`, com os subcomandos do Chunky, então o que você já conhece continua valendo. Só o console e os operadores de nível 4 podem usar, porque ele pode deixar todas as threads do gerador ocupadas por horas.
+
+## Início rápido {#quick-start}
+
+```
+pregen radius 5000
+pregen start
+```
+
+Isso gera todos os chunks em um quadrado a até 5000 blocos de 0, 0, na dimensão em que você está, ou no Overworld, se for pelo console. O console informa o andamento a cada 5 segundos, e o dashboard mostra até onde já chegou e a que velocidade:
+
+```
+Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
+Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
+```
+
+## Escolhendo o que gerar {#choosing-what-to-generate}
+
+Cada jogador, e também o console, tem uma seleção própria. Ela começa no padrão do Chunky: um quadrado de 500 blocos ao redor de 0, 0, região por região. Estes comandos a alteram, e o próximo `pregen start` a usa:
+
+| Comando | O que faz |
+| --- | --- |
+| `pregen dimension <dimension>` | A dimensão, como `minecraft:the_nether`. O `pregen world <dimension>` do Chunky também funciona. Enquanto não for definida, vale a dimensão em que você está. |
+| `pregen center [<x> <z>]` | O centro, em blocos. Sem `x` e `z`, é onde você está. |
+| `pregen spawn` | O centro no spawn do mundo. |
+| `pregen radius <radius> [<radius_z>]` | O raio, em blocos. Retângulos e elipses podem ter um raio diferente ao longo de `z`. |
+| `pregen shape <shape>` | `square`, `rectangle`, `circle`, `ellipse`, `diamond`, `triangle`, `pentagon`, `hexagon` ou `star`. A primeira ponta de um triângulo, pentágono, hexágono ou estrela fica no norte. |
+| `pregen pattern <pattern>` | A ordem em que os chunks são gerados: `region`, os 32 × 32 chunks de um arquivo de região por vez, que escreve cada arquivo de uma só vez e é o mais rápido; `concentric`, anéis quadrados a partir do centro; `spiral`, uma espiral para fora a partir dele; ou `loop`, linha por linha. |
+| `pregen worldborder` | Um quadrado do tamanho da borda do mundo, de 29,999,984 blocos ao redor de 0, 0. |
+| `pregen selection` | Diz qual é a seleção atual e quantos chunks ela tem. |
+
+Um chunk faz parte da área quando o meio dele está dentro da forma.
+
+## Tarefas em execução {#running-tasks}
+
+| Comando | O que faz |
+| --- | --- |
+| `pregen start` | Começa a gerar a seleção. Cada dimensão pode ter uma tarefa por vez. |
+| `pregen pause` | Pausa todas as tarefas. Os chunks em andamento terminam antes. |
+| `pregen continue` | Retoma todas as tarefas pausadas. |
+| `pregen cancel` | Cancela todas as tarefas. |
+| `pregen progress` | Mostra como está cada tarefa. |
+| `pregen quiet <seconds>` | De quanto em quanto tempo o console recebe o andamento das tarefas: a cada 5 segundos, até você definir outro valor. |
+| `pregen silent` | Desliga essas linhas de progresso, ou liga de novo. Início, término, pausa e cancelamento continuam sendo informados. |
+
+O jogador que iniciou uma tarefa recebe um aviso no chat a cada décimo concluído e quando ela termina. Os operadores são avisados quando uma tarefa começa, pausa, continua ou é cancelada, como o vanilla avisa sobre outros comandos.
+
+## Como funciona {#how-it-works}
+
+Uma tarefa segura até 1024 chunks ao mesmo tempo. Ela carrega cada um com um ticket próprio e o solta quando o chunk está totalmente gerado e iluminado. Depois o chunk é salvo e descarregado, então a memória fica estável, por maior que seja a área. Um chunk que já está salvo como totalmente gerado é lido, não gerado de novo.
+
+As tarefas sobrevivem a reinícios e crashes. O progresso de cada uma é salvo em `data/calcite/pregen.dat`, no mundo: quando ela começa, pausa, continua, é cancelada ou termina, a cada 30 segundos enquanto roda e a cada save do mundo. Quando o servidor inicia, cada tarefa continua de onde estava, pausada se estava pausada. Os chunks em que ela trabalhava quando parou são gerados de novo ou lidos.
+
+Os jogadores têm prioridade. Enquanto os chunks de um jogador estão carregando na dimensão, ao entrar ou ao viajar para terreno novo, a tarefa não inicia chunks novos, e a linha de progresso dela mostra `giving way to players`. Ela continua assim que os chunks dele chegam. Na nossa máquina de testes, um cliente real entrando com distância de renderização 32 tinha 90% dos chunks aos 2.8 s sem nenhuma pré-geração rodando e entre 3.5 e 3.7 s com uma rodando.
+
+Um chunk pré-gerado é o mesmo chunk que um jogador andando até lá teria gerado.
+
+Na nossa máquina de testes, com 32 threads, o Overworld de um mundo novo é pré-gerado a cerca de 2,000 chunks por segundo: um raio de 2000 blocos, 62,500 chunks, leva 31 segundos, com o servidor usando no máximo 764 MB. A pré-geração vai tão rápido quanto o Calcite gera chunks, então com mais núcleos fica mais rápida. `chunk-workers` em calcite.properties define quantas threads geram chunks.

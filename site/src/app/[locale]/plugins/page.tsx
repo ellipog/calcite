@@ -97,7 +97,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 					{needList.map((n) => (
 						<div key={n.title} className="grid content-start gap-2 rule-t rule-l p-5">
 							<h3 className="font-display text-lg leading-tight font-bold">{n.title}</h3>
-							<p className="text-[15px] leading-normal">{locale === 'en' || locale === 'es' ? n.rest.charAt(0).toUpperCase() + n.rest.slice(1) : n.rest}</p>
+							<p className="text-[15px] leading-normal">{locale === 'en' || locale === 'es' || locale === 'pt' ? n.rest.charAt(0).toUpperCase() + n.rest.slice(1) : n.rest}</p>
 						</div>
 					))}
 				</div>

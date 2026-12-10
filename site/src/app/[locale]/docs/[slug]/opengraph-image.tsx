@@ -13,7 +13,7 @@ export function generateStaticParams() {
 
 export default async function Image({ params }: { params: Promise<{ locale: string; slug: string }> }) {
 	const { locale, slug } = await params;
-	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es') ? locale : 'en';
+	const cardLocale = isLocale(locale) && (locale === 'en' || locale === 'es' || locale === 'pt') ? locale : 'en';
 	const d = docs(cardLocale).find((x) => x.slug === slug);
 	return card({ kicker: d?.group ?? 'Docs', title: d?.title ?? 'Docs', line: d?.description ?? '', cam: 'site' });
 }
