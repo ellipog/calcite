@@ -9534,6 +9534,51 @@ impl Network {
             }
         }
         var all = es
+        // Zero-copy fast path (Issue #32): borrow each listener in place via `peek_listener`
+        // without lending/copying 4 KB `Mob`s or allocating `ids`/`kept` when nothing changed.
+        var need_update = false
+        if let t = ticking {
+            if not all.list.hidden(t) and all.list.has_listener(t) {
+                var known = false
+                for l in self.levels[d].listening {
+                    if l.id == t {
+                        known = true
+                        break
+                    }
+                }
+                if not known {
+                    need_update = true
+                }
+            }
+        }
+        if not need_update {
+            for l in self.levels[d].listening {
+                if all.list.hidden(l.id) {
+                    need_update = true
+                    break
+                }
+                let (peeked, moved_peek) = all.list.peek_listener(l.id)
+                if moved_peek {
+                    need_update = true
+                    break
+                }
+                match peeked {
+                    some(now) => {
+                        if now.x != l.x or now.y != l.y or now.z != l.z or now.busy != l.busy or now.deaf != l.deaf or now.liked != l.liked or now.warden != l.warden or now.section != l.section {
+                            need_update = true
+                            break
+                        }
+                    },
+                    none => {
+                        need_update = true
+                        break
+                    },
+                }
+            }
+        }
+        if not need_update {
+            return all
+        }
         var kept = List<EntityListener>()
         var moved = List<(i32, List<i32>)>()
         var ids = List<i32>()
@@ -9547,6 +9592,13 @@ impl Network {
         }
         for id in ids {
             if all.list.hidden(id) {
+                continue
+            }
+            let (peeked, moved_peek) = all.list.peek_listener(id)
+            if not moved_peek {
+                if let now = peeked {
+                    kept.push(now)
+                }
                 continue
             }
             let lent = all.list.lend_mob(id) else continue
@@ -9764,6 +9816,31 @@ impl Network {
         }
     }
 
+    // Updates only the specified minecart IDs in `self.levels[d].place.cart_outputs` (Issue #32),
+    // avoiding a full `place_snapshot` rebuild of all cats and minecarts when hoppers run.
+    fn update_cart_outputs_from(mut self, d: usize, list: Entities, dirty_carts: List<i32>) {
+        if dirty_carts.is_empty() {
+            return
+        }
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        for cid in dirty_carts {
+            if let updated = list.cart_output_of(cid, f) {
+                var replaced = false
+                for i in 0..self.levels[d].place.cart_outputs.len() {
+                    if self.levels[d].place.cart_outputs[i].id == cid {
+                        self.levels[d].place.cart_outputs[i] = updated.copy()
+                        replaced = true
+                        break
+                    }
+                }
+                if not replaced {
+                    self.levels[d].place.cart_outputs.push(updated)
+                }
+            }
+        }
+    }
+
     // What the level `d`'s hoppers did to its entities put back (CAL-277): each item entity's stack
     // and each container's slots, and the item entities all taken in gone, `discard`, their
     // removal sent.
@@ -9773,14 +9850,23 @@ impl Network {
             return
         }
         var es = self.take_entities(d)
+        var dirty_carts = List<i32>()
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             es.list.cart_unpacked(cart, slots)
+            dirty_carts.push(cart)
         }
-        let gone = es.list.hopper_world_back(w)
+        let (gone, changed_carts) = es.list.hopper_world_back_carts(w)
+        for cid in changed_carts {
+            if not dirty_carts.contains(cid) {
+                dirty_carts.push(cid)
+            }
+        }
         for id in gone {
             es = self.gone_now(es, d, id)
         }
-        self.refresh_entity_place_from(d, mut es.list)
+        if not dirty_carts.is_empty() {
+            self.update_cart_outputs_from(d, es.list, dirty_carts)
+        }
         self.put_entities(d, es)
     }
 
@@ -25746,7 +25832,9 @@ impl Network {
         // from (CAL-160), and given back before what they showed is done.
         es.list.level_random = some(self.levels[d].lend_random())
         es.list.pois = some(self.levels[d].lend_pois())
-        es.list.raids = self.raid_views(d)
+        if not self.world.dims[d].raids.raids.is_empty() or not es.list.raids.is_empty() {
+            es.list.raids = self.raid_views(d)
+        }
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
         // A happy ghast's place synced as its own tick started its still timeout, a player above
         // it, `HappyGhast.tick` (CAL-1008), after what it played.
@@ -25759,8 +25847,10 @@ impl Network {
         // A player's ride, ticked once the entities are back (CAL-179).
         let ride = es.list.player_ride.take()
         // The points of interest an entity's lodestone compass wanted, asked for (D607).
-        let wanted = es.list.poi_asks.copy()
-        es.list.poi_asks.clear()
+        let wanted = if es.list.poi_asks.is_empty() { List<ChunkPos>() } else { es.list.poi_asks.copy() }
+        if not es.list.poi_asks.is_empty() {
+            es.list.poi_asks.clear()
+        }
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -25772,22 +25862,26 @@ impl Network {
         // The tickets ender pearls put as they flew, `placeEnderPearlTicket` (D579), each with its
         // level's empty time none, `registerAndUpdateEnderPearlTicket` (D621), once the level has
         // its random and points of interest back, as loading what they keep can ask for both.
-        let pearled = es.list.pearl_tickets.copy()
-        es.list.pearl_tickets.clear()
-        for (px, pz) in pearled {
-            self.levels[d].empty_time = 0
-            self.levels[d].load_pearl(ChunkPos { x: px, z: pz })
+        if not es.list.pearl_tickets.is_empty() {
+            let pearled = es.list.pearl_tickets.copy()
+            es.list.pearl_tickets.clear()
+            for (px, pz) in pearled {
+                self.levels[d].empty_time = 0
+                self.levels[d].load_pearl(ChunkPos { x: px, z: pz })
+            }
         }
         for c in wanted {
             _ = self.levels[d].pois_known(c, 0)
         }
         // A villager stopped for the type of the point at its job site in another dimension,
         // answered by that dimension's level before its brain goes on (CAL-676).
-        for (asker, g) in es.list.job_type_asks.copy() {
-            let kind = self.poi_type_in(g.dimension.copy(), g.pos)
-            es.list.answer_job_type(asker, kind)
+        if not es.list.job_type_asks.is_empty() {
+            for (asker, g) in es.list.job_type_asks.copy() {
+                let kind = self.poi_type_in(g.dimension.copy(), g.pos)
+                es.list.answer_job_type(asker, kind)
+            }
+            es.list.job_type_asks.clear()
         }
-        es.list.job_type_asks.clear()
         if self.tracing {
             self.trace.push_str(es.list.trace)
             es.list.trace = String()
@@ -25801,20 +25895,22 @@ impl Network {
             return (false, false)
         }
         // Its listeners, and its riders', where they are now, for what it showed (CAL-766).
+        // Only snapshot `listening` when `shown` actually contains a `Shown.ListenerAt` (Issue #32).
         let any_listeners = not self.levels[d].listening.is_empty()
-        let heard_before = if any_listeners { self.levels[d].listening.copy() } else { List<EntityListener>() }
+        let need_heard_before = any_listeners and es.list.has_listener_at()
+        let heard_before = if need_heard_before { self.levels[d].listening.copy() } else { List<EntityListener>() }
         es = self.follow_listeners(d, es, ticking)
-        let after = es.list.gone_after.copy()
-        let gone_at = es.list.gone_shown.copy()
+        let after = if es.list.gone_after.is_empty() { List<usize>() } else { es.list.gone_after.copy() }
+        let gone_at = if es.list.gone_shown.is_empty() { List<usize>() } else { es.list.gone_shown.copy() }
         let gone = es.list.take_gone()
-        let shown_by = es.list.shown_by.copy()
-        let shown_after = es.list.shown_after.copy()
+        let shown_by = if es.list.shown_by.is_empty() { List<i32>() } else { es.list.shown_by.copy() }
+        let shown_after = if es.list.shown_after.is_empty() { List<usize>() } else { es.list.shown_after.copy() }
         let shown = es.list.take_shown()
         // Each listener that moved itself in the tick hears what was made before its move from
         // where it was, and what came after from where its move showed it went,
         // `EntityPositionSource` read as each game event comes (CAL-858); where it is now once
         // all of it is done.
-        let held = if any_listeners and not shown.is_empty() {
+        let held = if need_heard_before {
             self.listeners_held(d, heard_before, shown_by.copy(), shown.copy())
         } else {
             List<(i32, ((f64, f64, f64), (i32, i32, i32)?))>()
@@ -27966,17 +28062,24 @@ impl Network {
         // back, the item gone where it's all taken in.
         self.send_level_events(d)
         var all = es
-        self.refresh_entity_place_from(d, mut all.list)
-        let w = all.list.hopper_world()
+        let w = all.list.hopper_world_near([BlockPos { x: x, y: y, z: z }])
         let lent_maps = self.maps_acquire(d)
         var gone = List<i32>()
+        var dirty_carts = List<i32>()
         var moved = false
         let back_opt = self.levels[d].hopper_inside(x, y, z, id, w)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
+            dirty_carts.push(cart)
         }
         if let back = back_opt {
-            gone = all.list.hopper_world_back(back)
+            let (g_ids, c_ids) = all.list.hopper_world_back_carts(back)
+            gone = g_ids
+            for cid in c_ids {
+                if not dirty_carts.contains(cid) {
+                    dirty_carts.push(cid)
+                }
+            }
             moved = true
         }
         self.put_entities(d, all)
@@ -27993,7 +28096,9 @@ impl Network {
             for g in gone {
                 all = self.gone_now(all, d, g)
             }
-            self.refresh_entity_place_from(d, mut all.list)
+            if not dirty_carts.is_empty() {
+                self.update_cart_outputs_from(d, all.list, dirty_carts)
+            }
         }
         self.send_level_events(d)
         return all
