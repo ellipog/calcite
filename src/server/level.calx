@@ -1405,6 +1405,10 @@ pub struct Level {
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
     saves_waiting: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    light_save_sent: u64 = 0
+    light_save_done: u64 = 0
+    preflush_light_target: u64 = 0
+    preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -10734,10 +10738,29 @@ impl Level {
             self.unsaved.remove(k)
             self.eager.remove(k)
             _ = self.next_save.remove(k)
+            self.preflushed.insert(k)
             self.save_lit(k, whole, false)
             queued += 1
         }
         return queued
+    }
+
+    /// Snapshots the FIFO light-save sequence after pre-flush queuing finishes so unrelated later
+    /// saves cannot starve `preflush_lighting_done` (CAL-1553).
+    pub fn mark_preflush_light_target(mut self) {
+        self.preflush_light_target = self.light_save_sent
+    }
+
+    /// Whether every chunk queued for pre-flush has received its light and been handed to the
+    /// chunk savers (CAL-1553).
+    pub fn preflush_lighting_done(self) -> bool {
+        return self.light_save_done >= self.preflush_light_target
+    }
+
+    /// Clears tracked pre-flushed keys and light target on freeze, cancel, or timeout (CAL-1553).
+    pub fn clear_preflushed(mut self) {
+        self.preflushed.clear()
+        self.preflush_light_target = 0
     }
 
     /// Saves every chunk changed since it was last saved, the generator's too, as `close_chunks`
@@ -13201,6 +13224,7 @@ impl Level {
         }
         self.send_light(if went { LightAsk.Went { k: k, save: true } } else { LightAsk.Save(k) })
         self.saving.push_last((k, whole))
+        self.light_save_sent += 1
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
@@ -13565,6 +13589,7 @@ impl Level {
             return
         }
         self.unsaved.insert(k)
+        self.preflushed.remove(k)
         self.save_soon(k)
         if self.journaling and not self.journal_dirty.contains(k) {
             self.journal_dirty.insert(k)
@@ -13576,6 +13601,7 @@ impl Level {
     /// still held is unsaved again, and saved at the next save (CAL-1046).
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
+        self.preflushed.remove(k)
         if self.saves_whole(k) {
             self.unsaved.insert(k)
         }
@@ -13622,6 +13648,7 @@ impl Level {
     // unloads and as the server stops (D258).
     fn marked_unsaved(mut self, k: i64) {
         self.unsaved.insert(k)
+        self.preflushed.remove(k)
         if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
         }
@@ -13759,12 +13786,14 @@ impl Level {
         return out
     }
 
-    /// Clears chunks from the rescue journal's dirty queue that are already saved on disk,
-    /// returning their positions so the journal can mark them left to their saves without
-    /// re-encoding them during hot-restart freeze (CAL-1553).
+    /// Clears chunks from the rescue journal's dirty queue that were pre-flushed to disk and not
+    /// modified since, returning their positions so the journal can mark them left to their saves
+    /// without re-encoding them during hot-restart freeze. Chunks saved outside pre-flush (whose
+    /// region writes may still be in flight) are kept in the journal queue (CAL-1553).
     pub fn journal_clear_saved(mut self) -> List<ChunkPos> {
         var cleared = List<ChunkPos>()
-        if not self.journaling or self.journal_order.is_empty() {
+        if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
+            self.preflushed.clear()
             return cleared
         }
         var still = Deque<i64>()
@@ -13772,7 +13801,7 @@ impl Level {
             if not self.journal_dirty.contains(k) {
                 continue
             }
-            if not self.unsaved.contains(k) {
+            if self.preflushed.contains(k) and not self.unsaved.contains(k) {
                 self.journal_dirty.remove(k)
                 cleared.push(unpacked(k))
             } else {
@@ -13780,6 +13809,7 @@ impl Level {
             }
         }
         self.journal_order = still
+        self.preflushed.clear()
         return cleared
     }
 
@@ -14668,6 +14698,7 @@ impl Level {
             let light = saves[i].light.take()
             let on = saves[i].on
             let gone = self.saving.pop_first() else break
+            self.light_save_done += 1
             let (k, whole) = gone
             self.save_now(k, whole, light, on)
         }

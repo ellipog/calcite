@@ -12,7 +12,7 @@ import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.commands.{RestartAsk}
 import server.configuration.{Configuration}
-import server.i18n.{Locale, cmd_restart_already_in_progress}
+import server.i18n.{Locale, cmd_restart_already_in_progress, log_restart_preflushed}
 import server.level.{Level, SPAWN_RADIUS}
 import server.link.{Link}
 import server.log.{Entry}
@@ -246,15 +246,90 @@ fn preflush_batch_and_journal_clear() {
     println("ok preflush_batch_and_journal_clear")
 }
 
+fn preflush_eager_save_race_and_clear() {
+    // Regression test for CAL-1553 review finding #1: a chunk edited and eagerly saved outside
+    // pre-flush (whose region write may still be in flight) must NOT be tombstoned by
+    // `journal_clear_saved()`.
+    var level = opened_level()
+    let preflushed_pos = ChunkPos { x: 0, z: 0 }
+    let eager_pos = ChunkPos { x: 1, z: 0 }
+    check(level.set_block(5, -60, 5, STONE, UPDATE_ALL), "set_block preflushed_pos failed")
+    var keys = level.unsaved_keys()
+    check(level.save_kept_batch(mut keys, 10) == 1, "should pre-flush 1 chunk")
+
+    // Edit `eager_pos` after pre-flush and save it via `save_eagerly` (outside pre-flush).
+    check(level.set_block(21, -60, 5, STONE, UPDATE_ALL), "set_block eager_pos failed")
+    level.save_eagerly(1000, false)
+    check(not level.is_unsaved(eager_pos), "eager save should mark eager_pos clean in unsaved")
+
+    let cleared = level.journal_clear_saved()
+    check(cleared.len() == 1 and cleared[0] == preflushed_pos, "only preflushed_pos should be cleared from journal")
+    let snaps = level.journal_snapshots()
+    check(snaps.len() == 1 and snaps[0].0 == eager_pos and snaps[0].1 != none, "eager-saved chunk must remain in journal_snapshots")
+
+    // `clear_preflushed()` (on cancel/timeout) must prevent stale pre-flushed keys from being
+    // cleared later.
+    check(level.set_block(6, -60, 5, STONE, UPDATE_ALL), "re-dirty preflushed_pos failed")
+    var keys2 = level.unsaved_keys()
+    check(level.save_kept_batch(mut keys2, 10) == 1, "second pre-flush should queue 1 chunk")
+    level.clear_preflushed()
+    let cleared2 = level.journal_clear_saved()
+    check(cleared2.is_empty(), "after clear_preflushed, journal_clear_saved must not clear any chunk")
+    let snaps2 = level.journal_snapshots()
+    check(snaps2.len() == 1 and snaps2[0].0 == preflushed_pos, "canceled pre-flush chunk must stay in journal_snapshots")
+    println("ok preflush_eager_save_race_and_clear")
+}
+
+fn preflush_lighting_non_starving() {
+    // Regression test for CAL-1553 review finding #2: `preflush_lighting_done` tracks the FIFO
+    // target of pre-flushed light saves so unrelated later saves cannot starve it.
+    var level = opened_level()
+    check(level.set_block(5, -60, 5, STONE, UPDATE_ALL), "set_block p1 failed")
+    var keys = level.unsaved_keys()
+    check(level.save_kept_batch(mut keys, 10) == 1, "should queue p1 for lit pre-flush")
+    level.mark_preflush_light_target()
+    check(not level.preflush_lighting_done(), "preflush_lighting_done must be false before p1 receives light")
+
+    // Pump light for p1 so the pre-flush target completes.
+    level.pump()
+    check(level.preflush_lighting_done(), "preflush_lighting_done must be true once p1 receives light")
+
+    // Queue an unrelated later light save (`p2`) without pumping light: `saves_lighting() > 0`,
+    // yet `preflush_lighting_done()` stays true.
+    check(level.set_block(21, -60, 5, STONE, UPDATE_ALL), "set_block p2 failed")
+    level.save_all_kept()
+    check(level.saves_lighting() > 0, "unrelated later save should be pending light")
+    check(level.preflush_lighting_done(), "unrelated later light save must not starve preflush_lighting_done")
+    level.pump()
+    println("ok preflush_lighting_non_starving")
+}
+
+fn preflush_respects_save_off() {
+    let net = Net.new()!
+    var server = new_network(net)
+    var now: u64 = 0
+    run_console(mut server, mut now, "save-off")
+    _ = server.take_logs()
+    let dirty = server.preflush_dirty_keys()
+    check(dirty.is_empty(), "save-off levels must be skipped by preflush_dirty_keys")
+    net.free()
+    println("ok preflush_respects_save_off")
+}
+
 fn restart_i18n_all_locales() {
     let locales: List<Locale> = [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt]
     let en = cmd_restart_already_in_progress(Locale.En)
     check(en == "A restart is already in progress", "English duplicate restart message mismatch")
+    let en_pre = log_restart_preflushed(Locale.En, 9)
+    check(en_pre == "Pre-flushed 9 dirty chunks before freezing", "English pre-flush log message mismatch")
     for loc in locales {
         let msg = cmd_restart_already_in_progress(loc)
         check(not msg.is_empty(), "localized duplicate restart message must be non-empty")
+        let pre = log_restart_preflushed(loc, 9)
+        check(not pre.is_empty() and pre.contains("9"), "localized pre-flush log must include chunk count")
         if loc != Locale.En {
             check(msg != en, "non-English duplicate restart message must be translated")
+            check(pre != en_pre, "non-English pre-flush log message must be translated")
         }
     }
     println("ok restart_i18n_all_locales")
@@ -264,6 +339,9 @@ pub fn main() {
     restart_dedup_queued()
     restart_dedup_prewarming()
     preflush_batch_and_journal_clear()
+    preflush_eager_save_race_and_clear()
+    preflush_lighting_non_starving()
+    preflush_respects_save_off()
     restart_i18n_all_locales()
     println("ok")
 }
