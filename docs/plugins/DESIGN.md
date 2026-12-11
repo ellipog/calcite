@@ -1,0 +1,268 @@
+---
+title: Phase 7 Plugin Host Design
+description: Settled greenfield design for Calcite's native Calx and WASM plugin host, replaceable game system providers, modded-client extensible registries, Calx compiler prerequisites, official free plugin directory, and server feature integrations.
+---
+
+# Phase 7: Plugin Host Design
+
+Status: Settled greenfield design (`D2274`, [CAL-30](https://acta.aaenz.no/aaen-studios/calcite#CAL-30)). Supersedes the Phase 0 imagined syntax in `plugins/samples/`; `plugins/api/HOST_API.md` and its four locale translations will be updated alongside `P7.11` ([CAL-1573](https://acta.aaenz.no/aaen-studios/calcite#CAL-1573)).
+
+## 1. Goals and invariants
+
+Calcite's plugin host serves three goals (D18) without compromising core:
+
+1. **Zero overhead when unused.** Every event hook, game-system provider, and dynamic registry extension sits behind hot bitmasks (`active_hooks`, `active_providers`) or range checks (`id < VANILLA_COUNT`). With no plugin subscribed, core pays a single predicted-not-taken branch and zero allocations, keeping vanilla parity and MSPT untouched.
+2. **Maximum extensibility, including full mod ports.** Plugins can observe/cancel events, wrap or replace entire core subsystems (worldgen, mob AI and pathfinding, combat, physics, block/redstone/fluid rules, loot/recipes/trades, dynamic worlds and chunk storage, authentication, and raw protocol packets), and register true custom blocks, items, data components, entities, block entities, fluids, menus, recipes, particles, sounds, and custom Configuration Tasks so full server-side ports of mods like Create can run natively on Calcite with stock Fabric or NeoForge clients.
+3. **One host API, two runtimes, identical capabilities.** Native Calx plugins come first for full native speed. WASM plugins come second (sidecar Wasmtime loaded via `std.c.CLibrary`, D17) over the exact same `calcite_v1` ABI and capability model. Any Calx plugin that stays within the host API compiles to both a native shared library and `.wasm` from one source.
+4. **Today's Calx, no imagined syntax.** Plugins are standard `calx.toml` packages using real Calx features already built in the compiler (`@attribute`, `std.meta`, `std.toml`, `std.nbt`, `std.mail`, closures, `dyn`, interfaces, generics). Explicit context views (`RegionCtx`, `GlobalCtx`, `WorldgenCtx`, `NetCtx`) replace the Phase 0 `region { }` / `global { }` magic blocks.
+5. **Determinism and safety.** Region scoping, per-plugin deterministic RNG streams, tick-captured wall-clock time (`server.now()`), barrier-ordered messaging, and recorded async I/O keep `--replay` and multi-region lockstep determinism intact (D21, D44, D50). Runaways and panics in either runtime are isolated without breaking the tick (D25).
+
+## 2. Prerequisite foundation: parallel simulation (Milestone 0)
+
+Finish parallel simulation before wiring plugin hooks into core so the host API is built directly on the real `Region` / `Global` / `std.mail` boundary rather than retrofitted over a single-threaded tick loop.
+
+### 2.1 Parallel lockstep regions (`CAL-101` + `CAL-898` layout fix)
+
+- **Simulation-distance merging:** `src/server/layout.calx` merges players by simulation footprint plus `MERGE_DISTANCE` (9 chunks, D53) rather than view distance, so view-32 players far apart split into independent regions ([CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898)).
+- **Region ownership:** Each region owns its chunks' contents (blocks, block entities, scheduled ticks), entities, and players. `Level` coordinates chunk loading, generation, lighting, and unloading at the barrier ([CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)).
+- **Tick phases (D50):**
+  1. Cut tick inputs (packets, chunk/entity/light completions, async plugin I/O completions, tick wall clock).
+  2. **Packet phase** (`parallel for` over regions): deliver barrier mail, handle region-local packets and commands, escalate cross-region commands.
+  3. **Global phase** (single thread, full world access): escalated commands, datapack functions, world clocks/weather/border/sleeping, plugin `global` timers and mail.
+  4. **World phase** (`parallel for` over regions): scheduled ticks, chunks, block events, entities, block entities, plugin region ticks and tasks.
+  5. **Barrier** (single thread): console/RCON commands, cross-region handoffs, region split/merge, `std.mail` routing (ascending sender ID, then send order), fan-out packets, saves/journal, flush.
+- **Lent state (D52):** Random sequences, entity ID blocks, local mob caps, maps, scores, and custom spawners behave identically to vanilla in single-region runs and split deterministically in multi-region runs.
+
+### 2.2 Deterministic intra-region parallelism (`CAL-1561`)
+
+When many players share one region (a crowded spawn hub or `simulation-distance=32`), two layers of deterministic parallelism scale single regions across cores ([CAL-1561](https://acta.aaenz.no/aaen-studios/calcite#CAL-1561), building on [CAL-1556](https://acta.aaenz.no/aaen-studios/calcite#CAL-1556) and [CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898)):
+
+- **Level 1 (100% vanilla parity):**
+  - Off-thread entity NBT decode on IO/worker threads and incremental entity-ticking / kept-light chunk sets (`CAL-898`).
+  - Parallel read-only `parallel for` pre-passes with deterministic apply in entity/chunk order: mob pathfinding (A* on read-only chunk snapshots), mob AI sensors / nearest-entity / line-of-sight scans into per-mob buffers, and entity visibility / tracking diffs.
+- **Level 2 (opt-in / high-load multi-core mode):**
+  - 3x3 colored checkerboard chunk ticking (matching D29's non-overlapping color classes) and disjoint entity-island parallel ticking inside large single regions, with deterministic outbox merging at cell boundaries and lockstep 1-thread vs. N-thread verification.
+- Plugin Mob AI providers expose a matching two-phase `sense` (parallel read-only) + `act` (mutating) contract so custom AI plugins automatically scale inside crowded regions.
+
+## 3. Calx compiler and runtime prerequisites (Milestone 1)
+
+Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studios/clx#CLX-75), package registry for stones) stays in Phase 9: Calx's existing `calx.toml` + `calx.lock` `path` and pinned `git` dependencies cover the SDK and third-party plugins through Phase 7.
+
+1. **Stable C-ABI shared library / `--plugin` build mode ([CLX-390](https://acta.aaenz.no/aaen-studios/clx#CLX-390), [CLX-620](https://acta.aaenz.no/aaen-studios/clx#CLX-620)):**
+   - Unlike `calx build --lib` (D123, which shares the host's internal runtime table and rejects plugins built with a different `calx` version), `calx build --plugin` (built on `--cdylib`) emits a standalone shared library exporting C-ABI symbols against the versioned `calcite_v1` host table.
+   - Delivers real D35 semver stability across different Calx compiler and Calcite server builds.
+   - Enforces `--safe-only` by default: forbids `unsafe` and `extern` outside blessed `calcite` SDK ABI glue modules, and stamps `trusted_required: bool` into the exported plugin descriptor symbol so Calcite refuses native plugins using `unsafe`/`extern` unless explicitly trusted in server config (D15, D23).
+2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
+   - Region and worldgen worker dispatches use a scratch/arena heap reset after each dispatch (near-zero allocation overhead, nothing leaked on panic).
+   - Global plugin instances use a dedicated plugin heap destroyed wholesale on panic, disable, or hot reload.
+   - Panics unwind via `setjmp`/`longjmp` to the host dispatch trampoline (extending `std.panic.isolate`), recording a full Calx stack trace + context frames, freeing 100% of the plugin's heap, and leaving the host and tick untouched.
+3. **Compiler-inserted tick budgets ([CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6)):**
+   - In `--plugin` builds, the compiler emits a cheap fuel decrement check at loop back-edges and recursion entries (`if (--*cx_fuel <= 0) cx_budget_exceeded()`), trapping through the same isolation path as a panic (G7.3).
+4. **WebAssembly target ([CLX-7](https://acta.aaenz.no/aaen-studios/clx#CLX-7)):**
+   - `calx build --target wasm32` compiles Calx's emitted C with `clang --target=wasm32` and `wasm-ld` against a minimal freestanding wasm32 runtime over linear memory, exporting/importing the exact same `calcite_v1` ABI so one Calx source compiles to both native and `.wasm`.
+
+## 4. Single-source `calcite_v1` ABI and codegen (`P7.1`, `CAL-1562`)
+
+### 4.1 Two-layer contract
+
+1. **Layer 1: Stable flat ABI (`calcite_v1`).**
+   - Plain C/WASM-identical types only: integers (`i32`/`i64`/`u32`/`u64`), floats (`f32`/`f64`), opaque 64-bit generational handles, invocation context token (`u64`), and `(ptr, len)` UTF-8/byte slices into linear/plugin memory or host scratch buffers.
+   - Native plugins receive a `CalciteHostV1*` table at `calcite_v1_bind`, which the SDK's native shim keeps and calls through; WASM plugins import the same functions from module `calcite_v1`. Either way the SDK's Calx calls the same `calcite_v1_<name>` C functions, so one source builds both ways (D2275).
+   - Every host call carries the active context token so the host validates region/phase scope, checks granted capabilities, records profiler time, and enforces budgets identically for native and WASM.
+   - **Semver stability (D35):** Minor versions only append functions and advertise feature bits via `host.has(feature)`. Major version mismatches are refused at load with a clear diagnostic.
+   - **Semantic vs. protocol-pinned API split:**
+     - **Version-resilient semantic API:** plugins resolve blocks, items, entities, biomes, sounds, and particles by namespaced `Identifier` at load into runtime handles (never baking raw vanilla numeric IDs into compiled binaries). High-level virtual/packet-display APIs (fake blocks, fake entities/displays, holograms, scoreboards, boss bars, tab lists, dialogs, virtual chest GUIs) also live here. Plugins using only the semantic layer survive Minecraft drops (e.g. 26.4 -> 26.5) without recompiling.
+     - **Protocol-pinned raw packet API:** plugins inspecting or synthesizing raw packets (`NetCtx`) declare their supported `protocol` version(s) in `plugin.toml` so Calcite catches protocol mismatches cleanly at load and during `/upgrade`.
+2. **Layer 2: Ergonomic `calcite` SDK (`plugins/sdk/`).**
+   - Compiled into the plugin on top of `calcite_v1` using today's Calx and `@attribute` codegen for `@plugin`, `@config`, `@permission`, `@save`, `@session`, `@message`, `@command`, `@on`, `@override`, `@item`, `@entity`, `@block`, `@export_service`, and `@event`.
+
+### 4.2 Single-source generator
+
+One machine-readable API definition, `plugins/api/v1/calcite_v1.toml`, drives a Calx code generator, `calx tools/gen_plugin_abi.calx` (`--check` fails on drift), outputting (D2275):
+- Host-side validation and dispatch (`src/plugin/abi_v1.calx`): `check_call` checks each call's context token, scope, load phase, feature and capability identically for native and WASM plugins, and `dispatch` decodes its flat arguments from the plugin's memory into the `HostV1` interface the host implements.
+- Wasmtime linker tables (`src/plugin/wasm_v1.calx`): each `calcite_v1` import's name and value types, and the exports the host looks up.
+- The native Calx SDK (`plugins/sdk/`): `calcite.abi`, the only module with `unsafe` and `extern`, which a plugin blesses with `allow_unsafe_modules = ["calcite.abi"]`; `calcite`, a context type per scope whose methods are only the functions that scope may call, so a wrong-scope call doesn't compile; and `include/calcite_v1.h` with `native/calcite_v1_native.c` for native plugins and plugins written in other languages.
+- Reference documentation (`docs/plugins/api/`). A schema item without a doc comment fails the generator (D41).
+
+### 4.3 Example plugin in today's Calx
+
+```calx
+module homes
+
+import calcite.{Location, MoveCause, Permission, Player, PlayerMoveBlock, RegionCtx, Task, Text, command, config, on, permission, plugin, save, session}
+
+@plugin(id: "homes", name: "Homes", version: "0.1.0", api: "1.0")
+pub struct HomesPlugin {}
+
+@config
+pub struct Config {
+    pub max_homes: i32 = 3
+    pub warmup_ticks: i32 = 60
+    pub cancel_on_move: bool = true
+}
+
+@permission("homes.use", default: Permission.Everyone)
+pub const USE: str = "homes.use"
+
+@save(per: Player)
+pub struct HomesData {
+    pub homes: SortedMap<String, Location> = SortedMap<String, Location>()
+}
+
+@session(per: Player)
+pub struct PendingTeleport {
+    pub warmup: Task? = none
+}
+
+@command("sethome", permission: USE)
+pub fn sethome(ctx: mut RegionCtx, p: mut Player, name: String = String("home")) ! Text {
+    let cfg = ctx.config<Config>()
+    var data = p.data<HomesData>()
+    if data.homes.len() >= usize(cfg.max_homes) and not data.homes.contains(name) {
+        fail Text.parse("<red>You already have {cfg.max_homes} homes.")
+    }
+    data.homes.insert(name.copy(), p.location())
+    p.send(Text.parse("<green>Home <white>{name}</white> set."))
+}
+
+@on(PlayerMoveBlock)
+pub fn on_move(ctx: mut RegionCtx, e: mut PlayerMoveBlock) {
+    if not ctx.config<Config>().cancel_on_move or e.cause != MoveCause.Walk {
+        return
+    }
+    var pending = e.player.data<PendingTeleport>()
+    if let task = pending.warmup.take() {
+        task.cancel()
+        e.player.send(Text.parse("<red>Teleport cancelled because you moved."))
+    }
+}
+```
+
+## 5. Four-tier extensibility surface
+
+### Tier 1: Bitmask-gated typed events (`CAL-1566`)
+
+Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within each priority, plugins execute in deterministic dependency-DAG then lexicographical plugin-ID order. Cancelled events stay cancelled unless explicitly uncancelled by a later non-observe handler.
+
+- **Connection, auth, and config:** status ping (MOTD, icon, player sample, version), login start, pre-auth, configuration phase (resource packs, server links, cookies, brand, dialogs), join, quit, kick, transfer, hot-restart adopt.
+- **Player:** move block, move fine (opt-in), teleport, portal, dimension change, respawn, signed chat (cancel or vanilla filter mask, D45), command preprocess, tab complete, swing, interact block/entity/air, block break/place, dig start/abort, drop/pickup item, inventory click/drag/swap/hotbar, container open/close, craft/anvil/enchant/grindstone/smithing/stonecutter/loom/trade, item consume/use/damage/break, sleep/wake, sneak/sprint/swim/glide, gamemode, XP/level, advancement, recipe unlock, sign/book edit, fishing, mount/dismount, resource pack status, custom click action.
+- **Entity and combat:** spawn (with reason), despawn, death (drops, XP, player_kill, weapon snapshot), damage (pre-armor, post-armor, final, knockback, source), heal, status effect apply/expire, projectile launch/hit, explosion prime/detonate (block and entity lists), tame/breed/grow, target acquire, leash/unleash, shear, convert, pickup/equip.
+- **World, blocks, and server:** neighbor/physics update, fluid flow, redstone signal change, piston extend/retract, dispenser, hopper transfer, furnace/brewing, block form/spread/fade/grow/decay/fire, game event / sculk vibration, chunk load/unload/populate/save, weather/lightning, raid trigger/wave/end, dragon fight phase, world border change, tick start/end (global and region), datapack `/reload`, plugin lifecycle, autosave, shutdown.
+
+### Tier 2: Replaceable game system providers and modded-client registries
+
+**Conflict rule:** Composable overrides chain via `call_next()` / `call_vanilla()` in priority + dependency-DAG order. Exclusive replacements (e.g. two plugins claiming full chunk generation for `minecraft:overworld` or full AI replacement for `minecraft:zombie`) select a priority/load-order winner (overridable via `plugins/overrides.toml`) and emit a **loud warning in both logs/console and in-game chat for OPs**.
+
+1. **Extensible dynamic registries and modded-client protocol layer (`CAL-1565`):**
+   - Enables full server-side ports of mods like Create so stock Fabric or NeoForge modded clients can join and play, with zero overhead on vanilla servers (`if id < VANILLA_COUNT { vanilla_table[id] } else { plugin_registries.get(id) }`).
+   - Append-only custom registries registered at startup before world load:
+     - **Custom Blocks** (namespaced ID, properties generating contiguous mixed-radix `BlockState` IDs, collision/outline `VoxelShape`s, light emission/opacity, hardness, sounds, redstone, neighbor/tick/interact/break callbacks).
+     - **Custom Items** and **Custom DataComponentTypes** (wire + NBT codecs).
+     - **Custom BlockEntity types** (per-tick ticking + `ClientboundBlockEntityData` sync).
+     - **Custom Entity types** (hitboxes, tracking rules, custom `SynchedEntityData` layouts, physics/collision/interact callbacks).
+     - **Custom Fluids, Menus/Screens (`ClientboundOpenScreen`), Particles, Sounds, Recipe Types/Serializers, Command Argument Types, Mob Effects, and Enchantment Effects.**
+     - Standard Anvil persistence using string namespaced IDs in chunk palettes and entity/block-entity NBT.
+   - **Modloader negotiation (`NetCtx`):** Handshake inspection/override (compatible with Velocity forwarding), custom **Configuration Tasks** (send `ClientboundCustomPayload`, await `ServerboundCustomPayload` before finishing Configuration for mod detection, version gating, and registry sync), arbitrary `minecraft:register` / custom payload channels in Login/Configuration/Play, and per-connection/server-wide registry ID remapping. First-party `fabric-compat` and `neoforge-compat` plugins build directly on this layer.
+2. **Worldgen and Dynamic Worlds provider (`CAL-1567`):**
+   - Full custom chunk generator per dimension OR wrap/replace individual stages (`biomes`, `terrain`, `surface`, `carvers`, `features`, `structures`, `initial_mobs`, `spawn_position`).
+   - Bulk chunk-section ABI: flat `u32` block-state and biome buffers, heightmaps, block-entity NBT lists, and entity spawn lists cross the ABI once per chunk stage.
+   - Worker-thread-safe stateless plugin instances (native scratch heap or Wasmtime `Store` pool), deterministically seeded per `(world_seed, plugin_id, chunk_x, chunk_z, stage)`, supporting custom noise/density/biome sources, custom structures + `/locate`, and `/pregen`.
+   - Runtime dynamic worlds: create/load/unload custom worlds and dimensions with custom generators and custom or ephemeral in-memory chunk storage backends.
+3. **Mob AI, Pathfinding, Combat, Physics, and Gameplay Mechanics providers (`CAL-1568`):**
+   - Full AI replacement (`@override(MobAi, ...)`) OR goal/sensor/brain injection/removal; two-phase `sense` (read-only parallelizable) + `act` (mutating) contract; custom pathfinder / node-evaluator cost overrides; custom natural and special spawner providers.
+   - Custom combat/damage/armor/enchantment/knockback/sweep/shield/invulnerability formulas; custom entity/gravity/fluid/projectile physics; custom block/redstone/fluid/random-tick/explosion/loot/recipe/enchanting/anvil/villager-trade providers.
+4. **Network, Virtual Objects, Auth, Vanilla-Client Archetypes, and Inter-Plugin Services (`CAL-1569`):**
+   - Protocol-pinned raw packet intercept/modify/cancel/synthesize across all states; Login/Auth provider (compatible with Velocity forwarding, enabling Floodgate/Bedrock or custom auth).
+   - Version-resilient virtual/packet-only API (per-player fake blocks, fake entities/displays, holograms, scoreboards, boss bars, tab lists, dialogs, cameras, particles, sounds, world borders).
+   - Vanilla-client custom content SDK: `@item` (full 26.4 data components + `custom_data` tag), `@entity` custom mob archetypes, `@block` custom block archetypes + `assets/` resource-pack merge hook, virtual container GUIs, and Dialog builders.
+   - Permissions (`@permission` + region-cached `PermissionProvider`) and host-routed `@export_service` / `@export_fn` + plugin-defined `@event` working seamlessly across Native <-> Native, Native <-> WASM, and WASM <-> WASM.
+
+### Tier 3: Deterministic async I/O, persistence, and scheduling (`CAL-1564`)
+
+- **Deterministic async I/O:** off-tick worker pool for HTTP/HTTPS, WebSockets (`std.http.websocket`), sandboxed plugin-dir File I/O, built-in per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
+- **Persistent and session data (D36):** host-owned NBT blobs keyed by player UUID, entity UUID, chunk pos, world, or global instance in `plugins-data/` beside the world, flushed atomically with world saves and into the rescue journal (`storage/rescue.calx`), with `@was` and `@migrate` evolution.
+- **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
+
+### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)
+
+- **Bundle format (`.calcite`):** standard ZIP archive containing:
+  ```text
+  myplugin.calcite
+  ├── plugin.toml              # id, version, api_version, mc/protocol, deps, capabilities, update source
+  ├── native/
+  │   ├── linux-x64.so
+  │   ├── linux-arm64.so
+  │   ├── windows-x64.dll
+  │   ├── windows-arm64.dll
+  │   └── macos-arm64.dylib
+  ├── plugin.wasm              # optional universal WASM binary (fallback, or WASM-only plugin)
+  ├── src/                     # optional .calx source + calx.toml (dev / source-compiled mode)
+  ├── data/                    # optional Minecraft data pack
+  └── assets/                  # optional resource pack entries
+  ```
+- **Dev convenience:** loose `.so`/`.dll`/`.dylib`/`.wasm` files load directly from `plugins/`. Opt-in source-plugin compilation (`compile-source-plugins=false` default, enabled in dev / `--dev`) hashes the source tree + locally cached SDK, caches outputs in `cache/plugins/<hash>`, and compiles with `--plugin --safe-only` unless trusted.
+- **Capabilities and default budgets (all configurable in `calcite.properties` / `plugins/capabilities.toml`):**
+  - Tick handler budget: **10 ms** default per plugin per tick.
+  - Worldgen chunk-stage budget: **500 ms** default per chunk stage.
+  - WASM linear memory cap: **64 MiB** default per plugin.
+  - Fault auto-disable threshold: **5 panics or budget timeouts in 60 seconds** disables the plugin cleanly, writes `crash-reports/plugin-<time>-<id>.txt`, frees its heap, and broadcasts a **loud alert to terminal, logs, and in-game chat for OPs**.
+
+## 6. Wasmtime runtime (`P7.10`, `CAL-1571`)
+
+- **Option B sidecar linkage:** ship `libwasmtime.so` / `.dll` / `.dylib` (Apache 2.0, notice in `THIRD_PARTY.txt`) beside `calcite` in release archives for all 5 platforms (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`) and load lazily via `std.c.CLibrary` only when a `.wasm` plugin loads. Zero core link-time impact, zero idle RAM/bloat for native-only or vanilla servers, offline-ready out of the box. Dev builds without a sidecar can fall back to a SHA-256-verified cached copy in `cache/`.
+- Per-worker-thread `Store` + `Instance` pools for stateless region and worldgen worker dispatches, plus one dedicated `Store` per plugin global instance.
+- Fuel/epoch interruption for budgets, linear memory limits, capability gating, hot reload, and Native <-> WASM inter-plugin calls.
+
+## 7. Official free plugin directory (`CAL-1574`)
+
+- **Free and open policy:** no paid plugins or paywalls on the official directory (`calcitemc.com` / `plugins.calcitemc.com`).
+- **No server-side plugin builds:** the directory service only serves the index, validates static uploads, and caches immutable blobs. Authors compile plugins themselves or use the official **Bring-Your-Own-CI (BYO-CI)** reusable GitHub Actions workflow.
+- **Serving architecture:** an index/API server with a local LRU blob cache backed by immutable content-addressed blob storage (`blobs/<sha256>.calcite`) behind a CDN (`Cache-Control: public, max-age=31536000, immutable`), with upload size limits, per-account rate limits, and storage caps enforced by the API. Content-addressed URLs (`plugins.calcitemc.com/blobs/<sha256>.calcite`) decouple clients from the underlying storage backend so storage can be migrated without breaking links or signatures.
+- **Trust, static inspection, and BYO-CI provenance:**
+  - Every uploaded archive is statically parsed (never executed), SHA-256 hashed, and Ed25519 signed by the directory (verified via `std.crypto` in `updater.calx`).
+  - Upload inspection badges every release as `WASM Sandboxed`, `Safe Native Calx` (`--plugin --safe-only`), or `Trusted Native` (`unsafe`/`extern`).
+  - Official reusable GitHub Actions workflow compiles all 5 native platform targets (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`) + `plugin.wasm` on the author's own CI runners and publishes via **GitHub OIDC Trusted Publishing** (no static API keys) with cryptographic commit/workflow provenance (`Verified CI Build` badge). Manual CLI/web uploads are also supported.
+- **Custom indexes:** `updater.calx` defaults to the official directory while supporting custom self-hosted indexes and direct GitHub Releases URLs (still SHA-256 verified) for private servers and plugin development.
+
+## 8. Integration with all existing Calcite features (`CAL-1570`)
+
+| Server Feature | Plugin Host Integration |
+| --- | --- |
+| **Pre-warmed hot restarts** (`restart.calx`, `handoff.calx`) | `--prewarm` child loads plugins, configs, and datapacks before freeze. Handoff blob (new `FORMAT`) carries plugin `@session` data, active delayed tasks, in-flight messages, global restart snapshot, and virtual state. Contract check handles live `ClientboundCommands` resync vs. reconfigure/transfer fallback when synced registries change. Probation rollback preserves old plugins intact. |
+| **Live hot reload** (`/calcite plugin reload`) | Pre-validates new binary/config/datapacks before swap; preserves host-owned NBT data; runs `@migrate` / `on_reload`; swaps at tick barrier; keeps `@export_service` callers alive across compatible reloads (`--cascade` on breaking signature); cancels/drains old async I/O. Synced-registry changes are configurable between **warn and require `/restart` (default)** and live Play -> Config -> Play client reconfigure. |
+| **`/update` & `/upgrade`** (`updater.calx`) | Wires up `--plugins` (on `update`) and `--no-plugins` (on `upgrade`). Publishes `plugin_api` in `releases.json`; checks semver `api_version` and `mc_version`/`protocol` across installed plugins; verifies SHA-256 + Ed25519 signatures; **refuses `/upgrade` by default** with an incompatible plugin list and `--force` / `--no-plugins` guidance; backs up `plugins/` + `plugins-data/` during `/upgrade`; rolls back updated plugins on `/update rollback`. |
+| **Built-in profiler & viewer** (`profiler.calx`, `calcitemc.com/profile`) | Always-on zero-alloc per-plugin and per-handler timings, call counts, budget hits, and heap usage integrated into `profiler.calx`, `/tps`, `/mspt`, `/health`, `/profile`, lag spike autopsies (`profile-spike-ms`), and a Plugins tab in `calcitemc.com/profile`. |
+| **Crash guard, containment, quarantine** (`supervisor.calx`, `contain.calx`, `quarantine.calx`) | Plugin panics/timeouts stay contained, write `crash-reports/plugin-<time>-<id>.txt`, free the plugin heap, and auto-disable with loud OP/log alerts without tripping the supervisor. `push_context("plugin:<id>:<handler>")` attributes hard crashes in trusted native plugins so `/quarantine` can add `kind: "plugin"` and stop crash loops. |
+| **Rescue journal** (`storage/rescue.calx`) | Plugin `@save` deltas flush into the rescue journal every `rescue-interval-ticks` alongside vanilla chunks and players so hard crashes never desynchronize plugin data from world state. |
+| **Boot cache & data packs** (`boot.calx`, `pack/`) | Plugin `data/` packs load via `pack.repository` in deterministic dependency/ID order and enter `boot.calx`'s cache fingerprint so warm boots remain fast. |
+| **Input recording & `--replay`** (`link.calx`) | Records plugin manifest digest, tick wall-clock, and async I/O responses; `--replay` replays recorded I/O deterministically without external calls. |
+| **Multi-language i18n** (`i18n.calx`, `check_i18n.calx`) | All plugin commands, notices, conflict/fault alerts, logs, and new `calcite.properties` keys localized across all 5 languages (`en`, `zh`, `ja`, `es`, `pt`) plus `site/src/lib/i18n/settings-docs.ts` and `docs/i18n/`. Exposes `player.locale()` to plugins. |
+| **Management RPC, RCON, Query, Dashboard, Pregen, Velocity** | Plugin list/status/reload endpoints in `management.calx`/`rpc.calx` (plus custom plugin RPC capability); console/RCON `Sender` commands; configurable GS4 `query.calx` plugin list; plugin count and MSPT in `dashboard.calx`; custom worldgen works with `/pregen`; Auth provider integrates with Velocity forwarding. |
+
+## 9. Parallel execution waves and card map
+
+- **Wave 1 (3 parallel tracks):**
+  - `calcite`: [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101) + [CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898) (parallel lockstep regions + sim-distance merge)
+  - `calcite`: [CAL-1556](https://acta.aaenz.no/aaen-studios/calcite#CAL-1556) + off-thread entity NBT decode + incremental chunk sets
+  - `calcite`: [CAL-1562](https://acta.aaenz.no/aaen-studios/calcite#CAL-1562) (lock `calcite_v1` ABI schema)
+- **Wave 2 (4 parallel tracks):**
+  - `calcite`: [CAL-1561](https://acta.aaenz.no/aaen-studios/calcite#CAL-1561) (intra-region parallelism: Level 1 read-only pre-passes + Level 2 checkerboard/islands)
+  - `calx`: [CLX-390](https://acta.aaenz.no/aaen-studios/clx#CLX-390) + [CLX-620](https://acta.aaenz.no/aaen-studios/clx#CLX-620) (`--cdylib` / `--plugin` + `--safe-only` + `trusted_required`)
+  - `calx`: [CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74) (isolated plugin heap + zero-leak panic) + [CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6) (loop/recursion fuel checks)
+  - `calx`: [CLX-7](https://acta.aaenz.no/aaen-studios/clx#CLX-7) (`wasm32` target)
+- **Wave 3 (4 parallel tracks once Wave 1 + Calx `--plugin`/`CLX-74`/`CLX-6` land):**
+  - `calcite`: [CAL-1562](https://acta.aaenz.no/aaen-studios/calcite#CAL-1562) (binding/doc codegen)
+  - `calcite`: [CAL-1563](https://acta.aaenz.no/aaen-studios/calcite#CAL-1563) (native loader, `.calcite` bundles, isolation, budgets, dev source compiler)
+  - `calcite`: [CAL-1564](https://acta.aaenz.no/aaen-studios/calcite#CAL-1564) (SDK, NBT persistence + rescue journal, configs, permissions, commands, datapacks, async I/O)
+  - `calcite`: [CAL-1565](https://acta.aaenz.no/aaen-studios/calcite#CAL-1565) (extensible custom registries + modloader handshake/config tasks)
+- **Wave 4 (7 parallel tracks):**
+  - `calcite`: [CAL-1566](https://acta.aaenz.no/aaen-studios/calcite#CAL-1566) (Tier 1 events)
+  - `calcite`: [CAL-1567](https://acta.aaenz.no/aaen-studios/calcite#CAL-1567) (Worldgen + Dynamic Worlds providers)
+  - `calcite`: [CAL-1568](https://acta.aaenz.no/aaen-studios/calcite#CAL-1568) (Mob AI, Pathfinding, Combat, Physics, Mechanics providers)
+  - `calcite`: [CAL-1569](https://acta.aaenz.no/aaen-studios/calcite#CAL-1569) (Network/Virtual/Auth providers, custom archetypes/GUIs/dialogs, inter-plugin services/events)
+  - `calcite`: [CAL-1570](https://acta.aaenz.no/aaen-studios/calcite#CAL-1570) (Hot reload, hot restarts, `/update` & `/upgrade`, profiler/viewer, RPC/Query/dashboard/i18n)
+  - `calcite`: [CAL-1571](https://acta.aaenz.no/aaen-studios/calcite#CAL-1571) (Wasmtime sidecar runtime + worker `Store` pools + Native-WASM interop)
+  - `infra`: [CAL-1574](https://acta.aaenz.no/aaen-studios/calcite#CAL-1574) (Free official Calcite plugin directory, content-addressed blob storage/CDN, signing, and BYO-CI OIDC publishing)
+- **Wave 5 (Acceptance & Gate [CAL-30](https://acta.aaenz.no/aaen-studios/calcite#CAL-30)):**
+  - `calcite`: [CAL-1572](https://acta.aaenz.no/aaen-studios/calcite#CAL-1572) (5 sample plugins + Worldgen [native + WASM], Mob AI/Combat, and Modded-client showcase plugins + acceptance tests)
+  - `calcite`: [CAL-1573](https://acta.aaenz.no/aaen-studios/calcite#CAL-1573) (Plugin developer guide, generated API docs, `HOST_API.md` + 5-language updates)

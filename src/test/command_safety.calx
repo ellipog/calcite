@@ -1,0 +1,1083 @@
+/// Checks `server.command_safety` and `Owners` geometry helpers (D51, CAL-1583):
+/// single-region fast path, always-escalated commands, positions and chunk boxes, every selector
+/// form (`@s`, `@p`, `@n`, `@a`, `@e`, `@r`, named player, UUID, bounded vs unbounded, near vs
+/// well inside boundary), `execute` chains (`in`, `positioned`, `as`/`at`, `store`, `if`, `on`),
+/// storage and score holders, data-pack function and macro function precomputation on reload, and
+/// deterministic multi-region escalation ordering through `server.regions`.
+module test.command_safety
+
+import chat.language.{Language}
+import command.dispatcher.{BlockNames, ResourceNames, Tree, entity_type_names, entity_types}
+import command.selector.{Selector, Test}
+import java.uuid.{Uuid}
+import registry.components.{ItemCodecs}
+import registry.loot_tables.{LootCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import resources.identifier.{Identifier}
+import server.command_safety.{EscalatedCommand, FunctionSafety, LocalQuery, Origin, Reason, RegionScope, Route, Verdict, analyze_command, analyze_functions, is_region_safe, packet_seq, route_command, route_function, world_seq}
+import server.commands.{OWNERS, Parsed, full_tree, parse_in}
+import server.functions.{Function, read_function}
+import server.layout.{Layout, Placed, TicketAnchor}
+import server.lent.{Common}
+import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, Work}
+import std.pool.{set_workers, workers}
+import world.states.{StateCodec}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn id_of(ns: str, path: str) -> Identifier {
+    return Identifier { namespace: String(ns), path: String(path) }
+}
+
+fn placed_at(player: i32, dim: usize, x: i32, z: i32, simulation: i32) -> Placed {
+    return Placed { player: player, dim: dim, x: x, z: z, simulation: simulation, slot: usize.wrap(player) }
+}
+
+// Command tree equipped with registries, blocks, items and loot codecs so every vanilla command
+// parses through `server.commands.parse_in`.
+fn test_tree() -> (Tree, Registry) {
+    var t = full_tree()
+    var clocks = List<Identifier>()
+    for name in ["overworld", "the_end"] {
+        clocks.push(id_of("minecraft", name))
+    }
+    var timelines = List<Identifier>()
+    for name in ["day", "moon"] {
+        timelines.push(id_of("minecraft", name))
+    }
+    t.resources = [
+        ResourceNames { registry: String("minecraft:world_clock"), names: clocks },
+        ResourceNames { registry: String("minecraft:timeline"), names: timelines },
+        entity_type_names(),
+        ResourceNames { registry: String("minecraft:worldgen/structure"), names: [id_of("minecraft", "village_plains")], tags: [id_of("minecraft", "village")] },
+        ResourceNames { registry: String("minecraft:worldgen/biome"), names: [id_of("minecraft", "plains")], tags: [id_of("minecraft", "is_forest")] },
+        ResourceNames { registry: String("minecraft:point_of_interest_type"), names: [id_of("minecraft", "lodestone")], tags: [id_of("minecraft", "village")] },
+        ResourceNames { registry: String("minecraft:mob_effect"), names: [id_of("minecraft", "speed"), id_of("minecraft", "resistance")] },
+        ResourceNames { registry: String("minecraft:attribute"), names: [id_of("minecraft", "max_health")] },
+        ResourceNames { registry: String("minecraft:enchantment"), names: [id_of("minecraft", "sharpness")] },
+        ResourceNames { registry: String("minecraft:advancement"), names: [id_of("minecraft", "story/root")] },
+        ResourceNames { registry: String("minecraft:recipe"), names: [id_of("minecraft", "stick")] },
+        ResourceNames { registry: String("minecraft:damage_type"), names: [id_of("minecraft", "generic")] },
+        ResourceNames { registry: String("minecraft:loot_table"), names: [id_of("minecraft", "chests/simple_dungeon")] },
+        ResourceNames { registry: String("minecraft:predicate"), names: [id_of("test", "p"), id_of("pack", "p")] },
+        ResourceNames { registry: String("minecraft:item_modifier"), names: [id_of("test", "mod"), id_of("pack", "mod")] },
+        ResourceNames { registry: String("minecraft:context_int_provider"), names: List<Identifier>() },
+        ResourceNames { registry: String("minecraft:context_float_provider"), names: List<Identifier>() },
+    ]
+    var predicates = Registry.new(id_of("minecraft", "predicate"), false)
+    predicates.add(id_of("test", "p"), none)
+    predicates.contents.push(List<u8>())
+    predicates.add(id_of("pack", "p"), none)
+    predicates.contents.push(List<u8>())
+    var modifiers = Registry.new(id_of("minecraft", "item_modifier"), false)
+    modifiers.add(id_of("test", "mod"), none)
+    modifiers.contents.push(List<u8>())
+    modifiers.add(id_of("pack", "mod"), none)
+    modifiers.contents.push(List<u8>())
+    var tables = Registry.new(id_of("minecraft", "loot_table"), false)
+    tables.add(id_of("minecraft", "chests/simple_dungeon"), none)
+    tables.contents.push(List<u8>())
+    let r = Registries { synced: [], builtin: builtin_registries(), reloadable: [predicates, modifiers, tables] }
+    let b = r.find_builtin(String("block")) ?? 0
+    let states = StateCodec.new(r.builtin[b])
+    let regs = Shared(r)
+    t.items = some(Shared(ItemCodecs.new(regs.copy())))
+    t.loot = some(Shared(LootCodecs.new(regs)))
+    t.blocks = some(Shared(BlockNames { states: states, entities: [] }))
+    return (t, entity_types())
+}
+
+fn parse_cmd(t: Tree, types: Registry, text: String) -> Parsed {
+    return match parse_in(t, text.copy(), OWNERS, types) {
+        ok(p) => p,
+        err(f) => panic("failed to parse '{text}': {f.message.get_string(Language.empty())}"),
+    }
+}
+
+struct MockEntity {
+    name: String
+    kind: String
+    is_player: bool
+    uuid: Uuid
+    x: f64
+    y: f64
+    z: f64
+    creative: bool = false
+}
+
+struct MockLocal {
+    entities: List<MockEntity> = List<MockEntity>()
+}
+
+impl LocalQuery for MockLocal {
+    fn has_player_named(self, name: String) -> bool {
+        for e in self.entities {
+            if e.is_player and e.name == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn has_uuid(self, id: Uuid) -> bool {
+        for e in self.entities {
+            if e.uuid.most == id.most and e.uuid.least == id.least {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn kth_nearest_sqr(self, s: Selector, x: f64, y: f64, z: f64, k: i32) -> f64? {
+        if k <= 0 {
+            return none
+        }
+        var dists = List<f64>()
+        for e in self.entities {
+            if not s.entities and not e.is_player {
+                continue
+            }
+            if let only = s.only {
+                if only.to_string() != e.kind {
+                    continue
+                }
+            }
+            var passes = true
+            for test in s.tests {
+                match test {
+                    Test.Name(n, inv) => {
+                        let matched = e.name == n
+                        if matched == inv {
+                            passes = false
+                        }
+                    },
+                    Test.GameMode(m, inv) => {
+                        let matched = (e.creative and m.id() == 1) or (not e.creative and m.id() == 0)
+                        if not e.is_player or matched == inv {
+                            passes = false
+                        }
+                    },
+                    Test.Type(id, inv) => {
+                        let matched = e.kind == id.to_string()
+                        if matched == inv {
+                            passes = false
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if not passes {
+                continue
+            }
+            let dx = e.x - x
+            let dy = e.y - y
+            let dz = e.z - z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if let d = s.distance {
+                if not d.matches_sqr(d2) {
+                    continue
+                }
+            }
+            dists.push(d2)
+        }
+        if dists.len() < usize.wrap(k) {
+            return none
+        }
+        // Insertion sort ascending by squared distance.
+        for i in 1..dists.len() {
+            var j = i
+            while j > 0 and dists[j] < dists[j - 1] {
+                dists.swap(j, j - 1)
+                j -= 1
+            }
+        }
+        return some(dists[usize.wrap(k - 1)])
+    }
+
+    fn dim_index(self, id: Identifier) -> usize? {
+        let s = id.to_string()
+        if s == "minecraft:overworld" {
+            return some(0usize)
+        }
+        if s == "minecraft:the_nether" {
+            return some(1usize)
+        }
+        if s == "minecraft:the_end" {
+            return some(2usize)
+        }
+        return none
+    }
+}
+
+fn check_safe(v: Verdict, what: String) {
+    match v {
+        Verdict.Safe => {},
+        Verdict.Escalate(r) => panic("{what}: expected Safe, got Escalate({r})"),
+    }
+}
+
+fn check_escalates(v: Verdict, want: Reason, what: String) {
+    match v {
+        Verdict.Safe => panic("{what}: expected Escalate({want}), got Safe"),
+        Verdict.Escalate(r) => check(r == want, "{what}: expected Escalate({want}), got Escalate({r})"),
+    }
+}
+
+// Builds a two-region Overworld layout:
+// - Region 1: player 1 at chunk (0, 0), sim=4 -> owns chunks [-4, 4] x [-4, 4], blocks [-64, 80)
+// - Region 2: player 2 at chunk (30, 0), sim=4 -> owns chunks [26, 34] x [-4, 4], blocks [416, 560)
+fn two_region_owners() -> Owners {
+    var l = Layout.new()
+    let placed: List<Placed> = [placed_at(1, 0, 0, 0, 4), placed_at(2, 0, 30, 0, 4)]
+    _ = l.update(placed)
+    return Owners.of_layout(l, placed)
+}
+
+fn owners_geometry() {
+    var l = Layout.new()
+    // Players 1 and 2 merge into an L-shaped Region 1:
+    //   player 1 at (0, 0) sim=3 -> [-3, 3] x [-3, 3]
+    //   player 2 at (4, 0) sim=1 -> [3, 5] x [-1, 1]
+    // Player 3 is far away in Region 2: (30, 0) sim=4 -> [26, 34] x [-4, 4]
+    // Player 4 is alone in Nether (dim 1) as Region 3.
+    let placed: List<Placed> = [
+        placed_at(1, 0, 0, 0, 3),
+        placed_at(2, 0, 4, 0, 1),
+        placed_at(3, 0, 30, 0, 4),
+        placed_at(4, 1, 0, 0, 4),
+    ]
+    _ = l.update(placed)
+    let o = Owners.of_layout(l, placed)
+    check(o.total_regions() == 3, "expected 3 total regions, got {o.total_regions()}")
+    check(o.sole_region() == none, "expected sole_region none")
+    check(o.has_other_dim_regions(0), "dim 0 has other dim regions (dim 1)")
+    check(o.has_other_dim_regions(1), "dim 1 has other dim regions (dim 0)")
+    check(o.sole(1) == some(3u32), "dim 1 sole region should be 3")
+
+    // Merged L-shape coverage checks on Region 1.
+    check(o.owns_chunk_box(0, 1, -3, -3, 3, 3), "player 1 square should be owned")
+    check(o.owns_chunk_box(0, 1, 0, -1, 5, 1), "horizontal strip across merged claims should be owned")
+    check(not o.owns_chunk_box(0, 1, 0, -2, 5, 2), "box entering concave cutout (4..5, 2) must not be owned")
+    check(not o.owns_chunk_box(0, 1, -4, 0, 0, 0), "chunk -4 is outside Region 1")
+    check(o.owns_chunk_box(1, 3, -500, -500, 500, 500), "sole region in dim 1 owns any chunk box")
+    check(o.owns_chunk_box(2, GLOBAL, -10, -10, 10, 10), "empty dim 2 owned by GLOBAL")
+    check(not o.owns_chunk_box(2, 1, 0, 0, 0, 0), "Region 1 does not own empty dim 2")
+
+    // Distance to other region from (0, 0) in dim 0: Region 2 starts at chunk 26 => x = 416.
+    let d_other = o.distance_to_other_region_sqr(0, 1, 0.0, 0.0) ?? panic("missing other region dist")
+    check(d_other == 416.0 * 416.0, "expected 416^2, got {d_other}")
+    check(o.distance_to_other_region_sqr(1, 3, 0.0, 0.0) == none, "sole dim 1 has no other region")
+
+    // Distance to outside of L-shape from (56.0, 24.0):
+    // Player 1 ends at x = 64 (chunk 3 -> [48, 64)), Player 2 covers x in [48, 96) for z in [-16, 32).
+    // The concave cutout starts at x = 64, z = 32 -> corner is at (64, 32).
+    // From (56, 24) to corner (64, 32): dx = 8, dz = 8 => dist^2 = 128.
+    let d_out = o.distance_to_outside_sqr(0, 1, 56.0, 24.0) ?? panic("missing outside dist")
+    check(d_out == 128.0, "concave corner distance^2 should be 128, got {d_out}")
+    check(o.distance_to_outside_sqr(0, 1, 64.0, 40.0) == some(0.0), "boundary point should have distance 0")
+    check(o.distance_to_outside_sqr(0, 1, 200.0, 0.0) == some(0.0), "unclaimed gap point should have distance 0")
+    check(o.distance_to_outside_sqr(1, 3, 999.0, -999.0) == none, "sole region in dim 1 has no outside")
+
+    // Ticket-only region (forceloaded chunk at x=25, radius=1 -> chunks [24, 26], blocks [384, 432))
+    // is included in `Owners` claims for `owns_chunk_box` and `distance_to_other_region_sqr`.
+    var lt = Layout.new()
+    let pt: List<Placed> = [placed_at(1, 0, 0, 0, 4)]
+    let tt: List<TicketAnchor> = [TicketAnchor { dim: 0, x: 25, z: 0, radius: 1 }]
+    _ = lt.update_with_tickets(pt.copy(), tt)
+    let ot = Owners.of_layout(lt, pt)
+    check(ot.total_regions() == 2, "player + distant ticket anchor should make 2 regions")
+    check(ot.owns_chunk_box(0, 2, 24, -1, 26, 1), "ticket-only region owns its claimed chunk box")
+    let d_ticket = ot.distance_to_other_region_sqr(0, 1, 0.0, 0.0) ?? panic("missing ticket region dist")
+    check(d_ticket == 384.0 * 384.0, "expected distance^2 384^2 to ticket region, got {d_ticket}")
+}
+
+fn single_region_fast_path(t: Tree, types: Registry) {
+    var l = Layout.new()
+    let placed: List<Placed> = [placed_at(1, 0, 0, 0, 4)]
+    _ = l.update(placed)
+    let owners = Owners.of_layout(l, placed)
+    check(owners.sole_region() == some(1u32), "single player should produce sole_region 1")
+
+    let fns = FunctionSafety.empty()
+    let origin = Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }
+    let local = MockLocal()
+
+    // Single region and empty global: every command takes the fast path and is region-safe.
+    let solo = RegionScope { region: 1, single_region: false, global_has_contents: false }
+    for text in [
+        "gamerule keep_inventory true",
+        "difficulty hard",
+        "time set day",
+        "weather rain",
+        "worldborder set 500",
+        "forceload add 0 0",
+        "setworldspawn 0 64 0",
+        "bossbar list",
+        "reload",
+        "data get storage test:ns key",
+        "execute in minecraft:the_nether run setblock 0 64 0 minecraft:stone",
+        "kill @e",
+        "give @a minecraft:diamond",
+        "effect give @r minecraft:speed",
+        "effect give @p minecraft:speed",
+        "setblock 50000 64 50000 minecraft:stone",
+        "tp @s 0 64 0",
+    ] {
+        let cmd = parse_cmd(t, types, String(text))
+        check_safe(analyze_command(cmd, origin, solo, owners, fns, local), "single-region '{text}'")
+    }
+
+    // If GLOBAL still has contents outside the 1 region, single-region fast path must NOT fire.
+    let with_global = RegionScope { region: 1, single_region: false, global_has_contents: true }
+    check_escalates(analyze_command(parse_cmd(t, types, String("gamerule keep_inventory true")), origin, with_global, owners, fns, local), Reason.AlwaysGlobal, String("global contents disables single-region fast path"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("data get storage test:ns key")), origin, with_global, owners, fns, local), Reason.Storage, String("storage escalates when global has contents"))
+
+    // Two regions in different dimensions (1 in Overworld, 1 in Nether): NOT single-region.
+    var l2 = Layout.new()
+    let placed2: List<Placed> = [placed_at(1, 0, 0, 0, 4), placed_at(2, 1, 0, 0, 4)]
+    _ = l2.update(placed2)
+    let owners2 = Owners.of_layout(l2, placed2)
+    let scope1 = RegionScope { region: 1 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("time set day")), origin, scope1, owners2, fns, local), Reason.AlwaysGlobal, String("two dims disables fast path"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute in minecraft:the_nether run seed")), origin, scope1, owners2, fns, local), Reason.OtherDimension, String("execute in nether escalates"))
+    // Unbounded `@a` searches all dimensions -> must escalate when Nether has a region.
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @a minecraft:diamond")), origin, scope1, owners2, fns, local), Reason.UnboundedSelector, String("unbounded @a across dims escalates"))
+    // World-limited `@a[x=0,y=64,z=0]` searches only Overworld, where Region 1 is sole -> safe!
+    check_safe(analyze_command(parse_cmd(t, types, String("give @a[x=0,y=64,z=0] minecraft:diamond")), origin, scope1, owners2, fns, local), String("world-limited @a in sole dim"))
+}
+
+fn always_escalated_commands(t: Tree, types: Registry) {
+    let owners = two_region_owners()
+    let scope = RegionScope { region: 1 }
+    let fns = FunctionSafety.empty()
+    let origin = Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }
+    let local = MockLocal {
+        entities: [MockEntity { name: String("Alice"), kind: String("minecraft:player"), is_player: true, uuid: Uuid.new(0, 1), x: 0.0, y: 64.0, z: 0.0 }],
+    }
+
+    let always_global: List<str> = [
+        "gamerule keep_inventory true",
+        "difficulty peaceful",
+        "time set day",
+        "time query gametime",
+        "weather clear",
+        "worldborder set 1000",
+        "forceload add 0 0",
+        "setworldspawn 0 64 0",
+        "bossbar add test:b \"B\"",
+        "bossbar list",
+        "scoreboard objectives add pts dummy",
+        "scoreboard objectives remove pts",
+        "scoreboard objectives setdisplay sidebar pts",
+        "scoreboard objectives list",
+        "team add red",
+        "team join red @s",
+        "team list",
+        "reload",
+        "datapack list",
+        "schedule function test:tick 5t",
+        "tick freeze",
+        "stopwatch create test:sw",
+        "random value 1..6",
+        "random reset *",
+        "tp @s 1 64 1",
+        "teleport @s ~ ~1 ~",
+        "spreadplayers 0 0 1 5 false @s",
+        "calcite dimension minecraft:the_nether",
+        "say hello",
+        "me waves",
+        "msg @s hello",
+        "tellraw @s \"hi\"",
+        "teammsg hello",
+        "list",
+        "kick @s",
+        "op Alice",
+        "deop Alice",
+        "ban Alice",
+        "banlist",
+        "whitelist list",
+        "defaultgamemode survival",
+        "setidletimeout 10",
+        "save-all",
+        "stop",
+        "locate structure minecraft:village_plains",
+        "locate biome minecraft:plains",
+        "locate poi minecraft:lodestone",
+        "place structure minecraft:village_plains ~ ~ ~",
+        "execute store result bossbar test:b value run seed",
+        "execute if stopwatch test:sw 1.. run seed",
+        "execute if predicate test:p run seed",
+        "loot spawn ~ ~ ~ loot minecraft:chests/simple_dungeon",
+        "loot give @s kill @s",
+        "item modify entity @s weapon.mainhand test:mod",
+        "item replace entity @s weapon.mainhand from entity @s weapon.offhand test:mod",
+        "compute default integer \{type:\"minecraft:constant\",value:1\}",
+        "data modify entity @s Foo set compute default integer \{type:\"minecraft:constant\",value:1\}",
+        "give @s[predicate=test:p] minecraft:apple",
+        "title @s title \{nbt:\"k\",storage:\"test:s\"\}",
+        "title @s title \{selector:\"@a\"\}",
+        "title @s title \{score:\{name:\"#g\",objective:\"pts\"\}\}",
+        "title @s subtitle \{translate:\"%s\",with:[\{selector:\"@a\"\}]\}",
+        "title @s actionbar \{text:\"hi\",extra:[\{nbt:\"k\",storage:\"test:s\"\}]\}",
+        "scoreboard players display name @s pts \{selector:\"@a\"\}",
+        "scoreboard players display numberformat @s pts fixed \{score:\{name:\"#g\",objective:\"pts\"\}\}",
+        "advancement grant @s only minecraft:story/root",
+    ]
+    for text in always_global {
+        let cmd = parse_cmd(t, types, String(text))
+        check_escalates(analyze_command(cmd, origin, scope, owners, fns, local), Reason.AlwaysGlobal, "always-global '{text}'")
+    }
+
+    // Storage always escalates with Reason.Storage.
+    for text in [
+        "data get storage test:s k",
+        "data merge storage test:s \{a:1\}",
+        "data remove storage test:s k",
+        "data modify entity @s Foo set from storage test:s k",
+        "data modify storage test:s k set value 1",
+        "execute if data storage test:s k run seed",
+        "execute store result storage test:s k int 1 run seed",
+        "function test:local with storage test:s",
+    ] {
+        let cmd = parse_cmd(t, types, String(text))
+        check_escalates(analyze_command(cmd, origin, scope, owners, fns, local), Reason.Storage, "storage '{text}'")
+    }
+
+    // Always-local read-only / self commands remain safe even in multi-region mode.
+    for text in [
+        "seed",
+        "version",
+        "help",
+        "calcite flyspeed 2",
+        "trigger pts add 1",
+        "return 1",
+        "gamemode creative",
+        "kill",
+        "clear",
+        "effect clear",
+        "effect give @s minecraft:speed",
+        "spawnpoint @s 1000 64 1000",
+        "item replace entity @s weapon.mainhand from entity @s weapon.offhand",
+        "title @s title \"plain\"",
+        "scoreboard players display name @s pts \"plain\"",
+        "scoreboard players display numberformat @s pts fixed \"plain\"",
+        "advancement revoke @s only minecraft:story/root",
+    ] {
+        let cmd = parse_cmd(t, types, String(text))
+        check_safe(analyze_command(cmd, origin, scope, owners, fns, local), "always-local '{text}'")
+    }
+}
+
+fn positions_and_chunks(t: Tree, types: Registry) {
+    // Region 1 owns blocks [-64, 80) x [-64, 80); Region 2 owns [416, 560) x [-64, 80).
+    let owners = two_region_owners()
+    let scope = RegionScope { region: 1 }
+    let fns = FunctionSafety.empty()
+    let origin = Origin { dim: 0, x: 8.0, y: 64.0, z: 8.0, x_rot: 0.0f32, y_rot: 0.0f32 }
+    let local = MockLocal()
+
+    // Owned chunks: safe.
+    for text in [
+        "setblock ~ ~ ~ minecraft:stone",
+        "setblock 79 64 79 minecraft:stone",
+        "setblock -64 64 -64 minecraft:stone",
+        "fill -16 64 -16 32 64 32 minecraft:stone",
+        "fillbiome 0 64 0 32 64 32 minecraft:plains",
+        "clone 0 64 0 10 64 10 20 64 20",
+        "summon minecraft:pig ~ ~ ~",
+        "summon minecraft:pig 50 64 50",
+        "data get block ~ ~ ~",
+        "item replace block ~ ~ ~ container.0 with minecraft:stone",
+        "execute if block 10 64 10 minecraft:stone run seed",
+        "execute if loaded 10 64 10 run seed",
+        "execute if biome 10 64 10 minecraft:plains run seed",
+        "execute positioned 40 64 40 run setblock ~10 ~ ~ minecraft:stone",
+        "execute in minecraft:overworld run setblock ~ ~ ~ minecraft:stone",
+        "setblock ^ ^ ^5 minecraft:stone",
+        "execute facing 0 64 0 run setblock ^ ^ ^5 minecraft:stone",
+    ] {
+        check_safe(analyze_command(parse_cmd(t, types, String(text)), origin, scope, owners, fns, local), "in-region pos '{text}'")
+    }
+
+    // Outside owned chunks: escalate.
+    for text in [
+        "setblock 80 64 0 minecraft:stone",
+        "setblock -65 64 0 minecraft:stone",
+        "setblock 450 64 0 minecraft:stone",
+        "fill 0 64 0 85 64 10 minecraft:stone",
+        "fillbiome -70 64 0 0 64 0 minecraft:plains",
+        // Clone destination corner is inside (65), but dest spans 65..85 which crosses 80!
+        "clone 0 64 0 20 64 10 65 64 0",
+        "summon minecraft:pig 200 64 0",
+        "data get block 200 64 0",
+        "item replace block 200 64 0 container.0 with minecraft:stone",
+        "execute if block 200 64 0 minecraft:stone run seed",
+        "execute if loaded 200 64 0 run seed",
+        "execute positioned 200 64 0 run setblock ~ ~ ~ minecraft:stone",
+        "execute positioned 70 64 0 run setblock ~15 ~ ~ minecraft:stone",
+        "setblock ^ ^ ^100 minecraft:stone",
+        "execute facing 0 64 0 run setblock ^ ^ ^90 minecraft:stone",
+    ] {
+        check_escalates(analyze_command(parse_cmd(t, types, String(text)), origin, scope, owners, fns, local), Reason.OutsideRegion, "out-of-region pos '{text}'")
+    }
+
+    // Cross-dimension execute / clone.
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute in minecraft:the_nether run setblock 0 64 0 minecraft:stone")), origin, scope, owners, fns, local), Reason.OtherDimension, String("execute in nether"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("clone from minecraft:the_nether 0 64 0 1 64 1 to minecraft:overworld 0 64 0")), origin, scope, owners, fns, local), Reason.OtherDimension, String("clone from nether"))
+
+    // Fractional coordinates in clone / if blocks floor before computing destination span (B3).
+    let frac = Origin { dim: 0, x: 0.9, y: 64.0, z: 0.0 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("clone ~ ~ ~ 10 64 0 70 64 0")), frac, scope, owners, fns, local), Reason.OutsideRegion, String("clone fractional span crosses 80"))
+    check_safe(analyze_command(parse_cmd(t, types, String("clone ~ ~ ~ 9 64 0 70 64 0")), frac, scope, owners, fns, local), String("clone fractional span ends at 79"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute if blocks ~ ~ ~ 10 64 0 70 64 0 all run seed")), frac, scope, owners, fns, local), Reason.OutsideRegion, String("if blocks fractional span crosses 80"))
+}
+
+fn selectors_all_cases(t: Tree, types: Registry) {
+    // Region 1: blocks [-64, 80) x [-64, 80). Region 2: blocks [416, 560) x [-64, 80).
+    let owners = two_region_owners()
+    let scope = RegionScope { region: 1, global_has_contents: false }
+    let scope_with_global = RegionScope { region: 1, global_has_contents: true }
+    let fns = FunctionSafety.empty()
+    let alice_uuid = Uuid.new(0, 101)
+    let cow1_uuid = Uuid.new(0, 201)
+    let bob_uuid = Uuid.new(0, 999)
+    let local = MockLocal {
+        entities: [
+            MockEntity { name: String("Alice"), kind: String("minecraft:player"), is_player: true, uuid: alice_uuid, x: 10.0, y: 64.0, z: 0.0, creative: false },
+            MockEntity { name: String("Carl"), kind: String("minecraft:player"), is_player: true, uuid: Uuid.new(0, 102), x: 30.0, y: 64.0, z: 0.0, creative: false },
+            MockEntity { name: String("Cow1"), kind: String("minecraft:cow"), is_player: false, uuid: cow1_uuid, x: 20.0, y: 64.0, z: 0.0 },
+            MockEntity { name: String("Cow2"), kind: String("minecraft:cow"), is_player: false, uuid: Uuid.new(0, 202), x: 50.0, y: 64.0, z: 0.0 },
+        ],
+    }
+    let center = Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }
+
+    // 1. `@s` is always safe.
+    check_safe(analyze_command(parse_cmd(t, types, String("give @s minecraft:apple")), center, scope, owners, fns, local), String("@s give"))
+    check_safe(analyze_command(parse_cmd(t, types, String("effect give @s[gamemode=survival] minecraft:speed")), center, scope, owners, fns, local), String("@s with options"))
+
+    // 2. Named player and UUID.
+    check_safe(analyze_command(parse_cmd(t, types, String("give Alice minecraft:apple")), center, scope, owners, fns, local), String("local player Alice"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("give Bob minecraft:apple")), center, scope, owners, fns, local), Reason.OutsideRegion, String("remote/offline player Bob"))
+    check_safe(analyze_command(parse_cmd(t, types, "kill {cow1_uuid.to_string()}"), center, scope, owners, fns, local), String("local UUID"))
+    check_escalates(analyze_command(parse_cmd(t, types, "kill {bob_uuid.to_string()}"), center, scope, owners, fns, local), Reason.OutsideRegion, String("remote UUID"))
+
+    // 3. `@p` and `@n`:
+    // From (0, 64, 0): Alice is 10 blocks away, Region 2 is 416 blocks away => 10 < 416 => Safe.
+    check_safe(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), center, scope, owners, fns, local), String("@p well inside"))
+    // From (0, 64, 0): Cow1 is 20 blocks away, Region 2 is 416 blocks away => Safe.
+    check_safe(analyze_command(parse_cmd(t, types, String("kill @n[type=minecraft:cow]")), center, scope, owners, fns, local), String("@n well inside"))
+    // `@p[gamemode=creative]`: 0 matching players in Region 1 => could be one in Region 2 => Escalate.
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @p[gamemode=creative] minecraft:apple")), center, scope, owners, fns, local), Reason.NearestNotProven, String("@p no local match"))
+    // `@n[type=minecraft:zombie]`: 0 matching zombies in Region 1 => Escalate.
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @n[type=minecraft:zombie]")), center, scope, owners, fns, local), Reason.NearestNotProven, String("@n no local match"))
+    // `@p` from (220, 64, 0): Carl is 190 blocks away, Region 2 starts at 416 (196 blocks away) -> check x=226: Carl is 196, Region 2 is 190 -> Escalate!
+    let near_r2 = Origin { dim: 0, x: 226.0, y: 64.0, z: 0.0 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), near_r2, scope, owners, fns, local), Reason.NearestNotProven, String("@p closer to other region"))
+    // Exact tie: Carl is at x=30, Region 2 starts at x=416; midpoint is x=223 (dist 193 to both) => NOT strictly closer => Escalate!
+    let tie_origin = Origin { dim: 0, x: 223.0, y: 64.0, z: 0.0 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), tie_origin, scope, owners, fns, local), Reason.NearestNotProven, String("@p exact tie escalates"))
+    // One block closer to Carl (x=222): dist to Carl is 192 < 194 to Region 2 => Safe!
+    let closer_origin = Origin { dim: 0, x: 222.0, y: 64.0, z: 0.0 }
+    check_safe(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), closer_origin, scope, owners, fns, local), String("@p strictly closer than other region"))
+
+    // `@n` near boundary of Region 1 (x=75, 5 blocks from unclaimed gap at x=80):
+    // Cow2 is at x=50 (25 blocks away).
+    // - Without global entities: distance to Region 2 is 341 => 25 < 341 => Safe.
+    // - With global entities (`global_has_contents: true`): distance to unclaimed chunk is 5 => 25 >= 5 => Escalate!
+    let near_edge = Origin { dim: 0, x: 75.0, y: 64.0, z: 0.0 }
+    check_safe(analyze_command(parse_cmd(t, types, String("kill @n[type=minecraft:cow]")), near_edge, scope, owners, fns, local), String("@n near edge with empty global"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @n[type=minecraft:cow]")), near_edge, scope_with_global, owners, fns, local), Reason.NearestNotProven, String("@n near edge with global entities"))
+    // `@p` near edge STILL only compares against other regions (players never live in unclaimed GLOBAL chunks): 45 < 341 => Safe!
+    check_safe(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), near_edge, scope_with_global, owners, fns, local), String("@p near edge ignores unclaimed global"))
+
+    // `@p[sort=furthest]` overrides Nearest => must escalate!
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @p[sort=furthest] minecraft:apple")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("@p[sort=furthest] escalates"))
+
+    // Bare `@p`/`@n` when another dimension has a region: not world_limited => must escalate!
+    var l_dims = Layout.new()
+    let p_dims: List<Placed> = [placed_at(1, 0, 0, 0, 4), placed_at(2, 0, 30, 0, 4), placed_at(3, 1, 0, 0, 4)]
+    _ = l_dims.update(p_dims)
+    let multi_dim_owners = Owners.of_layout(l_dims, p_dims)
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @p minecraft:apple")), center, scope, multi_dim_owners, fns, local), Reason.NearestNotProven, String("bare @p with other dim region"))
+    check_safe(analyze_command(parse_cmd(t, types, String("give @p[x=0,y=64,z=0] minecraft:apple")), center, scope, multi_dim_owners, fns, local), String("world-limited @p with other dim region"))
+
+    // 4. `@a`, `@e`, `@r`:
+    // Unbounded -> escalate.
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @a minecraft:apple")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("unbounded @a"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("unbounded @e"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @r minecraft:apple")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("unbounded @r"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @a[distance=5..] minecraft:apple")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("lower-only distance @a"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[limit=2,sort=random]")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("@e limit+random"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[limit=2,sort=arbitrary]")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("@e limit+arbitrary"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[limit=2,sort=furthest]")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("@e limit+furthest"))
+
+    // `distance=..R` well inside owned chunks ([-64, 80)): from 0, R=50 => [-52, 53] inside [-64, 80) -> Safe!
+    check_safe(analyze_command(parse_cmd(t, types, String("give @a[distance=..50] minecraft:apple")), center, scope, owners, fns, local), String("@a distance well inside"))
+    check_safe(analyze_command(parse_cmd(t, types, String("kill @e[distance=..50]")), center, scope, owners, fns, local), String("@e distance well inside"))
+    check_safe(analyze_command(parse_cmd(t, types, String("give @r[distance=..50] minecraft:apple")), center, scope, owners, fns, local), String("@r distance well inside"))
+    // `distance=..70` from 0 crosses -64 ([-72, 73]) -> Escalate!
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @a[distance=..70] minecraft:apple")), center, scope, owners, fns, local), Reason.OutsideRegion, String("@a distance crosses boundary"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[distance=..70]")), center, scope, owners, fns, local), Reason.OutsideRegion, String("@e distance crosses boundary"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @r[distance=..70] minecraft:apple")), center, scope, owners, fns, local), Reason.OutsideRegion, String("@r distance crosses boundary"))
+    // Near boundary (x=75): `distance=..10` reaches x=88 > 80 -> Escalate!
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[distance=..10]")), near_edge, scope, owners, fns, local), Reason.OutsideRegion, String("@e distance near boundary"))
+
+    // `dx`/`dy`/`dz` well inside vs crossing boundary.
+    check_safe(analyze_command(parse_cmd(t, types, String("give @a[dx=20,dy=10,dz=20] minecraft:apple")), center, scope, owners, fns, local), String("@a dx/dy/dz well inside"))
+    check_safe(analyze_command(parse_cmd(t, types, String("kill @e[dx=20,dy=10,dz=20]")), center, scope, owners, fns, local), String("@e dx/dy/dz well inside"))
+    check_safe(analyze_command(parse_cmd(t, types, String("give @r[dx=20,dy=10,dz=20] minecraft:apple")), center, scope, owners, fns, local), String("@r dx/dy/dz well inside"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[dx=80,dy=10,dz=10]")), center, scope, owners, fns, local), Reason.OutsideRegion, String("@e dx crosses boundary"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[dx=5,dy=5,dz=5]")), near_edge, scope, owners, fns, local), Reason.OutsideRegion, String("@e dx near boundary"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[dx=-65,dy=5,dz=5]")), center, scope, owners, fns, local), Reason.OutsideRegion, String("@e negative dx crosses boundary"))
+
+    // `limit=k,sort=nearest` on `@a`, `@e`, `@r`:
+    // Region 1 has 2 players (Alice at 10, Carl at 30) and 2 cows (Cow1 at 20, Cow2 at 50).
+    check_safe(analyze_command(parse_cmd(t, types, String("give @a[limit=2,sort=nearest] minecraft:apple")), center, scope, owners, fns, local), String("@a limit=2 sort=nearest proven"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("give @a[limit=3,sort=nearest] minecraft:apple")), center, scope, owners, fns, local), Reason.NearestNotProven, String("@a limit=3 only 2 local matches"))
+    check_safe(analyze_command(parse_cmd(t, types, String("kill @e[type=minecraft:cow,limit=2,sort=nearest]")), center, scope, owners, fns, local), String("@e limit=2 sort=nearest proven"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("kill @e[type=minecraft:cow,limit=3,sort=nearest]")), center, scope, owners, fns, local), Reason.NearestNotProven, String("@e limit=3 only 2 local cows"))
+    check_safe(analyze_command(parse_cmd(t, types, String("give @r[limit=2,sort=nearest] minecraft:apple")), center, scope, owners, fns, local), String("@r limit=2 sort=nearest proven"))
+
+    // 5. Scoreboard holders.
+    check_safe(analyze_command(parse_cmd(t, types, String("scoreboard players add @s pts 1")), center, scope, owners, fns, local), String("scoreboard @s"))
+    check_safe(analyze_command(parse_cmd(t, types, String("scoreboard players operation @s pts += Alice pts")), center, scope, owners, fns, local), String("scoreboard op local player"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("scoreboard players operation @s pts += Bob pts")), center, scope, owners, fns, local), Reason.NonLocalHolder, String("scoreboard op remote player"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("scoreboard players operation @s pts += #const pts")), center, scope, owners, fns, local), Reason.NonLocalHolder, String("scoreboard op fake player"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("scoreboard players reset *")), center, scope, owners, fns, local), Reason.NonLocalHolder, String("scoreboard wildcard *"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("scoreboard players list")), center, scope, owners, fns, local), Reason.NonLocalHolder, String("scoreboard list all holders"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute if score @s pts matches 1.. run effect give @s minecraft:speed")), center, scope, owners, fns, local), String("execute if score @s"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute if score #flag pts matches 1 run effect give @s minecraft:speed")), center, scope, owners, fns, local), Reason.NonLocalHolder, String("execute if score #flag"))
+
+    // 6. `execute as/at/on/align/over` chains.
+    check_safe(analyze_command(parse_cmd(t, types, String("execute as @e[distance=..5] at @s run setblock ~ ~ ~ minecraft:stone")), center, scope, owners, fns, local), String("execute as bounded at @s local setblock"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @e[distance=..5] at @s run setblock ~90 ~ ~ minecraft:stone")), center, scope, owners, fns, local), Reason.OutsideRegion, String("execute as bounded at @s far setblock"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute as @p run effect give @s minecraft:speed")), center, scope, owners, fns, local), String("execute as @p run @s"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @p at @s run setblock ~ ~ ~ minecraft:stone")), center, scope, owners, fns, local), Reason.UnknownPosition, String("execute as @p at @s setblock unknown pos"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute align xz positioned over motion_blocking run setblock ~ ~ ~ minecraft:stone")), center, scope, owners, fns, local), String("execute align + positioned over in-region"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute on vehicle run effect give @s minecraft:speed")), center, scope, owners, fns, local), String("execute on vehicle"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute on owner run effect give @s minecraft:speed")), center, scope, owners, fns, local), Reason.OutsideRegion, String("execute on owner"))
+
+    // Executor changes clear rotation tracking for `rotated as @s` and `at @s` (B2).
+    // At x=70 facing -X (y_rot=90), ^ ^ ^15 lands at x=55 (inside), but unknown rotation expands to [55, 85] (outside).
+    let facing_in = Origin { dim: 0, x: 70.0, y: 64.0, z: 0.0, x_rot: 0.0f32, y_rot: 90.0f32 }
+    check_safe(analyze_command(parse_cmd(t, types, String("execute rotated as @s positioned ^ ^ ^15 run setblock ~ ~ ~ minecraft:stone")), facing_in, scope, owners, fns, local), String("rotated as original @s keeps inward facing"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @e[distance=..2] rotated as @s positioned ^ ^ ^15 run setblock ~ ~ ~ minecraft:stone")), facing_in, scope, owners, fns, local), Reason.OutsideRegion, String("as other + rotated as @s drops rot_exact"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute summon minecraft:pig at @s positioned ^ ^ ^15 run setblock ~ ~ ~ minecraft:stone")), facing_in, scope, owners, fns, local), Reason.OutsideRegion, String("summon + at @s drops rot_exact"))
+    // Origin facing +X (y_rot=-90): `rotated 0 0` temporarily faces +Z (inward), `rotated as @s` restores origin's +X (outward).
+    let facing_out = Origin { dim: 0, x: 70.0, y: 64.0, z: 0.0, x_rot: 0.0f32, y_rot: -90.0f32 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute rotated 0 0 rotated as @s positioned ^ ^ ^15 run setblock ~ ~ ~ minecraft:stone")), facing_out, scope, owners, fns, local), Reason.OutsideRegion, String("rotated as @s restores origin facing"))
+
+    // `dx`/`dy`/`dz` without a `distance` upper bound matches by AABB across visited chunks, so
+    // `sel_box` is unknown for both players and entities (B4).
+    let edge_dx = Origin { dim: 0, x: 76.8, y: 64.0, z: 0.0 }
+    let chunk4_dx = Origin { dim: 0, x: 64.0, y: 64.0, z: 0.0 }
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @a[dx=0,dy=0,dz=0] at @s run setblock ~2 ~ ~ minecraft:stone")), edge_dx, scope, owners, fns, local), Reason.UnknownPosition, String("player dx selector without distance has unknown pos"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @e[dx=0,dy=0,dz=0] at @s run setblock ~2 ~ ~ minecraft:stone")), edge_dx, scope, owners, fns, local), Reason.UnknownPosition, String("entity dx selector without distance has unknown pos"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @e[dx=0,dy=0,dz=0] at @s run setblock ~0.15 ~ ~ minecraft:stone")), edge_dx, scope, owners, fns, local), Reason.UnknownPosition, String("entity dx near border with small offset escalates"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute as @e[dx=0,dy=0,dz=0] at @s run setblock ~10 ~ ~ minecraft:stone")), chunk4_dx, scope, owners, fns, local), Reason.UnknownPosition, String("entity dx in chunk 4 with large mob hitbox escalates"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute as @e[dx=0,dy=0,dz=0] run effect give @s minecraft:speed")), chunk4_dx, scope, owners, fns, local), String("entity dx without repositioning stays safe"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute as @e[dx=0,dy=0,dz=0,distance=..1] at @s run setblock ~1 ~ ~ minecraft:stone")), chunk4_dx, scope, owners, fns, local), String("entity dx with distance upper bound keeps proven sel_box"))
+
+    // `anchored eyes` before local positioning makes `y` unknown for `@p`/`@n` (B6).
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute anchored eyes positioned ^ ^ ^0 run give @p minecraft:apple")), center, scope, owners, fns, local), Reason.UnknownPosition, String("anchored eyes + local positioned drops pos_exact"))
+    check_safe(analyze_command(parse_cmd(t, types, String("execute anchored eyes anchored feet positioned ^ ^ ^0 run give @p minecraft:apple")), center, scope, owners, fns, local), String("anchored feet restores exact y"))
+
+    // 7. Particles: unforced local vs forced broadcast vs explicit viewer selector.
+    check_safe(analyze_command(parse_cmd(t, types, String("particle minecraft:flame ~ ~ ~ 0 0 0 0 1 normal")), center, scope, owners, fns, local), String("unforced local particle"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("particle minecraft:flame ~ ~ ~ 0 0 0 0 1 force")), center, scope, owners, fns, local), Reason.OutsideRegion, String("forced broadcast particle"))
+    check_safe(analyze_command(parse_cmd(t, types, String("particle minecraft:flame ~ ~ ~ 0 0 0 0 1 force @s")), center, scope, owners, fns, local), String("forced particle to @s"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("particle minecraft:flame ~ ~ ~ 0 0 0 0 1 normal @a")), center, scope, owners, fns, local), Reason.UnboundedSelector, String("particle to unbounded @a"))
+}
+
+fn load_fn(t: Tree, types: Registry, name: str, body: str) -> Function {
+    return match read_function(id_of("pack", name), String(body), t, types, OWNERS, Language.empty(), 1) {
+        ok(f) => f,
+        err(e) => panic("read_function '{name}' failed: {e}"),
+    }
+}
+
+fn functions_and_reload(t: Tree, types: Registry) {
+    var fns: List<Function> = [
+        // 0: pure local commands (`@s`, `~ ~ ~`, local score, return) -> SAFE.
+        load_fn(t, types, "local_leaf", "effect give @s minecraft:speed 10 1\ntag @s add ok\nscoreboard players add @s pts 1\nsetblock ~ ~ ~ minecraft:stone\nreturn 1"),
+        // 1: always-global command -> UNSAFE.
+        load_fn(t, types, "global_leaf", "gamerule keep_inventory true"),
+        // 2: storage command -> UNSAFE.
+        load_fn(t, types, "storage_leaf", "data get storage pack:data key"),
+        // 3: non-`@s` selector -> UNSAFE.
+        load_fn(t, types, "selector_leaf", "effect give @p minecraft:speed"),
+        // 4: non-zero relative offset -> UNSAFE (caller could be on chunk edge).
+        load_fn(t, types, "offset_leaf", "setblock ~1 ~ ~ minecraft:stone"),
+        // 5: absolute coords -> UNSAFE.
+        load_fn(t, types, "abs_leaf", "setblock 0 64 0 minecraft:stone"),
+        // 6: macro function -> ALWAYS UNSAFE.
+        load_fn(t, types, "macro_leaf", "$effect give @s $(effect)"),
+        // 7: calls safe leaf -> SAFE.
+        load_fn(t, types, "safe_caller", "function pack:local_leaf"),
+        // 8: transitively calls macro -> UNSAFE.
+        load_fn(t, types, "macro_caller", "function pack:macro_mid"),
+        // 9: mid calling macro -> UNSAFE.
+        load_fn(t, types, "macro_mid", "function pack:macro_leaf \{effect:\"minecraft:speed\"\}"),
+        // 10, 11: mutually recursive safe cycle -> BOTH SAFE.
+        load_fn(t, types, "cyc_a", "effect give @s minecraft:speed\nfunction pack:cyc_b"),
+        load_fn(t, types, "cyc_b", "tag @s add ping\nfunction pack:cyc_a"),
+        // 12, 13: mutually recursive cycle where one has a global command -> BOTH UNSAFE.
+        load_fn(t, types, "bad_cyc_a", "function pack:bad_cyc_b"),
+        load_fn(t, types, "bad_cyc_b", "time set day\nfunction pack:bad_cyc_a"),
+        // 14: calls safe tag -> SAFE.
+        load_fn(t, types, "call_safe_tag", "function #pack:all_safe"),
+        // 15: calls mixed tag (contains macro) -> UNSAFE.
+        load_fn(t, types, "call_mixed_tag", "function #pack:mixed"),
+        // 16: execute if function unsafe -> UNSAFE.
+        load_fn(t, types, "if_unsafe_fn", "execute if function pack:global_leaf run effect give @s minecraft:speed"),
+        // 17: execute if function safe -> SAFE.
+        load_fn(t, types, "if_safe_fn", "execute if function pack:local_leaf run effect give @s minecraft:speed"),
+        // 18: local up coordinate depends on pitch (B1) -> UNSAFE.
+        load_fn(t, types, "local_up_leaf", "setblock ^ ^100 ^ minecraft:stone"),
+        // 19, 20: execute at @s / positioned as @s clears at_origin (B5) -> UNSAFE.
+        load_fn(t, types, "at_self_leaf", "execute at @s run setblock ~ ~ ~ minecraft:stone"),
+        load_fn(t, types, "pos_as_self_leaf", "execute positioned as @s run setblock ~ ~ ~ minecraft:stone"),
+        // 21-29: predicates, loot, item modifiers, compute, dynamic components, advancement grant (B7) -> UNSAFE.
+        load_fn(t, types, "pred_cond_leaf", "execute if predicate pack:p run seed"),
+        load_fn(t, types, "pred_sel_leaf", "give @s[predicate=pack:p] minecraft:apple"),
+        load_fn(t, types, "loot_leaf", "loot spawn ~ ~ ~ loot minecraft:chests/simple_dungeon"),
+        load_fn(t, types, "item_mod_leaf", "item modify entity @s weapon.mainhand pack:mod"),
+        load_fn(t, types, "item_from_mod_leaf", "item replace entity @s weapon.mainhand from entity @s weapon.offhand pack:mod"),
+        load_fn(t, types, "compute_leaf", "compute default integer \{type:\"minecraft:constant\",value:1\}"),
+        load_fn(t, types, "title_dyn_leaf", "title @s title \{selector:\"@a\"\}"),
+        load_fn(t, types, "score_name_dyn_leaf", "scoreboard players display name @s pts \{selector:\"@a\"\}"),
+        load_fn(t, types, "adv_grant_leaf", "advancement grant @s only minecraft:story/root"),
+        // 30: static title, revoke advancement, zero local coords -> SAFE.
+        load_fn(t, types, "static_safe_extras", "setblock ^ ^ ^ minecraft:stone\ntitle @s title \"plain\"\nadvancement revoke @s only minecraft:story/root"),
+    ]
+    var names = Registry.new(id_of("minecraft", "function"), false)
+    for f in fns {
+        names.add(f.id.copy(), none)
+    }
+    names.tags.push(RegistryTag { name: id_of("pack", "all_safe"), values: [0, 7] })
+    names.tags.push(RegistryTag { name: id_of("pack", "mixed"), values: [0, 6] })
+
+    let safety = analyze_functions(mut fns, 0, names)
+
+    check(fns[0].region_safe, "local_leaf should be safe")
+    check(not fns[1].region_safe, "global_leaf should be unsafe")
+    check(not fns[2].region_safe, "storage_leaf should be unsafe")
+    check(not fns[3].region_safe, "selector_leaf should be unsafe")
+    check(not fns[4].region_safe, "offset_leaf should be unsafe")
+    check(not fns[5].region_safe, "abs_leaf should be unsafe")
+    check(not fns[6].region_safe, "macro_leaf should be unsafe")
+    check(fns[7].region_safe, "safe_caller should be safe")
+    check(not fns[8].region_safe, "macro_caller should be unsafe")
+    check(not fns[9].region_safe, "macro_mid should be unsafe")
+    check(fns[10].region_safe and fns[11].region_safe, "safe cycle should stay safe")
+    check(not fns[12].region_safe and not fns[13].region_safe, "unsafe cycle should propagate")
+    check(fns[14].region_safe, "call_safe_tag should be safe")
+    check(not fns[15].region_safe, "call_mixed_tag should be unsafe")
+    check(not fns[16].region_safe, "if_unsafe_fn should be unsafe")
+    check(fns[17].region_safe, "if_safe_fn should be safe")
+    check(not fns[18].region_safe, "local_up_leaf should be unsafe")
+    check(not fns[19].region_safe, "at_self_leaf should be unsafe")
+    check(not fns[20].region_safe, "pos_as_self_leaf should be unsafe")
+    check(not fns[21].region_safe, "pred_cond_leaf should be unsafe")
+    check(not fns[22].region_safe, "pred_sel_leaf should be unsafe")
+    check(not fns[23].region_safe, "loot_leaf should be unsafe")
+    check(not fns[24].region_safe, "item_mod_leaf should be unsafe")
+    check(not fns[25].region_safe, "item_from_mod_leaf should be unsafe")
+    check(not fns[26].region_safe, "compute_leaf should be unsafe")
+    check(not fns[27].region_safe, "title_dyn_leaf should be unsafe")
+    check(not fns[28].region_safe, "score_name_dyn_leaf should be unsafe")
+    check(not fns[29].region_safe, "adv_grant_leaf should be unsafe")
+    check(fns[30].region_safe, "static_safe_extras should be safe")
+
+    check(safety.is_tag_safe(id_of("pack", "all_safe")), "all_safe tag should be safe")
+    check(not safety.is_tag_safe(id_of("pack", "mixed")), "mixed tag should be unsafe")
+
+    // Verify runtime command checks use the precomputed FunctionSafety table.
+    let owners = two_region_owners()
+    let scope = RegionScope { region: 1 }
+    let origin = Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }
+    let local = MockLocal()
+    check_safe(analyze_command(parse_cmd(t, types, String("function pack:safe_caller")), origin, scope, owners, safety, local), String("call safe_caller"))
+    check_safe(analyze_command(parse_cmd(t, types, String("function #pack:all_safe")), origin, scope, owners, safety, local), String("call #pack:all_safe"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("function pack:macro_caller")), origin, scope, owners, safety, local), Reason.UnsafeFunction, String("call macro_caller"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("function #pack:mixed")), origin, scope, owners, safety, local), Reason.UnsafeFunction, String("call #pack:mixed"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("function pack:local_leaf with storage pack:data")), origin, scope, owners, safety, local), Reason.Storage, String("safe function with storage escalates"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("function pack:local_leaf with block 500 64 0")), origin, scope, owners, safety, local), Reason.OutsideRegion, String("safe function with remote block escalates"))
+    check_escalates(analyze_command(parse_cmd(t, types, String("execute positioned 500 64 0 run function pack:local_leaf")), origin, scope, owners, safety, local), Reason.OutsideRegion, String("safe function invoked from outside region escalates"))
+
+    // Reload: replace `global_leaf` with a safe command and re-analyze -> `if_unsafe_fn` becomes safe!
+    fns[1] = load_fn(t, types, "global_leaf", "effect give @s minecraft:speed")
+    let reloaded = analyze_functions(mut fns, 0, names)
+    check(fns[1].region_safe and fns[16].region_safe, "reloaded functions should recompute to safe")
+    check(reloaded.is_function_safe(id_of("pack", "if_unsafe_fn")), "reloaded table reflects updated safety")
+
+    // Non-zero `base` offset (simulating `/reload` while an earlier library stays queued).
+    var staged: List<Function> = [
+        load_fn(t, types, "old_kept", "gamerule keep_inventory true"),
+        load_fn(t, types, "new_safe", "effect give @s minecraft:speed"),
+        load_fn(t, types, "new_macro", "$effect give @s $(eff)"),
+    ]
+    var staged_names = Registry.new(id_of("minecraft", "function"), false)
+    staged_names.add(id_of("pack", "new_safe"), none)
+    staged_names.add(id_of("pack", "new_macro"), none)
+    let staged_table = analyze_functions(mut staged, 1, staged_names)
+    check(not staged[0].region_safe, "pre-base entry stays untouched")
+    check(staged[1].region_safe and not staged[2].region_safe, "post-base entries analyzed at base=1")
+    check(staged_table.is_function_safe(id_of("pack", "new_safe")) and not staged_table.is_function_safe(id_of("pack", "new_macro")), "staged table lookup")
+}
+
+// --- Multi-region escalation integration test using `server.regions` ---
+
+struct CmdItem {
+    id: i32
+}
+
+struct CmdActorState {
+    local_runs: List<String> = List<String>()
+}
+
+impl Contents for CmdActorState {
+    type Item = CmdItem
+
+    fn empty() -> CmdActorState {
+        return CmdActorState()
+    }
+
+    fn is_empty(self) -> bool {
+        return true
+    }
+
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, CmdItem)> {
+        _ = me
+        _ = owners
+        return List<(u32, CmdItem)>()
+    }
+
+    fn adopt(mut self, item: own CmdItem, from: u32) {
+        _ = item
+        _ = from
+    }
+}
+
+struct PacketInput {
+    actor: u32
+    input_seq: u32
+    slot: usize
+    text: String
+    origin: Origin
+}
+
+struct WorldInput {
+    actor: u32
+    is_reward: bool
+    slot: usize
+    x: i32
+    text: String
+    origin: Origin
+}
+
+struct CmdWork {
+    tick: u64
+    tree: Tree
+    types: Registry
+    functions: FunctionSafety
+    packet_cmds: List<PacketInput> = List<PacketInput>()
+    world_cmds: List<WorldInput> = List<WorldInput>()
+}
+
+impl Work<CmdActorState, EscalatedCommand> for CmdWork {
+    fn packets(self, actor: mut Actor<CmdActorState, EscalatedCommand>, view: View) {
+        let scope = RegionScope { region: actor.id }
+        let local = MockLocal()
+        for inp in self.packet_cmds {
+            if inp.actor != actor.id {
+                continue
+            }
+            let cmd = parse_cmd(self.tree, self.types, inp.text)
+            let note = EscalatedCommand.Player(inp.slot, inp.text.copy(), inp.origin)
+            let seq = packet_seq(self.tick, inp.input_seq)
+            match route_command(mut actor, cmd, inp.origin, scope, view.owners, self.functions, local, seq, note) {
+                Route.Local => actor.contents.local_runs.push("t{self.tick}:p:{inp.input_seq}:{inp.text}"),
+                Route.Escalated(_) => {},
+            }
+        }
+    }
+
+    fn world(self, actor: mut Actor<CmdActorState, EscalatedCommand>, view: View) {
+        let scope = RegionScope { region: actor.id }
+        let local = MockLocal()
+        var ordinal: u32 = 0
+        for inp in self.world_cmds {
+            if inp.actor != actor.id {
+                continue
+            }
+            let seq = world_seq(self.tick, actor.id, ordinal)
+            if inp.is_reward {
+                let fid = Identifier { namespace: String("pack"), path: inp.text.copy() }
+                let note = EscalatedCommand.RewardFunction(inp.slot, fid.copy())
+                match route_function(mut actor, fid, false, scope, view.owners, self.functions, seq, note) {
+                    Route.Local => actor.contents.local_runs.push("t{self.tick}:r:{inp.text}"),
+                    Route.Escalated(_) => ordinal += 1,
+                }
+            } else {
+                let cmd = parse_cmd(self.tree, self.types, inp.text)
+                let note = EscalatedCommand.CommandBlock(inp.origin.dim, inp.x, 64, 0, inp.text.copy(), inp.origin)
+                match route_command(mut actor, cmd, inp.origin, scope, view.owners, self.functions, local, seq, note) {
+                    Route.Local => actor.contents.local_runs.push("t{self.tick}:cb:{inp.text}"),
+                    Route.Escalated(_) => ordinal += 1,
+                }
+            }
+        }
+    }
+}
+
+fn describe_escalated(e: EscalatedCommand) -> String {
+    return match e {
+        EscalatedCommand.Player(slot, text, _) => "player({slot}):{text}",
+        EscalatedCommand.CommandBlock(_, x, _, _, text, _) => "cb({x}):{text}",
+        EscalatedCommand.CommandCart(_, id, text, _) => "cart({id}):{text}",
+        EscalatedCommand.RewardFunction(slot, id) => "reward({slot}):{id.to_string()}",
+    }
+}
+
+fn run_escalation_scenario(t: Tree, types: Registry) -> (List<String>, List<String>, List<String>) {
+    let lang = Language.empty()
+    var fns: List<Function> = [
+        read_function(id_of("pack", "safe_reward"), String("effect give @s minecraft:speed"), t, types, OWNERS, lang, 1)!,
+        read_function(id_of("pack", "macro_reward"), String("$effect give @s $(eff)"), t, types, OWNERS, lang, 1)!,
+    ]
+    var names = Registry.new(id_of("minecraft", "function"), false)
+    for f in fns {
+        names.add(f.id.copy(), none)
+    }
+    let fn_safety = analyze_functions(mut fns, 0, names)
+
+    var r = Regions<CmdActorState, EscalatedCommand>.new(Common())
+    // Three separated regions in Overworld: Region 1 at chunk 0, Region 2 at chunk 30, Region 3 at chunk 60.
+    let apart: List<Placed> = [placed_at(1, 0, 0, 0, 4), placed_at(2, 0, 30, 0, 4), placed_at(3, 0, 60, 0, 4)]
+    _ = r.barrier(apart)
+
+    let o1 = Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }
+    let o2 = Origin { dim: 0, x: 480.0, y: 64.0, z: 0.0 }
+    let o3 = Origin { dim: 0, x: 960.0, y: 64.0, z: 0.0 }
+
+    // Tick 1: interleaved packet-phase player commands + world-phase command blocks and rewards.
+    let work1 = CmdWork {
+        tick: 1,
+        tree: t.copy(),
+        types: types.copy(),
+        functions: fn_safety.copy(),
+        packet_cmds: [
+            PacketInput { actor: 3, input_seq: 1, slot: 3, text: String("time set day"), origin: o3 },
+            PacketInput { actor: 1, input_seq: 2, slot: 1, text: String("effect give @s minecraft:speed"), origin: o1 },
+            PacketInput { actor: 2, input_seq: 3, slot: 2, text: String("data get storage pack:s k"), origin: o2 },
+            PacketInput { actor: 1, input_seq: 4, slot: 1, text: String("give @a minecraft:diamond"), origin: o1 },
+            PacketInput { actor: 2, input_seq: 5, slot: 2, text: String("setblock ~ ~ ~ minecraft:stone"), origin: o2 },
+            PacketInput { actor: 3, input_seq: 6, slot: 3, text: String("gamerule keep_inventory true"), origin: o3 },
+        ],
+        world_cmds: [
+            WorldInput { actor: 2, is_reward: false, slot: 0, x: 480, text: String("setblock ~ ~ ~ minecraft:stone"), origin: o2 },
+            WorldInput { actor: 2, is_reward: false, slot: 0, x: 481, text: String("weather rain"), origin: o2 },
+            WorldInput { actor: 1, is_reward: true, slot: 1, x: 0, text: String("safe_reward"), origin: o1 },
+            WorldInput { actor: 1, is_reward: true, slot: 1, x: 0, text: String("macro_reward"), origin: o1 },
+            WorldInput { actor: 3, is_reward: false, slot: 0, x: 960, text: String("setblock 0 64 0 minecraft:stone"), origin: o3 },
+        ],
+    }
+    r.packet_phase(work1)
+    var tick1_global = List<String>()
+    for (_, _, cmd) in r.escalated() {
+        tick1_global.push(describe_escalated(cmd))
+    }
+    r.world_phase(work1)
+
+    // Barrier between Tick 1 and Tick 2: Region 2 merges into Region 1!
+    // Region 2's world-phase escalation (`weather rain`) must survive the merge and keep its order.
+    let merged: List<Placed> = [placed_at(1, 0, 0, 0, 4), placed_at(2, 0, 2, 0, 4), placed_at(3, 0, 60, 0, 4)]
+    check(r.barrier(merged), "Region 2 should merge into Region 1")
+
+    // Tick 2: one escalated packet command in Region 1.
+    let work2 = CmdWork {
+        tick: 2,
+        tree: t.copy(),
+        types: types.copy(),
+        functions: fn_safety.copy(),
+        packet_cmds: [PacketInput { actor: 1, input_seq: 1, slot: 1, text: String("difficulty hard"), origin: o1 }],
+    }
+    r.packet_phase(work2)
+    var tick2_global = List<String>()
+    for (_, _, cmd) in r.escalated() {
+        tick2_global.push(describe_escalated(cmd))
+    }
+
+    var local_all = List<String>()
+    for a in r.actors {
+        for s in a.contents.local_runs {
+            local_all.push("r{a.id}:{s}")
+        }
+    }
+    local_all.sort()
+    return (tick1_global, tick2_global, local_all)
+}
+
+fn multi_region_escalation_ordering(t: Tree, types: Registry) {
+    let prior = unsafe { workers() }
+    set_workers(1)
+    let (g1_one, g2_one, loc_one) = run_escalation_scenario(t, types)
+    set_workers(3)
+    let (g1_three, g2_three, loc_three) = run_escalation_scenario(t, types)
+    set_workers(prior)
+
+    // Tick 1 global phase: escalated player commands in exact input_seq order (1, 3, 4, 6).
+    let want_g1: List<String> = [
+        String("player(3):time set day"),
+        String("player(2):data get storage pack:s k"),
+        String("player(1):give @a minecraft:diamond"),
+        String("player(3):gamerule keep_inventory true"),
+    ]
+    check(g1_one == want_g1, "tick 1 global order (1 thread): {g1_one}")
+    check(g1_three == want_g1, "tick 1 global order (3 threads): {g1_three}")
+
+    // Tick 2 global phase: Tick 1 world-phase escalations FIRST (in originating actor ID order:
+    // Region 1 reward, Region 2 command block that merged into Region 1, Region 3 command block),
+    // THEN Tick 2 packet-phase player command!
+    let want_g2: List<String> = [
+        String("reward(1):pack:macro_reward"),
+        String("cb(481):weather rain"),
+        String("cb(960):setblock 0 64 0 minecraft:stone"),
+        String("player(1):difficulty hard"),
+    ]
+    check(g2_one == want_g2, "tick 2 global order (1 thread): {g2_one}")
+    check(g2_three == want_g2, "tick 2 global order (3 threads): {g2_three}")
+
+    // Region-safe commands ran locally in their own regions (note Region 2 merged away, so only
+    // Region 1's local runs remain on surviving actors; check determinism across thread counts).
+    check(loc_one == loc_three, "local runs differed across thread counts: {loc_one} vs {loc_three}")
+    check(loc_one.contains(String("r1:t1:p:2:effect give @s minecraft:speed")), "Region 1 local packet run missing")
+    check(loc_one.contains(String("r1:t1:r:safe_reward")), "Region 1 local safe reward run missing")
+    let owners = two_region_owners()
+    let fns = FunctionSafety.empty()
+    check(not is_region_safe(parse_cmd(t, types, String("time set day")), Origin { dim: 0, x: 0.0, y: 64.0, z: 0.0 }, RegionScope { region: 1 }, owners, fns, MockLocal()), "is_region_safe wrapper")
+    // Verify sequence ordering invariants across packet and world phases and tick boundaries.
+    check(packet_seq(1, 0) < packet_seq(1, 1), "packet_seq monotonic within tick")
+    check(packet_seq(1, 9999) < world_seq(1, 1, 0), "world_seq sorts after same-tick packet_seq")
+    check(world_seq(1, 1, 0) < world_seq(1, 1, 1), "world_seq monotonic by ordinal")
+    check(world_seq(1, 1, 9999) < world_seq(1, 2, 0), "world_seq saturates ordinal without overflowing actor")
+    check(world_seq(1, 999, 0) < packet_seq(2, 0), "world_seq sorts before next-tick packet_seq")
+}
+
+pub fn main() {
+    let (t, types) = test_tree()
+    owners_geometry()
+    single_region_fast_path(t, types)
+    always_escalated_commands(t, types)
+    positions_and_chunks(t, types)
+    selectors_all_cases(t, types)
+    functions_and_reload(t, types)
+    multi_region_escalation_ordering(t, types)
+    println("ok")
+}
