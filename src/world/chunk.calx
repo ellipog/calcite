@@ -284,10 +284,13 @@ impl Section {
     /// The state at `x`, `y`, `z`, each from 0 to 15.
     @track_caller
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
+            return self.block_container.get(x, y, z)
+        }
         if self.block_container.bits() == 0 {
             return self.block_container.get_at(0)
         }
-        return self.block_container.get(x, y, z)
+        return self.block_container.get_at(usize.wrap((y << 8) | (z << 4) | x))
     }
 
     /// Sets the state at `x`, `y`, `z`, and gives the one it replaced, keeping the counts as
@@ -485,6 +488,8 @@ pub struct Chunk {
     // first disk save; dropped via `without_packed()`/`clear_packed()` once saved so loaded chunks
     // don't hold duplicate block storage in RAM.
     packed: Shared<List<Shared<Packed>?>>? = none
+    // Cached bitmask of sections `0..min(section_count, 64)` with any random-ticking block or fluid.
+    tick_mask: u64 = 0u64
 }
 
 impl Chunk {
@@ -527,11 +532,15 @@ impl Chunk {
         }
         var place = List<u8>()
         var kept = List<Shared<Section>?>()
+        var tick_mask = 0u64
         for i in 0..sections.len() {
             place.push(u8.wrap(i))
             kept.push(none)
+            if i < 64usize and (sections[i].ticking() > 0 or sections[i].ticking_fluids() > 0) {
+                tick_mask |= 1u64 << u64(i)
+            }
         }
-        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps }
+        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
     }
 
     /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
@@ -589,7 +598,23 @@ impl Chunk {
         for _ in 0..HEIGHTMAP_KINDS {
             heightmaps.push(BitStorage.new(bits, 256))
         }
-        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps }
+        var tick_mask = 0u64
+        let mask_n = place.len().min(64usize)
+        for i in 0..mask_n {
+            let p = place[i]
+            let ticks = if p != SHARED {
+                mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0
+            } else {
+                match kept[i] {
+                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
+                    none => false,
+                }
+            }
+            if ticks {
+                tick_mask |= 1u64 << u64(i)
+            }
+        }
+        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
     }
 
     /// Shares every section the chunk owns, so its copies, and theirs, hold each section once
@@ -777,7 +802,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), held_wg: self.held_wg, packed: none }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), held_wg: self.held_wg, packed: none, tick_mask: self.tick_mask }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -957,23 +982,7 @@ impl Chunk {
 
     /// Bitmask of sections `0..min(section_count, 64)` that have a random-ticking block or fluid.
     pub fn ticking_mask(self) -> u64 {
-        var mask = 0u64
-        let n = self.place.len().min(64usize)
-        for i in 0..n {
-            let p = self.place[i]
-            let ticks = if p != SHARED {
-                self.mine[usize(p)].ticking() > 0 or self.mine[usize(p)].ticking_fluids() > 0
-            } else {
-                match self.kept[i] {
-                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
-                    none => false,
-                }
-            }
-            if ticks {
-                mask |= 1u64 << u64(i)
-            }
-        }
-        return mask
+        return self.tick_mask
     }
 
     /// Whether the section at `index`, from the bottom, has a block or fluid that ticks at
@@ -1127,6 +1136,14 @@ impl Chunk {
         if old == state {
             return none
         }
+        if i < 64usize {
+            let bit = 1u64 << u64(i)
+            if self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0 {
+                self.tick_mask |= bit
+            } else {
+                self.tick_mask &= ~bit
+            }
+        }
         self.packed = none
         for kind in [MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE] {
             _ = self.update_heightmap(table, kind, x, y, z, state)
@@ -1195,10 +1212,15 @@ impl Chunk {
     /// Counts each section's blocks again from its states, as `recalcBlockCounts`, each the
     /// chunk's own from then on.
     pub fn recount(mut self, table: BlockStates) {
+        var mask = 0u64
         for i in 0..self.place.len() {
             let o = self.owned(i)
             self.mine[o].recount(table)
+            if i < 64usize and (self.mine[o].ticking() > 0 or self.mine[o].ticking_fluids() > 0) {
+                mask |= 1u64 << u64(i)
+            }
         }
+        self.tick_mask = mask
     }
 
     /// The bottom of the highest section that isn't only air, or the chunk's bottom if they all

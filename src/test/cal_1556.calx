@@ -1,0 +1,476 @@
+/// Regression tests for CAL-1556 (server tick MSPT optimizations):
+/// 1. `Chunk.without_packed()` preserves `tick_mask` so generated, loaded, and saved chunks keep
+///    random-ticking.
+/// 2. `Network.items_see` fast-path chunk cache uses `i64? = none` instead of `-1i64`, so entities
+///    in chunk `(-1, -1)` (whose `ChunkPos.pack()` equals `-1i64`) still spawn when approached.
+/// 3. `Mob.living_sensor_due()` and `Mob.watched()` preserve Warden, Breeze, and off-phase
+///    non-memory IDs (`last_damage.cause`, `MEMORY_HURT_BY.by`, `vehicle`, `tongue_target`,
+///    Goat `PrepareRam` `ram_victim`).
+/// 4. `Network.tick_items_fast` yields for Armor Stands wearing enchanted gear so
+///    `stand_tick_enchantments` runs, and breaks out for Happy Ghast `setServerStillTimeout` syncs.
+/// 5. `Waypoints.same_block_noop` respects `add_player` limited ranges and passengers, and
+///    `move_player` with zero delta still links idle players on position reminders.
+/// 6. `LevelTicks` clears `stalled` on `remove_container`, compacts stale `due_heap` entries, and
+///    `Level.pump()` / `DistanceManager.take_simulation_changed()` wake stalled due ticks on
+///    `/forceload add`.
+/// 7. `refresh_entity_place` stays live whenever Minecarts or Cats are present (`has_place_entities`
+///    + `place_dirty`), so piston-shoved Minecarts power detector rails.
+/// 8. `Sending` + `Outbox` (`packet`, `shared_packet`, `plain_inline`) preserve exact TCP byte
+///    order with `rig_gate` off.
+module test.cal_1556
+
+import protocol.codec.{Codec}
+import protocol.play.{ServerboundMovePlayerPos}
+import protocol.state.{State}
+import registry.builtin.{builtin_entries}
+import server.link.{Link}
+import server.play.{natural_source}
+import server.sending.{Outbox, Sending}
+import server.waypoints.{Beacon, Told, Waypoints}
+import std.crypto.{RsaKey}
+import std.net.{Conn, Event, Net}
+import test.support.hostile.{Vanilla, answer, chunks_received, load_vanilla_data, one_player, packet, stopped, with_enchantment_effect}
+import world.blocks.{default_offsets, first_states}
+import world.brain.{Behavior, HurtMemo, MEMORY_HURT_BY, Memo}
+import world.chunk.{BlockStates, Chunk}
+import world.damage.{Damage}
+import world.distance.{DistanceManager}
+import world.living.{LivingFacts}
+import world.mob.{GOAT, Mob}
+import world.pos.{ChunkPos}
+import world.tickets.{Ticket, TicketStorage, TicketType}
+import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+fn wp_beacon(id: i32, x: f64, z: f64, receive: f64) -> Beacon {
+    return Beacon { id: id, uuid: (0i64, i64(id)), x: x, y: -60.0, z: z, center_x: i32.saturate(x.floor()) >> 4, center_z: i32.saturate(z.floor()) >> 4, view: 10, spectator: false, first_tick: false, transmit: 6.0e7, receive: receive, style: String("minecraft:default"), color: none }
+}
+
+fn test_chunk_without_packed_keeps_tick_mask() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var ch = Chunk.new(table, -64, 24, 0u32)
+    let grass = block_state("grass_block")
+    _ = ch.set_block(table, 3, -60, 4, grass)
+    let before = ch.ticking_mask()
+    assert(before != 0u64, "expected non-zero tick_mask after placing grass_block")
+    let stripped = ch.without_packed()
+    assert(stripped.ticking_mask() == before, "expected Chunk.without_packed() to preserve tick_mask {before}, got {stripped.ticking_mask()}")
+}
+
+fn test_waypoints_same_block_noop_checks() {
+    var w = Waypoints()
+    var out = List<Told>()
+    let a = wp_beacon(1, 0.5, 0.5, 6.0e7)
+    let b = wp_beacon(2, 9.5, 0.5, 6.0e7)
+    w.add_player(1, [a.copy()], true, mut out)
+    w.add_player(2, [a.copy(), b.copy()], true, mut out)
+    assert(w.same_block_noop(1, 0, -60, 0, 6.0e7, 6.0e7, false, false), "default full-range players on same block should be no-op")
+    assert(not w.same_block_noop(1, 0, -60, 0, 6.0e7, 6.0e7, false, true), "player with passengers must not take same_block_noop")
+    assert(not w.same_block_noop(1, 0, -60, 0, 6.0e7, 10.0, false, false), "limited receive range must not take same_block_noop")
+    // Re-adding player 1 with a limited receive range must mark `any_limited` via `note_beacons`.
+    let a_lim = wp_beacon(1, 0.5, 0.5, 10.0)
+    w.add_player(1, [a_lim, b.copy()], true, mut out)
+    assert(not w.same_block_noop(2, 9, -60, 0, 6.0e7, 6.0e7, false, false), "any_limited set by add_player must disable same_block_noop for other players")
+}
+
+fn test_level_ticks_remove_stalled_and_compact() {
+    var lt = LevelTicks.new()
+    let c0 = ChunkPos { x: 0, z: 0 }.pack()
+    let c1 = ChunkPos { x: 1, z: 0 }.pack()
+    lt.add_container(c0, ChunkTicks.new())
+    lt.add_container(c1, ChunkTicks.new())
+    assert(lt.schedule(ScheduledTick { kind: 1u32, x: 1, y: 64, z: 1, trigger: 10, priority: 0, sub: 1 }), "schedule c0")
+    // Defer c0 as stalled, then unload and reload it; stale entries must not accumulate or stall forever.
+    let due0 = lt.due_fast(10, true)
+    assert(due0.len() == 1 and due0[0] == c0, "expected c0 due at tick 10")
+    lt.defer_stalled(c0)
+    _ = lt.remove_container(c0)
+    lt.add_container(c0, ChunkTicks.new())
+    assert(lt.schedule(ScheduledTick { kind: 1u32, x: 1, y: 64, z: 1, trigger: 12, priority: 0, sub: 2 }), "reschedule c0")
+    let due1 = lt.due_fast(12, false)
+    assert(due1.len() == 1 and due1[0] == c0, "expected reloaded c0 due without waiting for recheck_stalled")
+    // Trigger heap compaction (> 4 * next_tick + 64 pushes) across 100 distinct positions in c1.
+    for i in 0..100 {
+        _ = lt.schedule(ScheduledTick { kind: 2u32, x: 16 + (i % 16), y: 64, z: i / 16, trigger: 200 - i64(i), priority: 0, sub: i64(10 + i) })
+    }
+    let due2 = lt.due_fast(101, false)
+    assert(due2.contains(c1), "expected c1 earliest tick (trigger=101) to survive heap compaction")
+    // Regression: stalled chunk whose earliest tick is removed by `clear_area` leaving a later
+    // tick (trigger=50), followed by `compact_heap()` and `due_fast(12, true)`, must still fire at 50.
+    var lt2 = LevelTicks.new()
+    lt2.add_container(c0, ChunkTicks.new())
+    lt2.add_container(c1, ChunkTicks.new())
+    assert(lt2.schedule(ScheduledTick { kind: 1u32, x: 1, y: 64, z: 1, trigger: 10, priority: 0, sub: 1 }), "schedule early")
+    assert(lt2.schedule(ScheduledTick { kind: 1u32, x: 2, y: 64, z: 1, trigger: 50, priority: 0, sub: 2 }), "schedule later")
+    let d10 = lt2.due_fast(10, false)
+    assert(d10.len() == 1 and d10[0] == c0, "c0 due at 10")
+    lt2.defer_stalled(c0)
+    lt2.clear_area((1, 64, 1), (1, 64, 1))
+    for i in 0..100 {
+        _ = lt2.schedule(ScheduledTick { kind: 2u32, x: 16 + (i % 16), y: 64, z: i / 16, trigger: 200 - i64(i), priority: 0, sub: i64(10 + i) })
+    }
+    let d12 = lt2.due_fast(12, true)
+    assert(not d12.contains(c0), "c0 should not be due at 12 after clear_area removed trigger=10")
+    let d50 = lt2.due_fast(50, false)
+    assert(d50.contains(c0), "expected c0 later tick (trigger=50) to fire after clear_area + compact_heap + due_fast")
+}
+
+fn test_sending_shared_packet_wire_order() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    while accepted == none {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => accepted = some(c),
+                _ => {},
+            }
+        }
+    }
+    let conn = accepted!
+    let link = Link.live(net)
+    var sending = Sending.new()
+    var out = Outbox.new()
+    var problems = List<String>()
+    out.packet([1u8, 10u8])
+    out.shared_packet(Shared([2u8, 20u8, 21u8]))
+    out.packet([3u8, 30u8])
+    out.shared_packet(Shared([4u8, 40u8]))
+    sending.dispatch(conn, mut out, mut problems, link)
+    assert(problems.is_empty(), "expected no sending problems")
+    link.flush()
+    var codec = Codec.new()
+    var got = List<u8>()
+    var received = List<u8>()
+    for _ in 0..50 {
+        net.poll(100, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if c == client {
+                        received.clear()
+                        _ = net.read(c, mut received)
+                        codec.push(received.copy())
+                        while let pkt = codec.next()! {
+                            got.push(pkt[0])
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if got.len() >= 4 {
+            break
+        }
+    }
+    assert(got.len() == 4 and got[0] == 1u8 and got[1] == 2u8 and got[2] == 3u8 and got[3] == 4u8, "expected exact wire packet order [1, 2, 3, 4], got {got.len()}")
+    net.close(client)
+    net.close(conn)
+}
+
+fn test_items_see_chunk_neg1_neg1(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1556-neg1"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 120.5 -60 120.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    // Chunk (-1, -1) packs to -1i64, which previously collided with `last_ck = -1i64`.
+    assert(ChunkPos { x: -1, z: -1 }.pack() == -1i64, "ChunkPos(-1, -1) must pack to -1i64")
+    rig.console(String("forceload add -16 -16 -1 -1"))
+    rig.tick_n(5)
+    let summoned = answer(mut rig, String("summon minecraft:pig -8.5 -60 -8.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    assert(summoned.contains("Summoned"), "expected pig summon to succeed, got: {summoned}")
+    rig.tick_n(3)
+    rig.drain()
+    rig.clients[c].heard.clear()
+    rig.clients[c].listening = true
+    // Move player into broadcast range of chunk (-1, -1) and ack chunk batches so `items_see` spawns the pig.
+    rig.console(String("tp Watcher -20.5 -60 -20.5 0 0"))
+    rig.accept_pending(c)
+    for _ in 0..20 {
+        rig.tick()
+        rig.send(c, chunks_received())
+        if rig.clients[c].heard.contains(String("add_entity")) {
+            break
+        }
+    }
+    // Also walk 1 block within chunk (-2, -2) to exercise `items_see` fast-path after chunk (-1, -1) is tracked.
+    if not rig.clients[c].heard.contains(String("add_entity")) {
+        rig.send(c, packet(ServerboundMovePlayerPos { x: -19.5, y: -60.0, z: -19.5, flags: 1u8 }, State.Play))
+        rig.tick_n(3)
+    }
+    assert(rig.clients[c].heard.contains(String("add_entity")), "expected add_entity for pig in chunk (-1, -1), heard: {rig.clients[c].heard}")
+    stopped(mut rig)
+}
+
+fn test_warden_and_breeze_sensing(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1556-warden"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 20.5 -60 20.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    // Cage the warden in a 1x1x4 pen at (0.5, -60, 0.5) and place a stationary sheep 4 blocks
+    // away (outside doPush touch radius, inside sniffing range 6) so detection requires WardenEntitySensor.
+    rig.console(String("fill -1 -60 -1 1 -57 1 minecraft:barrier"))
+    rig.console(String("fill 0 -60 0 0 -57 0 minecraft:air"))
+    rig.console(String("summon minecraft:warden 0.5 -60 0.5 \{PersistenceRequired:1b,Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+    rig.console(String("summon minecraft:sheep 4.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    var warden_detected = false
+    for _ in 0..150 {
+        rig.tick()
+        let anger = answer(mut rig, String("data get entity @e[type=minecraft:warden,limit=1] anger"))
+        if anger.contains("suspects: [") and not anger.contains("suspects: []") {
+            warden_detected = true
+            break
+        }
+    }
+    assert(warden_detected, "expected warden to detect sheep 4 blocks away via WardenEntitySensor")
+    // Also verify a Breeze senses and shoots a wind charge at an Iron Golem even when sensor timers diverge.
+    rig.console(String("summon minecraft:breeze 0.5 -60 12.5 \{PersistenceRequired:1b\}"))
+    rig.console(String("summon minecraft:iron_golem 6.5 -60 12.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    var breeze_shot = false
+    for _ in 0..160 {
+        rig.tick()
+        let wc = answer(mut rig, String("execute if entity @e[type=minecraft:breeze_wind_charge]"))
+        if wc.contains("Test passed") {
+            breeze_shot = true
+            break
+        }
+    }
+    assert(breeze_shot, "expected breeze to detect iron golem and fire breeze_wind_charge")
+    stopped(mut rig)
+}
+
+fn test_armor_stand_enchantment_ticks(v: Vanilla, rsa: RsaKey) {
+    let v_ench = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:tick", "[\{effect:\{type:\"minecraft:ignite\",duration:2.0\}\}]")
+    let (made, c) = one_player(v_ench, rsa, String("cal1556-stand"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 10.5 -60 10.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    rig.console(String("summon minecraft:armor_stand 2.5 -60 2.5 \{equipment:\{mainhand:\{id:\"minecraft:iron_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\}\}\}\}\}"))
+    rig.tick_n(5)
+    let fire = answer(mut rig, String("data get entity @e[type=minecraft:armor_stand,limit=1] Fire"))
+    assert(not fire.contains("has the following entity data: -1s") and not fire.contains("has the following entity data: 0s"), "expected armor stand enchanted tick effect (ignite) to fire, got: {fire}")
+    stopped(mut rig)
+}
+
+fn test_idle_players_get_waypoint_links(v: Vanilla, rsa: RsaKey) {
+    let (made, c1) = one_player(v, rsa, String("cal1556-wp"), String("Alice"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Alice 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c1)
+    rig.tick_n(5)
+    let c2 = rig.join(String("Bob"))
+    rig.console(String("tp Bob 4.5 -60 0.5 0 0"))
+    rig.accept_pending(c2)
+    rig.tick_n(3)
+    // Put Bob in spectator then back to survival while both players stand still: Alice's link
+    // to Bob breaks on spectator and is NOT re-created until Alice's next `waypoints_seek`.
+    rig.console(String("gamemode spectator Bob"))
+    rig.tick_n(2)
+    rig.console(String("gamemode survival Bob"))
+    rig.tick_n(2)
+    rig.drain()
+    rig.clients[c1].heard.clear()
+    rig.clients[c1].listening = true
+    // Send a zero-delta position reminder from Alice at her exact current coordinates;
+    // `move_player` must still invoke `waypoints_seek` so Alice re-links to Bob.
+    rig.send(c1, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.tick_n(3)
+    assert(rig.clients[c1].heard.contains(String("waypoint")), "expected idle Alice to receive waypoint link for Bob on zero-delta position reminder, heard: {rig.clients[c1].heard}")
+    stopped(mut rig)
+}
+
+fn test_shove_minecart_updates_place_dirty(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1556-shove"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 10.5 -60 10.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 2 -60 0 minecraft:detector_rail"))
+    rig.console(String("setblock 3 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:minecart 1.4 -60 0.5"))
+    rig.tick_n(3)
+    // Extend piston to shove the minecart onto the detector rail against the stone stopper.
+    rig.console(String("setblock -1 -60 0 minecraft:redstone_block"))
+    var powered_now = false
+    for _ in 0..10 {
+        rig.tick()
+        let powered = answer(mut rig, String("execute if block 2 -60 0 minecraft:detector_rail[powered=true]"))
+        if powered.contains("Test passed") {
+            powered_now = true
+            break
+        }
+    }
+    assert(powered_now, "expected shoved minecart to power detector rail via place_dirty")
+    stopped(mut rig)
+}
+
+fn test_forceload_wakes_stalled_block_tick(v: Vanilla, rsa: RsaKey) {
+    // Configure view_distance=6 > simulation_distance=2 so chunk (4, 0) stays loaded at
+    // loading level 31 while outside simulation range, genuinely stalling its due fluid tick.
+    var v_wide = v.copy()
+    v_wide.world.settings.view_distance = 6
+    v_wide.world.settings.simulation_distance = 2
+    let (made, c) = one_player(v_wide, rsa, String("cal1556-stalled"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 64.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    // Place water in chunk (4, 0) to schedule a fluid tick (delay 5), then immediately move
+    // Watcher to chunk (0, 0) (4 chunks away: inside view=6, outside sim=2).
+    rig.console(String("setblock 64 -60 0 minecraft:water"))
+    rig.console(String("tp Watcher 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(10)
+    // Water must NOT have flowed while chunk (4, 0) is loaded-only and outside simulation range.
+    let before_force = answer(mut rig, String("execute if block 65 -60 0 minecraft:water"))
+    assert(not before_force.contains("Test passed"), "expected water tick in loaded chunk (4, 0) outside sim=2 to remain stalled before forceload")
+    // Now /forceload add chunk (4, 0) while Watcher stays stationary (loading level is already 31;
+    // only the simulation tracker changes). `ticking_gen` must bump and wake the stalled tick.
+    rig.console(String("forceload add 64 0 64 0"))
+    var flowed = false
+    for _ in 0..10 {
+        rig.tick()
+        let got = answer(mut rig, String("execute if block 65 -60 0 minecraft:water"))
+        if got.contains("Test passed") {
+            flowed = true
+            break
+        }
+    }
+    assert(flowed, "expected /forceload add on view-loaded chunk to bump ticking_gen and wake stalled water fluid tick")
+    stopped(mut rig)
+}
+
+fn test_distance_manager_simulation_changed() {
+    // Give chunk (4, 0) a PlayerLoading ticket (loading level 31, already at FORCED_LEVEL) with
+    // no simulation ticket. Adding a Forced ticket on (4, 0) leaves loading levels unchanged
+    // (`run_all_updates == false`) while updating simulation levels (`take_simulation_changed == true`).
+    var dm = DistanceManager.new(TicketStorage.new())
+    let far = ChunkPos { x: 4, z: 0 }
+    let far_k = far.pack()
+    _ = dm.add_ticket(far_k, Ticket.with_radius(TicketType.PlayerLoading, 2))
+    _ = dm.run_all_updates()
+    _ = dm.take_simulation_changed()
+    assert(not dm.in_block_ticking_range(far_k), "chunk (4, 0) with only PlayerLoading must be outside sim range")
+    let changed = dm.update_forced(far, true)
+    assert(changed, "update_forced should add forced ticket")
+    let loading_changed = dm.run_all_updates()
+    let sim_changed = dm.take_simulation_changed()
+    assert(not loading_changed, "loading level at chunk (4, 0) is already 31 from PlayerLoading")
+    assert(sim_changed, "simulation tracker must report change when forced ticket brings (4, 0) into sim range")
+    assert(dm.in_block_ticking_range(far_k), "chunk (4, 0) must now be in block-ticking range")
+}
+
+fn test_mob_watched_non_memory_ids(v: Vanilla) {
+    // Directly verify `Mob.watched()` includes all 5 non-memory / secondary IDs so `brain_near`
+    // retains them even when `living_sensor_due()` is false:
+    // `last_damage.cause`, `MEMORY_HURT_BY.by`, `living.body.vehicle`, `tongue_target`, and
+    // Goat `PrepareRam` `keep.ram_victim`.
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let ns = natural_source(v.registries.value, table)!!
+    let facts = Facts.new(ns.blocks, ns.fluids, ns.table)!
+    let lf = LivingFacts.new(facts)
+    let kinds = builtin_entries(7)
+    var goat_kind: u32 = 0
+    for i in 0..kinds.len() {
+        if kinds[i] == "goat" {
+            goat_kind = u32.wrap(i)
+            break
+        }
+    }
+    var goat = Mob.made(lf, MobFacts.vanilla(4, [1], [2]), GOAT, goat_kind, 1, 801, 0.5, 5.0, 0.5)
+    goat.living.last_damage = some(Damage { kind: 0, cause: 101 })
+    goat.living.body.vehicle = some(103)
+    goat.tongue_target = some(104)
+    var b = goat.brain.take() ?? panic("expected goat brain")
+    b.set(MEMORY_HURT_BY, Memo.Hurt(HurtMemo { kind: 0, tags: 0u32, by: some(102), by_uuid: none, living: true }))
+    var runs = b.take_runs()
+    var found_prepare_ram = false
+    for r in mut runs {
+        if let Behavior.PrepareRam(_) = r.deed.kind {
+            r.deed.keep.ram_victim = 105
+            found_prepare_ram = true
+        }
+    }
+    assert(found_prepare_ram, "expected Goat brain to have PrepareRam behavior")
+    b.give_back_runs(runs)
+    // Force all sensors off-phase so `living_sensor_due()` is false, verifying `watched()` still
+    // supplies every non-memory / secondary ID to `brain_near`.
+    for s in mut b.sensors {
+        s.time_to_tick = 15
+    }
+    goat.brain = some(b)
+    assert(not goat.living_sensor_due(), "Goat must report living_sensor_due == false when all sensors are off-phase")
+    let watched = goat.watched()
+    assert(watched.contains(101), "Mob.watched() must include living.last_damage.cause")
+    assert(watched.contains(102), "Mob.watched() must include MEMORY_HURT_BY.by")
+    assert(watched.contains(103), "Mob.watched() must include living.body.vehicle")
+    assert(watched.contains(104), "Mob.watched() must include tongue_target")
+    assert(watched.contains(105), "Mob.watched() must include Goat PrepareRam keep.ram_victim")
+}
+
+fn test_happy_ghast_still_sync_on_quiet_tick(v: Vanilla, rsa: RsaKey) {
+    // Regression: when a player steps onto an idle adult Happy Ghast whose still_timeout is 0,
+    // `setServerStillTimeout(10)` sets `still_synced = true` on a quiet tick; `tick_items_fast`
+    // must check `ghast_tick_synced` before skipping post-tick work so `entity_position_sync` is sent.
+    let (made, c) = one_player(v, rsa, String("cal1556-ghast"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 15.5 -60 15.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    rig.console(String("summon minecraft:happy_ghast 0.5 -60 0.5 \{PersistenceRequired:1b,Silent:1b\}"))
+    rig.tick_n(2)
+    rig.drain()
+    rig.clients[c].heard.clear()
+    rig.clients[c].listening = true
+    // Stand directly above the 4-block-tall Happy Ghast so `happy_ghast_tick_end` triggers `setServerStillTimeout(10)`.
+    rig.console(String("tp Watcher 0.5 -55.5 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(2)
+    assert(rig.clients[c].heard.contains(String("entity_position_sync")), "expected entity_position_sync when standing on idle Happy Ghast, heard: {rig.clients[c].heard}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    test_chunk_without_packed_keeps_tick_mask()
+    test_waypoints_same_block_noop_checks()
+    test_level_ticks_remove_stalled_and_compact()
+    test_distance_manager_simulation_changed()
+    test_sending_shared_packet_wire_order()
+    let v = load_vanilla_data()
+    test_mob_watched_non_memory_ids(v)
+    let rsa = RsaKey.generate(1024)
+    test_items_see_chunk_neg1_neg1(v, rsa)
+    test_warden_and_breeze_sensing(v, rsa)
+    test_armor_stand_enchantment_ticks(v, rsa)
+    test_idle_players_get_waypoint_links(v, rsa)
+    test_shove_minecart_updates_place_dirty(v, rsa)
+    test_forceload_wakes_stalled_block_tick(v, rsa)
+    test_happy_ghast_still_sync_on_quiet_tick(v, rsa)
+    println("ok")
+}

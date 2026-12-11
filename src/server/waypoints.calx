@@ -74,20 +74,42 @@ struct Link {
 /// A level's locator bar.
 pub struct Waypoints {
     sources: List<i32> = List<i32>()
+    sources_set: Set<i32> = Set<i32>()
     /// Those of `sources` that are living entities but players (CAL-490).
     others: List<i32> = List<i32>()
+    others_set: Set<i32> = Set<i32>()
     receivers: List<i32> = List<i32>()
-    links: List<Link> = List<Link>()
+    receivers_set: Set<i32> = Set<i32>()
+    links: List<Link?> = List<Link?>()
+    link_idx: Map<i64, usize> = Map<i64, usize>()
+    by_receiver: Map<i32, List<i32>> = Map<i32, List<i32>>()
+    by_source: Map<i32, List<i32>> = Map<i32, List<i32>>()
+    any_limited: bool = false
+    non_block_links: usize = 0
+}
+
+fn link_key(receiver: i32, source: i32) -> i64 {
+    return (i64(receiver) << 32) | (i64(source) & 0xffffffff)
+}
+
+fn beacon_index(bs: List<Beacon>) -> Map<i32, usize> {
+    var m = Map<i32, usize>()
+    for i in 0..bs.len() {
+        if not m.contains(bs[i].id) {
+            m.insert(bs[i].id, i)
+        }
+    }
+    return m
 }
 
 impl Waypoints {
     /// Whether the player `id`'s waypoint is tracked, and whether they receive waypoints.
     pub fn is_source(self, id: i32) -> bool {
-        return self.sources.contains(id)
+        return self.sources_set.contains(id)
     }
 
     pub fn is_receiver(self, id: i32) -> bool {
-        return self.receivers.contains(id)
+        return self.receivers_set.contains(id)
     }
 
     /// The players whose waypoints are tracked, `transmitters`, in the order they were.
@@ -99,15 +121,18 @@ impl Waypoints {
     /// own's tracked where they transmit one. `bar` is whether the locator bar's on,
     /// `locator_bar`.
     pub fn add_player(mut self, p: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
-        if not self.receivers.contains(p) {
+        if not self.receivers_set.contains(p) {
             self.receivers.push(p)
+            self.receivers_set.insert(p)
         }
+        self.note_beacons(bs)
+        let bidx = beacon_index(bs)
         for s in self.sources.copy() {
-            self.create(p, s, bs, bar, mut out)
+            self.create_indexed(p, s, bs, bidx, bar, mut out)
         }
-        if let b = beacon(bs, p) {
-            if transmits(b) {
-                self.track(p, bs, bar, mut out)
+        if let i = bidx.get(p) {
+            if transmits(bs[i]) {
+                self.track_indexed(p, bs, bidx, bar, mut out)
             }
         }
     }
@@ -115,11 +140,18 @@ impl Waypoints {
     /// `trackWaypoint`: the player `source`'s waypoint is tracked, and each receiver linked to it
     /// as it is.
     pub fn track(mut self, source: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
-        if not self.sources.contains(source) {
+        let bidx = beacon_index(bs)
+        self.note_beacons(bs)
+        self.track_indexed(source, bs, bidx, bar, mut out)
+    }
+
+    fn track_indexed(mut self, source: i32, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
+        if not self.sources_set.contains(source) {
             self.sources.push(source)
+            self.sources_set.insert(source)
         }
         for r in self.receivers.copy() {
-            self.create(r, source, bs, bar, mut out)
+            self.create_indexed(r, source, bs, bidx, bar, mut out)
         }
     }
 
@@ -127,8 +159,9 @@ impl Waypoints {
     /// on its first tick (CAL-490): tracked, with no receiver linked to it, as it makes no link
     /// on its first tick; its moves and the receivers' link them after.
     pub fn add_source(mut self, source: i32) {
-        if not self.sources.contains(source) {
+        if not self.sources_set.contains(source) {
             self.sources.push(source)
+            self.sources_set.insert(source)
         }
         self.mark_other(source)
     }
@@ -136,50 +169,141 @@ impl Waypoints {
     /// The source `source` marked as a living entity that isn't a player, whose waypoint goes as
     /// it does, `onRemoval` (CAL-490).
     pub fn mark_other(mut self, source: i32) {
-        if not self.others.contains(source) {
+        if not self.others_set.contains(source) {
             self.others.push(source)
+            self.others_set.insert(source)
         }
     }
 
     /// Whether `source` is a tracked living entity that isn't a player (CAL-490).
     pub fn is_other(self, source: i32) -> bool {
-        return self.others.contains(source)
+        return self.others_set.contains(source)
+    }
+
+    /// Whether any non-player living entity waypoint is currently tracked.
+    pub fn has_others(self) -> bool {
+        return not self.others.is_empty()
     }
 
     /// `untrackWaypoint`: each receiver linked to the player `source` is told it's gone, and it's
     /// no longer tracked.
     pub fn untrack(mut self, source: i32, out: mut List<Told>) {
-        var kept = List<Link>()
-        for l in self.links {
-            if l.source == source {
-                out.push(untracked(l))
-            } else {
-                kept.push(l.copy())
+        if let linked = self.by_source.remove(source) {
+            for r in linked {
+                let k = link_key(r, source)
+                if let at = self.link_idx.remove(k) {
+                    if let l = self.links[at].take() {
+                        if l.kind != BLOCK and self.non_block_links > 0 {
+                            self.non_block_links -= 1
+                        }
+                        out.push(untracked(l))
+                    }
+                }
+                if let srcs = self.by_receiver.remove(r) {
+                    let next = without(srcs, source)
+                    if not next.is_empty() {
+                        self.by_receiver.insert(r, next)
+                    }
+                }
             }
         }
-        self.links = kept
-        self.sources = without(self.sources, source)
-        self.others = without(self.others, source)
+        if self.sources_set.contains(source) {
+            self.sources_set.remove(source)
+            self.sources = without(self.sources, source)
+        }
+        if self.others_set.contains(source) {
+            self.others_set.remove(source)
+            self.others = without(self.others, source)
+        }
+        self.maybe_compact()
+    }
+
+    /// Whether a player moving within the same integer block `(bx, by, bz)` cannot break or move
+    /// any existing link and already has links with every source/receiver (so `beacons` and
+    /// `update_moved` are guaranteed no-ops).
+    pub fn same_block_noop(self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
+        if self.any_limited or self.non_block_links > 0 or spectator or has_passengers or transmit < 1000000.0 or receive < 1000000.0 or not self.others.is_empty() {
+            return false
+        }
+        if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
+            return false
+        }
+        if bx.abs() > 100000 or by.abs() > 100000 or bz.abs() > 100000 {
+            return false
+        }
+        let exp_rcvs = self.receivers.len() - 1
+        let srcs_links = self.by_source.find(id) else return exp_rcvs == 0 and self.sources.len() <= 1
+        if srcs_links.len() < exp_rcvs {
+            return false
+        }
+        let exp_srcs = self.sources.len() - 1
+        let rcvs_links = self.by_receiver.find(id) else return exp_srcs == 0 and exp_rcvs == 0
+        if rcvs_links.len() < exp_srcs {
+            return false
+        }
+        // Sample first source link to confirm `cur.(x, y, z)` already equals `(bx, by, bz)`.
+        if not srcs_links.is_empty() {
+            let at = self.link_idx.get(link_key(srcs_links[0], id)) else return false
+            let cur = self.links[at] else return false
+            if cur.kind != BLOCK or cur.x != bx or cur.y != by or cur.z != bz {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn note_beacons(mut self, bs: List<Beacon>) {
+        if self.any_limited {
+            return
+        }
+        for b in bs {
+            if b.spectator or not b.riders.is_empty() or b.transmit < 1000000.0 or b.receive < 1000000.0 {
+                self.any_limited = true
+                return
+            }
+        }
+    }
+
+    /// Combined `update_waypoint` + `update_player` sharing a single `beacon_index` pass.
+    pub fn update_moved(mut self, id: i32, do_source: bool, do_receiver: bool, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
+        if not bar {
+            return
+        }
+        self.note_beacons(bs)
+        let bidx = beacon_index(bs)
+        let idx = bidx.get(id) else return
+        if do_source and self.sources_set.contains(id) {
+            self.update_waypoint_with(id, idx, bs, bidx, bar, mut out)
+        }
+        if do_receiver {
+            self.update_player_with(id, idx, bs, bidx, bar, mut out)
+        }
     }
 
     /// `updateWaypoint`, as the player `source` moves: each link to them looked at again, then
     /// each receiver without one linked as it is.
     pub fn update_waypoint(mut self, source: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
-        if not self.sources.contains(source) {
+        if not self.sources_set.contains(source) or not bar {
             return
         }
-        var linked = List<i32>()
-        for l in self.links {
-            if l.source == source {
-                linked.push(l.receiver)
-            }
-        }
+        self.note_beacons(bs)
+        let bidx = beacon_index(bs)
+        let si = bidx.get(source) else return
+        self.update_waypoint_with(source, si, bs, bidx, bar, mut out)
+    }
+
+    fn update_waypoint_with(mut self, source: i32, si: usize, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
+        let linked = if let v = self.by_source.find(source) { v.copy() } else { List<i32>() }
         for r in linked {
-            self.update(r, source, bs, bar, mut out)
+            self.update_indexed(r, source, si, bs, bidx, bar, mut out)
         }
-        for r in self.receivers.copy() {
-            if self.link_at(r, source) == none {
-                self.create(r, source, bs, bar, mut out)
+        let expected = self.receivers.len() - (if self.receivers_set.contains(source) { 1usize } else { 0usize })
+        let have = if let v = self.by_source.find(source) { v.len() } else { 0usize }
+        if have < expected {
+            for r in self.receivers.copy() {
+                if r != source and not self.link_idx.contains(link_key(r, source)) {
+                    self.create_indexed(r, source, bs, bidx, bar, mut out)
+                }
             }
         }
     }
@@ -187,18 +311,27 @@ impl Waypoints {
     /// `updatePlayer`, as the player `p` moves: each of their links looked at again, then each
     /// source they've none to linked as it is.
     pub fn update_player(mut self, p: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
-        var linked = List<i32>()
-        for l in self.links {
-            if l.receiver == p {
-                linked.push(l.source)
-            }
+        if not bar {
+            return
         }
+        self.note_beacons(bs)
+        let bidx = beacon_index(bs)
+        let ri = bidx.get(p) else return
+        self.update_player_with(p, ri, bs, bidx, bar, mut out)
+    }
+
+    fn update_player_with(mut self, p: i32, ri: usize, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
+        let linked = if let v = self.by_receiver.find(p) { v.copy() } else { List<i32>() }
         for s in linked {
-            self.update(p, s, bs, bar, mut out)
+            self.update_for_receiver(p, ri, s, bs, bidx, bar, mut out)
         }
-        for s in self.sources.copy() {
-            if self.link_at(p, s) == none {
-                self.create(p, s, bs, bar, mut out)
+        let expected = self.sources.len() - (if self.sources_set.contains(p) { 1usize } else { 0usize })
+        let have = if let v = self.by_receiver.find(p) { v.len() } else { 0usize }
+        if have < expected {
+            for s in self.sources.copy() {
+                if p != s and not self.link_idx.contains(link_key(p, s)) {
+                    self.create_indexed(p, s, bs, bidx, bar, mut out)
+                }
             }
         }
     }
@@ -206,8 +339,10 @@ impl Waypoints {
     /// `remakeConnections` (CAL-165): each receiver linked to the player `source` as it is now,
     /// as their team changed.
     pub fn remake(mut self, source: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
+        self.note_beacons(bs)
+        let bidx = beacon_index(bs)
         for r in self.receivers.copy() {
-            self.create(r, source, bs, bar, mut out)
+            self.create_indexed(r, source, bs, bidx, bar, mut out)
         }
     }
 
@@ -216,45 +351,105 @@ impl Waypoints {
     /// keeps them in its own order by player, which with two players or more may tell them in
     /// another; with one, there are none.
     pub fn break_all(mut self, out: mut List<Told>) {
-        for l in self.links {
-            out.push(untracked(l))
+        for slot in self.links {
+            if let l = slot {
+                out.push(untracked(l))
+            }
         }
-        self.links = List<Link>()
+        self.links.clear()
+        self.link_idx.clear()
+        self.by_receiver.clear()
+        self.by_source.clear()
+        self.non_block_links = 0
     }
 
     /// `removePlayer`: the player `p` is told each waypoint they had is gone, their own's no
     /// longer tracked, and they receive none.
     pub fn remove_player(mut self, p: i32, out: mut List<Told>) {
-        var kept = List<Link>()
-        for l in self.links {
-            if l.receiver == p {
-                out.push(untracked(l))
-            } else {
-                kept.push(l.copy())
+        if let linked = self.by_receiver.remove(p) {
+            for s in linked {
+                let k = link_key(p, s)
+                if let at = self.link_idx.remove(k) {
+                    if let l = self.links[at].take() {
+                        if l.kind != BLOCK and self.non_block_links > 0 {
+                            self.non_block_links -= 1
+                        }
+                        out.push(untracked(l))
+                    }
+                }
+                if let rcvs = self.by_source.remove(s) {
+                    let next = without(rcvs, p)
+                    if not next.is_empty() {
+                        self.by_source.insert(s, next)
+                    }
+                }
             }
         }
-        self.links = kept
         self.untrack(p, mut out)
-        self.receivers = without(self.receivers, p)
+        if self.receivers_set.contains(p) {
+            self.receivers_set.remove(p)
+            self.receivers = without(self.receivers, p)
+        }
+    }
+
+    fn maybe_compact(mut self) {
+        if self.links.len() > 64 and self.link_idx.len() * 2 < self.links.len() {
+            var fresh = List<Link?>()
+            var idx = Map<i64, usize>()
+            for i in 0..self.links.len() {
+                if let l = self.links[i].take() {
+                    let k = link_key(l.receiver, l.source)
+                    idx.insert(k, fresh.len())
+                    fresh.push(some(l))
+                }
+            }
+            self.links = fresh
+            self.link_idx = idx
+        }
+    }
+
+    fn drop_link(mut self, receiver: i32, source: i32, at: usize) {
+        let k = link_key(receiver, source)
+        _ = self.link_idx.remove(k)
+        if let old = self.links[at].take() {
+            if old.kind != BLOCK and self.non_block_links > 0 {
+                self.non_block_links -= 1
+            }
+        }
+        if let srcs = self.by_receiver.remove(receiver) {
+            let next = without(srcs, source)
+            if not next.is_empty() {
+                self.by_receiver.insert(receiver, next)
+            }
+        }
+        if let rcvs = self.by_source.remove(source) {
+            let next = without(rcvs, receiver)
+            if not next.is_empty() {
+                self.by_source.insert(source, next)
+            }
+        }
     }
 
     // `createConnection`: the receiver linked to the source as it is now, and told of it, or,
     // where it can't be, an old link gone and the receiver told so.
-    fn create(mut self, receiver: i32, source: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
+    fn create_indexed(mut self, receiver: i32, source: i32, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
         if receiver == source or not bar {
             return
         }
-        let src = beacon(bs, source) else return
-        let rcv = beacon(bs, receiver) else return
-        match make_link(src, rcv) {
+        let si = bidx.get(source) else return
+        let ri = bidx.get(receiver) else return
+        match make_link(bs[si], bs[ri]) {
             some(l) => {
                 out.push(told(l, TRACK))
                 self.put(l)
             },
             none => {
-                if let at = self.link_at(receiver, source) {
-                    out.push(untracked(self.links[at]))
-                    _ = self.links.remove(at)
+                let k = link_key(receiver, source)
+                if let at = self.link_idx.get(k) {
+                    if let old = self.links[at] {
+                        out.push(untracked(old))
+                    }
+                    self.drop_link(receiver, source, at)
                 }
             },
         }
@@ -262,49 +457,97 @@ impl Waypoints {
 
     // `updateConnection`: a link that still holds tells the receiver where the source is now,
     // where that changed; one that's broken is made anew, or goes.
-    fn update(mut self, receiver: i32, source: i32, bs: List<Beacon>, bar: bool, out: mut List<Told>) {
+    fn update_indexed(mut self, receiver: i32, source: i32, si: usize, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
         if receiver == source or not bar {
             return
         }
-        let at = self.link_at(receiver, source) else return
-        let src = beacon(bs, source) else return
-        let rcv = beacon(bs, receiver) else return
-        if not broken(self.links[at], src, rcv) {
-            var l = self.links[at].copy()
-            if moved(mut l, src, rcv) {
-                out.push(told(l, UPDATE))
-                self.links[at] = l
-            }
+        let at = self.link_idx.get(link_key(receiver, source)) else return
+        let ri = bidx.get(receiver) else return
+        self.update_at(at, receiver, source, bs[si], bs[ri], mut out)
+    }
+
+    fn update_for_receiver(mut self, receiver: i32, ri: usize, source: i32, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
+        if receiver == source or not bar {
             return
         }
+        let at = self.link_idx.get(link_key(receiver, source)) else return
+        let si = bidx.get(source) else return
+        self.update_at(at, receiver, source, bs[si], bs[ri], mut out)
+    }
+
+    fn update_at(mut self, at: usize, receiver: i32, source: i32, src: Beacon, rcv: Beacon, out: mut List<Told>) {
+        if let cur = self.links[at] {
+            if cur.kind == BLOCK {
+                let (bx, by, bz) = block_of(src)
+                if bx == cur.x and by == cur.y and bz == cur.z and not ignores(src, rcv) {
+                    return
+                }
+            }
+        } else {
+            return
+        }
+        let cur = self.links[at].take() else return
+        if not broken(cur, src, rcv) {
+            var l = cur
+            if moved(mut l, src, rcv) {
+                out.push(told(l, UPDATE))
+            }
+            self.links[at] = some(l)
+            return
+        }
+        let cur_non_block = cur.kind != BLOCK
         match make_link(src, rcv) {
             some(l) => {
+                if cur_non_block and l.kind == BLOCK and self.non_block_links > 0 {
+                    self.non_block_links -= 1
+                } else if not cur_non_block and l.kind != BLOCK {
+                    self.non_block_links += 1
+                }
                 out.push(told(l, TRACK))
-                self.links[at] = l
+                self.links[at] = some(l)
             },
             none => {
-                out.push(untracked(self.links[at]))
-                _ = self.links.remove(at)
+                if cur_non_block and self.non_block_links > 0 {
+                    self.non_block_links -= 1
+                }
+                out.push(untracked(cur))
+                self.drop_link(receiver, source, at)
             },
         }
     }
 
     // Puts the link in, in place of any the receiver had to the source.
     fn put(mut self, l: own Link) {
-        if let at = self.link_at(l.receiver, l.source) {
-            self.links[at] = l
+        let receiver = l.receiver
+        let source = l.source
+        let is_non_block = l.kind != BLOCK
+        let k = link_key(receiver, source)
+        if let at = self.link_idx.get(k) {
+            var was_non_block = false
+            if let old = self.links[at] {
+                was_non_block = old.kind != BLOCK
+            }
+            if was_non_block and self.non_block_links > 0 {
+                self.non_block_links -= 1
+            }
+            if is_non_block {
+                self.non_block_links += 1
+            }
+            self.links[at] = some(l)
             return
         }
-        self.links.push(l)
-    }
-
-    fn link_at(self, receiver: i32, source: i32) -> usize? {
-        for i in 0..self.links.len() {
-            if self.links[i].receiver == receiver and self.links[i].source == source {
-                return some(i)
-            }
+        if is_non_block {
+            self.non_block_links += 1
         }
-        return none
+        let at = self.links.len()
+        self.links.push(some(l))
+        self.link_idx.insert(k, at)
+        var srcs = self.by_receiver.remove(receiver) ?? List<i32>()
+        srcs.push(source)
+        self.by_receiver.insert(receiver, srcs)
+        var rcvs = self.by_source.remove(source) ?? List<i32>()
+        rcvs.push(receiver)
+        self.by_source.insert(source, rcvs)
     }
 }
 
@@ -316,15 +559,6 @@ pub fn transmits(b: Beacon) -> bool {
 
 pub fn receives(b: Beacon) -> bool {
     return b.receive > 0.0
-}
-
-fn beacon(bs: List<Beacon>, id: i32) -> Beacon? {
-    for b in bs {
-        if b.id == id {
-            return some(b.copy())
-        }
-    }
-    return none
 }
 
 fn without(ids: List<i32>, id: i32) -> List<i32> {
