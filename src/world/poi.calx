@@ -288,6 +288,34 @@ impl Pois {
         return self.stored.len()
     }
 
+    /// How many chunks are currently tracked in `loaded` (CAL-593).
+    pub fn loaded_count(self) -> usize {
+        return self.loaded.len()
+    }
+
+    /// Evicts a clean, unloaded chunk from `loaded` and `stored` once its changes have been
+    /// flushed to `poi/` on disk (CAL-593). Dirty chunks and chunks holding an active village
+    /// center stay resident so village distance tracking and pending writes are never lost.
+    /// Subsequent queries reload the chunk transparently via `ensure_loaded`.
+    pub fn unload(mut self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        if not self.loaded.contains(k) or self.dirty_set.contains(k) {
+            return false
+        }
+        for i in 0..self.sections {
+            let key = section_key(pos.x, self.min_section + i, pos.z)
+            if self.centers.contains(key) {
+                return false
+            }
+        }
+        self.loaded.remove(k)
+        for i in 0..self.sections {
+            let key = section_key(pos.x, self.min_section + i, pos.z)
+            _ = self.stored.remove(key)
+        }
+        return true
+    }
+
     /// Whether `ensureLoadedAndValid` reads the chunk at `pos` at `EMPTY` now (CAL-526): one of
     /// its sections has no data, or data that isn't valid, `getOrLoad`'s `isValid`, and it hasn't
     /// been read so before, `loadedChunks.add`, which it then has.
@@ -335,14 +363,19 @@ impl Pois {
     }
 
     /// `unpackChunk`: the chunk at `pos`'s sections as `chunk` holds them, read from its `poi`
-    /// file, or none for a chunk with no file, unless they're known already. A chunk with a
-    /// section is then to be saved again: vanilla counts each it reads as upgraded, its
-    /// `versionChanged` comparing the tag it read with a new one made of it.
+    /// file, or none for a chunk with no file, unless they're known already. A chunk is marked
+    /// dirty only when its data version was upgraded, corrupt/clashing entries were repaired, or
+    /// a section is not yet valid (`!section.valid`), so reloading an already-valid evicted chunk
+    /// from `poi/` never triggers redundant disk writes (CAL-593).
     pub fn load(mut self, pos: ChunkPos, chunk: PoiChunk?) {
         if self.loaded.contains(pos.pack()) {
             return
         }
         self.loaded.insert(pos.pack())
+        let upgraded = match chunk {
+            some(c) => c.upgraded,
+            none => false,
+        }
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
             var section: PoiSection? = none
@@ -353,9 +386,11 @@ impl Pois {
             }
             // A section with no data isn't kept: what `stored` hasn't of a chunk `loaded` holds
             // has none (CAL-573).
-            if section != none {
-                self.set_dirty(pos)
-                self.stored.insert(key, section)
+            if let s = section {
+                if upgraded or not s.valid {
+                    self.set_dirty(pos)
+                }
+                self.stored.insert(key, some(s))
                 // `onSectionLoad`.
                 self.recheck(key)
             }
