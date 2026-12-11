@@ -6,7 +6,8 @@
 /// `dispatch`, `take_result` for a result too big for the plugin's buffer, the stub an unknown
 /// import gets, fuel and epoch budgets, the memory cap, capability gating the runtime does itself,
 /// panic and trap containment, per-worker `Store` pools under `parallel for`, hot reload with state
-/// handoff and rollback, Native <-> WASM and WASM <-> WASM calls, and the load errors.
+/// handoff and rollback, Native <-> WASM and WASM -> WASM calls through `PluginRouter`, and the
+/// load errors.
 module test.plugin_wasm
 
 import plugin.abi_v1.{
@@ -128,6 +129,31 @@ impl HostV1 for MockHost {
     }
 }
 
+/// A host with no heap state whose `server_tick` panics, for testing host-panic containment.
+struct PanickingHost {
+    token: CtxToken
+}
+
+impl HostV1 for PanickingHost {
+    fn invocation(self, ctx: CtxToken) -> Invocation? {
+        return if ctx.slot() == self.token.slot() {
+            some(Invocation { token: self.token, granted: CAPS_GRANTED, features: FEATURES_ALL })
+        } else {
+            none
+        }
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {}
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        return none
+    }
+
+    fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        panic("tick exploded")
+    }
+}
+
 /// A native plugin's entry point: it upper-cases its input into its output.
 struct NativeUpper {
     id: String
@@ -219,6 +245,14 @@ fn alerts_in_every_language() {
     for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
         check(missing.message(loc).contains("/srv/libwasmtime.so"), "the missing sidecar's message in {loc.code()}")
     }
+    let bad_export = WasmError.ExportShape(String("homes"), String("calcite_v1_plugin_abi"))
+    var export_msgs = Set<String>()
+    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+        let m = bad_export.message(loc)
+        check(m.contains("homes") and m.contains("calcite_v1_plugin_abi") and not m.contains("—"), "{loc.code()} export shape: {m}")
+        export_msgs.insert(m)
+    }
+    check(export_msgs.len() == 5, "each language words ExportShape its own way")
 }
 
 fn native_routing() {
@@ -278,6 +312,8 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 }
 
 const PLUGIN: str = #"
+import std.random.{Random}
+
 @import_module("calcite_v1", "log")
 extern "C" fn calcite_v1_log(ctx: u64, level: u32, message_ptr: *const u8, message_len: usize) -> i32
 @import_module("calcite_v1", "player_name")
@@ -297,6 +333,8 @@ extern "C" fn calcite_v1_server_tick(ctx: u64, out: *i64) -> i32
 @import_module("calcite_v1", "teleport_galaxy")
 extern "C" fn calcite_v1_teleport_galaxy(ctx: u64, x: u32) -> i32
 extern "C" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)
+extern "C" fn calx_write(stream: u32, ptr: *const u8, len: usize)
+extern "C" fn calx_random(ptr: *u8, len: usize)
 
 const VERSION: i32 = @VERSION@
 const ABI: u32 = @ABI@
@@ -339,6 +377,9 @@ fn on_load(ctx: u64) -> i32 {
     let input = read_input(ctx)
     if VERSION == 3 {
         return -10
+    }
+    if VERSION == 4 {
+        panic("load boom")
     }
     return i32.wrap(u64(u32.wrap(u64(input.len()))))
 }
@@ -428,6 +469,19 @@ fn tick(ctx: u64) -> i32 {
     return if status == 0 { i32.wrap(t[0]) } else { status }
 }
 
+fn print_hello() -> i32 {
+    println("hello from wasm")
+    return 0
+}
+
+fn random_pair() -> i32 {
+    var r1 = Random.system()
+    var r2 = Random.system()
+    let a = r1.next_u64()
+    let b = r2.next_u64()
+    return if a != b { 1 } else { 0 }
+}
+
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
     return match target {
@@ -443,6 +497,8 @@ fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
         10 => out_of_bounds(),
         11 => log_past_memory(ctx),
         12 => VERSION,
+        13 => print_hello(),
+        14 => random_pair(),
         _ => 0,
     }
 }
@@ -561,6 +617,11 @@ fn imports_and_results(rt: WasmRuntime, bytes: List<u8>) {
     same(ok_call(mut inst, mut slot, 11, 0, "a message past the memory"), STATUS_BAD_ARGUMENT, "a pointer past linear memory is refused, not read")
     same(ok_call(mut inst, mut slot, 2, 0, "player_set_game_mode"), STATUS_MISSING_CAPABILITY, "player_set_game_mode without player_admin")
     check(inst.calls == 5 and inst.host_calls() == 5 and inst.last_fuel > 0, "the instance counts calls, host calls and fuel: {inst.calls} {inst.host_calls()} {inst.last_fuel}")
+    same(ok_call(mut inst, mut slot, 13, 0, "println through calx_write"), 0, "println through calx_write")
+    let printed = inst.take_output()
+    check(printed.contains("hello from wasm"), "take_output captured calx_write: {printed}")
+    check(inst.take_output().is_empty(), "take_output drains the buffer")
+    same(ok_call(mut inst, mut slot, 14, 0, "Random.system through calx_random"), 1, "Random.system produces distinct values through calx_random")
     p.give_worker(SCOPE_REGION, 0, inst)
     check(p.pooled(SCOPE_REGION) == 1, "a healthy worker goes back to its pool")
 
@@ -630,6 +691,19 @@ fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
         same(ok_call(mut other, mut slot, 4, 1, "1 MiB in another worker's store"), 0, "worker {w}'s store has a memory of its own")
         tiny.give_worker(SCOPE_REGION, w, other)
     }
+
+    var hp = load(rt, "hostpanic", bytes.copy(), CAPS_GRANTED, WasmLimits {})
+    var hinst = worker(mut hp, SCOPE_REGION, 0)
+    var bad_slot: (dyn HostV1)? = some(PanickingHost { token: region_ctx() })
+    match fault_of(mut hinst, mut bad_slot, 9, 0, "a host panic in server_tick") {
+        Host(function, why) => check(function == "server_tick" and why == "tick exploded", "host panic: {function}: {why}"),
+        other => panic("a host panic gave {other}"),
+    }
+    check(hinst.poisoned, "a host panic poisons the instance")
+    hp.give_worker(SCOPE_REGION, 0, hinst)
+    check(hp.pooled(SCOPE_REGION) == 0, "a host-panicked worker isn't pooled")
+    var hfresh = worker(mut hp, SCOPE_REGION, 0)
+    same(ok_call(mut hfresh, mut slot, 9, 0, "a fresh worker after a host panic"), 1234, "a fresh worker works after a host panic")
 }
 
 struct Job {
@@ -674,7 +748,8 @@ fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
 
 fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
     let v2 = build(calx.copy(), dir.copy(), "v2", plugin_source(2, 0x10000))
-    let v3 = build(calx, dir, "v3", plugin_source(3, 0x10000))
+    let v3 = build(calx.copy(), dir.copy(), "v3", plugin_source(3, 0x10000))
+    let v4 = build(calx, dir, "v4", plugin_source(4, 0x10000))
     var slot: (dyn HostV1)? = some(mock(tokens()))
     var p = load(rt, "reload", v1, CAPS_GRANTED, WasmLimits {})
     match p.on_load(mut slot, load_ctx()) {
@@ -696,6 +771,21 @@ fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
     match p.on_call(mut slot, region_call(12, 0)) {
         ok(v) => same(v, 1, "a refused reload rolls back to version 1"),
         err(f) => panic("version 1 after a rollback: {f.alert(Locale.En)}"),
+    }
+
+    let panicking = rt.reload(p, v4, mut slot, global_ctx(), load_ctx())
+    match panicking.error {
+        some(Fault(f)) => match f.kind {
+            Panic(msg, _) => check(msg == "load boom", "a panicking reload's fault: {msg}"),
+            other => panic("a panicking reload gave {other}"),
+        },
+        _ => panic("a panicking reload should give WasmError.Fault"),
+    }
+    check(panicking.plugin.healthy(), "a panicking reload rolls back cleanly")
+    p = panicking.plugin
+    match p.on_call(mut slot, region_call(12, 0)) {
+        ok(v) => same(v, 1, "a panicking reload rolls back to version 1"),
+        err(f) => panic("version 1 after a panicking rollback: {f.alert(Locale.En)}"),
     }
 
     let done = rt.reload(p, v2, mut slot, global_ctx(), load_ctx())
@@ -740,6 +830,15 @@ fn cross_runtime(rt: WasmRuntime, bytes: List<u8>) {
     let reversed = output_of(mut rslot)
     check(reversed == "cba".to_bytes(), "the WASM plugin's output through the router")
 
+    var w2 = mock(tokens())
+    w2.input = reversed.copy()
+    var w2slot: (dyn HostV1)? = some(w2)
+    match router.call(String("wasm-caller"), mut w2slot, EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 8, input_len: 3 }) {
+        ok(s) => same(s, STATUS_OK, "WASM -> WASM through PluginRouter"),
+        err(f) => panic("WASM -> WASM through PluginRouter: {f.alert(Locale.En)}"),
+    }
+    check(output_of(mut w2slot) == "abc".to_bytes(), "the second WASM plugin reversed the first's output back")
+
     var next = mock(tokens())
     next.input = reversed
     var nslot: (dyn HostV1)? = some(next)
@@ -783,6 +882,28 @@ fn load_errors(rt: WasmRuntime, calx: String, dir: String) {
     match rt.load(String("tiny"), [0u8], CAPS_GRANTED, WasmLimits {}) {
         ok(_) => panic("one byte loaded"),
         err(_) => {},
+    }
+    let two_memories: List<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x05, 0x02, 0x00, 0x01, 0x00, 0x01]
+    match rt.load(String("two_memories"), two_memories, CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("a module with two memories loaded"),
+        err(_) => {},
+    }
+    let bad_export: List<u8> = [
+        0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x01, 0x60, 0x02, 0x7e, 0x7e, 0x02, 0x7e, 0x7e,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x19, 0x01, 0x15,
+        0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x70, 0x6c, 0x75, 0x67, 0x69, 0x6e, 0x5f, 0x61, 0x62, 0x69,
+        0x00, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x20, 0x01, 0x0b,
+    ]
+    match rt.load(String("bad_export"), bad_export, CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("a module with a wrong calcite_v1_plugin_abi signature loaded"),
+        err(e) => match e {
+            ExportShape(_, name) => check(name == "calcite_v1_plugin_abi", "bad export shape: {name}"),
+            _ => panic("wrong export signature should give ExportShape: {e.message(Locale.En)}"),
+        },
     }
 }
 
