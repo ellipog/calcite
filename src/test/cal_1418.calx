@@ -46,6 +46,7 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
+import std.env.{os}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Conn, Event, Net}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
@@ -152,7 +153,9 @@ fn test_level_poi_disk_load() {
     jobs.sync()
     jobs.close()
     var closed_waits = 0
-    while jobs.closing() > 0 and closed_waits < 200 {
+    while jobs.closing() > 0 and closed_waits < 2000 {
+        var ev = List<Event>()
+        net.poll(5i64, mut ev)
         _ = jobs.take_done()
         closed_waits += 1
     }
@@ -294,9 +297,11 @@ struct TestClient {
     teleport_id: i32 = 0
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     seen_packets: List<String> = List<String>()
+    loaded_chunks: Set<i64> = Set<i64>()
     added_entities: List<i32> = List<i32>()
     removed_entities: List<i32> = List<i32>()
-    boss_bar_events: i32 = 0
+    boss_added: List<Uuid> = List<Uuid>()
+    boss_removed: List<Uuid> = List<Uuid>()
 }
 
 impl TestClient {
@@ -304,12 +309,13 @@ impl TestClient {
         net.write(self.conn, self.codec.encode(payload)!)
     }
 
-    fn drain(mut self, net: Net) {
+    fn drain(mut self, net: Net) -> bool {
         let names = packet_names(State.Play, Bound.Clientbound)
+        var sent = false
         loop {
             let frame = match self.codec.next() {
                 ok(some(b)) => b,
-                _ => return,
+                _ => return sent,
             }
             var r = Reader.new(frame)
             let id = r.varint()!
@@ -342,6 +348,17 @@ impl TestClient {
                             var cw = Writer.new()
                             cw.f32(64.0f32)
                             self.send(net, named_packet(String("chunk_batch_received"), cw))
+                            sent = true
+                        } else if name == "level_chunk_with_light" {
+                            if let ok(cx) = r.i32() {
+                                if let ok(cz) = r.i32() {
+                                    self.loaded_chunks.insert(ChunkPos { x: cx, z: cz }.pack())
+                                }
+                            }
+                        } else if name == "forget_level_chunk" {
+                            if let ok(packed) = r.i64() {
+                                self.loaded_chunks.remove(packed)
+                            }
                         } else if name == "add_entity" {
                             if let ok(eid) = r.varint() {
                                 self.added_entities.push(eid)
@@ -355,7 +372,15 @@ impl TestClient {
                                 }
                             }
                         } else if name == "boss_event" {
-                            self.boss_bar_events += 1
+                            if let ok(bar) = r.uuid() {
+                                if let ok(op) = r.varint() {
+                                    if op == 0 {
+                                        self.boss_added.push(bar)
+                                    } else if op == 1 {
+                                        self.boss_removed.push(bar)
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -428,42 +453,56 @@ impl Harness {
         return Harness { net: net, port: port, server: server, client: none, folder: folder.copy() }
     }
 
+    fn drain_client(mut self) -> bool {
+        var sent = false
+        if let held = self.client.take() {
+            var c = held
+            sent = c.drain(self.net)
+            self.client = some(c)
+        }
+        return sent
+    }
+
     fn settle(mut self) {
+        let windows = os() == "windows"
+        let slow_ms = if windows { 10i64 } else { 5i64 }
+        let cap = if windows { 6000 } else { 12000 }
         var quiet = 0
         loop {
-            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
+            let busy = self.server.work_away() or self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            let wait_ms = if busy { 2i64 } else if quiet == 0 and not windows { 2i64 } else { slow_ms }
+            self.net.poll(wait_ms, mut events)
             if events.is_empty() {
+                if self.drain_client() {
+                    quiet = 0
+                    continue
+                }
                 quiet += 1
-                if (not busy and quiet >= 1) or quiet >= 2000 {
+                if (not busy and quiet >= 2) or quiet >= cap {
                     break
                 }
             } else {
                 quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                if let held = self.client.take() {
-                    var c = held
-                    match e {
-                        Event.Received(conn) => {
-                            if conn == c.conn {
-                                _ = c.codec.read_from(self.net, conn)
-                            }
-                        },
-                        _ => {},
+                for e in events {
+                    if self.server.handle(e, self.now) {
+                        continue
                     }
-                    self.client = some(c)
+                    if let held = self.client.take() {
+                        var c = held
+                        match e {
+                            Event.Received(conn) => {
+                                if conn == c.conn {
+                                    _ = c.codec.read_from(self.net, conn)
+                                }
+                            },
+                            _ => {},
+                        }
+                        self.client = some(c)
+                    }
                 }
+                _ = self.drain_client()
             }
-        }
-        if let held = self.client.take() {
-            var c = held
-            c.drain(self.net)
-            self.client = some(c)
         }
     }
 
@@ -482,6 +521,50 @@ impl Harness {
         self.settle()
     }
 
+    fn accept_pending_tp(mut self) -> bool {
+        var accepted = false
+        if let held = self.client.take() {
+            var c = held
+            if c.pending_tp {
+                c.pending_tp = false
+                var w = Writer.new()
+                w.varint(c.teleport_id)
+                w.f64(c.at.0)
+                w.f64(c.at.1)
+                w.f64(c.at.2)
+                w.f32(0.0f32)
+                w.f32(0.0f32)
+                c.send(self.net, named_packet(String("accept_teleportation"), w))
+                accepted = true
+            }
+            self.client = some(c)
+        }
+        if accepted {
+            self.settle()
+        }
+        return accepted
+    }
+
+    fn has_chunk(self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        return match self.client {
+            some(c) => c.loaded_chunks.contains(k),
+            none => false,
+        }
+    }
+
+    fn wait_chunk(mut self, pos: ChunkPos) {
+        _ = self.accept_pending_tp()
+        for _ in 0..200 {
+            if self.has_chunk(pos) {
+                return
+            }
+            self.tick()
+            _ = self.accept_pending_tp()
+        }
+        assert(self.has_chunk(pos), "timed out waiting for chunk ({pos.x}, {pos.z}) to be sent to client")
+    }
+
     fn join(mut self, name: String) {
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.client = some(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
@@ -496,6 +579,7 @@ impl Harness {
                 }
             }
         }
+        assert(match self.client { some(c) => c.finished, none => false }, "timed out waiting for login_finished")
         self.send(make_packet(ServerboundLoginAcknowledged {}, State.Login))
         if let held = self.client.take() {
             var c = held
@@ -513,35 +597,27 @@ impl Harness {
                 }
             }
         }
+        assert(match self.client { some(c) => c.finished, none => false }, "timed out waiting for finish_configuration")
         if let held = self.client.take() {
             var c = held
             c.state = State.Play
             self.client = some(c)
         }
         self.send(make_packet(ServerboundFinishConfiguration {}, State.Configuration))
-        self.tick()
-        if let held = self.client.take() {
-            var c = held
-            if c.pending_tp {
-                c.pending_tp = false
-                var w = Writer.new()
-                w.varint(c.teleport_id)
-                w.f64(c.at.0)
-                w.f64(c.at.1)
-                w.f64(c.at.2)
-                w.f32(0.0f32)
-                w.f32(0.0f32)
-                c.send(self.net, named_packet(String("accept_teleportation"), w))
+        var got_tp = false
+        for _ in 0..100 {
+            if self.accept_pending_tp() {
+                got_tp = true
+                break
             }
-            self.client = some(c)
+            self.tick()
         }
+        assert(got_tp, "timed out waiting for initial player_position")
         self.send(named_packet(String("player_loaded"), Writer.new()))
         var cw = Writer.new()
         cw.f32(64.0f32)
         self.send(named_packet(String("chunk_batch_received"), cw))
-        for _ in 0..5 {
-            self.tick()
-        }
+        self.wait_chunk(ChunkPos { x: 0, z: 0 })
     }
 
     fn console(mut self, cmd: String) -> String {
@@ -557,7 +633,8 @@ impl Harness {
             c.seen_packets.clear()
             c.added_entities.clear()
             c.removed_entities.clear()
-            c.boss_bar_events = 0
+            c.boss_added.clear()
+            c.boss_removed.clear()
             self.client = some(c)
         }
     }
@@ -585,14 +662,23 @@ impl Harness {
 fn test_network_tracking_and_flush(v: Vanilla) {
     let dir = "{TEST_DIR}/net_flush"
     var h = Harness.start(v, dir.copy(), none)
+    let gr_time = h.console(String("gamerule advance_time false"))
+    assert(gr_time.contains("false"), "gamerule advance_time false failed: {gr_time}")
+    let gr_mobs = h.console(String("gamerule spawn_mobs false"))
+    assert(gr_mobs.contains("false"), "gamerule spawn_mobs false failed: {gr_mobs}")
     h.join(String("Tester"))
-    _ = h.console(String("gamerule advance_time false"))
-    _ = h.console(String("gamerule spawn_mobs false"))
 
     // Summon a pig in accessible chunk (0, 0) -> client receives add_entity.
     h.clear_client_counts()
     let sreply = h.console(String("summon minecraft:pig 4 -60 4 \{NoAI:1b,Tags:[\"probe\"]\}"))
-    h.tick()
+    for _ in 0..20 {
+        if let c = h.client {
+            if not c.added_entities.is_empty() {
+                break
+            }
+        }
+        h.tick()
+    }
     let added = match h.client { some(c) => c.added_entities.copy(), none => List<i32>() }
     assert(added.len() == 1, "expected 1 add_entity for summoned pig, got {added.len()} (reply={sreply})")
     let pig_id = added[0]
@@ -641,11 +727,6 @@ fn test_network_tracking_and_flush(v: Vanilla) {
         if tp_reply.contains("Teleported") {
             break
         }
-        var ev = List<Event>()
-        h.net.poll(5i64, mut ev)
-        for e in ev {
-            _ = h.server.handle(e, h.now)
-        }
     }
     assert(tp_reply.contains("Teleported"), "pig did not reload after forceload add 300 4: {tp_reply}")
     h.tick()
@@ -663,65 +744,58 @@ fn test_network_tracking_and_flush(v: Vanilla) {
 fn test_pending_read_stop_tracking(v: Vanilla) {
     let dir = "{TEST_DIR}/pending_stop"
     var h = Harness.start(v, dir.copy(), some(ChunkPos { x: 5, z: 0 }))
+    let gr_time = h.console(String("gamerule advance_time false"))
+    assert(gr_time.contains("false"), "gamerule advance_time false failed: {gr_time}")
+    let gr_mobs = h.console(String("gamerule spawn_mobs false"))
+    assert(gr_mobs.contains("false"), "gamerule spawn_mobs false failed: {gr_mobs}")
     h.join(String("Watcher"))
-    _ = h.console(String("gamerule advance_time false"))
-    _ = h.console(String("gamerule spawn_mobs false"))
 
     // Move Watcher to chunk (3, 0) so chunk (5, 0) is inside view distance 3 (becomes FULL and
     // triggers async entity read of the corrupt chunk, which stays PENDING).
     _ = h.console(String("tp Watcher 48 -60 0"))
-    for _ in 0..8 {
-        h.tick()
-        if let held = h.client.take() {
-            var c = held
-            if c.pending_tp {
-                c.pending_tp = false
-                var w = Writer.new()
-                w.varint(c.teleport_id)
-                w.f64(c.at.0)
-                w.f64(c.at.1)
-                w.f64(c.at.2)
-                w.f32(0.0f32)
-                w.f32(0.0f32)
-                c.send(h.net, named_packet(String("accept_teleportation"), w))
-            }
-            h.client = some(c)
-        }
-    }
+    h.wait_chunk(ChunkPos { x: 5, z: 0 })
+    h.tick()
 
     // Summon a wither in chunk (5, 0) while chunk (5, 0)'s entity read is PENDING.
     h.clear_client_counts()
-    _ = h.console(String("summon minecraft:wither 84 -60 0 \{NoAI:1b\}"))
-    h.tick()
+    let sreply = h.console(String("summon minecraft:wither 84 -60 0 \{NoAI:1b\}"))
+    for _ in 0..50 {
+        let tracked = match h.client {
+            some(c) => not c.added_entities.is_empty() and not c.boss_added.is_empty(),
+            none => false,
+        }
+        if tracked {
+            break
+        }
+        h.tick()
+    }
     let added = match h.client { some(c) => c.added_entities.copy(), none => List<i32>() }
-    assert(not added.is_empty(), "expected wither in chunk (5, 0) to be tracked by Watcher")
+    let added_bars = match h.client { some(c) => c.boss_added.copy(), none => List<Uuid>() }
+    assert(added.len() == 1, "expected 1 wither add_entity in chunk (5, 0), got {added.len()} (reply={sreply})")
+    assert(added_bars.len() == 1, "expected 1 wither boss bar Add in chunk (5, 0), got {added_bars.len()} (reply={sreply})")
     let wither_id = added[0]
+    let wither_bar = added_bars[0]
 
     // Teleport Watcher far away so chunk (5, 0) drops from accessible to HIDDEN while PENDING.
     h.clear_client_counts()
     _ = h.console(String("tp Watcher -200 -60 0"))
-    for _ in 0..6 {
-        h.tick()
-        if let held = h.client.take() {
-            var c = held
-            if c.pending_tp {
-                c.pending_tp = false
-                var w = Writer.new()
-                w.varint(c.teleport_id)
-                w.f64(c.at.0)
-                w.f64(c.at.1)
-                w.f64(c.at.2)
-                w.f32(0.0f32)
-                w.f32(0.0f32)
-                c.send(h.net, named_packet(String("accept_teleportation"), w))
-            }
-            h.client = some(c)
+    _ = h.accept_pending_tp()
+    for _ in 0..100 {
+        let gone = not h.has_chunk(ChunkPos { x: 5, z: 0 }) and match h.client {
+            some(c) => c.removed_entities.contains(wither_id) and c.boss_removed.contains(wither_bar),
+            none => false,
         }
+        if gone {
+            break
+        }
+        h.tick()
+        _ = h.accept_pending_tp()
     }
+    h.tick()
     let removed = match h.client { some(c) => c.removed_entities.copy(), none => List<i32>() }
-    let boss_events = match h.client { some(c) => c.boss_bar_events, none => 0 }
+    let removed_bars = match h.client { some(c) => c.boss_removed.copy(), none => List<Uuid>() }
     assert(removed.contains(wither_id), "wither {wither_id} in PENDING chunk (5, 0) was NOT untracked on dropping to HIDDEN")
-    assert(boss_events > 0, "wither boss bar in PENDING chunk (5, 0) was NOT removed on dropping to HIDDEN")
+    assert(removed_bars.contains(wither_bar), "wither boss bar in PENDING chunk (5, 0) was NOT removed on dropping to HIDDEN")
 
     h.stop()
     println("ok pending read stop tracking")

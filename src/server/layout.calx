@@ -28,13 +28,24 @@ pub struct Placed {
     pub slot: usize = 0
 }
 
-/// A region: its ID, its dimension, and its players, by entity ID, ascending, with where the
-/// server keeps each.
+/// A non-player ticking chunk ticket anchor: its dimension, the chunk it sits on, and its ticking
+/// footprint radius in chunks (for example `32 - level` for tickets with `level <= 32`, D47).
+pub struct TicketAnchor {
+    pub dim: usize
+    pub x: i32
+    pub z: i32
+    pub radius: i32 = 0
+}
+
+/// A region: its ID, its dimension, its players (by entity ID, ascending, with where the server
+/// keeps each), and its non-player ticking ticket anchors (by dimension, chunk x, chunk z,
+/// ascending).
 pub struct Region {
     pub id: u32
     pub dim: usize
     pub players: List<i32>
     pub slots: List<usize> = List<usize>()
+    pub tickets: List<TicketAnchor> = List<TicketAnchor>()
 }
 
 /// The regions, by ID, ascending.
@@ -42,9 +53,10 @@ pub struct Layout {
     pub regions: List<Region> = List<Region>()
     // The next new region's ID.
     next_id: u32 = 1
-    // What the regions were worked out from, by entity ID, so an unchanged world isn't worked
-    // out again.
+    // What the regions were worked out from, by entity ID and normalized ticket anchors, so an
+    // unchanged world isn't worked out again.
     placed: List<Placed> = List<Placed>()
+    tickets: List<TicketAnchor> = List<TicketAnchor>()
 }
 
 impl Layout {
@@ -58,35 +70,80 @@ impl Layout {
     /// in that no part before it kept, the parts in the order of their first players, or a new
     /// one. Gives whether the regions changed.
     pub fn update(mut self, placed: List<Placed>) -> bool {
+        return self.update_with_tickets(placed, List<TicketAnchor>())
+    }
+
+    /// The regions of the players `placed` and non-player ticking chunk ticket anchors `tickets`,
+    /// in any order (D47, D53, D2272). Two anchors in the same dimension whose footprints come
+    /// within `MERGE_DISTANCE` chunks on both axes share a region. Parts with players come first
+    /// by smallest entity ID, followed by ticket-only parts by smallest `(dim, x, z)`; each keeps
+    /// the smallest untaken previous region ID among its players and tickets, or gets a new ID.
+    /// Gives whether the regions changed.
+    pub fn update_with_tickets(mut self, placed: List<Placed>, tickets: List<TicketAnchor>) -> bool {
         var now = placed.copy()
         now.sort()
-        if same(now, self.placed) {
+        let now_tickets = normalize_tickets(tickets)
+        if same(now, self.placed) and same_tickets(now_tickets, self.tickets) {
             return false
         }
-        let parts = connected(now)
-        // Each player's region before, by entity ID.
-        var before = Map<i32, u32>()
+        var anchors = List<Anchor>()
+        for p in now {
+            anchors.push(Anchor { dim: p.dim, x: p.x, z: p.z, radius: p.simulation.max(0) })
+        }
+        for t in now_tickets {
+            anchors.push(Anchor { dim: t.dim, x: t.x, z: t.z, radius: t.radius.max(0) })
+        }
+        let parts = connected(anchors)
+        // Each player's and ticket anchor's region before, by entity ID and `(dim, pack(x, z))`.
+        var before_players = Map<i32, u32>()
+        var before_tickets = List<Map<i64, u32>>()
         for r in self.regions {
             for p in r.players {
-                before.insert(p, r.id)
+                before_players.insert(p, r.id)
+            }
+            if not r.tickets.is_empty() {
+                while before_tickets.len() <= r.dim {
+                    before_tickets.push(Map<i64, u32>())
+                }
+                for t in r.tickets {
+                    before_tickets[r.dim].insert(pack(t.x, t.z), r.id)
+                }
             }
         }
-        // The parts in the order of their first players, which have the smallest entity IDs, so
-        // the part with the longest-joined player of a region that split keeps its ID.
+        let player_count = now.len()
+        // The parts in the order of their first anchors: players by smallest entity ID first, then
+        // ticket-only parts by smallest `(dim, x, z)`.
         var taken = Set<u32>()
         var made = List<Region>()
         for part in parts {
             var players = List<i32>()
             var slots = List<usize>()
+            var part_tickets = List<TicketAnchor>()
             var keep: u32? = none
             for i in part {
-                players.push(now[i].player)
-                slots.push(now[i].slot)
-                if let id = before.get(now[i].player) {
-                    if not taken.contains(id) {
-                        keep = match keep {
-                            some(k) => some(if id < k { id } else { k }),
-                            none => some(id),
+                if i < player_count {
+                    let p = now[i]
+                    players.push(p.player)
+                    slots.push(p.slot)
+                    if let id = before_players.get(p.player) {
+                        if not taken.contains(id) {
+                            keep = match keep {
+                                some(k) => some(if id < k { id } else { k }),
+                                none => some(id),
+                            }
+                        }
+                    }
+                } else {
+                    let t = now_tickets[i - player_count]
+                    part_tickets.push(t)
+                    if t.dim < before_tickets.len() {
+                        if let id = before_tickets[t.dim].get(pack(t.x, t.z)) {
+                            if not taken.contains(id) {
+                                keep = match keep {
+                                    some(k) => some(if id < k { id } else { k }),
+                                    none => some(id),
+                                }
+                            }
                         }
                     }
                 }
@@ -100,12 +157,13 @@ impl Layout {
                 },
             }
             taken.insert(id)
-            made.push(Region { id: id, dim: now[part[0]].dim, players: players, slots: slots })
+            made.push(Region { id: id, dim: anchors[part[0]].dim, players: players, slots: slots, tickets: part_tickets })
         }
         made.sort()
         let changed = not same_regions(made, self.regions)
         self.regions = made
         self.placed = now
+        self.tickets = now_tickets
         return changed
     }
 
@@ -120,50 +178,120 @@ impl Layout {
         }
         return none
     }
+
+    /// The place in `regions` of the region holding the ticket anchor at `(dim, x, z)`, or `none`
+    /// if none does.
+    pub fn region_of_ticket(self, dim: usize, x: i32, z: i32) -> usize? {
+        for i in 0..self.regions.len() {
+            if self.regions[i].dim != dim {
+                continue
+            }
+            for t in self.regions[i].tickets {
+                if t.x == x and t.z == z {
+                    return some(i)
+                }
+            }
+        }
+        return none
+    }
+}
+
+/// Whether two ticking footprints in `dim_a` and `dim_b`, centered on `(x_a, z_a)` and `(x_b, z_b)`
+/// with radii `radius_a` and `radius_b`, are near enough to share a region (D47, D53, D2272).
+pub fn near_footprint(dim_a: usize, x_a: i32, z_a: i32, radius_a: i32, dim_b: usize, x_b: i32, z_b: i32, radius_b: i32) -> bool {
+    if dim_a != dim_b {
+        return false
+    }
+    let reach = i64(radius_a.max(0)) + i64(radius_b.max(0)) + i64(MERGE_DISTANCE)
+    return abs64(i64(x_a) - i64(x_b)) <= reach and abs64(i64(z_a) - i64(z_b)) <= reach
 }
 
 /// Whether the players `a` and `b` are near enough to be in one region: in one dimension, with
 /// chunks of their simulation footprints closer than `MERGE_DISTANCE` on both axes.
 pub fn near(a: Placed, b: Placed) -> bool {
-    if a.dim != b.dim {
-        return false
-    }
-    let reach = i64(a.simulation.max(0)) + i64(b.simulation.max(0)) + i64(MERGE_DISTANCE)
-    return abs64(i64(a.x) - i64(b.x)) <= reach and abs64(i64(a.z) - i64(b.z)) <= reach
+    return near_footprint(a.dim, a.x, a.z, a.simulation, b.dim, b.x, b.z, b.simulation)
 }
 
-// The parts of `placed`, sorted by entity ID, whose players are near each other, each as the
-// places of its players, ascending, and the parts in the order of their first players.
+/// Normalizes `tickets`: clamps negative radii to 0, sorts by `(dim, x, z)`, and collapses
+/// duplicate chunk coordinates by keeping the largest radius.
+pub fn normalize_tickets(tickets: List<TicketAnchor>) -> List<TicketAnchor> {
+    if tickets.is_empty() {
+        return List<TicketAnchor>()
+    }
+    var sorted = List<TicketAnchor>()
+    for t in tickets {
+        sorted.push(TicketAnchor { dim: t.dim, x: t.x, z: t.z, radius: t.radius.max(0) })
+    }
+    sorted.sort()
+    var out = List<TicketAnchor>()
+    for t in sorted {
+        let n = out.len()
+        if n > 0 and out[n - 1].dim == t.dim and out[n - 1].x == t.x and out[n - 1].z == t.z {
+            out[n - 1].radius = t.radius
+        } else {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+/// Whether two normalized ticket anchor lists are identical.
+pub fn same_tickets(a: List<TicketAnchor>, b: List<TicketAnchor>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].dim != b[i].dim or a[i].x != b[i].x or a[i].z != b[i].z or a[i].radius != b[i].radius {
+            return false
+        }
+    }
+    return true
+}
+
+// A player or ticket anchor as `connected` sees it.
+struct Anchor {
+    dim: usize
+    x: i32
+    z: i32
+    radius: i32
+}
+
+fn near_anchor(a: Anchor, b: Anchor) -> bool {
+    return near_footprint(a.dim, a.x, a.z, a.radius, b.dim, b.x, b.z, b.radius)
+}
+
+// The parts of `anchors` whose footprints are near each other, each as the places of its anchors,
+// ascending, and the parts in the order of their first anchors.
 //
-// The players go into square cells as wide as the least any two can reach, so two in one cell are
+// The anchors go into square cells as wide as the least any two can reach, so two in one cell are
 // always near, and one cell's are one part from the start. Then each cell is compared only with
 // those as close as the most any two can reach, and only while they're in different parts, so
-// players crowded together cost little more than sorting them, and so do players far apart.
-fn connected(placed: List<Placed>) -> List<List<usize>> {
-    let n = placed.len()
+// anchors crowded together cost little more than sorting them, and so do anchors far apart.
+fn connected(anchors: List<Anchor>) -> List<List<usize>> {
+    let n = anchors.len()
     var root = List<usize>()
     var widest: i32 = 0
     var narrowest = i32.MAX
     for i in 0..n {
         root.push(i)
-        let sim = placed[i].simulation.max(0)
-        widest = widest.max(sim)
-        narrowest = narrowest.min(sim)
+        let r = anchors[i].radius.max(0)
+        widest = widest.max(r)
+        narrowest = narrowest.min(r)
     }
     if n < 2 {
         return parts_of(mut root)
     }
-    // Two players in one cell are less than `side` apart on both axes, and `near` lets them be
-    // as far as their simulation distances and the distance between them; cells more than `reach`
-    // apart are further apart than any two can be.
+    // Two anchors in one cell are less than `side` apart on both axes, and `near_anchor` lets them
+    // be as far as their radii and the merge distance; cells more than `reach` apart are further
+    // apart than any two can be.
     let side = i64(narrowest) * 2 + i64(MERGE_DISTANCE)
     let reach = (i64(widest) * 2 + i64(MERGE_DISTANCE) + side - 1) / side
     var cells = List<(usize, i64, i64, usize)>()
     for i in 0..n {
-        cells.push((placed[i].dim, floor_div(i64(placed[i].x), side), floor_div(i64(placed[i].z), side), i))
+        cells.push((anchors[i].dim, floor_div(i64(anchors[i].x), side), floor_div(i64(anchors[i].z), side), i))
     }
     cells.sort()
-    // Each cell's run of players: where it starts, and its cell.
+    // Each cell's run of anchors: where it starts, and its cell.
     var starts = List<usize>()
     for c in 0..n {
         if c == 0 or cells[c].0 != cells[c - 1].0 or cells[c].1 != cells[c - 1].1 or cells[c].2 != cells[c - 1].2 {
@@ -183,7 +311,7 @@ fn connected(placed: List<Placed>) -> List<List<usize>> {
                 var p = starts[a]
                 while p < starts[a + 1] {
                     var q = starts[b]
-                    while q < starts[b + 1] and not near(placed[cells[p].3], placed[cells[q].3]) {
+                    while q < starts[b + 1] and not near_anchor(anchors[cells[p].3], anchors[cells[q].3]) {
                         q += 1
                     }
                     if q < starts[b + 1] {
@@ -254,6 +382,13 @@ impl Order for Placed {
     }
 }
 
+// By dimension, chunk x, chunk z, then radius.
+impl Order for TicketAnchor {
+    fn cmp(self, other: Self) -> Ordering {
+        return (self.dim, self.x, self.z, self.radius).cmp((other.dim, other.x, other.z, other.radius))
+    }
+}
+
 // By ID.
 impl Order for Region {
     fn cmp(self, other: Self) -> Ordering {
@@ -278,11 +413,15 @@ fn same_regions(a: List<Region>, b: List<Region>) -> bool {
         return false
     }
     for i in 0..a.len() {
-        if a[i].id != b[i].id or a[i].dim != b[i].dim or a[i].players != b[i].players {
+        if a[i].id != b[i].id or a[i].dim != b[i].dim or a[i].players != b[i].players or not same_tickets(a[i].tickets, b[i].tickets) {
             return false
         }
     }
     return true
+}
+
+fn pack(x: i32, z: i32) -> i64 {
+    return (i64(x) & 0xFFFFFFFF) | ((i64(z) & 0xFFFFFFFF) << 32)
 }
 
 // `v / d` rounded down, for `d` above 0.
