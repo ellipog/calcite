@@ -3,21 +3,24 @@ module rig.runner.pick
 // Picks the minimal set of protocol sessions affected by a git diff using the function-level
 // touch map recorded by rig/runner/touch_map.calx (CAL-669).
 //
-//     calx rig/runner/pick.calx [BASE..HEAD] [--map PATH] [--threshold FLOAT] [--json] [--out PATH]
+//     calx rig/runner/pick.calx [BASE..HEAD] [--map PATH] [--threshold FLOAT] [--allow-stale]
+//                               [--json] [--out PATH]
 //
 // Inspects `git diff -U0` (for BASE..HEAD, or working tree vs HEAD when omitted):
 // - Maps modified/added/deleted `.calx` files under `src/` (excluding `src/test/` and `src/rig/`)
 //   to their modified canonical function names (`fn_name`, `Type.method`, `Type.Trait.method`),
-//   with a file-level fallback for top-level struct/const/enum/import edits.
+//   with a file-level + cross-file importer fallback for top-level struct/const/enum/import edits.
 // - Detects sessions directly added or edited in `src/rig/session.calx`,
 //   `rig/runner/session_configs.calx`, and `rig/fixtures/*.txt`.
-// - Looks up touched functions and files in `build/rig/touch-map.json`.
+// - Looks up touched functions and files in `build/rig/touch-map.json`, automatically including
+//   any known session missing from (or marked failed in) the touch map whenever `src/` changes.
 // - Escalates to the full session set with a clear `full: ...` reason when shared core code is
-//   changed, an unmapped `src/` file is changed, shared harness/config helpers are changed, or
-//   the matched share of mapped sessions exceeds `--threshold` (default 0.5).
+//   changed, an unmapped `src/` file is changed, rig/oracle/build/tool files are changed, the
+//   touch map commit is stale relative to BASE (unless `--allow-stale`), shared harness/config
+//   helpers are changed, or the matched share of mapped sessions exceeds `--threshold` (default 0.5).
 
 import std.cli.{cli}
-import std.fs.{exists, is_file, make_dir_all, read_text, write_text}
+import std.fs.{exists, glob, is_file, make_dir_all, read_text, write_text}
 import std.json
 import std.json.{Json}
 import std.path
@@ -40,6 +43,8 @@ pub struct TouchMap {
     pub version: i64
     pub commit: String
     pub sessions: List<String>
+    pub session_commits: LinkedMap<String, String>
+    pub failed_sessions: List<String>
     pub files: LinkedMap<String, LinkedMap<String, List<usize>>>
 }
 
@@ -82,8 +87,29 @@ pub struct PickResult {
     pub sessions: List<String>
     pub direct_sessions: List<String>
     pub code_sessions: List<String>
+    pub unmapped_sessions: List<String>
     pub touched: List<TouchedFile>
     pub unmatched_functions: List<String>
+}
+
+/// Options controlling staleness checks, threshold escalation, and cross-file importer lookup.
+pub struct PickOptions {
+    pub threshold: f64
+    pub base_commit: String
+    pub allow_stale: bool
+    pub commit_src_changed: Map<String, bool>
+    pub importers: Map<String, List<String>>
+}
+
+/// Default `PickOptions` with the given escalation `threshold` and no base-commit check.
+pub fn default_pick_options(threshold: f64) -> PickOptions {
+    return PickOptions {
+        threshold: threshold,
+        base_commit: String(""),
+        allow_stale: false,
+        commit_src_changed: Map<String, bool>(),
+        importers: Map<String, List<String>>(),
+    }
 }
 
 // ---- Byte helpers ----
@@ -584,6 +610,8 @@ pub fn empty_touch_map() -> TouchMap {
         version: 1,
         commit: String(""),
         sessions: [],
+        session_commits: LinkedMap<String, String>(),
+        failed_sessions: [],
         files: LinkedMap<String, LinkedMap<String, List<usize>>>(),
     }
 }
@@ -602,6 +630,26 @@ pub fn touch_map_from_json(text: String) -> TouchMap ! String {
         for item in arr {
             if let s = item.as_str() {
                 sessions.push(s)
+            }
+        }
+    }
+    var session_commits = LinkedMap<String, String>()
+    if let Json.Object(scobj) = root_val.get(String("session_commits")) ?? Json.Object(LinkedMap<String, Json>()) {
+        for (s_name, c_val) in scobj {
+            if let c_str = c_val.as_str() {
+                if not c_str.is_empty() {
+                    session_commits.insert(s_name.copy(), c_str)
+                }
+            }
+        }
+    }
+    var failed_sessions: List<String> = []
+    if let Json.Array(farr) = root_val.get(String("failed_sessions")) ?? Json.Array([]) {
+        for item in farr {
+            if let s = item.as_str() {
+                if not s.is_empty() and not failed_sessions.contains(s.copy()) {
+                    failed_sessions.push(s)
+                }
             }
         }
     }
@@ -628,7 +676,14 @@ pub fn touch_map_from_json(text: String) -> TouchMap ! String {
             }
         }
     }
-    return TouchMap { version: version, commit: commit, sessions: sessions, files: files }
+    return TouchMap {
+        version: version,
+        commit: commit,
+        sessions: sessions,
+        session_commits: session_commits,
+        failed_sessions: failed_sessions,
+        files: files,
+    }
 }
 
 /// Serializes `m` as compact, deterministic JSON.
@@ -643,6 +698,40 @@ pub fn touch_map_to_json(m: TouchMap) -> String {
         sess_arr.push(Json.Str(s.copy()))
     }
     root_obj.insert(String("sessions"), Json.Array(sess_arr))
+
+    if not m.session_commits.is_empty() {
+        var sc_keys: List<String> = []
+        for (k, _) in m.session_commits {
+            sc_keys.push(k.copy())
+        }
+        sc_keys.sort()
+        var sc_obj = LinkedMap<String, Json>()
+        for k in sc_keys {
+            let v = m.session_commits[k.copy()].copy()
+            if not v.is_empty() {
+                sc_obj.insert(k.copy(), Json.Str(v))
+            }
+        }
+        if not sc_obj.is_empty() {
+            root_obj.insert(String("session_commits"), Json.Object(sc_obj))
+        }
+    }
+
+    if not m.failed_sessions.is_empty() {
+        var failed_sorted = m.failed_sessions.copy()
+        failed_sorted.sort()
+        var failed_arr: List<Json> = []
+        var prev_f = String("")
+        for f in failed_sorted {
+            if not f.is_empty() and f != prev_f {
+                failed_arr.push(Json.Str(f.copy()))
+                prev_f = f.copy()
+            }
+        }
+        if not failed_arr.is_empty() {
+            root_obj.insert(String("failed_sessions"), Json.Array(failed_arr))
+        }
+    }
 
     var file_keys: List<String> = []
     for (k, _) in m.files {
@@ -678,15 +767,40 @@ pub fn touch_map_to_json(m: TouchMap) -> String {
     return "{compact(Json.Object(root_obj))}\n"
 }
 
-/// Merges newly recorded per-session coverage `updates` (`session -> file -> functions`) into
-/// `base`, replacing prior entries for any session present in `updates` and preserving untouched
-/// sessions.
-pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<String, List<String>>>, commit: String) -> TouchMap {
-    // Expand `base` into `session -> file -> Set<fn>` for every session NOT replaced by `updates`.
+/// Merges newly recorded per-session coverage `updates` (`session -> file -> functions`) and
+/// explicitly failed sessions `failed` into `base`, replacing prior entries for any session in
+/// `updates` or `failed` and preserving untouched sessions and their original commits.
+/// Top-level `commit` only advances to `commit` when no older sessions were carried over from
+/// `base`; per-session commits are always recorded in `session_commits`.
+pub fn merge_touch_maps_with_failed(
+    base: TouchMap,
+    updates: LinkedMap<String, LinkedMap<String, List<String>>>,
+    failed: List<String>,
+    commit: String,
+) -> TouchMap {
+    var failed_now = Set<String>()
+    for f in failed {
+        if not f.is_empty() {
+            failed_now.insert(f.copy())
+        }
+    }
+
+    // Expand `base` into `session -> file -> Set<fn>` for every session NOT replaced or failed.
     var per_session = LinkedMap<String, LinkedMap<String, Set<String>>>()
+    var raw_commits = Map<String, String>()
+    var has_carried_over = false
     for s in base.sessions {
-        if not updates.contains(s.copy()) {
+        if not updates.contains(s.copy()) and not failed_now.contains(s.copy()) {
             per_session.insert(s.copy(), LinkedMap<String, Set<String>>())
+            has_carried_over = true
+            let prev_c = if base.session_commits.contains(s.copy()) and not base.session_commits[s.copy()].is_empty() {
+                base.session_commits[s.copy()].copy()
+            } else {
+                base.commit.copy()
+            }
+            if not prev_c.is_empty() {
+                raw_commits.insert(s.copy(), prev_c)
+            }
         }
     }
     for (file_path, fns) in base.files {
@@ -696,7 +810,7 @@ pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<Str
                     continue
                 }
                 let s = base.sessions[idx].copy()
-                if updates.contains(s.copy()) {
+                if updates.contains(s.copy()) or failed_now.contains(s.copy()) {
                     continue
                 }
                 if not per_session[s.copy()].contains(file_path.copy()) {
@@ -706,6 +820,7 @@ pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<Str
             }
         }
     }
+
     // Insert updated sessions.
     for (s, file_map) in updates {
         var copied = LinkedMap<String, Set<String>>()
@@ -717,17 +832,37 @@ pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<Str
             copied.insert(file_path.copy(), set)
         }
         per_session.insert(s.copy(), copied)
+        if not commit.is_empty() {
+            raw_commits.insert(s.copy(), commit.copy())
+        }
     }
 
-    // Build sorted session list and index lookup.
+    // Track failed sessions explicitly: retain unresolved prior failures plus new failures,
+    // clearing any session that just succeeded in `updates`.
+    var merged_failed_set = Set<String>()
+    for s in base.failed_sessions {
+        if not s.is_empty() and not updates.contains(s.copy()) {
+            merged_failed_set.insert(s.copy())
+        }
+    }
+    for s in failed {
+        if not s.is_empty() and not updates.contains(s.copy()) {
+            merged_failed_set.insert(s.copy())
+        }
+    }
+    let failed_sessions = sorted_unique(merged_failed_set)
+
+    // Build sorted session list and per-session commit map.
     var sessions: List<String> = []
     for (s, _) in per_session {
         sessions.push(s.copy())
     }
     sessions.sort()
-    var session_idx = Map<String, usize>()
-    for idx in 0..sessions.len() {
-        session_idx.insert(sessions[idx].copy(), idx)
+    var session_commits = LinkedMap<String, String>()
+    for s in sessions {
+        if raw_commits.contains(s.copy()) {
+            session_commits.insert(s.copy(), raw_commits[s.copy()].copy())
+        }
     }
 
     // Build inverse index `file -> fn -> sorted session indices`.
@@ -747,8 +882,38 @@ pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<Str
         }
     }
 
-    let final_commit = if commit.is_empty() { base.commit.copy() } else { commit.copy() }
-    return TouchMap { version: 1, commit: final_commit, sessions: sessions, files: files }
+    // Only advance top-level `commit` when every session in the merged map was recorded at
+    // `commit` (or no older sessions were carried over from `base`). Otherwise preserve
+    // `base.commit` so staleness checks still see the older carried-over baseline.
+    var all_at_new_commit = not commit.is_empty() and not sessions.is_empty()
+    for s in sessions {
+        if not raw_commits.contains(s.copy()) or raw_commits[s.copy()] != commit {
+            all_at_new_commit = false
+            break
+        }
+    }
+    let final_commit = if all_at_new_commit {
+        commit.copy()
+    } else if not has_carried_over {
+        if commit.is_empty() { base.commit.copy() } else { commit.copy() }
+    } else {
+        base.commit.copy()
+    }
+    return TouchMap {
+        version: 1,
+        commit: final_commit,
+        sessions: sessions,
+        session_commits: session_commits,
+        failed_sessions: failed_sessions,
+        files: files,
+    }
+}
+
+/// Merges newly recorded per-session coverage `updates` (`session -> file -> functions`) into
+/// `base`, replacing prior entries for any session present in `updates` and preserving untouched
+/// sessions.
+pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<String, List<String>>>, commit: String) -> TouchMap {
+    return merge_touch_maps_with_failed(base, updates, [], commit)
 }
 
 // ---- Unified diff parser ----
@@ -1665,9 +1830,206 @@ fn is_server_src(rel: String) -> bool {
     return true
 }
 
+/// Clearly non-runtime files that can never affect server behavior or protocol session runs.
+pub fn is_non_runtime_file(rel: String) -> bool {
+    if rel.starts_with("docs/") or rel.starts_with("site/") or rel.starts_with("assets/") or rel.starts_with(".github/") or rel.starts_with("src/test/") {
+        return true
+    }
+    for name in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "LICENSE",
+        "NOTICE",
+        "THIRD_PARTY.txt",
+        ".gitignore",
+        ".gitattributes",
+    ] {
+        if rel == name {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- Cross-file module import graph (for top-level file-level edits) ----
+
+fn parse_module_name(rel: String, text: String) -> String {
+    for raw in text.lines() {
+        let s = raw.trim()
+        if s.starts_with("module ") {
+            let rest = s[7..].trim()
+            let bytes = rest.to_bytes()
+            var end: usize = 0
+            while end < bytes.len() and (is_ident_char(bytes[end]) or bytes[end] == 46u8) {
+                end += 1
+            }
+            let name = slice_str(bytes, 0, end)
+            if not name.is_empty() {
+                return name
+            }
+        }
+    }
+    var r = rel.replace("\\", "/")
+    if r.starts_with("src/") {
+        r = r[4..].copy()
+    }
+    if r.ends_with(".calx") {
+        r = r[..r.len() - 5].copy()
+    }
+    return r.replace("/", ".")
+}
+
+fn parse_import_module(line: String) -> String? {
+    var s = line.trim().copy()
+    if s.starts_with("pub ") {
+        s = s[4..].trim().copy()
+    }
+    if not s.starts_with("import ") {
+        return none
+    }
+    let rest = s[7..].trim()
+    let bytes = rest.to_bytes()
+    var end: usize = 0
+    while end < bytes.len() and (is_ident_char(bytes[end]) or bytes[end] == 46u8) {
+        end += 1
+    }
+    var mod_name = slice_str(bytes, 0, end)
+    while mod_name.ends_with(".") {
+        mod_name = mod_name[..mod_name.len() - 1].copy()
+    }
+    if mod_name.is_empty() or mod_name == "std" or mod_name.starts_with("std.") {
+        return none
+    }
+    return some(mod_name)
+}
+
+/// Extracts all non-`std` module names imported by a `.calx` source file.
+pub fn imported_modules_of(text: String) -> List<String> {
+    var seen = Set<String>()
+    var out: List<String> = []
+    for raw in text.lines() {
+        if let m = parse_import_module(raw.copy()) {
+            if not seen.contains(m.copy()) {
+                seen.insert(m.copy())
+                out.push(m)
+            }
+        }
+    }
+    return out
+}
+
+/// Builds a reverse transitive import map (`target src/ file -> sorted list of importing src/ files`)
+/// across server `.calx` files.
+pub fn build_src_importers(sources: Map<String, String>) -> Map<String, List<String>> {
+    var mod_to_file = Map<String, String>()
+    for (rel, text) in sources {
+        let norm = rel.replace("\\", "/")
+        if not is_server_src(norm.copy()) {
+            continue
+        }
+        let mod_name = parse_module_name(norm.copy(), text.copy())
+        if not mod_name.is_empty() {
+            mod_to_file.insert(mod_name, norm)
+        }
+    }
+
+    var direct_rev = Map<String, Set<String>>()
+    for (rel, text) in sources {
+        let importer = rel.replace("\\", "/")
+        if not is_server_src(importer.copy()) {
+            continue
+        }
+        for imp_mod in imported_modules_of(text.copy()) {
+            if mod_to_file.contains(imp_mod.copy()) {
+                let target = mod_to_file[imp_mod.copy()].copy()
+                if target != importer {
+                    if not direct_rev.contains(target.copy()) {
+                        direct_rev.insert(target.copy(), Set<String>())
+                    }
+                    direct_rev[target].insert(importer.copy())
+                }
+            }
+        }
+    }
+
+    var transitive = Map<String, List<String>>()
+    for (target, _) in direct_rev {
+        var visited = Set<String>()
+        var stack: List<String> = []
+        for dep in direct_rev[target.copy()] {
+            stack.push(dep.copy())
+        }
+        while let cur = stack.pop() {
+            if cur == target or visited.contains(cur.copy()) {
+                continue
+            }
+            visited.insert(cur.copy())
+            if direct_rev.contains(cur.copy()) {
+                for next_dep in direct_rev[cur.copy()] {
+                    if next_dep != target and not visited.contains(next_dep.copy()) {
+                        stack.push(next_dep.copy())
+                    }
+                }
+            }
+        }
+        transitive.insert(target.copy(), sorted_unique(visited))
+    }
+    return transitive
+}
+
+// ---- Touch-map staleness validation ----
+
+/// Checks whether `tm`'s recorded commit(s) are stale relative to `base_commit`.
+/// Returns `some("stale touch map: <map_commit> != <base_commit>")` when `allow_stale` is false,
+/// `base_commit` is non-empty, and any recorded commit differs from `base_commit` with server
+/// `src/` changes (or unknown diff status) between them.
+pub fn check_map_staleness(
+    tm: TouchMap,
+    base_commit: String,
+    allow_stale: bool,
+    commit_src_changed: Map<String, bool>,
+) -> String? {
+    if allow_stale or base_commit.is_empty() {
+        return none
+    }
+    var commits: List<String> = []
+    if not tm.commit.is_empty() {
+        commits.push(tm.commit.copy())
+    }
+    for (_, sc) in tm.session_commits {
+        if not sc.is_empty() and not commits.contains(sc.copy()) {
+            commits.push(sc.copy())
+        }
+    }
+    for mc in commits {
+        if mc == base_commit {
+            continue
+        }
+        let changed = if commit_src_changed.contains(mc.copy()) {
+            commit_src_changed[mc.copy()]
+        } else {
+            true
+        }
+        if changed {
+            return some("stale touch map: {mc} != {base_commit}")
+        }
+    }
+    return none
+}
+
 // ---- Core session picker ----
 
-fn full_result(all_sessions: List<String>, reason: own String, direct: own List<String>, code: own List<String>, touched: own List<TouchedFile>, unmatched: own List<String>) -> PickResult {
+fn full_result(
+    all_sessions: List<String>,
+    reason: own String,
+    direct: own List<String>,
+    code: own List<String>,
+    unmapped: own List<String>,
+    touched: own List<TouchedFile>,
+    unmatched: own List<String>,
+) -> PickResult {
     var all = all_sessions.copy()
     all.sort()
     return PickResult {
@@ -1676,14 +2038,15 @@ fn full_result(all_sessions: List<String>, reason: own String, direct: own List<
         sessions: all,
         direct_sessions: direct,
         code_sessions: code,
+        unmapped_sessions: unmapped,
         touched: touched,
         unmatched_functions: unmatched,
     }
 }
 
 /// Computes the affected session set from parsed diffs, an optional touch map, full session list,
-/// scenario/fixture mappings, and source texts for modified files.
-pub fn pick_from_diff(
+/// scenario/fixture mappings, source texts, and `PickOptions`.
+pub fn pick_from_diff_with(
     diffs: List<FileDiff>,
     map: TouchMap?,
     all_sessions: List<String>,
@@ -1691,12 +2054,13 @@ pub fn pick_from_diff(
     fixture_to_configs: Map<String, List<String>>,
     new_files: Map<String, String>,
     old_files: Map<String, String>,
-    threshold: f64,
+    opts: PickOptions,
 ) -> PickResult {
     var direct = Set<String>()
     var code = Set<String>()
     var touched_list: List<TouchedFile> = []
     var unmatched_list: List<String> = []
+    var added_src_files = Set<String>()
     var full_reason: String? = none
 
     var known_set = Set<String>()
@@ -1708,12 +2072,19 @@ pub fn pick_from_diff(
         let rel = d.path.replace("\\", "/")
 
         // Direct fixture edit `rig/fixtures/<name>.txt`.
-        if rel.starts_with("rig/fixtures/") and rel.ends_with(".txt") {
-            let fname = rel["rig/fixtures/".len()..rel.len() - 4].copy()
-            if fixture_to_configs.contains(fname.copy()) {
-                for cfg in fixture_to_configs[fname.copy()] {
-                    direct.insert(cfg.copy())
+        if rel.starts_with("rig/fixtures/") {
+            let suffix = rel["rig/fixtures/".len()..].copy()
+            if suffix.ends_with(".txt") and not suffix.contains("/") {
+                let fname = suffix[..suffix.len() - 4].copy()
+                if fixture_to_configs.contains(fname.copy()) {
+                    for cfg in fixture_to_configs[fname.copy()] {
+                        direct.insert(cfg.copy())
+                    }
+                } else if d.status != "deleted" and full_reason == none {
+                    full_reason = some("unmapped fixture file {rel}")
                 }
+            } else if full_reason == none {
+                full_reason = some("shared rig fixture asset {rel}")
             }
             continue
         }
@@ -1764,19 +2135,36 @@ pub fn pick_from_diff(
             continue
         }
 
-        // Shared rig harness files imported by every session bot run.
-        if rel == "src/rig/tick_clock.calx" or rel == "src/rig/command_list.calx" {
+        // Clearly non-runtime files (docs, site, tests, repo metadata) do not trigger sessions.
+        if is_non_runtime_file(rel.copy()) {
+            continue
+        }
+
+        // Any other non-server path (rig/runner/*, oracle/*, src/rig/*, calx.toml, tools/*, etc.)
+        // may affect session execution, harness, or server builds and must escalate to full.
+        if not is_server_src(rel.copy()) {
             if full_reason == none {
-                full_reason = some("shared rig bot module {rel}")
+                let kind = if rel.starts_with("rig/runner/") {
+                    String("rig runner file")
+                } else if rel.starts_with("oracle/") {
+                    String("oracle file")
+                } else if rel.starts_with("src/rig/") {
+                    String("rig module")
+                } else if rel == "calx.toml" {
+                    String("build config")
+                } else if rel.starts_with("tools/") {
+                    String("tool file")
+                } else {
+                    String("runtime/harness file")
+                }
+                full_reason = some("{kind} {rel}")
             }
             continue
         }
 
-        // Server code under `src/` (excluding `src/test/` and `src/rig/`).
-        if not is_server_src(rel.copy()) {
-            continue
+        if d.status == "added" {
+            added_src_files.insert(rel.copy())
         }
-
         let nt = if new_files.contains(rel.copy()) { some(new_files[rel.copy()].copy()) } else { none }
         let ot = if old_files.contains(rel.copy()) { some(old_files[rel.copy()].copy()) } else { none }
         let tf = extract_touched_src(d.copy(), nt, ot)
@@ -1808,31 +2196,123 @@ pub fn pick_from_diff(
     }
 
     if let why = full_reason {
-        return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+        return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), [], touched_list, unmatched_list)
     }
+
+    var unmapped_sessions: List<String> = []
 
     // Look up touched `src/` files and functions in the touch map.
     if not touched_list.is_empty() {
         let tm = map else {
-            return full_result(all_sessions, String("touch map not found"), sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+            return full_result(all_sessions, String("touch map not found"), sorted_unique(direct), sorted_unique(code), [], touched_list, unmatched_list)
         }
         if tm.sessions.is_empty() {
-            return full_result(all_sessions, String("touch map has no recorded sessions"), sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+            return full_result(all_sessions, String("touch map has no recorded sessions"), sorted_unique(direct), sorted_unique(code), [], touched_list, unmatched_list)
         }
-        for tf in touched_list {
-            if not tm.files.contains(tf.path.copy()) {
-                return full_result(all_sessions, "unmapped src/ file {tf.path}", sorted_unique(direct), sorted_unique(code), touched_list.copy(), unmatched_list)
+        if let stale_why = check_map_staleness(tm.copy(), opts.base_commit.copy(), opts.allow_stale, opts.commit_src_changed.copy()) {
+            return full_result(all_sessions, stale_why, sorted_unique(direct), sorted_unique(code), [], touched_list, unmatched_list)
+        }
+
+        // Any known session absent from `tm.sessions` (new config) or marked failed in
+        // `tm.failed_sessions` must always be included whenever server `src/` code changed.
+        var mapped_set = Set<String>()
+        for s in tm.sessions {
+            mapped_set.insert(s.copy())
+        }
+        var failed_set = Set<String>()
+        for s in tm.failed_sessions {
+            failed_set.insert(s.copy())
+        }
+        var unmapped_set = Set<String>()
+        for s in all_sessions {
+            if not mapped_set.contains(s.copy()) or failed_set.contains(s.copy()) {
+                unmapped_set.insert(s.copy())
             }
-            let fn_map = tm.files[tf.path.copy()].copy()
+        }
+        unmapped_sessions = sorted_unique(unmapped_set)
+
+        var any_file_level = false
+        for tf in touched_list {
             if tf.file_level {
-                for (_, idxs) in fn_map {
-                    for idx in idxs {
-                        if idx < tm.sessions.len() {
-                            code.insert(tm.sessions[idx].copy())
+                any_file_level = true
+                break
+            }
+        }
+        let effective_importers: Map<String, List<String>> = if any_file_level {
+            if not opts.importers.is_empty() {
+                opts.importers.copy()
+            } else {
+                build_src_importers(new_files.copy())
+            }
+        } else {
+            Map<String, List<String>>()
+        }
+
+        for tf in touched_list {
+            let in_map = tm.files.contains(tf.path.copy())
+            let imp_list: List<String> = if tf.file_level and effective_importers.contains(tf.path.copy()) {
+                effective_importers[tf.path.copy()].copy()
+            } else {
+                []
+            }
+
+            if not in_map {
+                // Allow a pure types/constants module (zero functions) to resolve via its
+                // mapped importers; otherwise treat any unmapped `src/` file as full.
+                var pure_types_with_importers = false
+                if tf.file_level and not added_src_files.contains(tf.path.copy()) and not imp_list.is_empty() {
+                    let nt_has_fns = if new_files.contains(tf.path.copy()) {
+                        not index_source(new_files[tf.path.copy()].copy()).is_empty()
+                    } else {
+                        false
+                    }
+                    let ot_has_fns = if old_files.contains(tf.path.copy()) {
+                        not index_source(old_files[tf.path.copy()].copy()).is_empty()
+                    } else {
+                        false
+                    }
+                    if not nt_has_fns and not ot_has_fns {
+                        for imp in imp_list {
+                            if is_shared_core_file(imp.copy()) or tm.files.contains(imp.copy()) {
+                                pure_types_with_importers = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if not pure_types_with_importers {
+                    return full_result(all_sessions, "unmapped src/ file {tf.path}", sorted_unique(direct), sorted_unique(code), unmapped_sessions, touched_list.copy(), unmatched_list)
+                }
+            }
+
+            if tf.file_level {
+                if in_map {
+                    let fn_map = tm.files[tf.path.copy()].copy()
+                    for (_, idxs) in fn_map {
+                        for idx in idxs {
+                            if idx < tm.sessions.len() {
+                                code.insert(tm.sessions[idx].copy())
+                            }
+                        }
+                    }
+                }
+                // Include sessions touching any direct or transitive importer of this module.
+                for imp in imp_list {
+                    if is_shared_core_file(imp.copy()) {
+                        return full_result(all_sessions, "top-level change in {tf.path} imported by shared core file {imp}", sorted_unique(direct), sorted_unique(code), unmapped_sessions, touched_list.copy(), unmatched_list)
+                    }
+                    if tm.files.contains(imp.copy()) {
+                        for (_, idxs) in tm.files[imp.copy()] {
+                            for idx in idxs {
+                                if idx < tm.sessions.len() {
+                                    code.insert(tm.sessions[idx].copy())
+                                }
+                            }
                         }
                     }
                 }
             } else {
+                let fn_map = tm.files[tf.path.copy()].copy()
                 for fn_name in tf.functions {
                     if fn_map.contains(fn_name.copy()) {
                         for idx in fn_map[fn_name.copy()] {
@@ -1851,10 +2331,10 @@ pub fn pick_from_diff(
         let mapped_total = tm.sessions.len()
         let code_count = code.len()
         let share = f64.nearest(code_count) / f64.nearest(mapped_total)
-        if code_count > 0 and share > threshold {
+        if code_count > 0 and share > opts.threshold {
             let pct = share * 100.0
-            let why = "matched {code_count}/{mapped_total} ({pct:.1}%) mapped sessions, exceeding threshold {threshold:.2}"
-            return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+            let why = "matched {code_count}/{mapped_total} ({pct:.1}%) mapped sessions, exceeding threshold {opts.threshold:.2}"
+            return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), unmapped_sessions, touched_list, unmatched_list)
         }
     }
 
@@ -1863,6 +2343,9 @@ pub fn pick_from_diff(
         combined.insert(s.copy())
     }
     for s in code {
+        combined.insert(s.copy())
+    }
+    for s in unmapped_sessions {
         combined.insert(s.copy())
     }
     let sessions = sorted_unique(combined)
@@ -1881,21 +2364,51 @@ pub fn pick_from_diff(
             sessions: [],
             direct_sessions: direct_sorted,
             code_sessions: code_sorted,
+            unmapped_sessions: unmapped_sessions,
             touched: touched_list,
             unmatched_functions: unmatched_list,
         }
     }
 
-    let why = "matched {sessions.len()} session(s)"
+    let why = if unmapped_sessions.is_empty() {
+        "matched {sessions.len()} session(s)"
+    } else {
+        "matched {sessions.len()} session(s) (including {unmapped_sessions.len()} unmapped: {unmapped_sessions.join(", ")})"
+    }
     return PickResult {
         mode: String("subset"),
         reason: why,
         sessions: sessions,
         direct_sessions: direct_sorted,
         code_sessions: code_sorted,
+        unmapped_sessions: unmapped_sessions,
         touched: touched_list,
         unmatched_functions: unmatched_list,
     }
+}
+
+/// Computes the affected session set from parsed diffs, an optional touch map, full session list,
+/// scenario/fixture mappings, and source texts for modified files using default options.
+pub fn pick_from_diff(
+    diffs: List<FileDiff>,
+    map: TouchMap?,
+    all_sessions: List<String>,
+    scenario_to_configs: Map<String, List<String>>,
+    fixture_to_configs: Map<String, List<String>>,
+    new_files: Map<String, String>,
+    old_files: Map<String, String>,
+    threshold: f64,
+) -> PickResult {
+    return pick_from_diff_with(
+        diffs,
+        map,
+        all_sessions,
+        scenario_to_configs,
+        fixture_to_configs,
+        new_files,
+        old_files,
+        default_pick_options(threshold),
+    )
 }
 
 // ---- Git helpers for CLI ----
@@ -1909,6 +2422,34 @@ fn git_read(git_args: List<String>) -> String? {
         return none
     }
     return some(out.text())
+}
+
+fn git_rev_parse(rev: String) -> String? {
+    let peel = #"^{commit}"#
+    let out = git_read([String("rev-parse"), String("--verify"), "{rev}{peel}"]) else return none
+    let sha = out.trim().copy()
+    if sha.is_empty() {
+        return none
+    }
+    return some(sha)
+}
+
+/// Returns true if any server `src/` file changed between `map_commit` and `base_commit`
+/// (or if git cannot inspect either revision).
+fn git_src_changed_between(map_commit: String, base_commit: String) -> bool {
+    let resolved_map = git_rev_parse(map_commit) else return true
+    let resolved_base = git_rev_parse(base_commit) else return true
+    if resolved_map == resolved_base {
+        return false
+    }
+    let out = git_read([String("diff"), String("--name-only"), resolved_map, resolved_base, String("--"), String("src")]) else return true
+    for line in out.lines() {
+        let rel = line.trim().replace("\\", "/")
+        if is_server_src(rel) {
+            return true
+        }
+    }
+    return false
 }
 
 fn resolve_base_head(range: String?) -> (String, String?) {
@@ -1935,6 +2476,39 @@ fn git_file_at(rev: String, rel: String) -> String? {
     return git_read([String("show"), "{rev}:{rel}"])
 }
 
+fn load_src_importers(new_files: Map<String, String>, deleted_files: Set<String>) -> Map<String, List<String>> {
+    let repo_root = path.normalize(root()).replace("\\", "/")
+    let prefix = if repo_root.ends_with("/") { repo_root } else { "{repo_root}/" }
+    var sources = Map<String, String>()
+    let files = match glob("{under(String("src"))}/**/*.calx") {
+        ok(f) => f,
+        err(_) => [],
+    }
+    for abs in files {
+        let norm = abs.replace("\\", "/")
+        if not norm.starts_with(prefix.copy()) {
+            continue
+        }
+        let rel = norm[prefix.len()..].copy()
+        if not is_server_src(rel.copy()) or deleted_files.contains(rel.copy()) {
+            continue
+        }
+        if new_files.contains(rel.copy()) {
+            sources.insert(rel.copy(), new_files[rel.copy()].copy())
+        } else {
+            if let ok(some(text)) = read_text(abs) {
+                sources.insert(rel, text)
+            }
+        }
+    }
+    for (rel, text) in new_files {
+        if is_server_src(rel.copy()) and not deleted_files.contains(rel.copy()) and not sources.contains(rel.copy()) {
+            sources.insert(rel.copy(), text.copy())
+        }
+    }
+    return build_src_importers(sources)
+}
+
 fn format_result_json(r: PickResult) -> String {
     var obj = LinkedMap<String, Json>()
     obj.insert(String("mode"), Json.Str(r.mode.copy()))
@@ -1954,6 +2528,11 @@ fn format_result_json(r: PickResult) -> String {
         cd.push(Json.Str(s.copy()))
     }
     obj.insert(String("code_sessions"), Json.Array(cd))
+    var unmapped: List<Json> = []
+    for s in r.unmapped_sessions {
+        unmapped.push(Json.Str(s.copy()))
+    }
+    obj.insert(String("unmapped_sessions"), Json.Array(unmapped))
     var touched: List<Json> = []
     for tf in r.touched {
         var t = LinkedMap<String, Json>()
@@ -1985,6 +2564,8 @@ struct Args {
     map: String = "build/rig/touch-map.json"
     /// Escalate to the full session set when matched mapped sessions exceed this share (0.0 to 1.0).
     threshold: f64 = 0.5
+    /// Allow using a touch map recorded at a different commit than the diff base.
+    allow_stale: bool = false
     /// Output machine-readable JSON instead of plain lines.
     json: bool = false
     /// Optional file to write the selected session names (compatible with sessions.calx --config-file).
@@ -2001,12 +2582,22 @@ pub fn main() {
     let diff_text = git_read(diff_cmd) ?? die("pick: running git diff failed")
     var diffs = parse_diff(diff_text)
 
-    // When diffing the working tree, also include untracked `.calx` files under `src/`.
+    // When diffing the working tree, also include untracked runtime/rig/oracle/tool files.
     if args.range == none {
-        if let untracked = git_read([String("ls-files"), String("--others"), String("--exclude-standard"), String("--"), String("src")]) {
+        if let untracked = git_read([
+            String("ls-files"),
+            String("--others"),
+            String("--exclude-standard"),
+            String("--"),
+            String("src"),
+            String("rig"),
+            String("oracle"),
+            String("tools"),
+            String("calx.toml"),
+        ]) {
             for line in untracked.lines() {
                 let rel = line.trim().replace("\\", "/")
-                if is_server_src(rel.copy()) {
+                if not rel.is_empty() and not is_non_runtime_file(rel.copy()) {
                     diffs.push(FileDiff { path: rel.copy(), old_path: rel, status: String("added"), hunks: [] })
                 }
             }
@@ -2014,10 +2605,19 @@ pub fn main() {
     }
 
     let (base_rev, head_rev) = resolve_base_head(args.range.copy())
+    let base_commit = git_rev_parse(base_rev.copy()) ?? String("")
     var new_files = Map<String, String>()
     var old_files = Map<String, String>()
+    var deleted_src_files = Set<String>()
+    var has_server_src_diff = false
     for d in diffs {
         let rel = d.path.replace("\\", "/")
+        if is_server_src(rel.copy()) {
+            has_server_src_diff = true
+            if d.status == "deleted" {
+                deleted_src_files.insert(rel.copy())
+            }
+        }
         let needs_src = is_server_src(rel.copy()) or rel == "src/rig/session.calx" or rel == "rig/runner/session_configs.calx"
         if not needs_src {
             continue
@@ -2090,7 +2690,40 @@ pub fn main() {
         }
     }
 
-    let result = pick_from_diff(
+    var commit_src_changed = Map<String, bool>()
+    if not args.allow_stale and not base_commit.is_empty() {
+        if let tm = loaded_map.copy() {
+            var commits_to_check: List<String> = []
+            if not tm.commit.is_empty() {
+                commits_to_check.push(tm.commit.copy())
+            }
+            for (_, sc) in tm.session_commits {
+                if not sc.is_empty() and not commits_to_check.contains(sc.copy()) {
+                    commits_to_check.push(sc.copy())
+                }
+            }
+            for mc in commits_to_check {
+                if mc != base_commit {
+                    commit_src_changed.insert(mc.copy(), git_src_changed_between(mc, base_commit.copy()))
+                }
+            }
+        }
+    }
+
+    let importers = if has_server_src_diff {
+        load_src_importers(new_files.copy(), deleted_src_files)
+    } else {
+        Map<String, List<String>>()
+    }
+
+    let opts = PickOptions {
+        threshold: args.threshold,
+        base_commit: base_commit,
+        allow_stale: args.allow_stale,
+        commit_src_changed: commit_src_changed,
+        importers: importers,
+    }
+    let result = pick_from_diff_with(
         diffs,
         loaded_map,
         all_sessions,
@@ -2098,7 +2731,7 @@ pub fn main() {
         fixture_to_configs,
         new_files,
         old_files,
-        args.threshold,
+        opts,
     )
 
     if let out_path = args.out {
@@ -2112,6 +2745,8 @@ pub fn main() {
         var lines: List<String> = []
         if result.mode == "full" {
             lines.push("# full: {result.reason}")
+        } else if result.mode == "subset" and not result.unmapped_sessions.is_empty() {
+            lines.push("# unmapped: included {result.unmapped_sessions.len()} session(s) missing from touch map: {result.unmapped_sessions.join(", ")}")
         }
         for s in result.sessions {
             lines.push(s.copy())
@@ -2130,6 +2765,9 @@ pub fn main() {
             println(s)
         }
     } else {
+        if result.mode == "subset" and not result.unmapped_sessions.is_empty() {
+            println("# unmapped: included {result.unmapped_sessions.len()} session(s) missing from touch map: {result.unmapped_sessions.join(", ")}")
+        }
         for s in result.sessions {
             println(s)
         }

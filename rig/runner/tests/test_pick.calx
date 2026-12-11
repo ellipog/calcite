@@ -16,8 +16,11 @@ import std.path
 import std.process.{Command, which}
 import std.random.{Random}
 import rig.runner.pick.{
+    PickOptions,
     TouchMap,
+    build_src_importers,
     canonical_from_linkage,
+    default_pick_options,
     empty_touch_map,
     extract_session_calx_edits,
     extract_session_configs_edits,
@@ -25,12 +28,14 @@ import rig.runner.pick.{
     fn_for_line,
     index_source,
     merge_touch_maps,
+    merge_touch_maps_with_failed,
     parse_diff,
     pick_from_diff,
+    pick_from_diff_with,
     touch_map_from_json,
     touch_map_to_json,
 }
-import rig.runner.touch_map.{parse_touch_file, symbolize_offsets}
+import rig.runner.touch_map.{parse_symbolizer_output, parse_touch_file, repo_src_rel, symbolize_offsets}
 import tools.repo.{find_calx, root, under}
 
 fn sample_source() -> String {
@@ -350,13 +355,41 @@ fn touch_map_json_roundtrip_and_incremental_merge() {
     s_scores2.insert(String("src/world/scoreboard.calx"), [String("Scoreboard.load")].to_list())
     u2.insert(String("scores"), s_scores2)
 
-    let m2 = merge_touch_maps(parsed, u2, String("bbb222"))
-    assert(m2.commit == "bbb222")
+    let m2 = merge_touch_maps_with_failed(parsed, u2, [String("broken")], String("bbb222"))
+    // Carrying over `compressed` from `aaa111` must preserve `aaa111` as top-level commit while
+    // tracking per-session commits and failed sessions explicitly.
+    assert(m2.commit == "aaa111", "expected preserved base commit aaa111, got {m2.commit}")
     assert(m2.sessions == [String("compressed"), String("crafts"), String("scores")], "{m2.sessions}")
+    assert(m2.session_commits[String("compressed")] == "aaa111")
+    assert(m2.session_commits[String("crafts")] == "bbb222")
+    assert(m2.session_commits[String("scores")] == "bbb222")
+    assert(m2.failed_sessions == [String("broken")], "{m2.failed_sessions}")
     assert(not m2.files[String("src/world/scoreboard.calx")].contains(String("Scoreboard.add")))
     assert(m2.files[String("src/world/scoreboard.calx")][String("Scoreboard.load")] == [2usize])
     assert(m2.files[String("src/world/scoreboard.calx")][String("Scoreboard.save")] == [0usize])
     assert(m2.files[String("src/world/crafting.calx")][String("craft_item")] == [1usize])
+
+    // JSON round-trip preserves `session_commits` and `failed_sessions`.
+    let m2_rt = touch_map_from_json(touch_map_to_json(m2.copy()))!
+    assert(m2_rt.commit == "aaa111")
+    assert(m2_rt.session_commits[String("compressed")] == "aaa111")
+    assert(m2_rt.session_commits[String("crafts")] == "bbb222")
+    assert(m2_rt.failed_sessions == [String("broken")])
+
+    // Re-recording the remaining carried-over session (`compressed`) and recovering `broken` at
+    // `bbb222` advances top-level `commit` to `bbb222` and clears `failed_sessions`.
+    var u3 = LinkedMap<String, LinkedMap<String, List<String>>>()
+    var s_comp2 = LinkedMap<String, List<String>>()
+    s_comp2.insert(String("src/world/scoreboard.calx"), [String("Scoreboard.save")].to_list())
+    u3.insert(String("compressed"), s_comp2)
+    var s_broken = LinkedMap<String, List<String>>()
+    s_broken.insert(String("src/world/crafting.calx"), [String("craft_item")].to_list())
+    u3.insert(String("broken"), s_broken)
+
+    let m3 = merge_touch_maps_with_failed(m2_rt, u3, [], String("bbb222"))
+    assert(m3.commit == "bbb222", "all sessions at bbb222 should advance commit, got {m3.commit}")
+    assert(m3.failed_sessions.is_empty(), "recovered session should clear failed_sessions: {m3.failed_sessions}")
+    assert(m3.sessions == [String("broken"), String("compressed"), String("crafts"), String("scores")], "{m3.sessions}")
 }
 
 fn synthetic_touch_map() -> TouchMap {
@@ -557,6 +590,443 @@ fn pick_from_diff_handles_narrow_shared_threshold_and_unmapped_cases() {
     assert(r_combo.mode == "subset" and r_combo.sessions == [String("redstone"), String("scores")], "{r_combo.sessions}")
 }
 
+@test
+fn non_server_runtime_files_escalate_to_full_while_docs_stay_none() {
+    let tm = synthetic_touch_map()
+    let all = [String("compressed"), String("crafts"), String("dragon"), String("redstone"), String("scores")].to_list()
+    let empty_sc = Map<String, List<String>>()
+    let empty_fx = Map<String, List<String>>()
+    let empty_files = Map<String, String>()
+
+    // Rig runner, oracle, non-session src/rig/*, tools/*, and calx.toml must escalate to full.
+    for path_str in [
+        "rig/runner/sessions.calx",
+        "rig/runner/pick.calx",
+        "oracle/versions.json",
+        "oracle/datagen/convert.calx",
+        "src/rig/play_fuzz.calx",
+        "tools/touch_cc.calx",
+        "tools/touch_hook.c",
+        "calx.toml",
+    ] {
+        let d = parse_diff([
+            "diff --git a/{path_str} b/{path_str}",
+            "--- a/{path_str}",
+            "+++ b/{path_str}",
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+        ].join("\n"))
+        let r = pick_from_diff(d, some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), empty_files.copy(), empty_files.copy(), 0.5)
+        assert(r.mode == "full" and r.sessions == all, "expected full for {path_str}, got {r.mode}: {r.reason}")
+        assert(r.reason.contains(path_str), "reason should mention {path_str}: {r.reason}")
+    }
+
+    // Clearly non-runtime files return none.
+    let d_non_runtime = parse_diff([
+        #"diff --git a/docs/guide.md b/docs/guide.md"#,
+        #"--- a/docs/guide.md"#,
+        #"+++ b/docs/guide.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/site/index.html b/site/index.html"#,
+        #"--- a/site/index.html"#,
+        #"+++ b/site/index.html"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/README.md b/README.md"#,
+        #"--- a/README.md"#,
+        #"+++ b/README.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md"#,
+        #"--- a/CONTRIBUTING.md"#,
+        #"+++ b/CONTRIBUTING.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/AGENTS.md b/AGENTS.md"#,
+        #"--- a/AGENTS.md"#,
+        #"+++ b/AGENTS.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/CLAUDE.md b/CLAUDE.md"#,
+        #"--- a/CLAUDE.md"#,
+        #"+++ b/CLAUDE.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/assets/logo/calcite-banner.png b/assets/logo/calcite-banner.png"#,
+        #"--- a/assets/logo/calcite-banner.png"#,
+        #"+++ b/assets/logo/calcite-banner.png"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/LICENSE b/LICENSE"#,
+        #"--- a/LICENSE"#,
+        #"+++ b/LICENSE"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/.github/workflows/pr-checks.yml b/.github/workflows/pr-checks.yml"#,
+        #"--- a/.github/workflows/pr-checks.yml"#,
+        #"+++ b/.github/workflows/pr-checks.yml"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+        #"diff --git a/src/test/play.calx b/src/test/play.calx"#,
+        #"--- a/src/test/play.calx"#,
+        #"+++ b/src/test/play.calx"#,
+        #"@@ -1 +1 @@"#,
+        #"-a"#,
+        #"+b"#,
+    ].join("\n"))
+    let r_none = pick_from_diff(d_non_runtime, some(tm), all, empty_sc, empty_fx, empty_files.copy(), empty_files, 0.5)
+    assert(r_none.mode == "none" and r_none.sessions.is_empty(), "expected none, got {r_none.mode}: {r_none.reason}")
+}
+
+@test
+fn unmapped_and_failed_sessions_are_included_on_src_edits() {
+    var tm = synthetic_touch_map()
+    tm.failed_sessions = [String("failed-one")]
+    // `brand-new` is missing from `tm.sessions`, and `failed-one` failed during recording.
+    let all = [
+        String("brand-new"),
+        String("compressed"),
+        String("crafts"),
+        String("dragon"),
+        String("failed-one"),
+        String("redstone"),
+        String("scores"),
+    ].to_list()
+    let empty_sc = Map<String, List<String>>()
+    let empty_fx = Map<String, List<String>>()
+
+    let sb_src = [
+        #"module world.scoreboard"#,
+        #"impl Scoreboard {"#,
+        #"    pub fn add_objective(mut self) {"#,
+        #"        let a = 1"#,
+        #"    }"#,
+        #"    pub fn never_hit(self) {"#,
+        #"        let u = 1"#,
+        #"    }"#,
+        #"}"#,
+    ].join("\n")
+    var files = Map<String, String>()
+    files.insert(String("src/world/scoreboard.calx"), sb_src)
+
+    // 1. Narrow src/ edit includes mapped hit (`scores`) plus both unmapped/failed sessions.
+    let d_narrow = parse_diff([
+        #"diff --git a/src/world/scoreboard.calx b/src/world/scoreboard.calx"#,
+        #"--- a/src/world/scoreboard.calx"#,
+        #"+++ b/src/world/scoreboard.calx"#,
+        #"@@ -4 +4 @@"#,
+        #"-        let a = 1"#,
+        #"+        let a = 2"#,
+    ].join("\n"))
+    let r1 = pick_from_diff(d_narrow, some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), 0.5)
+    assert(r1.mode == "subset", r1.reason)
+    assert(r1.sessions == [String("brand-new"), String("failed-one"), String("scores")], "{r1.sessions}")
+    assert(r1.unmapped_sessions == [String("brand-new"), String("failed-one")], "{r1.unmapped_sessions}")
+    assert(r1.reason.contains("unmapped"), r1.reason)
+
+    // 2. Edit to an unreached function in src/ still includes unmapped sessions instead of returning none.
+    let d_unreached = parse_diff([
+        #"diff --git a/src/world/scoreboard.calx b/src/world/scoreboard.calx"#,
+        #"--- a/src/world/scoreboard.calx"#,
+        #"+++ b/src/world/scoreboard.calx"#,
+        #"@@ -7 +7 @@"#,
+        #"-        let u = 1"#,
+        #"+        let u = 2"#,
+    ].join("\n"))
+    let r2 = pick_from_diff(d_unreached, some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), 0.5)
+    assert(r2.mode == "subset", r2.reason)
+    assert(r2.sessions == [String("brand-new"), String("failed-one")], "{r2.sessions}")
+
+    // 3. Docs-only edit does NOT pull in unmapped sessions.
+    let d_docs = parse_diff([
+        #"diff --git a/docs/notes.md b/docs/notes.md"#,
+        #"--- a/docs/notes.md"#,
+        #"+++ b/docs/notes.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-old"#,
+        #"+new"#,
+    ].join("\n"))
+    let r3 = pick_from_diff(d_docs, some(tm), all, empty_sc, empty_fx, files.copy(), files, 0.5)
+    assert(r3.mode == "none" and r3.sessions.is_empty(), "{r3.sessions}")
+}
+
+@test
+fn stale_touch_map_commit_escalates_unless_allow_stale() {
+    var tm = synthetic_touch_map()
+    tm.commit = String("aaa111")
+    let all = [String("compressed"), String("crafts"), String("dragon"), String("redstone"), String("scores")].to_list()
+    let empty_sc = Map<String, List<String>>()
+    let empty_fx = Map<String, List<String>>()
+
+    let sb_src = [
+        #"module world.scoreboard"#,
+        #"impl Scoreboard {"#,
+        #"    pub fn add_objective(mut self) {"#,
+        #"        let a = 1"#,
+        #"    }"#,
+        #"}"#,
+    ].join("\n")
+    var files = Map<String, String>()
+    files.insert(String("src/world/scoreboard.calx"), sb_src)
+
+    let d_narrow = parse_diff([
+        #"diff --git a/src/world/scoreboard.calx b/src/world/scoreboard.calx"#,
+        #"--- a/src/world/scoreboard.calx"#,
+        #"+++ b/src/world/scoreboard.calx"#,
+        #"@@ -4 +4 @@"#,
+        #"-        let a = 1"#,
+        #"+        let a = 2"#,
+    ].join("\n"))
+
+    // 1. Mismatched commit with src/ changes -> escalates cleanly to full.
+    var changed_true = Map<String, bool>()
+    changed_true.insert(String("aaa111"), true)
+    let opts_stale = PickOptions {
+        threshold: 0.5,
+        base_commit: String("bbb222"),
+        allow_stale: false,
+        commit_src_changed: changed_true,
+        importers: Map<String, List<String>>(),
+    }
+    let r_stale = pick_from_diff_with(d_narrow.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), opts_stale)
+    assert(r_stale.mode == "full" and r_stale.sessions == all, r_stale.reason)
+    assert(r_stale.reason == "stale touch map: aaa111 != bbb222", r_stale.reason)
+
+    // 2. With `--allow-stale` -> uses the touch map and returns subset.
+    var opts_allow = default_pick_options(0.5)
+    opts_allow.base_commit = String("bbb222")
+    opts_allow.allow_stale = true
+    let r_allow = pick_from_diff_with(d_narrow.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), opts_allow)
+    assert(r_allow.mode == "subset" and r_allow.sessions == [String("scores")], "{r_allow.mode}: {r_allow.reason}")
+
+    // 3. Different commit with NO src/ changes between map.commit and base -> stays subset.
+    var changed_false = Map<String, bool>()
+    changed_false.insert(String("aaa111"), false)
+    let opts_clean = PickOptions {
+        threshold: 0.5,
+        base_commit: String("bbb222"),
+        allow_stale: false,
+        commit_src_changed: changed_false,
+        importers: Map<String, List<String>>(),
+    }
+    let r_clean = pick_from_diff_with(d_narrow.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), opts_clean)
+    assert(r_clean.mode == "subset" and r_clean.sessions == [String("scores")], "{r_clean.mode}: {r_clean.reason}")
+
+    // 4. Matching commit -> stays subset.
+    var opts_match = default_pick_options(0.5)
+    opts_match.base_commit = String("aaa111")
+    let r_match = pick_from_diff_with(d_narrow.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), opts_match)
+    assert(r_match.mode == "subset" and r_match.sessions == [String("scores")], "{r_match.mode}: {r_match.reason}")
+
+    // 5. Mixed per-session commit in `session_commits` detects staleness even if top-level commit is empty.
+    var tm_mixed = synthetic_touch_map()
+    tm_mixed.commit = String("")
+    tm_mixed.session_commits.insert(String("compressed"), String("old000"))
+    tm_mixed.session_commits.insert(String("scores"), String("bbb222"))
+    var opts_mixed = default_pick_options(0.5)
+    opts_mixed.base_commit = String("bbb222")
+    let r_mixed = pick_from_diff_with(d_narrow, some(tm_mixed), all.copy(), empty_sc.copy(), empty_fx.copy(), files.copy(), files.copy(), opts_mixed)
+    assert(r_mixed.mode == "full" and r_mixed.reason == "stale touch map: old000 != bbb222", r_mixed.reason)
+
+    // 6. Docs-only diff is unaffected by a stale touch map.
+    let d_docs = parse_diff([
+        #"diff --git a/docs/README.md b/docs/README.md"#,
+        #"--- a/docs/README.md"#,
+        #"+++ b/docs/README.md"#,
+        #"@@ -1 +1 @@"#,
+        #"-old"#,
+        #"+new"#,
+    ].join("\n"))
+    var opts_docs = default_pick_options(0.5)
+    opts_docs.base_commit = String("bbb222")
+    let r_docs = pick_from_diff_with(d_docs, some(tm), all, empty_sc, empty_fx, files.copy(), files, opts_docs)
+    assert(r_docs.mode == "none" and r_docs.sessions.is_empty(), "{r_docs.mode}: {r_docs.reason}")
+}
+
+@test
+fn top_level_edits_pick_direct_and_transitive_importers() {
+    let raw_map = [
+        #"{"#,
+        #"  "version": 1,"#,
+        #"  "sessions": ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"],"#,
+        #"  "files": {"#,
+        #"    "src/world/defs.calx": {"#,
+        #"      "helper": [0]"#,
+        #"    },"#,
+        #"    "src/world/mid.calx": {"#,
+        #"      "mid_fn": [1]"#,
+        #"    },"#,
+        #"    "src/world/leaf.calx": {"#,
+        #"      "leaf_fn": [2]"#,
+        #"    },"#,
+        #"    "src/world/wide_consumer.calx": {"#,
+        #"      "wide_fn": [3, 4, 5]"#,
+        #"    }"#,
+        #"  }"#,
+        #"}"#,
+    ].join("\n")
+    let tm = touch_map_from_json(raw_map)!
+    let all = [String("s0"), String("s1"), String("s2"), String("s3"), String("s4"), String("s5"), String("s6"), String("s7")].to_list()
+    let empty_sc = Map<String, List<String>>()
+    let empty_fx = Map<String, List<String>>()
+
+    let defs_src = [
+        #"module world.defs"#,
+        #"pub const LIMIT: i32 = 10"#,
+        #"pub fn helper() -> i32 {"#,
+        #"    return LIMIT"#,
+        #"}"#,
+    ].join("\n")
+    let types_src = [
+        #"module world.types"#,
+        #"pub struct Config {"#,
+        #"    pub size: i32"#,
+        #"}"#,
+    ].join("\n")
+    let mid_src = [
+        #"module world.mid"#,
+        #"import world.defs.{LIMIT}"#,
+        #"import world.types.{Config}"#,
+        #"pub fn mid_fn() -> i32 {"#,
+        #"    let c = Config { size: LIMIT }"#,
+        #"    return c.size"#,
+        #"}"#,
+    ].join("\n")
+    let leaf_src = [
+        #"module world.leaf"#,
+        #"import world.mid.{mid_fn}"#,
+        #"pub fn leaf_fn() -> i32 {"#,
+        #"    return mid_fn()"#,
+        #"}"#,
+    ].join("\n")
+
+    var sources = Map<String, String>()
+    sources.insert(String("src/world/defs.calx"), defs_src.copy())
+    sources.insert(String("src/world/types.calx"), types_src.copy())
+    sources.insert(String("src/world/mid.calx"), mid_src.copy())
+    sources.insert(String("src/world/leaf.calx"), leaf_src.copy())
+
+    let importers = build_src_importers(sources.copy())
+    assert(importers[String("src/world/defs.calx")] == [String("src/world/leaf.calx"), String("src/world/mid.calx")], "{importers}")
+
+    // 1. Top-level `const` edit in `defs.calx` picks direct (`mid.calx` -> s1) and transitive (`leaf.calx` -> s2) importers too.
+    let d_const = parse_diff([
+        #"diff --git a/src/world/defs.calx b/src/world/defs.calx"#,
+        #"--- a/src/world/defs.calx"#,
+        #"+++ b/src/world/defs.calx"#,
+        #"@@ -2 +2 @@"#,
+        #"-pub const LIMIT: i32 = 10"#,
+        #"+pub const LIMIT: i32 = 20"#,
+    ].join("\n"))
+    var opts = default_pick_options(0.5)
+    opts.importers = importers.copy()
+    let r_const = pick_from_diff_with(d_const.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), sources.copy(), sources.copy(), opts.copy())
+    assert(r_const.mode == "subset", r_const.reason)
+    assert(r_const.sessions == [String("s0"), String("s1"), String("s2")], "{r_const.sessions}")
+
+    // 2. Function-body edit inside `helper` stays narrow (`s0` only).
+    let d_fn = parse_diff([
+        #"diff --git a/src/world/defs.calx b/src/world/defs.calx"#,
+        #"--- a/src/world/defs.calx"#,
+        #"+++ b/src/world/defs.calx"#,
+        #"@@ -4 +4 @@"#,
+        #"-    return LIMIT"#,
+        #"+    return LIMIT + 1"#,
+    ].join("\n"))
+    let r_fn = pick_from_diff_with(d_fn, some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), sources.copy(), sources.copy(), opts.copy())
+    assert(r_fn.mode == "subset" and r_fn.sessions == [String("s0")], "{r_fn.sessions}")
+
+    // 3. Top-level `struct` edit in a pure types-only module (`types.calx`, not in `tm.files`) picks its mapped importers.
+    let d_struct = parse_diff([
+        #"diff --git a/src/world/types.calx b/src/world/types.calx"#,
+        #"--- a/src/world/types.calx"#,
+        #"+++ b/src/world/types.calx"#,
+        #"@@ -3 +3 @@"#,
+        #"-    pub size: i32"#,
+        #"+    pub size: i64"#,
+    ].join("\n"))
+    let r_struct = pick_from_diff_with(d_struct, some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), sources.copy(), sources.copy(), opts.copy())
+    assert(r_struct.mode == "subset" and r_struct.sessions == [String("s1"), String("s2")], "{r_struct.sessions}")
+
+    // 4. When an extra importer pushes matched sessions above threshold (6/8 > 0.5), escalate to full.
+    var wide_sources = sources.copy()
+    wide_sources.insert(
+        String("src/world/wide_consumer.calx"),
+        [#"module world.wide_consumer"#, #"import world.defs.{LIMIT}"#, #"pub fn wide_fn() -> i32 { return LIMIT }"#].join("\n"),
+    )
+    var opts_wide = default_pick_options(0.5)
+    opts_wide.importers = build_src_importers(wide_sources.copy())
+    let r_wide = pick_from_diff_with(d_const.copy(), some(tm.copy()), all.copy(), empty_sc.copy(), empty_fx.copy(), wide_sources.copy(), wide_sources.copy(), opts_wide)
+    assert(r_wide.mode == "full" and r_wide.reason.contains("exceeding threshold"), r_wide.reason)
+
+    // 5. When a shared core file imports `defs.calx`, top-level edit escalates directly to full.
+    var core_sources = sources.copy()
+    core_sources.insert(
+        String("src/protocol/wire.calx"),
+        [#"module protocol.wire"#, #"import world.defs.{LIMIT}"#].join("\n"),
+    )
+    var opts_core = default_pick_options(0.5)
+    opts_core.importers = build_src_importers(core_sources.copy())
+    let r_core = pick_from_diff_with(d_const, some(tm), all, empty_sc, empty_fx, core_sources.copy(), core_sources, opts_core)
+    assert(r_core.mode == "full" and r_core.reason.contains("src/protocol/wire.calx"), r_core.reason)
+}
+
+@test
+fn parse_touch_file_detects_overflow_and_symbolizer_and_repo_root_checks() {
+    // 1. Valid touch file parses cleanly.
+    let good = "exe /tmp/calcite\n# header note\n0x100\n0x200\n"
+    let tf = parse_touch_file(good)!
+    assert(tf.exe_path == "/tmp/calcite", tf.exe_path)
+    assert(tf.offsets == [String("0x100"), String("0x200")], "{tf.offsets}")
+
+    // 2. `# overflow <N>` fails instead of silently returning truncated coverage.
+    let overflowed = "exe /tmp/calcite\n0x100\n# overflow 600000\n"
+    match parse_touch_file(overflowed) {
+        ok(_) => panic("expected parse_touch_file to fail on # overflow"),
+        err(msg) => assert(msg.contains("overflow") and msg.contains("600000"), msg),
+    }
+
+    // 3. Bare `# overflow` also fails.
+    match parse_touch_file(String("exe /tmp/calcite\n# overflow\n")) {
+        ok(_) => panic("expected parse_touch_file to fail on bare # overflow"),
+        err(msg) => assert(msg.contains("overflow"), msg),
+    }
+
+    // 4. `repo_src_rel` anchors strictly against `repo_root` / `canonical_root` (no `/src/` fallback).
+    assert(repo_src_rel(String("/work/calcite/src/world/scoreboard.calx"), String("/work/calcite"), String("/real/calcite")) == some(String("src/world/scoreboard.calx")))
+    assert(repo_src_rel(String("/real/calcite/src/world/scoreboard.calx"), String("/work/calcite"), String("/real/calcite")) == some(String("src/world/scoreboard.calx")))
+    assert(repo_src_rel(String("/other/repo/src/world/scoreboard.calx"), String("/work/calcite"), String("/real/calcite")) == none)
+    assert(repo_src_rel(String("/work/calcite/src/test/play.calx"), String("/work/calcite"), String("/real/calcite")) == none)
+    assert(repo_src_rel(String("/work/calcite/src/rig/session.calx"), String("/work/calcite"), String("/real/calcite")) == none)
+
+    // 5. `parse_symbolizer_output` verifies entry count matches PC count and rejects truncation.
+    let sym_ok = String("world_scoreboard__add\n/work/calcite/src/world/scoreboard.calx:10:5\n\nworld_scoreboard__save\n/work/calcite/src/world/scoreboard.calx:20:5\n")
+    let parsed_sym = parse_symbolizer_output(sym_ok.copy(), 2usize)!
+    assert(parsed_sym.len() == 2)
+    assert(parsed_sym[0].linkage == "world_scoreboard__add" and parsed_sym[0].line == 10)
+    assert(parsed_sym[1].linkage == "world_scoreboard__save" and parsed_sym[1].line == 20)
+
+    match parse_symbolizer_output(sym_ok, 3usize) {
+        ok(_) => panic("expected parse_symbolizer_output to fail on entry count mismatch"),
+        err(msg) => assert(msg.contains("2 entries for 3 PCs"), msg),
+    }
+    match parse_symbolizer_output(String("world_scoreboard__add\n"), 1usize) {
+        ok(_) => panic("expected parse_symbolizer_output to fail on truncated output"),
+        err(msg) => assert(msg.contains("truncated"), msg),
+    }
+}
+
 fn find_clang(calx: String) -> String? {
     if let given = variable(String("TOUCH_REAL_CLANG")) {
         if not given.is_empty() {
@@ -654,7 +1124,9 @@ fn touch_cc_and_hook_capture_exact_reached_functions_end_to_end() {
     assert(run.text().trim() == "22", "unexpected output: {run.text()}")
     assert(is_file(touch_out.copy()), "TOUCH_OUT was not written")
 
-    let (exe_path, offsets) = parse_touch_file(read_text(touch_out)! ?? String(""))
+    let parsed_touch = parse_touch_file(read_text(touch_out)! ?? String(""))!
+    let exe_path = parsed_touch.exe_path
+    let offsets = parsed_touch.offsets
     assert(not offsets.is_empty(), "expected non-empty hit offsets")
     let locs = symbolize_offsets(sym, if exe_path.is_empty() { prog_bin } else { exe_path }, offsets)
     let spans = index_source(prog_src)

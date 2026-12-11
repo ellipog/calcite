@@ -5,7 +5,7 @@ module rig.runner.touch_map
 //
 //     calx rig/runner/touch_map.calx [--config NAME]... [--config-file PATH] [--jobs N]
 //                                    [--out build/rig/touch-map.json] [--merge] [--unpaced]
-//                                    [--work-dir PATH] [--keep]
+//                                    [--work-dir PATH] [--keep] [--allow-failures]
 //
 // 1. Compiles tools/touch_hook.c (uninstrumented) and tools/touch_cc.calx (CALX_CC wrapper with
 //    `-fsanitize-coverage=func,trace-pc-guard -fno-inline-functions -gline-tables-only`), then
@@ -32,7 +32,7 @@ import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import rig.runner.fixtures
 import rig.runner.inputs.{program_key}
-import rig.runner.pick.{FnSpan, canonical_from_linkage, empty_touch_map, fn_for_line, index_source, merge_touch_maps, touch_map_from_json, touch_map_to_json}
+import rig.runner.pick.{FnSpan, canonical_from_linkage, empty_touch_map, fn_for_line, index_source, merge_touch_maps_with_failed, touch_map_from_json, touch_map_to_json}
 import rig.runner.pregen
 import rig.runner.roundtrip
 import rig.runner.servers.{PAUSE, RESEED, Server, build, built_key, free_port}
@@ -62,6 +62,8 @@ struct Args {
     work_dir: String?
     /// Keep per-session scratch folders under `<work-dir>/runs` after recording.
     keep: bool = false
+    /// Exit 0 even if some requested sessions failed to record (failed sessions are still recorded).
+    allow_failures: bool = false
 }
 
 // ---- Toolchain discovery (matching tools/stack_depth.calx) ----
@@ -262,13 +264,28 @@ fn calcite_argv_for(server: String, c: Config) -> List<String> {
     return argv
 }
 
-/// Parses a touch file written by tools/touch_hook.c into `(exe_path, offsets)`.
-pub fn parse_touch_file(text: String) -> (String, List<String>) {
+/// Parsed contents of a touch file written by tools/touch_hook.c.
+pub struct TouchFile {
+    pub exe_path: String
+    pub offsets: List<String>
+}
+
+/// Parses a touch file written by tools/touch_hook.c, failing when `# overflow` is present so
+/// truncated coverage is never silently accepted.
+pub fn parse_touch_file(text: String) -> TouchFile ! String {
     var exe_path = String("")
     var offsets: List<String> = []
     for raw in text.lines() {
         let line = raw.trim()
-        if line.is_empty() or line.starts_with("#") {
+        if line.is_empty() {
+            continue
+        }
+        if line == "# overflow" or line.starts_with("# overflow ") {
+            let rest = line["# overflow".len()..].trim()
+            let detail = if rest.is_empty() { String("") } else { " ({rest} hits recorded)" }
+            fail "touch file overflowed hit buffer{detail}; coverage is truncated"
+        }
+        if line.starts_with("#") {
             continue
         }
         if line.starts_with("exe ") {
@@ -277,7 +294,7 @@ pub fn parse_touch_file(text: String) -> (String, List<String>) {
             offsets.push(line.copy())
         }
     }
-    return (exe_path, offsets)
+    return TouchFile { exe_path: exe_path, offsets: offsets }
 }
 
 struct SessionJob {
@@ -310,6 +327,20 @@ fn run_one_session(calcite_bin: String, bot_bin: String, runs_dir: String, unpac
     let folder = path.join(run_root.copy(), "calcite")
     let touch_file = path.join(run_root.copy(), "touch.txt")
 
+    // Always remove any stale touch.txt from a previous run (including with --keep) before
+    // starting the server so truncated or leftover coverage can never be read back.
+    if exists(touch_file.copy()) {
+        if let err(e) = remove_file(touch_file.copy()) {
+            return SessionResult {
+                name: job.name.copy(),
+                exe: calcite_bin.copy(),
+                offsets: [],
+                seconds: unsafe { Instant.now() }.secs_since(began),
+                error: some("touch_map: {job.name}: removing stale {touch_file}: {e}"),
+            }
+        }
+    }
+
     var run_cfg = job.cfg.copy()
     run_cfg.unpaced = unpaced
     prepare(folder.copy(), run_cfg.copy(), job.port, false)
@@ -341,11 +372,17 @@ fn run_one_session(calcite_bin: String, bot_bin: String, runs_dir: String, unpac
         } else {
             match read_text(touch_file.copy()) {
                 ok(opt) => {
-                    let (parsed_exe, parsed_offs) = parse_touch_file(opt ?? String(""))
-                    if not parsed_exe.is_empty() {
-                        exe_path = parsed_exe
+                    match parse_touch_file(opt ?? String("")) {
+                        ok(tf) => {
+                            if not tf.exe_path.is_empty() {
+                                exe_path = tf.exe_path
+                            }
+                            offsets = tf.offsets
+                        },
+                        err(msg) => {
+                            final_err = some("touch_map: {job.name}: {msg}")
+                        },
                     }
-                    offsets = parsed_offs
                 },
                 err(e) => {
                     final_err = some("touch_map: {job.name}: reading {touch_file}: {e}")
@@ -398,6 +435,35 @@ pub struct SymLoc {
     pub line: usize
 }
 
+/// Parses `llvm-symbolizer --functions=linkage --no-inlines` output and verifies that the
+/// parsed entry count matches `expected_count` before positional zipping with input PCs.
+pub fn parse_symbolizer_output(raw: String, expected_count: usize) -> List<SymLoc> ! String {
+    var out: List<SymLoc> = []
+    let lines = raw.lines()
+    var k: usize = 0
+    while k < lines.len() {
+        let first = lines[k].trim()
+        if first.is_empty() {
+            k += 1
+            continue
+        }
+        if k + 1 >= lines.len() {
+            fail "llvm-symbolizer output truncated after linkage line '{first}'"
+        }
+        let second = lines[k + 1].trim()
+        if second.is_empty() {
+            fail "llvm-symbolizer missing location line after linkage '{first}'"
+        }
+        let (f, ln) = parse_sym_location(second.copy())
+        out.push(SymLoc { linkage: first.copy(), file: f, line: ln })
+        k += 2
+    }
+    if out.len() != expected_count {
+        fail "llvm-symbolizer returned {out.len()} entries for {expected_count} PCs"
+    }
+    return out
+}
+
 /// Runs `llvm-symbolizer --obj=exe --functions=linkage --no-inlines` in batches and returns
 /// one `SymLoc` per offset in `offsets`.
 pub fn symbolize_offsets(symbolizer: String, exe: String, offsets: List<String>) -> List<SymLoc> {
@@ -409,23 +475,15 @@ pub fn symbolize_offsets(symbolizer: String, exe: String, offsets: List<String>)
         for i in start..end {
             batch.push(offsets[i].copy())
         }
-        let raw = match Command.new(symbolizer.copy()).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(batch).read() {
+        let raw = match Command.new(symbolizer.copy()).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(batch.copy()).read() {
             ok(t) => t,
             err(e) => die("touch_map: llvm-symbolizer on {exe}: {e}"),
         }
-        let lines = raw.lines()
-        var k: usize = 0
-        while k < lines.len() {
-            if lines[k].is_empty() {
-                k += 1
-                continue
-            }
-            let linkage = lines[k].trim().copy()
-            let loc = if k + 1 < lines.len() { lines[k + 1].trim().copy() } else { String("") }
-            let (f, ln) = parse_sym_location(loc)
-            out.push(SymLoc { linkage: linkage, file: f, line: ln })
-            k += 2
+        let parsed = match parse_symbolizer_output(raw, batch.len()) {
+            ok(v) => v,
+            err(e) => die("touch_map: {exe}: {e}"),
         }
+        out.extend(parsed)
         start = end
     }
     return out
@@ -442,19 +500,43 @@ fn parse_sym_location(loc: String) -> (String, usize) {
     return (file_part, ln)
 }
 
-fn repo_src_rel(abs_file: String, repo_root: String) -> String? {
-    let norm = abs_file.replace("\\", "/")
-    let base = repo_root.replace("\\", "/")
-    let prefix = if base.ends_with("/") { base } else { "{base}/" }
-    var rel = norm.copy()
-    if rel.starts_with(prefix.copy()) {
-        rel = rel[prefix.len()..].copy()
-    } else if let idx = rel.find("/src/") {
-        // Fallback when path differs by symlink spelling.
-        rel = rel[idx + 1..].copy()
+/// Resolves a symbolized file path to a repo-relative `src/**/*.calx` server source path,
+/// anchored strictly against `repo_root` and its canonical `real_path` (`canonical_root`).
+pub fn repo_src_rel(abs_file: String, repo_root: String, canonical_root: String) -> String? {
+    let norm = path.normalize(abs_file.replace("\\", "/")).replace("\\", "/")
+    let raw_base = path.normalize(repo_root.replace("\\", "/")).replace("\\", "/")
+    let raw_prefix = if raw_base.ends_with("/") { raw_base } else { "{raw_base}/" }
+    let canon_base = if canonical_root.is_empty() {
+        String("")
+    } else {
+        path.normalize(canonical_root.replace("\\", "/")).replace("\\", "/")
+    }
+    let canon_prefix = if canon_base.is_empty() {
+        String("")
+    } else if canon_base.ends_with("/") {
+        canon_base
+    } else {
+        "{canon_base}/"
+    }
+
+    var rel = String("")
+    if norm.starts_with(raw_prefix.copy()) {
+        rel = norm[raw_prefix.len()..].copy()
+    } else if not canon_prefix.is_empty() and norm.starts_with(canon_prefix.copy()) {
+        rel = norm[canon_prefix.len()..].copy()
+    } else if let ok(real_file) = real_path(abs_file) {
+        let real_norm = path.normalize(real_file.replace("\\", "/")).replace("\\", "/")
+        if real_norm.starts_with(raw_prefix.copy()) {
+            rel = real_norm[raw_prefix.len()..].copy()
+        } else if not canon_prefix.is_empty() and real_norm.starts_with(canon_prefix.copy()) {
+            rel = real_norm[canon_prefix.len()..].copy()
+        } else {
+            return none
+        }
     } else {
         return none
     }
+
     if not rel.starts_with("src/") or not rel.ends_with(".calx") {
         return none
     }
@@ -508,6 +590,7 @@ pub fn main() {
     var done_fortress = false
     var done_placed = false
     var kept_configs: List<String> = []
+    var failed: List<String> = []
     for c in chosen {
         let cfg = all[c.copy()].copy()
         if let fixture = cfg.fixture {
@@ -541,15 +624,19 @@ pub fn main() {
                 }
             }
             if not is_file(level) {
-                println("touch_map: skipping {c} (missing world {w})")
+                println("FAIL {c}: missing world {w}")
+                failed.push(c.copy())
                 continue
             }
         }
         kept_configs.push(c.copy())
     }
     chosen = kept_configs
-    if chosen.is_empty() {
-        die("touch_map: no runnable configurations selected")
+    if chosen.is_empty() and not args.allow_failures {
+        if failed.is_empty() {
+            die("touch_map: no runnable configurations selected")
+        }
+        die("touch_map: no runnable configurations selected ({failed.len()} failed: {failed.join(", ")})")
     }
 
     let calx = find_calx()
@@ -561,72 +648,75 @@ pub fn main() {
     made_dir(runs_dir.copy())
 
     let start = unsafe { Instant.now() }
-    let calcite_bin = build_instrumented_calcite(calx, clang, runtime, work)
-    let bot_bin = build("src/rig/session.calx", "session")
-
-    // Dispatch sessions to parallel workers with distinct ports allocated on the main thread.
-    let workers = jobs.min(chosen.len())
-    let queue = Receiver<SessionJob>()
-    var done = Receiver<SessionResult>()
-    var to_workers = queue.sender()
-    var threads: List<Thread> = []
-    for _ in 0..workers {
-        threads.push(unsafe {
-            Thread.spawn(SessionWorker {
-                calcite_bin: calcite_bin.copy(),
-                bot_bin: bot_bin.copy(),
-                runs_dir: runs_dir.copy(),
-                unpaced: args.unpaced,
-                keep: args.keep,
-                tasks: queue.share(),
-                done: done.sender(),
-            })
-        })
-    }
-    queue.close()
-
-    var next_idx: usize = 0
-    var in_flight: usize = 0
-    while next_idx < chosen.len() and in_flight < workers {
-        let name = chosen[next_idx].copy()
-        let port = free_port()
-        to_workers.send(SessionJob { name: name.copy(), cfg: all[name].copy(), port: port })
-        next_idx += 1
-        in_flight += 1
-    }
-
     var results: List<SessionResult> = []
-    var failed: List<String> = []
-    while in_flight > 0 {
-        let res = done.wait() ?? die("touch_map: workers stopped early")
-        in_flight -= 1
-        if let e = res.error.copy() {
-            println("FAIL {res.name} [{res.seconds:.1}s]: {e}")
-            failed.push(res.name.copy())
-        } else {
-            println("ok   {res.name} [{res.seconds:.1}s] ({res.offsets.len()} hit PCs)")
-            results.push(res)
+    var calcite_bin = String("")
+
+    if not chosen.is_empty() {
+        calcite_bin = build_instrumented_calcite(calx, clang, runtime, work)
+        let bot_bin = build("src/rig/session.calx", "session")
+
+        // Dispatch sessions to parallel workers with distinct ports allocated on the main thread.
+        let workers = jobs.min(chosen.len())
+        let queue = Receiver<SessionJob>()
+        var done = Receiver<SessionResult>()
+        var to_workers = queue.sender()
+        var threads: List<Thread> = []
+        for _ in 0..workers {
+            threads.push(unsafe {
+                Thread.spawn(SessionWorker {
+                    calcite_bin: calcite_bin.copy(),
+                    bot_bin: bot_bin.copy(),
+                    runs_dir: runs_dir.copy(),
+                    unpaced: args.unpaced,
+                    keep: args.keep,
+                    tasks: queue.share(),
+                    done: done.sender(),
+                })
+            })
         }
-        flush()
-        if next_idx < chosen.len() {
+        queue.close()
+
+        var next_idx: usize = 0
+        var in_flight: usize = 0
+        while next_idx < chosen.len() and in_flight < workers {
             let name = chosen[next_idx].copy()
             let port = free_port()
             to_workers.send(SessionJob { name: name.copy(), cfg: all[name].copy(), port: port })
             next_idx += 1
             in_flight += 1
         }
-    }
-    to_workers.close()
-    while let t = threads.pop() {
-        t.join()
+
+        while in_flight > 0 {
+            let res = done.wait() ?? die("touch_map: workers stopped early")
+            in_flight -= 1
+            if let e = res.error.copy() {
+                println("FAIL {res.name} [{res.seconds:.1}s]: {e}")
+                failed.push(res.name.copy())
+            } else {
+                println("ok   {res.name} [{res.seconds:.1}s] ({res.offsets.len()} hit PCs)")
+                results.push(res)
+            }
+            flush()
+            if next_idx < chosen.len() {
+                let name = chosen[next_idx].copy()
+                let port = free_port()
+                to_workers.send(SessionJob { name: name.copy(), cfg: all[name].copy(), port: port })
+                next_idx += 1
+                in_flight += 1
+            }
+        }
+        to_workers.close()
+        while let t = threads.pop() {
+            t.join()
+        }
     }
 
     if not args.keep and exists(runs_dir.copy()) {
         if let err(_) = remove_dir_all(runs_dir) {}
     }
 
-    if results.is_empty() {
-        die("touch_map: every session failed ({failed.len()} failed)")
+    if results.is_empty() and not args.allow_failures {
+        die("touch_map: every session failed ({failed.len()} failed: {failed.join(", ")})")
     }
 
     // Deduplicate all hit offsets across sessions and symbolize in one batched pass.
@@ -645,36 +735,45 @@ pub fn main() {
         }
     }
 
-    let sym_start = unsafe { Instant.now() }
-    let locs = symbolize_offsets(symbolizer, exe_for_sym, uniq_offsets.copy())
-    let repo_root = root()
-    var span_cache = Map<String, List<FnSpan>>()
     var offset_to_fn = Map<String, (String, String)>()
+    if not uniq_offsets.is_empty() {
+        let sym_start = unsafe { Instant.now() }
+        let locs = symbolize_offsets(symbolizer, exe_for_sym, uniq_offsets.copy())
+        if locs.len() != uniq_offsets.len() {
+            die("touch_map: llvm-symbolizer returned {locs.len()} entries for {uniq_offsets.len()} PCs")
+        }
+        let repo_root = root()
+        let canonical_root = match real_path(repo_root.copy()) {
+            ok(p) => p,
+            err(_) => repo_root.copy(),
+        }
+        var span_cache = Map<String, List<FnSpan>>()
 
-    for i in 0..uniq_offsets.len().min(locs.len()) {
-        let loc = locs[i].copy()
-        if loc.linkage.is_empty() or loc.linkage == "main" or loc.linkage == "??" {
-            continue
-        }
-        if loc.linkage.starts_with("cx_") or loc.linkage.starts_with("__") {
-            continue
-        }
-        let rel = repo_src_rel(loc.file.copy(), repo_root.copy()) else continue
-        if not span_cache.contains(rel.copy()) {
-            let abs = under(rel.copy())
-            let src = match read_text(abs) {
-                ok(t) => t ?? String(""),
-                err(_) => String(""),
+        for i in 0..uniq_offsets.len() {
+            let loc = locs[i].copy()
+            if loc.linkage.is_empty() or loc.linkage == "main" or loc.linkage == "??" {
+                continue
             }
-            span_cache.insert(rel.copy(), index_source(src))
+            if loc.linkage.starts_with("cx_") or loc.linkage.starts_with("__") {
+                continue
+            }
+            let rel = repo_src_rel(loc.file.copy(), repo_root.copy(), canonical_root.copy()) else continue
+            if not span_cache.contains(rel.copy()) {
+                let abs = under(rel.copy())
+                let src = match read_text(abs) {
+                    ok(t) => t ?? String(""),
+                    err(_) => String(""),
+                }
+                span_cache.insert(rel.copy(), index_source(src))
+            }
+            let fn_name = fn_for_line(span_cache[rel.copy()].copy(), loc.line) ?? canonical_from_linkage(loc.linkage.copy(), rel.copy())
+            if let name = fn_name {
+                offset_to_fn.insert(uniq_offsets[i].copy(), (rel, name))
+            }
         }
-        let fn_name = fn_for_line(span_cache[rel.copy()].copy(), loc.line) ?? canonical_from_linkage(loc.linkage.copy(), rel.copy())
-        if let name = fn_name {
-            offset_to_fn.insert(uniq_offsets[i].copy(), (rel, name))
-        }
+        let sym_secs = unsafe { Instant.now() }.secs_since(sym_start)
+        println("touch_map: symbolized {uniq_offsets.len()} unique PCs -> {offset_to_fn.len()} src/ functions across {span_cache.len()} files in {sym_secs:.1}s")
     }
-    let sym_secs = unsafe { Instant.now() }.secs_since(sym_start)
-    println("touch_map: symbolized {uniq_offsets.len()} unique PCs -> {offset_to_fn.len()} src/ functions across {span_cache.len()} files in {sym_secs:.1}s")
 
     // Build per-session updates map `session -> file -> functions`.
     var updates = LinkedMap<String, LinkedMap<String, List<String>>>()
@@ -714,7 +813,7 @@ pub fn main() {
         }
     }
 
-    let merged = merge_touch_maps(base, updates, git_head_commit())
+    let merged = merge_touch_maps_with_failed(base, updates, failed.copy(), git_head_commit())
     if let parent = path.parent_dir(out_path.copy()) {
         if not parent.is_empty() {
             made_dir(parent)
@@ -727,9 +826,18 @@ pub fn main() {
         total_fns += fns.len()
     }
     let elapsed = unsafe { Instant.now() }.secs_since(start)
-    println("touch_map: wrote {out_path} ({merged.sessions.len()} sessions, {merged.files.len()} files, {total_fns} functions) in {elapsed:.1}s")
+    let fail_note = if merged.failed_sessions.is_empty() {
+        String("")
+    } else {
+        ", {merged.failed_sessions.len()} failed"
+    }
+    println("touch_map: wrote {out_path} ({merged.sessions.len()} sessions{fail_note}, {merged.files.len()} files, {total_fns} functions) in {elapsed:.1}s")
     if not failed.is_empty() {
-        eprintln("touch_map: {failed.len()} session(s) failed: {failed.join(", ")}")
-        exit(1)
+        if args.allow_failures {
+            eprintln("touch_map: warning: {failed.len()} session(s) failed and were recorded in failed_sessions: {failed.join(", ")}")
+        } else {
+            eprintln("touch_map: {failed.len()} session(s) failed: {failed.join(", ")}")
+            exit(1)
+        }
     }
 }
