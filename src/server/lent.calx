@@ -14,10 +14,33 @@
 ///   barrier, in actor ID order, then in the order asked.
 /// - Mob counts for the world-wide mob cap, `NaturalSpawner.SpawnState`: an actor counts its own,
 ///   and adds what the others counted as of the last barrier.
+/// - Scores, `Scoreboard`: held alone, the server's scoreboard itself. Shared, each actor keeps the
+///   changes it makes to its holders' scores, and the barrier applies them in actor ID order, then
+///   in the order made, telling what they gave in `Common.scored`.
+/// - Map data, `Maps`: held alone, the server's maps. Shared, each actor keeps the pixels it drew
+///   and the maps it set, which the barrier applies in actor ID order, then in the order made.
+/// - Raids, a world's `Raids`, and the seeds new ones take, `RaidSeeds`: a world of one region (or
+///   none, then the global actor) has its raids whole. A world of several splits them by the owner
+///   of each raid's center chunk, so a raid moves with that chunk, and a raid a region of several
+///   starts is asked for, then made at the barrier, its ID and seed given in actor ID order.
+/// - A world's custom spawners, `Spawners`: a world of one region has them whole and runs them as
+///   vanilla's level does. A world of several has the global phase run their countdowns from the
+///   world's own stream and order what each picks from the region that owns where it falls.
+///
+/// A world-wide part goes by how many regions its world has, as `Owners.sole` does, and the rest
+/// by whether one actor ticks the server.
 module server.lent
 
+import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
 import random.xoroshiro.{XoroshiroRandom, mix_stafford13}
+import server.log.{Entry}
+import world.maps.{MapData, Maps}
+import world.raids.{Raid, RaidSeeds, Raids}
 import world.random_sequences.{RandomSequences, SequenceRandom}
+import world.scoreboard.{ScoreSent, Scoreboard}
+import world.spawners.{SpawnerView, Spawners}
 import world.uuids.{seeded}
 
 /// The fewest entity IDs an actor of several has on hand as a tick starts.
@@ -328,6 +351,331 @@ impl MobCounts {
     }
 }
 
+/// A change an actor of several makes to a holder's scores, which the barrier applies.
+pub enum ScoreOp {
+    /// `forAllObjectives` adding to each of the holder's scores of the criteria, `add_for`.
+    Add(String, i32)
+    /// `forAllObjectives` setting each of them, `set_for`.
+    Set(String, i32)
+    /// `entityRemoved`: every score of the holder's taken away, and it out of its team.
+    Removed
+}
+
+/// A score change kept for the barrier: whose, the holder's display name, which an objective that
+/// follows it sets on its score, and the change.
+pub struct ScoreChange {
+    pub holder: String
+    pub shown: Tag?
+    pub op: ScoreOp
+}
+
+/// What a score change the barrier applied gave, for the players to be told of: a score sent, or
+/// a removed holder, with whether its scores went and the team it left.
+pub enum Scored {
+    Sent(ScoreSent)
+    Removed(String, bool, String?)
+}
+
+/// An actor's scores. Held alone, the server's scoreboard, lent for the tick, changed at once as
+/// vanilla's is. Shared, the changes it made, in the order made, which the barrier applies. An
+/// idle actor, in a tick another holds the scoreboard, has none.
+pub struct Scores {
+    idle: bool = false
+    /// The server's scoreboard, while it holds it alone.
+    pub board: Scoreboard? = none
+    changes: List<ScoreChange> = List<ScoreChange>()
+}
+
+impl Scores {
+    /// `forAllObjectives` adding `count` to each of `holder`'s scores of the criteria `criteria`:
+    /// what the players are to be told of, at once when it's held alone; shared, none, as the
+    /// barrier tells it.
+    pub fn add_for(mut self, criteria: String, holder: String, shown: Tag?, count: i32) -> List<ScoreSent> {
+        if let b = mut self.board {
+            return b.add_for(criteria, holder, shown, count)
+        }
+        self.change(holder, shown, ScoreOp.Add(criteria.copy(), count))
+        return List<ScoreSent>()
+    }
+
+    /// `forAllObjectives` setting each of `holder`'s scores of the criteria `criteria` to `value`,
+    /// as `add_for` tells it.
+    pub fn set_for(mut self, criteria: String, holder: String, shown: Tag?, value: i32) -> List<ScoreSent> {
+        if let b = mut self.board {
+            return b.set_for(criteria, holder, shown, value)
+        }
+        self.change(holder, shown, ScoreOp.Set(criteria.copy(), value))
+        return List<ScoreSent>()
+    }
+
+    /// `entityRemoved` of the entity `name`: whether its scores went and the team it left, at once
+    /// when it's held alone; shared, none, as the barrier tells it.
+    pub fn entity_removed(mut self, name: String) -> (bool, String?)? {
+        if let b = mut self.board {
+            return some(b.entity_removed(name))
+        }
+        self.change(name, none, ScoreOp.Removed)
+        return none
+    }
+
+    /// `holder`'s score of the objective `objective`, with what this actor changed of it this tick,
+    /// `global` being the server's scoreboard as of the last barrier, which a shared actor reads.
+    pub fn value(self, holder: String, objective: String, global: Scoreboard?) -> i32? {
+        if let b = self.board {
+            return b.score_value(holder, objective)
+        }
+        let g = global else panic("an idle actor read a score while another held the scoreboard")
+        var v = g.score_value(holder, objective)
+        let criteria = match g.objective(objective) {
+            some(o) => o.criteria.copy(),
+            none => return v,
+        }
+        for c in self.changes {
+            if c.holder != holder {
+                continue
+            }
+            match c.op {
+                ScoreOp.Add(k, n) => if k == criteria {
+                    v = some((v ?? 0).wrapping_add(n))
+                },
+                ScoreOp.Set(k, n) => if k == criteria {
+                    v = some(n)
+                },
+                ScoreOp.Removed => v = none,
+            }
+        }
+        return v
+    }
+
+    fn change(mut self, holder: String, shown: Tag?, op: own ScoreOp) {
+        if self.idle {
+            panic("an idle actor changed a score while another held the scoreboard")
+        }
+        self.changes.push(ScoreChange { holder: holder.copy(), shown: shown.copy(), op: op })
+    }
+}
+
+/// A change an actor of several makes to the map data, which the barrier applies.
+pub enum MapEdit {
+    /// Pixels drawn on the map with the ID: each by its place among its 128 by 128, `x + y * 128`,
+    /// and its color.
+    Colors(i32, List<(i32, u8)>)
+    /// `setMapData`: the map with the ID's data as a whole, as a new map, a locked copy or a scaled
+    /// one is made.
+    Put(i32, MapData)
+}
+
+/// An actor's map data. Held alone, the server's maps, lent for the tick. Shared, what it drew and
+/// set, in the order it did, which the barrier applies. An idle actor has none.
+pub struct MapShare {
+    idle: bool = false
+    /// The server's maps, while it holds them alone.
+    pub held: Maps? = none
+    edits: List<MapEdit> = List<MapEdit>()
+}
+
+impl MapShare {
+    /// `pixels` drawn on the map `id`, at once on a map it holds alone, and none drawn on one
+    /// there's no data for.
+    pub fn draw(mut self, id: i32, pixels: List<(i32, u8)>) {
+        if let m = mut self.held {
+            paint(mut m, id, pixels)
+            return
+        }
+        if self.idle {
+            panic("an idle actor drew on a map while another held the maps")
+        }
+        self.edits.push(MapEdit.Colors(id, pixels.copy()))
+    }
+
+    /// `setMapData` of `data` as the map `id`.
+    pub fn put(mut self, id: i32, data: own MapData) {
+        if let m = mut self.held {
+            m.set(id, data)
+            return
+        }
+        if self.idle {
+            panic("an idle actor set a map while another held the maps")
+        }
+        self.edits.push(MapEdit.Put(id, data))
+    }
+
+    /// The color of the pixel `at` of the map `id`, with what this actor drew and set this tick,
+    /// `global` being the server's maps as of the last barrier, which a shared actor reads.
+    pub fn pixel(self, id: i32, at: i32, global: Maps?) -> u8? {
+        if let m = self.held {
+            return m.pixel(id, at)
+        }
+        let g = global else panic("an idle actor read a map while another held the maps")
+        var c = g.pixel(id, at)
+        for e in self.edits {
+            match e {
+                MapEdit.Colors(m, pixels) => if m == id and c != none {
+                    for (i, p) in pixels {
+                        if i == at {
+                            c = some(p)
+                        }
+                    }
+                },
+                MapEdit.Put(m, data) => if m == id {
+                    c = some(data.colors[usize.wrap(at)])
+                },
+            }
+        }
+        return c
+    }
+}
+
+fn paint(maps: mut Maps, id: i32, pixels: List<(i32, u8)>) {
+    var d = maps.lend(id) else return
+    for (i, c) in pixels {
+        _ = d.set_pixel(i, c)
+    }
+    maps.give_back(id, d)
+}
+
+// A raid a region asks the barrier to make, `getOrCreateRaid`'s new raid: the tag it's answered
+// by, its center and the difficulty's ID.
+struct RaidAsk {
+    tag: u64
+    center: (i32, i32, i32)
+    difficulty: i32
+}
+
+/// An actor's share of a world's raids. With the world to itself, its `Raids` whole, as vanilla's
+/// level has them. In a world of several regions, the raids whose centers are in its chunks, in a
+/// `Raids` of their own, and the raids it asked the barrier to make, which `answers` gives the IDs
+/// of after it. An idle actor, in a tick another has the world's raids whole, has none.
+pub struct RaidShare {
+    whole: bool = false
+    /// Its raids: whole, or those whose centers are in its chunks; none while it's idle.
+    pub raids: Raids? = none
+    asks: List<RaidAsk> = List<RaidAsk>()
+    /// What the barrier gave for its asks, by tag, in the order asked: each raid's ID.
+    pub answers: List<(u64, i32)> = List<(u64, i32)>()
+}
+
+impl RaidShare {
+    /// Whether it has its world's raids whole.
+    pub fn is_whole(self) -> bool {
+        return self.whole
+    }
+}
+
+/// What the global phase orders of a region in a world of several, from the world's custom
+/// spawners, for it to do at their point in its world phase.
+pub enum SpawnOrder {
+    /// The phantoms' look at each of its players, `natural.spawn_phantoms`.
+    Phantoms
+    /// A patrol by the player with the entity ID, `spawn_patrol`.
+    Patrol(i32)
+    /// A cat about the block, `spawn_cat`.
+    Cat(i32, i32, i32)
+    /// Tonight's siege set up about its players if it can, `tryToSetupSiege`, told back with
+    /// `SpawnShare.siege_set_up`.
+    SiegeSetUp
+    /// A siege zombie about the block, `trySpawn`.
+    SiegeZombie(i32, i32, i32)
+    /// The wandering trader by the player with the entity ID, `spawn`, drawing its places from the
+    /// trader spawner's own random as given, told back with `SpawnShare.trader_done`.
+    Trader(i32, LegacyRandom)
+}
+
+// What a region of several told back of an order, which the barrier applies to the spawners.
+enum SpawnReport {
+    Siege((i32, i32, i32)?, bool)
+    Trader(LegacyRandom, bool)
+}
+
+/// Where the global phase's order goes: the owner of a chunk, or every region of the world.
+pub enum SpawnTo {
+    Chunk(i32, i32)
+    Regions
+}
+
+/// What the global phase's turn of a world's custom spawners gave: the orders, each with where it
+/// goes, in turn, and what reading the trader's data logged.
+pub struct SpawnerRun {
+    pub orders: List<(SpawnTo, SpawnOrder)> = List<(SpawnTo, SpawnOrder)>()
+    pub logs: List<Entry> = List<Entry>()
+}
+
+/// An actor's share of a world's custom spawners. With the world to itself, the spawners, which it
+/// runs as vanilla's level does. In a world of several, the orders the global phase gave it this
+/// tick, and what it told back. An idle actor has neither.
+pub struct SpawnShare {
+    shared: bool = false
+    /// The world's spawners, while it has the world to itself.
+    pub held: Spawners? = none
+    orders: List<SpawnOrder> = List<SpawnOrder>()
+    reports: List<SpawnReport> = List<SpawnReport>()
+}
+
+impl SpawnShare {
+    /// An order from the global phase.
+    pub fn order(mut self, o: own SpawnOrder) {
+        self.orders.push(o)
+    }
+
+    /// The orders the global phase gave this tick, in turn, taken.
+    pub fn take_orders(mut self) -> List<SpawnOrder> {
+        var out = List<SpawnOrder>()
+        self.orders.reverse()
+        while let o = self.orders.pop() {
+            out.push(o)
+        }
+        return out
+    }
+
+    /// `tryToSetupSiege` having passed about one of its players, its last try `at`, `found` where
+    /// that's a place its zombies may come: at once on the spawners it has whole, else at the
+    /// barrier, where the first in actor ID order sets it up.
+    pub fn siege_set_up(mut self, at: (i32, i32, i32)?, found: bool) {
+        if let s = mut self.held {
+            s.set_up_siege(at, found)
+            return
+        }
+        if not self.shared {
+            panic("an idle actor set up a siege while another had the world's spawners")
+        }
+        self.reports.push(SpawnReport.Siege(at, found))
+    }
+
+    /// A `Trader` order done: the random it was given as drawn to, and whether the trader came.
+    pub fn trader_done(mut self, random: LegacyRandom, spawned: bool) {
+        if not self.shared {
+            panic("a trader order was told back by an actor that doesn't share the world's spawners")
+        }
+        self.reports.push(SpawnReport.Trader(random, spawned))
+    }
+}
+
+/// An actor's share of a world's world-wide state.
+pub struct WorldShare {
+    pub raids: RaidShare = RaidShare()
+    pub spawning: SpawnShare = SpawnShare()
+}
+
+/// A world's world-wide state as the global actor keeps it between the barriers.
+pub struct WorldCommon {
+    /// Its raids, none while one actor has them whole. In a world of several regions, which raids
+    /// there are and what's counted of them, each raid with the region its center's in.
+    pub raids: Raids? = none
+    /// Its custom spawners, where it has them, none while one region has them.
+    pub spawners: Spawners? = none
+    spawns: bool = false
+    shared: bool = false
+    // The stream the global phase runs the spawners from in a world of several, made the first time.
+    stream: TapedRandom? = none
+}
+
+/// Where things are as the barrier hands out a world's state, as `server.regions.Owners` has it:
+/// the actor that owns a chunk, and the regions in a world, by ID, ascending.
+pub interface Places {
+    fn chunk_owner(self, dim: usize, x: i32, z: i32) -> u32
+    fn world_regions(self, dim: usize) -> List<u32>
+}
+
 /// An actor's share of the lent state for a tick.
 pub struct Lent {
     pub ids: IdBlock = IdBlock()
@@ -337,8 +685,49 @@ pub struct Lent {
     /// What the actor counted of its mobs this tick, by dimension, which the barrier adds up for
     /// the others.
     pub counts: List<(usize, MobCounts)> = List<(usize, MobCounts)>()
+    pub scores: Scores = Scores()
+    pub map_data: MapShare = MapShare()
+    /// The seeds new raids take, while it holds them alone, so it makes a raid at once, as
+    /// vanilla's level does.
+    pub raid_seeds: RaidSeeds? = none
+    /// Its share of each world's world-wide state, by dimension.
+    pub worlds: List<WorldShare> = List<WorldShare>()
     // Whether its seed stream and sequences are forks of its own, as an actor of several has.
     forked: bool = false
+}
+
+impl Lent {
+    /// `getOrCreateRaid` in the world `dim` at `center`, `difficulty` being the difficulty's ID: of
+    /// the active raids it holds within 96 blocks, the nearest; else a new one, made at once as
+    /// vanilla's level makes it, its seed then its ID, where it has the world's raids whole and
+    /// holds the raid seeds alone; else none, as it's asked for by `tag`, and the raid's ID comes
+    /// in the world's `answers` after the barrier.
+    pub fn start_raid(mut self, dim: usize, tag: u64, center: (i32, i32, i32), difficulty: i32) -> i32? {
+        if dim >= self.worlds.len() {
+            panic("an idle actor started a raid while another had its world's raids")
+        }
+        var r = self.worlds[dim].raids.raids.take() else panic("an idle actor started a raid while another had its world's raids")
+        var id: i32? = none
+        let seeds = self.raid_seeds
+        if let k = r.nearby(center, 9216.0) {
+            id = some(r.raids[k].id)
+        } else if self.worlds[dim].raids.whole {
+            if let s = seeds {
+                var next = s
+                let seed = next.next()
+                self.raid_seeds = some(next)
+                let made = r.unique_id()
+                r.put(Raid.new(made, center, difficulty, seed))
+                r.dirty = true
+                id = some(made)
+            }
+        }
+        self.worlds[dim].raids.raids = some(r)
+        if id == none {
+            self.worlds[dim].raids.asks.push(RaidAsk { tag: tag, center: center, difficulty: difficulty })
+        }
+        return id
+    }
 }
 
 /// A gone actor's share of the lent state at the barrier: its ID, the place of its heir among the
@@ -360,11 +749,93 @@ pub struct Common {
     pub maps: Counter = Counter()
     /// The tick's recorded clock, which starts the seed stream (D54).
     pub now: u64 = 0
+    /// The server's scoreboard, none while one actor holds it for the tick, and before the first
+    /// barrier, which makes it afresh if it wasn't given.
+    pub scoreboard: Scoreboard? = none
+    /// What the score changes the barriers applied gave, in turn, for the players to be told of,
+    /// till taken with `take_scored`.
+    pub scored: List<Scored> = List<Scored>()
+    /// The server's map data, none while one actor holds it for the tick.
+    pub map_data: Maps? = none
+    /// The seeds new raids take, while no one actor holds them.
+    pub raid_seeds: RaidSeeds = RaidSeeds()
+    /// Each world's world-wide state, by dimension.
+    pub worlds: List<WorldCommon> = List<WorldCommon>()
     // What each actor counted last tick, by actor ID, then dimension.
     counted: List<(u32, List<(usize, MobCounts)>)> = List<(u32, List<(usize, MobCounts)>)>()
 }
 
 impl Common {
+    /// Room for the world-wide state of `n` worlds at least.
+    pub fn grow(mut self, n: usize) {
+        while self.worlds.len() < n {
+            self.worlds.push(WorldCommon())
+        }
+    }
+
+    /// The world `dim`'s raids, as its level reads them.
+    pub fn set_raids(mut self, dim: usize, raids: own Raids) {
+        self.grow(dim + 1)
+        self.worlds[dim].raids = some(raids)
+    }
+
+    /// The world `dim`'s custom spawners, as `MinecraftServer.createLevels` gives its level them.
+    pub fn set_spawners(mut self, dim: usize, spawners: own Spawners) {
+        self.grow(dim + 1)
+        self.worlds[dim].spawners = some(spawners)
+        self.worlds[dim].spawns = true
+    }
+
+    /// What the score changes the barriers applied gave, in turn, taken.
+    pub fn take_scored(mut self) -> List<Scored> {
+        var out = List<Scored>()
+        self.scored.reverse()
+        while let s = self.scored.pop() {
+            out.push(s)
+        }
+        return out
+    }
+
+    /// The global phase's turn of the world `dim`'s custom spawners while several regions share
+    /// it, as `tickCustomSpawners` runs them, in order, drawing from the world's own stream: what
+    /// each picked, ordered from the region that owns where it falls, a player's being their chunk,
+    /// and the phantoms' look and a siege's setting up from every region. `view` has the world's
+    /// players, in the order they came into it, and `ids` their entity IDs. Nothing while one
+    /// region has the world, which runs them itself, or it has none.
+    pub fn order_spawners(mut self, dim: usize, view: SpawnerView, ids: List<i32>) -> SpawnerRun {
+        var run = SpawnerRun()
+        if dim >= self.worlds.len() or not self.worlds[dim].shared {
+            return run
+        }
+        var s = self.worlds[dim].spawners.take() else return run
+        var random = self.worlds[dim].stream.take() ?? TapedRandom.new(mix_stafford13(self.world_seed ^ ((i64.wrap(dim) + 1) * GOLDEN)))
+        if s.phantoms_due(view, mut random) {
+            run.orders.push((SpawnTo.Regions, SpawnOrder.Phantoms))
+        }
+        if let i = s.patrols(view, mut random) {
+            run.orders.push((at_player(view, i), SpawnOrder.Patrol(ids[i])))
+        }
+        if let (x, y, z) = s.cat_due(view, mut random) {
+            run.orders.push((SpawnTo.Chunk(x >> 4, z >> 4), SpawnOrder.Cat(x, y, z)))
+        }
+        if s.siege_rolled(view, mut random) {
+            if not s.siege_is_set_up() {
+                run.orders.push((SpawnTo.Regions, SpawnOrder.SiegeSetUp))
+            } else if s.siege_spawn_due() {
+                let (x, y, z) = s.siege_place()
+                run.orders.push((SpawnTo.Chunk(x >> 4, z >> 4), SpawnOrder.SiegeZombie(x, y, z)))
+            }
+        }
+        let trader = s.traders(view, mut random)
+        run.logs = s.trader_logs()
+        if let i = trader {
+            run.orders.push((at_player(view, i), SpawnOrder.Trader(ids[i], s.trader_rng())))
+        }
+        self.worlds[dim].spawners = some(s)
+        self.worlds[dim].stream = some(random)
+        return run
+    }
+
     /// What the actors other than `actor` counted of the dimension `dim`'s mobs as of the last
     /// barrier, which an actor adds to its own for the world-wide cap.
     pub fn others(self, actor: u32, dim: usize) -> MobCounts {
@@ -403,8 +874,11 @@ impl Common {
     /// world phase starts (`barrier` false), `solo` being the place of the one actor that holds the
     /// state alone from then, if one does. The one that held it alone gives it back. Going from
     /// several to one, the forks of the one left become the global state. An actor that's shared
-    /// and has no forks yet is given them.
-    pub fn rehand(mut self, lent: mut List<Lent>, ids: List<u32>, gone: List<Retired>, solo: usize?, barrier: bool) {
+    /// and has no forks yet is given them. The scores, map data and raid seeds go the same way, a
+    /// shared actor's changes applied in actor ID order. Each world's raids and spawners go to the
+    /// one region of the world, as `places` has it, or with none, to the global actor; in a world
+    /// of several, the raids to the owners of their centers.
+    pub fn rehand<P: Places>(mut self, lent: mut List<Lent>, ids: List<u32>, gone: mut List<Retired>, solo: usize?, barrier: bool, places: P) {
         // Back from the one that held them, unless it holds them again.
         var was_solo: usize? = none
         var had_solo = false
@@ -505,7 +979,360 @@ impl Common {
                 lent[k].forked = true
             }
         }
+        // The scores, the map data and the raid seeds.
+        let order = by_id(ids, gone)
+        self.rehand_scores(mut lent, mut gone, order, solo)
+        self.rehand_map_data(mut lent, mut gone, order, solo)
+        for k in 0..lent.len() {
+            if let s = lent[k].raid_seeds.take() {
+                self.raid_seeds = s
+            }
+        }
+        for r in gone {
+            if let s = r.lent.raid_seeds {
+                self.raid_seeds = s
+            }
+        }
+        // Each world's, with the raids asked for made from the raid seeds given back.
+        for k in 0..lent.len() {
+            while lent[k].worlds.len() < self.worlds.len() {
+                lent[k].worlds.push(WorldShare())
+            }
+        }
+        for d in 0..self.worlds.len() {
+            let holder = holder_of(places.world_regions(d), ids)
+            self.rehand_raids(d, mut lent, ids, mut gone, order, holder, barrier, places)
+            self.rehand_spawners(d, mut lent, mut gone, order, holder, barrier)
+            self.worlds[d].shared = holder == none
+        }
+        if let k = solo {
+            lent[k].raid_seeds = some(self.raid_seeds)
+        }
     }
+
+    // The scoreboard back from the one that held it, each shared actor's changes applied in actor
+    // ID order, then in the order made, and out again to the one that holds it alone, if one does.
+    fn rehand_scores(mut self, lent: mut List<Lent>, gone: mut List<Retired>, order: List<(bool, usize)>, solo: usize?) {
+        for k in 0..lent.len() {
+            if let b = lent[k].scores.board.take() {
+                self.scoreboard = some(b)
+            }
+        }
+        for g in 0..gone.len() {
+            if let b = gone[g].lent.scores.board.take() {
+                self.scoreboard = some(b)
+            }
+        }
+        var board = self.scoreboard.take() ?? Scoreboard.fresh()
+        for (was_gone, k) in order {
+            if was_gone {
+                apply_scores(mut board, gone[k].lent.scores.changes, mut self.scored)
+            } else {
+                apply_scores(mut board, lent[k].scores.changes, mut self.scored)
+                lent[k].scores.changes.clear()
+            }
+        }
+        var held: Scoreboard? = some(board)
+        if let k = solo {
+            lent[k].scores.board = held.take()
+        }
+        for k in 0..lent.len() {
+            lent[k].scores.idle = solo != none and solo != some(k)
+        }
+        self.scoreboard = held
+    }
+
+    // The map data as the scores go.
+    fn rehand_map_data(mut self, lent: mut List<Lent>, gone: mut List<Retired>, order: List<(bool, usize)>, solo: usize?) {
+        for k in 0..lent.len() {
+            if let m = lent[k].map_data.held.take() {
+                self.map_data = some(m)
+            }
+        }
+        for g in 0..gone.len() {
+            if let m = gone[g].lent.map_data.held.take() {
+                self.map_data = some(m)
+            }
+        }
+        var maps = self.map_data.take() ?? Maps()
+        for (was_gone, k) in order {
+            if was_gone {
+                apply_edits(mut maps, gone[k].lent.map_data.edits)
+            } else {
+                apply_edits(mut maps, lent[k].map_data.edits)
+                lent[k].map_data.edits.clear()
+            }
+        }
+        var held: Maps? = some(maps)
+        if let k = solo {
+            lent[k].map_data.held = held.take()
+        }
+        for k in 0..lent.len() {
+            lent[k].map_data.idle = solo != none and solo != some(k)
+        }
+        self.map_data = held
+    }
+
+    // The world `d`'s raids: back from the one that had them whole, or from each region of
+    // several, those it stopped and took out taken out of the world's, its count moved on as far as
+    // any region moved it; then the raids asked for, in actor ID order, then in the order asked,
+    // each answered to its asker, or a gone one's heir; then out again, whole to `holder`, or to
+    // the owner of each raid's center chunk.
+    fn rehand_raids<P: Places>(mut self, d: usize, lent: mut List<Lent>, ids: List<u32>, gone: mut List<Retired>, order: List<(bool, usize)>, holder: usize?, barrier: bool, places: P) {
+        let was_shared = self.worlds[d].shared
+        var base = self.worlds[d].raids.take() ?? Raids.fresh()
+        var back = List<Raid>()
+        var advanced: i32 = 0
+        for (was_gone, k) in order {
+            var whole = false
+            var taken: Raids? = none
+            if was_gone {
+                if d < gone[k].lent.worlds.len() {
+                    whole = gone[k].lent.worlds[d].raids.whole
+                    taken = gone[k].lent.worlds[d].raids.raids.take()
+                }
+            } else {
+                whole = lent[k].worlds[d].raids.whole
+                taken = lent[k].worlds[d].raids.raids.take()
+            }
+            var r = taken else continue
+            if whole {
+                base = r
+                continue
+            }
+            advanced = advanced.max(r.ticks.wrapping_sub(base.ticks))
+            if r.dirty {
+                base.dirty = true
+            }
+            while let raid = r.raids.pop() {
+                back.push(raid)
+            }
+        }
+        if was_shared {
+            base.ticks = base.ticks.wrapping_add(advanced)
+            var kept = Set<i32>()
+            for raid in back {
+                kept.insert(raid.id)
+            }
+            var dropped = List<i32>()
+            for id in base.table {
+                if not kept.contains(id) {
+                    dropped.push(id)
+                }
+            }
+            for id in dropped {
+                base.table.remove(id)
+                base.dirty = true
+            }
+            base.raids = back
+            base.order()
+        }
+        for k in 0..lent.len() {
+            if barrier {
+                lent[k].worlds[d].raids.answers.clear()
+            }
+        }
+        for (was_gone, k) in order {
+            if was_gone {
+                if d >= gone[k].lent.worlds.len() {
+                    continue
+                }
+                let heir = gone[k].heir
+                let asks = gone[k].lent.worlds[d].raids.asks.copy()
+                for a in asks {
+                    let id = self.raid_for(mut base, a)
+                    lent[heir].worlds[d].raids.answers.push((a.tag, id))
+                }
+            } else {
+                let asks = lent[k].worlds[d].raids.asks.copy()
+                lent[k].worlds[d].raids.asks.clear()
+                for a in asks {
+                    let id = self.raid_for(mut base, a)
+                    lent[k].worlds[d].raids.answers.push((a.tag, id))
+                }
+            }
+        }
+        if let h = holder {
+            for k in 0..lent.len() {
+                lent[k].worlds[d].raids.whole = k == h
+            }
+            lent[h].worlds[d].raids.raids = some(base)
+            return
+        }
+        var parts = List<Raids>()
+        for _ in 0..lent.len() {
+            parts.push(Raids { next_id: base.next_id, ticks: base.ticks })
+        }
+        var all = base.raids
+        base.raids = List<Raid>()
+        all.reverse()
+        while let raid = all.pop() {
+            let (x, _, z) = raid.center
+            let k = place_of(ids, places.chunk_owner(d, x >> 4, z >> 4)) ?? 0
+            parts[k].put(raid)
+        }
+        var k = parts.len()
+        while let p = parts.pop() {
+            k -= 1
+            lent[k].worlds[d].raids.whole = false
+            lent[k].worlds[d].raids.raids = some(p)
+        }
+        self.worlds[d].raids = some(base)
+    }
+
+    // `getOrCreateRaid` of an ask at the barrier: an active raid within 96 blocks of its center,
+    // else a new one, its seed then its ID, as vanilla's level makes it.
+    fn raid_for(mut self, raids: mut Raids, a: RaidAsk) -> i32 {
+        if let k = raids.nearby(a.center, 9216.0) {
+            return raids.raids[k].id
+        }
+        let seed = self.raid_seeds.next()
+        let id = raids.unique_id()
+        raids.put(Raid.new(id, a.center, a.difficulty, seed))
+        raids.dirty = true
+        return id
+    }
+
+    // The world `d`'s spawners: back from the one that had them, what each shared actor told back
+    // applied in actor ID order, then in the order told, a siege set up by the first; the orders
+    // dropped at the barrier, as they were for the tick past; then out to `holder`, or shared.
+    fn rehand_spawners(mut self, d: usize, lent: mut List<Lent>, gone: mut List<Retired>, order: List<(bool, usize)>, holder: usize?, barrier: bool) {
+        for (was_gone, k) in order {
+            if was_gone {
+                if d >= gone[k].lent.worlds.len() {
+                    continue
+                }
+                if let s = gone[k].lent.worlds[d].spawning.held.take() {
+                    self.worlds[d].spawners = some(s)
+                }
+                let reports = gone[k].lent.worlds[d].spawning.reports.copy()
+                self.report(d, reports)
+            } else {
+                if let s = lent[k].worlds[d].spawning.held.take() {
+                    self.worlds[d].spawners = some(s)
+                }
+                let reports = lent[k].worlds[d].spawning.reports.copy()
+                lent[k].worlds[d].spawning.reports.clear()
+                self.report(d, reports)
+                if barrier {
+                    lent[k].worlds[d].spawning.orders.clear()
+                }
+            }
+        }
+        let has = self.worlds[d].spawns
+        for k in 0..lent.len() {
+            lent[k].worlds[d].spawning.shared = has and holder == none
+        }
+        if let h = holder {
+            lent[h].worlds[d].spawning.held = self.worlds[d].spawners.take()
+        }
+    }
+
+    fn report(mut self, d: usize, reports: List<SpawnReport>) {
+        if reports.is_empty() {
+            return
+        }
+        var s = self.worlds[d].spawners.take() else return
+        for r in reports {
+            match r {
+                SpawnReport.Siege(at, found) => if not s.siege_is_set_up() {
+                    s.set_up_siege(at, found)
+                },
+                SpawnReport.Trader(random, spawned) => {
+                    s.set_trader_rng(random)
+                    if spawned {
+                        s.trader_spawned()
+                    }
+                },
+            }
+        }
+        self.worlds[d].spawners = some(s)
+    }
+}
+
+// The actors, `ids` theirs, ascending, and the `gone` ones, ascending by ID, in ID order: each
+// with whether it's gone and its place.
+fn by_id(ids: List<u32>, gone: List<Retired>) -> List<(bool, usize)> {
+    var out = List<(bool, usize)>()
+    var i: usize = 0
+    var g: usize = 0
+    while i < ids.len() or g < gone.len() {
+        if g >= gone.len() or (i < ids.len() and ids[i] < gone[g].id) {
+            out.push((false, i))
+            i += 1
+        } else {
+            out.push((true, g))
+            g += 1
+        }
+    }
+    return out
+}
+
+// The place among the actors, `ids` theirs, ascending, of the one that has a world of the regions
+// `regions` to itself: the one region, or with none, the global actor, which is first.
+fn holder_of(regions: List<u32>, ids: List<u32>) -> usize? {
+    if regions.is_empty() {
+        return some(0)
+    }
+    if regions.len() > 1 {
+        return none
+    }
+    return place_of(ids, regions[0])
+}
+
+fn place_of(ids: List<u32>, id: u32) -> usize? {
+    var lo: usize = 0
+    var hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] == id {
+            return some(mid)
+        }
+        if ids[mid] < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return none
+}
+
+fn apply_scores(board: mut Scoreboard, changes: List<ScoreChange>, out: mut List<Scored>) {
+    for c in changes {
+        match c.op {
+            ScoreOp.Add(criteria, n) => {
+                let sent = board.add_for(criteria, c.holder, c.shown, n)
+                for s in sent {
+                    out.push(Scored.Sent(s.copy()))
+                }
+            },
+            ScoreOp.Set(criteria, n) => {
+                let sent = board.set_for(criteria, c.holder, c.shown, n)
+                for s in sent {
+                    out.push(Scored.Sent(s.copy()))
+                }
+            },
+            ScoreOp.Removed => {
+                let (had, left) = board.entity_removed(c.holder)
+                out.push(Scored.Removed(c.holder.copy(), had, left))
+            },
+        }
+    }
+}
+
+fn apply_edits(maps: mut Maps, edits: List<MapEdit>) {
+    for e in edits {
+        match e {
+            MapEdit.Colors(id, pixels) => paint(mut maps, id, pixels),
+            MapEdit.Put(id, data) => maps.set(id, data.copy()),
+        }
+    }
+}
+
+// Where an order by the player `i` of `view` goes: their chunk's owner.
+fn at_player(view: SpawnerView, i: usize) -> SpawnTo {
+    let p = view.players[i]
+    return SpawnTo.Chunk(i32.saturate(p.x.floor()) >> 4, i32.saturate(p.z.floor()) >> 4)
 }
 
 fn add_count(counts: mut List<(usize, MobCounts)>, dim: usize, added: MobCounts) {

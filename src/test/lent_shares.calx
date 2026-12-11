@@ -1,0 +1,867 @@
+/// Checks the world-wide lent state of server.lent (CAL-1582, D52): scores, map data, each world's
+/// raids and custom spawners. With one actor ticking (or one region in a world, for a world's
+/// state), it holds the real state and changes it as vanilla's one thread does; with several, the
+/// barrier applies what each changed in actor ID order, then in the order changed, gives raid IDs
+/// and seeds in that order, moves each raid with its center's chunk, and runs the spawners once a
+/// tick from the global phase; a region that goes away folds everything back; and a world whose
+/// regions split, merge and go away gives the same result on one thread and on three.
+module test.lent_shares
+
+import std.pool.{set_workers, workers}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import server.layout.{Placed}
+import server.lent.{Common, Scored}
+import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, Work}
+import world.maps.{Carrier, MapData, Maps}
+import world.raids.{Raid, RaidSeeds, Raids}
+import world.scoreboard.{Objective, ScoreSent, Scoreboard}
+import world.spawners.{SpawnRules, SpawnerPlayer, SpawnerView, Spawners, TraderData}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn at(player: i32, dim: usize, x: i32, z: i32) -> Placed {
+    return Placed { player: player, dim: dim, x: x, z: z, simulation: 4, slot: usize.wrap(player) }
+}
+
+// What an actor holds: nothing that moves, so one region and an empty global actor are one actor
+// ticking; and what it saw, in order.
+struct Seen {
+    log: List<String> = List<String>()
+}
+
+impl Contents for Seen {
+    type Item = i32
+
+    fn empty() -> Seen {
+        return Seen()
+    }
+
+    fn is_empty(self) -> bool {
+        return true
+    }
+
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, i32)> {
+        _ = me
+        _ = owners
+        return List<(u32, i32)>()
+    }
+
+    fn adopt(mut self, item: own i32, from: u32) {
+        _ = item
+        _ = from
+    }
+}
+
+// A tick of the probes: in the world phase, each actor's score changes, raid starts, pixels drawn
+// and maps set, by actor ID; and each region of several does the spawn orders it was given.
+struct Play {
+    adds: List<(u32, String, i32)> = List<(u32, String, i32)>()
+    sets: List<(u32, String, i32)> = List<(u32, String, i32)>()
+    removes: List<(u32, String)> = List<(u32, String)>()
+    raids: List<(u32, usize, u64, (i32, i32, i32))> = List<(u32, usize, u64, (i32, i32, i32))>()
+    draws: List<(u32, i32, i32, u8)> = List<(u32, i32, i32, u8)>()
+    puts: List<(u32, i32)> = List<(u32, i32)>()
+    raid_ticks: bool = false
+}
+
+impl Work<Seen, i64> for Play {
+    fn packets(self, actor: mut Actor<Seen, i64>, view: View) {
+        _ = actor
+        _ = view
+    }
+
+    fn world(self, actor: mut Actor<Seen, i64>, view: View) {
+        for (who, holder, n) in self.adds {
+            if who == actor.id {
+                let sent = actor.lent.scores.add_for(String(CRITERIA), holder, none, n)
+                actor.contents.log.push("add {holder} {n}: {sent.len()} sent")
+            }
+        }
+        for (who, holder, n) in self.sets {
+            if who == actor.id {
+                _ = actor.lent.scores.set_for(String(CRITERIA), holder, none, n)
+            }
+        }
+        for (who, holder) in self.removes {
+            if who == actor.id {
+                _ = actor.lent.scores.entity_removed(holder)
+            }
+        }
+        for (who, dim, tag, center) in self.raids {
+            if who == actor.id {
+                let got = actor.lent.start_raid(dim, tag, center, 2)
+                actor.contents.log.push("raid {tag}: {got}")
+            }
+        }
+        for (who, id, i, c) in self.draws {
+            if who == actor.id {
+                actor.lent.map_data.draw(id, [(i, c)])
+                actor.contents.log.push("pixel {id} {i}: {actor.lent.map_data.pixel(id, i, view.common.map_data)}")
+            }
+        }
+        for (who, id) in self.puts {
+            if who == actor.id {
+                actor.lent.map_data.put(id, blank_map())
+            }
+        }
+        if self.raid_ticks {
+            for d in 0..actor.lent.worlds.len() {
+                if let r = mut actor.lent.worlds[d].raids.raids {
+                    r.tick()
+                }
+            }
+        }
+        for d in 0..actor.lent.worlds.len() {
+            for o in actor.lent.worlds[d].spawning.take_orders() {
+                actor.contents.log.push("order {d}: {o}")
+            }
+        }
+    }
+}
+
+const KILLS: str = "kills"
+const CRITERIA: str = "playerKillCount"
+
+fn kills_board() -> Scoreboard {
+    var b = Scoreboard.fresh()
+    b.create(Objective { name: String(KILLS), criteria: String(CRITERIA), display_name: Tag.Str(String("Kills")) })
+    _ = b.set_display(1, some(String(KILLS)))
+    return b
+}
+
+fn blank_map() -> MapData {
+    return MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
+}
+
+fn carried_map() -> MapData {
+    var d = blank_map()
+    let carrier = Carrier { entity: 1, serial: 1, name: String("Steve"), dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [(String("minecraft:filled_map"), 0)], hidden: false }
+    let stack = match parse(String(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":0}}"#)) {
+        ok(t) => t,
+        err(_) => panic("bad snbt"),
+    }
+    d.tick_carried_by(carrier.copy(), stack, 0, [carrier], 0, none)
+    _ = d.update_for(1, 1)
+    check(d.update_for(1, 1) == none, "carrier's initial send wasn't cleared")
+    d.dirty = false
+    return d
+}
+
+fn common() -> Common {
+    var c = Common()
+    c.world_seed = 424242
+    c.scoreboard = some(kills_board())
+    var maps = Maps()
+    maps.set(0, blank_map())
+    c.map_data = some(maps)
+    c.raid_seeds = RaidSeeds { seed: 77 }
+    c.grow(2)
+    c.set_spawners(0, Spawners.new(5, TraderData()))
+    return c
+}
+
+// Where each actor's board is: the one holding it, or the global actor's common part.
+fn board_of(r: Regions<Seen, i64>) -> Scoreboard {
+    if let b = r.view.common.scoreboard {
+        return b.copy()
+    }
+    for a in r.actors {
+        if let b = a.lent.scores.board {
+            return b.copy()
+        }
+    }
+    panic("no one has the scoreboard")
+}
+
+fn scores_in(b: Scoreboard) -> List<(String, List<(String, i32)>)> {
+    var out = List<(String, List<(String, i32)>)>()
+    for h in b.holders() {
+        out.push((h.copy(), b.scores_held(h)))
+    }
+    out.sort_by(|x, y| x.0.cmp(y.0))
+    return out
+}
+
+fn sent_of(scored: List<Scored>) -> List<String> {
+    var out = List<String>()
+    for s in scored {
+        match s {
+            Scored.Sent(x) => out.push("{x.owner} {x.objective} {x.value}"),
+            Scored.Removed(name, had, left) => out.push("removed {name} {had} {left}"),
+        }
+    }
+    return out
+}
+
+fn sent_list(sent: List<ScoreSent>) -> List<String> {
+    var out = List<String>()
+    for x in sent {
+        out.push("{x.owner} {x.objective} {x.value}")
+    }
+    return out
+}
+
+// One region: the scoreboard is lent to it and changed at once, as vanilla's is, the global phase
+// drawing on it in turn; once the last player leaves, the global actor has it, scores and all.
+fn scores_alone_as_vanilla() {
+    var r = Regions<Seen, i64>.new(common())
+    var want = kills_board()
+    _ = r.barrier([at(1, 0, 0, 0)])
+    check(r.solo() == some(1u32), "one region doesn't hold the lent state alone")
+    for t in 0..20 {
+        let k = r.drawer()
+        check(r.view.common.scoreboard == none, "the global actor kept a scoreboard while region 1 holds it")
+        let got = r.actors[k].lent.scores.add_for(String(CRITERIA), String("Steve"), none, t)
+        let expect = want.add_for(String(CRITERIA), String("Steve"), none, t)
+        check(sent_list(got) == sent_list(expect), "tick {t} sent {sent_list(got)}, not {sent_list(expect)}")
+        _ = r.actors[k].lent.scores.set_for(String(CRITERIA), String("Alex"), none, t * 3)
+        _ = want.set_for(String(CRITERIA), String("Alex"), none, t * 3)
+        check(r.actors[k].lent.scores.value(String("Steve"), String(KILLS), none) == want.score_value(String("Steve"), String(KILLS)), "region 1 reads another score")
+        _ = r.barrier([at(1, 0, 0, 0)])
+        check(r.view.common.take_scored().is_empty(), "the barrier told changes made at once")
+    }
+    _ = r.barrier(List<Placed>())
+    check(r.solo() == some(GLOBAL), "the global actor isn't alone after the last player left")
+    check(r.actors[0].lent.scores.board != none, "the scoreboard didn't come back to the global actor")
+    check(scores_in(board_of(r)) == scores_in(want), "the scores after leaving are {scores_in(board_of(r))}, not {scores_in(want)}")
+}
+
+// Several regions: each keeps its changes, reads its own, and the barrier applies them in actor ID
+// order, then in the order made, a region that merged away among them by its ID; the result is the
+// same on one thread and on three.
+fn scores_shared_in_actor_order() {
+    let prior = unsafe { workers() }
+    var results = List<List<String>>()
+    for n in [1usize, 3] {
+        set_workers(n)
+        var r = Regions<Seen, i64>.new(common())
+        _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)])
+        check(r.solo() == none, "three regions, but one holds the lent state alone")
+        let play = Play { adds: [(3u32, String("A"), 5), (2, String("A"), 1), (2, String("A"), 1), (1, String("B"), 2)], sets: [(1u32, String("A"), 10)], removes: [(3u32, String("B"))] }
+        r.packet_phase(play)
+        r.world_phase(play)
+        let one = r.index_of(1) ?? panic("no region 1")
+        check(r.actors[one].lent.scores.value(String("A"), String(KILLS), r.view.common.scoreboard) == some(10), "region 1 doesn't read its own set")
+        check(r.actors[one].lent.scores.value(String("B"), String(KILLS), r.view.common.scoreboard) == some(2), "region 1 doesn't read its own add")
+        // Region 2 merges into region 1 at this barrier; its changes still go at its place.
+        _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)])
+        check(r.index_of(2) == none, "region 2 didn't merge away")
+        let told = sent_of(r.view.common.take_scored())
+        var want = kills_board()
+        var expect = List<String>()
+        for line in sent_list(want.add_for(String(CRITERIA), String("B"), none, 2)) {
+            expect.push(line.copy())
+        }
+        for line in sent_list(want.set_for(String(CRITERIA), String("A"), none, 10)) {
+            expect.push(line.copy())
+        }
+        for _ in 0..2 {
+            for line in sent_list(want.add_for(String(CRITERIA), String("A"), none, 1)) {
+                expect.push(line.copy())
+            }
+        }
+        for line in sent_list(want.add_for(String(CRITERIA), String("A"), none, 5)) {
+            expect.push(line.copy())
+        }
+        let (had, left) = want.entity_removed(String("B"))
+        expect.push("removed B {had} {left}")
+        check(told == expect, "the barrier told {told}, not {expect}")
+        check(scores_in(board_of(r)) == scores_in(want), "the scores are {scores_in(board_of(r))}, not {scores_in(want)}")
+        check(r.view.common.take_scored().is_empty(), "the barrier's changes were told twice")
+        var logs = List<String>()
+        for a in r.actors {
+            for l in a.contents.log {
+                logs.push("{a.id} {l}")
+            }
+        }
+        logs.push("{scores_in(board_of(r))}")
+        results.push(logs)
+    }
+    set_workers(prior)
+    check(results[0] == results[1], "one thread and three differ:\n{results[0]}\n{results[1]}")
+}
+
+// From one region to several and back, the scoreboard goes back to the global actor and out again,
+// with every change on the way, made at once or at the barrier.
+fn scores_hand_over() {
+    var r = Regions<Seen, i64>.new(common())
+    var want = kills_board()
+    _ = r.barrier([at(1, 0, 0, 0)])
+    let alone = Play { adds: [(1u32, String("A"), 1)] }
+    let shared = Play { adds: [(1u32, String("A"), 2), (2, String("A"), 3)] }
+    for t in 0..12 {
+        let play = if t >= 4 and t < 8 { shared.copy() } else { alone.copy() }
+        r.packet_phase(play)
+        r.world_phase(play)
+        for (who, holder, n) in play.adds {
+            if r.index_of(who) != none {
+                _ = want.add_for(String(CRITERIA), holder, none, n)
+            }
+        }
+        let placed: List<Placed> = if t >= 3 and t < 7 { [at(1, 0, 0, 0), at(2, 0, 100, 0)] } else { [at(1, 0, 0, 0)] }
+        _ = r.barrier(placed)
+        _ = r.view.common.take_scored()
+        var holders = 0
+        for a in r.actors {
+            if a.lent.scores.board != none {
+                holders += 1
+            }
+        }
+        if r.view.common.scoreboard != none {
+            holders += 1
+        }
+        check(holders == 1, "{holders} hold the scoreboard at tick {t}")
+    }
+    check(scores_in(board_of(r)) == scores_in(want), "the scores are {scores_in(board_of(r))}, not {scores_in(want)}")
+}
+
+// One region in the server: a raid starts at once, its seed then its ID drawn as vanilla's level
+// draws them, a start within 96 blocks of it extends it, and the region has the world's raids whole.
+fn raids_alone_as_vanilla() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0)])
+    let k = r.index_of(1) ?? panic("no region 1")
+    check(r.actors[k].lent.worlds[0].raids.is_whole(), "region 1 doesn't have the Overworld's raids whole")
+    check(r.view.common.worlds[0].raids == none, "the global actor kept the Overworld's raids")
+    var want = Raids.fresh()
+    var seeds = RaidSeeds { seed: 77 }
+    for (center, tag) in [((8, 64, 8), 1u64), ((40, 64, 40), 2), ((400, 64, 8), 3)] {
+        let got = r.actors[k].lent.start_raid(0, tag, center, 2) ?? panic("one region's raid didn't start at once")
+        var id = 0
+        if let i = want.nearby(center, 9216.0) {
+            id = want.raids[i].id
+        } else {
+            let seed = seeds.next()
+            id = want.unique_id()
+            want.put(Raid.new(id, center, 2, seed))
+        }
+        check(got == id, "raid {tag} is {got}, not {id}")
+    }
+    let held = r.actors[k].lent.worlds[0].raids.raids.copy() ?? panic("region 1 lost its raids")
+    check(raid_facts(held) == raid_facts(want), "one region's raids are {raid_facts(held)}, not {raid_facts(want)}")
+    _ = r.barrier([at(1, 0, 0, 0)])
+    _ = r.barrier(List<Placed>())
+    check(r.view.common.raid_seeds == seeds, "the raid seeds weren't given back: {r.view.common.raid_seeds}, not {seeds}")
+    let back = r.actors[0].lent.worlds[0].raids.raids.copy() ?? panic("the global actor doesn't have the Overworld's raids")
+    check(raid_facts(back) == raid_facts(want), "the raids after leaving are {raid_facts(back)}")
+}
+
+fn raid_facts(raids: Raids) -> List<(i32, (i32, i32, i32), i64)> {
+    var out = List<(i32, (i32, i32, i32), i64)>()
+    for raid in raids.raids {
+        out.push((raid.id, raid.center, raid.random.raw_seed()))
+    }
+    return out
+}
+
+// Several regions: a world of several asks for its raids, which the barrier makes in actor ID
+// order, then in the order asked, an ask within 96 blocks of one made before it extending that
+// one; a world of one region keeps its raids whole but asks too, as the raid seeds are shared;
+// each raid goes to the owner of its center's chunk; answers aren't given twice.
+fn raids_shared() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 1, 0, 0)])
+    let play = Play { raids: [(2u32, 0usize, 20u64, (1608, 64, 8)), (1, 0, 10, (8, 64, 8)), (1, 0, 11, (60, 64, 20)), (3, 1, 30, (8, 64, 8))] }
+    r.packet_phase(play)
+    r.world_phase(play)
+    for a in r.actors {
+        for l in a.contents.log {
+            check(l.ends_with(": none"), "actor {a.id} started a raid at once: {l}")
+        }
+    }
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 1, 0, 0)])
+    let one = r.index_of(1) ?? panic("no region 1")
+    let two = r.index_of(2) ?? panic("no region 2")
+    let three = r.index_of(3) ?? panic("no region 3")
+    check(r.actors[one].lent.worlds[0].raids.answers == [(10u64, 2i32), (11, 2)], "region 1 was answered {r.actors[one].lent.worlds[0].raids.answers}")
+    check(r.actors[two].lent.worlds[0].raids.answers == [(20u64, 3i32)], "region 2 was answered {r.actors[two].lent.worlds[0].raids.answers}")
+    check(r.actors[three].lent.worlds[1].raids.answers == [(30u64, 2i32)], "region 3 was answered {r.actors[three].lent.worlds[1].raids.answers}")
+    var seeds = RaidSeeds { seed: 77 }
+    let s1 = seeds.next()
+    let s2 = seeds.next()
+    let s3 = seeds.next()
+    let mine = r.actors[one].lent.worlds[0].raids.raids.copy() ?? panic("region 1 has no raids")
+    check(raid_facts(mine) == [(2i32, (8i32, 64i32, 8i32), Raid.new(2, (8, 64, 8), 2, s1).random.raw_seed())], "region 1 has {raid_facts(mine)}")
+    let theirs = r.actors[two].lent.worlds[0].raids.raids.copy() ?? panic("region 2 has no raids")
+    check(raid_facts(theirs) == [(3i32, (1608i32, 64i32, 8i32), Raid.new(3, (1608, 64, 8), 2, s2).random.raw_seed())], "region 2 has {raid_facts(theirs)}")
+    check(r.actors[three].lent.worlds[1].raids.is_whole(), "the Nether's one region doesn't have its raids whole")
+    let nether = r.actors[three].lent.worlds[1].raids.raids.copy() ?? panic("region 3 has no raids")
+    check(raid_facts(nether) == [(2i32, (8i32, 64i32, 8i32), Raid.new(2, (8, 64, 8), 2, s3).random.raw_seed())], "region 3 has {raid_facts(nether)}")
+    check(r.view.common.raid_seeds == seeds, "the raid seeds are {r.view.common.raid_seeds}, not {seeds}")
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 1, 0, 0)])
+    check(r.actors[one].lent.worlds[0].raids.answers.is_empty(), "region 1's answers were given twice")
+}
+
+// Raids follow their chunks: a raid moves to the global actor when its chunk is no region's, back
+// to a region whose player comes near it, and together when the regions merge; a raid a region
+// took out is taken out of the world's; the world's count moves once a tick however many regions
+// tick their raids; and the raids of a region whose last player left go back whole to the global
+// actor.
+fn raids_follow_their_chunks() {
+    var r = Regions<Seen, i64>.new(common())
+    let apart: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0)]
+    _ = r.barrier(apart.copy())
+    let play = Play { raids: [(2u32, 0usize, 1u64, (1608, 64, 8)), (1, 0, 2, (8, 64, 8)), (1, 0, 3, (8, 64, 400))] }
+    r.packet_phase(play)
+    r.world_phase(play)
+    _ = r.barrier(apart.copy())
+    let ticking = Play { raid_ticks: true }
+    for _ in 0..5 {
+        r.packet_phase(ticking)
+        r.world_phase(ticking)
+        _ = r.barrier(apart.copy())
+    }
+    let counted = (r.view.common.worlds[0].raids.copy() ?? panic("no common raids")).ticks
+    check(counted == 5, "the Overworld's raids counted {counted} ticks in 5")
+    // Raid 3, at chunk (0, 25), is outside region 1's footprint, so the global actor's.
+    check(ids_of(r, 0) == [3i32], "the global actor has raids {ids_of(r, 0)}")
+    // Player 2 moves off; raid 4 (chunk 100, 0) is no one's now.
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 300, 0)])
+    check(ids_of(r, 0) == [3i32, 4], "after player 2 left raid 4's chunk, the global actor has {ids_of(r, 0)}")
+    check(ids_of(r, r.index_of(2) ?? panic("no region 2")).is_empty(), "region 2 kept a raid it doesn't own")
+    // Region 1 takes out its raid, as a stopped raid is taken out.
+    let one = r.index_of(1) ?? panic("no region 1")
+    if let raids = mut r.actors[one].lent.worlds[0].raids.raids {
+        let k = raids.index_of(2) ?? panic("region 1 doesn't have raid 2")
+        _ = raids.raids.remove(k)
+    }
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 300, 0)])
+    let world = r.view.common.worlds[0].raids.copy() ?? panic("no common raids")
+    check(not world.table.contains(2) and world.dirty, "the raid region 1 took out is still the world's")
+    // Together: one region has them whole.
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 3, 0)])
+    let whole = r.index_of(1) ?? panic("no region 1")
+    check(r.actors[whole].lent.worlds[0].raids.is_whole() and ids_of(r, whole) == [3i32, 4], "the merged region has raids {ids_of(r, whole)}")
+    _ = r.barrier(List<Placed>())
+    check(r.actors.len() == 1 and ids_of(r, 0) == [3i32, 4], "the global actor has {ids_of(r, 0)} after everyone left")
+}
+
+fn ids_of(r: Regions<Seen, i64>, k: usize) -> List<i32> {
+    var out = List<i32>()
+    if let raids = r.actors[k].lent.worlds[0].raids.raids {
+        for raid in raids.raids {
+            out.push(raid.id)
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn spawner_view(players: i32) -> SpawnerView {
+    var ps = List<SpawnerPlayer>()
+    for i in 0..players {
+        ps.push(SpawnerPlayer { spectator: false, x: f64(i * 1600 + 8), y: 64.0, z: 8.0 })
+    }
+    return SpawnerView { rules: SpawnRules(), sky_darken: 11, sky_light: true, bright: false, siege_roll: true, players: ps }
+}
+
+// One region in the Overworld: it has the spawners and runs them as vanilla's level does; the
+// global phase orders nothing; and the spawners are its alone.
+fn spawners_alone_as_vanilla() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0)])
+    let k = r.index_of(1) ?? panic("no region 1")
+    var want = Spawners.new(5, TraderData())
+    var mine = TapedRandom.new(9)
+    var theirs = TapedRandom.new(9)
+    let view = spawner_view(1)
+    for t in 0..2500 {
+        check(r.order_spawners(0, view, [1]).is_empty(), "the global phase ran one region's spawners")
+        var s = r.actors[k].lent.worlds[0].spawning.held.take() ?? panic("region 1 doesn't have the spawners at tick {t}")
+        s.tick(view, mut mine)
+        want.tick(view, mut theirs)
+        r.actors[k].lent.worlds[0].spawning.held = some(s)
+        _ = r.barrier([at(1, 0, 0, 0)])
+    }
+    let held = r.actors[k].lent.worlds[0].spawning.held.copy() ?? panic("region 1 lost the spawners")
+    check(held.trader.spawn_delay == want.trader.spawn_delay and mine.next_long() == theirs.next_long(), "one region's spawners ran apart from vanilla's")
+}
+
+// Several regions: the global phase runs the countdowns once a tick, whether the Overworld has one
+// region or several on the way; the phantoms' look goes to every region, a siege set up by the
+// first region in ID order, and its zombies to the owner of its place; a trader order's random
+// and whether it came are taken back at the barrier.
+fn spawners_shared_once_a_tick() {
+    var r = Regions<Seen, i64>.new(common())
+    let alone: List<Placed> = [at(1, 0, 0, 0)]
+    let apart: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0)]
+    _ = r.barrier(alone.copy())
+    var random = TapedRandom.new(9)
+    let ticks = 2500
+    for t in 0..ticks {
+        let shared = t >= 600 and t < 1800
+        let view = spawner_view(if shared { 2 } else { 1 })
+        _ = r.order_spawners(0, view, if shared { [1, 2] } else { [1] })
+        if not shared {
+            let k = r.index_of(1) ?? panic("no region 1")
+            var s = r.actors[k].lent.worlds[0].spawning.held.take() ?? panic("region 1 doesn't have the spawners at tick {t}")
+            s.tick(view, mut random)
+            r.actors[k].lent.worlds[0].spawning.held = some(s)
+        }
+        r.world_phase(Play())
+        let next = t + 1
+        _ = r.barrier(if next >= 600 and next < 1800 { apart.copy() } else { alone.copy() })
+        var holders = 0
+        for a in r.actors {
+            if a.lent.worlds[0].spawning.held != none {
+                holders += 1
+            }
+        }
+        if r.view.common.worlds[0].spawners != none {
+            holders += 1
+        }
+        check(holders == 1, "{holders} have the spawners at tick {t}")
+    }
+    let last = r.index_of(1) ?? panic("no region 1")
+    let held = r.actors[last].lent.worlds[0].spawning.held.copy() ?? panic("region 1 doesn't have the spawners")
+    check(held.trader.spawn_delay == 24000 - 1200 * (ticks / 1200), "the trader's delay is {held.trader.spawn_delay} after {ticks} ticks: the countdowns didn't run once a tick")
+
+    // Orders, from a fresh world of three regions.
+    var w = Regions<Seen, i64>.new(common())
+    let three: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)]
+    _ = w.barrier(three.copy())
+    let view = spawner_view(3)
+    _ = w.order_spawners(0, view, [1, 2, 3])
+    w.world_phase(Play())
+    for a in w.actors {
+        if a.id != GLOBAL {
+            check(a.contents.log.contains("order 0: Phantoms"), "region {a.id} wasn't told to look for phantoms: {a.contents.log}")
+        }
+    }
+    check(w.actors[0].contents.log.is_empty(), "the global actor was told {w.actors[0].contents.log}")
+    _ = w.barrier(three.copy())
+    // The siege is rolled one in ten nights; roll till it's on.
+    var set_up = false
+    for _ in 0..200 {
+        _ = w.order_spawners(0, view, [1, 2, 3])
+        w.world_phase(Play())
+        var asked = false
+        for a in w.actors {
+            if a.contents.log.contains("order 0: SiegeSetUp") {
+                asked = true
+            }
+        }
+        if asked {
+            let one = w.index_of(1) ?? panic("no region 1")
+            let three_k = w.index_of(3) ?? panic("no region 3")
+            w.actors[three_k].lent.worlds[0].spawning.siege_set_up(some((3208, 64, 8)), true)
+            w.actors[one].lent.worlds[0].spawning.siege_set_up(some((40, 64, 8)), true)
+            set_up = true
+        }
+        for k in 0..w.actors.len() {
+            w.actors[k].contents.log.clear()
+        }
+        _ = w.barrier(three.copy())
+        if set_up {
+            break
+        }
+    }
+    check(set_up, "no siege in 200 nights")
+    let spawners = w.view.common.worlds[0].spawners.copy() ?? panic("the global actor doesn't have the shared spawners")
+    check(spawners.siege_is_set_up() and spawners.siege_place() == (40, 64, 8), "the siege is set up at {spawners.siege_place()}, not by region 1")
+    // Past the clock's roll, the night's siege stays on.
+    var night = spawner_view(3)
+    night.siege_roll = false
+    var zombies = List<(u32, String)>()
+    for _ in 0..3 {
+        _ = w.order_spawners(0, night, [1, 2, 3])
+        w.world_phase(Play())
+        for k in 0..w.actors.len() {
+            for l in w.actors[k].contents.log {
+                if l.contains("SiegeZombie") {
+                    zombies.push((w.actors[k].id, l.copy()))
+                }
+            }
+            w.actors[k].contents.log.clear()
+        }
+        _ = w.barrier(three.copy())
+    }
+    check(zombies.len() == 1 and zombies[0].0 == 1, "the siege's zombies went to {zombies}")
+    // A trader order's random and whether it came, given back.
+    if let s = mut w.view.common.worlds[0].spawners {
+        s.trader.spawn_chance = 75
+    }
+    let two = w.index_of(2) ?? panic("no region 2")
+    var drawn = LegacyRandom.new(31)
+    _ = drawn.next_int_below(48)
+    w.actors[two].lent.worlds[0].spawning.trader_done(drawn, true)
+    _ = w.barrier(three.copy())
+    let after = w.view.common.worlds[0].spawners.copy() ?? panic("the global actor doesn't have the shared spawners")
+    check(after.trader_rng().raw_seed() == drawn.raw_seed() and after.trader.spawn_chance == 25, "the trader's random and chance weren't taken back")
+}
+
+// Map data: one actor draws at once; several keep what they drew and set, read their own, and the
+// barrier applies it in actor ID order, a later actor's pixel over an earlier one's, a region that
+// merged away among them.
+fn maps_alone_and_shared() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0)])
+    let k = r.index_of(1) ?? panic("no region 1")
+    r.actors[k].lent.map_data.draw(0, [(5, 30u8)])
+    check(r.actors[k].lent.map_data.pixel(0, 5, none) == some(30u8), "one region's pixel wasn't drawn at once")
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)])
+    check((r.view.common.map_data.copy() ?? panic("no common maps")).pixel(0, 5) == some(30u8), "one region's pixel didn't come back")
+    let play = Play { draws: [(3u32, 0, 7, 9u8), (2, 0, 7, 8), (1, 0, 7, 1), (1, 0, 8, 1)], puts: [(2u32, 4)] }
+    r.packet_phase(play)
+    r.world_phase(play)
+    let one = r.index_of(1) ?? panic("no region 1")
+    check(r.actors[one].contents.log.contains("pixel 0 7: some(1)"), "region 1 didn't read its own pixel: {r.actors[one].contents.log}")
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)])
+    let maps = r.view.common.map_data.copy() ?? panic("no common maps")
+    check(maps.pixel(0, 7) == some(9u8) and maps.pixel(0, 8) == some(1u8) and maps.pixel(4, 0) != none, "the maps after the barrier are wrong: {maps.pixel(0, 7)} {maps.pixel(0, 8)} {maps.pixel(4, 0)}")
+}
+
+// A world of regions splitting and merging, players leaving and coming back, each region changing
+// scores, starting raids, drawing and running the spawners' orders: the same after every tick on
+// one thread and on three, no raid ID made twice, and no raid lost or held twice.
+fn same_on_any_threads() {
+    let prior = unsafe { workers() }
+    var runs = List<List<String>>()
+    for n in [1usize, 3] {
+        set_workers(n)
+        var r = Regions<Seen, i64>.new(common())
+        var seen = List<String>()
+        var made = Set<i32>()
+        for t in 0..90 {
+            let gap = if (t / 15) % 2 == 0 { 100 } else { 3 }
+            var placed: List<Placed> = [at(1, 0, 0, 0), at(2, 0, gap, 0), at(4, 1, t % 7, 0)]
+            if t % 30 < 20 {
+                placed.push(at(3, 0, 200 + t, 0))
+            }
+            var play = Play { raid_ticks: true }
+            for a in r.actors {
+                if a.id == GLOBAL {
+                    continue
+                }
+                play.adds.push((a.id, "p{a.id}", t))
+                play.draws.push((a.id, 0, (t * 7 + i32.wrap(a.id)) % 16384, u8.wrap(t)))
+                if t % 10 == i32.wrap(a.id) {
+                    let dim = a.dim ?? 0
+                    let x = if a.id == 2 { gap * 16 + 8 } else if a.id == 3 { (200 + t) * 16 } else { 8 }
+                    play.raids.push((a.id, dim, u64.wrap(t), (x, 64, 8)))
+                }
+            }
+            r.packet_phase(play)
+            _ = r.order_spawners(0, spawner_view(2), [1, 2])
+            r.world_phase(play)
+            _ = r.barrier(placed)
+            var line = "t{t} actors"
+            var held = Set<i32>()
+            for a in r.actors {
+                line.push_str(" {a.id}:{a.contents.log}")
+                for d in 0..a.lent.worlds.len() {
+                    line.push_str(" w{d}={a.lent.worlds[d].raids.answers}")
+                    if let raids = a.lent.worlds[d].raids.raids {
+                        for raid in raids.raids {
+                            let key = i32.wrap(d) * 100000 + raid.id
+                            check(not held.contains(key), "raid {raid.id} of world {d} is held twice at tick {t}")
+                            held.insert(key)
+                            made.insert(key)
+                        }
+                    }
+                }
+            }
+            for d in 0..r.view.common.worlds.len() {
+                if let raids = r.view.common.worlds[d].raids {
+                    check(raids.raids.is_empty(), "the global actor kept a world of several's raids out of its regions at tick {t}")
+                    line.push_str(" next{d}={raids.next_id} ticks{d}={raids.ticks}")
+                }
+            }
+            check(held.len() == made.len(), "a raid was lost at tick {t}: {held.len()} held of {made.len()}")
+            line.push_str(" scores {scores_in(board_of(r))} told {sent_of(r.view.common.take_scored())}")
+            for k in 0..r.actors.len() {
+                r.actors[k].contents.log.clear()
+            }
+            seen.push(line)
+        }
+        check(made.len() >= 4, "only {made.len()} raids were made")
+        check(seen.any(|l| l.contains("order 0: Phantoms")), "no region was ordered to look for phantoms")
+        check(seen.any(|l| l.contains("removed") or l.contains("kills")), "no score change was told")
+        runs.push(seen)
+    }
+    set_workers(prior)
+    for t in 0..runs[0].len() {
+        check(runs[0][t] == runs[1][t], "one thread and three differ at tick {t}:\n{runs[0][t]}\n{runs[1][t]}")
+    }
+}
+
+// A region that merges away at the barrier with pending raid asks has them answered to its heir,
+// at its own actor ID's place among the others, with the right IDs and seeds.
+fn raids_merged_away_heir() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)])
+    let play = Play { raids: [(3u32, 0usize, 30u64, (3208, 64, 8)), (2, 0, 20, (1608, 64, 8)), (1, 0, 10, (8, 64, 8))] }
+    r.packet_phase(play)
+    r.world_phase(play)
+    for a in r.actors {
+        for l in a.contents.log {
+            check(l.ends_with(": none"), "actor {a.id} started a raid at once: {l}")
+        }
+    }
+    // Region 2 merges into region 1 at this barrier; its ask is answered to region 1 after region
+    // 1's and before region 3's.
+    let merged: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)]
+    _ = r.barrier(merged.copy())
+    check(r.index_of(2) == none, "region 2 didn't merge away")
+    let one = r.index_of(1) ?? panic("no region 1")
+    let three = r.index_of(3) ?? panic("no region 3")
+    check(r.actors[one].lent.worlds[0].raids.answers == [(10u64, 2i32), (20, 3)], "region 1 was answered {r.actors[one].lent.worlds[0].raids.answers}")
+    check(r.actors[three].lent.worlds[0].raids.answers == [(30u64, 4i32)], "region 3 was answered {r.actors[three].lent.worlds[0].raids.answers}")
+    var seeds = RaidSeeds { seed: 77 }
+    let s1 = seeds.next()
+    let s2 = seeds.next()
+    let s3 = seeds.next()
+    let r1 = r.actors[one].lent.worlds[0].raids.raids.copy() ?? panic("region 1 has no raids")
+    check(raid_facts(r1) == [(2i32, (8i32, 64i32, 8i32), Raid.new(2, (8, 64, 8), 2, s1).random.raw_seed())], "region 1 has {raid_facts(r1)}")
+    let global = r.actors[0].lent.worlds[0].raids.raids.copy() ?? panic("global actor has no raids")
+    check(raid_facts(global) == [(3i32, (1608i32, 64i32, 8i32), Raid.new(3, (1608, 64, 8), 2, s2).random.raw_seed())], "global actor has {raid_facts(global)}")
+    let r3 = r.actors[three].lent.worlds[0].raids.raids.copy() ?? panic("region 3 has no raids")
+    check(raid_facts(r3) == [(4i32, (3208i32, 64i32, 8i32), Raid.new(4, (3208, 64, 8), 2, s3).random.raw_seed())], "region 3 has {raid_facts(r3)}")
+    check(r.view.common.raid_seeds == seeds, "the raid seeds are {r.view.common.raid_seeds}, not {seeds}")
+    _ = r.barrier(merged)
+    check(r.actors[one].lent.worlds[0].raids.answers.is_empty(), "region 1's answers were given twice")
+}
+
+// A region that merges away at the barrier with pending spawn reports has its siege setup and
+// trader result applied at its actor ID's place among the others.
+fn spawners_merged_away_reports() {
+    var w = Regions<Seen, i64>.new(common())
+    let three: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)]
+    let merged: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)]
+    _ = w.barrier(three.copy())
+    let view = spawner_view(3)
+    var drawn1 = LegacyRandom.new(17)
+    _ = drawn1.next_int_below(48)
+    var drawn2 = LegacyRandom.new(31)
+    _ = drawn2.next_int_below(48)
+    var set_up = false
+    for _ in 0..200 {
+        _ = w.order_spawners(0, view, [1, 2, 3])
+        w.world_phase(Play())
+        var asked = false
+        for a in w.actors {
+            if a.contents.log.contains("order 0: SiegeSetUp") {
+                asked = true
+            }
+        }
+        if asked {
+            if let s = mut w.view.common.worlds[0].spawners {
+                s.trader.spawn_chance = 75
+            }
+            let one = w.index_of(1) ?? panic("no region 1")
+            let two = w.index_of(2) ?? panic("no region 2")
+            let three_k = w.index_of(3) ?? panic("no region 3")
+            w.actors[three_k].lent.worlds[0].spawning.siege_set_up(some((3208, 64, 8)), true)
+            w.actors[two].lent.worlds[0].spawning.siege_set_up(some((1608, 64, 8)), true)
+            w.actors[one].lent.worlds[0].spawning.trader_done(drawn1, false)
+            w.actors[two].lent.worlds[0].spawning.trader_done(drawn2, true)
+            set_up = true
+        }
+        for k in 0..w.actors.len() {
+            w.actors[k].contents.log.clear()
+        }
+        _ = w.barrier(if set_up { merged.copy() } else { three.copy() })
+        if set_up {
+            break
+        }
+    }
+    check(set_up, "no siege in 200 nights")
+    check(w.index_of(2) == none, "region 2 didn't merge away")
+    let spawners = w.view.common.worlds[0].spawners.copy() ?? panic("the global actor doesn't have the shared spawners")
+    check(spawners.siege_is_set_up() and spawners.siege_place() == (1608, 64, 8), "the siege is set up at {spawners.siege_place()}, not by merged-away region 2")
+    check(spawners.trader_rng().raw_seed() == drawn2.raw_seed() and spawners.trader.spawn_chance == 25, "merged-away region 2's trader report wasn't applied in actor ID order")
+}
+
+// Map pixel draws go through `MapData.update_color`, both when one actor holds the maps and when
+// several apply edits at the barrier: drawing a pixel's existing color leaves the map not dirty
+// and queues no carrier patch; drawing a new color marks it dirty and grows each carrier's dirty
+// rectangle so `update_for` returns a patch covering the drawn pixels.
+fn maps_dirty_and_carriers() {
+    var c = common()
+    var maps = Maps()
+    maps.set(0, carried_map())
+    var clean = maps.lend(0) ?? panic("no map 0")
+    clean.dirty = false
+    maps.give_back(0, clean)
+    c.map_data = some(maps)
+    var r = Regions<Seen, i64>.new(c)
+    let alone: List<Placed> = [at(1, 0, 0, 0)]
+    let three: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)]
+    _ = r.barrier(alone.copy())
+    let k = r.index_of(1) ?? panic("no region 1")
+    let p1 = 5 + 3 * 128
+    // Solo: drawing the existing color (0) leaves the map clean and sends no carrier patch.
+    r.actors[k].lent.map_data.draw(0, [(p1, 0u8)])
+    var held = r.actors[k].lent.map_data.held.take() ?? panic("region 1 doesn't hold the maps")
+    var d = held.lend(0) ?? panic("no map 0")
+    check(not d.dirty, "no-op solo draw dirtied the map")
+    check(d.update_for(1, 1) == none, "no-op solo draw queued a carrier update")
+    held.give_back(0, d)
+    r.actors[k].lent.map_data.held = some(held)
+    // Solo: drawing a new color dirties the map and reaches the carrier.
+    r.actors[k].lent.map_data.draw(0, [(p1, 30u8)])
+    held = r.actors[k].lent.map_data.held.take() ?? panic("region 1 doesn't hold the maps")
+    d = held.lend(0) ?? panic("no map 0")
+    check(d.dirty, "solo draw of a new color didn't dirty the map")
+    let solo_sent = d.update_for(1, 1) ?? panic("solo draw didn't reach the carrier")
+    let solo_patch = solo_sent.patch ?? panic("solo draw sent no pixel patch")
+    check(solo_patch.x == 5 and solo_patch.y == 3 and solo_patch.width == 1 and solo_patch.height == 1 and solo_patch.colors == [30u8], "solo patch is wrong: {solo_patch}")
+    check(d.update_for(1, 1) == none, "solo carrier update wasn't cleared")
+    d.dirty = false
+    held.give_back(0, d)
+    r.actors[k].lent.map_data.held = some(held)
+    // Shared: drawing existing colors at the barrier leaves the map clean and queues no patch.
+    _ = r.barrier(three.copy())
+    let p2 = 10 + 4 * 128
+    let p3 = 12 + 5 * 128
+    let noop = Play { draws: [(1u32, 0, p1, 30u8), (2, 0, p2, 0u8)] }
+    r.packet_phase(noop)
+    r.world_phase(noop)
+    _ = r.barrier(three.copy())
+    var common_maps = r.view.common.map_data.take() ?? panic("no common maps")
+    d = common_maps.lend(0) ?? panic("no map 0")
+    check(not d.dirty, "no-op shared draw dirtied the map")
+    check(d.update_for(1, 1) == none, "no-op shared draw queued a carrier update")
+    common_maps.give_back(0, d)
+    r.view.common.map_data = some(common_maps)
+    // Shared: drawing new colors at the barrier dirties the map and reaches the carrier with a
+    // patch covering all changed pixels, in actor ID order.
+    let edits = Play { draws: [(3u32, 0, p3, 25u8), (2, 0, p3, 22u8), (1, 0, p2, 12u8)] }
+    r.packet_phase(edits)
+    r.world_phase(edits)
+    _ = r.barrier(three.copy())
+    common_maps = r.view.common.map_data.take() ?? panic("no common maps")
+    d = common_maps.lend(0) ?? panic("no map 0")
+    check(d.dirty, "shared draw of new colors didn't dirty the map")
+    let shared_sent = d.update_for(1, 1) ?? panic("shared draw didn't reach the carrier")
+    let shared_patch = shared_sent.patch ?? panic("shared draw sent no pixel patch")
+    check(shared_patch.x == 10 and shared_patch.y == 4 and shared_patch.width == 3 and shared_patch.height == 2, "shared patch bounds are wrong: {shared_patch}")
+    check(shared_patch.colors[0] == 12u8 and shared_patch.colors[5] == 25u8, "shared patch colors are wrong: {shared_patch.colors}")
+    check(d.update_for(1, 1) == none, "shared carrier update wasn't cleared")
+    common_maps.give_back(0, d)
+    r.view.common.map_data = some(common_maps)
+}
+
+pub fn main() {
+    scores_alone_as_vanilla()
+    scores_shared_in_actor_order()
+    scores_hand_over()
+    raids_alone_as_vanilla()
+    raids_shared()
+    raids_merged_away_heir()
+    raids_follow_their_chunks()
+    spawners_alone_as_vanilla()
+    spawners_shared_once_a_tick()
+    spawners_merged_away_reports()
+    maps_alone_and_shared()
+    maps_dirty_and_carriers()
+    same_on_any_threads()
+    println("ok")
+}
