@@ -5,6 +5,7 @@ import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_
 import server.profiler_ui.{format_health_lines, format_monitor_line, format_mspt_lines, format_profile_summary, format_tps_lines, format_upload_done, parse_start_options, parse_stop_options}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
+import std.thread
 import std.zlib.{Format, decompress}
 import world.entity_classes.{entity_type_index}
 
@@ -186,7 +187,7 @@ pub fn main() {
     // Live background gzipped HTTP upload round-trip against a local server
     var srv = Server.listen(0)!
     srv.log = false
-    var up_rx = start_upload(srv.url(), res.json.copy(), false)
+    let up = start_upload(srv.url(), res.json.copy(), false)
     let req = srv.next(5000) else panic("mock upload server did not receive POST")
     check(req.path.copy(), "/api/profiles", "upload path")
     var got_mode = String()
@@ -203,15 +204,44 @@ pub fn main() {
     if not raw_body.contains("\"format\":\"calcite-profile\"") {
         panic("uploaded gzipped JSON body mismatch")
     }
-    srv.respond(req, Response.json(String(#"{"id":"test12345678","url":"https://calcitemc.com/profile/test12345678","mode":"ephemeral","expires_at":1700000900000}"#)))
-    let uploaded = up_rx.wait() else panic("upload channel closed without result")
+    srv.respond(
+        req,
+        Response.json(String(#"{"id":"test12345678","url":"https://calcitemc.com/profile/test12345678","mode":"ephemeral","expires_at":1700000900000}"#)).with_header(String("Connection"), String("close")),
+    )
+    let uploaded = up.wait() else panic("upload channel closed without result")
     check("{uploaded.ok}", "true", "live upload ok")
     check(uploaded.id, "test12345678", "live upload id")
+
+    // Repeated background upload + join stress covering both `wait` and `try_take` (CAL-1586)
+    for round in 0..8 {
+        var r_up = start_upload(srv.url(), res.json.copy(), round % 2 == 1)
+        let r_req = srv.next(5000) else panic("mock upload server missed POST on round {round}")
+        check(r_req.path.copy(), "/api/profiles", "stress upload path")
+        let resp_body = "\{\"id\":\"stress{round}\",\"url\":\"https://calcitemc.com/profile/stress{round}\",\"mode\":\"ephemeral\",\"expires_at\":1700000900000\}"
+        srv.respond(r_req, Response.json(resp_body).with_header(String("Connection"), String("close")))
+        if round % 2 == 0 {
+            let got = r_up.wait() else panic("stress wait upload closed on round {round}")
+            check("{got.ok}", "true", "stress wait ok")
+            check(got.id, "stress{round}", "stress wait id")
+        } else {
+            var done_id = String()
+            for _ in 0..5000 {
+                if let got = r_up.try_take() {
+                    check("{got.ok}", "true", "stress try_take ok")
+                    done_id = got.id.copy()
+                    break
+                }
+                unsafe { thread.sleep(1000000) }
+            }
+            check(done_id, "stress{round}", "stress try_take id")
+        }
+    }
+    srv.shutdown(1000)
 
     // Default-constructed Profiler ignores end_tick when begin_tick never ran
     var bare = Profiler {}
     _ = bare.end_tick(12_000_000)
     check("{bare.mspt(10).count}", "0", "unstarted end_tick ignored")
 
-    print("ok")
+    println("ok")
 }

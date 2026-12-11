@@ -4,7 +4,7 @@
 /// the players are and the last layout, not the order they're given in.
 module test.layout
 
-import server.layout.{Layout, MERGE_DISTANCE, Placed, near}
+import server.layout.{Layout, MERGE_DISTANCE, Placed, TicketAnchor, near, near_footprint, normalize_tickets}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -14,6 +14,38 @@ fn check(got: String, want: String) {
 
 fn at(player: i32, x: i32, z: i32, simulation: i32) -> Placed {
     return Placed { player: player, dim: 0, x: x, z: z, simulation: simulation }
+}
+
+fn tk(dim: usize, x: i32, z: i32, radius: i32) -> TicketAnchor {
+    return TicketAnchor { dim: dim, x: x, z: z, radius: radius }
+}
+
+// The layout as `id@dim:players|tickets` for each region, by ID.
+fn shown_with_tickets(l: Layout) -> String {
+    var out = String()
+    for r in l.regions {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{r.id}@{r.dim}:")
+        for i in 0..r.players.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            out.push_str("{r.players[i]}")
+        }
+        if not r.tickets.is_empty() {
+            out.push_str("|")
+            for i in 0..r.tickets.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                let t = r.tickets[i]
+                out.push_str("({t.x},{t.z}r{t.radius})")
+            }
+        }
+    }
+    return out
 }
 
 // The layout as `id:players` for each region, by ID.
@@ -123,7 +155,192 @@ pub fn main() {
             }
         }
     }
+    ticket_anchors()
     println("ok")
+}
+
+fn ticket_anchors() {
+    // Footprint merge boundary between a player (sim 4) and a forced chunk (radius 1):
+    // reach is 4 + 1 + 9 = 14 chunks.
+    let pf_reach = 4 + 1 + MERGE_DISTANCE
+    check("{near_footprint(0, 0, 0, 4, 0, pf_reach, 0, 1)}", "true")
+    check("{near_footprint(0, 0, 0, 4, 0, pf_reach + 1, 0, 1)}", "false")
+    check("{near_footprint(0, 0, 0, 1, 0, 1 + 1 + MERGE_DISTANCE, 0, 1)}", "true")
+    check("{near_footprint(0, 0, 0, 1, 0, 1 + 1 + MERGE_DISTANCE + 1, 0, 1)}", "false")
+    check("{near_footprint(0, 0, 0, 2, 1, 0, 0, 2)}", "false")
+
+    // Normalization sorts by (dim, x, z), clamps negative radii, and keeps the largest radius per chunk.
+    let norm = normalize_tickets([tk(0, 5, 1, 1), tk(0, -2, 0, -4), tk(0, 5, 1, 2), tk(1, 0, 0, 2)])
+    check("{norm.len()} {norm[0].x},{norm[0].z},{norm[0].radius} {norm[1].x},{norm[1].z},{norm[1].radius} {norm[2].dim},{norm[2].radius}", "3 -2,0,0 5,1,2 1,2")
+
+    // A forceloaded area runs as its own region alongside a distant player region, with stable IDs.
+    var l = Layout.new()
+    check("{l.update_with_tickets([at(5, 0, 0, 4)], [tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:5 2@0:|(50,0r1)")
+    check("{l.region_of(5)} {l.region_of_ticket(0, 50, 0)} {l.region_of_ticket(0, 51, 0)}", "some(0) some(1) none")
+    // Unchanged on next tick.
+    check("{l.update_with_tickets([at(5, 0, 0, 4)], [tk(0, 50, 0, 1)])}", "false")
+
+    // Player walks into merge distance (50 - 36 = 14 <= 14): merges keeping smallest ID (1).
+    check("{l.update_with_tickets([at(5, 36, 0, 4)], [tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:5|(50,0r1)")
+    // Player walks back out (50 - 35 = 15 > 14): splits; player keeps ID 1, forceload gets ID 3.
+    check("{l.update_with_tickets([at(5, 35, 0, 4)], [tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:5 3@0:|(50,0r1)")
+
+    // Player merges back in, then leaves: the surviving forceloaded area keeps Region 1's ID.
+    check("{l.update_with_tickets([at(5, 45, 0, 4)], [tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:5|(50,0r1)")
+    check("{l.update_with_tickets([], [tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:|(50,0r1)")
+
+    // A second distant ticket in the same dimension and one at the same coords in the Nether.
+    check("{l.update_with_tickets([], [tk(1, 50, 0, 2), tk(0, 72, 0, 1), tk(0, 50, 0, 1)])}", "true")
+    check(shown_with_tickets(l), "1@0:|(50,0r1) 4@0:|(72,0r1) 5@1:|(50,0r2)")
+    // A bridging ticket at (61, 0) joins (50, 0) and (72, 0) (11 <= 1+1+9) keeping smaller ID (1).
+    check("{l.update_with_tickets([], [tk(0, 61, 0, 1), tk(0, 72, 0, 1), tk(0, 50, 0, 1), tk(1, 50, 0, 2)])}", "true")
+    check(shown_with_tickets(l), "1@0:|(50,0r1),(61,0r1),(72,0r1) 5@1:|(50,0r2)")
+    // Bridge expires: (50, 0) is first in canonical order so it keeps ID 1; (72, 0) gets ID 6.
+    check("{l.update_with_tickets([], [tk(0, 72, 0, 1), tk(0, 50, 0, 1), tk(1, 50, 0, 2)])}", "true")
+    check(shown_with_tickets(l), "1@0:|(50,0r1) 5@1:|(50,0r2) 6@0:|(72,0r1)")
+
+    // Radius shrink (Portal + Forced r=2 -> Forced r=1) splits two tickets 12 chunks apart
+    // while keeping ID 1 on the surviving first anchor.
+    var shrink = Layout.new()
+    _ = shrink.update_with_tickets([], [tk(0, 0, 0, 2), tk(0, 12, 0, 1)])
+    check(shown_with_tickets(shrink), "1@0:|(0,0r2),(12,0r1)")
+    check("{shrink.update_with_tickets([], [tk(0, 0, 0, 1), tk(0, 12, 0, 1)])}", "true")
+    check(shown_with_tickets(shrink), "1@0:|(0,0r1) 2@0:|(12,0r1)")
+
+    // Randomized equivalence against naive pairwise transitive closure mixing players and tickets.
+    var seed: u64 = 987654321
+    for round in 0..30 {
+        var ps = List<Placed>()
+        var ts = List<TicketAnchor>()
+        let p_count: i32 = 1 + round % 8
+        let t_count: i32 = 2 + round * 2
+        let spread: i32 = 12 + round * 4
+        for i in 0..p_count {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let x = i32.wrap(i64.wrap(seed >> 33) % i64(spread * 2 + 1)) - spread
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let z = i32.wrap(i64.wrap(seed >> 33) % i64(spread * 2 + 1)) - spread
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let sim = 2 + i32.wrap(i64.wrap(seed >> 33) % 12)
+            let dim = usize.wrap(i64.wrap(seed >> 40) % 2)
+            ps.push(Placed { player: i + 1, dim: dim, x: x, z: z, simulation: sim, slot: usize.wrap(i) })
+        }
+        for _ in 0..t_count {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let x = i32.wrap(i64.wrap(seed >> 33) % i64(spread * 2 + 1)) - spread
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let z = i32.wrap(i64.wrap(seed >> 33) % i64(spread * 2 + 1)) - spread
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let rad = i32.wrap(i64.wrap(seed >> 33) % 9)
+            let dim = usize.wrap(i64.wrap(seed >> 40) % 2)
+            ts.push(tk(dim, x, z, rad))
+        }
+        var a = Layout.new()
+        _ = a.update_with_tickets(ps.copy(), ts.copy())
+        // Reversed input order must yield identical regions and IDs.
+        var rps = List<Placed>()
+        var rts = List<TicketAnchor>()
+        for i in 0..ps.len() {
+            rps.push(ps[ps.len() - 1 - i])
+        }
+        for i in 0..ts.len() {
+            rts.push(ts[ts.len() - 1 - i])
+        }
+        var b = Layout.new()
+        _ = b.update_with_tickets(rps, rts)
+        check(shown_with_tickets(a), shown_with_tickets(b))
+        check(mixed_regions_of(a), pairwise_mixed(ps, normalize_tickets(ts)))
+    }
+}
+
+fn mixed_regions_of(l: Layout) -> String {
+    var parts = List<String>()
+    for r in l.regions {
+        parts.push("{r.dim}:{r.players}:{ticket_summary(r.tickets)}")
+    }
+    parts.sort()
+    var out = String()
+    for p in parts {
+        out.push_str("[{p}]")
+    }
+    return out
+}
+
+fn ticket_summary(ts: List<TicketAnchor>) -> String {
+    var out = String()
+    for t in ts {
+        out.push_str("({t.dim},{t.x},{t.z},{t.radius})")
+    }
+    return out
+}
+
+fn pairwise_mixed(placed: List<Placed>, tickets: List<TicketAnchor>) -> String {
+    let pn = placed.len()
+    let tn = tickets.len()
+    let n = pn + tn
+    var dims = List<usize>()
+    var xs = List<i32>()
+    var zs = List<i32>()
+    var rads = List<i32>()
+    for p in placed {
+        dims.push(p.dim)
+        xs.push(p.x)
+        zs.push(p.z)
+        rads.push(p.simulation.max(0))
+    }
+    for t in tickets {
+        dims.push(t.dim)
+        xs.push(t.x)
+        zs.push(t.z)
+        rads.push(t.radius.max(0))
+    }
+    var part = List<usize>()
+    for i in 0..n {
+        part.push(i)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            for j in 0..n {
+                if near_footprint(dims[i], xs[i], zs[i], rads[i], dims[j], xs[j], zs[j], rads[j]) and part[j] > part[i] {
+                    part[j] = part[i]
+                    changed = true
+                }
+            }
+        }
+    }
+    var groups = List<String>()
+    for i in 0..n {
+        if part[i] != i {
+            continue
+        }
+        var ps = List<i32>()
+        var ts = List<TicketAnchor>()
+        for j in 0..n {
+            if part[j] == i {
+                if j < pn {
+                    ps.push(placed[j].player)
+                } else {
+                    ts.push(tickets[j - pn])
+                }
+            }
+        }
+        ps.sort()
+        ts.sort()
+        groups.push("{dims[i]}:{ps}:{ticket_summary(ts)}")
+    }
+    groups.sort()
+    var out = String()
+    for g in groups {
+        out.push_str("[{g}]")
+    }
+    return out
 }
 
 // Each region's players, the regions by their first player.
