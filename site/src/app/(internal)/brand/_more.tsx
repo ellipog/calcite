@@ -99,8 +99,8 @@ export function Charts() {
 	const fig = 'flex items-baseline justify-between gap-4 rule-b pb-2.5 mb-3';
 	const tiles: [string, string, string][] = [
 		['One thread', fmt(GEN[0].now), 'chunks a second, each lit, saved and deflated'],
-		['Join', '3.1 s', "3,725 chunks to Mojang's client at view 32"],
-		['Flying at 25×', '97.9%', 'of its view the client had, on average'],
+		['Join', `${fmt(FLY['25'].join.all)} s`, `${fmt(FLY['25'].join.chunks, 0)} chunks to Mojang's client at view ${DATA.flight.view}`],
+		['Flying at 25×', `${fmt(FLY['25'].had[0])}%`, 'of its view the client had, on average'],
 	];
 	return (
 		<Section id="charts" n={9} name="Charts" title="Solid for now, dots for the rest." lead="With one ink, a chart can't tell series apart by colour, so it uses the line: solid for what the chart is about, with a gradient of dots under it, densest at the baseline, and a dotted line for what it's compared with. Where the lines would cross and tangle, it's two charts on one scale instead. Every line is named at its end. Charts rise from the baseline through the 8×8 matrix as they come into view.">
@@ -125,7 +125,7 @@ export function Charts() {
 				</figcaption>
 				<div className="grid grid-cols-1 gap-10 md:grid-cols-2">
 					<div>
-						<p className="mb-2 font-mono text-xs leading-[1.4]">At 25× vanilla&apos;s speed, 269 blocks a second</p>
+						<p className="mb-2 font-mono text-xs leading-[1.4]">At 25× vanilla&apos;s speed, {fmt(FLY['25'].blocks, 0)} blocks a second</p>
 						<LineChart cfg={flight['25']} label="Line chart: share of the view the client had flying at 25 times vanilla's speed" />
 					</div>
 					<div>
@@ -168,7 +168,7 @@ export function Charts() {
 				<Table className="mt-2" columns={[{ label: 'threads' }, { label: 'Calcite', num: true }, { label: 'C2ME', num: true }, { label: 'CPU time', num: true }]} rows={GEN.map((r) => [r.th, fmt(r.now), fmt(r.c2me), `${r.cpu} s`])} />
 				<Table className="mt-5" columns={[{ label: 'flight' }, { label: 'on average', num: true }, { label: 'at least', num: true }, { label: 'samples', num: true }]} rows={Object.entries(FLY).map(([v, f]) => [`${v}× vanilla's speed`, `${fmt(f.had[0])}%`, `${fmt(f.had[1])}%`, f.samples.length])} />
 			</Disclosure>
-			<Cap>The real-client flights from bench/results/client-windows.json, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-linux.json and others-worldgen-linux.json: all on the reference machine, an i9-13900K.</Cap>
+			<Cap>The real-client flights from bench/results/{DATA.flight.file}, and vanilla&apos;s worldgen, no packs, through the whole server, from worldgen-linux.json and others-worldgen-linux.json: all on the reference machine, an i9-13900K.</Cap>
 			<Rules className="mt-[22px]" items={['Lines are one dot thick, 2 px, with square ends and corners. Bars are square at both ends.', "A bar chart's longest bar fills its width, less room for its value, so a chart that switches what it shows rescales to it.",'Light gridlines of sparse dots, labels in mono outside the plot, values at the line ends. Where a gridline crosses the dense part of an area it turns to paper dots.', 'The reveal is a front of the 8×8 matrix rising from the baseline in 50 ms steps, once. With reduced motion, the chart is simply there.', 'Hover or focus a chart for its values; arrow keys step through them. Every chart has a table view.', 'Two measures, two charts. Never a second axis.']} />
 		</Section>
 	);

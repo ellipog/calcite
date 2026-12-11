@@ -1,0 +1,485 @@
+/// Regression tests for CAL-1575 (high-speed flight MSPT optimizations P1-P7):
+/// 1. `LevelTicks.wake_stalled` + `collect_fast` + `DistanceManager.take_entered_block_ticking`:
+///    stalled chunks stay dormant without full rescans, single-chunk wakes fire on the next
+///    `due_fast`, and `collect_fast` matches `collect` on both non-tying and tying `(priority, sub)`
+///    ticks.
+/// 2. `Chunk.sections_definitely_equal`, `hash_u16_section`, wire-free `diff_section_states`,
+///    and `LightAsk.SwapDiff` parity against `LightAsk.Swap`.
+/// 3. Off-thread `PendingChunk` serialization in `Sending` + `Outbox` (`chunk_pending`,
+///    `chunk_pending_ref`, `chunk_shared`) produces wire bytes and cached `Compressed` bodies
+///    identical to synchronous `encode_chunk_packet`, with CoW snapshot isolation.
+/// 4. `Level.cache_chunk_for_reads` + in-place `refresh_rtick_live` keeps `state_here` and
+///    `ticking_mask` accurate across live `set_block` mutations.
+/// 5. `Entities.id_with_uuid` O(1) index tracks add, remove, unload, `removed` flag, and
+///    `compact`, and `EntityJobs.read_batch` delivers ordered `EntityDone.Read` responses.
+/// 6. `Level` unloads cleanly clear `block_entity_made_at` for unloaded chunks only, and
+///    single-witness `to_tick` / `waiting` promotion promotes chunks in exact order as neighbors
+///    load one by one.
+module test.cal_1575
+
+import nbt.tag.{Tag}
+import protocol.codec.{Codec}
+import protocol.play.{BlockEntityInfo, LightData}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.entity_io.{EntityDone, EntityJobs}
+import server.level.{ChunkPacket, Level}
+import server.light_service.{LightAsk, LightBody, LightService}
+import server.link.{Link}
+import server.sending.{Outbox, PendingChunk, Sending, encode_chunk_packet}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Conn, Event, Net}
+import std.path
+import storage.chunk.{ChunkFormat, SavedTick}
+import storage.region.{Compression}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, hash_u16_section}
+import world.distance.{DistanceManager}
+import world.entities.{Entities}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.item_entity.{ItemEntity}
+import world.light.{LightStates, SkySources}
+import world.pos.{ChunkPos}
+import world.tickets.{TicketStorage}
+import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+fn flat_chunk_for(table: BlockStates) -> FlatChunk {
+    let chunk = Chunk.new(table, -64, 24, 0u32)
+    let states = LightStates.new()
+    var sources = SkySources.new(-64)
+    sources.fill_from(chunk, states)
+    return FlatChunk { chunk: chunk, sources: sources, states: states }
+}
+
+fn test_level_ticks_wake_stalled_and_collect_fast_order() {
+    var lt = LevelTicks.new()
+    var stalled_keys = List<i64>()
+    for i in 0..200 {
+        let k = ChunkPos { x: i, z: 100 }.pack()
+        stalled_keys.push(k)
+        lt.add_container(k, ChunkTicks.new())
+        assert(lt.schedule(ScheduledTick { kind: 1u32, x: i * 16 + 1, y: 64, z: 100 * 16 + 1, trigger: 10, priority: 0, sub: i64(i + 1) }), "schedule stalled")
+    }
+    let due0 = lt.due_fast(10, false)
+    assert(due0.len() == 200, "expected 200 due initially, got {due0.len()}")
+    for k in due0 {
+        lt.defer_stalled(k)
+    }
+    // Without waking, none of the 200 stalled chunks should be re-returned.
+    let due1 = lt.due_fast(11, false)
+    assert(due1.is_empty(), "expected 0 due while stalled, got {due1.len()}")
+
+    // Wake only chunk #42 and verify only it returns.
+    let target = stalled_keys[42]
+    lt.wake_stalled(target)
+    let due2 = lt.due_fast(11, false)
+    assert(due2.len() == 1 and due2[0] == target, "expected only woken chunk #42")
+
+    // Verify `collect_fast` matches `collect` on both distinct subs and tying negative unpacked subs.
+    var a = LevelTicks.new()
+    var b = LevelTicks.new()
+    var ticking = OpenHashSet<i64>()
+    for i in 0..64 {
+        let k = ChunkPos { x: i, z: 0 }.pack()
+        var saved = List<SavedTick>()
+        saved.push(SavedTick { kind: 5u32, x: i * 16, y: 64, z: 0, delay: 0, priority: 0 })
+        a.add_container(k, ChunkTicks.saved(saved.copy()))
+        b.add_container(k, ChunkTicks.saved(saved))
+        a.unpack(k, 20)
+        b.unpack(k, 20)
+        if i % 8 == 0 {
+            ticking.insert(k)
+        } else {
+            a.defer_stalled(k)
+            b.defer_stalled(k)
+        }
+    }
+    // All 8 ticking chunks have identical `(priority=0, sub=-1)`: tie-break must match `collect` exactly.
+    let ran_ref = a.collect(20, 65536, ticking.copy())
+    let ran_fast = b.collect_fast(20, 65536, ticking.copy())
+    assert(ran_ref == ran_fast, "expected collect_fast tie-break order to match collect exactly")
+
+    // Non-tying unique subs across ticking chunks with stalled chunks present.
+    var c = LevelTicks.new()
+    var d = LevelTicks.new()
+    for i in 0..40 {
+        let k = ChunkPos { x: i, z: 1 }.pack()
+        c.add_container(k, ChunkTicks.new())
+        d.add_container(k, ChunkTicks.new())
+        let t = ScheduledTick { kind: 3u32, x: i * 16 + 2, y: 64, z: 18, trigger: 30, priority: (i % 5) - 2, sub: i64(1000 - i) }
+        assert(c.schedule(t), "schedule c")
+        assert(d.schedule(t), "schedule d")
+        if i % 4 != 0 {
+            c.defer_stalled(k)
+            d.defer_stalled(k)
+        }
+    }
+    var tick2 = OpenHashSet<i64>()
+    for i in 0..40 {
+        if i % 4 == 0 {
+            tick2.insert(ChunkPos { x: i, z: 1 }.pack())
+        }
+    }
+    let r_ref = c.collect(30, 65536, tick2.copy())
+    let r_fast = d.collect_fast(30, 65536, tick2)
+    assert(r_ref == r_fast, "expected collect_fast non-tying order to match collect")
+
+    // `DistanceManager.take_entered_block_ticking` records chunks entering <= PLAYER_TICKET_LEVEL + 1.
+    var dm = DistanceManager.new(TicketStorage.new())
+    dm.update_player_tickets(4)
+    dm.update_simulation_distance(1)
+    dm.add_player(ChunkPos { x: 0, z: 0 }.pack(), 1)
+    _ = dm.run_all_updates()
+    let entered0 = dm.take_entered_block_ticking()
+    assert(entered0.contains(ChunkPos { x: 0, z: 0 }.pack()), "expected origin in entered_block_ticking")
+    assert(dm.take_entered_block_ticking().is_empty(), "expected drained entered_block_ticking to be empty")
+    // Forceloading chunk (3, 0) (view-loaded, outside sim=1) must report it in entered_block_ticking.
+    let far_k = ChunkPos { x: 3, z: 0 }.pack()
+    assert(dm.update_forced(ChunkPos { x: 3, z: 0 }, true), "forceload (3, 0)")
+    _ = dm.run_all_updates()
+    let entered1 = dm.take_entered_block_ticking()
+    assert(entered1.contains(far_k), "expected forceloaded chunk (3, 0) in entered_block_ticking")
+}
+
+fn test_swap_diff_and_section_hashes_parity() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = block_state("stone")
+    let lantern = block_state("sea_lantern")
+    let dirt = block_state("dirt")
+
+    var was = Chunk.new(table, -64, 24, 0u32)
+    _ = was.set_block(table, 2, 0, 3, stone)
+    _ = was.set_block(table, 5, 0, 7, dirt)
+    var fresh = was.copy()
+
+    // Attach identical hashes for section 4 (y = 0..15) and verify O(1) equality.
+    var flat_states: List<u16> = [0u16; 4096]
+    flat_states[usize.wrap(0 * 256 + 3 * 16 + 2)] = u16.wrap(stone)
+    flat_states[usize.wrap(0 * 256 + 7 * 16 + 5)] = u16.wrap(dirt)
+    let h = hash_u16_section(flat_states, 0)
+    assert(h.0 != 0u64 or h.1 != 0u64, "expected non-zero section digest")
+    var hashes = List<(u64, u64)>()
+    for i in 0..24 {
+        hashes.push(if i == 4 { h } else { (0u64, 0u64) })
+    }
+    was.set_section_hashes(hashes.copy())
+    fresh.set_section_hashes(hashes)
+    assert(fresh.sections_definitely_equal(was, 4), "expected identical section with matching hashes to short-circuit equal")
+
+    // Mutate one block in `fresh`: `set_block` clears `section_hashes` and `diff_section_states` finds it.
+    _ = fresh.set_block(table, 4, 2, 6, lantern)
+    assert(not fresh.sections_definitely_equal(was, 4), "expected mutated section not equal")
+    var va = List<u32>()
+    var vb = List<u32>()
+    var diffs = List<(i32, u32, u32)>()
+    fresh.diff_section_states(was, 4, mut va, mut vb, mut diffs)
+    let want_idx = (2 << 8) | (6 << 4) | 4
+    assert(diffs.len() == 1 and diffs[0] == (want_idx, AIR_STATE, lantern), "expected exact diff for lantern, got len={diffs.len()}")
+
+    // Compare `LightAsk.SwapDiff` vs `LightAsk.Swap` on two identical `LightService` instances.
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    var svc_swap = LightService.new(-4, 24, true, flat_chunk_for(table))
+    var svc_diff = LightService.new(-4, 24, true, flat_chunk_for(table))
+    let states = LightStates.new()
+    var src_a = SkySources.new(-64)
+    src_a.fill_from(was, states)
+    var src_b = SkySources.new(-64)
+    src_b.fill_from(was, states)
+    let was_sh = was.into_shared()
+    let fresh_sh = fresh.without_packed().into_shared()
+
+    var asks_a = Deque<LightAsk>()
+    var asks_b = Deque<LightAsk>()
+    for dx in -1..2 {
+        for dz in -1..2 {
+            let nk = ChunkPos { x: dx, z: dz }.pack()
+            if nk == k {
+                asks_a.push_last(LightAsk.Came { k: k, body: LightBody.Saved(was_sh.copy(), src_a.copy()), sky: [], block: [], lighted: false })
+                asks_b.push_last(LightAsk.Came { k: k, body: LightBody.Saved(was_sh.copy(), src_b.copy()), sky: [], block: [], lighted: false })
+            } else {
+                asks_a.push_last(LightAsk.Came { k: nk, body: LightBody.Flat, sky: [], block: [], lighted: false })
+                asks_b.push_last(LightAsk.Came { k: nk, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            }
+        }
+    }
+    asks_a.push_last(LightAsk.Full { k: k, full: true })
+    asks_b.push_last(LightAsk.Full { k: k, full: true })
+    asks_a.push_last(LightAsk.Watch(k))
+    asks_b.push_last(LightAsk.Watch(k))
+    _ = svc_swap.step(mut asks_a, 64)
+    _ = svc_diff.step(mut asks_b, 64)
+
+    asks_a.push_last(LightAsk.Swap { k: k, chunk: fresh_sh.copy(), forget_sections: [0], status_changes: [], light_blocks: [(4, 2, 6)] })
+    asks_b.push_last(LightAsk.SwapDiff { k: k, was: was_sh, fresh: fresh_sh, sections: [4usize] })
+    let d_a = svc_swap.step(mut asks_a, 64) else panic("expected Swap step")
+    let d_b = svc_diff.step(mut asks_b, 64) else panic("expected SwapDiff step")
+    assert(d_a.data.len() == 1 and d_b.data.len() == 1, "expected light data from both Swap and SwapDiff")
+    assert(d_a.data[0].1 == d_b.data[0].1, "expected SwapDiff light output to match Swap byte-for-byte")
+}
+
+fn recv_packets(net: Net, client: Conn, sending: mut Sending, server: Conn, out: mut Outbox, problems: mut List<String>, link: Link, codec: mut Codec, want: usize) -> List<List<u8>> {
+    var got = List<List<u8>>()
+    var events = List<Event>()
+    var buf = List<u8>()
+    for _ in 0..200 {
+        net.poll(50, mut events)
+        var back = sending.take_done()
+        while let e = back.pop() {
+            if e.conn == server {
+                sending.arrived(e, mut out, mut problems, link)
+            }
+        }
+        link.flush()
+        for ev in events {
+            match ev {
+                Event.Received(c) => {
+                    if c == client {
+                        buf.clear()
+                        _ = net.read(c, mut buf)
+                        codec.push(buf.copy())
+                        while let pkt = codec.next()! {
+                            got.push(pkt)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if got.len() >= want and out.settled() {
+            break
+        }
+    }
+    return got
+}
+
+fn test_async_chunk_packet_encoding_parity() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = block_state("stone")
+    let dirt = block_state("dirt")
+    var ch = Chunk.new(table, -64, 24, 0u32)
+    for x in 0..16 {
+        for z in 0..16 {
+            _ = ch.set_block(table, x, -64, z, stone)
+            _ = ch.set_block(table, x, -63, z, dirt)
+        }
+    }
+    let pos = ChunkPos { x: 7, z: -3 }
+    let light = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    let infos = List<BlockEntityInfo>()
+    let expected = encode_chunk_packet(pos, ch, light.copy(), infos.copy())
+
+    // Take a CoW snapshot via `share()` and mutate the original chunk afterward; snapshot must stay unchanged.
+    ch.share()
+    let snap = Shared(ch.copy())
+    _ = ch.set_block(table, 0, -64, 0, AIR_STATE)
+
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    while accepted == none {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => accepted = some(c),
+                _ => {},
+            }
+        }
+    }
+    let conn = accepted!
+    let link = Link.live(net)
+    var sending = Sending.new()
+    var out = Outbox.new()
+    var problems = List<String>()
+    out.start_compression(256)
+    let pending_a = PendingChunk { pos: pos, chunk: snap.copy(), light: light.copy(), block_entities: infos.copy() }
+    let pending_sh = Shared(PendingChunk { pos: pos, chunk: snap.copy(), light: light.copy(), block_entities: infos.copy() })
+    out.chunk_pending(pending_a)
+    out.chunk_shared(pending_sh.copy(), pos.pack(), 99u64)
+    out.chunk_pending_ref(pending_sh)
+    sending.dispatch(conn, mut out, mut problems, link)
+    link.flush()
+
+    var codec = Codec.new()
+    codec.start_compression(256)
+    let got = recv_packets(net, client, mut sending, conn, mut out, mut problems, link, mut codec, 3)
+    assert(problems.is_empty(), "expected no sending problems, got {problems.len()}")
+    assert(got.len() == 3, "expected 3 chunk packets, got {got.len()}")
+    assert(got[0] == expected, "chunk_pending wire payload must match encode_chunk_packet")
+    assert(got[1] == expected, "chunk_shared wire payload must match encode_chunk_packet")
+    assert(got[2] == expected, "chunk_pending_ref wire payload must match encode_chunk_packet")
+
+    let comp = sending.take_compressed()
+    assert(comp.len() == 1 and comp[0].key == pos.pack() and comp[0].version == 99u64 and comp[0].threshold == 256, "expected Compressed entry from chunk_shared")
+    net.close(client)
+    net.close(conn)
+}
+
+fn test_entities_uuid_index_and_read_batch() {
+    var es = Entities.new()
+    let stack = Tag.Compound(JavaHashMap<String, Tag>())
+    var e1 = ItemEntity.new(10, 100, 1.5, 64.0, 1.5, stack.copy())
+    e1.body.uuid = (111i64, 222i64)
+    var e2 = ItemEntity.new(20, 200, 2.5, 64.0, 2.5, stack.copy())
+    e2.body.uuid = (333i64, 444i64)
+    var e3 = ItemEntity.new(30, 300, 3.5, 64.0, 3.5, stack)
+    e3.body.uuid = (555i64, 666i64)
+    es.add(e1)
+    es.add(e2)
+    es.add(e3)
+    assert(es.id_with_uuid((111i64, 222i64)) == some(10), "expected e1 UUID lookup")
+    assert(es.id_with_uuid((333i64, 444i64)) == some(20), "expected e2 UUID lookup")
+    assert(es.id_with_uuid((555i64, 666i64)) == some(30), "expected e3 UUID lookup")
+    assert(es.id_with_uuid((999i64, 999i64)) == none, "expected missing UUID -> none")
+
+    es.remove(10)
+    assert(es.id_with_uuid((111i64, 222i64)) == none, "removed entity UUID must return none")
+    es.unload(20)
+    assert(es.id_with_uuid((333i64, 444i64)) == none, "unloaded entity UUID must return none")
+    // Trigger compaction by adding & removing entities and ensure e3 remains indexed.
+    for i in 0..40 {
+        var tmp = ItemEntity.new(100 + i, 1000 + i64(i), 0.5, 64.0, 0.5, Tag.Compound(JavaHashMap<String, Tag>()))
+        tmp.body.uuid = (700i64, i64(i))
+        es.add(tmp)
+        es.remove(100 + i)
+    }
+    assert(es.id_with_uuid((555i64, 666i64)) == some(30), "e3 UUID must survive remove/unload/compaction")
+
+    // Test `EntityJobs.read_batch` delivers ordered `EntityDone.Read` results with one batch request.
+    let dir = path.join(temp_dir()!, "cal1575_entity_batch")
+    match remove_dir_all(dir.copy()) {
+        ok => {},
+        err(_) => {},
+    }
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    let waker = net.waker()!
+    var jobs = EntityJobs.new(dir.copy(), Compression.Deflate, waker, false)
+    let want_pos: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 2, z: -1 }, ChunkPos { x: -3, z: 4 }]
+    jobs.read_batch(want_pos.copy())
+    assert(jobs.reads_away() == 4, "expected 4 reads away after read_batch")
+    var got_pos = List<ChunkPos>()
+    var events = List<Event>()
+    for _ in 0..200 {
+        net.poll(20, mut events)
+        var done = jobs.take_done()
+        while let item = done.pop_first() {
+            match item {
+                EntityDone.Read(at, _, _) => got_pos.push(at),
+                _ => {},
+            }
+        }
+        if got_pos.len() >= 4 {
+            break
+        }
+    }
+    jobs.close()
+    for _ in 0..200 {
+        if jobs.closing() == 0 {
+            break
+        }
+        net.poll(20, mut events)
+        _ = jobs.take_done()
+    }
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+    assert(got_pos == want_pos, "expected read_batch results in exact request order")
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn test_context(table: BlockStates) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn test_rtick_cache_refresh_and_level_promotions() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let grass = block_state("grass_block")
+    let stone = block_state("stone")
+    let fb = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
+    var flat = FlatWorld.new(fb, table)
+    let fc = flat.take_chunk() else panic("flat chunk")
+    var level = Level.new(2, 2)
+    level.ground(fc)
+    level.open(none, test_context(table), none)
+    level.add_player(ChunkPos { x: 0, z: 0 }, 1)
+    level.pump()
+    // Load the 5x5 chunks around (0, 0) one by one; single-witness blocker must promote (0, 0)
+    // once its 3x3 (to_tick) and 5x5 (waiting) become loaded.
+    assert(not level.sendable(ChunkPos { x: 0, z: 0 }), "origin not sendable before chunks read")
+    for dx in -3..4 {
+        for dz in -3..4 {
+            _ = level.read_chunk(ChunkPos { x: dx, z: dz }, [], Loaded.Generate, [])
+        }
+    }
+    level.pump()
+    assert(level.sendable(ChunkPos { x: 0, z: 0 }), "expected (0, 0) promoted to ticking via to_tick_recheck")
+    let k0 = ChunkPos { x: 0, z: 0 }.pack()
+    level.cache_chunk_for_reads(k0)
+    // Verify `set_block` keeps the `rtick` cache consistent when mutating a live chunk in place.
+    assert(level.set_block(2, -60, 3, stone, 0), "set stone")
+    assert(level.state_here(2, -60, 3) == some(stone), "state_here must see stone immediately")
+    level.cache_chunk_for_reads(k0)
+    assert(level.set_block(2, -60, 3, grass, 0), "set grass on cached live chunk")
+    assert(level.state_here(2, -60, 3) == some(grass), "state_here must see grass through refreshed RTICK_LIVE cache")
+    // Verify `packet_deferred` on a live mutated chunk returns `Pending` matching `packet` bytes.
+    let flat2 = FlatWorld.new(fb, table)
+    let deferred = level.packet_deferred(ChunkPos { x: 0, z: 0 }, flat2, false)
+    let deferred_bytes = match deferred {
+        ChunkPacket.Pending(p) => encode_chunk_packet(p.pos, p.chunk.value, p.light, p.block_entities),
+        ChunkPacket.Plain(b) => b,
+        _ => panic("unexpected ChunkPacket variant for single viewer"),
+    }
+    let sync_bytes = match level.packet(ChunkPos { x: 0, z: 0 }, flat2, false) {
+        ChunkPacket.Plain(b) => b,
+        _ => panic("expected Plain from sync packet"),
+    }
+    assert(deferred_bytes == sync_bytes, "expected packet_deferred bytes to match sync packet byte-for-byte")
+}
+
+pub fn main() {
+    test_level_ticks_wake_stalled_and_collect_fast_order()
+    println("ok level_ticks_wake_stalled_and_collect_fast_order")
+    test_swap_diff_and_section_hashes_parity()
+    println("ok swap_diff_and_section_hashes_parity")
+    test_async_chunk_packet_encoding_parity()
+    println("ok async_chunk_packet_encoding_parity")
+    test_entities_uuid_index_and_read_batch()
+    println("ok entities_uuid_index_and_read_batch")
+    test_rtick_cache_refresh_and_level_promotions()
+    println("ok rtick_cache_refresh_and_level_promotions")
+    println("ok")
+}

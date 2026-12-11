@@ -39,11 +39,13 @@ module rig.runner.realclient
 // written, and nothing is written back to the launcher. The client then signs its chat, and the
 // message must come through signed, without [Not Secure], on both sides.
 //
-// On Windows, realclient_keys.ps1 then sends the client's window its keys: F3 for the debug
-// screen, F2 for a screenshot, W held for 2.5 seconds and Space, F2, then T, the message and
-// Enter, and F2. It sends a key only while the client's window is in front, and stops if it isn't,
-// so nothing is typed anywhere else. The three screenshots, in the game folder's screenshots/,
-// show the coordinates before and after the walk, and the message in the client's chat.
+// On Windows (realclient_keys.ps1) and Linux under Hyprland with /dev/uinput
+// (realclient_keys.calx), the keys driver then sends the client's window its keys: F3 for the
+// debug screen, F2 for a screenshot, W held for 2.5 seconds and Space, F2, then T, the message
+// and Enter, and F2. It sends a key only while the client's window is in front, and stops if it
+// isn't, so nothing is typed anywhere else. The three screenshots, in the game folder's
+// screenshots/, show the coordinates before and after the walk, and the message in the client's
+// chat.
 //
 // With --dimension ID, such as the_nether, the server's console then runs `calcite dimension ID`
 // for the player, which takes them to that dimension where they are, as vanilla's respawn packet
@@ -537,6 +539,7 @@ struct Run {
     // The client, once it's started: none or one.
     client: List<Proc>
     relay: Child?
+    keys_exe: String?
     began: Instant
 }
 
@@ -656,17 +659,24 @@ impl Run {
         return false
     }
 
-    /// Runs realclient_keys.ps1 with `more`, reading the others meanwhile, and gives its lines,
-    /// whether it succeeded, and with `fly`, when it said `flying` and `stopped`, each of which
-    /// starts a phase on the relay as it comes.
+    /// Runs realclient_keys.ps1 (Windows) or realclient_keys.calx (Linux) with `more`, reading the
+    /// others meanwhile, and gives its lines, whether it succeeded, and with `fly`, when it said
+    /// `flying` and `stopped`, each of which starts a phase on the relay as it comes.
     fn keys(mut self, more: List<String>, fly: bool) -> (List<String>, bool, List<(String, f64)>) {
         if self.client.is_empty() {
             return ([], false, [])
         }
-        var argv: List<String> = [String("-NoProfile"), String("-ExecutionPolicy"), String("Bypass"), String("-File"),
-            native(under("rig/runner/realclient_keys.ps1")), String("-ProcessId"), "{self.client_id()}"]
-        argv.extend(more)
-        var keys = match Command.new(String("powershell")).args(argv).stdout(Stdio.Pipe).stderr(Stdio.Stdout).timeout(if fly { 600000 } else { 120000 }).spawn() {
+        let cmd = if let exe_path = self.keys_exe.copy() {
+            var argv: List<String> = [String("--pid"), "{self.client_id()}"]
+            argv.extend(more)
+            Command.new(exe_path).args(argv)
+        } else {
+            var argv: List<String> = [String("-NoProfile"), String("-ExecutionPolicy"), String("Bypass"), String("-File"),
+                native(under("rig/runner/realclient_keys.ps1")), String("-ProcessId"), "{self.client_id()}"]
+            argv.extend(more)
+            Command.new(String("powershell")).args(argv)
+        }
+        var keys = match cmd.stdout(Stdio.Pipe).stderr(Stdio.Stdout).timeout(if fly { 600000 } else { 120000 }).spawn() {
             ok(k) => k,
             err(e) => die("realclient: the keys: {e}"),
         }
@@ -695,13 +705,14 @@ impl Run {
     }
 
     fn send_keys(mut self, message: own String, shot: bool) -> bool {
-        if os() != "windows" {
-            say("keys: sent only on Windows, so the client just joins")
+        if os() != "windows" and self.keys_exe == none {
+            say("keys: sent only on Windows or Linux with Hyprland and /dev/uinput, so the client just joins")
             return false
         }
-        var more: List<String> = [String("-Message"), message]
+        let linux = self.keys_exe != none
+        var more: List<String> = if linux { [String("--message"), message] } else { [String("-Message"), message] }
         if shot {
-            more.push(String("-Shot"))
+            more.push(String(if linux { "--shot" } else { "-Shot" }))
         }
         let (said, passed, _) = self.keys(more, false)
         say("keys: {said.join(String("\n"))}")
@@ -711,7 +722,12 @@ impl Run {
     /// The keys' flight: the relay's phase `flight` starts as the player starts forward, and
     /// `after` as they let go. Whether it flew, and when it started and stopped.
     fn fly(mut self, speed: own String, seconds: i64) -> (bool, List<(String, f64)>) {
-        let (said, passed, times) = self.keys([String("-Fly"), String("-Speed"), speed, String("-Seconds"), "{seconds}"], true)
+        let more: List<String> = if self.keys_exe != none {
+            [String("--fly"), String("--speed"), speed, String("--seconds"), "{seconds}"]
+        } else {
+            [String("-Fly"), String("-Speed"), speed, String("-Seconds"), "{seconds}"]
+        }
+        let (said, passed, times) = self.keys(more, true)
         say("keys: {said.join(String("; "))}")
         var stopped = false
         for (k, _) in times {
@@ -785,7 +801,7 @@ fn prepare(server_dir: String, game: String, online: bool, world: String?, view:
         let entry = object([(String("uuid"), s(dashed)), (String("name"), s(p.name.copy())), (String("level"), Json.Int(4)), (String("bypassesPlayerLimit"), Json.Bool(false))])
         put(path.join(server_dir.copy(), "ops.json"), pyjson.spaced_ascii(Json.Array([entry])))
     }
-    var calcite = String("console-dashboard=off\ncrash-guard=false\n")
+    var calcite = String("console-dashboard=off\ncrash-guard=false\nheartbeat=false\n")
     for line in settings {
         calcite.push_str("{line}\n")
     }
@@ -948,6 +964,18 @@ struct Args {
 pub fn main() {
     let args = Args.parse()
     let windows = os() == "windows"
+    var keys_exe: String? = none
+    if os() == "linux" and variable(String("HYPRLAND_INSTANCE_SIGNATURE")) != none {
+        let built = build("rig/runner/realclient_keys.calx", "realclient_keys")
+        let checked = match Command.new(built.copy()).arg(String("--check")).output() {
+            ok(o) => o.status.code == some(0),
+            err(_) => false,
+        }
+        if checked {
+            keys_exe = some(built)
+        }
+    }
+    let can_keys = windows or keys_exe != none
     var dimension: String? = none
     if let d = args.dimension.copy() {
         dimension = some(if d.contains(":") { d } else { "minecraft:{d}" })
@@ -967,8 +995,8 @@ pub fn main() {
         if not (speed > 0.0 and speed <= 1000.0) {
             die("--fly takes a speed from above 0 to 1000 times vanilla's")
         }
-        if args.online != none or not windows or dimension != none {
-            die("--fly flies with the keys, on Windows, offline, so the relay can follow the player, and without --dimension")
+        if args.online != none or not can_keys or dimension != none {
+            die("--fly flies with the keys, on Windows or Linux (Hyprland + /dev/uinput), offline, so the relay can follow the player, and without --dimension")
         }
         watch = true
     }
@@ -1023,7 +1051,7 @@ pub fn main() {
     let ticks_file = path.join(server_dir.copy(), "tick-times.txt")
     var run = Run {
         server: start([server_exe, String("--tick-times"), native(ticks_file.copy())], server_dir.copy(), path.join(out_dir(), "server.log")),
-        client: [], relay: relay, began: unsafe { Instant.now() },
+        client: [], relay: relay, keys_exe: keys_exe, began: unsafe { Instant.now() },
     }
     let done = run.server_wait_for(String("Done ("), 60.0) else {
         run.stop()
@@ -1090,7 +1118,7 @@ pub fn main() {
     if args.fly != none {
         checks.push((String("the client was told its flying speed"), run.client_find(String("Set own flying speed to"))))
         checks.push((String("the keys flew the client forward and let go"), if flew { some(String("-")) } else { none }))
-    } else if windows {
+    } else if can_keys {
         let said = run.server.find("<{player.name}> {args.message}")
         let back = run.client_find("[CHAT] <{player.name}> {args.message}")
         checks.push((String("the keys went to the client's window"), if keyed { some(String("sent")) } else { none }))
@@ -1103,16 +1131,17 @@ pub fn main() {
     }
     if let d = dimension.copy() {
         checks.push(("the server moved the player to {d}", moved.copy()))
-        if windows {
+        if can_keys {
             checks.push((String("the keys took a screenshot there"), if shot { some(String("sent")) } else { none }))
         }
     }
     checks.push((String("nobody was disconnected before the client was stopped"), if gone_early { none } else { some(String("-")) }))
-    // With no account, the client's calls to Mojang's services and Realms fail on these threads.
+    // With no account, the client's calls to Mojang's services and Realms fail on download
+    // threads; on Linux without speech-dispatcher/flite, the narrator logs an error on startup.
     var errors: List<String> = []
     for c in run.client {
         for line in c.lines {
-            if line.contains("/ERROR]") and not line.contains("[Download-") {
+            if line.contains("/ERROR]") and not line.contains("[Download-") and not line.contains("Error while loading the narrator") {
                 errors.push(line.copy())
             }
         }

@@ -9,7 +9,6 @@ import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
 import { PregenRace } from '@/components/site/pregen-race';
 import { RestartStrip } from '@/components/site/restart-strip';
 import { ScenarioWall } from '@/components/site/scenario-wall';
-import { TickBand } from '@/components/site/tick-band';
 import { buttonClass, ButtonLink } from '@/components/ui/button';
 import { Disclosure, Tag } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
@@ -131,10 +130,10 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 	const h = d.home;
 	const intl = INTL_LOCALE[locale];
 	const n1 = (v: number) => v.toLocaleString(intl, { maximumFractionDigits: 1 });
+	const f1 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
-	const f3 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 
-	const W = DATA.worldgen.runs, F = DATA.flight.runs['25'], B = DATA.bots, M = DATA.machine;
+	const W = DATA.worldgen.runs, F = DATA.flight.runs['25'], M = DATA.machine;
 	const top = W[W.length - 1];
 	const { phases: plan } = phases();
 	const diffs = differences().length;
@@ -216,16 +215,15 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 					}
 				/>
 				<PregenRace
-					className="mb-20"
+					className="mb-14"
 					packsLabel={d.benchmarks.worldgen.switchLabel}
 					copy={{ ...h.performance.race, caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: M.cpu, passes: DATA.worldgen.passes }) }}
 				/>
-				<TickBand className="mb-14" mean={B.windows.mean} p99={B.windows.p99} max={B.windows.max} runs={B.runs} locale={locale} />
 				<Stats
 					bleed
 					items={[
-						{ label: h.performance.stat100Label, value: `${f3(B.windows.mean)} ms`, note: h.performance.stat100Note },
 						{ label: h.performance.statJoinLabel, value: `${n1(F.join.all)} s`, note: t(h.performance.statJoinNote, { chunks: n0(F.join.chunks), view: DATA.flight.view }) },
+						{ label: h.performance.statFlyLabel, value: `${f1(F.had[0])}%`, note: t(h.performance.statFlyNote, { blocks: f1(F.blocks), least: f1(F.had[1]) }) },
 						{ label: h.performance.statMemLabel, value: `${n0(F.memory.idle)} MiB`, note: t(h.performance.statMemNote, { still: n0(F.memory.still), view: DATA.flight.view }) },
 						{ label: h.performance.statLightLabel, value: `${light.toLocaleString(intl, { maximumFractionDigits: 2 })}×`, note: h.performance.statLightNote },
 					]}

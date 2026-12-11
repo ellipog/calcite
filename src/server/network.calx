@@ -293,6 +293,8 @@ import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
 
+const ALLOC_IDLE_TICKS: u32 = 60
+
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
 struct Travel {
@@ -3172,6 +3174,8 @@ pub struct Network {
     tick_time_subscribers: List<usize> = List<usize>()
     last_tick_start: u64? = none
     last_tick_took: u64 = 0
+    alloc_dirty: bool = true
+    alloc_quiet_ticks: u32 = 0
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -7216,6 +7220,7 @@ impl Network {
     // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
     // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
     fn save_all(mut self, force: bool, flush: bool) {
+        self.note_alloc_activity()
         self.save_players()
         self.rpc_notify("server/saving", none)
         for d in self.all_levels() {
@@ -7931,11 +7936,51 @@ impl Network {
         var saving = self.saving.take() else return
         var done = saving.take_done()
         self.saving = some(saving)
+        if not done.is_empty() {
+            self.note_alloc_activity()
+        }
         while let lines = done.pop_first() {
             self.link.saved(lines)
             for e in lines {
                 self.logs.push(e.copy())
             }
+        }
+    }
+
+    fn note_alloc_activity(mut self) {
+        self.alloc_dirty = true
+        self.alloc_quiet_ticks = 0
+    }
+
+    fn alloc_busy(self) -> bool {
+        if self.sending.away() > 0 or self.saves_away() > 0 or self.entity_reads_out() or not self.pregens.is_empty() {
+            return true
+        }
+        for i in 0..self.levels.len() {
+            if self.levels[i].has_pending_io() {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn maybe_trim_alloc(mut self) {
+        if self.link.replaying() {
+            return
+        }
+        if self.alloc_busy() {
+            self.alloc_dirty = true
+            self.alloc_quiet_ticks = 0
+            return
+        }
+        if not self.alloc_dirty {
+            return
+        }
+        self.alloc_quiet_ticks += 1
+        if self.alloc_quiet_ticks >= ALLOC_IDLE_TICKS {
+            unsafe { cx_alloc_idle() }
+            self.alloc_dirty = false
+            self.alloc_quiet_ticks = 0
         }
     }
 
@@ -8598,6 +8643,7 @@ impl Network {
             let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
+            self.maybe_trim_alloc()
             self.set_in_tick(false)
             self.park_light(false)
             self.profilers_end()
@@ -8639,12 +8685,11 @@ impl Network {
         }
         self.journal_tick()
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
-        // Periodically seal the main thread's cutting pages and return fully-free pages every 40
-        // ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding `std.memory.trim()` (`trim_all(1)`)
-        // while worker threads are active (CLX-607, CAL-1508).
-        if self.world.game_time > 0 and self.world.game_time % 40 == 0 {
-            unsafe { cx_alloc_idle() }
-        }
+        // Trim the main thread allocator only after chunk/IO activity settles for
+        // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
+        // `std.memory.trim()` (`trim_all(1)`) while worker threads are active and avoiding
+        // periodic spikes on hot ticks (CLX-607, CAL-1508, CAL-1575).
+        self.maybe_trim_alloc()
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
@@ -9622,6 +9667,7 @@ impl Network {
             // because `autosave()` just dispatched async saves and worker threads are still running
             // (CLX-607, CAL-1508).
             unsafe { cx_alloc_idle() }
+            self.note_alloc_activity()
         }
         return true
     }
@@ -52586,7 +52632,18 @@ impl Network {
     // promoted, `promotion_order`, with the rest still waiting before them (CAL-1387), wave by
     // wave (CAL-1392).
     fn promote_run(mut self, d: usize, run: List<(i64, i32, u64)>) {
+        if d < self.entities.len() {
+            if let es_ref = self.entities[d] {
+                if es_ref.unpromoted.is_empty() {
+                    return
+                }
+            }
+        }
         let es = self.take_entities(d)
+        if es.unpromoted.is_empty() {
+            self.put_entities(d, es)
+            return
+        }
         var in_run = OpenHashSet<i64>()
         var around = List<i64>()
         for (k, _, _) in run {
@@ -52638,8 +52695,7 @@ impl Network {
         }
     }
 
-    fn add_world_entities(mut self, d: usize, pos: ChunkPos) {
-        let tags = self.levels[d].take_world_entities(pos)
+    fn add_world_entities_tags(mut self, d: usize, pos: ChunkPos, tags: List<Tag>) {
         if tags.is_empty() {
             return
         }
@@ -52899,97 +52955,172 @@ impl Network {
             }
         }
         var run_promoted = run.is_empty()
-        for (pos, change) in changes {
-            let k = pos.pack()
-            if change == FullChange.Shown and not run_promoted {
-                self.promote_run(d, run)
+        if not changes.is_empty() {
+            var es = self.take_entities(d)
+            var to_ask = List<ChunkPos>()
+            for (pos, change) in changes {
+                let k = pos.pack()
+                if change == FullChange.Shown and not run_promoted {
+                    if not es.unpromoted.is_empty() {
+                        self.put_entities(d, es)
+                        self.promote_run(d, run)
+                        es = self.take_entities(d)
+                    }
+                    run_promoted = true
+                }
+                // Full now, its entities accessible; or full with them hidden, what its generation
+                // made added, `postLoadProtoChunk`, but not tracked till its promotion's confirmed
+                // (CAL-1193); or, hidden till now, they're tracked now.
+                let full = change == FullChange.Came or change == FullChange.Shown
+                let made = change == FullChange.Came or change == FullChange.Hidden
+                if change == FullChange.Shown {
+                    self.levels[d].shown(pos)
+                }
+                if made {
+                    let unloading = es.to_unload.contains(k) and not es.visible.contains(k)
+                    if unloading {
+                        self.put_entities(d, es)
+                        let did_unload = self.unload_entity_chunk(d, k)
+                        es = self.take_entities(d)
+                        if did_unload {
+                            es.to_unload.remove(k)
+                        }
+                    }
+                }
+                // What was in one that stopped being full stops being tracked (CAL-934); one that came
+                // hidden keeps its status, its confirmation cancelled (CAL-1193).
+                if change == FullChange.Gone {
+                    var needs_stop = es.unpromoted.contains(k)
+                    if not needs_stop {
+                        for id in es.list.in_chunk(pos) {
+                            if id >= 0 and not es.list.is_player(id) {
+                                needs_stop = true
+                                break
+                            }
+                        }
+                    }
+                    if needs_stop {
+                        self.put_entities(d, es)
+                        self.track_unpromoted(d, k)
+                        self.stop_tracking_chunk(d, pos)
+                        es = self.take_entities(d)
+                    }
+                }
+                let fresh = not es.loads.contains(k)
+                if full {
+                    es.visible.insert(k)
+                    es.to_unload.remove(k)
+                } else if change == FullChange.Gone {
+                    es.visible.remove(k)
+                    es.to_unload.insert(k)
+                }
+                // One that came hidden waits for its entities to be asked for, `hidden` (CAL-1247).
+                if change == FullChange.Hidden and fresh and not es.hidden_set.contains(k) {
+                    es.hidden_set.insert(k)
+                    es.hidden.push(k)
+                } else if change != FullChange.Hidden and es.hidden_set.contains(k) {
+                    es.hidden_set.remove(k)
+                    if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
+                        es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
+                    }
+                }
+                // What's in it found again, or no longer, `startTracking` and `stopTracking`
+                // (CAL-782). One that comes to be full in a pass is found once the main thread polls
+                // again.
+                if full and self.passing {
+                    self.opening.push((d, k))
+                    es.list.set_accessible(k, false)
+                } else if change != FullChange.Hidden {
+                    es.list.set_accessible(k, full)
+                }
+                if made {
+                    var has_existing = false
+                    if full {
+                        for id in es.list.in_chunk(pos) {
+                            if id >= 0 and not es.list.is_player(id) {
+                                has_existing = true
+                                break
+                            }
+                        }
+                    }
+                    let world_tags = self.levels[d].take_world_entities(pos)
+                    let has_gen = es.generated.contains(k)
+                    if has_existing or not world_tags.is_empty() or has_gen {
+                        self.put_entities(d, es)
+                        self.coming_full = some((d, k))
+                        if has_existing {
+                            self.pair_come_full(d, pos)
+                        }
+                        if not world_tags.is_empty() or has_gen {
+                            // What it adds is tracked as it's promoted, `startTracking`, not as it's added:
+                            // the order they go into `entityMap` is the order its tick sends their changes
+                            // in, where their IDs share a place in its table (CAL-1387).
+                            // They pair section by section, as `startTracking` goes over them (CAL-1392).
+                            self.begin_recording_adds(d)
+                            self.pairs_held = some(d)
+                            if not world_tags.is_empty() {
+                                self.add_world_entities_tags(d, pos, world_tags)
+                            }
+                            if has_gen {
+                                self.add_generated(d, pos)
+                            }
+                            self.pairs_held = none
+                            let added = self.finish_recording_adds(d)
+                            if not added.is_empty() {
+                                self.pair_added_list(d, pos, added)
+                                self.hold_unpromoted_list(d, k, added)
+                            }
+                        }
+                        self.coming_full = none
+                        es = self.take_entities(d)
+                    }
+                } else if full {
+                    // Its confirmation tracks what's in it, `updatePlayers`, the chunk ready to send
+                    // by then, `onChunkReadyToSend`, so what it made pairs only where it's been sent.
+                    var needs_show = es.unpromoted.contains(k)
+                    if not needs_show {
+                        for id in es.list.in_chunk(pos) {
+                            if id >= 0 and not es.list.is_player(id) {
+                                needs_show = true
+                                break
+                            }
+                        }
+                    }
+                    if needs_show {
+                        self.put_entities(d, es)
+                        self.track_unpromoted(d, k)
+                        self.pair_come_full(d, pos)
+                        es = self.take_entities(d)
+                    }
+                }
+                // Its saved entities are asked for as it's accessible, not while it's hidden, as
+                // `updateChunkStatus` asks only for a status that isn't `HIDDEN`,
+                // `ensureChunkQueuedForLoad` (CAL-1247).
+                if full and fresh {
+                    es.loads.insert(k, false)
+                    self.levels[d].entities_loaded(k, false)
+                    if es.jobs != none {
+                        to_ask.push(pos)
+                        es.reading += 1
+                    } else if not self.entities_logged {
+                        es.empty.insert(k)
+                        es.inbox.push(ReadEntities { pos: pos, entities: List<ReadEntity>() })
+                    } else {
+                        es.reading += 1
+                    }
+                }
+            }
+            if not to_ask.is_empty() {
+                if let held = es.jobs.take() {
+                    var jobs = held
+                    jobs.read_batch(to_ask)
+                    es.jobs = some(jobs)
+                }
+            }
+            if not run_promoted and es.unpromoted.is_empty() {
                 run_promoted = true
             }
-            // Full now, its entities accessible; or full with them hidden, what its generation
-            // made added, `postLoadProtoChunk`, but not tracked till its promotion's confirmed
-            // (CAL-1193); or, hidden till now, they're tracked now.
-            let full = change == FullChange.Came or change == FullChange.Shown
-            let made = change == FullChange.Came or change == FullChange.Hidden
-            if change == FullChange.Shown {
-                self.levels[d].shown(pos)
-            }
-            if made {
-                let pending = self.take_entities(d)
-                let unloading = pending.to_unload.contains(k) and not pending.visible.contains(k)
-                self.put_entities(d, pending)
-                if unloading and self.unload_entity_chunk(d, k) {
-                    var after = self.take_entities(d)
-                    after.to_unload.remove(k)
-                    self.put_entities(d, after)
-                }
-            }
-            // What was in one that stopped being full stops being tracked (CAL-934); one that came
-            // hidden keeps its status, its confirmation cancelled (CAL-1193).
-            if change == FullChange.Gone {
-                self.track_unpromoted(d, k)
-                self.stop_tracking_chunk(d, pos)
-            }
-            var es = self.take_entities(d)
-            let fresh = not es.loads.contains(k)
-            if full {
-                es.visible.insert(k)
-                es.to_unload.remove(k)
-            } else if change == FullChange.Gone {
-                es.visible.remove(k)
-                es.to_unload.insert(k)
-            }
-            // One that came hidden waits for its entities to be asked for, `hidden` (CAL-1247).
-            if change == FullChange.Hidden and fresh and not es.hidden_set.contains(k) {
-                es.hidden_set.insert(k)
-                es.hidden.push(k)
-            } else if change != FullChange.Hidden and es.hidden_set.contains(k) {
-                es.hidden_set.remove(k)
-                if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
-                    es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
-                }
-            }
-            // What's in it found again, or no longer, `startTracking` and `stopTracking`
-            // (CAL-782). One that comes to be full in a pass is found once the main thread polls
-            // again.
-            if full and self.passing {
-                self.opening.push((d, k))
-                es.list.set_accessible(k, false)
-            } else if change != FullChange.Hidden {
-                es.list.set_accessible(k, full)
-            }
             self.put_entities(d, es)
-            if made {
-                self.coming_full = some((d, k))
-                if full {
-                    self.pair_come_full(d, pos)
-                }
-                // What it adds is tracked as it's promoted, `startTracking`, not as it's added:
-                // the order they go into `entityMap` is the order its tick sends their changes
-                // in, where their IDs share a place in its table (CAL-1387).
-                // They pair section by section, as `startTracking` goes over them (CAL-1392).
-                self.begin_recording_adds(d)
-                self.pairs_held = some(d)
-                self.add_world_entities(d, pos)
-                self.add_generated(d, pos)
-                self.pairs_held = none
-                let added = self.finish_recording_adds(d)
-                if not added.is_empty() {
-                    self.pair_added_list(d, pos, added)
-                    self.hold_unpromoted_list(d, k, added)
-                }
-                self.coming_full = none
-            } else if full {
-                // Its confirmation tracks what's in it, `updatePlayers`, the chunk ready to send
-                // by then, `onChunkReadyToSend`, so what it made pairs only where it's been sent.
-                self.track_unpromoted(d, k)
-                self.pair_come_full(d, pos)
-            }
-            // Its saved entities are asked for as it's accessible, not while it's hidden, as
-            // `updateChunkStatus` asks only for a status that isn't `HIDDEN`,
-            // `ensureChunkQueuedForLoad` (CAL-1247).
-            if full and fresh {
-                self.ask_entities(d, pos)
-            }
         }
         if not run_promoted {
             self.promote_run(d, run)
@@ -53000,15 +53131,11 @@ impl Network {
         // them (CAL-1108).
         let listing = self.levels[d].take_listing_changes()
         let come = self.levels[d].take_newly_listed()
-        if not listing.is_empty() {
+        if not listing.is_empty() or not come.is_empty() {
             var es = self.take_entities(d)
             for (k, ticks) in listing {
                 es.list.set_listed(k, ticks)
             }
-            self.put_entities(d, es)
-        }
-        if not come.is_empty() {
-            var es = self.take_entities(d)
             for k in come {
                 let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
                 for id in es.list.in_chunk(pos) {
@@ -70540,7 +70667,9 @@ impl Network {
         if batch.is_empty() {
             return
         }
+        self.note_alloc_activity()
         let parts = con.player.sender.batches()
+        let defer = not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -70548,7 +70677,12 @@ impl Network {
             for i in at..at + size {
                 let c = batch[i]
                 let keep = self.wanted(d, c)
-                match self.levels[d].packet(c, self.world.dims[d].ground, keep) {
+                let pkt = if defer {
+                    self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
+                } else {
+                    self.levels[d].packet(c, self.world.dims[d].ground, keep)
+                }
+                match pkt {
                     ChunkPacket.Plain(p) => self.send_bytes(mut con, p),
                     ChunkPacket.Shared { packet, key, version } => {
                         self.link.sent(con.conn, packet)
@@ -70559,6 +70693,15 @@ impl Network {
                             self.link.sent(con.conn, p)
                         }
                         con.out.compressed(body, threshold)
+                    },
+                    ChunkPacket.Pending(pending) => {
+                        con.out.chunk_pending(pending)
+                    },
+                    ChunkPacket.PendingRef(pending) => {
+                        con.out.chunk_pending_ref(pending)
+                    },
+                    ChunkPacket.PendingShared { pending, key, version } => {
+                        con.out.chunk_shared(pending, key, version)
                     },
                 }
                 // What the debug views have of it, `startTrackingChunk` (CAL-505).
@@ -112046,6 +112189,7 @@ impl Network {
         if done.is_empty() {
             return false
         }
+        self.note_alloc_activity()
         self.sequences_to(dim)
         let batch_pump = not self.link.recording() and not self.link.replaying()
         var need_pump = false
