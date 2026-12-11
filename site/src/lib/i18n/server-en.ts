@@ -97,7 +97,7 @@ export interface ServerDict {
 			guideLink: string;
 			inProgress: string;
 			notBuiltYet: string;
-			features: { title: string; text: string; phase: number }[];
+			features: { title: string; text: string; phase: number; pending?: string }[];
 		};
 		performance: {
 			title: string;
@@ -414,7 +414,7 @@ export const SERVER_EN: ServerDict = {
 			inProgress: 'in progress',
 			notBuiltYet: 'not built yet',
 			features: [
-				{ title: 'Every core', text: 'The world is split into regions that tick in parallel, in lockstep. A busy server uses the whole machine, and gets the same result on one thread as on 32.', phase: 5 },
+				{ title: 'Every core', text: 'Worldgen, lighting, chunk I/O, packet encoding, compression and saving run across cores off the tick thread, with the same result on one thread as on 32. The simulation tick still runs on one thread; parallel lockstep regions are planned.', phase: 8, pending: 'region ticks not built yet' },
 				{ title: 'Survival as vanilla plays it', text: 'Mobs and their AI, breeding and spawning, redstone, fluids, combat, crafting, enchanting, brewing, trading, raids, the Ender Dragon and the Wither.', phase: 6 },
 				{ title: 'The same files', text: 'Vanilla’s server.properties, ops, whitelist and ban lists, where vanilla keeps them, and vanilla’s commands. Moving a server over is starting a different program in the same folder.', phase: 4 },
 				{ title: 'Worlds and data packs', text: 'Worlds are saved in vanilla’s format and move both ways. Packs such as Terralith generate as on vanilla, and their functions, loot tables and recipes work, with /reload.', phase: 5 },
@@ -427,7 +427,7 @@ export const SERVER_EN: ServerDict = {
 		},
 		performance: {
 			title: 'Performance',
-			lead: 'Each tick, the world’s regions run in parallel on every core. The tick never waits for the disk or the network: encoding, compression and saving happen on other threads. These numbers are from recorded runs on one machine, an {cpu} with {threads} threads on {os}.',
+			lead: 'Worldgen, lighting, chunk I/O, encoding, compression and saving run on other threads across every core, keeping that work off the tick. Parallel region ticking is not built yet. These numbers are from recorded runs on one machine, an {cpu} with {threads} threads on {os}.',
 			moreLink: 'How each was measured, and against what',
 			stat100Label: '100 players',
 			stat100Note: 'a tick on average, with 100 players joining, walking outward and chatting; a tick has 50 ms',
