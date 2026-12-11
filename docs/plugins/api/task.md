@@ -11,7 +11,7 @@ Delayed and repeating tasks that follow their owner across regions.
 
 ## task_schedule
 
-Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives its owner moving to another region.
+Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives its owner moving to another region. A regional handle is provisional until the barrier. If regions compete for the last slots, lower region IDs win, then submission order. The host logs each rejected handle, which becomes stale.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

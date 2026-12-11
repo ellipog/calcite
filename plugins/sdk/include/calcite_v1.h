@@ -911,7 +911,9 @@ CALCITE_V1_IMPORT("config_read") int32_t calcite_v1_config_read(uint64_t ctx, ui
 /* Writes the plugin's full default config on first run, or adds keys an older file lacks. (ID 89) */
 CALCITE_V1_IMPORT("config_write_default") int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, size_t toml_len);
 /* Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives
- * its owner moving to another region. (ID 90)
+ * its owner moving to another region. A regional handle is provisional until the barrier. If
+ * regions compete for the last slots, lower region IDs win, then submission order. The host logs
+ * each rejected handle, which becomes stale. (ID 90)
  */
 CALCITE_V1_IMPORT("task_schedule") int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Cancels a task. (ID 91) */
