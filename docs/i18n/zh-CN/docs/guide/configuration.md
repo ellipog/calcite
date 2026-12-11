@@ -109,6 +109,8 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 | `name.so`、`name.dll`、`name.dylib` | 原生库；如有 `plugin.toml`，以 `name.toml` 的形式放在旁边 |
 | 含 `plugin.toml` 和 `calx.toml` 的文件夹 | 源码；开启 `compile-source-plugins` 或以 `--dev` 启动时构建，并缓存到 `cache/plugins/` |
 
+插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
+
 服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件崩溃或超出 `plugin-tick-budget-ms` 时只会停止该插件，不会影响服务端，并写出 `crash-reports/plugin-<时间>-<id>.txt`。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
 
 插件无法自动获得的权限在 `plugins/capabilities.toml` 中授予，也可以为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：

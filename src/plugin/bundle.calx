@@ -29,7 +29,7 @@ module plugin.bundle
 
 import std.bytes.{hex}
 import std.env.{arch, os}
-import std.fs.{is_dir, is_file, list, make_dir, make_dir_all, read, read_text, remove_dir_all, rename, write}
+import std.fs.{is_dir, is_file, list, make_dir, make_dir_all, metadata, read, read_part, read_text, remove_dir_all, rename, write}
 import std.hash.{sha256}
 import std.path.{file_name, join, parent_dir}
 import std.uuid.{Uuid}
@@ -41,8 +41,17 @@ pub const MANIFEST: str = "plugin.toml"
 pub const WASM_ENTRY: str = "plugin.wasm"
 /// The extension of a bundle.
 pub const BUNDLE_EXT: str = ".calcite"
-/// The most bytes a bundle may be, 512 MiB, read whole to open it.
+/// Maximum size both on disk and summed across all uncompressed entries.
 pub const BUNDLE_MAX: u64 = 536870912
+const ENTRY_MAX: u64 = 134217728
+const MANIFEST_MAX: u64 = 1048576
+
+pub enum ReadError {
+    Failed(String)
+    Changed(String)
+    TooLarge(String, u64)
+    DuplicateEntry(String, String)
+}
 
 /// What a plugin found in `plugins/` is.
 pub enum Kind {
@@ -171,15 +180,68 @@ fn safe_entry(name: String) -> bool {
     return true
 }
 
-/// The bundle in `bytes`, from `path`: its manifest, which native libraries it has, and its
-/// optional parts. Fails for an archive that isn't a zip, has an entry outside itself, has no
-/// `plugin.toml`, or has a native library with a name that isn't a system's.
-pub fn read_bundle_bytes(path: String, bytes: own List<u8>) -> Artifact ! String {
-    let hash = hex(sha256(bytes))
+// read() follows a growing file. Bound the actual read too, probing one byte past the
+// observed end so we never accept a prefix of a replacement archive.
+fn bundle_bytes(path: String, budget: u64) -> List<u8> ! ReadError {
+    let limit = budget.min(BUNDLE_MAX)
+    let size = match metadata(path.copy()) {
+        ok(m) => m.size,
+        err(e) => fail ReadError.Failed("{path}: {e}"),
+    }
+    if size > limit {
+        fail ReadError.TooLarge(path.copy(), limit)
+    }
+    let bytes = match read_part(path.copy(), 0, usize.wrap(size) + 1) {
+        ok(b) => b,
+        err(e) => fail ReadError.Failed("{path}: {e}"),
+    }
+    if u64(bytes.len()) != size {
+        fail ReadError.Changed(path.copy())
+    }
+    return bytes
+}
+
+// Zip.read bounds inflation by the central directory size and checks the exact result.
+// Validate the whole directory before even reading plugin.toml. A named read would
+// otherwise resolve every duplicate to the last entry, charging the wrong size.
+fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> Zip ! ReadError {
     let zip = match Zip.open(bytes) {
         ok(z) => z,
-        err(e) => fail "{path}: not a zip archive: {e}",
+        err(e) => fail ReadError.Failed("{path}: not a zip archive: {e}"),
     }
+    var left = limit
+    for (i, e) in zip.entries().enumerate() {
+        if zip.find(e.name.copy()) != some(i) {
+            fail ReadError.DuplicateEntry(path.copy(), e.name.copy())
+        }
+        let max = if e.name == MANIFEST { MANIFEST_MAX } else { ENTRY_MAX }
+        let size = u64(e.size)
+        if size > max {
+            fail ReadError.TooLarge("{path}/{e.name}", max)
+        }
+        if size > left {
+            fail ReadError.TooLarge(path.copy(), limit)
+        }
+        left -= size
+    }
+    return zip
+}
+
+/// The bundle in `bytes`, from `path`: its manifest, native libraries and optional parts.
+pub fn read_bundle_bytes(path: String, bytes: own List<u8>, budget: u64 = BUNDLE_MAX) -> Artifact ! ReadError {
+    let limit = budget.min(BUNDLE_MAX)
+    if u64(bytes.len()) > limit {
+        fail ReadError.TooLarge(path.copy(), limit)
+    }
+    let hash = hex(sha256(bytes))
+    let zip = try checked_zip(path, bytes, limit)
+    return match inspect(path, zip, hash) {
+        ok(a) => a,
+        err(e) => fail ReadError.Failed(e),
+    }
+}
+
+fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
     var a = Artifact { kind: Kind.Bundle, path: path.copy(), hash: hash }
     let want = "native/{target()}.{native_ext()}"
     for e in zip.entries() {
@@ -228,15 +290,9 @@ fn stem_plain(name: String) -> String {
 }
 
 /// The bundle at `path`.
-pub fn read_bundle(path: String) -> Artifact ! String {
-    let bytes = match read(path.copy()) {
-        ok(b) => b,
-        err(e) => fail "{path}: {e}",
-    }
-    if u64(bytes.len()) > BUNDLE_MAX {
-        fail "{path}: the bundle is over {BUNDLE_MAX / 1048576} MiB"
-    }
-    return try read_bundle_bytes(path, bytes)
+pub fn read_bundle(path: String, limit: u64 = BUNDLE_MAX) -> Artifact ! ReadError {
+    let bytes = try bundle_bytes(path, limit)
+    return try read_bundle_bytes(path, bytes, limit)
 }
 
 pub enum ExtractError {
@@ -245,28 +301,30 @@ pub enum ExtractError {
 }
 
 // Only extract the exact bytes whose manifest and cache key discovery used.
-fn reopen(a: Artifact) -> Zip ! ExtractError {
-    let bytes = match read(a.path.copy()) {
+fn reopen(a: Artifact, limit: u64) -> Zip ! ExtractError {
+    let bytes = match bundle_bytes(a.path, limit) {
         ok(b) => b,
-        err(e) => fail ExtractError.Failed("{a.path}: {e}"),
+        err(ReadError.Failed(e)) => fail ExtractError.Failed(e),
+        err(_) => fail ExtractError.Changed,
     }
-    if u64(bytes.len()) > BUNDLE_MAX or hex(sha256(bytes)) != a.hash {
+    if hex(sha256(bytes)) != a.hash {
         fail ExtractError.Changed
     }
-    return match Zip.open(bytes) {
+    return match checked_zip(a.path, bytes, limit.min(BUNDLE_MAX)) {
         ok(z) => z,
-        err(e) => fail ExtractError.Failed("{a.path}: not a zip archive: {e}"),
+        err(ReadError.Failed(e)) => fail ExtractError.Failed(e),
+        err(_) => fail ExtractError.Changed,
     }
 }
 
 /// Writes a bundle's entry `entry` to `to`, unless a file is there already, which, as the cache
 /// is named by the bundle's hash, holds the same bytes. Written beside and moved over, so a file
 /// half written is never found.
-pub fn extract_entry(a: Artifact, entry: String, to: String) ! ExtractError {
+pub fn extract_entry(a: Artifact, entry: String, to: String, limit: u64 = BUNDLE_MAX) ! ExtractError {
     if is_file(to.copy()) {
         return
     }
-    let zip = try reopen(a)
+    let zip = try reopen(a, limit)
     let data = match zip.read_named(entry.copy()) {
         ok(d) => d,
         err(e) => fail ExtractError.Failed("{a.path}: {e}"),
@@ -278,11 +336,11 @@ pub fn extract_entry(a: Artifact, entry: String, to: String) ! ExtractError {
 
 /// Writes every entry of a bundle under `prefix`, such as `src/`, into the folder `to`, without
 /// the prefix, unless `to` is there already.
-pub fn extract_tree(a: Artifact, prefix: str, to: String) ! ExtractError {
+pub fn extract_tree(a: Artifact, prefix: str, to: String, limit: u64 = BUNDLE_MAX) ! ExtractError {
     if is_dir(to.copy()) {
         return
     }
-    let zip = try reopen(a)
+    let zip = try reopen(a, limit)
     if let err(e) = write_tree(zip, a.path, prefix, to) {
         fail ExtractError.Failed(e)
     }
@@ -380,12 +438,12 @@ fn kind_of(dir: String, name: String) -> Kind? {
 
 /// What `plugins/` at `dir` holds, in the order of the names, read in parallel, and why each one
 /// that couldn't be read couldn't. A folder that isn't there holds nothing.
-pub fn discover(dir: String) -> (List<Artifact>, List<String>) {
+pub fn discover(dir: String) -> (List<Artifact>, List<ReadError>) {
     var found: List<(Kind, String)> = []
     if is_dir(dir.copy()) {
         let names = match list(dir.copy()) {
             ok(n) => n,
-            err(e) => return ([], ["{dir}: {e}"]),
+            err(e) => return ([], [ReadError.Failed("{dir}: {e}")]),
         }
         for name in names {
             if let k = kind_of(dir.copy(), name.copy()) {
@@ -404,7 +462,7 @@ pub fn discover(dir: String) -> (List<Artifact>, List<String>) {
         }
     }
     var out: List<Artifact> = []
-    var problems: List<String> = []
+    var problems: List<ReadError> = []
     for s in slots {
         if let a = s.found.copy() {
             out.push(a)
@@ -421,25 +479,25 @@ struct Slot {
     kind: Kind
     path: String
     found: Artifact? = none
-    problem: String? = none
+    problem: ReadError? = none
 }
 
 // What's at `p`, found as `kind`.
-fn read_one(kind: Kind, p: String) -> Artifact ! String {
+fn read_one(kind: Kind, p: String) -> Artifact ! ReadError {
     return match kind {
         Kind.Bundle => try read_bundle(p),
         Kind.Source => {
             let text = match read_text(join(p.copy(), MANIFEST)) {
                 ok(some(t)) => t,
-                ok(none) => fail "{p}: plugin.toml isn't UTF-8",
-                err(e) => fail "{p}: {e}",
+                ok(none) => fail ReadError.Failed("{p}: plugin.toml isn't UTF-8"),
+                err(e) => fail ReadError.Failed("{p}: {e}"),
             }
             Artifact { kind: Kind.Source, path: p.copy(), manifest: some(text) }
         },
         _ => {
             let bytes = match read(p.copy()) {
                 ok(b) => b,
-                err(e) => fail "{p}: {e}",
+                err(e) => fail ReadError.Failed("{p}: {e}"),
             }
             Artifact { kind: kind, path: p.copy(), manifest: try sidecar(p), hash: hex(sha256(bytes)) }
         },
@@ -447,7 +505,7 @@ fn read_one(kind: Kind, p: String) -> Artifact ! String {
 }
 
 // The manifest beside a loose library, `<name>.toml`, where there's one.
-fn sidecar(p: String) -> String? ! String {
+fn sidecar(p: String) -> String? ! ReadError {
     let base = if let dot = p.find_last(".") { p[..dot].copy() } else { p.copy() }
     let file = "{base}.toml"
     if not is_file(file.copy()) {
@@ -455,7 +513,7 @@ fn sidecar(p: String) -> String? ! String {
     }
     return match read_text(file.copy()) {
         ok(some(t)) => some(t),
-        ok(none) => fail "{file} isn't UTF-8",
-        err(e) => fail "{file}: {e}",
+        ok(none) => fail ReadError.Failed("{file} isn't UTF-8"),
+        err(e) => fail ReadError.Failed("{file}: {e}"),
     }
 }

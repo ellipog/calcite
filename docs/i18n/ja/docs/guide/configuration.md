@@ -109,6 +109,8 @@ Calcite では同一 Minecraft バージョン内の更新と、新しい Minecr
 | `name.so`、`name.dll`、`name.dylib` | ネイティブライブラリ。`plugin.toml` がある場合は隣に `name.toml` として置きます |
 | `plugin.toml` と `calx.toml` のあるフォルダー | ソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
 
+バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
+
 サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。パニックしたり `plugin-tick-budget-ms` を超えたりしたプラグインは、サーバーを止めずにそのプラグインだけが停止され、`crash-reports/plugin-<時刻>-<id>.txt` が書き出されます。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きると無効化され、OP にチャットで通知されます。
 
 要求だけでは得られない権限は `plugins/capabilities.toml` で付与します。プラグインごとの予算もここで設定できます（このファイルが存在するのに読み取りまたは解析できない場合、修正されるまでプラグインは読み込まれません）：

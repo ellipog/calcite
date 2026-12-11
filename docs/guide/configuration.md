@@ -109,6 +109,8 @@ Plugins go in `plugins/`, beside `server.properties`:
 | `name.so`, `name.dll`, `name.dylib` | A native library, with its `plugin.toml` as `name.toml` beside it where it has one |
 | A folder with `plugin.toml` and `calx.toml` | Source, built when `compile-source-plugins` is on or the server runs with `--dev`, and cached in `cache/plugins/` |
 
+Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
+
 They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server and writes `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat.
 
 Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):

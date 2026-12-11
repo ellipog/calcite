@@ -109,6 +109,8 @@ Los plugins van en `plugins/`, junto a `server.properties`:
 | `name.so`, `name.dll`, `name.dylib` | Una biblioteca nativa, con su `plugin.toml` como `name.toml` al lado si lo tiene |
 | Una carpeta con `plugin.toml` y `calx.toml` | Código fuente, que se compila si `compile-source-plugins` está activado o el servidor arranca con `--dev`, y se guarda en `cache/plugins/` |
 
+Los nombres de las entradas del paquete no pueden repetirse. El límite es de 512 MiB tanto en disco como una vez descomprimido, con un máximo de 128 MiB por entrada y 1 MiB para `plugin.toml`. Un plugin nativo puede registrar hasta 128 líneas y 64 KiB por llamada, contando los saltos de línea dentro de los mensajes.
+
 Se leen en paralelo al arrancar el servidor y se cargan en el orden que piden sus dependencias, y la consola indica cuánto tardó cada uno. Un plugin que entra en pánico o supera `plugin-tick-budget-ms` se detiene sin detener el servidor y escribe `crash-reports/plugin-<hora>-<id>.txt`. Tras `plugin-fault-limit` fallos así en `plugin-fault-window-seconds`, se desactiva y se avisa a los operadores en el chat.
 
 Las capacidades que un plugin no obtiene solo con pedirlas se conceden en `plugins/capabilities.toml`, donde también se le pueden dar presupuestos propios (si el archivo existe pero no se puede leer o analizar, no se carga ningún plugin hasta corregirlo):

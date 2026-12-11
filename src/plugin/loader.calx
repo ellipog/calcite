@@ -9,8 +9,8 @@
 ///    `api_version` is one this host has (D35). Capabilities are decided (`plugin.capabilities`).
 /// 3. **Order**: a hard dependency must be there at a version its requirement takes; a soft one
 ///    goes first where it is. Plugins load in dependency order, and among those ready at once by
-///    their IDs, so the same plugins always load in the same order. A plugin in a cycle, or that
-///    depends on one that failed, fails too.
+///    their IDs, so the same plugins always load in the same order. Only hard dependencies
+///    propagate failures or cause a cycle to fail.
 /// 4. **Prepare**, in parallel: a bundle's library for this system is extracted to
 ///    `cache/plugins/bundles/<hash>/`, a source plugin compiled (`plugin.source_compiler`), and
 ///    each native library opened, checked, bound and handed its table (`plugin.native`).
@@ -26,7 +26,7 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, FEATURE_CORE, SCOPE_GLOBAL}
-import plugin.bundle.{Artifact, ExtractError, Kind, discover, extract_entry, extract_tree, id_from_file, native_ext, target}
+import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.host.{LogLine}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
@@ -105,6 +105,8 @@ pub enum Problem {
     Unreadable(String)
     /// Its archive no longer matches the manifest and hash from discovery.
     BundleChanged(String)
+    BundleTooLarge(String, u64)
+    DuplicateEntry(String, String)
     /// Another plugin, at this path, has its ID.
     Duplicate(String)
     /// It was built for this `calcite_v1` major and minor version.
@@ -321,16 +323,21 @@ pub fn order(ms: List<Manifest>) -> Ordered {
         }
         if pick == none {
             for i in 0..n {
-                if done[i] or problem[i] != none {
+                if done[i] or problem[i] != none or (pick != none and ms[i].id >= ms[pick!].id) {
                     continue
                 }
-                var ready = true
-                for j in hard[i] {
-                    if not done[j] {
-                        ready = false
+                if hard[i].any(|j| not done[j]) {
+                    continue
+                }
+                // Only waive a soft edge i -> j if j also waits on i.
+                var cyclic = true
+                for j in before[i] {
+                    if not done[j] and problem[j] == none and not waits_on(j, i, before, done, problem) {
+                        cyclic = false
+                        break
                     }
                 }
-                if ready and (pick == none or ms[i].id < ms[pick!].id) {
+                if cyclic {
                     pick = some(i)
                 }
             }
@@ -346,6 +353,26 @@ pub fn order(ms: List<Manifest>) -> Ordered {
         }
     }
     return Ordered { order: out, failed: failed }
+}
+
+// Follow only outstanding dependencies. A path through a failed or already loaded plugin
+// can't close a cycle in the remaining graph.
+fn waits_on(start: usize, target_index: usize, before: List<List<usize>>, done: List<bool>, problem: List<Problem?>) -> bool {
+    var seen = done.copy()
+    var pending: List<usize> = [start]
+    seen[start] = true
+    while let i = pending.pop() {
+        if i == target_index {
+            return true
+        }
+        for j in before[i] {
+            if not seen[j] and problem[j] == none {
+                seen[j] = true
+                pending.push(j)
+            }
+        }
+    }
+    return false
 }
 
 // Fails each plugin a hard dependency of which failed, until there's none more.
@@ -404,7 +431,13 @@ impl PluginHost {
         let (found, unreadable) = discover(host.settings.dir.copy())
         var refused = 0usize
         for u in unreadable {
-            host.notices.push(Notice.Refused(host.settings.dir.copy(), Problem.Unreadable(u.copy())))
+            let problem = match u {
+                ReadError.Failed(e) => Problem.Unreadable(e.copy()),
+                ReadError.Changed(path) => Problem.BundleChanged(path.copy()),
+                ReadError.TooLarge(path, limit) => Problem.BundleTooLarge(path.copy(), limit),
+                ReadError.DuplicateEntry(path, name) => Problem.DuplicateEntry(path.copy(), name.copy()),
+            }
+            host.notices.push(Notice.Refused(host.settings.dir.copy(), problem))
             refused += 1
         }
         let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets) {

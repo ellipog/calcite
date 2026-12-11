@@ -16,7 +16,7 @@ import plugin.abi_v1.{
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
-import plugin.bundle.{Artifact, ExtractError, Kind, discover, extract_entry, extract_tree, id_from_file, native_ext, read_bundle, read_bundle_bytes, target}
+import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
@@ -225,6 +225,18 @@ fn ordering() {
     check(problem_of(osc, 0) == none, "a has no problem")
     check(problem_of(osc, 1) == some(Problem.Cycle([String("b"), String("c")])), "b fails with just the cycle")
     check(problem_of(osc, 2) == some(Problem.Cycle([String("b"), String("c")])), "c fails with just the cycle")
+    let soft: List<Manifest> = [
+        mf("c", "1.0.0", "[soft-dependencies]\nb = \"*\""),
+        mf("a", "1.0.0", "[soft-dependencies]\nb = \"*\""),
+        mf("b", "1.0.0", "[soft-dependencies]\nc = \"*\""),
+    ]
+    check(ids_of(soft, order(soft).order) == [String("b"), String("a"), String("c")], "only the cycle breaks, with ties by ID")
+    let mixed: List<Manifest> = [
+        mf("a", "1.0.0", "[soft-dependencies]\nb = \"*\""),
+        mf("b", "1.0.0", "[dependencies]\nc = \"*\""),
+        mf("c", "1.0.0", "[soft-dependencies]\nb = \"*\""),
+    ]
+    check(ids_of(mixed, order(mixed).order) == [String("c"), String("b"), String("a")], "the hard edge and the soft edge outside a mixed cycle survive")
 }
 
 fn zip_of(files: List<(String, List<u8>)>) -> List<u8> {
@@ -233,6 +245,54 @@ fn zip_of(files: List<(String, List<u8>)>) -> List<u8> {
         w.add(name.copy(), bytes.copy())
     }
     return w.finish()
+}
+
+fn bundle_limits(scratch: String) {
+    let path = join(scratch.copy(), "limits.calcite")
+    let native = "native/{target()}.{native_ext()}"
+    let data = String("x").repeat(1024).to_bytes()
+    let bytes = zip_of([(String("plugin.toml"), List<u8>()), (native.copy(), data.copy()), (String("src/main.calx"), data.copy())])
+    write(path.copy(), bytes)!
+    let a = read_bundle(path.copy(), 2048)!
+    let entry = join(scratch.copy(), "over-entry")
+    let tree = join(scratch.copy(), "over-tree")
+    // First the on-disk cap, then the sum of two individually small deflated entries.
+    for limit in [u64(bytes.len()) - 1, 2047u64] {
+        match read_bundle(path.copy(), limit) {
+            err(ReadError.TooLarge(file, cap)) => check(file == path and cap == limit, "bundle size limit"),
+            _ => panic("discovery accepted an oversized bundle"),
+        }
+        match extract_entry(a, native.copy(), entry.copy(), limit) {
+            err(ExtractError.Changed) => {},
+            _ => panic("extracted an oversized bundle's library"),
+        }
+        match extract_tree(a, "src/", tree.copy(), limit) {
+            err(ExtractError.Changed) => {},
+            _ => panic("extracted an oversized bundle's source"),
+        }
+    }
+    check(not is_file(entry) and not is_dir(tree), "no oversized extraction reaches the cache")
+    let large = String("x").repeat(1048577).to_bytes()
+    match read_bundle_bytes(path.copy(), zip_of([(String("plugin.toml"), large)])) {
+        err(ReadError.TooLarge(file, cap)) => check(file.ends_with("/plugin.toml") and cap == 1048576, "manifest size limit"),
+        _ => panic("accepted an oversized manifest"),
+    }
+    // Inflate the claimed size only: the last central record precedes the 22-byte end record.
+    var writer = Writer.new()
+    writer.add(String("plugin.toml"), [])
+    writer.add(native.copy(), String("x").repeat(131072).to_bytes(), 0)
+    var claimed = writer.finish()
+    let central = claimed.len() - 22 - native.len() - 46
+    claimed[central + 27] = 8
+    match read_bundle_bytes(path.copy(), claimed) {
+        err(ReadError.TooLarge(file, cap)) => check(file.ends_with(native) and cap == 134217728, "native entry size limit"),
+        _ => panic("accepted an oversized native entry"),
+    }
+    let duplicate = zip_of([(String("plugin.toml"), List<u8>()), (String("src/a"), [1u8]), (String("src/a"), data)])
+    match read_bundle_bytes(path, duplicate) {
+        err(ReadError.DuplicateEntry(_, name)) => check(name == "src/a", "duplicate entry name"),
+        _ => panic("accepted duplicate source entries"),
+    }
 }
 
 fn bundles(scratch: String) {
@@ -263,12 +323,14 @@ fn bundles(scratch: String) {
     for (files, want) in cases {
         match read_bundle_bytes(String("bad.calcite"), zip_of(files.copy())) {
             ok(_) => panic("a bad bundle should be refused: {want}"),
-            err(e) => check(e.contains(want), "a bad bundle is refused saying `{want}`, not `{e}`"),
+            err(ReadError.Failed(e)) => check(e.contains(want), "a bad bundle is refused saying `{want}`, not `{e}`"),
+            err(e) => panic("unexpected bundle error: {e}"),
         }
     }
     match read_bundle_bytes(String("x.calcite"), String("not a zip").to_bytes()) {
         ok(_) => panic("text isn't a bundle"),
-        err(e) => check(e.contains("not a zip archive"), "text isn't a zip: {e}"),
+        err(ReadError.Failed(e)) => check(e.contains("not a zip archive"), "text isn't a zip: {e}"),
+        err(e) => panic("unexpected bundle error: {e}"),
     }
 
     let archive = join(scratch.copy(), "tree.calcite")
@@ -325,7 +387,7 @@ fn bundles(scratch: String) {
     }
     check(kinds == [String("bundle"), String("native"), String("wasm"), String("source")], "what's found, in name order: {kinds}")
     check(found[1].manifest != none and found[1].hash.len() == 64, "a loose library's sidecar manifest")
-    check(problems.len() == 1 and problems[0].contains("a.calcite"), "a broken bundle is a problem: {problems}")
+    check(problems.len() == 1 and "{problems[0]}".contains("a.calcite"), "a broken bundle is a problem: {problems}")
     check(id_from_file(String("/x/libMy Plugin.so")) == (if os() == "windows" { "libmy_plugin" } else { "my_plugin" }), "a loose library's ID: {id_from_file(String("/x/libMy Plugin.so"))}")
     check(id_from_file(String("9lives.dll")) == "p9lives", "an ID starts with a letter")
     let (none_found, none_problems) = discover(join(scratch.copy(), "missing"))
@@ -480,6 +542,20 @@ fn log_budget() {
     h.end()
     let logs = h.take_logs()
     check(logs.len() == LOG_BYTES / 1024 and logs.all(|l| l.text.to_bytes() == line), "only complete lines survive the plugin heap")
+    let multi = h.begin_load()
+    let breaks = String("\r\n").repeat(LOG_LINES - 3).to_bytes()
+    let tail = String("a\rb\n").to_bytes()
+    check(h.dispatch(FN_LOG, multi, [u64(LOG_LEVEL_INFO), bytes_at(breaks), u64(breaks.len())]) == STATUS_OK, "CRLF counts once")
+    check(h.dispatch(FN_LOG, multi, [u64(LOG_LEVEL_INFO), bytes_at(tail), 4]) == STATUS_BUDGET_EXCEEDED, "CR and trailing LF both count")
+    var detail = String(" ").repeat(64).to_bytes()
+    let size = h.dispatch(FN_LAST_ERROR, multi, [bytes_at(detail), 64])
+    detail.truncate(usize.wrap(size))
+    check(String.from_utf8(detail)! == "log: budget_exceeded", "multiline rejection sets last_error")
+    check(h.dispatch(FN_LOG, multi, [u64(LOG_LEVEL_INFO), bytes_at(tail), 3]) == STATUS_OK, "rejection leaves two lines available")
+    check(h.dispatch(FN_LOG, multi, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_BUDGET_EXCEEDED, "physical line boundary")
+    h.end()
+    let kept = h.take_logs()
+    check(kept.len() == 2 and kept[0].text.to_bytes() == breaks and kept[1].text == "a\rb", "no partial multiline output")
     let next = h.begin_load()
     check(h.dispatch(FN_LAST_ERROR, next, [0, 0]) == 0, "next invocation clears the log error")
     for _ in 0usize..LOG_LINES {
@@ -554,6 +630,7 @@ fn notice_texts() {
         Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
+        Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
     ]
     for loc in Locale.all() {
         for n in all {
@@ -1324,6 +1401,7 @@ pub fn main() {
     ordering()
     let scratch = temp_dir()!
     bundles(scratch.copy())
+    bundle_limits(scratch.copy())
     fault_window()
     guards(scratch.copy())
     attribution()
