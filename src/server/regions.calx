@@ -141,6 +141,8 @@ pub struct Owners {
     // In a dimension of several regions, the claims that meet each square of `CELL` chunks, by
     // region ID, ascending.
     cells: List<Map<i64, List<Claim>>> = List<Map<i64, List<Claim>>>()
+    // In a dimension of several regions, every claim in that dimension, by region ID, ascending.
+    dim_claims: List<List<Claim>> = List<List<Claim>>()
 }
 
 impl Owners {
@@ -164,6 +166,7 @@ impl Owners {
                 let i = at.get(player) else continue
                 let p = placed[i]
                 let claim = Claim { id: r.id, x0: p.x - p.simulation, z0: p.z - p.simulation, x1: p.x + p.simulation, z1: p.z + p.simulation }
+                o.dim_claims[r.dim].push(claim)
                 for cx in cell(claim.x0)..=cell(claim.x1) {
                     for cz in cell(claim.z0)..=cell(claim.z1) {
                         let key = pack(cx, cz)
@@ -182,6 +185,7 @@ impl Owners {
         while self.dims.len() <= dim {
             self.dims.push(List<u32>())
             self.cells.push(Map<i64, List<Claim>>())
+            self.dim_claims.push(List<Claim>())
         }
     }
 
@@ -219,6 +223,236 @@ impl Owners {
         }
         return none
     }
+
+    /// How many regions exist across all dimensions.
+    pub fn total_regions(self) -> usize {
+        var n: usize = 0
+        for d in 0..self.dims.len() {
+            n += self.dims[d].len()
+        }
+        return n
+    }
+
+    /// The one region across the entire server, if there is only one.
+    pub fn sole_region(self) -> u32? {
+        var found: u32? = none
+        for d in 0..self.dims.len() {
+            for id in self.dims[d] {
+                if found != none {
+                    return none
+                }
+                found = some(id)
+            }
+        }
+        return found
+    }
+
+    /// Whether any dimension other than `dim` has at least one region.
+    pub fn has_other_dim_regions(self, dim: usize) -> bool {
+        for d in 0..self.dims.len() {
+            if d != dim and not self.dims[d].is_empty() {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether `actor` owns every chunk `(cx, cz)` with `x0 <= cx <= x1` and `z0 <= cz <= z1` in
+    /// dimension `dim` (D51).
+    pub fn owns_chunk_box(self, dim: usize, actor: u32, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if x0 > x1 or z0 > z1 {
+            return true
+        }
+        if dim >= self.dims.len() or self.dims[dim].is_empty() {
+            return actor == GLOBAL
+        }
+        if self.dims[dim].len() == 1 {
+            return actor == self.dims[dim][0]
+        }
+        if actor == GLOBAL {
+            for c in self.dim_claims[dim] {
+                if c.x0 <= x1 and c.x1 >= x0 and c.z0 <= z1 and c.z1 >= z0 {
+                    return false
+                }
+            }
+            return true
+        }
+        var mine = List<Claim>()
+        for c in self.dim_claims[dim] {
+            if c.id == actor and c.x0 <= x1 and c.x1 >= x0 and c.z0 <= z1 and c.z1 >= z0 {
+                if c.x0 <= x0 and c.x1 >= x1 and c.z0 <= z0 and c.z1 >= z1 {
+                    return true
+                }
+                mine.push(c)
+            }
+        }
+        if mine.is_empty() {
+            return false
+        }
+        return box_covered(mine, i64(x0), i64(z0), i64(x1), i64(z1))
+    }
+
+    /// Minimum squared horizontal distance (in blocks^2) from world point `(x, z)` to any chunk
+    /// owned by a region other than `actor` in dimension `dim`, or `none` if no other region
+    /// exists in `dim` (D51).
+    pub fn distance_to_other_region_sqr(self, dim: usize, actor: u32, x: f64, z: f64) -> f64? {
+        if dim >= self.dims.len() or self.dims[dim].is_empty() {
+            return none
+        }
+        if self.dims[dim].len() == 1 {
+            if self.dims[dim][0] == actor {
+                return none
+            }
+            return some(0.0)
+        }
+        var best: f64? = none
+        for c in self.dim_claims[dim] {
+            if c.id == actor {
+                continue
+            }
+            let d = rect_dist_sqr(x, z, f64(c.x0) * 16.0, f64(c.z0) * 16.0, f64.nearest(i64(c.x1) + 1) * 16.0, f64.nearest(i64(c.z1) + 1) * 16.0)
+            best = match best {
+                some(b) => some(if d < b { d } else { b }),
+                none => some(d),
+            }
+        }
+        return best
+    }
+
+    /// Minimum squared horizontal distance (in blocks^2) from world point `(x, z)` to any chunk
+    /// not owned by `actor` in dimension `dim` (including unclaimed chunks owned by `GLOBAL`), or
+    /// `none` if `actor` owns every chunk in `dim` (D51).
+    pub fn distance_to_outside_sqr(self, dim: usize, actor: u32, x: f64, z: f64) -> f64? {
+        if dim >= self.dims.len() or self.dims[dim].is_empty() {
+            return if actor == GLOBAL { none } else { some(0.0) }
+        }
+        if self.dims[dim].len() == 1 {
+            return if self.dims[dim][0] == actor { none } else { some(0.0) }
+        }
+        if actor == GLOBAL {
+            return self.distance_to_other_region_sqr(dim, GLOBAL, x, z)
+        }
+        var mine = List<Claim>()
+        for c in self.dim_claims[dim] {
+            if c.id == actor {
+                mine.push(c)
+            }
+        }
+        if mine.is_empty() {
+            return some(0.0)
+        }
+        var xs = List<i64>()
+        var zs = List<i64>()
+        for c in mine {
+            xs.push(i64(c.x0))
+            xs.push(i64(c.x1) + 1)
+            zs.push(i64(c.z0))
+            zs.push(i64(c.z1) + 1)
+        }
+        let ux = unique_sorted_i64(xs)
+        let uz = unique_sorted_i64(zs)
+        let min_bx = f64.nearest(ux[0]) * 16.0
+        let max_bx = f64.nearest(ux[ux.len() - 1]) * 16.0
+        let min_bz = f64.nearest(uz[0]) * 16.0
+        let max_bz = f64.nearest(uz[uz.len() - 1]) * 16.0
+        if x <= min_bx or x >= max_bx or z <= min_bz or z >= max_bz {
+            return some(0.0)
+        }
+        let d_left = x - min_bx
+        let d_right = max_bx - x
+        let d_top = z - min_bz
+        let d_bot = max_bz - z
+        var best = (d_left * d_left).min(d_right * d_right).min(d_top * d_top).min(d_bot * d_bot)
+        for i in 0..ux.len() - 1 {
+            let cx0 = ux[i]
+            let cx1 = ux[i + 1]
+            for j in 0..uz.len() - 1 {
+                let cz0 = uz[j]
+                let cz1 = uz[j + 1]
+                var owned = false
+                for c in mine {
+                    if i64(c.x0) <= cx0 and i64(c.x1) + 1 >= cx1 and i64(c.z0) <= cz0 and i64(c.z1) + 1 >= cz1 {
+                        owned = true
+                        break
+                    }
+                }
+                if not owned {
+                    let d = rect_dist_sqr(x, z, f64.nearest(cx0) * 16.0, f64.nearest(cz0) * 16.0, f64.nearest(cx1) * 16.0, f64.nearest(cz1) * 16.0)
+                    if d < best {
+                        best = d
+                    }
+                }
+            }
+        }
+        return some(best)
+    }
+}
+
+fn unique_sorted_i64(values: List<i64>) -> List<i64> {
+    var s = values.copy()
+    s.sort()
+    var out = List<i64>()
+    for v in s {
+        if out.is_empty() or out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+// Whether every integer chunk `(x, z)` in `[x0, x1] x [z0, z1]` is covered by at least one claim
+// in `claims`.
+fn box_covered(claims: List<Claim>, x0: i64, z0: i64, x1: i64, z1: i64) -> bool {
+    var xs: List<i64> = [x0, x1 + 1]
+    for c in claims {
+        let a = i64(c.x0).max(x0)
+        let b = (i64(c.x1) + 1).min(x1 + 1)
+        if a < b {
+            xs.push(a)
+            xs.push(b)
+        }
+    }
+    let ux = unique_sorted_i64(xs)
+    for i in 0..ux.len() - 1 {
+        let strip_x = ux[i]
+        var intervals = List<(i64, i64)>()
+        for c in claims {
+            if i64(c.x0) <= strip_x and i64(c.x1) >= strip_x {
+                let a = i64(c.z0).max(z0)
+                let b = i64(c.z1).min(z1)
+                if a <= b {
+                    intervals.push((a, b))
+                }
+            }
+        }
+        if intervals.is_empty() {
+            return false
+        }
+        intervals.sort()
+        if intervals[0].0 > z0 {
+            return false
+        }
+        var covered = intervals[0].1
+        for k in 1..intervals.len() {
+            if intervals[k].0 > covered + 1 {
+                return false
+            }
+            if intervals[k].1 > covered {
+                covered = intervals[k].1
+            }
+        }
+        if covered < z1 {
+            return false
+        }
+    }
+    return true
+}
+
+// Minimum squared distance from `(x, z)` to the closed rectangle `[x0, x1] x [z0, z1]`.
+fn rect_dist_sqr(x: f64, z: f64, x0: f64, z0: f64, x1: f64, z1: f64) -> f64 {
+    let dx = if x < x0 { x0 - x } else if x > x1 { x - x1 } else { 0.0 }
+    let dz = if z < z0 { z0 - z } else if z > z1 { z - z1 } else { 0.0 }
+    return dx * dx + dz * dz
 }
 
 fn cell(v: i32) -> i32 {
