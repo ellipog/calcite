@@ -70,14 +70,14 @@ import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
-import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
+import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
 import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, ready_facts}
 import server.functions.{FunctionFiles}
@@ -104,7 +104,7 @@ import std.c.{CLibrary}
 import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.io.{is_terminal}
-import std.net.{Net, Event, NetError, Udp, Waker, close_socket}
+import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
@@ -310,22 +310,33 @@ fn tell_upgrade(management: mut Managing?, notes: List<UpgradeNote>) {
 // The management server as `JsonRpc.create` starts it, as server.properties says, on a thread
 // of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
 // which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
-// out of range, TLS, which Calcite can't serve, or an address it can't listen on.
+// out of range, an invalid or missing TLS keystore, or an address it can't listen on.
+fn prepare_management_tls(written: Properties) -> Certificate? ! String {
+    if written.get(String("management-server-tls-enabled")) == some(String("false")) {
+        return none
+    }
+    let keystore = written.get(String("management-server-tls-keystore")) ?? String()
+    let prop_pw = written.get(String("management-server-tls-keystore-password")) ?? String()
+    let password = tls_keystore_password(prop_pw)
+    return some(try load_tls_keystore(keystore, password))
+}
+
 // Why the management server can't start with the settings `written`, as `start_management`
-// finds before it listens, or none: for a hot restart's program, which checks before it takes
-// the players, so the old server runs on rather than hand them to one that stops (CAL-909).
-fn management_problem(written: Properties) -> String? {
+// finds before it listens, or none (with any pre-loaded TLS certificate): for a hot restart's
+// program, which checks before it takes the players, so the old server runs on rather than hand
+// them to one that stops (CAL-909, CAL-540).
+fn management_problem(written: Properties) -> (String?, Certificate?) {
     if not valid_secret(written.get(String("management-server-secret")) ?? String()) {
-        return some(String("the management server's secret isn't 40 letters and digits"))
+        return (some(String("the management server's secret isn't 40 letters and digits")), none)
     }
     let wanted = i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0
     if u16.try_from(wanted) == none {
-        return some("the management server's port {wanted} isn't from 0 to 65535")
+        return (some("the management server's port {wanted} isn't from 0 to 65535"), none)
     }
-    if written.get(String("management-server-tls-enabled")) != some(String("false")) {
-        return some(String("the management server has TLS on, which Calcite can't serve yet"))
+    return match prepare_management_tls(written) {
+        ok(cert) => (none, cert),
+        err(cause) => (some("Failed to configure TLS for the server management protocol: {cause}"), none),
     }
-    return none
 }
 
 // Reads the console from now on, on a thread of its own, sending what's typed to `to`. The
@@ -376,6 +387,10 @@ fn wait_for_port(host: String, port: u16) {
 }
 
 fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
+    return start_management_with(written, game, none, false, mut out)
+}
+
+fn start_management_with(written: Properties, game: Net, prepared_tls: Certificate?, tls_ready: bool, out: mut Log) -> Managing? {
     let secret = written.get(String("management-server-secret")) ?? String()
     if not valid_secret(secret) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: java.lang.IllegalStateException: Invalid management server secret, must be 40 alphanumeric characters")
@@ -391,26 +406,23 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
     // `HostAndPort.toString`, which brackets an IPv6 address.
     let shown = if host.contains(":") { "[{host}]:{wanted}" } else { "{host}:{wanted}" }
     out.log("ServerMain", Level.Info, "Starting json RPC server on {shown}")
-    if written.get(String("management-server-tls-enabled")) != some(String("false")) {
-        let keystore = written.get(String("management-server-tls-keystore")) ?? String()
-        if keystore.is_empty() or not is_file(keystore) {
-            // `JsonRpcSslContextProvider.printInstructions`, then the start fails.
-            out.log("ServerMain", Level.Info, String("To use TLS for the management server, please follow these steps:"))
-            out.log("ServerMain", Level.Info, String("1. Set the server property 'management-server-tls-enabled' to 'true' to enable TLS"))
-            out.log("ServerMain", Level.Info, String("2. Create a keystore file of type PKCS12 containing your server certificate and private key"))
-            out.log("ServerMain", Level.Info, String("3. Set the server property 'management-server-tls-keystore' to the path of your keystore file"))
-            out.log("ServerMain", Level.Info, String("4. Set the keystore password via the environment variable 'MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD', or system property 'management.tls.keystore.password', or server property 'management-server-tls-keystore-password'"))
-            out.log("ServerMain", Level.Info, String("5. Restart the server to apply the changes."))
-            let cause = if keystore.is_empty() { String("TLS is enabled but keystore is not configured") } else { "Supplied keystore is not a file or does not exist: '{keystore}'" }
-            let loc = out.locale()
-            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_cant_start(loc, cause)))
-            return none
+    var tls_cert: Certificate? = prepared_tls
+    if not tls_ready {
+        match prepare_management_tls(written) {
+            ok(cert) => tls_cert = cert,
+            err(cause) => {
+                // `JsonRpcSslContextProvider.printInstructions`, then the start fails.
+                out.log("ServerMain", Level.Info, String("To use TLS for the management server, please follow these steps:"))
+                out.log("ServerMain", Level.Info, String("1. Set the server property 'management-server-tls-enabled' to 'true' to enable TLS"))
+                out.log("ServerMain", Level.Info, String("2. Create a keystore file of type PKCS12 containing your server certificate and private key"))
+                out.log("ServerMain", Level.Info, String("3. Set the server property 'management-server-tls-keystore' to the path of your keystore file"))
+                out.log("ServerMain", Level.Info, String("4. Set the keystore password via the environment variable 'MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD', or system property 'management.tls.keystore.password', or server property 'management-server-tls-keystore-password'"))
+                out.log("ServerMain", Level.Info, String("5. Restart the server to apply the changes."))
+                let loc = out.locale()
+                out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_cant_start(loc, cause)))
+                return none
+            },
         }
-        // Vanilla would serve TLS with the keystore's key. Calcite can't: Calx has no TLS
-        // server, and nothing that reads a PKCS #12 keystore.
-        let loc = out.locale()
-        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_tls_unsupported(loc)))
-        return none
     }
     let n = match Net.new() {
         ok(n) => n,
@@ -422,17 +434,30 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
     // Java looks the host up with IPv4 first, so `localhost` is 127.0.0.1, where Calx's listen
     // would take ::1 (CLX-497).
     let address = if host.to_lower_root() == "localhost" { String("127.0.0.1") } else { host.copy() }
-    let bound = match n.listen(address, port) {
-        ok(p) => p,
-        err(e) => {
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
-            return none
-        },
+    let bound = if let cert = tls_cert {
+        match n.listen_tls(address, port, cert) {
+            ok(p) => p,
+            err(e) => {
+                n.free()
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+                return none
+            },
+        }
+    } else {
+        match n.listen(address, port) {
+            ok(p) => p,
+            err(e) => {
+                n.free()
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+                return none
+            },
+        }
     }
     out.log("ServerMain", Level.Info, "Json-RPC Management connection listening on {host}:{bound}")
     let game_waker = match game.waker() {
         ok(w) => w,
         err(e) => {
+            n.free()
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
             return none
         },
@@ -440,6 +465,7 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
     let waker = match n.waker() {
         ok(w) => w,
         err(e) => {
+            n.free()
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
             return none
         },
@@ -2684,7 +2710,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         var taking = a
         // Settings the management server can't start with fail the restart before the players
         // are taken, as the old server, whose own runs, carries on.
-        let unmanageable = if managed { management_problem(written) } else { none }
+        let (unmanageable, prepared_tls) = if managed { management_problem(written) } else { (none, none) }
         if gate_socket == none {
             restarter.port = taking.port()
             restarter.ip = taking.ip()
@@ -2768,7 +2794,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if managed and replaying == none {
             if let n = net {
                 // The players are this server's now: one that can't start it runs on without it.
-                match start_management(written, n, mut out) {
+                match start_management_with(written, n, prepared_tls, true, mut out) {
                     some(started) => {
                         let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
                         network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)

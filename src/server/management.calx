@@ -11,8 +11,11 @@
 /// bytes at most, and `WebSocketFrameAggregator` with 65536 bytes a message. Its errors close
 /// the connection as theirs do, with the reason Netty gives, then `1000 Bye`.
 ///
-/// TLS isn't served: Calx has no TLS server, or a reader of PKCS #12 keystores, so a server with
-/// `management-server-tls-enabled` fails to start, as vanilla does when it can't make its context.
+/// With `management-server-tls-enabled`, the listener serves TLS 1.3 (`std.net.listen_tls`) using
+/// the private key and certificate chain from the PKCS #12 keystore at
+/// `management-server-tls-keystore` (CAL-540), reading the password from
+/// `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` or `management-server-tls-keystore-password`, as
+/// vanilla's `JsonRpcSslContextProvider` does.
 module server.management
 
 import json.tree.{Json}
@@ -21,10 +24,15 @@ import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.log.{Entry}
 import server.rpc.{Message, Run, notification, read_text, status_json}
 import std.bytes.{base64}
+import std.crypto.pkcs12.{read_pkcs12}
+import std.env.{variable}
+import std.fs.{is_file, read}
 import std.hash.{sha1}
-import std.net.{Address, Conn, Event, Ip, Net, Waker}
+import std.net.{Address, Certificate, CertificateError, Conn, Event, Ip, Net, Waker}
 import std.thread.{Task}
 import std.time.{Instant}
+
+extern "C" fn cx_tls_wipe(p: *const u8, n: usize)
 
 /// Requests from a client for the server's thread to run: the connection they came on, the
 /// client's number, as vanilla's log gives it, and the requests, in order.
@@ -1133,6 +1141,77 @@ pub fn origins_of(text: String) -> List<String> {
         out.push(String())
     }
     return out
+}
+
+/// The PKCS #12 keystore password, as vanilla's `JsonRpcSslContextProvider.getKeystorePassword`
+/// resolves it: `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` from the environment if set (even
+/// when empty), otherwise `management-server-tls-keystore-password` from `server.properties`.
+pub fn tls_keystore_password(property_password: String) -> String {
+    if let env_pw = variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")) {
+        return env_pw
+    }
+    return property_password.copy()
+}
+
+/// Loads a server TLS certificate chain and private key from the PKCS #12 keystore bytes,
+/// decrypted with `password`, as vanilla's `JsonRpcSslContextProvider.loadKeystoreFromPath` does
+/// (CAL-540).
+pub fn certificate_from_pkcs12(bytes: List<u8>, password: String) -> Certificate ! String {
+    let p12 = match read_pkcs12(bytes, password) {
+        ok(p) => p,
+        err(e) => fail "{e}",
+    }
+    var last_err: CertificateError? = none
+    var found: Certificate? = none
+    for key in p12.keys {
+        if found == none and not key.chain.is_empty() {
+            var chain_pem = String()
+            for der in key.chain {
+                chain_pem.push_str("-----BEGIN CERTIFICATE-----\n")
+                chain_pem.push_str(base64(der))
+                chain_pem.push_str("\n-----END CERTIFICATE-----\n")
+            }
+            let key_pem = "-----BEGIN PRIVATE KEY-----\n{base64(key.der)}\n-----END PRIVATE KEY-----\n"
+            match Certificate.from_pem(chain_pem, key_pem) {
+                ok(cert) => found = some(cert),
+                err(e) => last_err = some(e),
+            }
+            unsafe {
+                cx_tls_wipe(key_pem.as_ptr(), key_pem.len())
+            }
+        }
+        unsafe {
+            cx_tls_wipe(key.der.as_ptr(), key.der.len())
+        }
+    }
+    if let cert = found {
+        return cert
+    }
+    if let e = last_err {
+        match e {
+            CertificateError.BadKey => fail String("keystore private key is not a supported TLS key (P-256, RSA 2048-4096, or Ed25519)"),
+            CertificateError.WrongKey => fail String("keystore private key does not match its certificate"),
+            CertificateError.NoCertificate => fail String("keystore certificate chain is invalid"),
+            CertificateError.Read(_, _) => fail "{e}",
+        }
+    }
+    fail String("keystore contains no private key with a certificate chain")
+}
+
+/// Reads and decrypts the PKCS #12 keystore at `path` with `password`, matching vanilla's
+/// `JsonRpcSslContextProvider.createFrom` path checks and error causes (CAL-540).
+pub fn load_tls_keystore(path: String, password: String) -> Certificate ! String {
+    if path.is_empty() {
+        fail String("TLS is enabled but keystore is not configured")
+    }
+    if not is_file(path.copy()) {
+        fail "Supplied keystore is not a file or does not exist: '{path}'"
+    }
+    let bytes = match read(path.copy()) {
+        ok(b) => b,
+        err(e) => fail "Failed to read keystore '{path}': {e}",
+    }
+    return try certificate_from_pkcs12(bytes, password)
 }
 
 // A connection's address as Java's `InetSocketAddress.toString` writes it: `/127.0.0.1:50412`,

@@ -15,13 +15,19 @@ import server.access.{Access}
 import server.configuration.{Configuration}
 import server.link.{Link}
 import server.log.{Log}
-import server.management.{Job, Management, ToManagement, accept, frame, origins_of, read_head, valid_secret}
+import server.management.{Job, Management, ToManagement, accept, certificate_from_pkcs12, frame, load_tls_keystore, origins_of, read_head, tls_keystore_password, valid_secret}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
 import server.users.{UserCache}
-import std.env.{os}
+import std.bytes.{from_base64}
+import std.crypto.{ChaCha20Poly1305, X25519Key, X25519PublicKey, random_bytes}
+import std.crypto.pkcs12.{read_pkcs12}
+import std.env.{os, variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.hash.{Algorithm, digest, hmac}
 import std.net.{Conn, Event, Net}
+import std.path
 import world.modes.{GameType}
 
 const SECRET: str = "abcdefghijABCDEFGHIJ0123456789abcdefghij"
@@ -388,8 +394,496 @@ fn stop_closes_clients() {
     network.close_management()
 }
 
+// Dummy self-signed CN=localhost PKCS #12 test keystores (keytool P-256, keytool RSA-2048,
+// OpenSSL P-256 leaf+CA chain, OpenSSL empty-password P-256, and cert-only with no private key).
+const P12_P256_B64: str = "MIIEEAIBAzCCA7oGCSqGSIb3DQEHAaCCA6sEggOnMIIDozCCASoGCSqGSIb3DQEHAaCCARsEggEXMIIBEzCCAQ8GCyqGSIb3DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSzJoZAg58E8oNxUPL/D/zOAMx1bAICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEApGg5dPS8/Ps7ZSvfMAPI0EUDnqqtvP9hd1k3YoF0WFWlxcmYzQM2TyOpawZgE2N9e6f3sjIcJ8LwL92XmcgKTLyCDyzm3OalAgn6Jwmb6hG9gVaIHgWLSveCInvILYKTITMUAwGwYJKoZIhvcNAQkUMQ4eDABzAGUAcgB2AGUAcjAhBgkqhkiG9w0BCRUxFAQSVGltZSAxNzk2OTkwNjEwNDIxMIICcQYJKoZIhvcNAQcGoIICYjCCAl4CAQAwggJXBgkqhkiG9w0BBwEwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFCptiF5XhyTmxgPhP1Kp02iMIZmgAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ6N0D+4lDZYNZaRU4pORRooCCAeB5jWqM9AEYse1buHPEt6FQMtIbE3yyCDbSDG5TRzdEFsEGhXxuao6N9aDY4GYH9Wn8JwscNeJEz1tb5cNwctEFz4sC/CKEXG6gWg96r6aVuMN5PPyRIYm973yTWXShUpaI4N1zYDrk/xWMZ5RTc+5nrYNJi5WvoFm1NFdhmRFulMdb4g5i3L1tWc3VT0b3fdl+YFAUrq/FULA2PpXsoyWxliEmZj2x+fFYjiMT6rVXSXcTrNZPJYT50U3z4UWNk78f3NRRX190t77XCDmgIVAop0U7564CpDv51HXU0M2ac9b/BP/13dX2RG+iZrVxFiSrb0C5DTlQukH/J7EXrQJ9aDmchhMrNlZGhyUCwtS2BiGqvdoHRT+cTO0KdZCjr5LYA4gHLZl/1iMSguHr0GeGAzx8Y6II+0dU0aXzsA5LcqfXU12P1y/7V9/dhQoV9+mQfsB1tKmIEgp/SikKdEWK9/w+4HK8SI1I8NDGgnm1hUyIC5JxA6npmCKC0W/HL/lDYCQXEq4qtF5+EoYf8vtatC58vZyQ7lj6fgz8reb5PlV+vmoJc8cQctBuVODw3a9m23eyY/oVjH6hKF+0XcZA3c57gU0kiWk1PBIAn6FuZZre2cjV6BaqGl4GX5BTF1UwTTAxMA0GCWCGSAFlAwQCAQUABCBP1vfATPBPBERlzkXkWpoPnLoZOoN1WgAHrYADIEPalgQUksksYiBpaYm/4r6z1kJrLkb1xgQCAicQ"
+const P12_RSA2048_B64: str = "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"
+const P12_CHAIN_B64: str = "MIIFlAIBAzCCBUIGCSqGSIb3DQEHAaCCBTMEggUvMIIFKzCCA9oGCSqGSIb3DQEHBqCCA8swggPHAgEAMIIDwAYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBB0FqRO+4FvbNtIurHpUvizAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQlHkp54NDgyk25FHBVLtM/oCCA1AhDwP3AR4Qjj48RY0+pdgmDMct042YUhF3pCLeLT/AEPfM1XvDQ4EvGWZeEyAOZc4bzayhM1FmTHSi2zNOrAO0PYFEqfq1FWQFKA90GZqkCUm8vEqQ8490trA7NieAdQXmaYTrL7q9BClrJyPf/dqQTju7SCjJRjZsy3BH2n+J5Pm0syZGPAsYuR4O0HmGexPOckUwJIt59WJ39662j6K/n6cdZvRYOEUTc/Ig5oia2Zve2SG+d8/ntg7LWyzIwHjRDVxdv6H2///jKeJY/k45iIEY4puoOt6YVzOnhqtfuteUvUNx2nFLcNw60J5PJm2sYy0ECvW5RpDOqJjLVERduWmGgOYKq2AZrWzzfr79qyALpnt+OQ09v7T8TV5SRdwG0y3QEoCHnXW6DNKe2FqxxTdPFdLE7hcthuQljQE32v84JDo/XIpwEwM1I9GZf39y3s//gS7UVXv/pNqTAML97ncg3Z/9t2TYDLkPuhlTxf2MUXLdu7q2tClViO9xdHVvt208h1Xdoo0XzRnexP1JGchVoMv3er74I/V5GDig14+5uaHJBt4iEY9XDMPYDbUIhjwn5BXWkm3ppf7/uZtj3t9B3YN8UQQbfdueEUTX57sMPsyDFfg/GDHbusxECNAK0jA97sXh3AAEcAkHThldbQ12gsfweMCDMrqJj/pXUmCFJ4efZoY19jUHJBPh7VF33eWoeKzSz/bUy0fKAnSrUlzav77uaX/sTaKTS21GpQxUU5hCFvj0CJpPMnofyWi8yVKIVdxKy3qlN0+/uexwm1KyVh+cza9PMAJf2KqhxtP5HzNKsKr8DMiy2pD9p/ZhFkSmCx5a5rgkg6WZ74Fd6I9R1R9P+oX4myMsneY18pRE67fnYFMam5o5hJGeauH2tCTa3TlFQ76UoukGEt04JiG56yIx28QFYSRn84yUatFYX9p9iLctCs65eB4s/RUAPqaeoDFAcVzO2+5g0sUvnw0LqZ0Ai6eC+uiKbzKDHTaSjNERgE5svilKpW0M7r3eyHKF3GJcEvxjFBHRuI5g5+LIiQCNgWmJAWhYDu8Bf7REq6Vh25mDjXKtWdtxY78hDbcI36bj9/R86/e6+5J+N0VDzkP9X6A87g1y45ni+TCCAUkGCSqGSIb3DQEHAaCCAToEggE2MIIBMjCCAS4GCyqGSIb3DQEMCgECoIH3MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBsd9dLGHQc9I7s3ORZyZcqAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ1q8h2m5AhEWxZnKxQ1dLFwSBkKQmlpZFL0itoPRviXgw72X0Tv3IfV5I9FcF8Zwc92A6c50IRqxc1wP3Y+HVa5ZI6llDJKOgVPfydJScBnX6N4SMP7n/CJzA96XJXpK5kU80i0j5CcRc9EVo5E+EVRaTVDs1SQOacgpISAtrYz4W69TBZ7h+4KN9xAV+6gxGbf1kvwbAUIrm2L66kVT4q/25IjElMCMGCSqGSIb3DQEJFTEWBBTEEM/d5hwDmXO/E3BYqMyt6AY7CDBJMDEwDQYJYIZIAWUDBAIBBQAEIEOtkw6PxTs/mbg6I9ngLb45NvcStqRAaUi7sHbSJxvyBBDga7grkMhYeWuLJrVycYj2AgIIAA=="
+const P12_NOPASS_B64: str = "MIID9AIBAzCCA6IGCSqGSIb3DQEHAaCCA5MEggOPMIIDizCCAjoGCSqGSIb3DQEHBqCCAiswggInAgEAMIICIAYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBCcUhYnTHh5dOAf65D4gptjAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQaNV0chyYV4c1prJjq8dHpYCCAbDCcsWD57qcH0oT5ONw+A8gon+FZrlf4n5RSWyos/TZYVSBoUa4myf8ZbhDv/2s31p6KsF8CuLqH8ilRvY8DY06oTVoTxowSA4cWr/S8+pqcFT6HxBZGOvEvZtTz/Qh4hUm0vy50fjJB+GuoO70ivPueprzeFu7GEaQcNCh1lUIuxx2KUTJe4Ee1iyUY4iTlahUYjQdpYY+SSfvz9dno55LldKFdFjjrVoombP7Z6Msx27GGuV+C/HLxgSPzSJDowhQATxzbvL0UNcGGnzN8Tq/4oCHbRXI8+Oycg2N9wZtCht/BDgl0sgMEh4EtK+hk3ZcCk+rR7jOkUCLQqw4GIA3AxKnp386nfuVDQL4cAJqRfgKNSfpMzUKSROLD/oSlUcHCVt5XbOH1+6gSJVGyhxBDG7Ic9Nlfo4d3O2G6M+jqCDabn21XE61mr/0PZTuxV/iILHA0vnkPtw4sXyss3SVlIp8AeyYVAplSKoF1ZaRHsBl8LOJ0nS00obtjHa7ScSQQZpbalkJhBRf1ftzB+XpCqB4SmOLpAnmBtdVUZgbN27562B5ibuLFniD/Lwts8YwggFJBgkqhkiG9w0BBwGgggE6BIIBNjCCATIwggEuBgsqhkiG9w0BDAoBAqCB9zCB9DBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQDSq6mrKfu66Jyca1p5wvJAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEJKKHOaH5M2tvKuAXF9l2XkEgZCIJ8gqa1TpYa8ZeWGISRRR655yy1NkeOw8UlM3bi2N+3rkcw/b157vVd4fLFhHDDBS/gq2Yg5ch3ADCmAg9N7lJU4ViA2iY6iSICByhEtkmFvAPeRTh2Xp8PkYDdYWeWaa5Q1Dwn3a74AHX/f4BYojkM8Vzt3EkqI9MoXlifhB8073nIW7p8ZgUxVPT6IF9hMxJTAjBgkqhkiG9w0BCRUxFgQUxBDP3eYcA5lzvxNwWKjMregGOwgwSTAxMA0GCWCGSAFlAwQCAQUABCCUX1KcrzNJTKc2vCg4Oxmj1t5AGXDuLplAHiX+ofQdOQQQDCH6uj932NMkg3Jlx16PwwICCAA="
+const P12_CERTONLY_B64: str = "MIIChwIBAzCCAjUGCSqGSIb3DQEHAaCCAiYEggIiMIICHjCCAhoGCSqGSIb3DQEHBqCCAgswggIHAgEAMIICAAYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBC0v6jtp8KcM69owWPc3eUdAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQWBuV2ksIoHghtEQ8HqSAJoCCAZAQe/zV712LNeI4eui6DncofHrRjjCpQXjC780xw3I0+u0ACgTSw7H2UXHTRBE+QE4TD30lD23cWUt021IdHPIi2p+zpo9qUee5hWK6zn6IPX0heiphp4omzUzTN8mb/WlWoQBjxee4sLNEaUzQMrn3EAef80qqCF2Flc9cHlYoTJ5PeVPT5qw0i5PqrQbj9xJFCJpDyaXgD9XWOwk1/6AH6LIwZgAYa407F9aLzkZq9oYfpKqb9sxqn84+2QExgxvUqlOaEktehxyw255lBI+ieL2tFnqXwI4EZQ6ybYNa766wJAyVSeH3KB31OHxDB1ogxX0YHfG6TOoyIzkoY6dnMo2FQHl4Hme1lirNumZjgR//k+8AwWlWn8T/IJ2v92Lyt4lSHa6gqOr3HAV2LWM2U1wDQT239hpreOjV2t9oq9v97GuD369UM6XMstFiz9oryuYs63ji7PoXIff79fms2HjZ5ahjbaOwugRg7QHzcpKiYsk59JKM3i8o48+Wbn0BGu71vQ12fpjkXOoRRZ6rMEkwMTANBglghkgBZQMEAgEFAAQg8nMGuGr1VCydaZTuxpf1AB58BcoTRhcwCiF/F4i/+qwEEMP+Z6dxeKcn1ojMTk/ox6sCAggA"
+
+// Minimal RFC 8446 TLS 1.3 client (X25519 + TLS_CHACHA20_POLY1305_SHA256) so TLS management
+// tests run end to end in pure Calx on every platform without external tools.
+fn hkdf_extract(salt: List<u8>, ikm: List<u8>) -> List<u8> {
+    return hmac(Algorithm.Sha256, salt, ikm)
+}
+
+fn hkdf_expand_label(secret: List<u8>, label: str, context: List<u8>, len: usize) -> List<u8> {
+    let full = "tls13 {label}"
+    var info = List<u8>()
+    info.push(u8.wrap(len >> 8))
+    info.push(u8.wrap(len))
+    info.push(u8.wrap(full.len()))
+    info.extend(full.to_bytes())
+    info.push(u8.wrap(context.len()))
+    info.extend(context)
+    info.push(1)
+    var out = hmac(Algorithm.Sha256, secret, info)
+    out.truncate(len)
+    return out
+}
+
+fn derive_secret(secret: List<u8>, label: str, transcript: List<u8>) -> List<u8> {
+    return hkdf_expand_label(secret, label, digest(Algorithm.Sha256, transcript), 32)
+}
+
+fn xor_nonce(iv: List<u8>, seq: u64) -> List<u8> {
+    var out = iv.copy()
+    for i in 0usize..8 {
+        let shift = u64(7 - i) * 8
+        out[4 + i] ^= u8.wrap(seq >> shift)
+    }
+    return out
+}
+
+fn tls_record(kind: u8, body: List<u8>) -> List<u8> {
+    var out: List<u8> = [kind, 3, 3, u8.wrap(body.len() >> 8), u8.wrap(body.len())]
+    out.extend(body)
+    return out
+}
+
+fn client_hello_msg(pub_key: List<u8>, tls13: bool) -> List<u8> {
+    var body = List<u8>()
+    body.extend([3, 3])
+    body.extend(random_bytes(32))
+    body.push(0)
+    // Cipher suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+    body.extend([0, 2, 0x13, 0x03])
+    body.extend([1, 0])
+    var exts = List<u8>()
+    if tls13 {
+        // supported_versions: TLS 1.3 (0x0304).
+        exts.extend([0, 43, 0, 3, 2, 3, 4])
+        // supported_groups: x25519 (0x001d).
+        exts.extend([0, 10, 0, 4, 0, 2, 0, 29])
+        // signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, ed25519.
+        exts.extend([0, 13, 0, 8, 0, 6, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07])
+        // key_share: x25519 public key.
+        let ks_len = 2usize + 2usize + pub_key.len()
+        exts.extend([0, 51, u8.wrap((ks_len + 2) >> 8), u8.wrap(ks_len + 2), u8.wrap(ks_len >> 8), u8.wrap(ks_len), 0, 29, u8.wrap(pub_key.len() >> 8), u8.wrap(pub_key.len())])
+        exts.extend(pub_key)
+    } else {
+        // TLS 1.2 only in supported_versions (0x0303).
+        exts.extend([0, 43, 0, 3, 2, 3, 3])
+    }
+    body.push(u8.wrap(exts.len() >> 8))
+    body.push(u8.wrap(exts.len()))
+    body.extend(exts)
+    var msg: List<u8> = [1, u8.wrap(body.len() >> 16), u8.wrap(body.len() >> 8), u8.wrap(body.len())]
+    msg.extend(body)
+    return msg
+}
+
+struct TlsEnv {
+    net: Net
+    network: Network
+    jobs: Receiver<Job>
+    port: u16
+    conn: Conn?
+    connected: bool
+    closed: bool
+    raw: List<u8>
+    plain: List<u8>
+    rd_key: List<u8>
+    rd_iv: List<u8>
+    rd_seq: u64
+    wr_key: List<u8>
+    wr_iv: List<u8>
+    wr_seq: u64
+    peer_certs: List<List<u8>>
+    alerts: List<(u8, u8)>
+}
+
+impl TlsEnv {
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(200, mut events)
+        for e in events {
+            match e {
+                Event.Connected(_) => self.connected = true,
+                Event.Received(c) => {
+                    _ = self.net.read(c, mut self.raw)
+                },
+                Event.Closed(_) => self.closed = true,
+                _ => {},
+            }
+        }
+        while let job = self.jobs.next() {
+            self.network.rpc_job(job)
+        }
+        self.network.management_turn()
+    }
+
+    fn next_record(mut self) -> (u8, List<u8>)? {
+        var turns = 0
+        loop {
+            if self.raw.len() >= 5 {
+                let kind = self.raw[0]
+                let n = (usize(self.raw[3]) << 8) | usize(self.raw[4])
+                if self.raw.len() >= 5 + n {
+                    let body = self.raw[5..5 + n].copy()
+                    self.raw = self.raw[5 + n..].copy()
+                    return some((kind, body))
+                }
+            }
+            if self.closed {
+                return none
+            }
+            self.turn()
+            turns += 1
+            assert(turns < 50, "timed out waiting for TLS record")
+        }
+    }
+
+    fn seal_send(mut self, inner_kind: u8, data: List<u8>) {
+        var pt = data.copy()
+        pt.push(inner_kind)
+        let ct_len = pt.len() + 16
+        let aad: List<u8> = [23, 3, 3, u8.wrap(ct_len >> 8), u8.wrap(ct_len)]
+        let cipher = ChaCha20Poly1305.new(self.wr_key.copy())
+        let ct = cipher.encrypt(xor_nonce(self.wr_iv, self.wr_seq), pt, aad)
+        self.wr_seq += 1
+        self.net.write(self.conn!, tls_record(23, ct))
+        self.net.flush()
+    }
+
+    fn open_record(mut self, body: List<u8>) -> (u8, List<u8>) {
+        let aad: List<u8> = [23, 3, 3, u8.wrap(body.len() >> 8), u8.wrap(body.len())]
+        let cipher = ChaCha20Poly1305.new(self.rd_key.copy())
+        let pt = cipher.decrypt(xor_nonce(self.rd_iv, self.rd_seq), body, aad) ?? panic("TLS decrypt failed")
+        self.rd_seq += 1
+        var end = pt.len()
+        while end > 0 and pt[end - 1] == 0 {
+            end -= 1
+        }
+        assert(end > 0, "empty TLS inner plaintext")
+        return (pt[end - 1], pt[..end - 1].copy())
+    }
+
+    fn open_raw(mut self) {
+        self.conn = some(self.net.connect("127.0.0.1", self.port)!)
+        self.connected = false
+        self.closed = false
+        self.raw = []
+        self.plain = []
+        self.peer_certs = []
+        self.alerts = []
+        var turns = 0
+        while not self.connected {
+            self.turn()
+            turns += 1
+            assert(turns < 50, "TLS test client never connected")
+        }
+    }
+
+    fn handshake(mut self) {
+        self.open_raw()
+        let key = X25519Key.generate()
+        let ch = client_hello_msg(key.public_key().bytes(), true)
+        var transcript = ch.copy()
+        self.net.write(self.conn!, tls_record(22, ch))
+        self.net.flush()
+
+        // Read ServerHello.
+        let (sh_kind, sh_body) = self.next_record() ?? panic("no ServerHello record")
+        assert(sh_kind == 22, "expected handshake ServerHello, got record {sh_kind}")
+        assert(sh_body.len() >= 4 and sh_body[0] == 2, "expected ServerHello message")
+        let sh_len = (usize(sh_body[1]) << 16) | (usize(sh_body[2]) << 8) | usize(sh_body[3])
+        let sh = sh_body[..4 + sh_len].copy()
+        transcript.extend(sh.copy())
+
+        // Extract server X25519 key share from ServerHello extensions.
+        let sid_len = usize(sh[38])
+        var at = 39 + sid_len + 3
+        let ext_len = (usize(sh[at]) << 8) | usize(sh[at + 1])
+        at += 2
+        let ext_end = at + ext_len
+        var server_pub: List<u8>? = none
+        while at + 4 <= ext_end {
+            let etype = (usize(sh[at]) << 8) | usize(sh[at + 1])
+            let elen = (usize(sh[at + 2]) << 8) | usize(sh[at + 3])
+            at += 4
+            if etype == 51 and elen == 36 and sh[at] == 0 and sh[at + 1] == 29 {
+                server_pub = some(sh[at + 4..at + 36].copy())
+            }
+            at += elen
+        }
+        let spub = server_pub ?? panic("ServerHello missing X25519 key share")
+        let shared = key.exchange(X25519PublicKey.from_bytes(spub)!)!
+
+        let zeros: List<u8> = [0; 32]
+        let early = hkdf_extract(zeros.copy(), zeros.copy())
+        let derived = derive_secret(early, "derived", List<u8>())
+        let hs = hkdf_extract(derived, shared)
+        let c_hs = derive_secret(hs.copy(), "c hs traffic", transcript.copy())
+        let s_hs = derive_secret(hs.copy(), "s hs traffic", transcript.copy())
+        self.rd_key = hkdf_expand_label(s_hs.copy(), "key", List<u8>(), 32)
+        self.rd_iv = hkdf_expand_label(s_hs.copy(), "iv", List<u8>(), 12)
+        self.rd_seq = 0
+        self.wr_key = hkdf_expand_label(c_hs.copy(), "key", List<u8>(), 32)
+        self.wr_iv = hkdf_expand_label(c_hs.copy(), "iv", List<u8>(), 12)
+        self.wr_seq = 0
+
+        // Read EncryptedExtensions, Certificate, CertificateVerify, Finished.
+        var hs_buf = List<u8>()
+        var got_finished = false
+        while not got_finished {
+            let (kind, body) = self.next_record() ?? panic("closed during TLS handshake")
+            if kind == 20 {
+                continue
+            }
+            assert(kind == 23, "expected encrypted handshake record, got {kind}")
+            let (inner, data) = self.open_record(body)
+            assert(inner == 22, "expected handshake inner record, got {inner}")
+            hs_buf.extend(data)
+            while hs_buf.len() >= 4 {
+                let mtype = hs_buf[0]
+                let mlen = (usize(hs_buf[1]) << 16) | (usize(hs_buf[2]) << 8) | usize(hs_buf[3])
+                if hs_buf.len() < 4 + mlen {
+                    break
+                }
+                let msg = hs_buf[..4 + mlen].copy()
+                hs_buf = hs_buf[4 + mlen..].copy()
+                if mtype == 11 {
+                    // Certificate message: parse DER entries.
+                    var p = 5usize + usize(msg[4])
+                    let list_len = (usize(msg[p]) << 16) | (usize(msg[p + 1]) << 8) | usize(msg[p + 2])
+                    p += 3
+                    let list_end = p + list_len
+                    while p + 3 <= list_end {
+                        let clen = (usize(msg[p]) << 16) | (usize(msg[p + 1]) << 8) | usize(msg[p + 2])
+                        p += 3
+                        self.peer_certs.push(msg[p..p + clen].copy())
+                        p += clen
+                        let xlen = (usize(msg[p]) << 8) | usize(msg[p + 1])
+                        p += 2 + xlen
+                    }
+                }
+                if mtype == 20 {
+                    let fkey = hkdf_expand_label(s_hs.copy(), "finished", List<u8>(), 32)
+                    let want_fin = hmac(Algorithm.Sha256, fkey, digest(Algorithm.Sha256, transcript.copy()))
+                    assert(msg[4..] == want_fin[..], "server TLS Finished verify data mismatch")
+                    transcript.extend(msg)
+                    got_finished = true
+                    break
+                }
+                transcript.extend(msg)
+            }
+        }
+
+        // Send client Finished under handshake traffic keys, then switch to application keys.
+        let cfkey = hkdf_expand_label(c_hs, "finished", List<u8>(), 32)
+        let cfin_data = hmac(Algorithm.Sha256, cfkey, digest(Algorithm.Sha256, transcript.copy()))
+        var cfin: List<u8> = [20, 0, 0, u8.wrap(cfin_data.len())]
+        cfin.extend(cfin_data)
+        self.seal_send(22, cfin)
+
+        let derived2 = derive_secret(hs, "derived", List<u8>())
+        let master = hkdf_extract(derived2, zeros)
+        let c_ap = derive_secret(master.copy(), "c ap traffic", transcript.copy())
+        let s_ap = derive_secret(master, "s ap traffic", transcript)
+        self.wr_key = hkdf_expand_label(c_ap.copy(), "key", List<u8>(), 32)
+        self.wr_iv = hkdf_expand_label(c_ap, "iv", List<u8>(), 12)
+        self.wr_seq = 0
+        self.rd_key = hkdf_expand_label(s_ap.copy(), "key", List<u8>(), 32)
+        self.rd_iv = hkdf_expand_label(s_ap, "iv", List<u8>(), 12)
+        self.rd_seq = 0
+    }
+
+    fn pump_app(mut self) -> bool {
+        let rec = self.next_record() else return false
+        let (kind, body) = rec
+        if kind == 20 {
+            return true
+        }
+        if kind == 21 and body.len() >= 2 {
+            self.alerts.push((body[0], body[1]))
+            return true
+        }
+        assert(kind == 23, "unexpected TLS record type {kind}")
+        let (inner, data) = self.open_record(body)
+        if inner == 23 {
+            self.plain.extend(data)
+        } else if inner == 21 and data.len() >= 2 {
+            self.alerts.push((data[0], data[1]))
+        }
+        return true
+    }
+
+    fn send(mut self, bytes: List<u8>) {
+        self.seal_send(23, bytes)
+    }
+
+    fn until_closed(mut self) -> String {
+        while self.pump_app() {
+        }
+        return String.from_utf8(self.plain.copy()) ?? String("<not UTF-8>")
+    }
+
+    fn head(mut self) -> String {
+        loop {
+            let text = String.from_utf8(self.plain.copy()) ?? String("<not UTF-8>")
+            if let end = text.find("\r\n\r\n") {
+                let head = text[..end + 4]
+                self.plain = self.plain[end + 4..].copy()
+                return head
+            }
+            assert(self.pump_app(), "TLS connection closed before HTTP head arrived")
+        }
+    }
+
+    fn frames(mut self, n: usize) -> List<String> {
+        var out = List<String>()
+        while out.len() < n {
+            if let (op, payload, used) = next_frame(self.plain) {
+                self.plain = self.plain[used..].copy()
+                if op == 1 {
+                    out.push("{op}:{(String.from_utf8(payload.copy()) ?? String("<not UTF-8>"))}")
+                } else {
+                    out.push("{op}:{payload}")
+                }
+                continue
+            }
+            assert(self.pump_app(), "TLS connection closed after {out.len()} of {n} frames")
+        }
+        return out
+    }
+
+    fn ask(mut self, text: str, n: usize) -> List<String> {
+        self.send(masked(1, String(text).to_bytes()))
+        return self.frames(n)
+    }
+}
+
+fn tls_keystore_tests() {
+    // Missing and nonexistent path errors match vanilla's `JsonRpcSslContextProvider.createFrom`.
+    match load_tls_keystore(String(), String()) {
+        ok(_) => panic("empty keystore path should fail"),
+        err(why) => check(why, String("TLS is enabled but keystore is not configured")),
+    }
+    match load_tls_keystore(String("/nonexistent/calcite-tls-test-missing.p12"), String("x")) {
+        ok(_) => panic("missing keystore file should fail"),
+        err(why) => check(why, String("Supplied keystore is not a file or does not exist: '/nonexistent/calcite-tls-test-missing.p12'")),
+    }
+
+    // Corrupt bytes, wrong password, and cert-only keystore all fail cleanly.
+    match certificate_from_pkcs12("not a pkcs12 file".to_bytes(), String("pw")) {
+        ok(_) => panic("corrupt bytes should fail"),
+        err(why) => assert(why.contains("PKCS #12"), "unexpected corrupt error: {why}"),
+    }
+    let p256_bytes = from_base64(String(P12_P256_B64))!
+    match certificate_from_pkcs12(p256_bytes.copy(), String("wrong")) {
+        ok(_) => panic("wrong password should fail"),
+        err(why) => check(why, String("the password is wrong")),
+    }
+    let certonly_bytes = from_base64(String(P12_CERTONLY_B64))!
+    match certificate_from_pkcs12(certonly_bytes, String("testpass")) {
+        ok(_) => panic("cert-only keystore should fail"),
+        err(why) => check(why, String("keystore contains no private key with a certificate chain")),
+    }
+
+    // Valid P-256, RSA-2048, multi-cert chain, and empty-password keystores all load.
+    _ = certificate_from_pkcs12(p256_bytes.copy(), String("testpass"))!
+    _ = certificate_from_pkcs12(from_base64(String(P12_RSA2048_B64))!, String("testpass"))!
+    _ = certificate_from_pkcs12(from_base64(String(P12_CHAIN_B64))!, String("chainpass"))!
+    _ = certificate_from_pkcs12(from_base64(String(P12_NOPASS_B64))!, String())!
+
+    // File-based `load_tls_keystore` round-trip and `tls_keystore_password` fallback.
+    let dir = path.join(temp_dir()!, "calcite-test-mgmt-tls")
+    make_dir_all(dir.copy())!
+    let p12_path = path.join(dir.copy(), "server.p12")
+    write(p12_path.copy(), p256_bytes)!
+    _ = load_tls_keystore(p12_path, String("testpass"))!
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+    let want_pw = variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")) ?? String("prop-secret")
+    check(tls_keystore_password(String("prop-secret")), want_pw)
+}
+
+fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
+    let p12_bytes = from_base64(String(p12_b64))!
+    let parsed = read_pkcs12(p12_bytes.copy(), String(password))!
+    let want_chain = parsed.keys[0].chain.copy()
+    assert(want_chain.len() == expected_chain_len, "expected {expected_chain_len} certs in chain, got {want_chain.len()}")
+
+    let cert = certificate_from_pkcs12(p12_bytes, String(password))!
+    let net = Net.new()!
+    let mnet = Net.new()!
+    let port = mnet.listen_tls("127.0.0.1", 0, cert)!
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port }) }
+    var env = TlsEnv { net: net, network: new_server(net), jobs: jobs, port: port, conn: none, connected: false, closed: false, raw: [], plain: [], rd_key: [], rd_iv: [], rd_seq: 0, wr_key: [], wr_iv: [], wr_seq: 0, peer_certs: [], alerts: [] }
+    env.network.set_management(some(to), some(waker), 0, GameType.Survival)
+
+    // 1. Non-TLS record sent to a TLS listener is rejected with a TLS alert and closed.
+    env.open_raw()
+    env.net.write(env.conn!, [0x47, 0x45, 0x54, 0x00, 0x04, 0x20, 0x2f, 0x0d, 0x0a])
+    env.net.flush()
+    let (plain_kind, _) = env.next_record() ?? panic("expected TLS alert for non-TLS record")
+    assert(plain_kind == 21, "expected TLS alert (21) for non-TLS record, got {plain_kind}")
+    var wait_turns = 0
+    while not env.closed {
+        env.turn()
+        wait_turns += 1
+        assert(wait_turns < 50, "non-TLS client never closed")
+    }
+
+    // 2. TLS 1.2-only ClientHello is rejected with protocol_version alert (70).
+    env.open_raw()
+    let ch12 = client_hello_msg(List<u8>(), false)
+    env.net.write(env.conn!, tls_record(22, ch12))
+    env.net.flush()
+    let (v12_kind, v12_body) = env.next_record() ?? panic("expected TLS alert for TLS 1.2")
+    assert(v12_kind == 21 and v12_body.len() >= 2 and v12_body[1] == 70, "expected protocol_version alert (70), got kind={v12_kind} body={v12_body}")
+    wait_turns = 0
+    while not env.closed {
+        env.turn()
+        wait_turns += 1
+        assert(wait_turns < 50, "TLS 1.2 client never closed")
+    }
+
+    // 3. Unauthorized WebSocket request over TLS 1.3 returns 401 and closes cleanly.
+    env.handshake()
+    assert(env.peer_certs.len() == want_chain.len(), "server sent {env.peer_certs.len()} certs, expected {want_chain.len()}")
+    for i in 0..want_chain.len() {
+        assert(env.peer_certs[i] == want_chain[i], "server cert {i} DER mismatch")
+    }
+    env.send(upgrade("Authorization: Bearer nope\r\n"))
+    check(env.until_closed(), "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\{\"error\":\"Unauthorized\",\"message\":\"Invalid API key\"\}")
+
+    // 4. Authenticated WebSocket over TLS 1.3: upgrade, JSON-RPC calls, and stopping notification.
+    env.handshake()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    check(joined(env.ask("\{\"id\":1,\"method\":\"allowlist\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]\}\n")
+    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.4\",\"protocol\":778\}\}\}\n")
+    check(joined(env.ask("\{\"id\":26,\"method\":\"serversettings/view_distance/set\",\"params\":[8]\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":8\}\n")
+
+    // Graceful stop flushes encrypted `server/stopping` and closes cleanly.
+    env.network.restart_stopping_notes()
+    env.network.close_management()
+    check(joined(env.frames(1)), "1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/server/stopping\"\}\n")
+    _ = env.until_closed()
+    thread.join()
+
+    if os() != "windows" {
+        let probe = Net.new()!
+        let rebound = probe.listen("127.0.0.1", port)!
+        assert(rebound == port, "TLS management port {port} wasn't free after stop")
+        probe.free()
+    }
+}
+
 pub fn main() {
     units()
+    tls_keystore_tests()
+    tls_end_to_end(P12_CHAIN_B64, "chainpass", 2)
+    tls_end_to_end(P12_RSA2048_B64, "testpass", 1)
     stop_closes_clients()
     let net = Net.new()!
     let mnet = Net.new()!
