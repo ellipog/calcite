@@ -18,6 +18,8 @@ import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.chunk.status.WorldGenContext;
+import net.minecraft.world.level.levelgen.DebugLevelSource;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.RandomSupport;
 
@@ -65,6 +67,8 @@ public final class Entities {
     private static final Set<Integer> TAPED = new HashSet<>();
     // The chunk decoration this thread is running, `applyBiomeDecoration`, or none (CAL-1299).
     private static final ThreadLocal<Decoration> DECORATING = new ThreadLocal<>();
+    // Whether this thread is running `DebugLevelSource.spawnOriginalMobs` (CAL-1541).
+    private static final ThreadLocal<Boolean> DEBUG_SPAWNING = new ThreadLocal<>();
 
     // A mob type's count in a block, as a decoration's mobs are seeded by it.
     private record Placed(long at, int type) {
@@ -98,6 +102,18 @@ public final class Entities {
     /** The decoration's done. */
     public static void decorated() {
         DECORATING.remove();
+    }
+
+    /** A chunk's spawn step starts on this thread, {@code spawnOriginalMobs} (CAL-1541). */
+    public static void spawning(Object context) {
+        if (((WorldGenContext) context).generator() instanceof DebugLevelSource) {
+            DEBUG_SPAWNING.set(Boolean.TRUE);
+        }
+    }
+
+    /** The spawn step's done. */
+    public static void spawned() {
+        DEBUG_SPAWNING.remove();
     }
 
     /**
@@ -139,6 +155,11 @@ public final class Entities {
         } else if (entity instanceof AbstractMinecart cart) {
             long at = BlockPos.asLong(cart.getBlockX(), cart.getBlockY(), cart.getBlockZ());
             cart.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
+        } else if (Boolean.TRUE.equals(DEBUG_SPAWNING.get()) && entity instanceof Entity e) {
+            long at = e.blockPosition().asLong();
+            int type = BuiltInRegistries.ENTITY_TYPE.getId(e.getType());
+            long seed = RandomSupport.mixStafford13(RandomSupport.mixStafford13(Tape.seed() ^ at) + type);
+            e.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(seed)));
         } else if (entity instanceof Mob mob) {
             Decoration d = DECORATING.get();
             if (d != null && d.seeded.add(mob)) {

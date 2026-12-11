@@ -1,0 +1,405 @@
+/// Unit and live-server tests for CAL-1541 ("Align debug world setup and commands with Vanilla 26.4"):
+/// 1. `debug_state` boundary check (`gx >= width or gz >= height`) and `debug_entity_index` grid math.
+/// 2. Debug world startup (`setup_debug_level` + `open_world`): `advance_weather`, `advance_time`,
+///    `spawn_wandering_traders`, `tnt_explodes` all false; `difficulty.locked`; `GameType.Spectator`;
+///    Overworld clock at noon (6000); tick rate frozen on BOTH fresh start and reload of an already
+///    initialized debug world.
+/// 3. Removal of 26.3 `Level.isDebug()` guards: `setblock`, `fill`, and `clone` succeed in a debug
+///    world, and `/tick unfreeze` allows block and fluid ticks to run.
+/// 4. `DebugLevelSource.spawnOriginalMobs`: spawns expected entities at `(-8, 70, -8)` and babies
+///    at `y = 76` with `Invulnerable: 1b`, `NoAI: 1b` for mobs (not `mannequin`), translatable
+///    `CustomName`, `AgeLocked: 1b` and baby start age (`-48000` for sniffer, `-24000` for others,
+///    clamped to `0` on `wandering_trader`), excluding `player`, non-baby `AgeableMob`s (`frog`,
+///    `parrot`, `slime`, `magma_cube`, `camel_husk`, `zombie_nautilus`), and hostile mobs on
+///    peaceful.
+module test.cal_1541
+
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
+import chat.language.{Language}
+import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import registry.builtin.{builtin_entries}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
+import std.fs.{is_dir, make_dir_all, read, remove_dir_all}
+import std.nbt.{NbtFile, Tag as StdTag}
+import std.net.{Event, Net}
+import storage.world.{WorldFolder}
+import storage.level.{DataPacks, LevelData, Spawn, VANILLA_FEATURES, feature_ids}
+import storage.players.{PlayerFiles}
+import storage.world_gen.{WorldGenSettings}
+import world.advancements.{Advancements}
+import world.chunk.{AIR_STATE}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.recipes.{Recipes}
+import worldgen.debug_gen.{debug_entity_index, debug_state}
+
+const TEST_DIR: str = "build/test_cal_1541"
+const SEED: i64 = 20261211
+
+struct Vanilla {
+    registries: Registries
+    lang: Language
+    resources: Resources
+}
+
+fn load_vanilla_data() -> Vanilla {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.jar"))!)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
+    return Vanilla { registries: registries, lang: lang, resources: resources }
+}
+
+fn core_pack() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+}
+
+struct DebugServer {
+    net: Net
+    server: Network
+    now: u64 = 0
+    folder: String
+    wf: WorldFolder? = none
+}
+
+impl DebugServer {
+    fn open(v: Vanilla, folder: String, difficulty: Difficulty, initialized: bool, preset_advance_weather: bool) -> DebugServer {
+        if is_dir(folder.copy()) {
+            remove_dir_all(folder.copy())!
+        }
+        var logs = List<Entry>()
+        var props = ServerProperties.defaults()
+        props.level_type = String("minecraft:debug_all_block_states")
+        props.difficulty = difficulty
+        props.view_distance = 4
+        props.simulation_distance = 4
+        props.spawn_protection = 0
+        let shared = Shared(v.registries.copy())
+        let chat_types = load_chat_types(v.resources, v.registries)!
+        let gen = WorldGenSettings.new_world(SEED, false, String("minecraft:debug_all_block_states"))
+        var world = World.load(props, SEED, shared.copy(), chat_types, gen.dimensions, none, Shared(v.lang.copy()))!
+        world.advancements = some(Shared(Advancements.of(shared.value, mut logs)))
+        world.recipes = some(Shared(Recipes.of(shared.value, Streams.new(), mut logs)))
+        world.sequences = some(RandomSequences())
+        if preset_advance_weather {
+            world.game_rules.set(String("advance_weather"), 1)
+            world.advance_weather = true
+        }
+        let packs: List<KnownPack?> = [some(core_pack())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared.value, packs)
+        let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1541"), 20, none), motd: "CAL-1541" }
+        let net = Net.new()!
+        _ = net.listen("127.0.0.1", 0)!
+        var server = Network.new(Link.live(net), status, settings, v.lang.copy(), Services.offline(), configuration, world)
+        var level_data = LevelData.new_world(String("world"), GameType.Survival, difficulty, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+        level_data.initialized = initialized
+        server.set_level(some(level_data), String("world"), String("calcite"))
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: 80, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+        var regions = List<String>()
+        var entities = List<String>()
+        var pois = List<String>()
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+        let wf = WorldFolder.open(folder.copy(), String("world"), mut logs)!
+        server.open_saving(PlayerFiles.open(wf), wf.path.copy())
+        server.open_world(regions)
+        server.open_entities(entities)
+        server.open_pois(pois)
+        server.prepare_levels()
+        return DebugServer { net: net, server: server, folder: folder.copy(), wf: some(wf) }
+    }
+
+    fn settle(mut self) {
+        var quiet = 0
+        loop {
+            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
+            var events = List<Event>()
+            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (not busy and quiet >= 1) or quiet >= 2000 {
+                    break
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                _ = self.server.handle(e, self.now)
+            }
+        }
+    }
+
+    fn tick(mut self) {
+        self.now += 50000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn console(mut self, cmd: String) -> String {
+        self.server.rcon(cmd)
+        let reply = self.server.rcon_reply()
+        self.settle()
+        return reply
+    }
+
+    fn stop_keeping(mut self) {
+        self.server.halt()
+        var waits = 0
+        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
+            var events = List<Event>()
+            self.net.poll(2i64, mut events)
+            for e in events {
+                _ = self.server.handle(e, self.now)
+            }
+            waits += 1
+        }
+        self.settle()
+        if let w = self.wf.take() {
+            var close_logs = List<Entry>()
+            w.close(mut close_logs)
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop_keeping()
+        if is_dir(self.folder.copy()) {
+            remove_dir_all(self.folder.copy())!
+        }
+    }
+}
+
+fn test_grid_bounds() {
+    // `count = 5`: width = ceil(sqrt(5)) = 3, height = ceil(5 / 3) = 2.
+    // At x = 1, z = 5 -> gx = 0, gz = 2 == height: Vanilla's `<` rejects gz == height (was `>`).
+    assert(debug_state(5, 1, 5) == AIR_STATE, "debug_state must reject gz == height")
+    // At x = 7, z = 1 -> gx = 3 == width, gz = 0: must also return AIR_STATE.
+    assert(debug_state(5, 7, 1) == AIR_STATE, "debug_state must reject gx == width")
+    assert(debug_state(5, 1, 3) == 1, "debug_state valid cell (0, 1)")
+    assert(debug_state(5, 3, 1) == 3, "debug_state valid cell (1, 0)")
+    assert(debug_state(5, 3, 3) == 4, "debug_state last valid cell (1, 1)")
+
+    // `debug_entity_index` boundary checks for count = 5 (width = 3, height = 2).
+    assert(debug_entity_index(5, -8, -8) == some(0u32), "first entity cell (-8, -8)")
+    assert(debug_entity_index(5, -8, -16) == some(1u32), "second entity cell (-8, -16)")
+    assert(debug_entity_index(5, -8, -24) == none, "entity grid must reject gz == height")
+    assert(debug_entity_index(5, -32, -8) == none, "entity grid must reject gx == width")
+    assert(debug_entity_index(5, 8, -8) == none, "entity grid must reject positive x")
+    assert(debug_entity_index(5, -8, 0) == none, "entity grid must reject zero z")
+    assert(debug_entity_index(5, -7, -8) == none, "entity grid must reject non-multiple of 8")
+
+    // Exact 26.4 registry count (163 -> 13x13).
+    let count = u32.wrap(builtin_entries(7).len())
+    assert(count == 163u32, "expected 163 entity types in 26.4, got {count}")
+    assert(debug_entity_index(count, -8, -8) == some(0u32), "index 0 at (-8, -8)")
+    assert(debug_entity_index(count, -16, -8) == some(13u32), "index 13 at (-16, -8)")
+    assert(debug_entity_index(count, -96, -96) == some(154u32), "index 154 at (-96, -96)")
+    assert(debug_entity_index(count, -104, -56) == some(162u32), "last index 162 at (-104, -56)")
+    assert(debug_entity_index(count, -104, -64) == none, "index 163 out of range")
+    assert(debug_entity_index(count, -112, -8) == none, "gx == 13 out of range")
+}
+
+fn test_debug_setup_and_reload(v: Vanilla) {
+    // Fresh debug world: `setup_debug_level` + frozen tick rate.
+    var fresh = DebugServer.open(v, "{TEST_DIR}/fresh", Difficulty.Peaceful, false, false)
+    assert(fresh.server.rule_value(String("advance_weather")) == some(0), "advance_weather must be false")
+    assert(fresh.server.rule_value(String("advance_time")) == some(0), "advance_time must be false")
+    assert(fresh.server.rule_value(String("spawn_wandering_traders")) == some(0), "spawn_wandering_traders must be false")
+    assert(fresh.server.rule_value(String("tnt_explodes")) == some(0), "tnt_explodes must be false")
+    assert(fresh.console(String("gamerule advance_weather")).contains("false"), "gamerule advance_weather reply")
+    assert(fresh.console(String("gamerule advance_time")).contains("false"), "gamerule advance_time reply")
+    assert(fresh.console(String("gamerule spawn_wandering_traders")).contains("false"), "gamerule spawn_wandering_traders reply")
+    assert(fresh.console(String("gamerule tnt_explodes")).contains("false"), "gamerule tnt_explodes reply")
+    let time_reply = fresh.console(String("time query time"))
+    assert(time_reply.contains("6000"), "debug world starts at noon (6000), got: {time_reply}")
+    let tick_reply = fresh.console(String("tick query"))
+    assert(tick_reply.contains("frozen"), "fresh debug world must start frozen, got: {tick_reply}")
+    let diff_reply = fresh.console(String("difficulty"))
+    assert(diff_reply.contains("Peaceful"), "difficulty stays peaceful, got: {diff_reply}")
+    let before_gt = fresh.console(String("time query gametime"))
+    fresh.tick()
+    fresh.tick()
+    let after_gt = fresh.console(String("time query gametime"))
+    assert(before_gt == after_gt, "frozen debug world must not advance gametime: {before_gt} vs {after_gt}")
+    fresh.stop_keeping()
+    // Verify saved `level.dat` has locked difficulty, spectator default game mode, initialized=1, spawn=(0,80,0).
+    let level_nbt = NbtFile.decode(read("{TEST_DIR}/fresh/world/level.dat")!)!
+    let data_tag = level_nbt.root.get("Data") ?? panic("missing Data in level.dat")
+    assert((data_tag.get("GameType") ?? StdTag.End).as_int() == some(3i64), "level.dat GameType must be Spectator (3)")
+    assert((data_tag.get("initialized") ?? StdTag.End).as_int() == some(1i64), "level.dat initialized must be 1")
+    let diff_tag = data_tag.get("difficulty_settings") ?? panic("missing difficulty_settings in level.dat")
+    assert((diff_tag.get("locked") ?? StdTag.End).as_int() == some(1i64), "level.dat difficulty must be locked")
+    remove_dir_all("{TEST_DIR}/fresh")!
+
+    // Reload of an already initialized debug world: `setup_debug_level` must NOT re-run,
+    // but tick rate MUST still be frozen (Vanilla `MinecraftServer.createLevels`).
+    var reloaded = DebugServer.open(v, "{TEST_DIR}/reload", Difficulty.Normal, true, true)
+    assert(reloaded.console(String("tick query")).contains("frozen"), "reloaded debug world must still be frozen")
+    assert(reloaded.server.rule_value(String("advance_weather")) == some(1), "setup_debug_level must not re-run on reload")
+    reloaded.stop()
+}
+
+fn test_block_commands_and_ticks(v: Vanilla) {
+    var srv = DebugServer.open(v, "{TEST_DIR}/commands", Difficulty.Normal, false, false)
+    _ = srv.console(String("forceload add 0 0 15 15"))
+    for _ in 0..8 {
+        srv.tick()
+    }
+    // Original debug grid blocks present.
+    assert(srv.console(String("execute if block 1 70 3 minecraft:stone")).contains("passed"), "stone on debug grid")
+    assert(srv.console(String("execute if block 5 60 5 minecraft:barrier")).contains("passed"), "barrier at y=60")
+
+    // 26.4 removed `Level.isDebug()` guards: `setblock`, `fill`, `clone` must all succeed.
+    let sb = srv.console(String("setblock 2 70 2 minecraft:stone"))
+    assert(sb.contains("Changed the block"), "setblock must succeed in debug world, got: {sb}")
+    assert(srv.console(String("execute if block 2 70 2 minecraft:stone")).contains("passed"), "setblock placed stone")
+
+    let fl = srv.console(String("fill 2 72 2 4 72 4 minecraft:glass"))
+    assert(fl.contains("Successfully filled 9 block(s)"), "fill must succeed in debug world, got: {fl}")
+    assert(srv.console(String("execute if block 3 72 3 minecraft:glass")).contains("passed"), "fill placed glass")
+
+    let cl = srv.console(String("clone 2 70 2 2 70 2 2 75 2"))
+    assert(cl.contains("Successfully cloned 1 block(s)"), "clone must succeed in debug world, got: {cl}")
+    assert(srv.console(String("execute if block 2 75 2 minecraft:stone")).contains("passed"), "clone copied stone")
+
+    // While frozen, placing water on a stone platform does not spread; after `/tick unfreeze`,
+    // scheduled fluid ticks run (26.4 removed `and not debug` guard in `ServerLevel.tick`).
+    _ = srv.console(String("fill 8 74 8 10 74 10 minecraft:stone"))
+    _ = srv.console(String("setblock 9 75 9 minecraft:water"))
+    for _ in 0..10 {
+        srv.tick()
+    }
+    assert(srv.console(String("execute if block 10 75 9 minecraft:air")).contains("passed"), "water must not flow while frozen")
+
+    let unf = srv.console(String("tick unfreeze"))
+    assert(unf.contains("running normally"), "tick unfreeze reply: {unf}")
+    for _ in 0..10 {
+        srv.tick()
+    }
+    assert(srv.console(String("execute if block 10 75 9 minecraft:water")).contains("passed"), "water must flow once unfrozen in debug world")
+
+    srv.stop()
+}
+
+fn test_spawn_original_mobs(v: Vanilla) {
+    // Normal difficulty: spawns all non-player, serializable entities + babies for `canBeABaby()`.
+    var srv = DebugServer.open(v, "{TEST_DIR}/mobs_normal", Difficulty.Normal, false, false)
+    _ = srv.console(String("forceload add -104 -96 -1 -1"))
+    for _ in 0..25 {
+        srv.tick()
+    }
+
+    // Index 0: `minecraft:acacia_boat` at (-8, 70, -8).
+    let boat = srv.console(String("data get entity @e[type=minecraft:acacia_boat,x=-8,y=70,z=-8,distance=..1,limit=1]"))
+    assert(boat.contains("Invulnerable: 1b"), "acacia_boat must be invulnerable: {boat}")
+    assert(boat.contains("entity.minecraft.acacia_boat"), "acacia_boat must have translatable CustomName: {boat}")
+
+    // `minecraft:armadillo` at (-8, 70, -40) adult + (-8, 76, -40) age-locked baby.
+    let arm_adult = srv.console(String("data get entity @e[type=minecraft:armadillo,x=-8,y=70,z=-40,distance=..1,limit=1]"))
+    assert(arm_adult.contains("Invulnerable: 1b"), "armadillo adult invulnerable: {arm_adult}")
+    assert(arm_adult.contains("NoAI: 1b"), "armadillo adult NoAI: {arm_adult}")
+    assert(arm_adult.contains("entity.minecraft.armadillo"), "armadillo adult CustomName: {arm_adult}")
+    assert(arm_adult.contains("Age: 0"), "armadillo adult Age: {arm_adult}")
+    assert(arm_adult.contains("AgeLocked: 0b"), "armadillo adult AgeLocked: {arm_adult}")
+
+    let arm_baby = srv.console(String("data get entity @e[type=minecraft:armadillo,x=-8,y=76,z=-40,distance=..1,limit=1]"))
+    assert(arm_baby.contains("Invulnerable: 1b"), "armadillo baby invulnerable: {arm_baby}")
+    assert(arm_baby.contains("NoAI: 1b"), "armadillo baby NoAI: {arm_baby}")
+    assert(arm_baby.contains("entity.minecraft.armadillo"), "armadillo baby CustomName: {arm_baby}")
+    assert(arm_baby.contains("Age: -24000"), "armadillo baby Age -24000: {arm_baby}")
+    assert(arm_baby.contains("AgeLocked: 1b"), "armadillo baby AgeLocked 1b: {arm_baby}")
+
+    // `minecraft:sniffer` baby starts at `-48000` (`Sniffer.getBabyStartAge()`).
+    let sniffer_baby = srv.console(String("data get entity @e[type=minecraft:sniffer,x=-80,y=76,z=-64,distance=..1,limit=1]"))
+    assert(sniffer_baby.contains("Age: -48000"), "sniffer baby Age -48000: {sniffer_baby}")
+    assert(sniffer_baby.contains("AgeLocked: 1b"), "sniffer baby AgeLocked 1b: {sniffer_baby}")
+
+    // `minecraft:sulfur_cube` is an `AgeableMob` with `canBeABaby() == true`.
+    let cube_baby = srv.console(String("data get entity @e[type=minecraft:sulfur_cube,x=-88,y=76,z=-48,distance=..1,limit=1]"))
+    assert(cube_baby.contains("Age: -24000"), "sulfur_cube baby Age -24000: {cube_baby}")
+    assert(cube_baby.contains("AgeLocked: 1b"), "sulfur_cube baby AgeLocked 1b: {cube_baby}")
+
+    // `minecraft:wandering_trader` spawns baby at y=76 whose `Age` is clamped to `0` on load while keeping `AgeLocked: 1b`.
+    let trader_baby = srv.console(String("data get entity @e[type=minecraft:wandering_trader,x=-96,y=76,z=-40,distance=..1,limit=1]"))
+    assert(trader_baby.contains("Age: 0"), "wandering_trader baby Age clamped to 0: {trader_baby}")
+    assert(trader_baby.contains("AgeLocked: 1b"), "wandering_trader baby AgeLocked 1b: {trader_baby}")
+
+    // Non-baby `AgeableMob`s (`canBeABaby() == false`): adult at y=70, NO baby at y=76.
+    for (kind, gx, gz) in [("minecraft:frog", -40, -40), ("minecraft:parrot", -64, -88), ("minecraft:camel_husk", -16, -64), ("minecraft:slime", -80, -48), ("minecraft:magma_cube", -56, -48), ("minecraft:zombie_nautilus", -104, -24)] {
+        let adult_check = srv.console("execute if entity @e[type={kind},x={gx},y=70,z={gz},distance=..1]")
+        assert(adult_check.contains("passed"), "{kind} adult must exist at ({gx}, 70, {gz}): {adult_check}")
+        let baby_check = srv.console("execute if entity @e[type={kind},x={gx},y=76,z={gz},distance=..1]")
+        assert(baby_check.contains("failed"), "{kind} must NOT spawn baby at ({gx}, 76, {gz}): {baby_check}")
+    }
+
+    // `minecraft:shulker` snaps to block center (-79.5, 70.0, -7.5).
+    let shulker = srv.console(String("data get entity @e[type=minecraft:shulker,x=-79.5,y=70,z=-7.5,distance=..1,limit=1]"))
+    assert(shulker.contains("NoAI: 1b"), "shulker NoAI: {shulker}")
+    assert(shulker.contains("Invulnerable: 1b"), "shulker invulnerable: {shulker}")
+
+    // `minecraft:item_frame` at (-48, 70, -96) faces south (`Facing: 3b`).
+    let frame = srv.console(String("data get entity @e[type=minecraft:item_frame,x=-48,y=70,z=-96,distance=..2,limit=1]"))
+    assert(frame.contains("Facing: 3b"), "item_frame Facing south: {frame}")
+    assert(frame.contains("Invulnerable: 1b"), "item_frame invulnerable: {frame}")
+
+    // `minecraft:mannequin` is an `Avatar`, NOT a `Mob`: must NOT have `NoAI`.
+    let mannequin = srv.console(String("data get entity @e[type=minecraft:mannequin,x=-56,y=70,z=-72,distance=..1,limit=1]"))
+    assert(mannequin.contains("Invulnerable: 1b"), "mannequin invulnerable: {mannequin}")
+    assert(not mannequin.contains("NoAI"), "mannequin must not have NoAI: {mannequin}")
+
+    // `minecraft:blaze` spawns on normal at (-16, 70, -16).
+    let blaze_normal = srv.console(String("execute if entity @e[type=minecraft:blaze,x=-16,y=70,z=-16,distance=..1]"))
+    assert(blaze_normal.contains("passed"), "blaze must spawn on normal: {blaze_normal}")
+
+    // `minecraft:player` (index 161 -> (-104, -48)) and `minecraft:fishing_bobber` (`noSave`, index 162 -> (-104, -56)) must NOT spawn.
+    let player_cell = srv.console(String("execute if entity @e[x=-104,y=70,z=-48,distance=..1]"))
+    assert(player_cell.contains("failed"), "player cell must remain empty: {player_cell}")
+    let bobber_cell = srv.console(String("execute if entity @e[x=-104,y=70,z=-56,distance=..1]"))
+    assert(bobber_cell.contains("failed"), "fishing_bobber (noSave) cell must remain empty: {bobber_cell}")
+
+    srv.stop()
+
+    // Peaceful difficulty: hostile mobs (`blaze` at (-16, -16)) must NOT spawn.
+    var peaceful = DebugServer.open(v, "{TEST_DIR}/mobs_peaceful", Difficulty.Peaceful, false, false)
+    _ = peaceful.console(String("forceload add -16 -16 -1 -1"))
+    for _ in 0..10 {
+        peaceful.tick()
+    }
+    let blaze_peaceful = peaceful.console(String("execute if entity @e[type=minecraft:blaze,x=-16,y=70,z=-16,distance=..1]"))
+    assert(blaze_peaceful.contains("failed"), "blaze must not spawn on peaceful: {blaze_peaceful}")
+    let boat_peaceful = peaceful.console(String("execute if entity @e[type=minecraft:acacia_boat,x=-8,y=70,z=-8,distance=..1]"))
+    assert(boat_peaceful.contains("passed"), "acacia_boat must still spawn on peaceful: {boat_peaceful}")
+    peaceful.stop()
+}
+
+pub fn main() {
+    test_grid_bounds()
+    let v = load_vanilla_data()
+    test_debug_setup_and_reload(v)
+    test_block_commands_and_ticks(v)
+    test_spawn_original_mobs(v)
+    if is_dir(String(TEST_DIR)) {
+        remove_dir_all(String(TEST_DIR))!
+    }
+    println("ok")
+}
