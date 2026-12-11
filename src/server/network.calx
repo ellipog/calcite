@@ -293,6 +293,16 @@ import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
 
+// Pending post-tick entity work returned out of `tick_one` / `tick_items_fast`
+// so their stack frames are popped before `finish_tick_one_after` -> `show` -> `show_one` runs,
+// keeping Windows debug stack depth well under the 6 MiB limit.
+struct PendingFinish {
+    ticking: i32?
+    sounds: List<EntitySound>
+    ghast_syncs: List<GhastSync>
+    ride: (i32, i32)?
+}
+
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
 struct Travel {
@@ -4131,6 +4141,7 @@ impl Network {
         if not con.out.is_gated() {
             return
         }
+        self.drain_deferred(mut con)
         var w = Writer.new()
         con.information.write(mut w)
         con.out.record(INFO, w.into_bytes())
@@ -4559,7 +4570,7 @@ impl Network {
                 return false
             }
         }
-        if self.sending.away() > 0 {
+        if self.sending.away() > 0 or not self.deferred_sends.is_empty() {
             return false
         }
         for c in self.connections {
@@ -8478,10 +8489,10 @@ impl Network {
         }
         self.journal_tick()
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
-        // Periodically seal the main thread's cutting pages and return fully-free pages every 200
+        // Periodically seal the main thread's cutting pages and return fully-free pages every 40
         // ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding `std.memory.trim()` (`trim_all(1)`)
         // while worker threads are active (CLX-607, CAL-1508).
-        if self.world.game_time > 0 and self.world.game_time % 200 == 0 {
+        if self.world.game_time > 0 and self.world.game_time % 40 == 0 {
             unsafe { cx_alloc_idle() }
         }
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
@@ -11777,7 +11788,6 @@ impl Network {
             }
             order.push((id, player))
         }
-        var slow = List<(i32, bool)>()
         for (id, player) in order {
             if player {
                 var fast_player: (usize, f64, f64, f64, f64, f64, f64, f32, f32, f32, bool, bool, i32?)? = none
@@ -11843,7 +11853,9 @@ impl Network {
                     }
                     continue
                 }
-                slow.push((id, true))
+                self.put_entities(d, es)
+                _ = self.track_player(d, id, true)
+                es = self.take_entities(d)
                 continue
             }
             if let st = es.list.living_track_state(id) {
@@ -11888,17 +11900,12 @@ impl Network {
                 }
             }
             if not idle {
-                slow.push((id, false))
+                self.put_entities(d, es)
+                self.track_item(d, id, true)
+                es = self.take_entities(d)
             }
         }
         self.put_entities(d, es)
-        for (id, player) in slow {
-            if player {
-                _ = self.track_player(d, id, true)
-            } else {
-                self.track_item(d, id, true)
-            }
-        }
     }
 
     // `updatePlayers` of the player `id`'s tracker in the level `d` for the players who moved to
@@ -12241,9 +12248,13 @@ impl Network {
     // where they transmit one, `updateWaypoint`, then their own where they receive them,
     // `updatePlayer`.
     fn moved_from(mut self, con: mut Connection, was: (f64, f64, f64)) {
+        _ = self.moved_from_checked(mut con, was)
+    }
+
+    fn moved_from_checked(mut self, con: mut Connection, was: (f64, f64, f64)) -> bool {
         let (x, y, z) = was
         if x == con.player.x and y == con.player.y and z == con.player.z {
-            return
+            return false
         }
         let was_bx = i32.saturate(x.floor())
         let was_by = i32.saturate(y.floor())
@@ -12259,30 +12270,44 @@ impl Network {
             self.put_entities(con.player.dim, moving)
         }
         if not con.player.based or con.player.removed or not self.world.locator_bar {
-            return
+            return false
         }
         let d = con.player.dim
         if was_bx == now_bx and was_by == now_by and was_bz == now_bz {
             var same_noop = false
             if d < self.entities.len() {
                 if let es_ref = self.entities[d] {
-                    if es_ref.waypoints.same_block_noop(con.player.entity_id, now_bx, now_by, now_bz, con.player.mode == GameType.Spectator, con.player.vehicle != none) {
-                        same_noop = true
+                    let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+                    let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+                    let has_pass = es_ref.list.has_passengers(con.player.entity_id)
+                    if not es_ref.list.has_any_riders() and es_ref.waypoints.same_block_noop(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                        var all_default = true
+                        for slot in 0..self.connections.len() {
+                            let c = self.connections[slot] else continue
+                            if c.phase != Phase.Play or c.gone or c.player.removed or c.player.dim != d {
+                                continue
+                            }
+                            if c.player.mode == GameType.Spectator or c.player.vehicle != none or c.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID) < 1000000.0 or c.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID) < 1000000.0 {
+                                all_default = false
+                                break
+                            }
+                        }
+                        same_noop = all_default
                     }
                 }
             }
             if same_noop {
-                return
+                return true
             }
         }
         let others = self.level_slots(d)
         if others.is_empty() {
             if let es_ref = self.entities[d] {
                 if not es_ref.waypoints.has_others() {
-                    return
+                    return true
                 }
             } else {
-                return
+                return true
             }
         }
         let me = beacon_of(con, self.waypoint_color(con))
@@ -12293,6 +12318,7 @@ impl Network {
         es.waypoints.update_moved(me.id, transmits(me), receives(me), bs, bar, mut out)
         self.put_entities(d, es)
         self.tell_waypoints(out, mut con)
+        return true
     }
 
     // `ServerChunkCache.move`'s locator bar (CAL-174): the player's links looked at again where
@@ -19341,6 +19367,7 @@ impl Network {
         let Env { facts: f, .. } = env.value
         var matched = List<Listener>()
         var cached_me: LootEntity? = none
+        var looted_failed = false
         var cached_looked: List<LootEntity>? = none
         var cached_clocks: List<(String, i64)>? = none
         for (key, cond_shared) in listening {
@@ -19349,11 +19376,18 @@ impl Network {
                 matched.push(key.copy())
                 continue
             }
+            if looted_failed {
+                continue
+            }
             if cached_me == none {
-                let raw = self.looted(con) else break
+                let raw = self.looted(con) else {
+                    looted_failed = true
+                    continue
+                }
                 cached_me = self.teamed(some(raw))
                 if cached_me == none {
-                    break
+                    looted_failed = true
+                    continue
                 }
                 cached_clocks = some(self.clock_totals())
             }
@@ -26726,140 +26760,31 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         loop {
+            var pending: PendingFinish? = none
             if not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
-                var fast_es = self.take_entities(d)
-                let fast_ok = fast_es.list.raids.is_empty()
-                if fast_ok {
-                    if let m = self.movement.take() {
-                        if let t = self.item_facts.take() {
-                            if let codecs = self.items.take() {
-                                if let fast_lf = self.living_facts.take() {
-                                    fast_es.list.tracing = false
-                                    fast_es.list.trace_controls = false
-                                    fast_es.list.level_random = some(self.levels[d].lend_random())
-                                    fast_es.list.pois = some(self.levels[d].lend_pois())
-                                    fast_es.list.prepare_spatial()
-                                    var done_all = false
-                                    var yielded_for_slow = false
-                                    var pending_sounds = List<EntitySound>()
-                                    var pending_ticking: i32? = none
-                                    var pending_active: i32? = none
-                                    loop {
-                                        let resuming = fast_es.list.resuming_id()
-                                        if resuming != none {
-                                            yielded_for_slow = true
-                                            break
-                                        }
-                                        if fast_es.list.has_pending_rider() {
-                                            if fast_es.list.prepare_next_rider(f, m, self.levels[d]) != none {
-                                                yielded_for_slow = true
-                                                break
-                                            }
-                                        }
-                                        fast_es.list.skip_idle(before, self.levels[d], players)
-                                        let ticking = fast_es.list.next_up(before)
-                                        if let id = ticking {
-                                            if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) {
-                                                yielded_for_slow = true
-                                                break
-                                            }
-                                            let unfrozen = not fast_es.list.frozen or fast_es.list.carries_a_player(id)
-                                            if unfrozen and fast_es.list.has_equipment(id) and (fast_es.list.is_mob(id) or fast_es.list.is_stand(id)) and not fast_es.list.is_riding(id) and fast_es.list.mob_wears_enchanted(id, codecs) {
-                                                yielded_for_slow = true
-                                                break
-                                            }
-                                        }
-                                        self.portal_known_of.clear()
-                                        var p_ent_info: (i32, i32, i32)? = none
-                                        var p_ent_t0: u64 = 0
-                                        if let id = ticking {
-                                            if let (ekind, ecx, ecz) = fast_es.list.type_and_chunk(id) {
-                                                self.levels[d].cache_chunk_for_reads(ChunkPos { x: ecx, z: ecz }.pack())
-                                                if self.profiler.active {
-                                                    p_ent_info = some((ekind, ecx, ecz))
-                                                }
-                                            }
-                                        }
-                                        if self.profiler.active {
-                                            p_ent_t0 = self.profiler.clock_ns()
-                                        }
-                                        pending_sounds.clear()
-                                        let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
-                                        if self.profiler.active {
-                                            if let (ekind, ecx, ecz) = p_ent_info {
-                                                let dt = self.profiler.clock_ns() - p_ent_t0
-                                                self.profiler.record_actor(false, d, ekind, ecx, ecz, dt)
-                                            }
-                                        }
-                                        if not going {
-                                            done_all = true
-                                            break
-                                        }
-                                        if pending_sounds.is_empty() and fast_es.list.is_quiet_after_tick(ticking) and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() {
-                                            continue
-                                        }
-                                        pending_ticking = ticking
-                                        pending_active = ticking
-                                        break
-                                    }
-                                    match fast_es.list.level_random.take() {
-                                        some(r) => self.levels[d].give_back_random(r),
-                                        none => panic("the entities kept the level's random"),
-                                    }
-                                    match fast_es.list.pois.take() {
-                                        some(p) => self.levels[d].give_back_pois(p),
-                                        none => panic("the entities kept the level's points of interest"),
-                                    }
-                                    self.items = some(codecs)
-                                    self.movement = some(m)
-                                    self.item_facts = some(t)
-                                    self.living_facts = some(fast_lf)
-                                    if done_all {
-                                        self.put_entities(d, fast_es)
-                                        break
-                                    }
-                                    if not yielded_for_slow {
-                                        let attacked = self.finish_tick_one(d, fast_es, pending_ticking, pending_active, pending_sounds, f, players)
-                                        if attacked {
-                                            players = self.level_followers(d, f)
-                                            var again = self.take_entities(d)
-                                            again.list.players_now = players.copy()
-                                            self.put_entities(d, again)
-                                        }
-                                        continue
-                                    }
-                                    self.put_entities(d, fast_es)
-                                } else {
-                                    self.items = some(codecs)
-                                    self.item_facts = some(t)
-                                    self.movement = some(m)
-                                    self.put_entities(d, fast_es)
-                                }
-                            } else {
-                                self.item_facts = some(t)
-                                self.movement = some(m)
-                                self.put_entities(d, fast_es)
-                            }
-                        } else {
-                            self.movement = some(m)
-                            self.put_entities(d, fast_es)
-                        }
-                    } else {
-                        self.put_entities(d, fast_es)
-                    }
-                } else {
-                    self.put_entities(d, fast_es)
+                let (done_all, yielded_for_slow, fast_pending) = self.tick_items_fast(d, before, f, min_y, fast, players)
+                if done_all {
+                    break
+                }
+                if not yielded_for_slow {
+                    pending = fast_pending
                 }
             }
-            let (going, attacked) = self.tick_one(d, before, f, players)
-            if not going {
-                break
+            if pending == none {
+                let (going, slow_pending) = self.tick_one(d, before, f, players)
+                if not going {
+                    break
+                }
+                pending = slow_pending
             }
-            if attacked {
-                players = self.level_followers(d, f)
-                var again = self.take_entities(d)
-                again.list.players_now = players.copy()
-                self.put_entities(d, again)
+            if let work = pending {
+                let attacked = self.finish_tick_one_after(d, work, f, players)
+                if attacked {
+                    players = self.level_followers(d, f)
+                    var again = self.take_entities(d)
+                    again.list.players_now = players.copy()
+                    self.put_entities(d, again)
+                }
             }
         }
         // The blocks sent again, which the entities have read, let go (CAL-157).
@@ -27201,12 +27126,163 @@ impl Network {
         return out
     }
 
+    // Hoisted fast entity-tick loop extracted into its own stack frame so its locals are popped
+    // before `tick_one` or `finish_tick_one_after` runs on the deepest Windows call paths.
+    fn tick_items_fast(mut self, d: usize, before: u64, f: Facts, min_y: i32, fast: bool, players: List<Follower>) -> (bool, bool, PendingFinish?) {
+        var fast_es = self.take_entities(d)
+        if not fast_es.list.raids.is_empty() {
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        let m = self.movement.take() else {
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        let t = self.item_facts.take() else {
+            self.movement = some(m)
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        let codecs = self.items.take() else {
+            self.item_facts = some(t)
+            self.movement = some(m)
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        let fast_lf = self.living_facts.take() else {
+            self.items = some(codecs)
+            self.item_facts = some(t)
+            self.movement = some(m)
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        fast_es.list.tracing = false
+        fast_es.list.trace_controls = false
+        fast_es.list.level_random = some(self.levels[d].lend_random())
+        fast_es.list.pois = some(self.levels[d].lend_pois())
+        fast_es.list.prepare_spatial()
+        var done_all = false
+        var yielded_for_slow = false
+        var pending_sounds = List<EntitySound>()
+        var pending_ticking: i32? = none
+        var pending_active: i32? = none
+        loop {
+            let resuming = fast_es.list.resuming_id()
+            if resuming != none {
+                yielded_for_slow = true
+                break
+            }
+            if fast_es.list.has_pending_rider() {
+                if fast_es.list.prepare_next_rider(f, m, self.levels[d]) != none {
+                    yielded_for_slow = true
+                    break
+                }
+            }
+            fast_es.list.skip_idle(before, self.levels[d], players)
+            let ticking = fast_es.list.next_up(before)
+            if let id = ticking {
+                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) {
+                    yielded_for_slow = true
+                    break
+                }
+                let unfrozen = not fast_es.list.frozen or fast_es.list.carries_a_player(id)
+                if unfrozen and fast_es.list.has_equipment(id) and (fast_es.list.is_mob(id) or fast_es.list.is_stand(id)) and not fast_es.list.is_riding(id) and fast_es.list.mob_wears_enchanted(id, codecs) {
+                    yielded_for_slow = true
+                    break
+                }
+            }
+            self.portal_known_of.clear()
+            var p_ent_info: (i32, i32, i32)? = none
+            var p_ent_t0: u64 = 0
+            if let id = ticking {
+                if let (ekind, ecx, ecz) = fast_es.list.type_and_chunk(id) {
+                    self.levels[d].cache_chunk_for_reads(ChunkPos { x: ecx, z: ecz }.pack())
+                    if self.profiler.active {
+                        p_ent_info = some((ekind, ecx, ecz))
+                    }
+                }
+            }
+            if self.profiler.active {
+                p_ent_t0 = self.profiler.clock_ns()
+            }
+            pending_sounds.clear()
+            let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
+            if self.profiler.active {
+                if let (ekind, ecx, ecz) = p_ent_info {
+                    let dt = self.profiler.clock_ns() - p_ent_t0
+                    self.profiler.record_actor(false, d, ekind, ecx, ecz, dt)
+                }
+            }
+            if not going {
+                done_all = true
+                break
+            }
+            if pending_sounds.is_empty() and fast_es.list.is_quiet_after_tick(ticking) and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() {
+                continue
+            }
+            pending_ticking = ticking
+            pending_active = ticking
+            break
+        }
+        match fast_es.list.level_random.take() {
+            some(r) => self.levels[d].give_back_random(r),
+            none => panic("the entities kept the level's random"),
+        }
+        match fast_es.list.pois.take() {
+            some(p) => self.levels[d].give_back_pois(p),
+            none => panic("the entities kept the level's points of interest"),
+        }
+        self.items = some(codecs)
+        self.movement = some(m)
+        self.item_facts = some(t)
+        self.living_facts = some(fast_lf)
+        if done_all {
+            self.put_entities(d, fast_es)
+            return (true, false, none)
+        }
+        if yielded_for_slow {
+            self.put_entities(d, fast_es)
+            return (false, true, none)
+        }
+        var ghast_syncs = List<GhastSync>()
+        if let id = pending_active {
+            if let s = fast_es.list.ghast_tick_synced(id, pending_sounds.len()) {
+                ghast_syncs.push(s)
+            }
+        }
+        let ride = fast_es.list.player_ride.take()
+        let wanted = if fast_es.list.poi_asks.is_empty() { List<ChunkPos>() } else { fast_es.list.poi_asks.copy() }
+        if not fast_es.list.poi_asks.is_empty() {
+            fast_es.list.poi_asks.clear()
+        }
+        if not fast_es.list.pearl_tickets.is_empty() {
+            let pearled = fast_es.list.pearl_tickets.copy()
+            fast_es.list.pearl_tickets.clear()
+            for (px, pz) in pearled {
+                self.levels[d].empty_time = 0
+                self.levels[d].load_pearl(ChunkPos { x: px, z: pz })
+            }
+        }
+        for c in wanted {
+            _ = self.levels[d].pois_known(c, 0)
+        }
+        if not fast_es.list.job_type_asks.is_empty() {
+            for (asker, g) in fast_es.list.job_type_asks.copy() {
+                let kind = self.poi_type_in(g.dimension.copy(), g.pos)
+                fast_es.list.answer_job_type(asker, kind)
+            }
+            fast_es.list.job_type_asks.clear()
+        }
+        self.put_entities(d, fast_es)
+        return (false, false, some(PendingFinish { ticking: pending_ticking, sounds: pending_sounds, ghast_syncs: ghast_syncs, ride: ride }))
+    }
+
     // The tick of the level `d`'s next entity that came into it before `before`, `players` its
     // players (CAL-148): the sounds it plays and the items that go as it ticks sent in the order
     // they came, the items gone taken from those who saw them, with what it showed among them.
     // The level's facts are given back before what it showed is done, as a player its attack hurts
-    // may die, which reads them (CAL-159). Whether there was one, and whether it attacked a player.
-    fn tick_one(mut self, d: usize, before: u64, f: Facts, players: List<Follower>) -> (bool, bool) {
+    // may die, which reads them (CAL-159). Whether there was one, and its pending post-tick work.
+    fn tick_one(mut self, d: usize, before: u64, f: Facts, players: List<Follower>) -> (bool, PendingFinish?) {
         // A mob's or armor stand's `EnchantmentHelper.tickEffects` at the start of
         // `LivingEntity.baseTick` (before `Entity.baseTick`, CAL-218, CAL-547, CAL-1437).
         var coming = self.take_entities(d)
@@ -27271,14 +27347,14 @@ impl Network {
             if let held = es_opt.take() {
                 self.put_entities(d, held)
             }
-            return (false, false)
+            return (false, none)
         }
         let t = self.item_facts.take() else {
             if let held = es_opt.take() {
                 self.put_entities(d, held)
             }
             self.movement = some(m)
-            return (false, false)
+            return (false, none)
         }
         let codecs = self.items.take() else {
             if let held = es_opt.take() {
@@ -27286,7 +27362,7 @@ impl Network {
             }
             self.movement = some(m)
             self.item_facts = some(t)
-            return (false, false)
+            return (false, none)
         }
         let lf = self.living_facts.take() else {
             if let held = es_opt.take() {
@@ -27295,7 +27371,7 @@ impl Network {
             self.movement = some(m)
             self.item_facts = some(t)
             self.items = some(codecs)
-            return (false, false)
+            return (false, none)
         }
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
@@ -27379,52 +27455,19 @@ impl Network {
         self.movement = some(m)
         self.item_facts = some(t)
         self.living_facts = some(lf)
+        self.put_entities(d, es)
         if not going {
-            self.put_entities(d, es)
-            return (false, false)
+            return (false, none)
         }
-        let attacked = self.finish_tick_one_after(d, es, ticking, sounds, ghast_syncs, ride, f, players)
-        return (true, attacked)
+        return (true, some(PendingFinish { ticking: ticking, sounds: sounds, ghast_syncs: ghast_syncs, ride: ride }))
     }
 
-    fn finish_tick_one(mut self, d: usize, es_in: own LevelEntities, ticking: i32?, active_id: i32?, sounds: own List<EntitySound>, f: Facts, players: List<Follower>) -> bool {
-        var es = es_in
-        var ghast_syncs = List<GhastSync>()
-        if let id = active_id {
-            if let s = es.list.ghast_tick_synced(id, sounds.len()) {
-                ghast_syncs.push(s)
-            }
-        }
-        let ride = es.list.player_ride.take()
-        let wanted = if es.list.poi_asks.is_empty() { List<ChunkPos>() } else { es.list.poi_asks.copy() }
-        if not es.list.poi_asks.is_empty() {
-            es.list.poi_asks.clear()
-        }
-        if not es.list.pearl_tickets.is_empty() {
-            let pearled = es.list.pearl_tickets.copy()
-            es.list.pearl_tickets.clear()
-            for (px, pz) in pearled {
-                self.levels[d].empty_time = 0
-                self.levels[d].load_pearl(ChunkPos { x: px, z: pz })
-            }
-        }
-        for c in wanted {
-            _ = self.levels[d].pois_known(c, 0)
-        }
-        if not es.list.job_type_asks.is_empty() {
-            for (asker, g) in es.list.job_type_asks.copy() {
-                let kind = self.poi_type_in(g.dimension.copy(), g.pos)
-                es.list.answer_job_type(asker, kind)
-            }
-            es.list.job_type_asks.clear()
-        }
-        return self.finish_tick_one_after(d, es, ticking, sounds, ghast_syncs, ride, f, players)
-    }
-
-    fn finish_tick_one_after(mut self, d: usize, es_in: own LevelEntities, ticking: i32?, sounds_in: own List<EntitySound>, ghast_syncs_in: own List<GhastSync>, ride: (i32, i32)?, f: Facts, players: List<Follower>) -> bool {
-        var es = es_in
-        var sounds = sounds_in
-        var ghast_syncs = ghast_syncs_in
+    fn finish_tick_one_after(mut self, d: usize, work: own PendingFinish, f: Facts, players: List<Follower>) -> bool {
+        var es = self.take_entities(d)
+        let ticking = work.ticking
+        var sounds = work.sounds
+        var ghast_syncs = work.ghast_syncs
+        let ride = work.ride
         // Its listeners, and its riders', where they are now, for what it showed (CAL-766).
         // Only snapshot `listening` when `shown` actually contains a `Shown.ListenerAt` (Issue #32).
         let any_listeners = not self.levels[d].listening.is_empty()
@@ -48262,7 +48305,7 @@ impl Network {
                     let me_acc = self.levels[d].accessible(me_chunk)
                     let me_spec = con.player.mode == GameType.Spectator
                     let me_cam_none = con.player.camera == none
-                    var last_ck = -1i64
+                    var last_ck: i64? = none
                     var last_ok = false
                     var ok_all = true
                     for (id, player) in es_ref.tracked {
@@ -48293,8 +48336,8 @@ impl Network {
                             if dx * dx + dz * dz <= range * range {
                                 let ec = ChunkPos.containing(ex, ez)
                                 let ek = ec.pack()
-                                if ek != last_ck {
-                                    last_ck = ek
+                                if last_ck != some(ek) {
+                                    last_ck = some(ek)
                                     last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
                                 }
                                 vis = last_ok
@@ -48346,8 +48389,8 @@ impl Network {
                                 if dx * dx + dz * dz <= range * range {
                                     let tc = ChunkPos.containing(target_ref.player.x, target_ref.player.z)
                                     let tk = tc.pack()
-                                    if tk != last_ck {
-                                        last_ck = tk
+                                    if last_ck != some(tk) {
+                                        last_ck = some(tk)
                                         last_ok = self.levels[d].accessible(tc) and self.chunk_tracked(con, tc)
                                     }
                                     vis = last_ok
@@ -111393,13 +111436,17 @@ impl Network {
         con.player.x = clamp_f64(x, -30000000.0, 30000000.0)
         con.player.y = clamp_f64(y, -20000000.0, 20000000.0)
         con.player.z = clamp_f64(z, -30000000.0, 30000000.0)
-        self.moved_from(mut con, was)
+        let wp_done = self.moved_from_checked(mut con, was)
         // `absSnapRotationTo`, up and down within a right angle (D420).
         con.player.y_rot = wrap_degrees(y_rot) % 360.0
         con.player.x_rot = clamp_f32(wrap_degrees(x_rot), -90.0, 90.0) % 360.0
-        self.chunk_move_with(mut con, true)
+        self.chunk_move_with(mut con, wp_done)
     }
 
+    // `ServerChunkCache.move`: moves the player's chunk view and tickets when their section or
+    // ticketless status changes, updating entity tracking and waypoints (CAL-174, CAL-1351,
+    // CAL-1392). The distance manager isn't run here so block/fluid ticks still see the previous
+    // simulation range until `runDistanceManagerUpdates`.
     fn chunk_move(mut self, con: mut Connection) {
         self.chunk_move_with(mut con, false)
     }
@@ -111959,6 +112006,7 @@ impl Network {
     fn leave(mut self, gone: Connection) {
         var con = gone.copy()
         _ = self.deferred_sends.remove(con.conn.slot())
+        _ = self.slot_last_sent.remove(con.conn.slot())
         _ = self.entity_slot.remove(con.player.entity_id)
         // Nothing kept for them of what they rode is sent now (CAL-734).
         if not self.rider_pending.is_empty() {
@@ -114962,6 +115010,9 @@ fn rocket_values(values: own List<u8>, attached: i32?, at_angle: bool) -> List<u
     return out
 }
 
+// Whether a firework rocket that boosts the player of `c` is in their left hand,
+// `getHandHoldingItemAngle`'s arm (CAL-214): their main arm, or the other where only their off
+// hand holds a rocket.
 fn rocket_left_of(c: Connection) -> bool {
     let left = c.information.main_hand == HumanoidArm.Left
     let off_only = c.player.inventory.equipment_id(1) == "minecraft:firework_rocket" and c.player.inventory.selected_id(c.player.selected) != "minecraft:firework_rocket"
@@ -118098,6 +118149,7 @@ impl Network {
         self.broadcast(encode_play(ClientboundSetSimulationDistance { simulation_distance: n }))
         for d in self.all_levels() {
             self.levels[d].dm.update_simulation_distance(n)
+            self.levels[d].bump_ticking_gen()
         }
     }
 

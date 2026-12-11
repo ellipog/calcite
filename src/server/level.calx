@@ -1933,9 +1933,9 @@ pub struct Level {
     ticker_ids: Map<i64, u64> = Map<i64, u64>()
     next_ticker: u64 = 1
     ticker_kinds: Map<i64, i32> = Map<i64, i32>()
-    hopper_ticker_count: usize = 0
     // Packed positions of verified-idle vibration/catalyst/beehive tickers skipped in O(1) until
-    // mutated (`own_block_entity`, `add_ticker`, `remove_block_entity`, or block change).
+    // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
+    // `drop_tickers`, or `set_block_limited`).
     idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
     hopper_pos_set: OpenHashSet<i64> = OpenHashSet<i64>()
     chunk_tickers: Map<i64, List<i64>> = Map<i64, List<i64>>()
@@ -2380,6 +2380,11 @@ impl Level {
     /// (D243).
     pub fn dropping_count(self) -> usize {
         return self.dropping.len()
+    }
+
+    /// Marks that chunk simulation/ticking membership changed so stalled scheduled ticks are rechecked.
+    pub fn bump_ticking_gen(mut self) {
+        self.ticking_gen += 1
     }
 
     /// Adds `player` in `chunk`, as `ChunkMap.updatePlayerStatus` does. What their tickets
@@ -5215,17 +5220,18 @@ impl Level {
     /// of any there, as a command block edited into another keeps its own (CAL-410).
     pub fn put_block_entity_tag(mut self, x: i32, y: i32, z: i32, tag: own Tag) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        self.idle_tickers.remove(pos.pack())
         self.columns.own_block_entities(k)
         // Read from its tag, its vibration's particle's sent again (CAL-275).
-        self.columns.reloaded.remove(BlockPos { x: x, y: y, z: z }.pack())
+        self.columns.reloaded.remove(pos.pack())
         // A new test block's not triggered (CAL-376), nor has a new trial spawner rolled what it
         // dispenses (CAL-1332) or made its
         // display entity (CAL-747).
-        self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
-        self.trial_displays.remove(BlockPos { x: x, y: y, z: z }.pack())
-        _ = self.trial_dispensing.remove(BlockPos { x: x, y: y, z: z }.pack())
-        _ = self.vault_fails.remove(BlockPos { x: x, y: y, z: z }.pack())
-        let pos = BlockPos { x: x, y: y, z: z }
+        self.test_triggered.remove(pos.pack())
+        self.trial_displays.remove(pos.pack())
+        _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.vault_fails.remove(pos.pack())
         self.note_listener_read(pos, tag)
         self.note_spawner_read(pos, tag)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(tag))
@@ -7443,7 +7449,7 @@ impl Level {
 
     /// Whether any hopper block entity exists in the level (held, pending promotion, or ticking).
     pub fn has_hoppers(self) -> bool {
-        return self.columns.has_hoppers() or self.hopper_ticker_count > 0
+        return self.columns.has_hoppers() or not self.hopper_pos_set.is_empty()
     }
 
     /// Whether a hopper's among its block entities that tick (CAL-277).
@@ -7453,15 +7459,27 @@ impl Level {
 
     /// Positions of ticking hopper block entities in this level (including `pending_tickers`
     /// queued while `ticking_entities` is true that `begin_block_entities` will promote this tick,
-    /// CAL-1519), for spatially-scoped `Entities.hopper_world_near` queries.
+    /// CAL-1519), in ticker order for spatially-scoped `Entities.hopper_world_near` queries.
     pub fn hopper_positions(self) -> List<BlockPos> {
         var out = List<BlockPos>()
         if self.hopper_pos_set.is_empty() {
             return out
         }
         out.reserve(self.hopper_pos_set.len())
-        for p in self.hopper_pos_set {
-            out.push(BlockPos.unpack(p))
+        var seen = OpenHashSet<i64>()
+        for t in self.tickers {
+            let p = t.pos.pack()
+            if (self.ticker_ids.get(p) ?? 0) == t.id and self.hopper_pos_set.contains(p) and not seen.contains(p) {
+                seen.insert(p)
+                out.push(t.pos)
+            }
+        }
+        for t in self.pending_tickers {
+            let p = t.pos.pack()
+            if (self.ticker_ids.get(p) ?? 0) == t.id and self.hopper_pos_set.contains(p) and not seen.contains(p) {
+                seen.insert(p)
+                out.push(t.pos)
+            }
         }
         return out
     }
@@ -8045,11 +8063,9 @@ impl Level {
 
     fn set_ticker_kind(mut self, p: i64, ticker: i32) {
         if (self.ticker_kinds.get(p) ?? NO_TICKER) == HOPPER_TICKER {
-            self.hopper_ticker_count -= 1
             self.hopper_pos_set.remove(p)
         }
         if ticker == HOPPER_TICKER {
-            self.hopper_ticker_count += 1
             self.hopper_pos_set.insert(p)
         }
         self.ticker_kinds.insert(p, ticker)
@@ -8058,7 +8074,6 @@ impl Level {
     fn remove_ticker_kind(mut self, p: i64) {
         if let old = self.ticker_kinds.remove(p) {
             if old == HOPPER_TICKER {
-                self.hopper_ticker_count -= 1
                 self.hopper_pos_set.remove(p)
             }
         }
@@ -8282,6 +8297,7 @@ impl Level {
         let places = self.chunk_tickers.remove(k) ?? List<i64>()
         for p in places {
             _ = self.ticker_ids.remove(p)
+            self.idle_tickers.remove(p)
             self.remove_ticker_kind(p)
         }
     }
@@ -8827,6 +8843,7 @@ impl Level {
             var any = self.dm.run_all_updates()
             if any {
                 updated = true
+                self.ticking_gen += 1
             }
             for k in self.dm.take_changed() {
                 self.changed(k)
@@ -13087,6 +13104,7 @@ impl Level {
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
         self.full_level.remove(k)
+        self.full_chunks.remove(k)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
         _ = self.waited.remove(k)
@@ -17959,12 +17977,13 @@ impl BlockLevel for Level {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.own_block_entity(k, pos)
-        let prev = self.columns.block_entities[k].remove(pos) else return
-        let Tag.Compound(m) = prev else {
-            self.columns.block_entities[k].insert(pos, prev)
+        if not self.columns.block_entities[k].contains(pos) {
             return
         }
-        var tags = m
+        var tags = match self.columns.block_entities[k][pos] {
+            Tag.Compound(m) => m.copy(),
+            _ => return,
+        }
         tags.insert(String(key), value)
         let compound = Tag.Compound(tags)
         if key == "id" {
