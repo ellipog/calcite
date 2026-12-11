@@ -1,0 +1,1533 @@
+// The calcite SDK's runtime (CAL-1564): what the `calcite.attrs` attributes generate code against,
+// and what a plugin calls by hand. It's written by hand over the generated `calcite` and `abi`
+// modules, and never generated.
+//
+// - Context interfaces: `Ctx` for every scope, `TickCtx` for the region and global scopes,
+//   `RandomCtx` and `LiveCtx`, so a helper is only callable from the scopes its ABI functions
+//   accept and a wrong-scope call still doesn't compile.
+// - `Nbt`, how a value is stored: numbers, `bool`, `String`, lists, string-keyed maps, UUIDs,
+//   positions and `Place`.
+// - Stored records (`@save`, `@session`): `Per`, what a record belongs to, `Stored`, and their
+//   versions, renamed fields (`@was`) and migrations (`@migrate`).
+// - Config (`@config`), text, senders and command input (`@command`), events (`@on`), the
+//   plugin's random stream and tick clock, tasks (`@every`, `@task`), messages (`@message`) and
+//   async I/O (HTTP, files, SQLite, sockets), whose results the host records for `--replay`.
+module kit
+
+import abi
+import calcite.{
+    AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
+    DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
+    FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
+    NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_LAYOUT,
+    STATUS_BAD_UTF8, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World,
+    WorldgenCtx,
+}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.toml.{Toml, parse as toml_parse, write as toml_write}
+
+/// The key a stored record keeps its version under.
+pub const VERSION_KEY: str = "calcite:version"
+
+// --- contexts ------------------------------------------------------------------------------------
+
+/// A context of any scope: what `log`, `plugin_id`, text and the invocation's input take.
+pub interface Ctx {
+    /// The context token the host gave this invocation.
+    fn token_of(self) -> u64
+}
+
+impl Ctx for RegionCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+impl Ctx for GlobalCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+impl Ctx for WorldgenCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+impl Ctx for NetCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+/// A context in the tick, region or global: what stored data, config, tasks, messages, command
+/// replies and async I/O take.
+pub interface TickCtx {
+    /// The context token the host gave this invocation.
+    fn tick_token(self) -> u64
+}
+
+impl TickCtx for RegionCtx {
+    fn tick_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl TickCtx for GlobalCtx {
+    fn tick_token(self) -> u64 {
+        return self.token
+    }
+}
+
+/// A context with the plugin's random stream: region, global or worldgen.
+pub interface RandomCtx {
+    /// The context token the host gave this invocation.
+    fn random_token(self) -> u64
+}
+
+impl RandomCtx for RegionCtx {
+    fn random_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl RandomCtx for GlobalCtx {
+    fn random_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl RandomCtx for WorldgenCtx {
+    fn random_token(self) -> u64 {
+        return self.token
+    }
+}
+
+/// A context with live players and the tick's wall clock: region, global or net, where permission
+/// checks and `server.now()` work.
+pub interface LiveCtx {
+    /// The context token the host gave this invocation.
+    fn live_token(self) -> u64
+}
+
+impl LiveCtx for RegionCtx {
+    fn live_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl LiveCtx for GlobalCtx {
+    fn live_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl LiveCtx for NetCtx {
+    fn live_token(self) -> u64 {
+        return self.token
+    }
+}
+
+/// `status` where it's zero or more, or the `AbiError` it is.
+pub fn checked(status: i32) -> i32 ! AbiError {
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status
+}
+
+fn text_of(bytes: own List<u8>) -> String ! AbiError {
+    let s = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+    return s
+}
+
+/// Writes a line to the server log under the plugin's name, at a `LOG_LEVEL_` level.
+pub fn log<C: Ctx>(c: C, level: u32, message: String) ! AbiError {
+    _ = try checked(abi.log(c.token_of(), level, message))
+}
+
+/// The plugin's ID, from its `plugin.toml`.
+pub fn plugin_id<C: Ctx>(c: C) -> String ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.plugin_id(c.token_of(), mut out))
+    return try text_of(out)
+}
+
+/// The input of the current call from the host, as its `CallKind` describes.
+pub fn input<C: Ctx>(c: C) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.invocation_input(c.token_of(), mut out))
+    return out
+}
+
+/// Sets the output of the current call: a service's result or a command's suggestions.
+pub fn output<C: Ctx>(c: C, data: List<u8>) ! AbiError {
+    _ = try checked(abi.invocation_output(c.token_of(), data))
+}
+
+/// The input of the current call, from its raw token, for generated dispatch that runs before the
+/// call's scope is known.
+pub fn input_of(token: u64) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.invocation_input(token, mut out))
+    return out
+}
+
+/// The little-endian `u64` an input starts with, such as an async completion's operation.
+pub fn u64_le(bytes: List<u8>) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < 8 and i < bytes.len() {
+        v |= u64(bytes[i]) << u64(i * 8)
+        i += 1
+    }
+    return v
+}
+
+/// What a generated part does: register itself as the plugin loads, and handle the calls meant
+/// for it. `@plugin` calls each of its fields' types' in turn.
+pub interface Part {
+    /// Registers the part, in the load phase.
+    fn part_load(ctx: GlobalCtx) ! AbiError {}
+
+    /// Handles a call from the host if it's this part's, giving its status, or `none` where it's
+    /// another's.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        return none
+    }
+}
+
+/// Keeps a handle the host gave, such as a provider's or a service's, under `key` for the plugin's
+/// global instance, as session data, so later calls can tell it's theirs.
+pub fn remember(token: u64, key: String, value: u64) ! AbiError {
+    _ = try checked(abi.data_write(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, to_bytes(Tag.Long(i64.wrap(value)))))
+}
+
+/// The handle `remember` kept under `key`, or `none`.
+pub fn recall(token: u64, key: String) -> u64? {
+    var out = List<u8>()
+    if abi.data_read(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, mut out) <= 0 {
+        return none
+    }
+    return match from_bytes(out) {
+        ok(Tag.Long(v)) => some(u64.wrap(v)),
+        _ => none,
+    }
+}
+
+// --- NBT -----------------------------------------------------------------------------------------
+
+/// `tag` as the ABI passes NBT: its kind, then its value, with no name.
+pub fn to_bytes(tag: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(tag, mut out)
+    return out
+}
+
+/// The NBT in `bytes`, or `Tag.End` for none.
+pub fn from_bytes(bytes: List<u8>) -> Tag ! AbiError {
+    if bytes.is_empty() {
+        return Tag.End
+    }
+    var at: usize = 0
+    return match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+/// How a value is stored in NBT. A missing or mistyped value fails with what was wrong.
+pub interface Nbt {
+    /// This, as a tag.
+    fn to_nbt(self) -> Tag
+
+    /// The value `tag` holds.
+    fn from_nbt(tag: Tag) -> Self ! String
+}
+
+fn wrong(tag: Tag, want: str) -> String {
+    return "{tag.kind_name()} where {want} was expected"
+}
+
+impl Nbt for bool {
+    fn to_nbt(self) -> Tag {
+        return Tag.Byte(if self { 1 } else { 0 })
+    }
+
+    fn from_nbt(tag: Tag) -> bool ! String {
+        return match tag {
+            Tag.Byte(b) => b != 0,
+            _ => fail wrong(tag, "a byte"),
+        }
+    }
+}
+
+impl Nbt for i8 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Byte(self)
+    }
+
+    fn from_nbt(tag: Tag) -> i8 ! String {
+        return match tag {
+            Tag.Byte(b) => b,
+            _ => fail wrong(tag, "a byte"),
+        }
+    }
+}
+
+impl Nbt for i16 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Short(self)
+    }
+
+    fn from_nbt(tag: Tag) -> i16 ! String {
+        return match tag {
+            Tag.Short(v) => v,
+            Tag.Byte(b) => i16(b),
+            _ => fail wrong(tag, "a short"),
+        }
+    }
+}
+
+impl Nbt for i32 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Int(self)
+    }
+
+    fn from_nbt(tag: Tag) -> i32 ! String {
+        return match tag {
+            Tag.Int(v) => v,
+            Tag.Short(v) => i32(v),
+            Tag.Byte(b) => i32(b),
+            _ => fail wrong(tag, "an int"),
+        }
+    }
+}
+
+impl Nbt for u32 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Int(i32.wrap(self))
+    }
+
+    fn from_nbt(tag: Tag) -> u32 ! String {
+        return match tag {
+            Tag.Int(v) => u32.wrap(v),
+            _ => fail wrong(tag, "an int"),
+        }
+    }
+}
+
+impl Nbt for i64 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Long(self)
+    }
+
+    fn from_nbt(tag: Tag) -> i64 ! String {
+        return match tag {
+            Tag.Long(v) => v,
+            Tag.Int(v) => i64(v),
+            Tag.Short(v) => i64(v),
+            Tag.Byte(b) => i64(b),
+            _ => fail wrong(tag, "a long"),
+        }
+    }
+}
+
+impl Nbt for u64 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Long(i64.wrap(self))
+    }
+
+    fn from_nbt(tag: Tag) -> u64 ! String {
+        return match tag {
+            Tag.Long(v) => u64.wrap(v),
+            _ => fail wrong(tag, "a long"),
+        }
+    }
+}
+
+impl Nbt for f32 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Float(self)
+    }
+
+    fn from_nbt(tag: Tag) -> f32 ! String {
+        return match tag {
+            Tag.Float(v) => v,
+            _ => fail wrong(tag, "a float"),
+        }
+    }
+}
+
+impl Nbt for f64 {
+    fn to_nbt(self) -> Tag {
+        return Tag.Double(self)
+    }
+
+    fn from_nbt(tag: Tag) -> f64 ! String {
+        return match tag {
+            Tag.Double(v) => v,
+            Tag.Float(v) => f64(v),
+            _ => fail wrong(tag, "a double"),
+        }
+    }
+}
+
+/// The string `tag` holds. `String` can't implement `Nbt` yet, so strings, and the lists and maps
+/// that hold them, are read and written by these and by the code the attributes generate.
+pub fn nbt_str(tag: Tag) -> String ! String {
+    return match tag {
+        Tag.String(s) => s.copy(),
+        _ => fail wrong(tag, "a string"),
+    }
+}
+
+/// The string under the first of `names` that `m` has, as `field` finds it.
+pub fn str_field(m: LinkedMap<String, Tag>, names: List<str>) -> String? ! String {
+    for n in names {
+        if let t = m.find(String(n)) {
+            return match nbt_str(t) {
+                ok(v) => some(v),
+                err(e) => fail "{n}: {e}",
+            }
+        }
+    }
+    return none
+}
+
+/// As `str_field`, failing where `m` has none of `names`.
+pub fn str_required(m: LinkedMap<String, Tag>, names: List<str>) -> String ! String {
+    let v = try str_field(m, names)
+    let got = v else fail "{names[0]} is missing"
+    return got
+}
+
+impl<T: Nbt> Nbt for List<T> {
+    fn to_nbt(self) -> Tag {
+        var items = List<Tag>()
+        for x in self {
+            items.push(x.to_nbt())
+        }
+        return Tag.List(items)
+    }
+
+    fn from_nbt(tag: Tag) -> List<T> ! String {
+        var out = List<T>()
+        match tag {
+            Tag.List(items) => {
+                for i in 0..items.len() {
+                    match T.from_nbt(items[i]) {
+                        ok(v) => out.push(v),
+                        err(e) => fail "[{i}]: {e}",
+                    }
+                }
+            },
+            _ => fail wrong(tag, "a list"),
+        }
+        return out
+    }
+}
+
+/// The list `tag` holds, each element read as a `T`.
+pub fn list_of<T: Nbt>(tag: Tag) -> List<T> ! String {
+    var out = List<T>()
+    match tag {
+        Tag.List(items) => {
+            for i in 0..items.len() {
+                match T.from_nbt(items[i]) {
+                    ok(v) => out.push(v),
+                    err(e) => fail "[{i}]: {e}",
+                }
+            }
+        },
+        _ => fail wrong(tag, "a list"),
+    }
+    return out
+}
+
+impl Nbt for Uuid {
+    fn to_nbt(self) -> Tag {
+        let m = self.most
+        let l = self.least
+        return Tag.IntArray([i32.wrap(m >> 32), i32.wrap(m), i32.wrap(l >> 32), i32.wrap(l)])
+    }
+
+    fn from_nbt(tag: Tag) -> Uuid ! String {
+        return match tag {
+            Tag.IntArray(a) => {
+                if a.len() != 4 {
+                    fail "a UUID is 4 ints, not {a.len()}"
+                }
+                let hi = (u64(u32.wrap(a[0])) << 32) | u64(u32.wrap(a[1]))
+                let lo = (u64(u32.wrap(a[2])) << 32) | u64(u32.wrap(a[3]))
+                Uuid { most: hi, least: lo }
+            },
+            _ => fail wrong(tag, "an int array"),
+        }
+    }
+}
+
+impl Nbt for BlockPos {
+    fn to_nbt(self) -> Tag {
+        return Tag.IntArray([self.x, self.y, self.z])
+    }
+
+    fn from_nbt(tag: Tag) -> BlockPos ! String {
+        return match tag {
+            Tag.IntArray(a) => {
+                if a.len() != 3 {
+                    fail "a block position is 3 ints, not {a.len()}"
+                }
+                BlockPos { x: a[0], y: a[1], z: a[2] }
+            },
+            _ => fail wrong(tag, "an int array"),
+        }
+    }
+}
+
+impl Nbt for Vec3 {
+    fn to_nbt(self) -> Tag {
+        return Tag.List([Tag.Double(self.x), Tag.Double(self.y), Tag.Double(self.z)])
+    }
+
+    fn from_nbt(tag: Tag) -> Vec3 ! String {
+        let v: List<f64> = try list_of(tag)
+        if v.len() != 3 {
+            fail "a vector is 3 doubles, not {v.len()}"
+        }
+        return Vec3 { x: v[0], y: v[1], z: v[2] }
+    }
+}
+
+/// A place in a world by the world's name, which can be stored, unlike a `Location`, whose world
+/// is a handle valid for one server run.
+pub struct Place {
+    /// The world's name, such as `minecraft:overworld`.
+    pub world: String = "minecraft:overworld"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+}
+
+impl Nbt for Place {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("world"), Tag.String(self.world.copy()))
+        m.insert(String("pos"), Tag.List([Tag.Double(self.x), Tag.Double(self.y), Tag.Double(self.z)]))
+        m.insert(String("rotation"), Tag.List([Tag.Float(self.yaw), Tag.Float(self.pitch)]))
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> Place ! String {
+        let m = try compound(tag)
+        let world = try str_required(m, ["world"])
+        let pos: List<f64> = try required(m, ["pos"])
+        let rot: List<f32> = (try field(m, ["rotation"])) ?? [0.0f32, 0.0f32]
+        if pos.len() != 3 or rot.len() != 2 {
+            fail "a place has 3 coordinates and 2 angles"
+        }
+        return Place { world: world, x: pos[0], y: pos[1], z: pos[2], yaw: rot[0], pitch: rot[1] }
+    }
+}
+
+/// The compound `tag` is.
+pub fn compound(tag: Tag) -> LinkedMap<String, Tag> ! String {
+    return match tag {
+        Tag.Compound(m) => m.copy(),
+        _ => fail wrong(tag, "a compound"),
+    }
+}
+
+/// The value under the first of `names` that `m` has: a field's name, then the names `@was` gave
+/// it before. `none` if it has none of them.
+pub fn field<T: Nbt>(m: LinkedMap<String, Tag>, names: List<str>) -> T? ! String {
+    for n in names {
+        if let t = m.find(String(n)) {
+            return match T.from_nbt(t) {
+                ok(v) => some(v),
+                err(e) => fail "{n}: {e}",
+            }
+        }
+    }
+    return none
+}
+
+/// The first of `names` that `m` has, for generated code that reads a field under its name or the
+/// names `@was` gave it before.
+pub fn pick(m: LinkedMap<String, Tag>, names: List<str>) -> String? {
+    for n in names {
+        if m.contains(String(n)) {
+            return some(String(n))
+        }
+    }
+    return none
+}
+
+/// As `field`, failing where `m` has none of `names`.
+pub fn required<T: Nbt>(m: LinkedMap<String, Tag>, names: List<str>) -> T ! String {
+    let v: T? = try field(m, names)
+    let got = v else fail "{names[0]} is missing"
+    return got
+}
+
+// --- stored records ------------------------------------------------------------------------------
+
+/// What a stored record belongs to and moves with (D36).
+pub enum Per {
+    /// The plugin's global instance.
+    Global
+    /// A player, stored by UUID.
+    Player(Player)
+    /// An entity, stored by UUID.
+    Entity(Entity)
+    /// A chunk, stored by its world and position.
+    Chunk(Chunk)
+    /// A world, stored by name.
+    World(World)
+}
+
+impl Per {
+    /// The `DataOwner` and key the ABI takes.
+    pub fn owner(self) -> (u32, u64) {
+        return match self {
+            Per.Global => (DATA_OWNER_GLOBAL, 0),
+            Per.Player(p) => (DATA_OWNER_PLAYER, p.raw),
+            Per.Entity(e) => (DATA_OWNER_ENTITY, e.raw),
+            Per.Chunk(c) => (DATA_OWNER_CHUNK, c.raw),
+            Per.World(w) => (DATA_OWNER_WORLD, w.raw),
+        }
+    }
+}
+
+/// A record the host stores for the plugin: what `@save` (saved beside the world) and `@session`
+/// (kept until its owner goes) generate.
+pub interface Stored {
+    /// The record's name, its type's.
+    const RECORD: str
+    /// The `LIFETIME_` it has.
+    const LIFETIME: u32
+    /// The version it's stored at. Records stored at an older version are migrated as they're
+    /// read; one stored at a newer version isn't read.
+    const VERSION: i32
+
+    /// A new record, from the fields' defaults.
+    fn record_blank() -> Self
+
+    /// This, as the compound it's stored as, without its version.
+    fn record_encode(self) -> LinkedMap<String, Tag>
+
+    /// The record a compound at the current version holds.
+    fn record_decode(m: LinkedMap<String, Tag>) -> Self ! String
+
+    /// Brings a compound stored at version `from` up to `VERSION`. `@save(migrate: "f")` makes it
+    /// call `f`; without one, older records are read as they are, renamed fields by their `@was`
+    /// names.
+    fn record_migrate(from: i32, m: mut LinkedMap<String, Tag>) ! String {}
+}
+
+/// `value`'s bytes as it's stored, with its version.
+pub fn encode_record<T: Stored>(value: T) -> List<u8> {
+    var m = value.record_encode()
+    m.insert(String(VERSION_KEY), Tag.Int(T.VERSION))
+    return to_bytes(Tag.Compound(m))
+}
+
+/// The record `bytes` hold, migrated from the version they were stored at, or a blank record for
+/// none.
+pub fn decode_record<T: Stored>(bytes: List<u8>) -> T ! String {
+    if bytes.is_empty() {
+        return T.record_blank()
+    }
+    var at: usize = 0
+    let tag = match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(e) => fail "{T.RECORD} isn't NBT: {e}",
+    }
+    var m = try compound(tag)
+    // A record stored before versions were kept is version 1.
+    let version: i32 = (try field(m, [VERSION_KEY])) ?? 1
+    if version > T.VERSION {
+        fail "{T.RECORD} was stored at version {version}, newer than this plugin's {T.VERSION}"
+    }
+    _ = m.remove(String(VERSION_KEY))
+    if version < T.VERSION {
+        try T.record_migrate(version, mut m)
+    }
+    return try T.record_decode(m)
+}
+
+/// The record `per` has of `T`, or a blank one where it has none yet.
+pub fn load<C: TickCtx, T: Stored>(c: C, per: Per) -> T ! AbiError {
+    let (owner, key) = per.owner()
+    var out = List<u8>()
+    _ = try checked(abi.data_read(c.tick_token(), owner, key, T.LIFETIME, String(T.RECORD), mut out))
+    return match decode_record<T>(out) {
+        ok(v) => v,
+        err(e) => {
+            try log(TickView { token: c.tick_token() }, 3, e)
+            fail AbiError { code: STATUS_BAD_LAYOUT }
+        },
+    }
+}
+
+/// Stores `value` as `per`'s record of `T`.
+pub fn save<C: TickCtx, T: Stored>(c: C, per: Per, value: T) ! AbiError {
+    let (owner, key) = per.owner()
+    _ = try checked(abi.data_write(c.tick_token(), owner, key, T.LIFETIME, String(T.RECORD), encode_record(value)))
+}
+
+/// Removes `per`'s record of `T`.
+pub fn forget<C: TickCtx, T: Stored>(c: C, per: Per) ! AbiError {
+    let (owner, key) = per.owner()
+    _ = try checked(abi.data_remove(c.tick_token(), owner, key, T.LIFETIME, String(T.RECORD)))
+}
+
+// A tick context's token as a `Ctx`, for logging from code generic over `TickCtx`.
+struct TickView {
+    token: u64
+}
+
+impl Ctx for TickView {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+// --- config --------------------------------------------------------------------------------------
+
+/// A plugin's config, `plugins/<id>/config.toml`, as `@config` generates it.
+pub interface Configured {
+    /// The config a TOML document holds, keys it lacks at their defaults.
+    fn config_from_text(text: String) -> Self ! String
+
+    /// The default config, as TOML.
+    fn config_default_text() -> String
+}
+
+/// The top-level table of a config's TOML text, for the code `@config` generates.
+pub fn config_table(text: String) -> LinkedMap<String, Toml> ! String {
+    let doc = match toml_parse(text.copy()) {
+        ok(d) => d,
+        err(e) => fail "line {e.line}: {e.message}",
+    }
+    return match doc {
+        Toml.Table(m) => m.copy(),
+        _ => fail String("isn't a table"),
+    }
+}
+
+/// The boolean at `key`, or `none`.
+pub fn toml_bool_at(m: LinkedMap<String, Toml>, key: str) -> bool? ! String {
+    let v = m.find(String(key)) else return none
+    return match v {
+        Toml.Bool(b) => some(b),
+        _ => fail "`{key}` should be true or false",
+    }
+}
+
+/// The integer at `key`, from `min` to `max`, or `none`.
+pub fn toml_int_at(m: LinkedMap<String, Toml>, key: str, min: i64, max: i64) -> i64? ! String {
+    let v = m.find(String(key)) else return none
+    return match v {
+        Toml.Int(n) => {
+            if n < min or n > max {
+                fail "`{key}` should be from {min} to {max}, not {n}"
+            }
+            some(n)
+        },
+        _ => fail "`{key}` should be an integer",
+    }
+}
+
+/// The number at `key`, or `none`.
+pub fn toml_float_at(m: LinkedMap<String, Toml>, key: str) -> f64? ! String {
+    let v = m.find(String(key)) else return none
+    return match v {
+        Toml.Int(n) => some(f64.nearest(n)),
+        Toml.Float(f) => some(f),
+        _ => fail "`{key}` should be a number",
+    }
+}
+
+/// The string at `key`, or `none`.
+pub fn toml_str_at(m: LinkedMap<String, Toml>, key: str) -> String? ! String {
+    let v = m.find(String(key)) else return none
+    return match v {
+        Toml.Str(s) => some(s.copy()),
+        _ => fail "`{key}` should be a string",
+    }
+}
+
+/// The strings at `key`, or `none`.
+pub fn toml_strs_at(m: LinkedMap<String, Toml>, key: str) -> List<String>? ! String {
+    let v = m.find(String(key)) else return none
+    var out = List<String>()
+    match v {
+        Toml.Array(items) => {
+            for item in items {
+                match item {
+                    Toml.Str(s) => out.push(s.copy()),
+                    _ => fail "`{key}` should hold strings",
+                }
+            }
+        },
+        _ => fail "`{key}` should be an array of strings",
+    }
+    return some(out)
+}
+
+/// The integers at `key`, or `none`.
+pub fn toml_ints_at(m: LinkedMap<String, Toml>, key: str) -> List<i64>? ! String {
+    let v = m.find(String(key)) else return none
+    var out = List<i64>()
+    match v {
+        Toml.Array(items) => {
+            for item in items {
+                match item {
+                    Toml.Int(n) => out.push(n),
+                    _ => fail "`{key}` should hold integers",
+                }
+            }
+        },
+        _ => fail "`{key}` should be an array of integers",
+    }
+    return some(out)
+}
+
+/// A config line, `key = value`, with the doc comment above it, for a default config's text.
+pub fn toml_line(doc: str, key: str, value: own Toml) -> String {
+    var m = LinkedMap<String, Toml>()
+    m.insert(String(key), value)
+    var out = String()
+    if not doc.is_empty() {
+        for line in String(doc).split("\n") {
+            out.push_str("# {line}\n")
+        }
+    }
+    out.push_str(toml_write(Toml.Table(m)))
+    return out
+}
+
+/// The plugin's config as of this tick. One that doesn't read is logged, and its defaults used.
+pub fn config<C: TickCtx, T: Configured>(c: C) -> T ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.config_read(c.tick_token(), mut out))
+    let text = try text_of(out)
+    return match T.config_from_text(text) {
+        ok(v) => v,
+        err(e) => {
+            try log(TickView { token: c.tick_token() }, 3, "config.toml: {e}; using the defaults")
+            match T.config_from_text(T.config_default_text()) {
+                ok(d) => d,
+                err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+            }
+        },
+    }
+}
+
+/// Writes the default config on the first run, or adds the keys an older file lacks. Load only.
+pub fn write_default_config<T: Configured>(c: GlobalCtx) ! AbiError {
+    try c.config_write_default(T.config_default_text())
+}
+
+// --- text, senders and commands ------------------------------------------------------------------
+
+/// Text to show players, as markup: `<red>`, `<bold>`, `</red>`, `<reset>` and plain text, which
+/// the host turns into a text component (`text_parse`).
+pub struct Text {
+    pub markup: String
+}
+
+impl Text {
+    /// Text from markup.
+    pub fn parse(markup: own String) -> Text {
+        return Text { markup: markup }
+    }
+
+    /// Plain text, its `<` escaped so it isn't read as markup.
+    pub fn plain(text: String) -> Text {
+        return Text { markup: text.replace("<", "\\<") }
+    }
+
+    /// This as a text component's NBT, which the host makes.
+    pub fn component<C: Ctx>(self, c: C) -> List<u8> ! AbiError {
+        var out = List<u8>()
+        _ = try checked(abi.text_parse(c.token_of(), self.markup, mut out))
+        return out
+    }
+}
+
+// A host call that failed inside a command, as the failure its sender sees.
+impl From<AbiError> for Text {
+    fn from(value: own AbiError) -> Text {
+        return Text.plain("the server refused it ({value.name()})")
+    }
+}
+
+/// Sends a player a system message.
+pub fn tell(c: RegionCtx, p: Player, t: Text) ! AbiError {
+    try c.player_send(p, try t.component(c), false)
+}
+
+/// Replies to the sender of the current command, as a failure in red where `failure`.
+pub fn reply<C: TickCtx>(c: C, t: Text, failure: bool) ! AbiError {
+    let view = TickView { token: c.tick_token() }
+    _ = try checked(abi.command_reply(c.tick_token(), try t.component(view), failure))
+}
+
+/// Who ran a command.
+pub enum Source {
+    /// A player, in the region holding them.
+    Player(Player)
+    /// The server console.
+    Console
+    /// An RCON client.
+    Rcon
+}
+
+impl Source {
+    /// The player, if a player ran it.
+    pub fn player(self) -> Player? {
+        return match self {
+            Source.Player(p) => some(p),
+            _ => none,
+        }
+    }
+}
+
+/// A command call's input, as the host gives it with `CallKind.command`: the command's name,
+/// who ran it, its arguments by name, and the argument it asks suggestions for, if it does.
+pub struct CommandInput {
+    pub command: String
+    pub sender: Source
+    pub args: LinkedMap<String, Tag>
+    /// The argument a client is completing, and what it typed of it so far.
+    pub suggest: (String, String)?
+}
+
+impl CommandInput {
+    /// The input `bytes` hold.
+    pub fn read(bytes: List<u8>) -> CommandInput ! String {
+        let tag = match from_bytes(bytes) {
+            ok(t) => t,
+            err(e) => fail "the command's input isn't NBT ({e.name()})",
+        }
+        let m = try compound(tag)
+        let command = try str_required(m, ["command"])
+        let kind = (try str_field(m, ["sender"])) ?? String("console")
+        var sender = Source.Console
+        if kind == "player" {
+            sender = Source.Player(Player { raw: try required(m, ["player"]) })
+        } else if kind == "rcon" {
+            sender = Source.Rcon
+        }
+        var args = LinkedMap<String, Tag>()
+        if let a = m.find(String("args")) {
+            args = try compound(a)
+        }
+        var asked: (String, String)? = none
+        if let s = m.find(String("suggest")) {
+            let sm = try compound(s)
+            let arg = try str_required(sm, ["arg"])
+            let partial = (try str_field(sm, ["partial"])) ?? String()
+            asked = some((arg, partial))
+        }
+        return CommandInput { command: command, sender: sender, args: args, suggest: asked }
+    }
+
+    /// The argument `name`, or `none` where it wasn't given.
+    pub fn arg<T: Nbt>(self, name: str) -> T? ! String {
+        return try field(self.args, [name])
+    }
+}
+
+/// The argument `name` as text, for a `String` parameter or a plugin argument's raw word.
+pub fn arg_text(cmd: CommandInput, name: str) -> String? ! Text {
+    return match str_field(cmd.args, [name]) {
+        ok(v) => v,
+        err(e) => fail Text.plain(e),
+    }
+}
+
+/// The argument `name`, read as a `T`.
+pub fn arg_value<T: Nbt>(cmd: CommandInput, name: str) -> T? ! Text {
+    return match field<T>(cmd.args, [name]) {
+        ok(v) => v,
+        err(e) => fail Text.plain(e),
+    }
+}
+
+/// The player argument `name`, which the host gives as the player's handle.
+pub fn arg_player(cmd: CommandInput, name: str) -> Player? ! Text {
+    let raw: u64? = try arg_value(cmd, name)
+    return raw.map(|r| Player { raw: r })
+}
+
+/// The plugin argument `name`, read by its type's `parse_arg`.
+pub fn arg_parsed<T: Argument>(cmd: CommandInput, name: str) -> T? ! Text {
+    let raw = try arg_text(cmd, name)
+    let given = raw else return none
+    return match T.parse_arg(given) {
+        ok(v) => some(v),
+        err(e) => fail Text.plain(e),
+    }
+}
+
+/// `v`, or the failure that the required argument `name` is missing.
+pub fn need<T>(v: own T?, name: str) -> T ! Text {
+    let got = v else fail Text.plain("missing argument {name}")
+    return got
+}
+
+/// The text of a string argument that runs to the end of the command, `greedy_string`.
+pub struct Greedy {
+    pub text: String
+}
+
+impl Nbt for Greedy {
+    fn to_nbt(self) -> Tag {
+        return Tag.String(self.text.copy())
+    }
+
+    fn from_nbt(tag: Tag) -> Greedy ! String {
+        return Greedy { text: try nbt_str(tag) }
+    }
+}
+
+/// A quoted or single-word string argument, `quoted_string`.
+pub struct Phrase {
+    pub text: String
+}
+
+impl Nbt for Phrase {
+    fn to_nbt(self) -> Tag {
+        return Tag.String(self.text.copy())
+    }
+
+    fn from_nbt(tag: Tag) -> Phrase ! String {
+        return Phrase { text: try nbt_str(tag) }
+    }
+}
+
+/// A command argument of the plugin's own: read from a word, a phrase or the rest of the line, by
+/// the plugin, with suggestions it gives. Clients see it as a string the server completes.
+pub interface Argument {
+    /// How it's read: `word`, `phrase` or `greedy`.
+    const READS: str
+
+    /// The value `raw` is, or why it isn't one.
+    fn parse_arg(raw: String) -> Self ! String
+
+    /// What to suggest for `partial`, what the player typed so far.
+    fn suggest_arg(partial: String) -> List<String>
+}
+
+/// A command argument's NBT spec, as `command_register` takes it: its name, its Brigadier parser,
+/// the parser's properties, and whether the server suggests it.
+pub fn arg_spec(name: str, parser: String, props: LinkedMap<String, Tag>, ask_server: bool) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("name"), Tag.String(String(name)))
+    m.insert(String("parser"), Tag.String(parser.copy()))
+    if props.len() > 0 {
+        m.insert(String("props"), Tag.Compound(props.copy()))
+    }
+    if ask_server {
+        m.insert(String("suggest"), Tag.String(String("ask_server")))
+    }
+    return Tag.Compound(m)
+}
+
+/// The parser and properties an argument of the type named `ty`, as a command's parameter writes
+/// it, is sent to clients with, by its name in `command_argument_type`: `integer`, `word` and the
+/// rest, or empty for a type of the plugin's own.
+pub fn parser_of(ty: str) -> (String, LinkedMap<String, Tag>) {
+    var props = LinkedMap<String, Tag>()
+    let parser = match ty {
+        "bool" => "bool",
+        "i32" => "integer",
+        "i64" => "long",
+        "f32" => "float",
+        "f64" => "double",
+        "String" => "word",
+        "Phrase" => "quoted_string",
+        "Greedy" => "greedy_string",
+        "Player" => {
+            props.insert(String("single"), Tag.Byte(1))
+            props.insert(String("players"), Tag.Byte(1))
+            "entity"
+        },
+        "BlockPos" => "block_pos",
+        "Vec3" => "vec3",
+        "Uuid" => "uuid",
+        _ => "",
+    }
+    return (String(parser), props)
+}
+
+/// The string parser a plugin argument that reads `reads`, `word`, `phrase` or `greedy`, is sent
+/// with.
+pub fn string_parser(reads: str) -> String {
+    if reads == "greedy" {
+        return String("greedy_string")
+    }
+    if reads == "phrase" {
+        return String("quoted_string")
+    }
+    return String("word")
+}
+
+/// The spec `command_register` takes for a command: its literal path, its arguments in order,
+/// the first that's optional, the permission node, and the scope it runs in, `region` for
+/// players or `global` for the console, RCON and players alike.
+pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    var p = List<Tag>()
+    for w in path {
+        p.push(Tag.String(w.copy()))
+    }
+    m.insert(String("path"), Tag.List(p))
+    m.insert(String("args"), Tag.List(args.copy()))
+    m.insert(String("optional_from"), Tag.Int(first_optional))
+    if not permission.is_empty() {
+        m.insert(String("permission"), Tag.String(permission.copy()))
+    }
+    m.insert(String("scope"), Tag.String(String(scope)))
+    m.insert(String("console"), Tag.Byte(if scope == "global" { 1 } else { 0 }))
+    return to_bytes(Tag.Compound(m))
+}
+
+/// Answers a suggestion request with `options`.
+pub fn suggest<C: Ctx>(c: C, options: List<String>) ! AbiError {
+    var items = List<Tag>()
+    for o in options {
+        items.push(Tag.String(o.copy()))
+    }
+    try output(c, to_bytes(Tag.List(items)))
+}
+
+/// Whether this call is a command's, for generated dispatch.
+pub fn is_command(kind: u32) -> bool {
+    return kind == CALL_KIND_COMMAND
+}
+
+// --- events --------------------------------------------------------------------------------------
+
+/// An event as `@on` handlers get it: its ID and fields, which `set` changes and `cancel` cancels.
+pub struct Event {
+    pub id: u32
+    pub fields: LinkedMap<String, Tag>
+}
+
+impl Event {
+    /// The event whose fields `bytes` hold.
+    pub fn read(id: u32, bytes: List<u8>) -> Event ! String {
+        let tag = match from_bytes(bytes) {
+            ok(t) => t,
+            err(e) => fail "the event's fields aren't NBT ({e.name()})",
+        }
+        let fields = match tag {
+            Tag.End => LinkedMap<String, Tag>(),
+            _ => try compound(tag),
+        }
+        return Event { id: id, fields: fields }
+    }
+
+    /// The field `name`, or `none` where it hasn't one of that type.
+    pub fn get<T: Nbt>(self, name: str) -> T? {
+        return match field<T>(self.fields, [name]) {
+            ok(v) => v,
+            err(_) => none,
+        }
+    }
+
+    /// The player in the field `name`, such as `player`.
+    pub fn player(self, name: str) -> Player? {
+        let raw: u64? = self.get(name)
+        return raw.map(|r| Player { raw: r })
+    }
+
+    /// Changes a mutable field.
+    pub fn set<C: Ctx, T: Nbt>(mut self, c: C, name: str, value: T) ! AbiError {
+        let tag = value.to_nbt()
+        _ = try checked(abi.event_set_field(c.token_of(), String(name), to_bytes(tag.copy())))
+        self.fields.insert(String(name), tag)
+    }
+
+    /// Cancels the event, or uncancels it.
+    pub fn cancel<C: Ctx>(c: C, cancelled: bool) ! AbiError {
+        _ = try checked(abi.event_cancel(c.token_of(), cancelled))
+    }
+}
+
+/// Fires a plugin event the plugin defined, running its subscribers in this scope.
+pub fn fire_event<C: TickCtx>(c: C, event: u32, payload: List<u8>) ! AbiError {
+    _ = try checked(abi.event_fire(c.tick_token(), event, payload))
+}
+
+/// Whether `p` has the permission `node`, asking the permission provider if one is claimed.
+pub fn has_permission<C: LiveCtx>(c: C, p: Player, node: String) -> bool ! AbiError {
+    return (try checked(abi.permission_check(c.live_token(), p.raw, node))) != 0
+}
+
+// --- random, clock, tasks and messages -----------------------------------------------------------
+
+/// The next value of the plugin's random stream here (D44).
+pub fn random<C: RandomCtx>(c: C) -> u64 ! AbiError {
+    var out: u64 = 0
+    _ = try checked(abi.random_u64(c.random_token(), mut out))
+    return out
+}
+
+/// A value from the plugin's random stream below `n`, without bias, or 0 where `n` is 0.
+pub fn random_below<C: RandomCtx>(c: C, n: u64) -> u64 ! AbiError {
+    if n == 0 {
+        return 0
+    }
+    let zone = u64.MAX - (u64.MAX % n)
+    loop {
+        let v = try random(c)
+        if v < zone {
+            return v % n
+        }
+    }
+}
+
+/// A value from the plugin's random stream in `[0, 1)`.
+pub fn random_float<C: RandomCtx>(c: C) -> f64 ! AbiError {
+    let v = try random(c)
+    return f64.nearest(v >> 11) * (1.0 / 9007199254740992.0)
+}
+
+/// The wall clock as this tick started, recorded so `--replay` sees it too (D44): `server.now()`.
+pub fn now_millis<C: LiveCtx>(c: C) -> i64 ! AbiError {
+    var out: i64 = 0
+    _ = try checked(abi.server_now_millis(c.live_token(), mut out))
+    return out
+}
+
+/// What a task follows, and runs in whichever region it's in when it fires.
+pub enum TaskOn {
+    /// The global instance.
+    Global
+    /// A player, until they log out.
+    Player(Player)
+    /// An entity, until it's removed.
+    Entity(Entity)
+    /// A chunk, until it unloads.
+    Chunk(Chunk)
+}
+
+impl TaskOn {
+    /// The `TaskOwner` and key the ABI takes.
+    pub fn owner(self) -> (u32, u64) {
+        return match self {
+            TaskOn.Global => (TASK_OWNER_GLOBAL, 0),
+            TaskOn.Player(p) => (TASK_OWNER_PLAYER, p.raw),
+            TaskOn.Entity(e) => (TASK_OWNER_ENTITY, e.raw),
+            TaskOn.Chunk(c) => (TASK_OWNER_CHUNK, c.raw),
+        }
+    }
+}
+
+/// Schedules callback `callback` after `delay` ticks, then every `period` ticks unless it's 0,
+/// with `captures` handed back as its input when it fires.
+pub fn schedule<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, callback: u32, captures: List<u8>) -> Task ! AbiError {
+    let (owner, key) = on.owner()
+    var out: u64 = 0
+    _ = try checked(abi.task_schedule(c.tick_token(), owner, key, delay, period, callback, captures, mut out))
+    return Task { raw: out }
+}
+
+/// Cancels a task.
+pub fn cancel_task<C: TickCtx>(c: C, task: Task) ! AbiError {
+    _ = try checked(abi.task_cancel(c.tick_token(), task.raw))
+}
+
+/// Where a message to one of the plugin's own instances goes.
+pub enum To {
+    /// The global instance.
+    Global
+    /// The region holding a player.
+    Player(Player)
+    /// The region holding an entity.
+    Entity(Entity)
+    /// The region holding a chunk.
+    Chunk(Chunk)
+}
+
+/// How a message is delivered: kept for a player who's offline until they join, and whether to
+/// load a chunk's region that isn't loaded (`region_at(load: true)`).
+pub struct Delivery {
+    pub offline_keep: bool = false
+    pub load: bool = false
+}
+
+impl Delivery {
+    /// The flags the ABI takes.
+    pub fn flags(self) -> u32 {
+        var f: u32 = 0
+        if self.offline_keep {
+            f |= 1
+        }
+        if self.load {
+            f |= 2
+        }
+        return f
+    }
+}
+
+/// Sends `payload` on `channel` to one of the plugin's own instances, delivered at the barrier in
+/// ascending sender then send order (D50).
+pub fn send<C: TickCtx>(c: C, to: To, channel: u32, payload: List<u8>, how: Delivery) ! AbiError {
+    let (target, key) = match to {
+        To.Global => (MESSAGE_TARGET_GLOBAL, 0u64),
+        To.Player(p) => (MESSAGE_TARGET_PLAYER, p.raw),
+        To.Entity(e) => (MESSAGE_TARGET_ENTITY, e.raw),
+        To.Chunk(ch) => (MESSAGE_TARGET_CHUNK, ch.raw),
+    }
+    _ = try checked(abi.message_send(c.tick_token(), target, key, channel, payload, how.flags()))
+}
+
+/// Sends `payload` on `channel` to another plugin's global instance.
+pub fn send_plugin<C: TickCtx>(c: C, plugin: String, channel: u32, payload: List<u8>) ! AbiError {
+    _ = try checked(abi.message_send_plugin(c.tick_token(), plugin, channel, payload))
+}
+
+// --- async I/O -----------------------------------------------------------------------------------
+
+/// An HTTP or HTTPS request.
+pub struct Request {
+    pub method: String = "GET"
+    pub url: String
+    pub headers: List<(String, String)> = List<(String, String)>()
+    pub body: List<u8> = List<u8>()
+}
+
+impl Request {
+    /// A `GET` of `url`.
+    pub fn get(url: own String) -> Request {
+        return Request { url: url }
+    }
+
+    /// A `POST` of `body` to `url`.
+    pub fn post(url: own String, body: own List<u8>) -> Request {
+        return Request { method: String("POST"), url: url, body: body }
+    }
+
+    /// The request as the ABI's NBT: `method`, `url`, `headers` and `body`.
+    pub fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("method"), Tag.String(self.method.copy()))
+        m.insert(String("url"), Tag.String(self.url.copy()))
+        var hs = List<Tag>()
+        for (k, v) in self.headers {
+            var h = LinkedMap<String, Tag>()
+            h.insert(String("name"), Tag.String(k.copy()))
+            h.insert(String("value"), Tag.String(v.copy()))
+            hs.push(Tag.Compound(h))
+        }
+        m.insert(String("headers"), Tag.List(hs))
+        var body = List<i8>()
+        for b in self.body {
+            body.push(i8.wrap(b))
+        }
+        m.insert(String("body"), Tag.ByteArray(body))
+        return Tag.Compound(m)
+    }
+}
+
+/// A SQL value, as a statement's parameters and rows hold them.
+pub enum SqlValue {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(String)
+    Blob(List<u8>)
+}
+
+impl Nbt for SqlValue {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        match self {
+            SqlValue.Null => {},
+            SqlValue.Int(v) => m.insert(String("int"), Tag.Long(v)),
+            SqlValue.Real(v) => m.insert(String("real"), Tag.Double(v)),
+            SqlValue.Text(s) => m.insert(String("text"), Tag.String(s.copy())),
+            SqlValue.Blob(b) => m.insert(String("blob"), Tag.ByteArray(signed(b))),
+        }
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> SqlValue ! String {
+        let m = try compound(tag)
+        if let v = m.find(String("int")) {
+            return SqlValue.Int(try i64.from_nbt(v))
+        }
+        if let v = m.find(String("real")) {
+            return SqlValue.Real(try f64.from_nbt(v))
+        }
+        if let v = m.find(String("text")) {
+            return SqlValue.Text(try nbt_str(v))
+        }
+        if let v = m.find(String("blob")) {
+            return SqlValue.Blob(try bytes_of(v))
+        }
+        return SqlValue.Null
+    }
+}
+
+/// `b` as an NBT byte array's values.
+pub fn signed(b: List<u8>) -> List<i8> {
+    var out = List<i8>()
+    for x in b {
+        out.push(i8.wrap(x))
+    }
+    return out
+}
+
+/// The bytes of an NBT byte array.
+pub fn bytes_of(tag: Tag) -> List<u8> ! String {
+    return match tag {
+        Tag.ByteArray(a) => {
+            var out = List<u8>()
+            for x in a {
+                out.push(u8.wrap(x))
+            }
+            out
+        },
+        _ => fail wrong(tag, "a byte array"),
+    }
+}
+
+/// What an async operation came to, as `async_result` gives it.
+pub struct IoResult {
+    pub ok: bool = false
+    /// An HTTP response's status.
+    pub status: i32 = 0
+    pub headers: List<(String, String)> = List<(String, String)>()
+    /// An HTTP response's body, a file's bytes or a socket's message.
+    pub data: List<u8> = List<u8>()
+    /// A query's rows.
+    pub rows: List<List<SqlValue>> = List<List<SqlValue>>()
+    /// Why it failed.
+    pub error: String = String()
+}
+
+impl IoResult {
+    /// The result `bytes` hold.
+    pub fn read(bytes: List<u8>) -> IoResult ! String {
+        let tag = match from_bytes(bytes) {
+            ok(t) => t,
+            err(e) => fail "the result isn't NBT ({e.name()})",
+        }
+        let m = try compound(tag)
+        var r = IoResult()
+        r.ok = (try field(m, ["ok"])) ?? false
+        r.status = (try field(m, ["status"])) ?? 0
+        r.error = (try str_field(m, ["error"])) ?? String()
+        if let b = m.find(String("body")) {
+            r.data = try bytes_of(b)
+        }
+        if let b = m.find(String("data")) {
+            r.data = try bytes_of(b)
+        }
+        if let rows = m.find(String("rows")) {
+            r.rows = try list_of(rows)
+        }
+        if let hs = m.find(String("headers")) {
+            let list = match hs {
+                Tag.List(l) => l.copy(),
+                _ => List<Tag>(),
+            }
+            for h in list {
+                let hm = try compound(h)
+                r.headers.push((try str_required(hm, ["name"]), try str_required(hm, ["value"])))
+            }
+        }
+        return r
+    }
+
+    /// The data as UTF-8 text.
+    pub fn text(self) -> String? {
+        return String.from_utf8(self.data.copy())
+    }
+}
+
+/// What a file operation does.
+pub enum FileOp {
+    Read
+    Write
+    Append
+    Delete
+    List
+}
+
+/// What kind of socket to open.
+pub enum Socket {
+    Tcp
+    Udp
+    WebSocket
+}
+
+/// Starts an HTTP request off the tick. Its result comes back as `callback`.
+pub fn http<C: TickCtx>(c: C, request: Request, callback: u32) -> AsyncOp ! AbiError {
+    var out: u64 = 0
+    _ = try checked(abi.async_http(c.tick_token(), to_bytes(request.to_nbt()), callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+/// Starts a file operation inside the plugin's own folder, off the tick.
+pub fn file<C: TickCtx>(c: C, op: FileOp, path: String, data: List<u8>, callback: u32) -> AsyncOp ! AbiError {
+    let code = match op {
+        FileOp.Read => FILE_OP_READ,
+        FileOp.Write => FILE_OP_WRITE,
+        FileOp.Append => FILE_OP_APPEND,
+        FileOp.Delete => FILE_OP_DELETE,
+        FileOp.List => FILE_OP_LIST,
+    }
+    var out: u64 = 0
+    _ = try checked(abi.async_file(c.tick_token(), code, path, data, callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+/// Runs a statement on the plugin's own SQLite database, off the tick.
+pub fn sql<C: TickCtx>(c: C, statement: String, params: List<SqlValue>, callback: u32) -> AsyncOp ! AbiError {
+    var out: u64 = 0
+    _ = try checked(abi.async_sql(c.tick_token(), statement, to_bytes(params.to_nbt()), callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+/// Opens a socket off the tick: each message it gets completes `callback` again.
+pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) -> AsyncOp ! AbiError {
+    let code = match kind {
+        Socket.Tcp => SOCKET_KIND_TCP,
+        Socket.Udp => SOCKET_KIND_UDP,
+        Socket.WebSocket => SOCKET_KIND_WEBSOCKET,
+    }
+    var out: u64 = 0
+    _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+/// Sends bytes on an open socket.
+pub fn send_bytes<C: TickCtx>(c: C, op: AsyncOp, data: List<u8>) ! AbiError {
+    _ = try checked(abi.async_send(c.tick_token(), op.raw, data))
+}
+
+/// The result of a completed operation, as the input log recorded it.
+pub fn result<C: TickCtx>(c: C, op: AsyncOp) -> IoResult ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.async_result(c.tick_token(), op.raw, mut out))
+    return match IoResult.read(out) {
+        ok(r) => r,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+/// Cancels an operation, or closes a socket.
+pub fn cancel_io<C: TickCtx>(c: C, op: AsyncOp) ! AbiError {
+    _ = try checked(abi.async_cancel(c.tick_token(), op.raw))
+}

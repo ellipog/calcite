@@ -1,10 +1,13 @@
 /// Checks pack.repository on packs made here: a stand-in for Mojang's archive with a feature pack
 /// in it, and a world's `datapacks` folder with a folder pack, zips, and entries that aren't
 /// packs. Each is found and picked as vanilla's `PackRepository` and `configurePackRepository`
-/// find and pick them, with their lines, and the fingerprint changes when the folder does.
+/// find and pick them, with their lines, and the fingerprint changes when the folder does. Plugins'
+/// data packs (CAL-1564) load after the world's, and are in the fingerprint and the boot cache's key.
 module test.pack_repository
 
-import pack.repository.{Repository, Selection, Setup, discover, fingerprint, missing_flags, new_packs, rebuild_selected, reopen}
+import pack.repository.{PluginPack, Repository, Selection, Setup, discover, fingerprint, missing_flags, new_packs, rebuild_selected, reopen}
+import plugin.datapacks.{find_packs, packs_of, valid_namespace}
+import server.boot.{cache_key}
 import std.zip.{Zip}
 import server.log.{Entry, Level}
 import std.fs.{make_dir_all, remove_dir_all, remove_file, separator, temp_dir, write}
@@ -172,6 +175,52 @@ fn made(datapacks: String, init: bool, enabled: List<String>, disabled: List<Str
     return Setup { datapacks: datapacks.copy(), make: true, safe: false, init: init, config: DataPacks { enabled: enabled.copy(), disabled: disabled.copy() }, features: features }
 }
 
+// Plugins' data packs: each plugin folder with a `plugin.toml` and a `data/` is a pack,
+// `plugin/<id>`, after the world's, in the fingerprint and so the boot cache's key.
+fn plugin_packs(root: String) {
+    let sep = separator()
+    let plugins = "{root}{sep}plugins"
+    for dir in ["homes/data/homes/dimension_type", "homes/data/Bad Name", "chat/data/chat/dimension_type", "nodata", "notaplugin/data/x"] {
+        make_dir_all("{plugins}/{dir}")!
+    }
+    for id in ["homes", "chat", "nodata"] {
+        write("{plugins}/{id}/plugin.toml", "id = \"{id}\"".to_bytes())!
+    }
+    write("{plugins}/homes/data/homes/dimension_type/h.json", "h".to_bytes())!
+    write("{plugins}/chat/data/chat/dimension_type/c.json", "c".to_bytes())!
+    write("{plugins}/chat/pack.mcmeta", plain_meta().to_bytes())!
+    let found = find_packs(plugins.copy())
+    var ids_found = List<String>()
+    for p in found.packs {
+        ids_found.push(p.plugin.copy())
+    }
+    check(joined(ids_found), "chat,homes")
+    check("{found.problems.len()} {found.problems[0].contains("Bad Name")}", "1 true")
+    check("{find_packs("{root}{sep}nowhere").packs.len()}", "0")
+    let ordered = packs_of(plugins.copy(), ["homes", "chat", "missing"])
+    check("{ordered.packs.len()} {ordered.packs[0].plugin}", "2 homes")
+    check("{valid_namespace(String("my_ns.x-1"))} {valid_namespace(String("Bad"))} {valid_namespace(String(""))}", "true false false")
+
+    let world = "{root}{sep}pworld{sep}datapacks"
+    make_dir_all(world.copy())!
+    var setup = made(world, true, ["vanilla"], [], 1)
+    let bare = fingerprint(setup)!
+    setup.plugins = found.packs.copy()
+    let with = fingerprint(setup)!
+    check("{bare == with}", "false")
+    // Vanilla passes over the folder that isn't a namespace, as it does in a world's pack.
+    let bad = "W Non [a-z0-9_.-] character in namespace Bad Name in pack directory {plugins}{sep}homes{sep}data, ignoring|"
+    check(picked(setup), "[vanilla,plugin/chat,plugin/homes] [trade_rebalance] 1 I Found new data pack plugin/chat, loading it automatically|I Found new data pack plugin/homes, loading it automatically|dimension_type/c.json@1 dimension_type/h.json@2 dimension_type/overworld.json@0 {bad}{bad}")
+    // A plugin's data changing changes the fingerprint, and so the boot cache's key.
+    write("{plugins}/homes/data/homes/dimension_type/h2.json", "h2".to_bytes())!
+    let changed = fingerprint(setup)!
+    check("{changed == with} {cache_key(changed) == cache_key(with)}", "false false")
+    // A plugin pack whose folder went away is left out, and the fingerprint says so.
+    let gone = PluginPack { plugin: String("gone"), root: "{plugins}{sep}gone" }
+    setup.plugins.push(gone)
+    check("{fingerprint(setup)! == changed}", "false")
+}
+
 pub fn main() {
     let root = temp_dir()!
     let sep = separator()
@@ -277,6 +326,7 @@ pub fn main() {
     var replay = made("{root}{sep}elsewhere", false, ["vanilla"], [], 1)
     replay.make = false
     check("{fingerprint(replay) != none}", "true")
+    plugin_packs(root.copy())
     remove_dir_all(root)!
     println("ok")
 }

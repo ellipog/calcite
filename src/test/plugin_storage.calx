@@ -1,0 +1,319 @@
+/// Checks plugins' stored data (D36, CAL-1564), `plugin.storage`: where each owner's records are
+/// kept beside the world; records written, read and removed, saved and for the session; a region's
+/// writes seen in that region alone until the barrier applies them in region order; files flushed,
+/// read back and removed once empty; and the saver and the rescue journal, which write them
+/// crash-safely beside the world and put them back after a crash (`server.saving`,
+/// `storage.rescue`).
+module test.plugin_storage
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag as JTag}
+import plugin.abi_v1.{LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_OK}
+import plugin.storage.{DataFiles, Owner, Pending, Store, file_problem, slug, valid_plugin}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry}
+import server.saving.{Save, Saving}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.nbt.{Tag, encode_any}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.rescue.{Journal, JournalSetup, Recovery, record_problem, recover, target_of}
+import storage.world.{gzipped}
+
+const STEVE: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+const ALEX: str = "11111111-2222-4333-8444-555555555555"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn same(got: i32, want: i32, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn uuid(s: str) -> Uuid {
+    return Uuid.parse(String(s)) ?? panic("bad uuid {s}")
+}
+
+// An NBT compound of one int, as a plugin encodes a record.
+fn record(key: str, v: i32) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String(key), Tag.Int(v))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+/// Data files held in a map, as a replay or a test gives them.
+struct MapFiles {
+    files: Map<String, List<u8>>
+}
+
+impl DataFiles for MapFiles {
+    fn read_file(self, key: String) -> List<u8>? {
+        if let b = self.files.find(key) {
+            return some(b.copy())
+        }
+        return none
+    }
+}
+
+fn no_files() -> dyn DataFiles {
+    return MapFiles { files: Map<String, List<u8>>() }
+}
+
+fn file_keys() {
+    check(Owner.Global.file(String("homes")) == "plugins-data/homes/global.dat", String("the global file"))
+    check(Owner.Player(uuid(STEVE)).file(String("homes")) == "plugins-data/homes/players/{STEVE}.dat", String("a player's file"))
+    check(Owner.Entity(uuid(ALEX)).file(String("homes")) == "plugins-data/homes/entities/{ALEX}.dat", String("an entity's file"))
+    check(Owner.World(String("minecraft:the_nether")).file(String("homes")) == "plugins-data/homes/worlds/minecraft_the_nether.dat", String("a world's file"))
+    // 32 by 32 chunks to a file, as a region file holds them, negative ones too.
+    check(Owner.Chunk(String("minecraft:overworld"), 31, -1).file(String("homes")) == "plugins-data/homes/chunks/minecraft_overworld/r.0.-1.dat", String("a chunk's file"))
+    check(Owner.Chunk(String("minecraft:overworld"), 32, -33).file(String("homes")) == "plugins-data/homes/chunks/minecraft_overworld/r.1.-2.dat", String("the next region's chunk"))
+    check(Owner.Chunk(String("minecraft:overworld"), 3, 4).entry() == "3.4" and Owner.Global.entry().is_empty(), String("each owner's entry"))
+    check(slug(String("My World/../X:Y")) == "my_world_.._x_y" and slug(String("..")) == "world" and slug(String("")) == "world", String("world names as files"))
+    check(valid_plugin(String("homes")) and valid_plugin(String("my-plugin_2")) and not valid_plugin(String("Homes")) and not valid_plugin(String("../x")) and not valid_plugin(String("")), String("plugin IDs"))
+    // Every file is a key the rescue journal takes, and nothing else under plugins-data is.
+    for k in [Owner.Global.file(String("homes")), Owner.Player(uuid(STEVE)).file(String("homes")), Owner.Chunk(String("minecraft:overworld"), -40, 7).file(String("homes"))] {
+        check(target_of(k) != none, "the journal takes {k}")
+    }
+    for k in ["plugins-data/homes", "plugins-data/homes/global.txt", "plugins-data/../level.dat", "plugins-data/Homes/global.dat"] {
+        check(target_of(String(k)) == none, "the journal refuses {k}")
+    }
+}
+
+fn basics() {
+    var s = Store.new()
+    let files = no_files()
+    let homes = String("homes")
+    var direct: Pending? = none
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes"), record("n", 3)), STATUS_OK, "a global write")
+    check(s.read(files, homes, Owner.Global, LIFETIME_SAVED, String("Homes")) == record("n", 3), String("read back"))
+    check(s.read(files, String("other"), Owner.Global, LIFETIME_SAVED, String("Homes")).is_empty(), String("another plugin's is its own"))
+    check(s.read(files, homes, Owner.Global, LIFETIME_SESSION, String("Homes")).is_empty(), String("saved and session records are apart"))
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes"), [1, 2, 3]), STATUS_BAD_LAYOUT, "bytes that aren't NBT")
+    var int_tag = List<u8>()
+    encode_any(Tag.Int(5), mut int_tag)
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes"), int_tag), STATUS_BAD_LAYOUT, "NBT that isn't a compound")
+    var trailing = record("n", 1)
+    trailing.push(0)
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes"), trailing), STATUS_BAD_LAYOUT, "a compound with bytes after it")
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String(""), record("n", 1)), STATUS_BAD_ARGUMENT, "an empty name")
+    same(s.write(mut direct, homes, Owner.Global, 7, String("Homes"), record("n", 1)), STATUS_BAD_ARGUMENT, "a lifetime there isn't")
+    var big = LinkedMap<String, Tag>()
+    big.insert(String("blob"), Tag.ByteArray([0i8; 1048577]))
+    var big_bytes = List<u8>()
+    encode_any(Tag.Compound(big), mut big_bytes)
+    same(s.write(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes"), big_bytes), STATUS_BAD_ARGUMENT, "a record past MAX_RECORD")
+    check(s.read(files, homes, Owner.Global, LIFETIME_SAVED, String("Homes")) == record("n", 3), String("a refused write changes nothing"))
+    same(s.remove(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes")), STATUS_OK, "remove")
+    same(s.remove(mut direct, homes, Owner.Global, LIFETIME_SAVED, String("Homes")), STATUS_NOT_FOUND, "remove again")
+    check(s.read(files, homes, Owner.Global, LIFETIME_SAVED, String("Homes")).is_empty(), String("removed"))
+}
+
+// A region's writes wait in its own pending till the barrier, which applies them in ascending
+// region order, so the same record written by two regions ends as the later region's.
+fn regions() {
+    var s = Store.new()
+    let files = no_files()
+    let p = String("homes")
+    let steve = Owner.Player(uuid(STEVE))
+    var r1: Pending? = some(Pending.new())
+    var r2: Pending? = some(Pending.new())
+    same(s.write(mut r1, p, steve, LIFETIME_SAVED, String("Homes"), record("from", 1)), STATUS_OK, "region 1 writes")
+    same(s.write(mut r2, p, steve, LIFETIME_SAVED, String("Homes"), record("from", 2)), STATUS_OK, "region 2 writes")
+    let one = r1 ?? Pending.new()
+    let two = r2 ?? Pending.new()
+    check(s.read_through(one, files, p, steve, LIFETIME_SAVED, String("Homes")) == record("from", 1), String("region 1 sees its own write"))
+    check(s.read_through(two, files, p, steve, LIFETIME_SAVED, String("Homes")) == record("from", 2), String("region 2 sees its own"))
+    check(s.read(files, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("the store sees neither before the barrier"))
+    check(not s.changed(), String("nothing to save before the barrier"))
+    var a = one
+    var b = two
+    s.apply(mut a)
+    s.apply(mut b)
+    check(a.is_empty() and b.is_empty(), String("the barrier empties each pending"))
+    check(s.read(files, p, steve, LIFETIME_SAVED, String("Homes")) == record("from", 2), String("the later region's write wins"))
+    // A removal in a region hides the record there at once, and everywhere after the barrier.
+    var r3: Pending? = some(Pending.new())
+    same(s.remove(mut r3, p, steve, LIFETIME_SAVED, String("Homes")), STATUS_OK, "a region removes")
+    var three = r3 ?? Pending.new()
+    check(s.read_through(three, files, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("removed in its region"))
+    check(not s.read(files, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("still there elsewhere"))
+    s.apply(mut three)
+    check(s.read(files, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("removed after the barrier"))
+}
+
+fn sessions() {
+    var s = Store.new()
+    let files = no_files()
+    var direct: Pending? = none
+    let steve = Owner.Player(uuid(STEVE))
+    let alex = Owner.Player(uuid(ALEX))
+    same(s.write(mut direct, String("homes"), steve, LIFETIME_SESSION, String("Warmup"), record("left", 60)), STATUS_OK, "a session write")
+    same(s.write(mut direct, String("tpa"), steve, LIFETIME_SESSION, String("Ask"), record("to", 1)), STATUS_OK, "another plugin's")
+    same(s.write(mut direct, String("homes"), alex, LIFETIME_SESSION, String("Warmup"), record("left", 5)), STATUS_OK, "another player's")
+    check(s.read(files, String("homes"), steve, LIFETIME_SESSION, String("Warmup")) == record("left", 60), String("a session record"))
+    check(not s.changed(), String("session records aren't saved"))
+    check(s.session_records().len() == 3, String("a hot restart's handoff carries every session record"))
+    s.end_session(steve)
+    check(s.read(files, String("homes"), steve, LIFETIME_SESSION, String("Warmup")).is_empty() and s.read(files, String("tpa"), steve, LIFETIME_SESSION, String("Ask")).is_empty(), String("a player who left has none, of any plugin"))
+    check(s.read(files, String("homes"), alex, LIFETIME_SESSION, String("Warmup")) == record("left", 5), String("another player keeps theirs"))
+}
+
+// Files flushed, read back by a store that loads them, grouped by region for chunks, and empty
+// once their records are all gone.
+fn flushing() {
+    var s = Store.new()
+    var direct: Pending? = none
+    let p = String("homes")
+    let steve = Owner.Player(uuid(STEVE))
+    let c1 = Owner.Chunk(String("minecraft:overworld"), 1, 2)
+    let c2 = Owner.Chunk(String("minecraft:overworld"), 3, 4)
+    _ = s.write(mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("homes", 2))
+    _ = s.write(mut direct, p, steve, LIFETIME_SAVED, String("Stats"), record("deaths", 7))
+    _ = s.write(mut direct, p, c1, LIFETIME_SAVED, String("Claim"), record("owner", 1))
+    _ = s.write(mut direct, p, c2, LIFETIME_SAVED, String("Claim"), record("owner", 2))
+    _ = s.write(mut direct, String("tpa"), Owner.Global, LIFETIME_SAVED, String("Count"), record("n", 9))
+    let flushed = s.flush()
+    var keys = List<String>()
+    var disk = Map<String, List<u8>>()
+    for (k, b) in flushed {
+        keys.push(k.copy())
+        disk.insert(k.copy(), b.copy())
+    }
+    check(keys == ["plugins-data/homes/chunks/minecraft_overworld/r.0.0.dat", "plugins-data/homes/players/{STEVE}.dat", "plugins-data/tpa/global.dat"], "the files flushed, in key order: {keys}")
+    check(not s.changed() and s.flush().is_empty(), String("a flush marks them flushed"))
+    for (k, b) in flushed {
+        let plugin = k.split("/")[1].copy()
+        check(file_problem(b, plugin) == none, "{k} reads back")
+        check(record_problem(k, b, DATA_VERSION) == none, "the journal takes {k}")
+        check(file_problem(b, String("someone-else")) != none, "{k} isn't another plugin's")
+    }
+    check(file_problem([31, 139, 0], String("homes")) != none and record_problem(String("plugins-data/homes/global.dat"), "nope".to_bytes(), DATA_VERSION) != none, String("bytes that aren't a data file"))
+    // Read back by a store with nothing loaded: straight from the files, then loaded.
+    let from_disk: dyn DataFiles = MapFiles { files: disk }
+    var back = Store.new()
+    check(back.read(from_disk, p, steve, LIFETIME_SAVED, String("Stats")) == record("deaths", 7), String("read straight from its file"))
+    check(back.load(from_disk, p, c1) == none, String("a chunk's file loads"))
+    check(back.read(from_disk, p, c1, LIFETIME_SAVED, String("Claim")) == record("owner", 1) and back.read(from_disk, p, c2, LIFETIME_SAVED, String("Claim")) == record("owner", 2), String("two chunks in one region's file"))
+    check(back.read(from_disk, String("tpa"), Owner.Global, LIFETIME_SAVED, String("Count")) == record("n", 9), String("another plugin's global file"))
+    var bad = Map<String, List<u8>>()
+    bad.insert(Owner.Global.file(String("homes")), "nope".to_bytes())
+    let broken: dyn DataFiles = MapFiles { files: bad }
+    check(back.load(broken, String("homes"), Owner.Global) != none, String("a file that doesn't read is said so"))
+    // Every record of a file gone: an empty file, which the saver removes.
+    _ = s.remove(mut direct, p, c1, LIFETIME_SAVED, String("Claim"))
+    _ = s.remove(mut direct, p, c2, LIFETIME_SAVED, String("Claim"))
+    let emptied = s.flush()
+    check(emptied.len() == 1 and emptied[0].1.is_empty(), String("an emptied file flushes empty"))
+    check(record_problem(emptied[0].0, [], DATA_VERSION) == none, String("the journal takes an emptied file"))
+    // Unloading keeps nothing that isn't flushed.
+    _ = s.write(mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("homes", 3))
+    s.unload(p, steve)
+    check(s.read(no_files(), p, steve, LIFETIME_SAVED, String("Homes")) == record("homes", 3), String("an unflushed file stays loaded"))
+    _ = s.flush()
+    s.unload(p, steve)
+    check(s.read(no_files(), p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("a flushed file unloads"))
+}
+
+fn level(name: str) -> List<u8> {
+    var data = JavaHashMap<String, JTag>()
+    data.insert(String("LevelName"), JTag.Str(String(name)))
+    data.insert(String("DataVersion"), JTag.Int(DATA_VERSION))
+    var root = JavaHashMap<String, JTag>()
+    root.insert(String("Data"), JTag.Compound(data))
+    return gzipped(JTag.Compound(root))
+}
+
+fn bytes_at(path: String) -> List<u8> {
+    return match read(path) {
+        ok(b) => b,
+        err(_) => List<u8>(),
+    }
+}
+
+// The saver writes each flushed file beside the world, crash-safely, and removes an emptied one;
+// the rescue journal puts a file back after a crash, beside the world, never in it.
+fn saved_and_rescued(dir: String) {
+    let universe = "{dir}/server"
+    let w = "{universe}/world"
+    make_dir_all("{w}/players/data")!
+    write("{w}/level.dat", level("world"))!
+    var s = Store.new()
+    var direct: Pending? = none
+    let steve = Owner.Player(uuid(STEVE))
+    _ = s.write(mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"), record("homes", 1))
+    let first = s.flush()
+
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{w}/players/data" }, w.copy(), net.waker()!)
+    for (k, b) in first {
+        saving.save(Save.Plugin(k.copy(), b.copy()))
+    }
+    saving.wait()
+    for lines in saving.take_done() {
+        check(lines.is_empty(), "the saver logged {lines.len()} lines")
+    }
+    let file = "{universe}/plugins-data/homes/players/{STEVE}.dat"
+    check(bytes_at(file) == first[0].1, String("the saver wrote the file beside the world"))
+    check(not exists("{w}/plugins-data"), String("and nothing in the world's folder"))
+    _ = s.remove(mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"))
+    for (k, b) in s.flush() {
+        saving.save(Save.Plugin(k.copy(), b.copy()))
+    }
+    saving.wait()
+    _ = saving.take_done()
+    check(not exists(file), String("an emptied file is removed"))
+
+    // The journal holds the file as the saver wrote it; a crash leaves an older one behind.
+    let rescue = "{universe}/rescue/world"
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0042"), started_ms: 1, prefix: String("journal") }, w.copy(), mut lines)
+    _ = s.write(mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"), record("homes", 5))
+    var entries = List<(String, u64, List<u8>)>()
+    for (k, b) in s.flush() {
+        entries.push((k.copy(), 20u64, b.copy()))
+    }
+    let journaled = entries[0].2.copy()
+    j.add(20, entries, mut lines)
+    make_dir_all("{universe}/plugins-data/homes/players")!
+    write(file, first[0].1.copy())!
+    let r = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-11_12-00-00"), none, mut lines)
+    match r {
+        Recovery.Done(a) => check(a.plugins == 1 and a.tick == 20, "one plugin file recovered: {a.plugins}"),
+        _ => panic("not recovered: {lines.len()} lines"),
+    }
+    check(bytes_at(file) == journaled, String("the file put back to the journal's record"))
+    check(bytes_at("{rescue}/applied-2026-12-11_12-00-00/replaced/plugins-data/homes/players/{STEVE}.dat") == first[0].1, String("what it replaced kept"))
+    check(lines[lines.len() - 1].message.contains("1 plugin data file"), "the line says so: {lines[lines.len() - 1].message}")
+    // And a removal the journal holds removes the file again.
+    var j2 = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0043"), started_ms: 2, prefix: String("journal") }, w.copy(), mut lines)
+    _ = s.remove(mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"))
+    var gone = List<(String, u64, List<u8>)>()
+    for (k, b) in s.flush() {
+        gone.push((k.copy(), 40u64, b.copy()))
+    }
+    j2.add(40, gone, mut lines)
+    match recover(rescue.copy(), w.copy(), String("world"), String("2026-12-11_12-00-01"), none, mut lines) {
+        Recovery.Done(a) => check(a.plugins == 1, String("a removal recovered")),
+        _ => panic("the removal wasn't recovered"),
+    }
+    check(not exists(file), String("the removed file is gone again"))
+}
+
+pub fn main() {
+    file_keys()
+    basics()
+    regions()
+    sessions()
+    flushing()
+    let dir = temp_dir()!
+    saved_and_rescued(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

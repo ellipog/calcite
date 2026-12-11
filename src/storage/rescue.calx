@@ -44,12 +44,17 @@
 /// writers and the region writer, what it replaces copied first to `applied-<time>/replaced/`, each
 /// read back as `calcite --check-world` reads it (CAL-1036), and the journal moved to
 /// `applied-<time>/`. The last 3 are kept.
+///
+/// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
+/// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
+/// gone, is replayed into `plugins-data/` beside the world's folder, not inside it.
 module storage.rescue
 
 import hash.crc32c.{crc32c}
 import java.uuid.{Uuid}
 import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
+import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_write_failed}
 import server.log.{Entry}
@@ -394,6 +399,8 @@ pub enum Target {
     Chunk(String, ChunkPos)
     /// An entity chunk in the region files of the folder given, a dimension's `entities/`.
     Entities(String, ChunkPos)
+    /// A plugin's data file, `plugins-data/<plugin>/....dat`, beside the world's folder: the plugin.
+    Plugin(String)
 }
 
 /// The key of the chunk at `pos` in the region files of `folder`, a folder in the world's.
@@ -423,6 +430,12 @@ pub fn target_of(key: String) -> Target? {
         return some(Target.Level)
     }
     let n = parts.len()
+    if parts[0] == PLUGIN_FOLDER {
+        if n >= 3 and key.ends_with(".dat") {
+            return some(Target.Plugin(parts[1].copy()))
+        }
+        return none
+    }
     let last = parts[n - 1].copy()
     if last.starts_with("c.") and last.ends_with(".chunk") and n >= 2 {
         let at = last[2..last.len() - 6].split(".")
@@ -549,6 +562,13 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
             }
             return version_problem(key, root, version)
         },
+        Target.Plugin(plugin) => {
+            // Nothing: the plugin's records there are all gone, and the file with them.
+            if payload.is_empty() {
+                return none
+            }
+            return plugin_file_problem(payload, plugin).map(|e| "{key}: {e}")
+        },
         Target.Entities(_, pos) => {
             if payload.is_empty() {
                 return none
@@ -612,6 +632,15 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
         _ => {},
     }
     return version_problem(key, data, version)
+}
+
+// Where the file a record of `key` replays into is: a plugin's data beside the world's folder,
+// in the folder that holds it, and everything else in the world's folder.
+fn file_in(world: String, key: String) -> String {
+    if key.starts_with("{PLUGIN_FOLDER}/") {
+        return join(path.parent_dir(world.copy()) ?? String("."), key.copy())
+    }
+    return join(world.copy(), key.copy())
 }
 
 fn version_problem(key: String, data: JavaHashMap<String, Tag>, version: i32) -> String? {
@@ -714,6 +743,8 @@ pub struct Applied {
     pub progress: usize = 0
     pub chunks: usize = 0
     pub entities: usize = 0
+    /// Plugins' data files (CAL-1564).
+    pub plugins: usize = 0
     /// The chunks saved after the journal's last batch, put back to it.
     pub newer: usize = 0
     /// The newest batch's tick.
@@ -912,7 +943,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
             },
             _ => {},
         }
-        let file = join(world.copy(), key.copy())
+        let file = file_in(world, key)
         var old: List<u8>? = none
         if is_file(file.copy()) {
             match read(file.copy()) {
@@ -922,6 +953,19 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
                     break
                 },
             }
+        }
+        // A plugin's file whose records were all gone is removed, as its saver removed it.
+        if payload.is_empty() {
+            if let o = old {
+                if let e = keep_copy(replaced, key, o.copy()) {
+                    failed = some(e)
+                    break
+                }
+                before.push((key.copy(), some(o)))
+                forget(file)
+                done.plugins += 1
+            }
+            continue
         }
         if let o = old {
             if o == payload {
@@ -946,6 +990,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
             Target.Level => done.levels += 1,
             Target.Player(_) => done.players += 1,
             Target.Saved => done.saved += 1,
+            Target.Plugin(_) => done.plugins += 1,
             _ => done.progress += 1,
         }
     }
@@ -1008,7 +1053,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
     if failed == none {
         var checked = Checked.new()
         for key in written {
-            let file = join(world.copy(), key.copy())
+            let file = file_in(world, key)
             if key.ends_with(".json") {
                 check_json(file.copy(), key.copy(), mut checked)
             } else {
@@ -1033,7 +1078,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
     if let f = failed {
         // What was written put back as it was, and the journal set aside.
         for (key, old) in before {
-            let file = join(world.copy(), key.copy())
+            let file = file_in(world, key)
             match old {
                 some(o) => put_back(file, o.copy()),
                 none => forget(file),
@@ -1043,7 +1088,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
         lines.push(Entry.error(log_rescue_apply_failed(loc, aside, f.copy())))
         return Recovery.Refused(f)
     }
-    if written.is_empty() and regions_written.is_empty() {
+    if written.is_empty() and regions_written.is_empty() and done.plugins == 0 {
         forget_dir(applied.copy())
         for (_, file) in files {
             forget(file.copy())
@@ -1055,7 +1100,7 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
     }
     let kept = set_aside(rescue.copy(), "applied-{stamp}", files)
     prune_applied(rescue)
-    lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, tick, torn > 0, kept)))
+    lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
 }
 

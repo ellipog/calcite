@@ -24,8 +24,10 @@ import json.tree.{Member}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
+import server.i18n.{Locale, log_plugin_data_failed}
 import server.log.{Entry}
-import std.fs.{write}
+import std.fs.{is_file, make_dir_all, remove_file, write}
+import std.path.{parent_dir}
 import std.net.{Waker}
 import std.thread.{Task}
 import std.time.{Timestamp}
@@ -37,7 +39,7 @@ import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.world.{gzipped, join, save_level_in}
+import storage.world.{gzipped, join, replace_file, save_level_in}
 import world.pos.{ChunkPos}
 
 /// Something to save.
@@ -65,6 +67,10 @@ pub enum Save {
     /// For the rescue journal alone: an entity chunk, by the key of its folder, its NBT as
     /// `storage.entities` makes it, or none where it has no entities.
     Entities(String, ChunkPos, Tag?)
+    /// A plugin's data file beside the world's folder, by its key from the folder that holds the
+    /// world's, `plugins-data/<plugin>/...`, and its bytes as `plugin.storage` writes them, or none
+    /// to remove it once its records are all gone (D36, CAL-1564).
+    Plugin(String, List<u8>)
 }
 
 /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).
@@ -123,6 +129,8 @@ struct Saver {
     // they were last told its batches are on the disk up to (CAL-1040).
     gates: List<ChunkGate> = List<ChunkGate>()
     told: u64 = 0
+    // The server's locale, for the lines the saver writes itself, as the journal's setup gives it.
+    locale: Locale = Locale.En
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
@@ -197,6 +205,7 @@ impl Saver {
                     held = Deque<(Ask, bool)>()
                     var lines = List<Entry>()
                     self.rescue = setup.folder.copy()
+                    self.locale = setup.locale
                     // The levels' chunk threads are told of this journal's batches from its first:
                     // a journal opened again, after a hot restart that failed, gates their chunks
                     // anew, as the clean before it let every one go (CAL-1054).
@@ -316,7 +325,7 @@ impl Saver {
         for _ in 0..journaled.len() {
             logged.push(none)
         }
-        write_all(self.players, self.world, saves, mut logged)
+        write_all(self.players, self.world, self.locale, saves, mut logged)
         if entry_count > 0 {
             self.tell_gates(tick)
         }
@@ -386,6 +395,7 @@ impl Saver {
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
             },
+            Save.Plugin(key, bytes) => return some((key.copy(), tick, bytes.copy())),
         }
     }
 }
@@ -431,7 +441,7 @@ const WRITERS: usize = 8
 
 // Writes `save` to its file, with the players' data in `players` and the world's folder at
 // `world`.
-fn write_save(players: PlayerFiles, world: String, save: own Save, lines: mut List<Entry>) {
+fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) {
     match save {
         Save.Player(id, name, data) => players.save(id, name, data, mut lines),
         Save.Level(data) => save_level_in(world, data, mut lines),
@@ -447,6 +457,27 @@ fn write_save(players: PlayerFiles, world: String, save: own Save, lines: mut Li
         Save.Properties(p) => store_properties(p, mut lines),
         Save.Chunk(_, _, _) => {},
         Save.Entities(_, _, _) => {},
+        Save.Plugin(key, bytes) => write_plugin_file(world, loc, key, bytes, mut lines),
+    }
+}
+
+// Writes a plugin's data file beside the world's folder crash-safely, or removes it for no bytes.
+fn write_plugin_file(world: String, loc: Locale, key: String, bytes: own List<u8>, lines: mut List<Entry>) {
+    let file = join(parent_dir(world.copy()) ?? String("."), key.copy())
+    if bytes.is_empty() {
+        if is_file(file.copy()) {
+            if let err(e) = remove_file(file.copy()) {
+                lines.push(Entry.error(log_plugin_data_failed(loc, file, "{e}")))
+            }
+        }
+        return
+    }
+    if let err(e) = make_dir_all(parent_dir(file.copy()) ?? String(".")) {
+        lines.push(Entry.error(log_plugin_data_failed(loc, file, "{e}")))
+        return
+    }
+    if let err(e) = replace_file(file.copy(), bytes) {
+        lines.push(Entry.error(log_plugin_data_failed(loc, file, "{e}")))
     }
 }
 
@@ -461,6 +492,7 @@ fn file_key(save: Save) -> String {
         Save.Properties(_) => String("properties"),
         Save.Chunk(_, _, _) => String("none"),
         Save.Entities(_, _, _) => String("none"),
+        Save.Plugin(key, _) => "plugin {key}",
     }
 }
 
@@ -468,7 +500,7 @@ fn file_key(save: Save) -> String {
 // `logged` at that place. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the
 // disk by itself.
-fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>) {
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>) {
     var left = saves
     var keys = List<String>()
     var lanes = List<Deque<(usize, Save)>>()
@@ -495,7 +527,7 @@ fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)
         for i in 0..lanes.len() {
             while let (at, save) = lanes[i].pop_first() {
                 var lines = List<Entry>()
-                write_save(players, world, save, mut lines)
+                write_save(players, world, loc, save, mut lines)
                 logged[at] = some(lines)
             }
         }
@@ -516,7 +548,7 @@ fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)
     var count: usize = 0
     while let share = shares.pop() {
         count += share.len()
-        handles.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), saves: share, back: back.sender() }) })
+        handles.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), locale: loc, saves: share, back: back.sender() }) })
     }
     var got: usize = 0
     while got < count {
@@ -534,6 +566,7 @@ fn write_all(players: PlayerFiles, world: String, saves: own Deque<(usize, Save)
 struct Writer {
     players: PlayerFiles
     world: String
+    locale: Locale
     saves: Deque<(usize, Save)>
     back: Sender<(usize, List<Entry>)>
 }
@@ -543,7 +576,7 @@ impl Task for Writer {
         var me = self
         while let (at, save) = me.saves.pop_first() {
             var lines = List<Entry>()
-            write_save(me.players, me.world, save, mut lines)
+            write_save(me.players, me.world, me.locale, save, mut lines)
             me.back.send((at, lines))
         }
     }

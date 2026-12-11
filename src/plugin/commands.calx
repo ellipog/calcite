@@ -1,0 +1,651 @@
+/// Plugins' commands (CAL-1564): each command a plugin registers with `command_register`, merged
+/// into the server's Brigadier tree, so it's read, completed and checked as vanilla's are, sent to
+/// each player filtered by the permission node it needs, and sent again live when what a player may
+/// use changes.
+///
+/// A command's spec is an NBT compound: `path`, its literal words; `args`, each with its `name`, its
+/// `parser`, a `command_argument_type` such as `integer` or `word`, the parser's `props` (`min` and
+/// `max` for numbers, `single` and `players` for `entity`, `registry` for `resource`), and
+/// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
+/// that may be left out (-1 for none); `permission`, its node; and `scope`, `region` for a command
+/// players run in their region, or `global` for one the console and RCON run too.
+///
+/// Each command is reachable as `<plugin>:<name>`, and as `<name>` where neither vanilla nor a
+/// plugin before it in plugin ID order took that name. A call's input is an NBT compound: `command`
+/// (the spec's name), `sender` (`player`, `console` or `rcon`) with the `player`'s handle, `args`
+/// (each argument's value) and `raw` (each as written); a suggestion request adds `suggest`, the
+/// `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
+module plugin.commands
+
+import command.dispatcher.{Context, Kind, Node, Tree, Value}
+import nbt.snbt.{from_units, units_of}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
+import protocol.play.{ClientboundCommands, CustomSuggestion}
+import server.commands.{packet}
+import std.nbt.{Tag, decode_any, encode_any}
+import command.tree.{suggestion_names}
+
+/// The parsers a plugin's argument may use, by their names in `command_argument_type`.
+pub fn parsers() -> List<str> {
+    return [
+        "angle", "block_pos", "block_state", "bool", "column_pos", "component", "dimension", "double", "entity",
+        "float", "game_profile", "gamemode", "greedy_string", "hex_color", "integer", "item_stack", "long", "message",
+        "nbt_compound_tag", "nbt_tag", "objective", "quoted_string", "resource", "resource_location", "rotation",
+        "swizzle", "team", "uuid", "vec2", "vec3", "word",
+    ]
+}
+
+/// An argument of a command's spec.
+pub struct ArgSpec {
+    pub name: String
+    pub parser: String
+    /// Its properties as the commands packet sends them.
+    pub properties: List<u8>
+    pub ask_server: bool
+}
+
+/// A command as a plugin registers it.
+pub struct CommandSpec {
+    pub path: List<String>
+    pub args: List<ArgSpec>
+    /// The first argument that may be left out, or the number of arguments for none.
+    pub optional_from: usize
+    pub permission: String
+    /// Whether the console and RCON run it, in the global phase, as well as players.
+    pub global: bool
+}
+
+fn word_ok(w: String) -> bool {
+    if w.is_empty() or w.len() > 64 {
+        return false
+    }
+    for b in w.to_bytes() {
+        let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+fn tag_at(m: LinkedMap<String, Tag>, key: str) -> Tag? {
+    if let v = m.find(String(key)) {
+        return some(v.copy())
+    }
+    return none
+}
+
+// The literal named `name` among `node`'s children.
+fn literal_child(t: Tree, node: usize, name: String) -> usize? {
+    for c in t.nodes[node].children {
+        if t.nodes[c].kind == Kind.Literal and t.nodes[c].name == name {
+            return some(c)
+        }
+    }
+    return none
+}
+
+fn str_of(m: LinkedMap<String, Tag>, key: str) -> String? {
+    return match tag_at(m, key) {
+        some(Tag.String(s)) => some(s),
+        _ => none,
+    }
+}
+
+fn num_of(m: LinkedMap<String, Tag>, key: str) -> f64? {
+    return match tag_at(m, key) {
+        some(Tag.Byte(v)) => some(f64(v)),
+        some(Tag.Short(v)) => some(f64(v)),
+        some(Tag.Int(v)) => some(f64(v)),
+        some(Tag.Long(v)) => some(f64.nearest(v)),
+        some(Tag.Float(v)) => some(f64(v)),
+        some(Tag.Double(v)) => some(v),
+        _ => none,
+    }
+}
+
+fn flag_of(m: LinkedMap<String, Tag>, key: str) -> bool {
+    return match tag_at(m, key) {
+        some(Tag.Byte(v)) => v != 0,
+        _ => false,
+    }
+}
+
+fn put_be(out: mut List<u8>, v: u64, bytes: usize) {
+    var i = bytes
+    while i > 0 {
+        i -= 1
+        out.push(u8.wrap(v >> u64(i * 8)))
+    }
+}
+
+// An argument's properties as the commands packet sends them, from its spec's `props`, or why they
+// don't fit its parser.
+fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! String {
+    var out = List<u8>()
+    if parser == "integer" or parser == "long" or parser == "float" or parser == "double" {
+        let min = num_of(props, "min")
+        let max = num_of(props, "max")
+        var flags: u8 = 0
+        if min != none {
+            flags |= 1
+        }
+        if max != none {
+            flags |= 2
+        }
+        out.push(flags)
+        for bound in [min, max] {
+            let v = bound else continue
+            if parser == "integer" {
+                put_be(mut out, u64(u32.wrap(i32.saturate(v))), 4)
+            } else if parser == "long" {
+                put_be(mut out, u64.wrap(i64.saturate(v)), 8)
+            } else if parser == "float" {
+                put_be(mut out, u64(f32.nearest(v).to_bits()), 4)
+            } else {
+                put_be(mut out, v.to_bits(), 8)
+            }
+        }
+        if let lo = min {
+            if let hi = max {
+                if lo > hi {
+                    fail "its min {lo} is above its max {hi}"
+                }
+            }
+        }
+    } else if parser == "entity" {
+        var flags: u8 = 0
+        if flag_of(props, "single") {
+            flags |= 1
+        }
+        if flag_of(props, "players") {
+            flags |= 2
+        }
+        out.push(flags)
+    } else if parser == "vec2" or parser == "vec3" {
+        // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them.
+        out.push(1)
+    } else if parser == "resource" {
+        let registry = str_of(props, "registry") else fail String("a `resource` needs its `registry`")
+        let bytes = registry.to_bytes()
+        var n = bytes.len()
+        loop {
+            let low = u8.wrap(n & 127)
+            n = n >> 7
+            if n == 0 {
+                out.push(low)
+                break
+            }
+            out.push(low | 128)
+        }
+        out.extend(bytes)
+    }
+    return out
+}
+
+impl CommandSpec {
+    /// The spec `bytes` hold, as the module's top says, or why it isn't one.
+    pub fn read(spec: List<u8>) -> CommandSpec ! String {
+        var at: usize = 0
+        let tag = match decode_any(spec, mut at) {
+            ok(t) => t,
+            err(e) => fail "isn't NBT: {e}",
+        }
+        let m = match tag {
+            Tag.Compound(c) => c,
+            _ => fail String("isn't a compound"),
+        }
+        var path = List<String>()
+        match tag_at(m, "path") {
+            some(Tag.List(words)) => {
+                for w in words {
+                    match w {
+                        Tag.String(s) => {
+                            if not word_ok(s) {
+                                fail "`{s}` can't be a command's word: lowercase letters, digits, `_`, `-` and `.`"
+                            }
+                            path.push(s.copy())
+                        },
+                        _ => fail String("its path holds something that isn't a string"),
+                    }
+                }
+            },
+            _ => fail String("has no path"),
+        }
+        if path.is_empty() or path.len() > 8 {
+            fail String("its path has 1 to 8 words")
+        }
+        var args = List<ArgSpec>()
+        if let Tag.List(items) = tag_at(m, "args") ?? Tag.List([]) {
+            for a in items {
+                let am = match a {
+                    Tag.Compound(c) => c.copy(),
+                    _ => fail String("an argument isn't a compound"),
+                }
+                let name = str_of(am, "name") else fail String("an argument has no name")
+                if not word_ok(name) {
+                    fail "`{name}` can't be an argument's name"
+                }
+                for b in args {
+                    if b.name == name {
+                        fail "two arguments are named `{name}`"
+                    }
+                }
+                let parser = str_of(am, "parser") else fail "argument `{name}` has no parser"
+                var known = false
+                for p in parsers() {
+                    if parser == p {
+                        known = true
+                    }
+                }
+                if not known {
+                    fail "argument `{name}`'s parser `{parser}` isn't one a plugin's command can use"
+                }
+                let props = match tag_at(am, "props") {
+                    some(Tag.Compound(p)) => p,
+                    _ => LinkedMap<String, Tag>(),
+                }
+                let bytes = match properties(parser, props) {
+                    ok(b) => b,
+                    err(e) => fail "argument `{name}`: {e}",
+                }
+                args.push(ArgSpec { name: name, parser: parser, properties: bytes, ask_server: str_of(am, "suggest") == some(String("ask_server")) })
+            }
+        }
+        if args.len() > 16 {
+            fail String("it has more than 16 arguments")
+        }
+        let optional = match tag_at(m, "optional_from") {
+            some(Tag.Int(n)) => n,
+            _ => -1,
+        }
+        let optional_from = if optional < 0 or usize.wrap(optional) > args.len() { args.len() } else { usize.wrap(optional) }
+        let scope = str_of(m, "scope") ?? String("region")
+        if scope != "region" and scope != "global" {
+            fail "its scope `{scope}` is neither `region` nor `global`"
+        }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: str_of(m, "permission") ?? String(), global: scope == "global" }
+    }
+}
+
+// A command a plugin registered: the plugin, its handle and its spec.
+struct Registered {
+    plugin: String
+    handle: u64
+    spec: CommandSpec
+}
+
+/// Every plugin's commands.
+pub struct CommandRegistry {
+    commands: List<Registered>
+    changes: u64
+}
+
+impl CommandRegistry {
+    /// None yet.
+    pub fn new() -> CommandRegistry {
+        return CommandRegistry { commands: [], changes: 0 }
+    }
+
+    /// How many times the commands changed, so the trees players were sent can be sent again.
+    pub fn version(self) -> u64 {
+        return self.changes
+    }
+
+    /// `command_register` for `plugin`: the spec read, checked and kept under `handle`, which the
+    /// host made: `STATUS_OK`, `bad_layout` for a spec that doesn't read, with why, or `conflict` for
+    /// a path the plugin registered already.
+    pub fn register(mut self, plugin: String, handle: u64, spec: List<u8>) -> (i32, String?) {
+        let s = match CommandSpec.read(spec) {
+            ok(v) => v,
+            err(e) => return (STATUS_BAD_LAYOUT, some(e)),
+        }
+        for c in self.commands {
+            if c.plugin == plugin and c.spec.path == s.path {
+                return (STATUS_CONFLICT, some("{plugin} has /{s.path.join(" ")} already"))
+            }
+        }
+        if not crate_ok(plugin) {
+            return (STATUS_BAD_ARGUMENT, some("`{plugin}` can't namespace a command"))
+        }
+        self.commands.push(Registered { plugin: plugin.copy(), handle: handle, spec: s })
+        self.changes += 1
+        return (STATUS_OK, none)
+    }
+
+    /// Drops every command `plugin` registered, as it unloads.
+    pub fn unregister(mut self, plugin: String) {
+        var kept = List<Registered>()
+        for c in self.commands {
+            if c.plugin != plugin {
+                kept.push(c.copy())
+            }
+        }
+        self.commands = kept
+        self.changes += 1
+    }
+
+    /// How many commands there are.
+    pub fn len(self) -> usize {
+        return self.commands.len()
+    }
+
+    /// `tree` with every plugin's commands added under its root, in plugin ID order and then the
+    /// order each plugin registered them, as the module's top says.
+    pub fn merge(self, tree: own Tree) -> Merged {
+        var t = tree
+        var order = List<usize>()
+        for i in 0..self.commands.len() {
+            order.push(i)
+        }
+        // Stable, by plugin: the first in ID order gets a bare name two plugins want.
+        var i: usize = 1
+        while i < order.len() {
+            var j = i
+            while j > 0 and self.commands[order[j - 1]].plugin > self.commands[order[j]].plugin {
+                let held = order[j]
+                order[j] = order[j - 1]
+                order[j - 1] = held
+                j -= 1
+            }
+            i += 1
+        }
+        var runs = Map<usize, usize>()
+        var roots = List<(usize, usize)>()
+        let ask = ask_server()
+        for at in order {
+            let c = self.commands[at].copy()
+            var names = List<String>()
+            let bare = c.spec.path[0].copy()
+            if literal_child(t, 0, bare) == none {
+                names.push(bare.copy())
+            }
+            names.push("{c.plugin}:{bare}")
+            for name in names {
+                let root = match literal_child(t, 0, name) {
+                    some(existing) => existing,
+                    none => t.add(0, literal(name, c.spec.optional_from == 0 and c.spec.path.len() == 1)),
+                }
+                roots.push((root, at))
+                var node = root
+                for k in 1..c.spec.path.len() {
+                    let last = k == c.spec.path.len() - 1
+                    node = match literal_child(t, node, c.spec.path[k]) {
+                        some(existing) => existing,
+                        none => t.add(node, literal(c.spec.path[k], last and c.spec.optional_from == 0)),
+                    }
+                }
+                if c.spec.optional_from == 0 {
+                    t.nodes[node].executable = true
+                    runs.insert(node, at)
+                }
+                for k in 0..c.spec.args.len() {
+                    let a = c.spec.args[k].copy()
+                    let executable = k + 1 >= c.spec.optional_from
+                    var made = Node.argument_named(a.name, a.parser, a.properties.copy(), executable) ?? literal(a.name, executable)
+                    if a.ask_server {
+                        made.suggestions = some(CustomSuggestion { kind: ask, literals: [] })
+                    }
+                    node = t.add(node, made)
+                    if executable {
+                        runs.insert(node, at)
+                    }
+                }
+            }
+        }
+        return Merged { tree: t, runs: runs, roots: roots, commands: self.commands.copy() }
+    }
+}
+
+// Whether `id` can go before a command's name, `<plugin>:<name>`.
+fn crate_ok(id: String) -> bool {
+    return word_ok(id) and not id.contains(".")
+}
+
+// The ID of `minecraft:ask_server` in `command_suggestion_type`.
+fn ask_server() -> i32 {
+    let names = suggestion_names()
+    for i in 0..names.len() {
+        if names[i] == "minecraft:ask_server" {
+            return i32.wrap(i)
+        }
+    }
+    return 0
+}
+
+fn literal(name: String, executable: bool) -> Node {
+    return Node { kind: Kind.Literal, name: name.copy(), children: [], executable: executable, level: 0, redirect: none, parser: -1, properties: [], suggestions: none }
+}
+
+/// Who runs a command.
+pub enum Source {
+    /// A player: their handle.
+    Player(u64)
+    /// The server console.
+    Console
+    /// An RCON client.
+    Rcon
+}
+
+/// A call to a plugin's command: the plugin, the command's handle, whether it runs in the global
+/// phase, and the input to give it.
+pub struct Call {
+    pub plugin: String
+    pub handle: u64
+    pub global: bool
+    pub input: List<u8>
+}
+
+/// Resolves an `entity` or `game_profile` argument as written to a player's handle, as the host
+/// finds players.
+pub interface PlayerFinder {
+    /// The handle of the one player `written` names, or `none`.
+    fn find(self, written: String) -> u64?
+}
+
+/// A tree with plugins' commands in it, and which of its nodes runs which.
+pub struct Merged {
+    /// The whole tree, vanilla's and plugins' commands.
+    pub tree: Tree
+    // Each node a plugin's command runs at, to the command's place in `commands`.
+    runs: Map<usize, usize>
+    // Each root literal a plugin's command added, with the command.
+    roots: List<(usize, usize)>
+    commands: List<Registered>
+}
+
+impl Merged {
+    /// The commands a player whose operator level is `level` may use, as `ClientboundCommands`
+    /// sends them: vanilla's as `server.commands.packet` copies them, and each plugin's whose
+    /// permission `allowed` grants. `allowed` is the nodes the player has.
+    pub fn packet_for(self, level: i32, allowed: Set<String>) -> ClientboundCommands {
+        var t = self.tree.copy()
+        var denied = Set<usize>()
+        for (root, at) in self.roots {
+            let perm = self.commands[at].spec.permission.copy()
+            if not perm.is_empty() and not allowed.contains(perm) {
+                denied.insert(root)
+            }
+        }
+        // A root two plugins share stays if either's command is allowed.
+        for (root, at) in self.roots {
+            let perm = self.commands[at].spec.permission.copy()
+            if perm.is_empty() or allowed.contains(perm) {
+                denied.remove(root)
+            }
+        }
+        var kept = List<usize>()
+        for c in t.nodes[0].children {
+            if not denied.contains(c) {
+                kept.push(c)
+            }
+        }
+        t.nodes[0].children = kept
+        return packet(t, level)
+    }
+
+    /// The permission nodes plugins' commands need, so the host can find which a player has.
+    pub fn permissions(self) -> List<String> {
+        var out = List<String>()
+        for c in self.commands {
+            if not c.spec.permission.is_empty() and not out.contains(c.spec.permission) {
+                out.push(c.spec.permission.copy())
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The call `ctx`, a command `input` parsed to the end, makes to a plugin, or `none` where it's
+    /// vanilla's: its arguments as values and as written, an `entity` argument as the player
+    /// `finder` finds. A command for the console that only runs in a region is `none` too.
+    pub fn call(self, ctx: Context, input: String, sender: Source, finder: dyn PlayerFinder) -> Call? {
+        let node = ctx.command else return none
+        let at = self.runs.find(node) else return none
+        let c = self.commands[at].copy()
+        match sender {
+            Source.Player(_) => {},
+            _ => if not c.spec.global {
+                return none
+            },
+        }
+        let units = units_of(input)
+        var args = LinkedMap<String, Tag>()
+        var raw = LinkedMap<String, Tag>()
+        for a in ctx.arguments {
+            let written = from_units(units, a.start, a.end)
+            raw.insert(a.name.copy(), Tag.String(written.copy()))
+            let value = match a.value {
+                Value.Bool(b) => Tag.Byte(if b { 1 } else { 0 }),
+                Value.Int(n) => Tag.Int(n),
+                Value.Long(n) => Tag.Long(n),
+                Value.Float(f) => Tag.Float(f),
+                Value.Double(d) => Tag.Double(d),
+                Value.Text(s) => Tag.String(s.copy()),
+                Value.Message(m) => Tag.String(m.text.copy()),
+                Value.Id128(u) => Tag.IntArray(u.ints()),
+                Value.Entities(_) | Value.Holder(_) => match finder.find(written) {
+                    some(h) => Tag.Long(i64.wrap(h)),
+                    none => Tag.String(written.copy()),
+                },
+                _ => Tag.String(written.copy()),
+            }
+            args.insert(a.name.copy(), value)
+        }
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
+        put_sender(mut m, sender)
+        m.insert(String("args"), Tag.Compound(args))
+        m.insert(String("raw"), Tag.Compound(raw))
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+    }
+
+    /// The suggestion request for the plugin argument at `node` that a client typed `partial` of,
+    /// or `none` where the node isn't a plugin's argument it completes.
+    pub fn suggest_call(self, node: usize, partial: String, sender: Source) -> Call? {
+        if node >= self.tree.nodes.len() {
+            return none
+        }
+        let arg = self.tree.nodes[node].name.copy()
+        // The command whose argument it is: the one that runs at or after it on its branch.
+        var at: usize? = none
+        var walk = node
+        loop {
+            if let found = self.runs.find(walk) {
+                at = some(found)
+                break
+            }
+            let next = self.tree.nodes[walk].children.copy()
+            if next.len() != 1 {
+                break
+            }
+            walk = next[0]
+        }
+        let which = at else return none
+        let c = self.commands[which].copy()
+        var asks = false
+        for a in c.spec.args {
+            if a.name == arg and a.ask_server {
+                asks = true
+            }
+        }
+        if not asks {
+            return none
+        }
+        var s = LinkedMap<String, Tag>()
+        s.insert(String("arg"), Tag.String(arg))
+        s.insert(String("partial"), Tag.String(partial.copy()))
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
+        put_sender(mut m, sender)
+        m.insert(String("args"), Tag.Compound(LinkedMap<String, Tag>()))
+        m.insert(String("suggest"), Tag.Compound(s))
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+    }
+}
+
+fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) {
+    match sender {
+        Source.Player(h) => {
+            m.insert(String("sender"), Tag.String(String("player")))
+            m.insert(String("player"), Tag.Long(i64.wrap(h)))
+        },
+        Source.Console => m.insert(String("sender"), Tag.String(String("console"))),
+        Source.Rcon => m.insert(String("sender"), Tag.String(String("rcon"))),
+    }
+}
+
+fn bytes_of(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(t, mut out)
+    return out
+}
+
+/// The suggestions a plugin answered a request with: an NBT list of strings, at most 256 of them.
+pub fn read_suggestions(output: List<u8>) -> List<String> {
+    var out = List<String>()
+    var at: usize = 0
+    let tag = match decode_any(output, mut at) {
+        ok(t) => t,
+        err(_) => return out,
+    }
+    if let Tag.List(items) = tag {
+        for i in items {
+            if let Tag.String(s) = i {
+                if out.len() < 256 {
+                    out.push(s.copy())
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// What each player was last sent, so a change to commands, permissions or their operator level
+/// sends their tree again, live, as `ClientboundCommands` (the plugins' commands resync).
+pub struct Resync {
+    sent: Map<u64, (u64, u64, i32)>
+}
+
+impl Resync {
+    /// Nobody sent anything yet.
+    pub fn new() -> Resync {
+        return Resync { sent: Map<u64, (u64, u64, i32)>() }
+    }
+
+    /// Whether `player` needs their tree sent: they were never sent one, or the commands'
+    /// version, the permissions' version or their operator level changed since. Marks it sent.
+    pub fn due(mut self, player: u64, commands: u64, permissions: u64, level: i32) -> bool {
+        let now = (commands, permissions, level)
+        if self.sent.get(player) == some(now) {
+            return false
+        }
+        self.sent.insert(player, now)
+        return true
+    }
+
+    /// Forgets a player who left.
+    pub fn forget(mut self, player: u64) {
+        _ = self.sent.remove(player)
+    }
+}

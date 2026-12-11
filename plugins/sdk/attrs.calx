@@ -1,0 +1,1605 @@
+// The calcite SDK's attributes (CAL-1564): Calx functions the compiler runs on a plugin's
+// declarations, writing the code that registers them with the host and dispatches its calls to
+// them, against `calcite.kit`. A plugin imports the ones it uses:
+//
+//     import calcite.attrs.{Access, Owner, command, config, on, permission, plugin, save}
+//
+// - `@plugin` on a struct whose fields' types are the plugin's parts writes the plugin's exports:
+//   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
+//   it's for.
+// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block` and
+//   `@permission` go on structs; `@command`, `@on`, `@override`, `@every`, `@task`, `@io`,
+//   `@export_service` and `@migrate` on functions. Each attributed declaration is a part, and a
+//   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`.
+// - On fields: `@was("old")` reads a stored field under an older name, and `@derived` keeps a
+//   config field out of its TOML, set by the config's own `derive(mut self)`.
+//
+// Attributes can't keep state between declarations, so every part is listed in the `@plugin`
+// struct, and handles the host gives at load time, which later calls must match, are kept with
+// `kit.remember` as session data.
+module attrs
+
+import std.meta.{Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
+
+/// What a `@save` or `@session` record belongs to.
+pub enum Owner {
+    Global
+    Player
+    Entity
+    Chunk
+    World
+}
+
+/// Who has a `@permission` node when no permission provider says otherwise: every player, the
+/// operators of `level` and up, or no one until granted.
+pub enum Access {
+    Everyone
+    Op
+    Nobody
+}
+
+/// When an `@on` handler runs among the plugins handling the event.
+pub enum Priority {
+    Early
+    Normal
+    Late
+    Observe
+}
+
+// --- names and literals --------------------------------------------------------------------------
+
+// `snake` in UpperCamelCase: `on_move` is `OnMove`. Names are ASCII, as Calx's are.
+fn camel(snake: String) -> String {
+    var out = List<u8>()
+    var up = true
+    for b in snake.to_bytes() {
+        if b == 95 {
+            up = true
+            continue
+        }
+        out.push(if up and b >= 97 and b <= 122 { b - 32 } else { b })
+        up = false
+    }
+    return String.from_utf8(out) ?? snake.copy()
+}
+
+// `name` in SCREAMING_SNAKE_CASE, for a constant: `player_join` is `PLAYER_JOIN`.
+fn upper(name: String) -> String {
+    var out = List<u8>()
+    for b in name.to_bytes() {
+        if b >= 97 and b <= 122 {
+            out.push(b - 32)
+        } else if (b >= 65 and b <= 90) or (b >= 48 and b <= 57) {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+    }
+    return String.from_utf8(out) ?? name.copy()
+}
+
+// FNV-1a of `s`, below 2^31: the callback and channel numbers parts are told apart by, which stay
+// the same across builds.
+fn fnv(s: String) -> u32 {
+    var h: u32 = 2166136261
+    for b in s.to_bytes() {
+        h = (h ^ u32(b)) * 16777619
+    }
+    return h & 0x7fffffff
+}
+
+// `s` as a Calx string literal.
+fn quote(s: String) -> String {
+    var out = String("\"")
+    for c in s.runes() {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '{' {
+            out.push_str("\\\{")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('"')
+    return out
+}
+
+// The text a string literal argument of a field's attribute holds, as written: `"old"` is `old`.
+fn literal(arg: String, what: String) -> String ! String {
+    if arg.len() < 2 or not arg.starts_with("\"") or not arg.ends_with("\"") {
+        fail "{what} takes a string literal, not `{arg}`"
+    }
+    return arg[1..arg.len() - 1].copy()
+}
+
+// Whether `f` has the field attribute `name`.
+fn has_attr(f: Field, name: str) -> bool {
+    for a in f.attributes {
+        if a.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+// The names a stored field is read under: its own, then each `@was` gave it, newest first.
+fn names_of(f: Field) -> List<String> ! String {
+    var out: List<String> = [f.name.copy()]
+    for a in f.attributes {
+        if a.name == "was" {
+            if a.args.is_empty() {
+                fail "`@was` on `{f.name}` needs the field's old name"
+            }
+            for arg in a.args {
+                out.push(try literal(arg, "`@was` on `{f.name}`"))
+            }
+        }
+    }
+    return out
+}
+
+fn names_list(names: List<String>) -> String {
+    var out = String("[")
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(quote(names[i]))
+    }
+    out.push(']')
+    return out
+}
+
+// A parameter's type, without the `RegionCtx`-style path a plugin may write it with.
+fn type_name(t: TypeRef) -> String {
+    let n = t.name.copy()
+    if let at = n.find_last(".") {
+        return n[at + 1..].copy()
+    }
+    return n
+}
+
+// The scope a handler's first parameter asks for: `RegionCtx`, `GlobalCtx`, `NetCtx` or
+// `WorldgenCtx`, or `u64` for the raw token.
+fn scope_of(d: FnDecl, what: str) -> String ! String {
+    if d.params.is_empty() {
+        fail "`{what}` on `{d.name}` needs its first parameter to be its context, such as `ctx: RegionCtx`"
+    }
+    let t = type_name(d.params[0].ty)
+    if t == "RegionCtx" or t == "GlobalCtx" or t == "NetCtx" or t == "WorldgenCtx" or t == "u64" {
+        return t
+    }
+    fail "`{what}` on `{d.name}` needs its first parameter to be a context, `RegionCtx`, `GlobalCtx`, `NetCtx` or `WorldgenCtx`, not `{d.params[0].ty.text}`"
+}
+
+// The context value `scope` names, made from `token`.
+fn ctx_of(scope: String) -> String {
+    if scope == "u64" {
+        return String("token")
+    }
+    return "{scope} \{ token: token \}"
+}
+
+// How the code calls a handler that may fail with `AbiError`: the call, then where its failure's
+// status goes.
+fn status_call(d: FnDecl, call: String) -> String {
+    if not d.can_fail {
+        return #"
+                #{call}
+                return some(0)
+        "#
+    }
+    return #"
+                return match #{call} {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+        "#
+}
+
+// --- NBT of fields -------------------------------------------------------------------------------
+
+// The code being written: helper functions for the nested lists and maps of fields, and the names
+// it imports.
+struct Gen {
+    owner: String
+    helpers: String
+    next: usize
+    kit: List<String>
+    sdk: List<String>
+}
+
+impl Gen {
+    fn new(owner: String) -> Gen {
+        return Gen { owner: owner.copy(), helpers: String(), next: 0, kit: [], sdk: [] }
+    }
+
+    fn use_kit(mut self, name: String) {
+        if not self.kit.contains(name) {
+            self.kit.push(name.copy())
+        }
+    }
+
+    fn use_sdk(mut self, name: String) {
+        if not self.sdk.contains(name) {
+            self.sdk.push(name.copy())
+        }
+    }
+
+    // The imports the code needs.
+    fn imports(self) -> String {
+        var out = String("import std.nbt.\{Tag\}\n")
+        if not self.kit.is_empty() {
+            out.push_str("import calcite.kit.\{{self.kit.join(", ")}\}\n")
+        }
+        if not self.sdk.is_empty() {
+            out.push_str("import calcite.\{{self.sdk.join(", ")}\}\n")
+        }
+        return out
+    }
+
+    fn helper_name(mut self, what: str) -> String {
+        self.next += 1
+        return "{what}_{self.owner.to_lower_root()}_{self.next}"
+    }
+
+    // An expression that's `x`, of type `t`, as a tag.
+    fn put(mut self, t: TypeRef, x: String) -> String ! String {
+        if t.kind != TypeKind.Named {
+            fail "`{t.text}` can't be stored yet; use a struct with `@nbt`, a list or a map"
+        }
+        if t.name == "String" {
+            return "Tag.String({x}.copy())"
+        }
+        if t.name == "List" and t.args.len() == 1 {
+            let inner = try self.put(t.args[0], String("x"))
+            let name = self.helper_name("nbt_put")
+            self.helpers.push_str(#"
+                fn #{name}(xs: #{t.text}) -> Tag {
+                    var items = List<Tag>()
+                    for x in xs {
+                        items.push(#{inner})
+                    }
+                    return Tag.List(items)
+                }
+                "#)
+            self.helpers.push('\n')
+            return "{name}({x})"
+        }
+        if (t.name == "SortedMap" or t.name == "LinkedMap" or t.name == "Map") and t.args.len() == 2 {
+            if t.args[0].text != "String" {
+                fail "`{t.text}` can't be stored: a stored map's keys are `String`s"
+            }
+            let inner = try self.put(t.args[1], String("v"))
+            let name = self.helper_name("nbt_put")
+            // A `Map`'s order isn't fixed, so its keys are sorted, and the bytes stored stay the same.
+            if t.name == "Map" {
+                self.helpers.push_str(#"
+                    fn #{name}(xs: #{t.text}) -> Tag {
+                        var keys = List<String>()
+                        for (k, _) in xs {
+                            keys.push(k.copy())
+                        }
+                        keys.sort()
+                        var m = LinkedMap<String, Tag>()
+                        for k in keys {
+                            let v = xs[k]
+                            m.insert(k.copy(), #{inner})
+                        }
+                        return Tag.Compound(m)
+                    }
+                    "#)
+                self.helpers.push('\n')
+            } else {
+                self.helpers.push_str(#"
+                    fn #{name}(xs: #{t.text}) -> Tag {
+                        var m = LinkedMap<String, Tag>()
+                        for (k, v) in xs {
+                            m.insert(k.copy(), #{inner})
+                        }
+                        return Tag.Compound(m)
+                    }
+                    "#)
+                self.helpers.push('\n')
+            }
+            return "{name}({x})"
+        }
+        if not t.args.is_empty() {
+            fail "`{t.text}` can't be stored yet; use a struct with `@nbt`, a list or a map"
+        }
+        self.use_kit("Nbt")
+        return "{x}.to_nbt()"
+    }
+
+    // An expression that's the `t` the tag `x` holds, inside a function that fails with a
+    // `String`.
+    fn get(mut self, t: TypeRef, x: String) -> String ! String {
+        if t.kind != TypeKind.Named {
+            fail "`{t.text}` can't be stored yet; use a struct with `@nbt`, a list or a map"
+        }
+        if t.name == "String" {
+            self.use_kit("nbt_str")
+            return "(try nbt_str({x}))"
+        }
+        if t.name == "List" and t.args.len() == 1 {
+            let inner = try self.get(t.args[0], String("item"))
+            let name = self.helper_name("nbt_get")
+            self.helpers.push_str(#"
+                fn #{name}(tag: Tag) -> #{t.text} ! String {
+                    var out = #{t.text}()
+                    match tag {
+                        Tag.List(items) => {
+                            for item in items {
+                                out.push(#{inner})
+                            }
+                        },
+                        _ => fail "{tag.kind_name()} where a list was expected",
+                    }
+                    return out
+                }
+                "#)
+            self.helpers.push('\n')
+            return "(try {name}({x}))"
+        }
+        if (t.name == "SortedMap" or t.name == "LinkedMap" or t.name == "Map") and t.args.len() == 2 {
+            if t.args[0].text != "String" {
+                fail "`{t.text}` can't be stored: a stored map's keys are `String`s"
+            }
+            let inner = try self.get(t.args[1], String("v"))
+            let name = self.helper_name("nbt_get")
+            self.helpers.push_str(#"
+                fn #{name}(tag: Tag) -> #{t.text} ! String {
+                    var out = #{t.text}()
+                    match tag {
+                        Tag.Compound(m) => {
+                            for (k, v) in m {
+                                out.insert(k.copy(), #{inner})
+                            }
+                        },
+                        _ => fail "{tag.kind_name()} where a compound was expected",
+                    }
+                    return out
+                }
+                "#)
+            self.helpers.push('\n')
+            return "(try {name}({x}))"
+        }
+        if not t.args.is_empty() {
+            fail "`{t.text}` can't be stored yet; use a struct with `@nbt`, a list or a map"
+        }
+        self.use_kit("Nbt")
+        return "(try {t.text}.from_nbt({x}))"
+    }
+
+    // The statements that put each field of `self` in the compound `m`.
+    fn encode(mut self, fields: List<Field>) -> String ! String {
+        var out = String()
+        for f in fields {
+            if f.ty.kind == TypeKind.Optional {
+                let put = try self.put(f.ty.args[0], String("v"))
+                out.push_str(#"
+                    if let v = self.#{f.name} {
+                        m.insert(String("#{f.name}"), #{put})
+                    }
+                    "#)
+                out.push('\n')
+            } else {
+                let put = try self.put(f.ty, "self.{f.name}")
+                out.push_str(#"
+                    m.insert(String("#{f.name}"), #{put})
+                    "#)
+                out.push('\n')
+            }
+        }
+        return out
+    }
+
+    // A struct literal's fields read from the compound `m`: under each field's name or its `@was`
+    // names, at its default where it's missing, `none` for an optional, and failing where a field
+    // with neither is missing.
+    fn decode(mut self, fields: List<Field>) -> String ! String {
+        self.use_kit("pick")
+        var out = String()
+        for f in fields {
+            let names = names_list(try names_of(f))
+            var got = String()
+            var missing = String()
+            if f.ty.kind == TypeKind.Optional {
+                got = "some({try self.get(f.ty.args[0], String("m[k]"))})"
+                missing = String("none")
+            } else {
+                got = try self.get(f.ty, String("m[k]"))
+                missing = if f.default.is_empty() { "fail \"{f.name} is missing\"" } else { f.default.copy() }
+            }
+            out.push_str(#"
+                #{f.name}: match pick(m, #{names}) {
+                    some(k) => #{got},
+                    none => #{missing},
+                },
+                "#)
+            out.push('\n')
+        }
+        return out
+    }
+}
+
+// The fields of `d` that stored or sent values may have: each needs a default unless `allow_bare`,
+// so a blank one can be made.
+fn check_fields(d: StructDecl, what: str, allow_bare: bool) ! String {
+    if not d.generics.is_empty() {
+        fail "`{what}` can't go on a generic struct"
+    }
+    if allow_bare {
+        return
+    }
+    for f in d.fields {
+        if f.default.is_empty() and f.ty.kind != TypeKind.Optional {
+            fail "`{what}` makes a blank `{d.name}` from its defaults, so `{f.name}` needs one"
+        }
+    }
+}
+
+// `impl Nbt` for `d`, from its fields.
+fn nbt_impl(g: mut Gen, d: StructDecl) -> String ! String {
+    let put = try g.encode(d.fields)
+    let get = try g.decode(d.fields)
+    g.use_kit("Nbt")
+    g.use_kit("compound")
+    return #"
+        impl Nbt for #{d.name} {
+            fn to_nbt(self) -> Tag {
+                var m = LinkedMap<String, Tag>()
+                #{put}
+                return Tag.Compound(m)
+            }
+
+            fn from_nbt(tag: Tag) -> #{d.name} ! String {
+                let m = try compound(tag)
+                return #{d.name} {
+                    #{get}
+                }
+            }
+        }
+        "#
+}
+
+// --- @nbt, @save, @session -----------------------------------------------------------------------
+
+/// Stores a struct as an NBT compound, a key per field, so it can be a field of a stored record
+/// or a message. Fields read under their `@was` names too.
+@attribute("was")
+pub fn nbt(decl: StructDecl) -> Generated ! String {
+    try check_fields(decl, "@nbt", true)
+    var g = Gen.new(decl.name)
+    let body = try nbt_impl(mut g, decl)
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(g.helpers.copy())
+    return out
+}
+
+fn record(decl: StructDecl, what: str, lifetime: u32, per: Owner, version: i32, migrator: String) -> Generated ! String {
+    try check_fields(decl, what, false)
+    if version < 1 {
+        fail "`{what}`'s version starts at 1"
+    }
+    var g = Gen.new(decl.name)
+    let put = try g.encode(decl.fields)
+    let get = try g.decode(decl.fields)
+    for n in ["Nbt", "Part", "Per", "Stored", "TickCtx", "compound", "forget as forget_record", "load as load_record", "save as save_record"] {
+        g.use_kit(String(n))
+    }
+    g.use_sdk("AbiError")
+    let migrates = if migrator.is_empty() {
+        String()
+    } else {
+        #"
+            fn record_migrate(from: i32, m: mut LinkedMap<String, Tag>) ! String {
+                try #{migrator}(from, mut m)
+            }
+        "#
+    }
+    let (param, per_value) = match per {
+        Owner.Global => (String(), String("Per.Global")),
+        Owner.Player => {
+            g.use_sdk("Player")
+            (String(", owner: Player"), String("Per.Player(owner)"))
+        },
+        Owner.Entity => {
+            g.use_sdk("Entity")
+            (String(", owner: Entity"), String("Per.Entity(owner)"))
+        },
+        Owner.Chunk => {
+            g.use_sdk("Chunk")
+            (String(", owner: Chunk"), String("Per.Chunk(owner)"))
+        },
+        Owner.World => {
+            g.use_sdk("World")
+            (String(", owner: World"), String("Per.World(owner)"))
+        },
+    }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl Stored for #{n} {
+            const RECORD = "#{n}"
+            const LIFETIME = #{lifetime}
+            const VERSION = #{version}
+
+            fn record_blank() -> #{n} {
+                return #{n}()
+            }
+
+            fn record_encode(self) -> LinkedMap<String, Tag> {
+                var m = LinkedMap<String, Tag>()
+                #{put}
+                return m
+            }
+
+            fn record_decode(m: LinkedMap<String, Tag>) -> #{n} ! String {
+                return #{n} {
+                    #{get}
+                }
+            }
+            #{migrates}
+        }
+
+        impl Nbt for #{n} {
+            fn to_nbt(self) -> Tag {
+                return Tag.Compound(self.record_encode())
+            }
+
+            fn from_nbt(tag: Tag) -> #{n} ! String {
+                return try #{n}.record_decode(try compound(tag))
+            }
+        }
+
+        impl Part for #{n} {}
+
+        impl #{n} {
+            /// The record, or a blank one where there's none yet.
+            pub fn of<C: TickCtx>(c: C#{param}) -> #{n} ! AbiError {
+                return try load_record<C, #{n}>(c, #{per_value})
+            }
+
+            /// Stores the record.
+            pub fn put<C: TickCtx>(self, c: C#{param}) ! AbiError {
+                try save_record<C, #{n}>(c, #{per_value}, self)
+            }
+
+            /// Removes the record.
+            pub fn clear<C: TickCtx>(c: C#{param}) ! AbiError {
+                try forget_record<C, #{n}>(c, #{per_value})
+            }
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
+}
+
+/// Data the host saves beside the world for each `per` (D36): with autosaves, at shutdown and in
+/// the rescue journal, moving with its owner across regions. `version` goes up when its fields
+/// change; a record stored at an older one passes through the function `migrate` names,
+/// `fn(from: i32, m: mut LinkedMap<String, Tag>) ! String`, and fields renamed keep their old
+/// names in `@was("old")`. Writes `of`, `put` and `clear`.
+@attribute("was")
+pub fn save(decl: StructDecl, per: Owner = Owner.Player, version: i32 = 1, migrator: String = "") -> Generated ! String {
+    return try record(decl, "@save", 0, per, version, migrator)
+}
+
+/// Data the host keeps in memory for each `per` until it goes away or the server stops, carried
+/// through hot restarts. As `@save` otherwise.
+@attribute("was")
+pub fn session(decl: StructDecl, per: Owner = Owner.Player, version: i32 = 1, migrator: String = "") -> Generated ! String {
+    return try record(decl, "@session", 1, per, version, migrator)
+}
+
+/// Marks a function as a record's migration, `fn(from: i32, m: mut LinkedMap<String, Tag>) !
+/// String`, which brings a compound stored at version `from` up to the record's version.
+/// `@save(migrator: "name")` names it.
+@attribute
+pub fn migrate(decl: FnDecl) -> Generated ! String {
+    if decl.params.len() != 2 or decl.params[0].ty.text != "i32" or not decl.params[1].ty.text.contains("LinkedMap") or not decl.can_fail {
+        fail "`@migrate` goes on `fn {decl.name}(from: i32, m: mut LinkedMap<String, Tag>) ! String`"
+    }
+    return Generated.new()
+}
+
+// --- @config -------------------------------------------------------------------------------------
+
+/// The plugin's config, `plugins/<id>/config.toml`, a key per field at its default, with its doc
+/// comment above it. The host writes the defaults on the first run and adds keys an older file
+/// lacks; a reload takes effect at the barrier. Fields marked `@derived` aren't in the file, and
+/// the config's own `fn derive(mut self)` sets them after it's read. Writes `get`.
+@attribute("derived")
+pub fn config(decl: StructDecl) -> Generated ! String {
+    try check_fields(decl, "@config", false)
+    var g = Gen.new(decl.name)
+    for n in ["Configured", "Part", "TickCtx", "config_table", "toml_line", "write_default_config", "config as read_config"] {
+        g.use_kit(String(n))
+    }
+    g.use_sdk("AbiError")
+    g.use_sdk("GlobalCtx")
+    var reads = String()
+    var lines = String()
+    var derived = false
+    for f in decl.fields {
+        if has_attr(f, "derived") {
+            derived = true
+            continue
+        }
+        let key = quote(f.name)
+        let ty = f.ty.text.copy()
+        let doc = quote(f.doc)
+        var read = String()
+        var value = String()
+        if ty == "bool" {
+            g.use_kit("toml_bool_at")
+            read = "(try toml_bool_at(m, {key}))"
+            value = "Toml.Bool(c.{f.name})"
+        } else if ty == "i8" or ty == "i16" or ty == "i32" or ty == "i64" or ty == "u8" or ty == "u16" or ty == "u32" {
+            g.use_kit("toml_int_at")
+            read = "(try toml_int_at(m, {key}, i64({ty}.MIN), i64({ty}.MAX))).map(|n| {ty}.wrap(n))"
+            value = "Toml.Int(i64(c.{f.name}))"
+        } else if ty == "f64" or ty == "f32" {
+            g.use_kit("toml_float_at")
+            read = if ty == "f64" { "(try toml_float_at(m, {key}))" } else { "(try toml_float_at(m, {key})).map(|x| f32.nearest(x))" }
+            value = "Toml.Float(f64(c.{f.name}))"
+        } else if ty == "String" {
+            g.use_kit("toml_str_at")
+            read = "(try toml_str_at(m, {key}))"
+            value = "Toml.Str(c.{f.name}.copy())"
+        } else if ty == "List<String>" {
+            g.use_kit("toml_strs_at")
+            read = "(try toml_strs_at(m, {key}))"
+            value = "Toml.Array(c.{f.name}.map(|s| Toml.Str(s.copy())))"
+        } else if ty == "List<i64>" {
+            g.use_kit("toml_ints_at")
+            read = "(try toml_ints_at(m, {key}))"
+            value = "Toml.Array(c.{f.name}.map(|n| Toml.Int(n)))"
+        } else {
+            fail "`@config` reads `bool`, integers, floats, `String`, `List<String>` and `List<i64>`, not `{ty}` of `{f.name}`; mark it `@derived` to set it in `derive`"
+        }
+        reads.push_str(#"
+                if let v = #{read} {
+                    out.#{f.name} = v
+                }
+            "#)
+        reads.push('\n')
+        lines.push_str(#"
+                text.push_str(toml_line(#{doc}, #{key}, #{value}))
+            "#)
+        lines.push('\n')
+    }
+    let derive_call = if derived { String("out.derive()") } else { String() }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(String("import std.toml.\{Toml\}"))
+    out.add(#"
+        impl Configured for #{n} {
+            fn config_from_text(text: String) -> #{n} ! String {
+                let m = try config_table(text)
+                var out = #{n}()
+                #{reads}
+                #{derive_call}
+                return out
+            }
+
+            fn config_default_text() -> String {
+                let c = #{n}()
+                var text = String()
+                #{lines}
+                return text
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                try write_default_config<#{n}>(ctx)
+            }
+        }
+
+        impl #{n} {
+            /// The config as of this tick.
+            pub fn get<C: TickCtx>(c: C) -> #{n} ! AbiError {
+                return try read_config<C, #{n}>(c)
+            }
+        }
+        "#)
+    return out
+}
+
+// --- @permission ---------------------------------------------------------------------------------
+
+/// A permission node, such as `homes.use`, with who has it by default: `Access.Everyone`,
+/// `Access.Op` with the operator `level` it needs (1 to 4), or `Access.Nobody`. A permission
+/// provider plugin can answer for it instead. Goes on an empty struct, which gets `NODE` and
+/// `check`.
+@attribute
+pub fn permission(decl: StructDecl, node: String, default: Access = Access.Everyone, level: i32 = 1) -> Generated ! String {
+    if node.is_empty() or node.contains(" ") {
+        fail "`@permission` needs a node without spaces, such as `homes.use`"
+    }
+    if level < 1 or level > 4 {
+        fail "`@permission`'s operator level is 1 to 4, not {level}"
+    }
+    let granted = match default {
+        Access.Everyone => 0,
+        Access.Op => level,
+        Access.Nobody => 5,
+    }
+    var g = Gen.new(decl.name)
+    g.use_kit("Part")
+    g.use_kit("LiveCtx")
+    g.use_kit("has_permission")
+    g.use_sdk("AbiError")
+    g.use_sdk("GlobalCtx")
+    g.use_sdk("Player")
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl #{n} {
+            /// The node.
+            pub fn node() -> str {
+                return #{quote(node)}
+            }
+
+            /// Whether `p` has the node, asking the permission provider if one is claimed.
+            pub fn check<C: LiveCtx>(c: C, p: Player) -> bool ! AbiError {
+                return try has_permission(c, p, String(#{quote(node)}))
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                try ctx.permission_register(String(#{quote(node)}), #{granted})
+            }
+        }
+        "#)
+    return out
+}
+
+// --- @command ------------------------------------------------------------------------------------
+
+/// A command, `name`, run by the function: its first parameter the context, `ctx: RegionCtx` for a
+/// command players run in their region or `ctx: GlobalCtx` for one the console and RCON run too,
+/// then optionally `src: Source`, then its arguments, each a Brigadier argument by its type:
+/// `bool`, `i32`, `i64`, `f32`, `f64`, `String` (a word), `Phrase`, `Greedy`, `Player`,
+/// `BlockPos`, `Vec3`, `Uuid`, or a type of the plugin's own with `Argument`, which reads it and
+/// suggests. Arguments with defaults are optional. A failure with `Text` is shown to the sender
+/// in red, and a `Text` returned in white. `requires` names the permission node it needs, and `aliases`
+/// other names, between commas.
+@attribute
+pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "") -> Generated ! String {
+    let scope = try scope_of(decl, "@command")
+    if scope != "RegionCtx" and scope != "GlobalCtx" {
+        fail "`@command` on `{decl.name}` runs in a region (`ctx: RegionCtx`) or the global phase (`ctx: GlobalCtx`)"
+    }
+    if name.is_empty() or name.contains(" ") {
+        fail "`@command` needs a name without spaces"
+    }
+    if decl.can_fail and type_name(decl.error) != "Text" {
+        fail "`@command` on `{decl.name}` fails with `Text`, the message the sender sees, not `{decl.error.text}`"
+    }
+    let part = camel(decl.name)
+    var g = Gen.new(part)
+    for k in ["CommandInput", "Part", "Text", "arg_spec", "command_spec", "is_command", "need", "reply", "suggest", "parser_of"] {
+        g.use_kit(String(k))
+    }
+    g.use_sdk("AbiError")
+    g.use_sdk("GlobalCtx")
+    g.use_sdk(scope.copy())
+    var specs = String()
+    var reads = String()
+    var asks = String()
+    var call_args = List<String>()
+    var first_optional: i32 = -1
+    var at: i32 = 0
+    for i in 1..decl.params.len() {
+        let p = decl.params[i].copy()
+        let ty = type_name(p.ty)
+        if ty == "Source" and p.ty.kind == TypeKind.Named {
+            call_args.push(String("cmd.sender"))
+            continue
+        }
+        let optional = not p.default.is_empty() or p.ty.kind == TypeKind.Optional
+        if optional and first_optional < 0 {
+            first_optional = at
+        } else if not optional and first_optional >= 0 {
+            fail "`{decl.name}`'s argument `{p.name}` comes after an optional one, so it needs a default too"
+        }
+        at += 1
+        let base = if p.ty.kind == TypeKind.Optional { p.ty.args[0].copy() } else { p.ty.copy() }
+        let bt = type_name(base)
+        let key = quote(p.name)
+        var read = String()
+        if bt == "String" {
+            g.use_kit("arg_text")
+            read = "(try arg_text(cmd, {key}))"
+            specs.push_str(#"
+                    let (parser_#{p.name}, props_#{p.name}) = parser_of("String")
+                    args.push(arg_spec(#{key}, parser_#{p.name}, props_#{p.name}, false))
+                "#)
+            specs.push('\n')
+        } else if bt == "Player" {
+            g.use_kit("arg_player")
+            read = "(try arg_player(cmd, {key}))"
+            specs.push_str(#"
+                    let (parser_#{p.name}, props_#{p.name}) = parser_of("Player")
+                    args.push(arg_spec(#{key}, parser_#{p.name}, props_#{p.name}, false))
+                "#)
+            specs.push('\n')
+        } else if bt == "bool" or bt == "i32" or bt == "i64" or bt == "f32" or bt == "f64" or bt == "Phrase" or bt == "Greedy" or bt == "BlockPos" or bt == "Vec3" or bt == "Uuid" {
+            g.use_kit("arg_value")
+            read = "(try arg_value<{base.text}>(cmd, {key}))"
+            specs.push_str(#"
+                    let (parser_#{p.name}, props_#{p.name}) = parser_of("#{bt}")
+                    args.push(arg_spec(#{key}, parser_#{p.name}, props_#{p.name}, false))
+                "#)
+            specs.push('\n')
+        } else {
+            g.use_kit("arg_parsed")
+            g.use_kit("string_parser")
+            read = "(try arg_parsed<{base.text}>(cmd, {key}))"
+            specs.push_str(#"
+                    args.push(arg_spec(#{key}, string_parser(#{base.text}.READS), LinkedMap<String, Tag>(), true))
+                "#)
+            specs.push('\n')
+            asks.push_str(#"
+                    if arg == #{key} {
+                        return match suggest(ctx, #{base.text}.suggest_arg(partial)) {
+                            ok => some(0),
+                            err(fault) => some(fault.code),
+                        }
+                    }
+                "#)
+            asks.push('\n')
+        }
+        if p.ty.kind == TypeKind.Optional {
+            reads.push_str("        let {p.name} = {read}\n")
+        } else if not p.default.is_empty() {
+            reads.push_str("        let {p.name} = {read} ?? {p.default}\n")
+        } else {
+            reads.push_str("        let {p.name} = try need({read}, {key})\n")
+        }
+        call_args.push(p.name.copy())
+    }
+    let call = "{decl.name}(ctx, {call_args.join(", ")})"
+    let fn_call = if call_args.is_empty() { "{decl.name}(ctx)" } else { call }
+    var run = String()
+    if decl.result.kind != TypeKind.Tuple {
+        if type_name(decl.result) != "Text" {
+            fail "`@command` on `{decl.name}` returns nothing or `Text`, the reply, not `{decl.result.text}`"
+        }
+        let got = if decl.can_fail { "try {fn_call}" } else { fn_call.copy() }
+        run = #"
+                let shown = #{got}
+                return some(shown)
+        "#
+    } else {
+        let got = if decl.can_fail { "try {fn_call}" } else { fn_call.copy() }
+        run = #"
+                #{got}
+                return none
+        "#
+    }
+    var paths = List<String>()
+    paths.push(name.copy())
+    if not aliases.is_empty() {
+        for a in aliases.split(",") {
+            let t = a.trim()
+            if not t.is_empty() {
+                paths.push(t.copy())
+            }
+        }
+    }
+    var registers = String()
+    var matches = List<String>()
+    for p in paths {
+        registers.push_str(#"
+                _ = try ctx.command_register(command_spec([String(#{quote(p)})], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}"))
+            "#)
+        registers.push('\n')
+        matches.push("cmd.command == {quote(p)}")
+    }
+    // A suggestion request for an argument the plugin doesn't read itself gets none.
+    let suggests = if asks.is_empty() {
+        String("if cmd.suggest != none \{\n                    return some(0)\n                \}")
+    } else {
+        #"
+                if let (arg, partial) = cmd.suggest {
+                    #{asks}
+                    return some(0)
+                }
+        "#
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the command `#{name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The command's name.
+            pub fn name() -> str {
+                return #{quote(name)}
+            }
+
+            // Reads the arguments and runs the command: the reply, if it has one.
+            fn run(ctx: #{scope}, cmd: CommandInput) -> Text? ! Text {
+        #{reads}
+                #{run}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                var args = List<Tag>()
+                #{specs}
+                #{registers}
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if not is_command(kind) {
+                    return none
+                }
+                let cmd = match CommandInput.read(data) {
+                    ok(c) => c,
+                    err(_) => return none,
+                }
+                if not (#{matches.join(" or ")}) {
+                    return none
+                }
+                let ctx = #{scope} { token: token }
+                #{suggests}
+                return match #{part}.run(ctx, cmd) {
+                    ok(shown) => {
+                        if let t = shown {
+                            if let err(e) = reply(ctx, t, false) {
+                                return some(e.code)
+                            }
+                        }
+                        some(0)
+                    },
+                    err(t) => {
+                        if let err(e) = reply(ctx, t, true) {
+                            return some(e.code)
+                        }
+                        some(0)
+                    },
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+// --- @on, @every, @task, @io, @override, @export_service -----------------------------------------
+
+/// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
+/// context of the event's scope, at `priority`. An event no plugin handles costs nothing.
+@attribute
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> Generated ! String {
+    let scope = try scope_of(decl, "@on")
+    if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
+        fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
+    }
+    let part = camel(decl.name)
+    let constant = "EVENT_{upper(name)}"
+    let prio = match priority {
+        Priority.Early => "PRIORITY_EARLY",
+        Priority.Normal => "PRIORITY_NORMAL",
+        Priority.Late => "PRIORITY_LATE",
+        Priority.Observe => "PRIORITY_OBSERVE",
+    }
+    var g = Gen.new(part)
+    g.use_kit("Event")
+    g.use_kit("Part")
+    for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", prio] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(constant.copy())
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                _ = try ctx.event_subscribe(#{constant}, #{prio})
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_EVENT or target != u64(#{constant}) {
+                    return none
+                }
+                let ev = match Event.read(#{constant}, data) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, ev)")}
+            }
+        }
+        "#)
+    return out
+}
+
+/// Runs the function, `fn(ctx: GlobalCtx)`, every `ticks` ticks in the global phase, the first
+/// time after `delay` ticks, from when the plugin loads.
+@attribute
+pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
+    let scope = try scope_of(decl, "@every")
+    if scope != "GlobalCtx" or decl.params.len() != 1 {
+        fail "`@every` goes on `fn {decl.name}(ctx: GlobalCtx)`"
+    }
+    if ticks == 0 {
+        fail "`@every` needs at least 1 tick"
+    }
+    let part = camel(decl.name)
+    let cb = fnv("every:{decl.name}")
+    var g = Gen.new(part)
+    for k in ["Part", "TaskOn", "schedule"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_TASK", "GlobalCtx"] {
+        g.use_sdk(String(s))
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the timer `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The task's callback number.
+            pub fn callback() -> u32 {
+                return #{cb}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                _ = try schedule(ctx, TaskOn.Global, #{delay}, #{ticks}, #{cb}, [])
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_TASK or target != #{cb} or data.len() > 0 {
+                    return none
+                }
+                #{status_call(decl, "{decl.name}(GlobalCtx \{ token: token \})")}
+            }
+        }
+        "#)
+    return out
+}
+
+/// A task the plugin schedules with the part's `after`: the function, `fn(ctx, captures:
+/// List<u8>)`, runs in whichever region what it follows is in, or the global phase, with what was
+/// captured.
+@attribute
+pub fn task(decl: FnDecl) -> Generated ! String {
+    let scope = try scope_of(decl, "@task")
+    if (scope != "RegionCtx" and scope != "GlobalCtx") or decl.params.len() != 2 or decl.params[1].ty.text != "List<u8>" {
+        fail "`@task` goes on `fn {decl.name}(ctx: RegionCtx, captures: List<u8>)` or the same with `GlobalCtx`"
+    }
+    let part = camel(decl.name)
+    let cb = fnv("task:{decl.name}")
+    var g = Gen.new(part)
+    for k in ["Part", "TaskOn", "TickCtx", "schedule"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_TASK", "Task"] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(scope.copy())
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the task `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The task's callback number.
+            pub fn callback() -> u32 {
+                return #{cb}
+            }
+
+            /// Schedules the task after `delay` ticks, then every `period` ticks unless it's 0,
+            /// following `on`.
+            pub fn after<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, captures: List<u8>) -> Task ! AbiError {
+                return try schedule(c, on, delay, period, #{cb}, captures)
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_TASK or target != #{cb} {
+                    return none
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, data)")}
+            }
+        }
+        "#)
+    return out
+}
+
+/// Handles async completions with the part's `CALLBACK`: the function, `fn(ctx, r: IoResult)`,
+/// gets the result the host recorded, so `--replay` gives it again (D21).
+@attribute
+pub fn io(decl: FnDecl) -> Generated ! String {
+    let scope = try scope_of(decl, "@io")
+    if (scope != "RegionCtx" and scope != "GlobalCtx") or decl.params.len() != 2 or type_name(decl.params[1].ty) != "IoResult" {
+        fail "`@io` goes on `fn {decl.name}(ctx: RegionCtx, r: IoResult)` or the same with `GlobalCtx`"
+    }
+    let part = camel(decl.name)
+    let cb = fnv("io:{decl.name}")
+    var g = Gen.new(part)
+    for k in ["IoResult", "Part", "result", "u64_le"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AsyncOp", "CALL_KIND_ASYNC"] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(scope.copy())
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the async completion handler `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The callback number to start operations with.
+            pub fn callback() -> u32 {
+                return #{cb}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_ASYNC or target != #{cb} {
+                    return none
+                }
+                let ctx = #{scope} { token: token }
+                let r = match result(ctx, AsyncOp { raw: u64_le(data) }) {
+                    ok(v) => v,
+                    err(e) => return some(e.code),
+                }
+                #{status_call(decl, "{decl.name}(ctx, r)")}
+            }
+        }
+        "#)
+    return out
+}
+
+/// Claims a game system as its provider: `provider` by name, such as `mob_ai` or `permissions`,
+/// for `target`, such as `minecraft:zombie` or `*`, wrapping the next provider or replacing it
+/// (`replace: true`), at `priority`. The function, `fn(ctx, op: u32, input: List<u8>) -> List<u8>`,
+/// answers each operation.
+@attribute
+pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: bool = false, priority: i32 = 0) -> Generated ! String {
+    let scope = try scope_of(decl, "@override")
+    if decl.params.len() != 3 or decl.params[1].ty.text != "u32" or decl.params[2].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
+        fail "`@override` goes on `fn {decl.name}(ctx: {scope}, op: u32, input: List<u8>) -> List<u8>`"
+    }
+    let part = camel(decl.name)
+    let constant = "PROVIDER_{upper(provider)}"
+    let mode = if replace { "PROVIDER_MODE_REPLACE" } else { "PROVIDER_MODE_WRAP" }
+    var g = Gen.new(part)
+    for k in ["Part", "output", "recall", "remember", "u64_le"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_PROVIDER", "GlobalCtx", mode] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(constant.copy())
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+    }
+    let key = quote("calcite:provider:{decl.name}")
+    let result = if decl.can_fail {
+        #"
+                let answer = match #{decl.name}(ctx, op, rest) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let answer = {decl.name}(ctx, op, rest)\n"
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the `#{provider}` provider `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                let claimed = try ctx.provider_claim(#{constant}, String(#{quote(target)}), #{mode}, #{priority})
+                try remember(ctx.token, String(#{key}), claimed.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_PROVIDER or recall(token, String(#{key})) != some(target) or data.len() < 4 {
+                    return none
+                }
+                let op = u32.wrap(u64_le(data[0..4]))
+                let rest = data[4..]
+                let ctx = #{ctx_of(scope)}
+        #{result}
+                return match output(ctx, answer) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+/// Exports the function as a service other plugins call by `name` and a semantic `version`:
+/// `fn(ctx, input: List<u8>) -> List<u8>`, in the caller's scope.
+@attribute
+pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> Generated ! String {
+    let scope = try scope_of(decl, "@export_service")
+    if decl.params.len() != 2 or decl.params[1].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
+        fail "`@export_service` goes on `fn {decl.name}(ctx: {scope}, input: List<u8>) -> List<u8>`"
+    }
+    let part = camel(decl.name)
+    var g = Gen.new(part)
+    for k in ["Part", "output", "recall", "remember"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx"] {
+        g.use_sdk(String(s))
+    }
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+    }
+    let key = quote("calcite:service:{name}")
+    let answer = if decl.can_fail {
+        #"
+                let answer = match #{decl.name}(ctx, rest) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let answer = {decl.name}(ctx, rest)\n"
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the service `#{name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The service's name.
+            pub fn service() -> str {
+                return #{quote(name)}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                let s = try ctx.service_export(String(#{quote(name)}), String(#{quote(version)}))
+                try remember(ctx.token, String(#{key}), s.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_SERVICE or recall(token, String(#{key})) != some(target) or data.len() < 4 {
+                    return none
+                }
+                let rest = data[4..]
+                let ctx = #{ctx_of(scope)}
+        #{answer}
+                return match output(ctx, answer) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+// --- @message, @event ----------------------------------------------------------------------------
+
+/// A message between the plugin's own instances, sent with `send` to a player's, entity's or
+/// chunk's region or the global instance, and delivered at the barrier in sender then send order
+/// (D50). The functions `region` and `global` name, `fn(ctx: RegionCtx, m: Self)` and `fn(ctx:
+/// GlobalCtx, m: Self)`, handle it where it arrives. `channel` is 0 for one from its name.
+@attribute("was")
+pub fn message(decl: StructDecl, channel: u32 = 0, region: String = "", global: String = "") -> Generated ! String {
+    try check_fields(decl, "@message", true)
+    let ch = if channel == 0 { fnv("message:{decl.name}") } else { channel }
+    var g = Gen.new(decl.name)
+    let body = try nbt_impl(mut g, decl)
+    for k in ["Delivery", "Nbt", "Part", "TickCtx", "To", "from_bytes", "send", "to_bytes"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_MESSAGE"] {
+        g.use_sdk(String(s))
+    }
+    var handlers = String()
+    for (scope, handler) in [("RegionCtx", region.copy()), ("GlobalCtx", global.copy())] {
+        if handler.is_empty() {
+            continue
+        }
+        g.use_sdk(String(scope))
+        let want = if scope == "RegionCtx" { "SCOPE_REGION" } else { "SCOPE_GLOBAL" }
+        g.use_sdk(String(want))
+        handlers.push_str(#"
+                if ((token >> 56) & 15) == u64(#{want}) {
+                    return match #{handler}(#{scope} { token: token }, m) {
+                        ok => some(0),
+                        err(fault) => some(fault.code),
+                    }
+                }
+            "#)
+        handlers.push('\n')
+    }
+    // A message no handler here takes is dropped.
+    let tail = if handlers.is_empty() { "_ = m\n                return some(0)" } else { "return some(0)" }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(#"
+        impl #{n} {
+            /// The message's channel.
+            pub fn channel() -> u32 {
+                return #{ch}
+            }
+
+            /// Sends the message to `to`.
+            pub fn send<C: TickCtx>(self, c: C, to: To, how: Delivery) ! AbiError {
+                try send(c, to, #{ch}, to_bytes(self.to_nbt()), how)
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_MESSAGE or target != #{ch} {
+                    return none
+                }
+                let tag = match from_bytes(data) {
+                    ok(t) => t,
+                    err(e) => return some(e.code),
+                }
+                let m = match #{n}.from_nbt(tag) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{handlers}
+                #{tail}
+            }
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
+}
+
+/// An event of the plugin's own, `name` in its namespace, with the struct's fields, which other
+/// plugins can subscribe to. `fire` runs its subscribers in the caller's scope.
+@attribute("was")
+pub fn event(decl: StructDecl, name: String) -> Generated ! String {
+    try check_fields(decl, "@event", true)
+    var g = Gen.new(decl.name)
+    let body = try nbt_impl(mut g, decl)
+    for k in ["Nbt", "Part", "TickCtx", "fire_event", "recall", "remember", "to_bytes"] {
+        g.use_kit(String(k))
+    }
+    g.use_sdk("AbiError")
+    g.use_sdk("GlobalCtx")
+    g.use_sdk("STATUS_NOT_FOUND")
+    var schema = String()
+    for f in decl.fields {
+        schema.push_str("        s.insert(String({quote(f.name)}), Tag.String(String({quote(f.ty.text)})))\n")
+    }
+    let key = quote("calcite:event:{name}")
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(#"
+        impl #{n} {
+            /// The event's name.
+            pub fn event_name() -> str {
+                return #{quote(name)}
+            }
+
+            /// Fires the event, running its subscribers in this scope.
+            pub fn fire<C: TickCtx>(self, c: C) ! AbiError {
+                let id = recall(c.tick_token(), String(#{key})) else fail AbiError { code: STATUS_NOT_FOUND }
+                try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                var s = LinkedMap<String, Tag>()
+        #{schema}
+                let id = try ctx.event_define(String(#{quote(name)}), to_bytes(Tag.Compound(s)))
+                try remember(ctx.token, String(#{key}), u64(id))
+            }
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
+}
+
+// --- @item, @entity, @block ----------------------------------------------------------------------
+
+fn content(decl: StructDecl, what: str, registry: str, id: String, base: String) -> Generated ! String {
+    try check_fields(decl, what, false)
+    if not id.contains(":") {
+        fail "`{what}` needs a namespaced ID, such as `myplugin:thing`"
+    }
+    var g = Gen.new(decl.name)
+    let body = try nbt_impl(mut g, decl)
+    for k in ["Nbt", "Part", "to_bytes"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "GlobalCtx", registry] {
+        g.use_sdk(String(s))
+    }
+    let n = decl.name.copy()
+    let base_line = if base.is_empty() { String() } else { "        d.insert(String(\"base\"), Tag.String(String({quote(base)})))\n" }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(#"
+        impl #{n} {
+            /// The content's namespaced ID.
+            pub fn id() -> str {
+                return #{quote(id)}
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                var d = LinkedMap<String, Tag>()
+        #{base_line}
+                d.insert(String("properties"), #{n}().to_nbt())
+                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
+            }
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
+}
+
+/// A custom item, `id`, shown to vanilla clients as `base` with the struct's fields, at their
+/// defaults, as its properties.
+@attribute("was")
+pub fn item(decl: StructDecl, id: String, base: String = "minecraft:paper") -> Generated ! String {
+    return try content(decl, "@item", "REGISTRY_ITEM", id, base)
+}
+
+/// A custom entity type, `id`, shown to vanilla clients as `base`, with the struct's fields as its
+/// properties.
+@attribute("was")
+pub fn entity(decl: StructDecl, id: String, base: String = "minecraft:zombie") -> Generated ! String {
+    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base)
+}
+
+/// A custom block, `id`, shown to vanilla clients as `base`, with the struct's fields as its
+/// properties.
+@attribute("was")
+pub fn block(decl: StructDecl, id: String, base: String = "minecraft:stone") -> Generated ! String {
+    return try content(decl, "@block", "REGISTRY_BLOCK", id, base)
+}
+
+// --- @plugin -------------------------------------------------------------------------------------
+
+/// The plugin: its `id`, `name`, `version` and the host API it's built for. Each field's type is
+/// one of its parts, registered in field order as it loads; each call from the host goes to the
+/// part it's for. Writes the exports `calcite_v1_on_load`, `calcite_v1_on_unload` and
+/// `calcite_v1_on_call`, and `manifest`, the `plugin.toml` it's bundled with.
+@attribute
+pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String = "0.1.0", api: String = "1.0") -> Generated ! String {
+    if id.is_empty() {
+        fail "`@plugin` needs an id"
+    }
+    for c in id.chars() {
+        let fine = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+        if not fine {
+            fail "a plugin's id is lowercase letters, digits, `_` and `-`, not `{id}`"
+        }
+    }
+    var loads = String()
+    var calls = String()
+    for f in decl.fields {
+        if f.ty.kind != TypeKind.Named or not f.ty.args.is_empty() {
+            fail "`@plugin`'s fields are its parts, each a type an attribute made, not `{f.ty.text}`"
+        }
+        loads.push_str(#"
+            if let err(e) = #{f.ty.text}.part_load(ctx) {
+                return e.code
+            }
+            "#)
+        loads.push('\n')
+        calls.push_str(#"
+            if let s = #{f.ty.text}.part_call(token, kind, target, data) {
+                return s
+            }
+            "#)
+        calls.push('\n')
+    }
+    let shown = if name.is_empty() { id.copy() } else { name.copy() }
+    var g = Gen.new(decl.name)
+    g.use_kit("Part")
+    g.use_kit("input_of")
+    g.use_sdk("GlobalCtx")
+    let manifest = "id = {quote(id)}\nname = {quote(shown)}\nversion = {quote(version)}\napi_version = {quote(api)}\n"
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl #{n} {
+            /// The plugin's ID.
+            pub fn id() -> str {
+                return #{quote(id)}
+            }
+
+            /// Its name.
+            pub fn name() -> str {
+                return #{quote(shown)}
+            }
+
+            /// Its version.
+            pub fn version() -> str {
+                return #{quote(version)}
+            }
+
+            /// The host API version it's built for.
+            pub fn api() -> str {
+                return #{quote(api)}
+            }
+
+            /// The `plugin.toml` it's bundled with.
+            pub fn manifest() -> String {
+                return String(#{quote(manifest)})
+            }
+        }
+
+        @export_c("calcite_v1_on_load")
+        fn calcite_v1_on_load(token: u64) -> i32 {
+            let ctx = GlobalCtx { token: token }
+            #{loads}
+            return 0
+        }
+
+        @export_c("calcite_v1_on_unload")
+        fn calcite_v1_on_unload(token: u64) -> i32 {
+            _ = token
+            return 0
+        }
+
+        @export_c("calcite_v1_on_call")
+        fn calcite_v1_on_call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+            var data = List<u8>()
+            if input_len > 0 {
+                data = match input_of(token) {
+                    ok(d) => d,
+                    err(e) => return e.code,
+                }
+            }
+            #{calls}
+            return 0
+        }
+        "#)
+    return out
+}

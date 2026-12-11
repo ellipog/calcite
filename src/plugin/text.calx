@@ -1,0 +1,315 @@
+/// Plugins' text (CAL-1564): the markup `text_parse` reads into a text component, such as
+/// `<green>Home <white>{name}</white> set.`, the plain text `text_plain` gives back, and the masks
+/// a plugin hides parts of a signed chat message with, which go with vanilla's filter mask so a
+/// signed message stays signed (D45).
+///
+/// Markup tags: the 16 colour names and `#rrggbb`; `bold` (`b`), `italic` (`i`), `underlined`
+/// (`u`), `strikethrough` (`st`) and `obfuscated` (`obf`); `reset`, which ends every tag; and a
+/// closing `</tag>` for each. `\<` is a `<` that starts no tag, and a tag it doesn't know is text.
+module plugin.text
+
+import chat.component.{Argument, Component, Contents, Style, TextColor}
+import nbt.snbt.{from_units, units_of}
+import nbt.tag.{Accounter, Tag, read_any}
+import protocol.chat.{FilterMask}
+
+// A style tag as it opened: its name, and the style before it.
+struct Open {
+    name: String
+    before: Style
+}
+
+/// The text component `markup` describes, as the module's top says.
+pub fn markup(text: String) -> Component {
+    var parts = List<Component>()
+    var style = Style()
+    var stack = List<Open>()
+    var run = String()
+    var runes = List<rune>()
+    for r in text.runes() {
+        runes.push(r)
+    }
+    var i: usize = 0
+    while i < runes.len() {
+        let c = runes[i]
+        if c == '\\' and i + 1 < runes.len() and runes[i + 1] == '<' {
+            run.push('<')
+            i += 2
+            continue
+        }
+        if c == '<' {
+            var j = i + 1
+            var name = String()
+            while j < runes.len() and runes[j] != '>' and runes[j] != '<' {
+                name.push(runes[j])
+                j += 1
+            }
+            if j < runes.len() and runes[j] == '>' {
+                let closing = name.starts_with("/")
+                let tag = if closing { name[1..].trim().to_lower_root() } else { name.trim().to_lower_root() }
+                var known = true
+                if tag == "reset" and not closing {
+                    flush(mut parts, mut run, style)
+                    style = Style()
+                    stack.clear()
+                } else if closing {
+                    // Closes the latest tag of that name, and every tag opened inside it.
+                    var at: usize? = none
+                    let want = canonical(tag)
+                    var k = stack.len()
+                    while k > 0 {
+                        k -= 1
+                        if stack[k].name == want {
+                            at = some(k)
+                            break
+                        }
+                    }
+                    if let found = at {
+                        flush(mut parts, mut run, style)
+                        style = stack[found].before.copy()
+                        stack.truncate(found)
+                    } else {
+                        known = false
+                    }
+                } else if let next = styled(style, tag) {
+                    flush(mut parts, mut run, style)
+                    stack.push(Open { name: canonical(tag), before: style.copy() })
+                    style = next
+                } else {
+                    known = false
+                }
+                if known {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        run.push(c)
+        i += 1
+    }
+    flush(mut parts, mut run, style)
+    if parts.len() == 1 {
+        return parts.pop() ?? Component.empty()
+    }
+    var root = Component.empty()
+    root.extra = parts
+    return root
+}
+
+// Adds what's written since the last tag as a part with `style`, and starts the next.
+fn flush(parts: mut List<Component>, run: mut String, style: Style) {
+    if run.is_empty() {
+        return
+    }
+    parts.push(Component.literal(run.copy()).styled(style.copy()))
+    run.clear()
+}
+
+// A tag's name as its closing tag may give it.
+fn canonical(tag: String) -> String {
+    if tag == "b" {
+        return String("bold")
+    }
+    if tag == "i" {
+        return String("italic")
+    }
+    if tag == "u" {
+        return String("underlined")
+    }
+    if tag == "st" {
+        return String("strikethrough")
+    }
+    if tag == "obf" {
+        return String("obfuscated")
+    }
+    return tag.copy()
+}
+
+// `style` with the tag `tag` on, or `none` for a tag that isn't one.
+fn styled(style: Style, tag: String) -> Style? {
+    var s = style.copy()
+    let name = canonical(tag)
+    if name == "bold" {
+        s.bold = some(true)
+    } else if name == "italic" {
+        s.italic = some(true)
+    } else if name == "underlined" {
+        s.underlined = some(true)
+    } else if name == "strikethrough" {
+        s.strikethrough = some(true)
+    } else if name == "obfuscated" {
+        s.obfuscated = some(true)
+    } else if let color = TextColor.named(name) {
+        s.color = some(color)
+    } else if name.starts_with("#") and name.len() == 7 {
+        let rgb = i32.parse_radix(name[1..].copy(), 16) else return none
+        s.color = some(TextColor.from_rgb(rgb))
+    } else {
+        return none
+    }
+    return some(s)
+}
+
+/// `c` as the ABI passes a text component: NBT, its kind then its value, with no name.
+pub fn component_bytes(c: Component) -> List<u8> {
+    var out = List<u8>()
+    match c.to_nbt().write_any(mut out) {
+        ok => {},
+        // A string past 65,535 bytes: the component written as its plain text, cut short.
+        err(_) => {
+            out.clear()
+            var cut = plain(c)
+            if cut.len() > 32767 {
+                cut = cut[..32767].copy()
+            }
+            match Tag.Str(cut).write_any(mut out) {
+                ok => {},
+                err(_) => out.clear(),
+            }
+        },
+    }
+    return out
+}
+
+/// The text component `bytes` hold, as a plugin passes one.
+pub fn read_component(bytes: List<u8>) -> Component ! String {
+    var at: usize = 0
+    var accounter = Accounter.with_quota(2097152)
+    let tag = match read_any(bytes, mut at, mut accounter) {
+        ok(t) => t,
+        err(e) => fail e.message.copy(),
+    }
+    return try Component.from_nbt(tag)
+}
+
+/// The text a component shows, without its styles: its own text, then its siblings', a
+/// translation by its key and arguments.
+pub fn plain(c: Component) -> String {
+    var out = String()
+    plain_into(c, mut out)
+    return out
+}
+
+fn plain_into(c: Component, out: mut String) {
+    match c.contents {
+        Contents.Text(t) => out.push_str(t),
+        Contents.Translatable(t) => {
+            out.push_str(t.key)
+            for a in t.args {
+                match a {
+                    Argument.Text(inner) => {
+                        out.push(' ')
+                        plain_into(inner, mut out)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    for e in c.extra {
+        plain_into(e, mut out)
+    }
+}
+
+/// The mask hiding the UTF-16 units of `message` in each `[start, end)` of `ranges`, as a plugin's
+/// chat handler hides parts of a signed message: none hidden for no ranges, all for every unit.
+pub fn mask_ranges(message: String, ranges: List<(i32, i32)>) -> FilterMask {
+    let n = units_of(message).len()
+    var bits = List<u8>()
+    var hidden: usize = 0
+    for (start, end) in ranges {
+        let s = usize.try_from(start) ?? 0
+        let e = usize.try_from(end) ?? 0
+        var i = s
+        while i < e and i < n {
+            if not set(mut bits, i) {
+                hidden += 1
+            }
+            i += 1
+        }
+    }
+    if hidden == 0 {
+        return FilterMask.PassThrough
+    }
+    if hidden == n {
+        return FilterMask.FullyFiltered
+    }
+    return FilterMask.PartiallyFiltered(bits)
+}
+
+/// The mask hiding each of `words` wherever it is in `message`, without regard to case.
+pub fn mask_words(message: String, words: List<String>) -> FilterMask {
+    let units = units_of(message.to_lower_root())
+    var ranges = List<(i32, i32)>()
+    for w in words {
+        let wu = units_of(w.to_lower_root())
+        if wu.is_empty() or wu.len() > units.len() {
+            continue
+        }
+        for start in 0..units.len() - wu.len() + 1 {
+            var same = true
+            for k in 0..wu.len() {
+                if units[start + k] != wu[k] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                ranges.push((i32.wrap(start), i32.wrap(start + wu.len())))
+            }
+        }
+    }
+    return mask_ranges(message, ranges)
+}
+
+/// `a` and `b` together: what either hides, as vanilla's filter's mask and a plugin's are put
+/// together.
+pub fn combine(a: own FilterMask, b: own FilterMask) -> FilterMask {
+    return match (a, b) {
+        (FilterMask.FullyFiltered, _) => FilterMask.FullyFiltered,
+        (_, FilterMask.FullyFiltered) => FilterMask.FullyFiltered,
+        (FilterMask.PassThrough, other) => other.copy(),
+        (other, FilterMask.PassThrough) => other.copy(),
+        (FilterMask.PartiallyFiltered(x), FilterMask.PartiallyFiltered(y)) => {
+            var bits = x.copy()
+            for i in 0..y.len() {
+                if i < bits.len() {
+                    bits[i] = bits[i] | y[i]
+                } else {
+                    bits.push(y[i])
+                }
+            }
+            FilterMask.PartiallyFiltered(bits)
+        },
+    }
+}
+
+/// The text a mask leaves of `message`, each hidden unit `#`, or `none` where it hides it all.
+pub fn masked(message: String, mask: FilterMask) -> String? {
+    return match mask {
+        FilterMask.PassThrough => some(message.copy()),
+        FilterMask.FullyFiltered => none,
+        FilterMask.PartiallyFiltered(bits) => {
+            var units = units_of(message)
+            for i in 0..units.len() {
+                if i / 8 < bits.len() and (u32(bits[i / 8]) >> u32.wrap(i % 8)) & 1 != 0 {
+                    units[i] = '#'
+                }
+            }
+            some(from_units(units, 0, units.len()))
+        },
+    }
+}
+
+// Sets bit `i`, giving whether it was set before.
+fn set(bits: mut List<u8>, i: usize) -> bool {
+    let at = i / 8
+    while bits.len() <= at {
+        bits.push(0)
+    }
+    let mask = u8.wrap(1u32 << u32.wrap(i % 8))
+    let was = bits[at] & mask != 0
+    bits[at] = bits[at] | mask
+    return was
+}

@@ -1,0 +1,480 @@
+/// Checks plugins' async I/O (P7.14, D21, CAL-1564), `plugin.async_io`: files in the plugin's own
+/// folder, its SQLite database, HTTP, and TCP, UDP and WebSocket connections run off the tick
+/// against local servers, each cut's completions recorded on a tape; then the same plugin calls
+/// replayed from the tape with no network, disk or database give the same completions and results
+/// at the same cuts. Also the sandbox, requests the host refuses, a region's I/O started at the
+/// barrier in region order, and the link's record of it.
+module test.plugin_io
+
+import plugin.abi_v1.{
+    CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
+    SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    STATUS_DENIED, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle,
+}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, MemoryTape, host_port, read_request, sandboxed}
+import plugin.service_host.{ServiceHost, World}
+import plugin.services.{Finder, Place, Target}
+import java.uuid.{Uuid}
+import server.link.{Link}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
+import std.http.server.{Response, Server, ServerEvent}
+import std.http.websocket.{Message as WsMessage}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.net.{Event, Net}
+import std.path
+import std.thread.{sleep}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn same(got: i32, want: i32, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn nbt(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(t, mut out)
+    return out
+}
+
+// The SNBT of a result, as the test compares them.
+fn snbt(bytes: List<u8>) -> String {
+    var at: usize = 0
+    return match decode_any(bytes, mut at) {
+        ok(t) => t.to_snbt(),
+        err(_) => String("<not NBT>"),
+    }
+}
+
+fn request(method: str, url: String, headers: List<(str, str)>, body: List<u8>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("method"), Tag.String(String(method)))
+    m.insert(String("url"), Tag.String(url.copy()))
+    var hs = List<Tag>()
+    for (k, v) in headers {
+        var h = LinkedMap<String, Tag>()
+        h.insert(String("name"), Tag.String(String(k)))
+        h.insert(String("value"), Tag.String(String(v)))
+        hs.push(Tag.Compound(h))
+    }
+    m.insert(String("headers"), Tag.List(hs))
+    var b = List<i8>()
+    for x in body {
+        b.push(i8.wrap(x))
+    }
+    m.insert(String("body"), Tag.ByteArray(b))
+    return nbt(Tag.Compound(m))
+}
+
+fn checks(dir: String) {
+    let root = path.join(dir.copy(), "plugins/homes")
+    make_dir_all(path.join(root.copy(), "inner"))!
+    write(path.join(root.copy(), "inner/f.txt"), "f".to_bytes())!
+    check(sandboxed(root.copy(), String("inner/f.txt")) == some(path.join(root.copy(), "inner/f.txt")), String("a file in the folder"))
+    check(sandboxed(root.copy(), String("new/deeper/file")) != none, String("one not made yet"))
+    for bad in ["", "/etc/passwd", "../x", "inner/../../x", "a/./b", "C:x", "a\\b", "a//b"] {
+        check(sandboxed(root.copy(), String(bad)) == none, "the sandbox refuses `{bad}`")
+    }
+    match read_request(request("GET", String("http://localhost/x"), [("Accept", "text/plain")], [])) {
+        ok(a) => check(a.method == "GET" and a.url == "http://localhost/x" and a.headers.len() == 1, String("a request read")),
+        err(e) => panic("a good request refused: {e}"),
+    }
+    let refused: List<(str, str, List<(str, str)>, str, str)> = [
+        ("GET", "ftp://x/y", [], "", "a URL that isn't HTTP"),
+        ("CONNECT", "http://x/", [], "", "CONNECT"),
+        ("GET", "http://x/", [], "body", "a body on a GET"),
+        ("G ET", "http://x/", [], "", "a method with a space"),
+        ("POST", "http://x/", [("Host", "evil")], "", "a Host header"),
+        ("POST", "http://x/", [("X-A", "a\r\nb")], "", "a header with a line break"),
+        ("GET", "http://x/a b", [], "", "a URL with a space"),
+    ]
+    for (method, url, headers, body, why) in refused {
+        if let ok(_) = read_request(request(method, String(url), headers, String(body).to_bytes())) {
+            panic("a request with {why} was taken")
+        }
+    }
+    check(host_port(String("127.0.0.1:25565")) == some((String("127.0.0.1"), 25565u16)) and host_port(String("[::1]:80")) == some((String("::1"), 80u16)), String("addresses"))
+    check(host_port(String("nope")) == none and host_port(String("x:0")) == none and host_port(String(":80")) == none, String("addresses that aren't"))
+    var io = AsyncIo.new(path.join(dir.copy(), "plugins"), true)
+    var none_q: IoQueue? = none
+    check(io.file(mut none_q, String("homes"), FILE_OP_READ, String("../escape"), [], 1).0 == STATUS_DENIED, String("a file outside the folder"))
+    check(io.socket(mut none_q, String("homes"), SOCKET_KIND_UDP, String("example.com:53"), 1).0 == STATUS_BAD_ARGUMENT, String("UDP to a name, which would be looked up on the tick"))
+    check(io.socket(mut none_q, String("homes"), SOCKET_KIND_WEBSOCKET, String("http://x/"), 1).0 == STATUS_BAD_ARGUMENT, String("a WebSocket that isn't ws://"))
+    check(io.socket(mut none_q, String("homes"), 9, String("x:1"), 1).0 == STATUS_BAD_ARGUMENT, String("a socket kind there isn't"))
+    check(io.http(mut none_q, String("homes"), [1, 2], 1).0 == STATUS_BAD_ARGUMENT, String("a request that isn't NBT"))
+    check(io.sql(mut none_q, String("homes"), String("  "), [], 1).0 == STATUS_BAD_ARGUMENT, String("an empty statement"))
+}
+
+// What a plugin does, step by step, so a replay does the same: start an operation, send on or
+// cancel one by its place among those started, or cut.
+enum Act {
+    Http(List<u8>)
+    File(u32, String, List<u8>)
+    Sql(String, List<u8>)
+    Socket(u32, String)
+    Send(usize, List<u8>)
+    Cancel(usize)
+    Cut
+}
+
+// Runs plugin calls against `io`, as a live run or a replay, keeping what it did and what came.
+struct Runner {
+    io: AsyncIo
+    tape: MemoryTape
+    ops: List<u64>
+    script: List<Act>
+    seen: List<String>
+}
+
+impl Runner {
+    fn act(mut self, a: own Act) {
+        var none_q: IoQueue? = none
+        match a {
+            Act.Http(r) => {
+                let (s, h) = self.io.http(mut none_q, String("homes"), r, 11)
+                same(s, STATUS_OK, "an HTTP request")
+                self.ops.push(h)
+            },
+            Act.File(op, rel, data) => {
+                let (s, h) = self.io.file(mut none_q, String("homes"), op, rel, data, 22)
+                same(s, STATUS_OK, "a file operation")
+                self.ops.push(h)
+            },
+            Act.Sql(sql, params) => {
+                let (s, h) = self.io.sql(mut none_q, String("homes"), sql, params, 33)
+                same(s, STATUS_OK, "a statement")
+                self.ops.push(h)
+            },
+            Act.Socket(k, address) => {
+                let (s, h) = self.io.socket(mut none_q, String("homes"), k, address, 44)
+                same(s, STATUS_OK, "a socket")
+                self.ops.push(h)
+            },
+            Act.Send(i, data) => same(self.io.send(mut none_q, String("homes"), self.ops[i], data), STATUS_OK, "a send"),
+            Act.Cancel(i) => same(self.io.cancel(mut none_q, String("homes"), self.ops[i]), STATUS_OK, "a cancel"),
+            Act.Cut => {
+                for c in self.io.cut(mut self.tape) {
+                    var out = List<u8>()
+                    let n = self.io.result(c.plugin, c.op, mut out)
+                    check(n >= 0, "a completion's result: {n}")
+                    var place: usize = 0
+                    for i in 0..self.ops.len() {
+                        if self.ops[i] == c.op {
+                            place = i
+                        }
+                    }
+                    self.seen.push("op {place} cb {c.callback}: {snbt(out)}")
+                }
+            },
+        }
+    }
+
+    // Does `a`, and keeps it in the script.
+    fn live(mut self, a: own Act) {
+        self.script.push(a.copy())
+        self.act(a)
+    }
+
+    // Cuts until `n` more completions came, or panics after a while.
+    fn until(mut self, n: usize, what: str) {
+        let want = self.seen.len() + n
+        for _ in 0..5000 {
+            self.live(Act.Cut)
+            if self.seen.len() >= want {
+                return
+            }
+            unsafe { sleep(1000000) }
+        }
+        panic("{what}: {self.seen.len()} of {want} completions came")
+    }
+}
+
+fn recorded_and_replayed(dir: String) {
+    let plugins = path.join(dir.copy(), "plugins")
+    var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+
+    // Files: written whole, appended, read, listed, removed, and read once gone.
+    r.live(Act.File(FILE_OP_WRITE, String("notes/a.txt"), "hello".to_bytes()))
+    r.until(1, "write")
+    r.live(Act.File(FILE_OP_APPEND, String("notes/a.txt"), " world".to_bytes()))
+    r.until(1, "append")
+    r.live(Act.File(FILE_OP_READ, String("notes/a.txt"), []))
+    r.until(1, "read")
+    check(r.seen[2].contains("data:[B;104B,101B,108B,108B,111B,32B,119B,111B,114B,108B,100B]"), "the file read back: {r.seen[2]}")
+    r.live(Act.File(FILE_OP_LIST, String("notes"), []))
+    r.until(1, "list")
+    r.live(Act.File(FILE_OP_DELETE, String("notes/a.txt"), []))
+    r.until(1, "delete")
+    r.live(Act.File(FILE_OP_READ, String("notes/a.txt"), []))
+    r.until(1, "read a file that's gone")
+    check(r.seen[5].contains("ok:0b") and r.seen[5].contains("error:"), "a failure: {r.seen[5]}")
+
+    // SQLite: the plugin's own database.
+    r.live(Act.Sql(String("CREATE TABLE homes (name TEXT, y INTEGER)"), []))
+    r.until(1, "create")
+    var p = List<Tag>()
+    var t = LinkedMap<String, Tag>()
+    t.insert(String("text"), Tag.String(String("base")))
+    p.push(Tag.Compound(t))
+    var y = LinkedMap<String, Tag>()
+    y.insert(String("int"), Tag.Long(64))
+    p.push(Tag.Compound(y))
+    r.live(Act.Sql(String("INSERT INTO homes VALUES (?, ?)"), nbt(Tag.List(p))))
+    r.until(1, "insert")
+    r.live(Act.Sql(String("SELECT name, y FROM homes"), []))
+    r.until(1, "select")
+    check(r.seen[8].contains(#"rows:[[{text:"base"},{int:64L}]]"#), "the rows: {r.seen[8]}")
+    check(exists(path.join(plugins.copy(), "homes/plugin.sqlite")), String("the database is in the plugin's folder"))
+
+    // HTTP against a local server.
+    var srv = Server.listen(0)!
+    srv.log = false
+    r.live(Act.Http(request("POST", "{srv.url()}ping", [("Content-Type", "text/plain")], "hi".to_bytes())))
+    let got = srv.next(5000) ?? panic("no request came")
+    check(got.method == "POST" and got.path == "/ping" and got.text() == some(String("hi")), String("the request as sent"))
+    srv.respond(got, Response.new(201, String("text/plain"), "pong".to_bytes()))
+    r.until(1, "the response")
+    check(r.seen[9].contains("status:201") and r.seen[9].contains("body:[B;112B,111B,110B,103B]"), "the response: {r.seen[9]}")
+
+    // TCP: the server greets, then echoes.
+    let server = Net.new()!
+    let port = server.listen(String("127.0.0.1"), 0)!
+    r.live(Act.Socket(SOCKET_KIND_TCP, "127.0.0.1:{port}"))
+    var events = List<Event>()
+    var greeted = false
+    for _ in 0..5000 {
+        server.poll(1, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => {
+                    server.write(c, "hi".to_bytes())
+                    server.flush()
+                    greeted = true
+                },
+                Event.Received(c) => {
+                    var buf = List<u8>()
+                    _ = server.read(c, mut buf)
+                    server.write(c, buf)
+                    server.flush()
+                },
+                _ => {},
+            }
+        }
+        r.live(Act.Cut)
+        if greeted and r.seen.len() >= 12 {
+            break
+        }
+    }
+    check(r.seen.len() >= 12 and r.seen[10].contains("ok:1b") and r.seen[11].contains("data:[B;104B,105B]"), "connected, then greeted: {r.seen}")
+    r.live(Act.Send(10, "ping".to_bytes()))
+    let before_echo = r.seen.len()
+    for _ in 0..5000 {
+        server.poll(1, mut events)
+        for e in events {
+            if let Event.Received(c) = e {
+                var buf = List<u8>()
+                _ = server.read(c, mut buf)
+                server.write(c, buf)
+                server.flush()
+            }
+        }
+        r.live(Act.Cut)
+        if r.seen.len() > before_echo {
+            break
+        }
+    }
+    check(r.seen[r.seen.len() - 1].contains("data:[B;112B,105B,110B,103B]"), "the echo: {r.seen[r.seen.len() - 1]}")
+    r.live(Act.Cancel(10))
+
+    // UDP: a datagram out, one back.
+    let udp = server.bind_udp(String("127.0.0.1"), 0)!
+    r.live(Act.Socket(SOCKET_KIND_UDP, "127.0.0.1:{udp.port()}"))
+    r.live(Act.Cut)
+    r.live(Act.Send(11, "u1".to_bytes()))
+    let before_udp = r.seen.len()
+    for _ in 0..5000 {
+        server.poll(1, mut events)
+        while let d = udp.receive_from() {
+            check(d.bytes == "u1".to_bytes(), String("the datagram as sent"))
+            udp.send_to("u2".to_bytes(), d.from)!
+        }
+        r.live(Act.Cut)
+        if r.seen.len() > before_udp {
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    check(r.seen[r.seen.len() - 1].contains("data:[B;117B,50B]"), "the reply: {r.seen[r.seen.len() - 1]}")
+    r.live(Act.Cancel(11))
+
+    // A WebSocket: the server says hello, then echoes.
+    var ws_srv = Server.listen(0)!
+    ws_srv.log = false
+    let ws_url = ws_srv.url()
+    r.live(Act.Socket(SOCKET_KIND_WEBSOCKET, "ws{ws_url[4..]}live"))
+    let before_ws = r.seen.len()
+    var echoed = false
+    var sent_echo = false
+    for _ in 0..5000 {
+        if let ev = ws_srv.next_event(1) {
+            match ev {
+                ServerEvent.Request(req) => {
+                    match ws_srv.upgrade(req) {
+                        ok(s) => _ = ws_srv.send_text(s, String("welcome")),
+                        err(_) => panic("the WebSocket didn't upgrade"),
+                    }
+                },
+                ServerEvent.Message(s, m) => {
+                    match m {
+                        WsMessage.Binary(b) => _ = ws_srv.send_binary(s, b),
+                        WsMessage.Text(text) => _ = ws_srv.send_text(s, text),
+                    }
+                    echoed = true
+                },
+                _ => {},
+            }
+        }
+        r.live(Act.Cut)
+        if r.seen.len() > before_ws and not sent_echo {
+            r.live(Act.Send(12, "echo".to_bytes()))
+            sent_echo = true
+        }
+        if echoed and r.seen.len() > before_ws + 1 {
+            break
+        }
+    }
+    check(r.seen[before_ws].contains("data:[B;119B,101B,108B,99B,111B,109B,101B]") and r.seen[before_ws + 1].contains("data:[B;101B,99B,104B,111B]"), "welcomed, then echoed: {r.seen}")
+    r.live(Act.Cancel(12))
+    r.live(Act.Cut)
+    r.io.stop()
+    srv.shutdown(1000)
+    ws_srv.shutdown(1000)
+
+    // The replay: the same calls, the tape's batches, nothing outside; the plugin's folder is gone.
+    remove_dir_all(plugins.copy())!
+    var replay = Runner { io: AsyncIo.new(plugins.copy(), true), tape: MemoryTape.replaying(r.tape.kept.copy()), ops: [], script: [], seen: [] }
+    for a in r.script {
+        replay.act(a.copy())
+    }
+    check(replay.seen == r.seen, "the replay saw what the run did:\n{replay.seen}\n{r.seen}")
+    check(not exists(plugins.copy()), String("and touched nothing"))
+}
+
+/// One player in region 3; nothing else.
+struct OneWorld {}
+
+impl World for OneWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+struct Nowhere {}
+
+impl Finder for Nowhere {
+    fn place_of(self, target: Target) -> Place {
+        return match target {
+            _ => Place.Gone,
+        }
+    }
+}
+
+// A region's I/O waits for the barrier, which starts it in region order; then the cut hands its
+// completion back, recorded on the link.
+fn regions_and_link(dir: String) {
+    let universe = path.join(dir.copy(), "server")
+    let plugins = path.join(universe.copy(), "plugins")
+    var h = ServiceHost.new(universe.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = h.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
+    let r9 = h.begin(String("homes"), SCOPE_REGION, some(9), false, [])
+    let r2 = h.begin(String("homes"), SCOPE_REGION, some(2), false, [])
+    var a = AbiHandle { raw: 0 }
+    var b = AbiHandle { raw: 0 }
+    same(h.async_file(r9, FILE_OP_WRITE, String("r9.txt"), "nine".to_bytes(), 5, mut a), STATUS_OK, "region 9 writes")
+    same(h.async_file(r2, FILE_OP_WRITE, String("r2.txt"), "two".to_bytes(), 6, mut b), STATUS_OK, "region 2 writes")
+    check(a.raw != b.raw and h.io.in_flight() == 0, String("each region's handle its own, nothing started before the barrier"))
+    var out = List<u8>()
+    same(h.async_result(r9, a, mut out), STATUS_STALE_HANDLE, "no result before the barrier")
+    _ = h.barrier(Nowhere {})
+    check(h.io.in_flight() == 2, String("both started at the barrier"))
+    same(h.async_result(r9, a, mut out), STATUS_PENDING, "pending until the cut")
+    // Recorded on the link, as a recording server keeps it.
+    let net = Net.new()!
+    var link = Link.record(net)
+    var done = List<Completion>()
+    for _ in 0..5000 {
+        for c in h.cut(mut link) {
+            done.push(c.copy())
+        }
+        if done.len() >= 2 {
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    check(done.len() == 2 and done[0].op < done[1].op, String("both completed, in operation order"))
+    check(h.async_result(r9, a, mut out) > 0 and snbt(out) == "\{ok:1b\}", "the write's result: {snbt(out)}")
+    check(exists(path.join(plugins.copy(), "homes/r9.txt")) and exists(path.join(plugins.copy(), "homes/r2.txt")), String("both files written"))
+    h.io.stop()
+    // A replay of that log gives the same batches, asking nothing.
+    let log = link.take_log()
+    var replay = match Link.replay(log) {
+        ok(l) => l,
+        err(e) => panic("the log doesn't replay: {e}"),
+    }
+    var hr = ServiceHost.new(universe.copy(), plugins.copy(), 1, true, OneWorld {})
+    _ = hr.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
+    let s9 = hr.begin(String("homes"), SCOPE_REGION, some(9), false, [])
+    let s2 = hr.begin(String("homes"), SCOPE_REGION, some(2), false, [])
+    var a2 = AbiHandle { raw: 0 }
+    var b2 = AbiHandle { raw: 0 }
+    _ = hr.async_file(s9, FILE_OP_WRITE, String("r9.txt"), "nine".to_bytes(), 5, mut a2)
+    _ = hr.async_file(s2, FILE_OP_WRITE, String("r2.txt"), "two".to_bytes(), 6, mut b2)
+    check(a2.raw == a.raw and b2.raw == b.raw, String("the same handles in the replay"))
+    _ = hr.barrier(Nowhere {})
+    var replayed = List<Completion>()
+    while replayed.len() < 2 {
+        let got = hr.cut(mut replay)
+        let stopped = replay.report().stopped
+        if got.is_empty() and stopped != none {
+            panic("the replay stopped: {replay.report().to_string()}")
+        }
+        for c in got {
+            replayed.push(c.copy())
+        }
+    }
+    check(replayed.len() == 2 and replayed[0].op == done[0].op and replayed[1].callback == done[1].callback, String("the replay's completions are the run's"))
+    var again = List<u8>()
+    check(hr.async_result(s9, a2, mut again) > 0 and again == out, String("and so are their results"))
+    // A plugin without the capability is stopped by `check_call`, before the host is asked.
+    check((CAPS_GRANTED >> u64(CAP_FILES)) & 1 == 1 and (CAPS_GRANTED >> u64(CAP_SQLITE)) & 1 == 1, String("files and SQLite are granted on request"))
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    checks(dir.copy())
+    recorded_and_replayed(dir.copy())
+    regions_and_link(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

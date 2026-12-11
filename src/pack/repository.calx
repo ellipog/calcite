@@ -10,6 +10,11 @@
 /// The world's packs are checked for symbolic links as vanilla checks them, against
 /// `allowed_symlinks.txt` (`storage.symlinks`). `fingerprint` names everything the packs are
 /// read from, for the boot cache (D190).
+///
+/// Plugins' data packs come after the world's (CAL-1564): each plugin folder in `Setup.plugins`,
+/// `plugins/<id>`, whose `data/` holds the pack's data, as `plugin/<id>`, with the folder's
+/// `pack.mcmeta` where it has one. They load as a world's packs do, in ID order, and are in the
+/// fingerprint, so a plugin's data changing makes the next boot read the packs again.
 module pack.repository
 
 import chat.component.{Component}
@@ -177,6 +182,15 @@ pub struct Setup {
     /// packs that load must need no more than, and which the feature packs that give them are
     /// forced on for. A new world's are vanilla's.
     pub features: u32
+    /// The plugins' data packs, in the order the plugins load (CAL-1564).
+    pub plugins: List<PluginPack> = []
+}
+
+/// A plugin's data pack: the plugin's ID, and its folder, `plugins/<id>`, whose `data/` holds the
+/// pack's data (CAL-1564).
+pub struct PluginPack {
+    pub plugin: String
+    pub root: String
 }
 
 /// The packs picked, as `configurePackRepository` leaves them.
@@ -236,6 +250,7 @@ pub fn discover(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut 
     var archives = List<Zip>()
     archives.push(vanilla)
     world_packs(setup, mut allow, mut packs, mut archives, mut logs)
+    plugin_packs(setup, mut packs, mut logs)
     packs.sort()
     return Repository { packs: packs, archives: archives }
 }
@@ -413,6 +428,29 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
             },
             err(thrown) => logs.push(Entry.warn("Failed to read properties of '{content}', ignoring\n{thrown}")),
         }
+    }
+}
+
+// The plugins' packs, each `plugin/<id>`, with the folder's `pack.mcmeta` where it has one, and
+// otherwise as a pack of this version named after the plugin. A plugin with no `data/` has none.
+fn plugin_packs(setup: Setup, packs: mut List<Found>, logs: mut List<Entry>) {
+    for p in setup.plugins {
+        match kind(resolve(p.root, String("data"))) {
+            ok(some(Kind.Dir)) => {},
+            _ => continue,
+        }
+        let id = "plugin/{p.plugin}"
+        let file = resolve(p.root, String("pack.mcmeta"))
+        let bytes: List<u8>? = match read(file) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+        var meta = PackMeta { description: Component.literal("Plugin {p.plugin}"), compatibility: Compatibility.Compatible, features: 0, overlays: [] }
+        if bytes != none {
+            let read_one = read_meta(id, bytes.copy(), mut logs) else continue
+            meta = read_one
+        }
+        packs.push(Found { id: id.copy(), source: Source.World, meta: meta, place: Place.Folder(p.root.copy()), mcmeta: bytes })
     }
 }
 
@@ -731,6 +769,35 @@ pub fn fingerprint(setup: Setup) -> String? {
             }
         },
         _ => return none,
+    }
+    for p in setup.plugins {
+        d.add_text("plugin {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
+        match kind(p.root) {
+            ok(some(Kind.Dir)) => {
+                for name in ["pack.mcmeta", "data"] {
+                    let at = resolve(p.root, String(name))
+                    match kind(at) {
+                        ok(some(Kind.Dir)) => {
+                            d.add_text("d{name}")
+                            if not stamp(mut d, at, 0) {
+                                return none
+                            }
+                        },
+                        ok(some(Kind.File)) => {
+                            let m = match metadata(at) {
+                                ok(m) => m,
+                                err(_) => return none,
+                            }
+                            d.add_text("f{name}{m.size}/{m.modified.unix_ms}/")
+                        },
+                        ok(none) => d.add_text("-{name}"),
+                        _ => return none,
+                    }
+                }
+            },
+            ok(none) => d.add_text("missing"),
+            _ => return none,
+        }
     }
     return some(hex(d.finish()))
 }
