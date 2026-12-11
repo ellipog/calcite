@@ -12,12 +12,13 @@
 /// biomes is when the chunk is written.
 module storage.chunk
 
-import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_unnamed}
+import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
+import std.text.mutf8.{decode as mutf8_decode}
 import world.beacon.{loaded_beacon}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
@@ -150,6 +151,320 @@ impl SaveCache {
         self.biome_tag[vi] = id
         return id
     }
+}
+
+const LOAD_BS_BUCKETS: usize = 8192
+const LOAD_BS_MASK: usize = 8191
+const LOAD_BS_LIMIT: usize = 4096
+const LOAD_BM_BUCKETS: usize = 512
+const LOAD_BM_MASK: usize = 511
+const LOAD_BM_LIMIT: usize = 256
+
+/// Per-worker cache for direct binary NBT chunk decoding (`ChunkData.parse_bytes` and
+/// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state and
+/// biome IDs and reusing the inflate buffer across chunk reads (CAL-72).
+pub struct LoadCache {
+    inflate: List<u8>? = none
+    bs_hash: List<u64> = List<u64>()
+    bs_off: List<u32> = List<u32>()
+    bs_len: List<u32> = List<u32>()
+    bs_val: List<u32> = List<u32>()
+    bs_arena: List<u8> = List<u8>()
+    bs_count: usize = 0
+    bm_hash: List<u64> = List<u64>()
+    bm_off: List<u32> = List<u32>()
+    bm_len: List<u32> = List<u32>()
+    bm_val: List<u32> = List<u32>()
+    bm_arena: List<u8> = List<u8>()
+    bm_count: usize = 0
+}
+
+impl LoadCache {
+    pub fn new() -> LoadCache {
+        return LoadCache()
+    }
+
+    pub fn take_inflate(mut self) -> List<u8> {
+        if let b = self.inflate.take() {
+            var buf = b
+            buf.clear()
+            return buf
+        }
+        var buf = List<u8>()
+        buf.reserve(65536)
+        return buf
+    }
+
+    pub fn put_inflate(mut self, buf: own List<u8>) {
+        self.inflate = some(buf)
+    }
+
+    fn init_bs(mut self) {
+        if not self.bs_hash.is_empty() {
+            return
+        }
+        self.bs_hash.reserve(LOAD_BS_BUCKETS)
+        self.bs_off.reserve(LOAD_BS_BUCKETS)
+        self.bs_len.reserve(LOAD_BS_BUCKETS)
+        self.bs_val.reserve(LOAD_BS_BUCKETS)
+        unsafe {
+            self.bs_hash.set_len(LOAD_BS_BUCKETS)
+            self.bs_off.set_len(LOAD_BS_BUCKETS)
+            self.bs_len.set_len(LOAD_BS_BUCKETS)
+            self.bs_val.set_len(LOAD_BS_BUCKETS)
+            let hp = self.bs_hash.as_mut_ptr()
+            let op = self.bs_off.as_mut_ptr()
+            let lp = self.bs_len.as_mut_ptr()
+            let vp = self.bs_val.as_mut_ptr()
+            for i in 0usize..LOAD_BS_BUCKETS {
+                hp.add(i).write(0u64)
+                op.add(i).write(0u32)
+                lp.add(i).write(0u32)
+                vp.add(i).write(0u32)
+            }
+        }
+        self.bs_arena.reserve(16384)
+    }
+
+    fn init_bm(mut self) {
+        if not self.bm_hash.is_empty() {
+            return
+        }
+        self.bm_hash.reserve(LOAD_BM_BUCKETS)
+        self.bm_off.reserve(LOAD_BM_BUCKETS)
+        self.bm_len.reserve(LOAD_BM_BUCKETS)
+        self.bm_val.reserve(LOAD_BM_BUCKETS)
+        unsafe {
+            self.bm_hash.set_len(LOAD_BM_BUCKETS)
+            self.bm_off.set_len(LOAD_BM_BUCKETS)
+            self.bm_len.set_len(LOAD_BM_BUCKETS)
+            self.bm_val.set_len(LOAD_BM_BUCKETS)
+            let hp = self.bm_hash.as_mut_ptr()
+            let op = self.bm_off.as_mut_ptr()
+            let lp = self.bm_len.as_mut_ptr()
+            let vp = self.bm_val.as_mut_ptr()
+            for i in 0usize..LOAD_BM_BUCKETS {
+                hp.add(i).write(0u64)
+                op.add(i).write(0u32)
+                lp.add(i).write(0u32)
+                vp.add(i).write(0u32)
+            }
+        }
+        self.bm_arena.reserve(4096)
+    }
+
+    fn bs_lookup(self, h: u64, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        if self.bs_hash.is_empty() {
+            return none
+        }
+        var slot = usize.wrap(h) & LOAD_BS_MASK
+        unsafe {
+            let hp = self.bs_hash.as_ptr()
+            let op = self.bs_off.as_ptr()
+            let lp = self.bs_len.as_ptr()
+            let vp = self.bs_val.as_ptr()
+            loop {
+                let eh = hp.add(slot).read()
+                if eh == 0u64 {
+                    return none
+                }
+                if eh == h and usize(lp.add(slot).read()) == len {
+                    if slice_eq(self.bs_arena, usize(op.add(slot).read()), bytes, start, len) {
+                        return some(vp.add(slot).read())
+                    }
+                }
+                slot = (slot + 1usize) & LOAD_BS_MASK
+            }
+        }
+    }
+
+    fn bs_insert(mut self, h: u64, bytes: List<u8>, start: usize, len: usize, val: u32) {
+        if self.bs_count >= LOAD_BS_LIMIT {
+            return
+        }
+        self.init_bs()
+        var slot = usize.wrap(h) & LOAD_BS_MASK
+        loop {
+            let eh = self.bs_hash[slot]
+            if eh == 0u64 {
+                let off = self.bs_arena.len()
+                append_bytes(mut self.bs_arena, bytes, start, len)
+                self.bs_hash[slot] = h
+                self.bs_off[slot] = u32.wrap(off)
+                self.bs_len[slot] = u32.wrap(len)
+                self.bs_val[slot] = val
+                self.bs_count += 1
+                return
+            }
+            if eh == h and usize(self.bs_len[slot]) == len and slice_eq(self.bs_arena, usize(self.bs_off[slot]), bytes, start, len) {
+                return
+            }
+            slot = (slot + 1usize) & LOAD_BS_MASK
+        }
+    }
+
+    fn bm_lookup(self, h: u64, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        if self.bm_hash.is_empty() {
+            return none
+        }
+        var slot = usize.wrap(h) & LOAD_BM_MASK
+        unsafe {
+            let hp = self.bm_hash.as_ptr()
+            let op = self.bm_off.as_ptr()
+            let lp = self.bm_len.as_ptr()
+            let vp = self.bm_val.as_ptr()
+            loop {
+                let eh = hp.add(slot).read()
+                if eh == 0u64 {
+                    return none
+                }
+                if eh == h and usize(lp.add(slot).read()) == len {
+                    if slice_eq(self.bm_arena, usize(op.add(slot).read()), bytes, start, len) {
+                        return some(vp.add(slot).read())
+                    }
+                }
+                slot = (slot + 1usize) & LOAD_BM_MASK
+            }
+        }
+    }
+
+    fn bm_insert(mut self, h: u64, bytes: List<u8>, start: usize, len: usize, val: u32) {
+        if self.bm_count >= LOAD_BM_LIMIT {
+            return
+        }
+        self.init_bm()
+        var slot = usize.wrap(h) & LOAD_BM_MASK
+        loop {
+            let eh = self.bm_hash[slot]
+            if eh == 0u64 {
+                let off = self.bm_arena.len()
+                append_bytes(mut self.bm_arena, bytes, start, len)
+                self.bm_hash[slot] = h
+                self.bm_off[slot] = u32.wrap(off)
+                self.bm_len[slot] = u32.wrap(len)
+                self.bm_val[slot] = val
+                self.bm_count += 1
+                return
+            }
+            if eh == h and usize(self.bm_len[slot]) == len and slice_eq(self.bm_arena, usize(self.bm_off[slot]), bytes, start, len) {
+                return
+            }
+            slot = (slot + 1usize) & LOAD_BM_MASK
+        }
+    }
+
+    fn block_state_str(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        let h = hash_slice(1u8, bytes, start, len)
+        if let v = self.bs_lookup(h, bytes, start, len) {
+            return some(v)
+        }
+        let s = match mutf8_decode(bytes, start, start + len) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        let block = match format.states.blocks.parse(s) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        let st = format.states.default_state(block)
+        self.bs_insert(h, bytes, start, len, st)
+        return some(st)
+    }
+
+    fn block_state_compound(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        let h = hash_slice(2u8, bytes, start, len)
+        if let v = self.bs_lookup(h, bytes, start, len) {
+            return some(v)
+        }
+        // Fast path for wrapped string list elements: `{ "": TAG_String(...) }`.
+        if len >= 6 and bytes[start] == 8u8 and bytes[start + 1] == 0u8 and bytes[start + 2] == 0u8 {
+            let slen = (usize(bytes[start + 3]) << 8) | usize(bytes[start + 4])
+            if 5usize + slen + 1usize == len and bytes[start + 5usize + slen] == 0u8 {
+                let st = self.block_state_str(format, bytes, start + 5usize, slen) else return none
+                self.bs_insert(h, bytes, start, len, st)
+                return some(st)
+            }
+        }
+        var at = start
+        var acc = Accounter.unlimited()
+        let tag = match read_payload(10u8, bytes, mut at, mut acc) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        if at != start + len {
+            return none
+        }
+        // Reject wrapped non-compound elements (e.g. `{"": TAG_Int}`) so fallback logs identically.
+        if let Tag.Compound(m) = tag {
+            if m.len() == 1 and m.contains("") {
+                return none
+            }
+        }
+        let st = match format.states.decode(tag) {
+            ok(v) => v,
+            err(_) => return none,
+        }
+        self.bs_insert(h, bytes, start, len, st)
+        return some(st)
+    }
+
+    fn biome_str(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        let h = hash_slice(3u8, bytes, start, len)
+        if let v = self.bm_lookup(h, bytes, start, len) {
+            return some(v)
+        }
+        let s = match mutf8_decode(bytes, start, start + len) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        let id = match format.biomes.parse(s) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        self.bm_insert(h, bytes, start, len, id)
+        return some(id)
+    }
+
+    fn biome_compound(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        let h = hash_slice(4u8, bytes, start, len)
+        if let v = self.bm_lookup(h, bytes, start, len) {
+            return some(v)
+        }
+        if len >= 6 and bytes[start] == 8u8 and bytes[start + 1] == 0u8 and bytes[start + 2] == 0u8 {
+            let slen = (usize(bytes[start + 3]) << 8) | usize(bytes[start + 4])
+            if 5usize + slen + 1usize == len and bytes[start + 5usize + slen] == 0u8 {
+                let id = self.biome_str(format, bytes, start + 5usize, slen) else return none
+                self.bm_insert(h, bytes, start, len, id)
+                return some(id)
+            }
+        }
+        return none
+    }
+}
+
+fn hash_slice(tag: u8, bytes: List<u8>, start: usize, len: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64 ^ u64(tag)
+    h = h * 1099511628211u64
+    unsafe {
+        let p = bytes.as_ptr().add(start)
+        for i in 0usize..len {
+            h = (h ^ u64(p.add(i).read())) * 1099511628211u64
+        }
+    }
+    return if h == 0u64 { 1u64 } else { h }
+}
+
+fn slice_eq(arena: List<u8>, off: usize, bytes: List<u8>, start: usize, len: usize) -> bool {
+    unsafe {
+        let ap = arena.as_ptr().add(off)
+        let bp = bytes.as_ptr().add(start)
+        for i in 0usize..len {
+            if ap.add(i).read() != bp.add(i).read() {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// What reading or writing a chunk throws in vanilla: the exception, by its class's simple name,
@@ -1829,6 +2144,533 @@ impl ChunkData {
         }
         return some((structures, Chunk.of(min_section * 16, out_secs), listed))
     }
+
+    /// Direct binary-NBT counterpart of `parse_proto_fast` (CAL-72): extracts `structures` and
+    /// POI-bearing sections straight from raw inflated NBT `bytes` using `cache`, avoiding
+    /// constructing a full `Tag` tree. Returns `none` on any older/corrupt/unexpected chunk so
+    /// the caller falls back to full `read_root_cut` + `ChunkData.parse`.
+    pub fn parse_proto_bytes(format: ChunkFormat, table: BlockStates, min_section: i32, sections: i32, expected: ChunkPos, bytes: List<u8>, cache: mut LoadCache) -> (Tag, Chunk, List<bool>)? {
+        var at: usize = 0
+        if not enter_unnamed_compound(bytes, mut at) {
+            return none
+        }
+        var seen: u32 = 0u32
+        var data_version: i32 = 0
+        var has_status = false
+        var pos_x: i32 = 0
+        var pos_z: i32 = 0
+        var structures: Tag? = none
+        var secs_off: usize? = none
+        let n = bytes.len()
+        loop {
+            if at >= n {
+                return none
+            }
+            let kind = bytes[at]
+            at += 1
+            if kind == 0u8 {
+                break
+            }
+            let klen = rd_u16_safe(bytes, mut at) else return none
+            if n - at < klen {
+                return none
+            }
+            let kstart = at
+            at += klen
+            if eq_key(bytes, kstart, klen, "DataVersion") {
+                if (seen & 1u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 1u32
+                let dv = rd_i32_safe(bytes, mut at) else return none
+                data_version = dv
+                if data_version != DATA_VERSION {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "status") {
+                if (seen & 2u32) != 0u32 or kind != 8u8 {
+                    return none
+                }
+                seen |= 2u32
+                let slen = rd_u16_safe(bytes, mut at) else return none
+                if n - at < slen {
+                    return none
+                }
+                let sstart = at
+                at += slen
+                if eq_key(bytes, sstart, slen, "minecraft:full") {
+                    has_status = true
+                } else {
+                    let s = match mutf8_decode(bytes, sstart, sstart + slen) {
+                        ok(t) => t,
+                        err(_) => return none,
+                    }
+                    let st = match format.statuses.parse(s) {
+                        ok(v) => v,
+                        err(_) => return none,
+                    }
+                    if not format.is_full(st) {
+                        return none
+                    }
+                    has_status = true
+                }
+            } else if eq_key(bytes, kstart, klen, "xPos") {
+                if (seen & 4u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 4u32
+                let px = rd_i32_safe(bytes, mut at) else return none
+                pos_x = px
+                if pos_x != expected.x {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "zPos") {
+                if (seen & 8u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 8u32
+                let pz = rd_i32_safe(bytes, mut at) else return none
+                pos_z = pz
+                if pos_z != expected.z {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, "retrogen") {
+                return none
+            } else if eq_key(bytes, kstart, klen, "structures") {
+                if (seen & 16u32) != 0u32 or kind != 10u8 {
+                    return none
+                }
+                seen |= 16u32
+                var acc = Accounter.unlimited()
+                let t = match read_payload(10u8, bytes, mut at, mut acc) {
+                    ok(v) => v,
+                    err(_) => return none,
+                }
+                structures = some(t)
+            } else if eq_key(bytes, kstart, klen, "sections") {
+                if (seen & 32u32) != 0u32 or kind != 9u8 {
+                    return none
+                }
+                seen |= 32u32
+                secs_off = some(at)
+                if not safe_skip_payload(9u8, bytes, mut at, 1) {
+                    return none
+                }
+            } else {
+                if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            }
+        }
+        if data_version != DATA_VERSION or not has_status or pos_x != expected.x or pos_z != expected.z {
+            return none
+        }
+        let sec_list_at = secs_off else return none
+        let count = usize.wrap(sections)
+        var listed: List<bool> = [false; count]
+        var placed = List<Section?>()
+        for _ in 0..count {
+            placed.push(none)
+        }
+        let empty_sec = Section.new(table, format.plains)
+        let bcount = table.biome_count()
+        var sat = sec_list_at
+        if n - sat < 5 {
+            return none
+        }
+        let elem_kind = bytes[sat]
+        let elem_count = rd_i32_at(bytes, sat + 1)
+        sat += 5
+        if elem_count < 0 {
+            return none
+        }
+        if elem_count > 0 and elem_kind != 10u8 {
+            return none
+        }
+        for _ in 0..usize.wrap(elem_count) {
+            var sseen: u32 = 0u32
+            var sy: i32 = 0
+            var bs_off: usize? = none
+            var bi_off: usize? = none
+            loop {
+                if sat >= n {
+                    return none
+                }
+                let sk = bytes[sat]
+                sat += 1
+                if sk == 0u8 {
+                    break
+                }
+                let sklen = rd_u16_safe(bytes, mut sat) else return none
+                if n - sat < sklen {
+                    return none
+                }
+                let skstart = sat
+                sat += sklen
+                if eq_key(bytes, skstart, sklen, "Y") {
+                    if (sseen & 1u32) != 0u32 or sk != 1u8 or sat >= n {
+                        return none
+                    }
+                    sseen |= 1u32
+                    sy = i32(i8.wrap(bytes[sat]))
+                    sat += 1
+                } else if eq_key(bytes, skstart, sklen, "BlockLight") {
+                    if (sseen & 2u32) != 0u32 {
+                        return none
+                    }
+                    sseen |= 2u32
+                    if sk == 7u8 {
+                        let blen = rd_i32_safe(bytes, mut sat) else return none
+                        if blen != 2048 or n - sat < 2048 {
+                            return none
+                        }
+                        sat += 2048
+                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
+                } else if eq_key(bytes, skstart, sklen, "SkyLight") {
+                    if (sseen & 4u32) != 0u32 {
+                        return none
+                    }
+                    sseen |= 4u32
+                    if sk == 7u8 {
+                        let slen = rd_i32_safe(bytes, mut sat) else return none
+                        if slen != 2048 or n - sat < 2048 {
+                            return none
+                        }
+                        sat += 2048
+                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
+                } else if eq_key(bytes, skstart, sklen, "biomes") {
+                    if (sseen & 8u32) != 0u32 {
+                        return none
+                    }
+                    sseen |= 8u32
+                    if sk == 10u8 {
+                        bi_off = some(sat)
+                    }
+                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
+                } else if eq_key(bytes, skstart, sklen, "block_states") {
+                    if (sseen & 16u32) != 0u32 {
+                        return none
+                    }
+                    sseen |= 16u32
+                    if sk == 10u8 {
+                        bs_off = some(sat)
+                    }
+                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
+                } else {
+                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
+                }
+            }
+            let idx = sy - min_section
+            if idx < 0 or usize.wrap(idx) >= count {
+                continue
+            }
+            let iu = usize.wrap(idx)
+            listed[iu] = true
+            if placed[iu] != none {
+                continue
+            }
+            if let bio = bi_off {
+                if not compound_has_key(bytes, bio, "palette") {
+                    return none
+                }
+            }
+            let bso = bs_off else {
+                placed[iu] = some(empty_sec.copy())
+                continue
+            }
+            let (pal_len, has_poi, data_longs) = scan_proto_block_states(format, table, bytes, bso, mut cache) else return none
+            if not has_poi {
+                if pal_len > 1usize {
+                    let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
+                    let per_long = usize.wrap(64 / bits)
+                    let expected_longs = (4096usize + per_long - 1usize) / per_long
+                    if data_longs != some(expected_longs) {
+                        return none
+                    }
+                }
+                placed[iu] = some(empty_sec.copy())
+            } else {
+                let blocks = read_container_bytes(format, true, bytes, bso, mut cache) else return none
+                placed[iu] = some(Section.from(table, blocks, BiomeContainer.new(format.plains, bcount)))
+            }
+        }
+        var out_secs = List<Section>()
+        out_secs.reserve(count)
+        for i in 0..count {
+            out_secs.push(placed[i].take() ?? empty_sec.copy())
+        }
+        let structs = structures ?? Tag.Compound(JavaHashMap<String, Tag>())
+        return some((structs, Chunk.of(min_section * 16, out_secs), listed))
+    }
+
+    /// Decodes a current-version (`DATA_VERSION`) Anvil chunk straight from raw inflated NBT
+    /// `bytes` into `ChunkData` without constructing a root/section/palette `Tag` tree (CAL-72).
+    /// Returns `none` on any older version, upgrade/blending/retrogen chunk, duplicate key,
+    /// unknown block/biome, or malformed/truncated NBT so the caller falls back to
+    /// `read_root_cut` + `upgrade` + `ChunkData.parse` with identical vanilla logs and errors.
+    pub fn parse_bytes(format: ChunkFormat, min_section: i32, sections: i32, bytes: List<u8>, cache: mut LoadCache) -> ChunkData? {
+        var at: usize = 0
+        if not enter_unnamed_compound(bytes, mut at) {
+            return none
+        }
+        var seen: u32 = 0u32
+        var data_version: i32 = 0
+        var has_status = false
+        var status = format.empty_status
+        var pos_x: i32 = 0
+        var pos_z: i32 = 0
+        var last_update: i64 = 0
+        var inhabited_time: i64 = 0
+        var light_correct = false
+        var heightmaps: List<List<i64>?> = [none, none, none, none, none, none]
+        var raw_block_ticks = List<SavedTick>()
+        var raw_fluid_ticks = List<SavedTick>()
+        var post_processing = List<List<i16>?>()
+        var entities = List<Tag>()
+        var block_entities = List<Tag>()
+        var structures: Tag? = none
+        var section_list = List<SectionData>()
+        let n = bytes.len()
+        loop {
+            if at >= n {
+                return none
+            }
+            let kind = bytes[at]
+            at += 1
+            if kind == 0u8 {
+                break
+            }
+            let klen = rd_u16_safe(bytes, mut at) else return none
+            if n - at < klen {
+                return none
+            }
+            let kstart = at
+            at += klen
+            if eq_key(bytes, kstart, klen, "DataVersion") {
+                if (seen & 1u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 1u32
+                let dv = rd_i32_safe(bytes, mut at) else return none
+                data_version = dv
+                if data_version != DATA_VERSION {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "status") {
+                if (seen & 2u32) != 0u32 or kind != 8u8 {
+                    return none
+                }
+                seen |= 2u32
+                let slen = rd_u16_safe(bytes, mut at) else return none
+                if n - at < slen {
+                    return none
+                }
+                let sstart = at
+                at += slen
+                if eq_key(bytes, sstart, slen, "minecraft:full") {
+                    status = format.full_status
+                } else {
+                    let s = match mutf8_decode(bytes, sstart, sstart + slen) {
+                        ok(t) => t,
+                        err(_) => return none,
+                    }
+                    status = match format.statuses.parse(s) {
+                        ok(v) => v,
+                        err(_) => return none,
+                    }
+                }
+                has_status = true
+            } else if eq_key(bytes, kstart, klen, "xPos") {
+                if (seen & 4u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 4u32
+                let px = rd_i32_safe(bytes, mut at) else return none
+                pos_x = px
+            } else if eq_key(bytes, kstart, klen, "zPos") {
+                if (seen & 8u32) != 0u32 or kind != 3u8 {
+                    return none
+                }
+                seen |= 8u32
+                let pz = rd_i32_safe(bytes, mut at) else return none
+                pos_z = pz
+            } else if eq_key(bytes, kstart, klen, "LastUpdate") {
+                if (seen & 16u32) != 0u32 or kind != 4u8 {
+                    return none
+                }
+                seen |= 16u32
+                let lu = rd_i64_safe(bytes, mut at) else return none
+                last_update = lu
+            } else if eq_key(bytes, kstart, klen, "InhabitedTime") {
+                if (seen & 32u32) != 0u32 or kind != 4u8 {
+                    return none
+                }
+                seen |= 32u32
+                let it = rd_i64_safe(bytes, mut at) else return none
+                inhabited_time = it
+            } else if eq_key(bytes, kstart, klen, "isLightOn") {
+                if (seen & 64u32) != 0u32 or kind != 1u8 or at >= n {
+                    return none
+                }
+                seen |= 64u32
+                light_correct = bytes[at] != 0u8
+                at += 1
+            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, "retrogen") {
+                return none
+            } else if eq_key(bytes, kstart, klen, "Heightmaps") {
+                if (seen & 128u32) != 0u32 {
+                    return none
+                }
+                seen |= 128u32
+                if kind == 10u8 {
+                    if not read_heightmaps_bytes(bytes, mut at, mut heightmaps) {
+                        return none
+                    }
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "sections") {
+                if (seen & 256u32) != 0u32 {
+                    return none
+                }
+                seen |= 256u32
+                if kind == 9u8 {
+                    if n - at < 5 {
+                        return none
+                    }
+                    let ek = bytes[at]
+                    let ec = rd_i32_at(bytes, at + 1)
+                    at += 5
+                    if ec < 0 or (ek == 0u8 and ec > 0) {
+                        return none
+                    }
+                    if ec > 0 {
+                        if ek != 10u8 {
+                            return none
+                        }
+                        section_list.reserve(usize.wrap(ec))
+                        for _ in 0..usize.wrap(ec) {
+                            let sec = read_section_bytes(format, min_section, sections, bytes, mut at, mut cache) else return none
+                            section_list.push(sec)
+                        }
+                    }
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "block_ticks") {
+                if (seen & 512u32) != 0u32 {
+                    return none
+                }
+                seen |= 512u32
+                if kind != 9u8 {
+                    return none
+                }
+                let ts = read_ticks_bytes(bytes, mut at, format.states.blocks) else return none
+                raw_block_ticks = ts
+            } else if eq_key(bytes, kstart, klen, "fluid_ticks") {
+                if (seen & 1024u32) != 0u32 {
+                    return none
+                }
+                seen |= 1024u32
+                if kind != 9u8 {
+                    return none
+                }
+                let ts = read_ticks_bytes(bytes, mut at, format.fluids) else return none
+                raw_fluid_ticks = ts
+            } else if eq_key(bytes, kstart, klen, "PostProcessing") {
+                if (seen & 2048u32) != 0u32 {
+                    return none
+                }
+                seen |= 2048u32
+                if kind == 9u8 {
+                    let pp = read_post_processing_bytes(bytes, mut at) else return none
+                    post_processing = pp
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "entities") {
+                if (seen & 4096u32) != 0u32 {
+                    return none
+                }
+                seen |= 4096u32
+                if kind == 9u8 {
+                    let es = read_compound_list_bytes(bytes, mut at) else return none
+                    entities = es
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "block_entities") {
+                if (seen & 8192u32) != 0u32 {
+                    return none
+                }
+                seen |= 8192u32
+                if kind == 9u8 {
+                    let raw_bes = read_compound_list_bytes(bytes, mut at) else return none
+                    var rest_bes = reversed(raw_bes)
+                    while let be = rest_bes.pop() {
+                        block_entities.push(loaded_gateway(loaded_crafter(loaded_vault(loaded_beacon(be)))))
+                    }
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else if eq_key(bytes, kstart, klen, "structures") {
+                if (seen & 16384u32) != 0u32 {
+                    return none
+                }
+                seen |= 16384u32
+                if kind == 10u8 {
+                    var acc = Accounter.unlimited()
+                    let t = match read_payload(10u8, bytes, mut at, mut acc) {
+                        ok(v) => v,
+                        err(_) => return none,
+                    }
+                    structures = some(t)
+                } else if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            } else {
+                if not safe_skip_payload(kind, bytes, mut at, 1) {
+                    return none
+                }
+            }
+        }
+        if data_version != DATA_VERSION or not has_status {
+            return none
+        }
+        let pos = ChunkPos { x: pos_x, z: pos_z }
+        let block_ticks = in_chunk(raw_block_ticks, pos)
+        let fluid_ticks = in_chunk(raw_fluid_ticks, pos)
+        let structs = structures ?? Tag.Compound(JavaHashMap<String, Tag>())
+        return some(ChunkData {
+            pos: pos,
+            min_section: min_section,
+            last_update: last_update,
+            inhabited_time: inhabited_time,
+            status: status,
+            blending: none,
+            retrogen: none,
+            upgrade: none,
+            heightmaps: heightmaps,
+            block_ticks: block_ticks,
+            fluid_ticks: fluid_ticks,
+            post_processing: post_processing,
+            light_correct: light_correct,
+            sections: section_list,
+            entities: entities,
+            block_entities: block_entities,
+            structures: structs,
+        })
+    }
     /// The chunk `root` holds, as vanilla's `parse` reads it for a world of `sections` sections
     /// from `min_section` up, with what it logs added to `lines`: `none` if there's no `status`
     /// string, and what vanilla throws if it can't be read.
@@ -3045,6 +3887,891 @@ fn byte_or(tags: JavaHashMap<String, Tag>, key: String, fallback: i8) -> i8 {
         }
     }
     return fallback
+}
+
+// --- Direct binary NBT streaming helpers for `ChunkData.parse_bytes` / `parse_proto_bytes` ---
+
+fn enter_unnamed_compound(b: List<u8>, at: mut usize) -> bool {
+    if b.len() < 3 or b[0] != 10u8 {
+        return false
+    }
+    let rn = (usize(b[1]) << 8) | usize(b[2])
+    if b.len() - 3usize < rn {
+        return false
+    }
+    at = 3usize + rn
+    return true
+}
+
+fn rd_u16_safe(b: List<u8>, at: mut usize) -> usize? {
+    if b.len() - at < 2 {
+        return none
+    }
+    let v = (usize(b[at]) << 8) | usize(b[at + 1])
+    at += 2
+    return some(v)
+}
+
+fn rd_i32_at(b: List<u8>, p: usize) -> i32 {
+    return i32.wrap((u32(b[p]) << 24) | (u32(b[p + 1]) << 16) | (u32(b[p + 2]) << 8) | u32(b[p + 3]))
+}
+
+fn rd_i32_safe(b: List<u8>, at: mut usize) -> i32? {
+    if b.len() - at < 4 {
+        return none
+    }
+    let v = rd_i32_at(b, at)
+    at += 4
+    return some(v)
+}
+
+fn rd_i64_safe(b: List<u8>, at: mut usize) -> i64? {
+    if b.len() - at < 8 {
+        return none
+    }
+    let hi = (u64(b[at]) << 56) | (u64(b[at + 1]) << 48) | (u64(b[at + 2]) << 40) | (u64(b[at + 3]) << 32)
+    let lo = (u64(b[at + 4]) << 24) | (u64(b[at + 5]) << 16) | (u64(b[at + 6]) << 8) | u64(b[at + 7])
+    at += 8
+    return some(i64.wrap(hi | lo))
+}
+
+fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
+    if len != want.len() {
+        return false
+    }
+    unsafe {
+        let bp = b.as_ptr().add(start)
+        let wp = want.as_ptr()
+        for i in 0usize..len {
+            if bp.add(i).read() != wp.add(i).read() {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
+    if depth > 512 {
+        return false
+    }
+    let n = b.len()
+    match kind {
+        0 => return true,
+        1 => {
+            if n - at < 1 {
+                return false
+            }
+            at += 1
+            return true
+        },
+        2 => {
+            if n - at < 2 {
+                return false
+            }
+            at += 2
+            return true
+        },
+        3 | 5 => {
+            if n - at < 4 {
+                return false
+            }
+            at += 4
+            return true
+        },
+        4 | 6 => {
+            if n - at < 8 {
+                return false
+            }
+            at += 8
+            return true
+        },
+        7 => {
+            let count = rd_i32_safe(b, mut at) else return false
+            if count < 0 or n - at < usize.wrap(count) {
+                return false
+            }
+            at += usize.wrap(count)
+            return true
+        },
+        8 => {
+            let slen = rd_u16_safe(b, mut at) else return false
+            if n - at < slen {
+                return false
+            }
+            at += slen
+            return true
+        },
+        9 => {
+            if n - at < 5 {
+                return false
+            }
+            let item = b[at]
+            let count = rd_i32_at(b, at + 1)
+            at += 5
+            if count < 0 or (item == 0u8 and count > 0) {
+                return false
+            }
+            let c = usize.wrap(count)
+            if c == 0 {
+                return true
+            }
+            if item == 1u8 {
+                if n - at < c {
+                    return false
+                }
+                at += c
+                return true
+            }
+            if item == 2u8 {
+                if (n - at) / 2usize < c {
+                    return false
+                }
+                at += c * 2usize
+                return true
+            }
+            if item == 3u8 or item == 5u8 {
+                if (n - at) / 4usize < c {
+                    return false
+                }
+                at += c * 4usize
+                return true
+            }
+            if item == 4u8 or item == 6u8 {
+                if (n - at) / 8usize < c {
+                    return false
+                }
+                at += c * 8usize
+                return true
+            }
+            for _ in 0..c {
+                if not safe_skip_payload(item, b, mut at, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        },
+        10 => {
+            loop {
+                if at >= n {
+                    return false
+                }
+                let k = b[at]
+                at += 1
+                if k == 0u8 {
+                    return true
+                }
+                let klen = rd_u16_safe(b, mut at) else return false
+                if n - at < klen {
+                    return false
+                }
+                at += klen
+                if not safe_skip_payload(k, b, mut at, depth + 1) {
+                    return false
+                }
+            }
+        },
+        11 => {
+            let count = rd_i32_safe(b, mut at) else return false
+            if count < 0 or (n - at) / 4usize < usize.wrap(count) {
+                return false
+            }
+            at += usize.wrap(count) * 4usize
+            return true
+        },
+        12 => {
+            let count = rd_i32_safe(b, mut at) else return false
+            if count < 0 or (n - at) / 8usize < usize.wrap(count) {
+                return false
+            }
+            at += usize.wrap(count) * 8usize
+            return true
+        },
+        _ => return false,
+    }
+}
+
+fn read_long_array_fast(b: List<u8>, at: mut usize) -> List<i64>? {
+    let count = rd_i32_safe(b, mut at) else return none
+    if count < 0 {
+        return none
+    }
+    let c = usize.wrap(count)
+    if (b.len() - at) / 8usize < c {
+        return none
+    }
+    var out = List<i64>()
+    out.reserve(c)
+    unsafe {
+        let sp = b.as_ptr().add(at)
+        let dp = out.as_mut_ptr()
+        for i in 0usize..c {
+            let p = i * 8usize
+            let hi = (u64(sp.add(p).read()) << 56) | (u64(sp.add(p + 1).read()) << 48) | (u64(sp.add(p + 2).read()) << 40) | (u64(sp.add(p + 3).read()) << 32)
+            let lo = (u64(sp.add(p + 4).read()) << 24) | (u64(sp.add(p + 5).read()) << 16) | (u64(sp.add(p + 6).read()) << 8) | u64(sp.add(p + 7).read())
+            dp.add(i).write(i64.wrap(hi | lo))
+        }
+        out.set_len(c)
+    }
+    at += c * 8usize
+    return some(out)
+}
+
+fn read_light_layer_fast(b: List<u8>, off: usize) -> List<i8>? {
+    var at = off
+    let count = rd_i32_safe(b, mut at) else return none
+    if count != 2048 or b.len() - at < 2048 {
+        return none
+    }
+    var out = List<i8>()
+    out.reserve(2048)
+    unsafe {
+        let sp = b.as_ptr().add(at)
+        let dp = out.as_mut_ptr()
+        for i in 0usize..2048 {
+            dp.add(i).write(i8.wrap(sp.add(i).read()))
+        }
+        out.set_len(2048)
+    }
+    return some(out)
+}
+
+fn read_heightmaps_bytes(b: List<u8>, at: mut usize, heightmaps: mut List<List<i64>?>) -> bool {
+    var seen: u32 = 0u32
+    let n = b.len()
+    loop {
+        if at >= n {
+            return false
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            return true
+        }
+        let klen = rd_u16_safe(b, mut at) else return false
+        if n - at < klen {
+            return false
+        }
+        let kstart = at
+        at += klen
+        var idx: usize = 6
+        if eq_key(b, kstart, klen, "WORLD_SURFACE_WG") {
+            idx = 0
+        } else if eq_key(b, kstart, klen, "WORLD_SURFACE") {
+            idx = 1
+        } else if eq_key(b, kstart, klen, "OCEAN_FLOOR_WG") {
+            idx = 2
+        } else if eq_key(b, kstart, klen, "OCEAN_FLOOR") {
+            idx = 3
+        } else if eq_key(b, kstart, klen, "MOTION_BLOCKING") {
+            idx = 4
+        } else if eq_key(b, kstart, klen, "MOTION_BLOCKING_NO_LEAVES") {
+            idx = 5
+        }
+        if idx < 6usize {
+            let bit = 1u32 << u32.wrap(idx)
+            if (seen & bit) != 0u32 {
+                return false
+            }
+            seen |= bit
+            if k == 12u8 {
+                let longs = read_long_array_fast(b, mut at) else return false
+                heightmaps[idx] = some(longs)
+            } else if not safe_skip_payload(k, b, mut at, 2) {
+                return false
+            }
+        } else if not safe_skip_payload(k, b, mut at, 2) {
+            return false
+        }
+    }
+}
+
+fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut usize, cache: mut LoadCache) -> List<u32>? {
+    let n = b.len()
+    if n - at < 5 {
+        return none
+    }
+    let ek = b[at]
+    let ec = rd_i32_at(b, at + 1)
+    at += 5
+    if ec <= 0 {
+        return none
+    }
+    let count = usize.wrap(ec)
+    var entries = List<u32>()
+    entries.reserve(count)
+    if ek == 8u8 {
+        for _ in 0..count {
+            let slen = rd_u16_safe(b, mut at) else return none
+            if n - at < slen {
+                return none
+            }
+            let sstart = at
+            at += slen
+            let v = if blocks {
+                let s = cache.block_state_str(format, b, sstart, slen) else return none
+                s
+            } else {
+                let bm = cache.biome_str(format, b, sstart, slen) else return none
+                bm
+            }
+            entries.push(v)
+        }
+        return some(entries)
+    }
+    if ek == 10u8 {
+        for _ in 0..count {
+            let cstart = at
+            if not safe_skip_payload(10u8, b, mut at, 5) {
+                return none
+            }
+            let clen = at - cstart
+            let v = if blocks {
+                let s = cache.block_state_compound(format, b, cstart, clen) else return none
+                s
+            } else {
+                let bm = cache.biome_compound(format, b, cstart, clen) else return none
+                bm
+            }
+            entries.push(v)
+        }
+        return some(entries)
+    }
+    return none
+}
+
+fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: usize, cache: mut LoadCache) -> PalettedContainer? {
+    var at = start
+    let n = b.len()
+    var seen: u32 = 0u32
+    var entries: List<u32>? = none
+    var data: List<i64>? = none
+    loop {
+        if at >= n {
+            return none
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            break
+        }
+        let klen = rd_u16_safe(b, mut at) else return none
+        if n - at < klen {
+            return none
+        }
+        let kstart = at
+        at += klen
+        if eq_key(b, kstart, klen, "palette") {
+            if (seen & 1u32) != 0u32 or k != 9u8 {
+                return none
+            }
+            seen |= 1u32
+            let es = read_palette_entries(format, blocks, b, mut at, mut cache) else return none
+            entries = some(es)
+        } else if eq_key(b, kstart, klen, "data") {
+            if (seen & 2u32) != 0u32 or k != 12u8 {
+                return none
+            }
+            seen |= 2u32
+            let ls = read_long_array_fast(b, mut at) else return none
+            data = some(ls)
+        } else if not safe_skip_payload(k, b, mut at, 4) {
+            return none
+        }
+    }
+    let palette = entries else return none
+    let strategy = if blocks { block_strategy() } else { format.noise_biome_strategy() }
+    return match PalettedContainer.unpack(strategy, Packed { palette: palette, data: data }) {
+        ok(c) => some(c),
+        err(_) => none,
+    }
+}
+
+fn read_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, cache: mut LoadCache) -> BiomeContainer? {
+    var at = start
+    let n = b.len()
+    var seen: u32 = 0u32
+    var entries: List<u32>? = none
+    var data: List<i64>? = none
+    loop {
+        if at >= n {
+            return none
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            break
+        }
+        let klen = rd_u16_safe(b, mut at) else return none
+        if n - at < klen {
+            return none
+        }
+        let kstart = at
+        at += klen
+        if eq_key(b, kstart, klen, "palette") {
+            if (seen & 1u32) != 0u32 or k != 9u8 {
+                return none
+            }
+            seen |= 1u32
+            let es = read_palette_entries(format, false, b, mut at, mut cache) else return none
+            entries = some(es)
+        } else if eq_key(b, kstart, klen, "data") {
+            if (seen & 2u32) != 0u32 or k != 12u8 {
+                return none
+            }
+            seen |= 2u32
+            let ls = read_long_array_fast(b, mut at) else return none
+            data = some(ls)
+        } else if not safe_skip_payload(k, b, mut at, 4) {
+            return none
+        }
+    }
+    let palette = entries else return none
+    return match BiomeContainer.unpack(format.biomes.len(), Packed { palette: palette, data: data }) {
+        ok(c) => some(c),
+        err(_) => none,
+    }
+}
+
+fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: List<u8>, at: mut usize, cache: mut LoadCache) -> SectionData? {
+    let n = b.len()
+    var seen: u32 = 0u32
+    var y: i32 = 0
+    var bs_off: usize? = none
+    var bi_off: usize? = none
+    var nb_off: usize? = none
+    var bl_off: usize? = none
+    var sl_off: usize? = none
+    loop {
+        if at >= n {
+            return none
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            break
+        }
+        let klen = rd_u16_safe(b, mut at) else return none
+        if n - at < klen {
+            return none
+        }
+        let kstart = at
+        at += klen
+        if eq_key(b, kstart, klen, "Y") {
+            if (seen & 1u32) != 0u32 or k != 1u8 or at >= n {
+                return none
+            }
+            seen |= 1u32
+            y = i32(i8.wrap(b[at]))
+            at += 1
+        } else if eq_key(b, kstart, klen, "block_states") {
+            if (seen & 2u32) != 0u32 {
+                return none
+            }
+            seen |= 2u32
+            if k == 10u8 {
+                bs_off = some(at)
+            }
+            if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        } else if eq_key(b, kstart, klen, "biomes") {
+            if (seen & 4u32) != 0u32 {
+                return none
+            }
+            seen |= 4u32
+            if k == 10u8 {
+                bi_off = some(at)
+            }
+            if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        } else if eq_key(b, kstart, klen, "noise_biomes") {
+            if (seen & 8u32) != 0u32 {
+                return none
+            }
+            seen |= 8u32
+            if k == 10u8 {
+                nb_off = some(at)
+            }
+            if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        } else if eq_key(b, kstart, klen, "BlockLight") {
+            if (seen & 16u32) != 0u32 {
+                return none
+            }
+            seen |= 16u32
+            if k == 7u8 {
+                bl_off = some(at)
+            }
+            if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        } else if eq_key(b, kstart, klen, "SkyLight") {
+            if (seen & 32u32) != 0u32 {
+                return none
+            }
+            seen |= 32u32
+            if k == 7u8 {
+                sl_off = some(at)
+            }
+            if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        } else if not safe_skip_payload(k, b, mut at, 3) {
+            return none
+        }
+    }
+    var blocks: PalettedContainer? = none
+    var biomes: BiomeContainer? = none
+    var noise_biomes: PalettedContainer? = none
+    if y >= min_section and y < min_section + sections {
+        let bv = if let off = bs_off {
+            let c = read_container_bytes(format, true, b, off, mut cache) else return none
+            c
+        } else {
+            PalettedContainer.new(AIR_STATE, block_strategy())
+        }
+        let bm = if let off = bi_off {
+            let c = read_biome_container_bytes(format, b, off, mut cache) else return none
+            c
+        } else {
+            BiomeContainer.new(format.plains, format.biomes.len())
+        }
+        if let off = nb_off {
+            let nb = read_container_bytes(format, false, b, off, mut cache) else return none
+            noise_biomes = some(nb)
+        }
+        blocks = some(bv)
+        biomes = some(bm)
+    }
+    let block_light: List<i8>? = if let off = bl_off {
+        let layer = read_light_layer_fast(b, off) else return none
+        some(layer)
+    } else {
+        none
+    }
+    let sky_light: List<i8>? = if let off = sl_off {
+        let layer = read_light_layer_fast(b, off) else return none
+        some(layer)
+    } else {
+        none
+    }
+    return some(SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: none, noise_broken: none })
+}
+
+fn compound_has_key(b: List<u8>, start: usize, want: str) -> bool {
+    var at = start
+    let n = b.len()
+    loop {
+        if at >= n {
+            return false
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            return false
+        }
+        let klen = rd_u16_safe(b, mut at) else return false
+        if n - at < klen {
+            return false
+        }
+        let kstart = at
+        at += klen
+        if eq_key(b, kstart, klen, want) {
+            return true
+        }
+        if not safe_skip_payload(k, b, mut at, 4) {
+            return false
+        }
+    }
+}
+
+fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>, start: usize, cache: mut LoadCache) -> (usize, bool, usize?)? {
+    var at = start
+    let n = b.len()
+    var seen: u32 = 0u32
+    var pal_len: usize = 0
+    var has_poi = false
+    var data_longs: usize? = none
+    loop {
+        if at >= n {
+            return none
+        }
+        let k = b[at]
+        at += 1
+        if k == 0u8 {
+            break
+        }
+        let klen = rd_u16_safe(b, mut at) else return none
+        if n - at < klen {
+            return none
+        }
+        let kstart = at
+        at += klen
+        if eq_key(b, kstart, klen, "palette") {
+            if (seen & 1u32) != 0u32 or k != 9u8 or n - at < 5 {
+                return none
+            }
+            seen |= 1u32
+            let ek = b[at]
+            let ec = rd_i32_at(b, at + 1)
+            at += 5
+            if ec <= 0 {
+                return none
+            }
+            pal_len = usize.wrap(ec)
+            has_poi = pal_len > 256usize
+            if ek == 8u8 {
+                for _ in 0..pal_len {
+                    let slen = rd_u16_safe(b, mut at) else return none
+                    if n - at < slen {
+                        return none
+                    }
+                    let sstart = at
+                    at += slen
+                    if not has_poi {
+                        let st = cache.block_state_str(format, b, sstart, slen) else return none
+                        if table.is_poi(st) {
+                            has_poi = true
+                        }
+                    }
+                }
+            } else if ek == 10u8 {
+                for _ in 0..pal_len {
+                    let cstart = at
+                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                        return none
+                    }
+                    if not has_poi {
+                        let st = cache.block_state_compound(format, b, cstart, at - cstart) else return none
+                        if table.is_poi(st) {
+                            has_poi = true
+                        }
+                    }
+                }
+            } else {
+                return none
+            }
+        } else if eq_key(b, kstart, klen, "data") {
+            if (seen & 2u32) != 0u32 or k != 12u8 {
+                return none
+            }
+            seen |= 2u32
+            let count = rd_i32_safe(b, mut at) else return none
+            if count < 0 or (n - at) / 8usize < usize.wrap(count) {
+                return none
+            }
+            data_longs = some(usize.wrap(count))
+            at += usize.wrap(count) * 8usize
+        } else if not safe_skip_payload(k, b, mut at, 4) {
+            return none
+        }
+    }
+    if (seen & 1u32) == 0u32 {
+        return none
+    }
+    return some((pal_len, has_poi, data_longs))
+}
+
+fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>? {
+    let n = b.len()
+    if n - at < 5 {
+        return none
+    }
+    let ek = b[at]
+    let ec = rd_i32_at(b, at + 1)
+    at += 5
+    if ec < 0 or (ek == 0u8 and ec > 0) {
+        return none
+    }
+    var out = List<SavedTick>()
+    if ec == 0 {
+        return some(out)
+    }
+    if ek != 10u8 {
+        return none
+    }
+    let count = usize.wrap(ec)
+    out.reserve(count)
+    for _ in 0..count {
+        var seen: u32 = 0u32
+        var kind_id: u32 = 0
+        var tx: i32 = 0
+        var ty: i32 = 0
+        var tz: i32 = 0
+        var delay: i32 = 0
+        var priority: i32 = 0
+        loop {
+            if at >= n {
+                return none
+            }
+            let k = b[at]
+            at += 1
+            if k == 0u8 {
+                break
+            }
+            let klen = rd_u16_safe(b, mut at) else return none
+            if n - at < klen {
+                return none
+            }
+            let kstart = at
+            at += klen
+            if eq_key(b, kstart, klen, "i") {
+                if (seen & 1u32) != 0u32 or k != 8u8 {
+                    return none
+                }
+                seen |= 1u32
+                let slen = rd_u16_safe(b, mut at) else return none
+                if n - at < slen {
+                    return none
+                }
+                let s = match mutf8_decode(b, at, at + slen) {
+                    ok(t) => t,
+                    err(_) => return none,
+                }
+                at += slen
+                kind_id = match names.parse(s) {
+                    ok(v) => v,
+                    err(_) => return none,
+                }
+            } else if eq_key(b, kstart, klen, "x") {
+                if (seen & 2u32) != 0u32 or k != 3u8 {
+                    return none
+                }
+                seen |= 2u32
+                let vx = rd_i32_safe(b, mut at) else return none
+                tx = vx
+            } else if eq_key(b, kstart, klen, "y") {
+                if (seen & 4u32) != 0u32 or k != 3u8 {
+                    return none
+                }
+                seen |= 4u32
+                let vy = rd_i32_safe(b, mut at) else return none
+                ty = vy
+            } else if eq_key(b, kstart, klen, "z") {
+                if (seen & 8u32) != 0u32 or k != 3u8 {
+                    return none
+                }
+                seen |= 8u32
+                let vz = rd_i32_safe(b, mut at) else return none
+                tz = vz
+            } else if eq_key(b, kstart, klen, "t") {
+                if (seen & 16u32) != 0u32 or k != 3u8 {
+                    return none
+                }
+                seen |= 16u32
+                let vt = rd_i32_safe(b, mut at) else return none
+                delay = vt
+            } else if eq_key(b, kstart, klen, "p") {
+                if (seen & 32u32) != 0u32 or k != 3u8 {
+                    return none
+                }
+                seen |= 32u32
+                let vp = rd_i32_safe(b, mut at) else return none
+                priority = vp
+            } else if not safe_skip_payload(k, b, mut at, 3) {
+                return none
+            }
+        }
+        if seen != 63u32 {
+            return none
+        }
+        out.push(SavedTick { kind: kind_id, x: tx, y: ty, z: tz, delay: delay, priority: priority.max(-3).min(3) })
+    }
+    return some(out)
+}
+
+fn read_post_processing_bytes(b: List<u8>, at: mut usize) -> List<List<i16>?>? {
+    let n = b.len()
+    if n - at < 5 {
+        return none
+    }
+    let ek = b[at]
+    let ec = rd_i32_at(b, at + 1)
+    at += 5
+    if ec < 0 or (ek == 0u8 and ec > 0) {
+        return none
+    }
+    var out = List<List<i16>?>()
+    if ec == 0 {
+        return some(out)
+    }
+    if ek != 9u8 {
+        return none
+    }
+    let count = usize.wrap(ec)
+    out.reserve(count)
+    for _ in 0..count {
+        if n - at < 5 {
+            return none
+        }
+        let ik = b[at]
+        let ic = rd_i32_at(b, at + 1)
+        at += 5
+        if ic < 0 or (ik == 0u8 and ic > 0) {
+            return none
+        }
+        if ic == 0 {
+            out.push(none)
+            continue
+        }
+        if ik != 2u8 {
+            return none
+        }
+        let sc = usize.wrap(ic)
+        if (n - at) / 2usize < sc {
+            return none
+        }
+        var shorts = List<i16>()
+        shorts.reserve(sc)
+        for _ in 0..sc {
+            let v = i16.wrap((u32(b[at]) << 8) | u32(b[at + 1]))
+            at += 2
+            shorts.push(v)
+        }
+        out.push(some(shorts))
+    }
+    return some(out)
+}
+
+fn read_compound_list_bytes(b: List<u8>, at: mut usize) -> List<Tag>? {
+    let n = b.len()
+    if n - at < 5 {
+        return none
+    }
+    let ek = b[at]
+    let ec = rd_i32_at(b, at + 1)
+    at += 5
+    if ec < 0 or (ek == 0u8 and ec > 0) {
+        return none
+    }
+    var out = List<Tag>()
+    if ec == 0 {
+        return some(out)
+    }
+    if ek != 10u8 {
+        return none
+    }
+    let count = usize.wrap(ec)
+    out.reserve(count)
+    var acc = Accounter.unlimited()
+    for _ in 0..count {
+        let t = match read_payload(10u8, b, mut at, mut acc) {
+            ok(v) => v,
+            err(_) => return none,
+        }
+        if let Tag.Compound(m) = t {
+            if m.len() == 1 and m.contains("") {
+                return none
+            }
+            out.push(Tag.Compound(m))
+        } else {
+            return none
+        }
+    }
+    return some(out)
 }
 
 fn is_string(tag: Tag) -> bool {

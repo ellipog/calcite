@@ -54,9 +54,9 @@ import std.fs.{make_dir_all, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
-import storage.region.{Compression, External, ReadError, Stored, encode_cached}
-import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
+import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
+import storage.regions.{ChunkRead, RegionStorage, StartsScan, read_root_cut, unpack_root}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -393,30 +393,40 @@ pub struct Proto {
 /// What the chunk at `pos`, read as `read`, comes to as a `Proto` (CAL-526), with what reading it
 /// logs added to `lines`, as `prepare` logs it.
 pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Proto {
-    // Fast single-pass path for valid this-version stored chunks: unpacks and parses NBT once
-    // instead of running `prepare` + `saved_of` + `saved_part` (2-3x inflate + NBT load), and
-    // skips unused `sky_sources`, light layers, and `PackedRest` construction.
+    var cache = LoadCache.new()
+    return proto_of_cached(pos, read, context, light, mut lines, mut cache)
+}
+
+/// Like `proto_of`, reusing per-worker `LoadCache` (inflate buffer and palette byte-slice lookup)
+/// to decode current-version chunks directly from raw NBT bytes without building a `Tag` tree
+/// (CAL-72).
+pub fn proto_of_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>, cache: mut LoadCache) -> Proto {
+    // Fast single-pass path for valid this-version stored chunks: unpacks once into `cache`'s
+    // inflate buffer and streams `structures` + POI sections directly from NBT bytes without
+    // building a full `Tag` tree or running `prepare` + `saved_of` + `saved_part`.
     if let ChunkRead.Stored(stored) = read {
         var io = List<Entry>()
-        match unpack_root(pos, stored, mut io) {
-            ok(some(Tag.Compound(root_read))) => {
-                if this_version(root_read) {
-                    if let (structures, chunk, listed) = ChunkData.parse_proto_fast(context.format, context.table, context.min_section, context.sections, pos, root_read) {
-                        on(io, io_thread(), mut lines)
-                        var p = Proto()
-                        p.started = true
-                        p.starts = starts_of(structures)
-                        p.chunk = some(chunk.into_shared())
-                        p.listed = some(listed)
-                        return p
-                    }
-                }
-            },
-            _ => {},
+        var raw = cache.take_inflate()
+        let unpacked_ok = match unpack_cut_into(pos, stored, mut io, mut raw) {
+            ok((true, none)) => true,
+            _ => false,
         }
+        if unpacked_ok {
+            if let (structures, chunk, listed) = ChunkData.parse_proto_bytes(context.format, context.table, context.min_section, context.sections, pos, raw, mut cache) {
+                cache.put_inflate(raw)
+                on(io, io_thread(), mut lines)
+                var p = Proto()
+                p.started = true
+                p.starts = starts_of(structures)
+                p.chunk = some(chunk.into_shared())
+                p.listed = some(listed)
+                return p
+            }
+        }
+        cache.put_inflate(raw)
     }
     var p = Proto()
-    match prepare(pos, read, context, light, mut lines) {
+    match prepare_cached(pos, read, context, light, mut lines, mut cache) {
         Loaded.Saved(s) => {
             p.chunk = some(s.chunk.copy())
             p.listed = s.listed.copy()
@@ -655,68 +665,108 @@ pub fn with_read_light(pos: ChunkPos, saved: own SavedChunk, read: ChunkRead, co
 /// chunk keeps from its terrain on, worked out from the blocks. Its sky's sources are worked out
 /// from its blocks with `light`, as the `initialize_light` status does first.
 pub fn prepare(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Loaded {
+    var cache = LoadCache.new()
+    return prepare_cached(pos, read, context, light, mut lines, mut cache)
+}
+
+/// Like `prepare`, reusing per-worker `LoadCache` (inflate buffer and palette byte-slice lookup)
+/// to decode current-version chunks directly from raw NBT bytes without building a `Tag` tree
+/// (CAL-72).
+pub fn prepare_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>, cache: mut LoadCache) -> Loaded {
     match read {
         ChunkRead.Absent => return Loaded.Generate,
         ChunkRead.Failed(e) => {
             failed_read(pos, e, context.io_report, mut lines)
             return Loaded.Generate
         },
-        ChunkRead.Stored(stored) => return prepare_stored(pos, stored, context, light, mut lines),
+        ChunkRead.Stored(stored) => return prepare_stored_cached(pos, stored, context, light, mut lines, mut cache),
     }
 }
 
-fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Loaded {
+fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, light: LightStates, lines: mut List<Entry>, cache: mut LoadCache) -> Loaded {
     var io = List<Entry>()
     var failed: ReadError? = none
+    var found = false
+    var cut: ReadError? = none
+    var raw = cache.take_inflate()
     // Its stream failing where the reader meets it (CAL-779).
-    let unpacked: Tag? = match unpack_root(pos, stored, mut io) {
-        ok(t) => t,
-        err(e) => {
-            failed = some(e)
-            none
+    match unpack_cut_into(pos, stored, mut io, mut raw) {
+        ok((f, c)) => {
+            found = f
+            cut = c
         },
+        err(e) => failed = some(e),
     }
     on(io, io_thread(), mut lines)
     if let e = failed {
+        cache.put_inflate(raw)
         failed_read(pos, e, context.io_report, mut lines)
         return Loaded.Generate
     }
-    let root = unpacked else return Loaded.Generate
-    let Tag.Compound(root_read) = root else return Loaded.Generate
-    // Saved by an older version, so upgraded where its fixes go through (CAL-74).
-    var upgrading = List<Entry>()
-    var thrown: String? = none
-    let upgraded = upgrade(root_read, context, mut upgrading, mut thrown)
-    on(upgrading, upgrade_thread(), mut lines)
-    let fields = upgraded else {
-        // What the fixes threw is reported as any other failed load is, `handleChunkLoadFailure`
-        // (CAL-1131).
-        if let t = thrown {
-            lines.push(failed_load(pos).with_thrown(t.copy()))
-            report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
-        } else {
-            lines.push(failed_load(pos))
+    if not found {
+        cache.put_inflate(raw)
+        return Loaded.Generate
+    }
+    // Fast direct-from-NBT-bytes path for current-version chunks without building a `Tag` tree.
+    var fast_data: ChunkData? = none
+    if cut == none {
+        fast_data = ChunkData.parse_bytes(context.format, context.min_section, context.sections, raw, mut cache)
+    }
+    var data = if let fd = fast_data.take() {
+        cache.put_inflate(raw)
+        fd
+    } else {
+        var root_failed: ReadError? = none
+        let unpacked: Tag? = match read_root_cut(raw, cut) {
+            ok(t) => some(t),
+            err(e) => {
+                root_failed = some(e)
+                none
+            },
         }
-        return Loaded.Generate
-    }
-    var parsing = List<Entry>()
-    var broken: ChunkError? = none
-    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut parsing) {
-        ok(d) => d,
-        err(e) => {
-            broken = some(e)
-            none
-        },
-    }
-    on(parsing, parse_thread(), mut lines)
-    if let e = broken {
-        lines.push(failed_load(pos).with_thrown("{e.exception}: {e.message}"))
-        report_chunk_io(context.io_report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
-        return Loaded.Generate
-    }
-    var data = parsed else {
-        lines.push(Entry.error("Chunk file at {at(pos)} is missing level data, skipping").on(parse_thread()))
-        return Loaded.Generate
+        cache.put_inflate(raw)
+        if let e = root_failed {
+            failed_read(pos, e, context.io_report, mut lines)
+            return Loaded.Generate
+        }
+        let root = unpacked else return Loaded.Generate
+        let Tag.Compound(root_read) = root else return Loaded.Generate
+        // Saved by an older version, so upgraded where its fixes go through (CAL-74).
+        var upgrading = List<Entry>()
+        var thrown: String? = none
+        let upgraded = upgrade(root_read, context, mut upgrading, mut thrown)
+        on(upgrading, upgrade_thread(), mut lines)
+        let fields = upgraded else {
+            // What the fixes threw is reported as any other failed load is, `handleChunkLoadFailure`
+            // (CAL-1131).
+            if let t = thrown {
+                lines.push(failed_load(pos).with_thrown(t.copy()))
+                report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
+            } else {
+                lines.push(failed_load(pos))
+            }
+            return Loaded.Generate
+        }
+        var parsing = List<Entry>()
+        var broken: ChunkError? = none
+        let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut parsing) {
+            ok(d) => d,
+            err(e) => {
+                broken = some(e)
+                none
+            },
+        }
+        on(parsing, parse_thread(), mut lines)
+        if let e = broken {
+            lines.push(failed_load(pos).with_thrown("{e.exception}: {e.message}"))
+            report_chunk_io(context.io_report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
+            return Loaded.Generate
+        }
+        let d = parsed else {
+            lines.push(Entry.error("Chunk file at {at(pos)} is missing level data, skipping").on(parse_thread()))
+            return Loaded.Generate
+        }
+        d
     }
     if data.pos.x != pos.x or data.pos.z != pos.z {
         lines.push(Entry.error("Chunk file at {at(pos)} is in the wrong location; relocating. (Expected {at(pos)}, got {at(data.pos)})"))
@@ -937,9 +987,16 @@ fn mask(bits: List<bool>) -> List<u8> {
 }
 
 fn nibbles(layer: List<i8>) -> List<u8> {
+    let n = layer.len()
     var out = List<u8>()
-    for b in layer {
-        out.push(u8.wrap(b))
+    out.reserve(n)
+    unsafe {
+        let from = layer.as_ptr()
+        let to = out.as_mut_ptr()
+        for k in 0usize..n {
+            to.add(k).write(u8.wrap(from.add(k).read()))
+        }
+        out.set_len(n)
     }
     return out
 }
@@ -2311,6 +2368,7 @@ impl Task for ChunkWorker {
         // The context, shared with the jobs isolated with what they own.
         let shared = Shared(self.context)
         var save_cache = SaveCache.new()
+        var load_cache = LoadCache.new()
         var dirty_mem = false
         loop {
             var next_w: Work? = none
@@ -2318,6 +2376,7 @@ impl Task for ChunkWorker {
                 next_w = unsafe { work.wait_for(KEEP_COPY_NANOS) }
                 if next_w == none {
                     save_cache = SaveCache.new()
+                    load_cache = LoadCache.new()
                     dirty_mem = false
                     release_thread_mem()
                     next_w = work.wait()
@@ -2382,9 +2441,15 @@ impl Task for ChunkWorker {
                 },
                 Work.Proto(pos, io, read, starts) => {
                     let made = states.take() ?? LightStates.new()
-                    let (got, logged) = match isolate(|| proto_read(pos, read, shared.value, made)) {
-                        ok(r) => r,
-                        err(p) => (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    let (got, logged) = match isolate_owned(ProtoJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, proto_job) {
+                        ok((r, l, returned)) => {
+                            load_cache = returned
+                            (r, l)
+                        },
+                        err(p) => {
+                            load_cache = LoadCache.new()
+                            (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io))
+                        },
                     }
                     var lines = logged
                     var p = got
@@ -2407,9 +2472,15 @@ impl Task for ChunkWorker {
                 },
                 Work.ProtoNow(pos, read, to) => {
                     let made = states.take() ?? LightStates.new()
-                    let (got, logged) = match isolate(|| proto_read(pos, read, shared.value, made)) {
-                        ok(r) => r,
-                        err(p) => (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    let (got, logged) = match isolate_owned(ProtoJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, proto_job) {
+                        ok((r, l, returned)) => {
+                            load_cache = returned
+                            (r, l)
+                        },
+                        err(p) => {
+                            load_cache = LoadCache.new()
+                            (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io))
+                        },
                     }
                     var lines = logged
                     var p = got
@@ -2449,9 +2520,13 @@ impl Task for ChunkWorker {
                 Work.Whole(pos, stored) => {
                     if let held = generate.take() {
                         var g = held
-                        let whole = match isolate(|| whole_of(shared.value, pos, stored)) {
-                            ok(read) => read,
+                        let whole = match isolate_owned(WholeJob { context: shared.copy(), pos: pos, stored: stored.copy(), cache: load_cache }, whole_job) {
+                            ok((read, returned)) => {
+                                load_cache = returned
+                                read
+                            },
                             err(p) => {
+                                load_cache = LoadCache.new()
                                 for e in quarantined(shared.value, pos, ChunkRead.Stored(stored.copy()), p, mut decodes, mut to_io) {
                                     done.send(Done.Logged(e.copy()))
                                 }
@@ -2465,9 +2540,15 @@ impl Task for ChunkWorker {
                 },
                 Work.Read(pos, io, read) => {
                     let made = states.take() ?? LightStates.new()
-                    let (loaded, logged) = match isolate(|| prepared(pos, read, shared.value, made)) {
-                        ok(r) => r,
-                        err(p) => (Loaded.Generate, quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    let (loaded, logged) = match isolate_owned(ReadJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, read_job) {
+                        ok((r, l, returned)) => {
+                            load_cache = returned
+                            (r, l)
+                        },
+                        err(p) => {
+                            load_cache = LoadCache.new()
+                            (Loaded.Generate, quarantined(shared.value, pos, read, p, mut decodes, mut to_io))
+                        },
                     }
                     var lines = logged
                     states = some(made)
@@ -2511,27 +2592,60 @@ impl Task for ChunkWorker {
     }
 }
 
-// What a chunk worker reads and encodes, in `isolate` (CAL-1046): each a function of what it's
-// given alone, which panics where `--contain-test` says.
+// What a chunk worker reads and encodes, in `isolate` / `isolate_owned` (CAL-1046, CAL-72):
+// each a function of what it's given alone, which panics where `--contain-test` says.
 
-// `prepare`, with what it logged.
-fn prepared(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates) -> (Loaded, List<Entry>) {
-    if let ChunkRead.Stored(_) = read {
-        decode_test(context, pos)
-    }
-    var lines = List<Entry>()
-    let loaded = prepare(pos, read, context, light, mut lines)
-    return (loaded, lines)
+struct ReadJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    read: ChunkRead
+    light: LightStates
+    cache: LoadCache
 }
 
-// `proto_of`, with what it logged.
-fn proto_read(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates) -> (Proto, List<Entry>) {
+fn read_job(job: own ReadJob) -> (Loaded, List<Entry>, LoadCache) {
+    let ReadJob { context: shared, pos: pos, read: read, light: light, cache: given } = job
+    var cache = given
     if let ChunkRead.Stored(_) = read {
-        decode_test(context, pos)
+        decode_test(shared.value, pos)
     }
     var lines = List<Entry>()
-    let p = proto_of(pos, read, context, light, mut lines)
-    return (p, lines)
+    let loaded = prepare_cached(pos, read, shared.value, light, mut lines, mut cache)
+    return (loaded, lines, cache)
+}
+
+struct ProtoJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    read: ChunkRead
+    light: LightStates
+    cache: LoadCache
+}
+
+fn proto_job(job: own ProtoJob) -> (Proto, List<Entry>, LoadCache) {
+    let ProtoJob { context: shared, pos: pos, read: read, light: light, cache: given } = job
+    var cache = given
+    if let ChunkRead.Stored(_) = read {
+        decode_test(shared.value, pos)
+    }
+    var lines = List<Entry>()
+    let p = proto_of_cached(pos, read, shared.value, light, mut lines, mut cache)
+    return (p, lines, cache)
+}
+
+struct WholeJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    stored: Stored
+    cache: LoadCache
+}
+
+fn whole_job(job: own WholeJob) -> (WholeChunk?, LoadCache) {
+    let WholeJob { context: shared, pos: pos, stored: stored, cache: given } = job
+    var cache = given
+    decode_test(shared.value, pos)
+    let w = whole_of_cached(shared.value, pos, stored, mut cache)
+    return (w, cache)
 }
 
 // `saved_of`.
@@ -2636,23 +2750,56 @@ fn reloaded(generate: mut Sender<GenIn>?, pos: ChunkPos, structures: own Tag, li
 /// version's, was saved at another position, or isn't full, at `minecraft:light` or after, as
 /// `saved_of` finds a full one.
 pub fn whole_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> WholeChunk? {
+    var cache = LoadCache.new()
+    return whole_of_cached(context, pos, stored, mut cache)
+}
+
+pub fn whole_of_cached(context: ChunkContext, pos: ChunkPos, stored: Stored, cache: mut LoadCache) -> WholeChunk? {
     var io = List<Entry>()
-    let saved = match unpack_root(pos, stored, mut io) {
-        ok(some(Tag.Compound(f))) => f,
-        _ => return none,
+    var raw = cache.take_inflate()
+    var found = false
+    var cut: ReadError? = none
+    match unpack_cut_into(pos, stored, mut io, mut raw) {
+        ok((f, c)) => {
+            found = f
+            cut = c
+        },
+        err(_) => {},
     }
-    var ignored = List<Entry>()
-    var thrown: String? = none
-    let fields = upgrade(saved, context, mut ignored, mut thrown) else return none
-    if not this_version(fields) {
+    if not found {
+        cache.put_inflate(raw)
         return none
     }
-    var lines = List<Entry>()
-    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
-        ok(d) => d,
-        err(_) => return none,
+    var fast_data: ChunkData? = none
+    if cut == none {
+        fast_data = ChunkData.parse_bytes(context.format, context.min_section, context.sections, raw, mut cache)
     }
-    let data = parsed else return none
+    let data = if let fd = fast_data.take() {
+        cache.put_inflate(raw)
+        fd
+    } else {
+        let saved = match read_root_cut(raw, cut) {
+            ok(Tag.Compound(f)) => f,
+            _ => {
+                cache.put_inflate(raw)
+                return none
+            },
+        }
+        cache.put_inflate(raw)
+        var ignored = List<Entry>()
+        var thrown: String? = none
+        let fields = upgrade(saved, context, mut ignored, mut thrown) else return none
+        if not this_version(fields) {
+            return none
+        }
+        var lines = List<Entry>()
+        let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
+            ok(d) => d,
+            err(_) => return none,
+        }
+        let d = parsed else return none
+        d
+    }
     let eff = data.effective_status(context.format)
     if data.pos.x != pos.x or data.pos.z != pos.z or not context.format.has_terrain(eff) or not context.format.has_light(eff) {
         return none

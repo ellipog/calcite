@@ -6,13 +6,16 @@ module test.chunk_data
 
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.chunk.{ChunkData, ChunkError, ChunkFormat}
+import storage.chunk.{ChunkData, ChunkError, ChunkFormat, LoadCache}
 import storage.regions.{is_old_chunk}
+import world.chunk.{BlockStates}
+import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -208,5 +211,69 @@ pub fn main() {
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, block_states: \{palette: [\"air\", \"stone\"], data: [L; 1L]\}\}]\}"), "ChunkReadException: Failed to read PalettedContainer: Invalid length given for storage, got: 1 but expected: 256", "short data")
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, biomes: \{palette: [\"plains\", \"desert\", \"plains\"], data: {first_longs(128, 3)}\}\}]\}"), "MissingPaletteEntryException: Missing Palette entry for index 3.", "a biome past the palette")
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, biomes: \{palette: []\}\}]\}"), "IllegalStateException: Missing Palette entry for id 0.", "no biomes in the palette")
+    // Direct binary NBT decoding (`parse_bytes` + `parse_proto_bytes` + `LoadCache`, CAL-72).
+    test_parse_bytes(f)
     print("ok")
+}
+
+fn snbt_to_nbt(snbt: String) -> List<u8> {
+    let tag = parse_compound(snbt)!
+    var raw = List<u8>()
+    tag.write_unnamed(mut raw)
+    return raw
+}
+
+fn check_parse_bytes_parity(f: ChunkFormat, cache: mut LoadCache, snbt: String, what: String) {
+    let raw = snbt_to_nbt(snbt.copy())
+    var lines = List<Entry>()
+    let expected = read(f, snbt, mut lines)! else panic("{what}: ChunkData.parse returned none")
+    check("{lines.len()}", "0", "{what}: unexpected parse lines")
+    let direct = ChunkData.parse_bytes(f, -4, 24, raw, mut cache) else panic("{what}: parse_bytes returned none")
+    var b_exp = List<u8>()
+    var b_dir = List<u8>()
+    expected.write_bytes(f, mut b_exp)!
+    direct.write_bytes(f, mut b_dir)!
+    check("{b_dir == b_exp} {b_dir.len()}", "true {b_exp.len()}", "{what}: parse_bytes parity")
+}
+
+fn test_parse_bytes(f: ChunkFormat) {
+    var cache = LoadCache.new()
+
+    // Full chunk with default + property-bearing block states, 16x16x16 biomes, noise_biomes,
+    // out-of-order section keys (block_states before Y), out-of-range section with light only,
+    // Heightmaps, ticks (in-chunk + out-of-chunk + priority clamping), PostProcessing,
+    // block_entities (beacon levels cleared on load), structures, and extra unknown keys.
+    let full_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 3, zPos: -2, yPos: -4, LastUpdate: 99L, InhabitedTime: 42L, isLightOn: 1b, unknown_extra: [1, 2, 3], Heightmaps: \{WORLD_SURFACE: {longs(37)}, MOTION_BLOCKING: {longs(37)}, OCEAN_FLOOR_WG: {longs(37)}, EXTRA_MAP: [L; 1L]\}, block_ticks: [\{i: \"minecraft:stone\", x: 48, y: 0, z: -32, t: 5, p: 9\}, \{i: \"minecraft:stone\", x: 0, y: 0, z: 0, t: 1, p: 0\}], fluid_ticks: [\{i: \"minecraft:water\", x: 50, y: 4, z: -30, t: 3, p: -9\}], PostProcessing: [[1s, 2s], [], [7s]], block_entities: [\{id: \"minecraft:beacon\", x: 48, y: 64, z: -32, Levels: 4\}], structures: \{References: \{\}, starts: \{\}\}, sections: [\{Y: -5b, SkyLight: {bytes(2048)}\}, \{block_states: \{palette: [\"minecraft:air\", \{id: \"minecraft:oak_log\", properties: \{axis: \"x\"\}\}, \"minecraft:stone\"], data: {first_set()}\}, biomes: \{palette: [\"minecraft:desert\", \"minecraft:plains\"], data: {first_longs(64, 1)}\}, noise_biomes: \{palette: [\"minecraft:plains\", \"minecraft:desert\"], data: [L; 1L]\}, BlockLight: {bytes(2048)}, SkyLight: {bytes(2048)}, Y: 0b\}, \{Y: 1b\}, \{Y: 2b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}]\}"
+    check_parse_bytes_parity(f, mut cache, full_snbt.copy(), "full chunk cold cache")
+    // Second pass exercises warm `LoadCache` hits across string + compound block states & biomes.
+    check_parse_bytes_parity(f, mut cache, full_snbt.copy(), "full chunk warm cache")
+
+    // Proto chunk with entities and non-full status.
+    let proto_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:features\", xPos: -1, zPos: 2, entities: [\{id: \"minecraft:pig\"\}], sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\"]\}, biomes: \{palette: [\"minecraft:desert\"]\}\}]\}"
+    check_parse_bytes_parity(f, mut cache, proto_snbt, "proto chunk with entities")
+
+    // Fallback cases: `parse_bytes` must return `none` cleanly so caller falls back to full parse.
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: 5100, status: \"minecraft:full\", sections: []\}"), mut cache) == none}", "true", "older DataVersion falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, sections: []\}"), mut cache) == none}", "true", "missing status falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", blending_data: \{min_section: -4, max_section: 20\}, sections: []\}"), mut cache) == none}", "true", "blending_data falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", retrogen: \{target_status: \"minecraft:full\", statuses_to_rerun: [\"minecraft:biomes\"]\}, sections: []\}"), mut cache) == none}", "true", "retrogen falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", UpgradeData: \{Sides: 1b\}, sections: []\}"), mut cache) == none}", "true", "UpgradeData falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:nope\"]\}\}]\}"), mut cache) == none}", "true", "unknown block falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", sections: [\{Y: 0b, BlockLight: [B; 1b]\}]\}"), mut cache) == none}", "true", "bad light len falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\", \"minecraft:stone\"], data: [L; 1L]\}\}]\}"), mut cache) == none}", "true", "short block data falls back")
+    check("{ChunkData.parse_bytes(f, -4, 24, [10u8, 0u8, 0u8, 3u8, 0u8], mut cache) == none}", "true", "truncated NBT falls back")
+
+    // `parse_proto_bytes` parity with `parse_proto_fast` (POI-free and POI-bearing sections).
+    let table = BlockStates.new([], [], f.biomes.len())
+    let proto_raw = snbt_to_nbt(full_snbt.copy())
+    let proto_root = match parse_compound(full_snbt)! {
+        Tag.Compound(m) => m,
+        _ => panic("not compound"),
+    }
+    let (s_fast, c_fast, l_fast) = ChunkData.parse_proto_fast(f, table, -4, 24, ChunkPos { x: 3, z: -2 }, proto_root) else panic("parse_proto_fast returned none")
+    let (s_dir, c_dir, l_dir) = ChunkData.parse_proto_bytes(f, table, -4, 24, ChunkPos { x: 3, z: -2 }, proto_raw.copy(), mut cache) else panic("parse_proto_bytes returned none")
+    check(s_dir.to_snbt(), s_fast.to_snbt(), "parse_proto_bytes structures")
+    check("{l_dir == l_fast}", "true", "parse_proto_bytes listed")
+    check("{c_dir.block(0, 0, 0) == c_fast.block(0, 0, 0)}", "true", "parse_proto_bytes block")
+    check("{ChunkData.parse_proto_bytes(f, table, -4, 24, ChunkPos { x: 99, z: 99 }, proto_raw, mut cache) == none}", "true", "parse_proto_bytes wrong pos falls back")
 }
