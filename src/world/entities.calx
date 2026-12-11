@@ -76,7 +76,7 @@ import world.menu.{count_of, same_components, with_count}
 import world.living.{Living, RiderTold, Warding, aim_of}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
-import world.mob.{ALLAY, OMINOUS_LAYERS, OWN, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
+import world.mob.{ALLAY, OMINOUS_LAYERS, OWN, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, box_follower, type_name, unpack_tropical, tropical_pattern_name}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
@@ -187,6 +187,18 @@ pub struct Picking {
     pub alive: bool
     pub tags: List<String>
     pub name: Tag?
+}
+
+struct SpatialEntry {
+    id: i32
+    kind: i32
+    species: i32
+    min_x: f64
+    min_y: f64
+    min_z: f64
+    max_x: f64
+    max_y: f64
+    max_z: f64
 }
 
 pub enum Entity {
@@ -534,6 +546,19 @@ pub struct Entities {
     section_of: Map<i32, i64> = Map<i32, i64>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    // Per-tick caches for `prey_near` and `brain_near`, cleared in `begin_tick` and invalidated
+    // whenever a mob mutates (`lend_mob`, `tick_mob`, `remove`).
+    follower_cache: Map<i32, Follower> = Map<i32, Follower>()
+    near_cache: Map<i32, Near> = Map<i32, Near>()
+    /// Whether sitting cats or minecarts changed since the last `place_snapshot`.
+    pub place_dirty: bool = true
+    any_riders: bool = false
+    // Packed 64-byte per-entity spatial cache mirroring `sections` during `tick_next` so
+    // `found()` and `prey_near()` scan contiguous L1-friendly bounds without `at`/`all` lookups.
+    spatial_ready: bool = false
+    spatial_built_tick: i64 = -1
+    spatial_secs: Map<i64, List<SpatialEntry>> = Map<i64, List<SpatialEntry>>()
+    spatial_loc: Map<i32, (i64, usize)> = Map<i32, (i64, usize)>()
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
     pub journaling: bool = false
@@ -2243,10 +2268,12 @@ impl Entities {
 
     /// Puts back a minecart `lend_cart` took out; gone from here where it's been removed.
     pub fn give_back_cart(mut self, c: own Minecart) {
+        self.spatial_ready = false
         let id = c.body.id
         if not self.at.contains(id) {
             return
         }
+        self.place_dirty = true
         let i = self.at[id]
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
@@ -2879,6 +2906,7 @@ impl Entities {
                 t.jockey = true
                 if rider >= 0 {
                     t.living.body.passengers.push(rider)
+                    self.any_riders = true
                 }
                 Entity.Mob(t)
             },
@@ -3767,8 +3795,12 @@ impl Entities {
         return some(k.body.copy())
     }
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
+        self.spatial_ready = false
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan `self.all`.
+        if not body_of(e).passengers.is_empty() {
+            self.any_riders = true
+        }
         let (warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
             Entity.Mob(m) => (m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
             Entity.Cart(_) => (false, false, true, false, false, false, false),
@@ -3780,9 +3812,11 @@ impl Entities {
         }
         if is_cat and not self.cat_ids.contains(id) {
             self.cat_ids.push(id)
+            self.place_dirty = true
         }
         if is_cart and not self.cart_ids.contains(id) {
             self.cart_ids.push(id)
+            self.place_dirty = true
         }
         if is_arrow and not self.arrow_ids.contains(id) {
             self.arrow_ids.push(id)
@@ -3892,9 +3926,12 @@ impl Entities {
     /// what a portal took gets off it as it went, there still, `teleportCrossDimension`'s
     /// `ejectPassengers` (CAL-492).
     pub fn remove(mut self, id: i32) {
+        self.spatial_ready = false
         if not self.at.contains(id) {
             return
         }
+        _ = self.follower_cache.remove(id)
+        _ = self.near_cache.remove(id)
         let i = self.at[id]
         var left: (f32, bool, (i64, i64))? = none
         var owned_by: (i64, i64)? = none
@@ -3906,8 +3943,15 @@ impl Entities {
         var hook: ThrownItem? = none
         var was_item = false
         var item_stack: Tag? = none
+        var dirty_place = false
         if let e = self.all[i] {
+            if let Entity.Cart(_) = e {
+                dirty_place = true
+            }
             if let Entity.Mob(m) = e {
+                if m.species == CAT {
+                    dirty_place = true
+                }
                 if m.raid != none {
                     left = some((m.living.health(), m.patrol_leader, m.living.body.uuid))
                 }
@@ -3955,6 +3999,9 @@ impl Entities {
                     item_stack = some(it.stack.copy())
                 }
             }
+        }
+        if dirty_place {
+            self.place_dirty = true
         }
         if let h = hook {
             self.hooks_gone.push(h)
@@ -4180,10 +4227,12 @@ impl Entities {
         let b = a.brain else return out
         var wanted = List<i32>()
         if let w = b.entity(MEMORY_HURT_BY_ENTITY) {
-            wanted.push(w)
+            if not self.at.contains(w) {
+                wanted.push(w)
+            }
         }
         if let p = b.entity(MEMORY_NEAREST_VISIBLE_PLAYER) {
-            if not wanted.contains(p) {
+            if not self.at.contains(p) and not wanted.contains(p) {
                 wanted.push(p)
             }
         }
@@ -4191,9 +4240,12 @@ impl Entities {
         // `lineOfSightTest` per entity) until `NearestLivingEntitySensor` next refreshes, so a
         // player who just disconnected or changed dimension remains in `nearbyEntities` (CAL-1528).
         for id in b.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-            if not wanted.contains(id) {
+            if not self.at.contains(id) and not wanted.contains(id) {
                 wanted.push(id)
             }
+        }
+        if wanted.is_empty() {
+            return out
         }
         for w in wanted {
             if self.at.contains(w) or players.any(|p| p.id == w) {
@@ -4420,9 +4472,15 @@ impl Entities {
 
     /// Puts back a mob `lend_mob` took out, as `give_back` puts back an item.
     pub fn give_back_mob(mut self, m: own Mob) {
+        self.spatial_ready = false
         let id = m.living.body.id
         if not self.at.contains(id) {
             return
+        }
+        _ = self.follower_cache.remove(id)
+        _ = self.near_cache.remove(id)
+        if m.species == CAT {
+            self.place_dirty = true
         }
         let i = self.at[id]
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
@@ -5040,6 +5098,11 @@ impl Entities {
     }
 
     /// Zero-copy check whether any entity rides `id`.
+    /// Whether any entity in this level has ever carried passengers since creation.
+    pub fn has_any_riders(self) -> bool {
+        return self.any_riders
+    }
+
     pub fn has_passengers(self, id: i32) -> bool {
         if let idx = self.at.get(id) {
             let e = self.all[idx] else return false
@@ -5711,6 +5774,20 @@ impl Entities {
         return some((x, z))
     }
 
+    /// Public wrapper of `place_at` for zero-take `items_see` fast checks.
+    pub fn place_at_checked(self, id: i32) -> (f64, f64, f64, bool)? {
+        return self.place_at(id)
+    }
+
+    /// Whether `settle(id)` would actually move `id` to a different section.
+    pub fn needs_settle(self, id: i32, x: f64, y: f64, z: f64) -> bool {
+        let key = section_key(x, y, z)
+        if let cur = self.section_of.get(id) {
+            return cur != key
+        }
+        return true
+    }
+
     /// The entity `id` moved to the section it's in now, unless it's removed, as giving it back
     /// after a lend does, for one `place_across` read in place of lending it (CAL-570).
     pub fn settle(mut self, id: i32) {
@@ -6102,6 +6179,7 @@ impl Entities {
         var vb = self.riding_body(vehicle) else return false
         let was_empty = vb.passengers.is_empty()
         vb.passengers.push(rider)
+        self.any_riders = true
         self.put_riding_body(vehicle, vb)
         self.share_riders(vehicle)
         self.ghast_rides(vehicle, true, was_empty)
@@ -6521,6 +6599,7 @@ impl Entities {
         } else {
             vb.passengers.push(player)
         }
+        self.any_riders = true
         self.put_riding_body(vehicle, vb)
         self.share_riders(vehicle)
         self.riding_players.push((player, vehicle, uuid))
@@ -7084,7 +7163,9 @@ impl Entities {
         if let held = self.all[i].take() {
             self.all[i] = some(match held {
                 Entity.Mob(mb) => {
-                    from = mb.thrown_from.copy()
+                    if let b = mb.thrown_from {
+                        from = some(b.value.copy())
+                    }
                     Entity.Mob(mb)
                 },
                 other => other,
@@ -8217,6 +8298,7 @@ impl Entities {
             let s = usize.wrap(slot)
             self.all[at] = some(match e {
                 Entity.Cart(c) => {
+                    self.place_dirty = true
                     var t = c
                     t.items[s] = stack.copy()
                     Entity.Cart(t)
@@ -9781,74 +9863,230 @@ impl Entities {
     // fireballs, 1024 primed TNT and 2048 leash knots; and with `PLAYERS`, the players in the
     // sections looked at, in their places among the rest, whose boxes the caller tests, as it
     // has them (CAL-190); and with `LENT`, a mob lent out of the level as it ticks, in its place
+    pub fn prepare_spatial(mut self) {
+        if self.spatial_ready or self.spatial_built_tick == self.ticks {
+            return
+        }
+        self.spatial_built_tick = self.ticks
+        // Only pay the O(N) build cost when entity density per section is high enough
+        // (e.g. dense mob pens, villager halls) to amortize over repeated `found()` scans.
+        if self.at.len() < 32 or self.at.len() < self.sections.len() * 4 {
+            self.spatial_ready = false
+            return
+        }
+        self.spatial_secs.clear()
+        self.spatial_loc.clear()
+        let any_players = not self.players_in.is_empty()
+        var built_secs = Map<i64, List<SpatialEntry>>()
+        var built_loc = Map<i32, (i64, usize)>()
+        for (key, ids) in self.sections {
+            var list = List<SpatialEntry>()
+            list.reserve(ids.len())
+            for id in ids {
+                if any_players and self.players_in.contains(id) {
+                    continue
+                }
+                let slot_idx = self.at.get(id) else continue
+                let e = self.all[slot_idx] else continue
+                let (kind, species) = spatial_kind_species(e)
+                let eb = box_of(e)
+                let pos = list.len()
+                list.push(SpatialEntry {
+                    id: id, kind: kind, species: species,
+                    min_x: eb.min_x, min_y: eb.min_y, min_z: eb.min_z,
+                    max_x: eb.max_x, max_y: eb.max_y, max_z: eb.max_z,
+                })
+                built_loc.insert(id, (key, pos))
+            }
+            if not list.is_empty() {
+                built_secs.insert(key, list)
+            }
+        }
+        self.spatial_secs = built_secs
+        self.spatial_loc = built_loc
+        self.spatial_ready = true
+    }
+
+    fn update_spatial_entry(mut self, id: i32, new_key: i64, kind: i32, species: i32, eb: Aabb) {
+        if not self.spatial_ready {
+            return
+        }
+        let entry = SpatialEntry {
+            id: id, kind: kind, species: species,
+            min_x: eb.min_x, min_y: eb.min_y, min_z: eb.min_z,
+            max_x: eb.max_x, max_y: eb.max_y, max_z: eb.max_z,
+        }
+        if let (old_key, idx) = self.spatial_loc.get(id) {
+            if old_key == new_key {
+                if self.spatial_secs.contains(old_key) and idx < self.spatial_secs[old_key].len() {
+                    self.spatial_secs[old_key][idx] = entry
+                    return
+                }
+            } else {
+                if self.spatial_secs.contains(old_key) and idx < self.spatial_secs[old_key].len() {
+                    let old_list = self.spatial_secs.remove(old_key) ?? List<SpatialEntry>()
+                    var kept = List<SpatialEntry>()
+                    kept.reserve(old_list.len())
+                    for k in 0..old_list.len() {
+                        if k != idx {
+                            let item = old_list[k]
+                            self.spatial_loc.insert(item.id, (old_key, kept.len()))
+                            kept.push(item)
+                        }
+                    }
+                    if not kept.is_empty() {
+                        self.spatial_secs.insert(old_key, kept)
+                    }
+                }
+                if self.spatial_secs.contains(new_key) {
+                    let pos = self.spatial_secs[new_key].len()
+                    self.spatial_secs[new_key].push(entry)
+                    self.spatial_loc.insert(id, (new_key, pos))
+                } else {
+                    self.spatial_secs.insert(new_key, [entry])
+                    self.spatial_loc.insert(id, (new_key, 0usize))
+                }
+                return
+            }
+        }
+        self.spatial_ready = false
+    }
+
+    fn refresh_spatial_slot(mut self, i: usize) {
+        if not self.spatial_ready or i >= self.all.len() {
+            return
+        }
+        var info: (i32, i64, i32, i32, Aabb)? = none
+        if let e = self.all[i] {
+            let (kind, species) = spatial_kind_species(e)
+            let b = body_of(e)
+            info = some((b.id, section_key(b.x, b.y, b.z), kind, species, box_of(e)))
+        }
+        if let (id, key, kind, species, eb) = info {
+            self.update_spatial_entry(id, key, kind, species, eb)
+        } else {
+            self.spatial_ready = false
+        }
+    }
+
     // among the rest, whose box the caller tests (CAL-201).
     fn found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
         var out = List<i32>()
+        if self.chunk_sections.is_empty() {
+            return out
+        }
         let x0 = section(b.min_x - 2.0)
         let y0 = section(b.min_y - 4.0)
         let z0 = section(b.min_z - 2.0)
         let x1 = section(b.max_x + 2.0)
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
-        for sx in x0..=x1 {
-            var keys = List<i64>()
-            for sz in z0..=z1 {
-                for sy in y0..=y1 {
-                    let key = pack(sx, sy, sz)
-                    if self.sections.contains(key) and not self.sections[key].is_empty() and not self.section_hidden(key) {
-                        keys.push(key)
+        let any_thrown = not self.thrown_off.is_empty()
+        let any_players = not self.players_in.is_empty()
+        let pos_z0 = if z0 < 0 { 0 } else { z0 }
+        let neg_z1 = if z1 >= 0 { -1 } else { z1 }
+        if self.spatial_ready and (kinds & (PLAYERS | LENT)) == 0 and not any_thrown {
+            for sx in x0..=x1 {
+                for pass in 0..2 {
+                    let zs = if pass == 0 { pos_z0 } else { z0 }
+                    let ze = if pass == 0 { z1 } else { neg_z1 }
+                    if zs > ze {
+                        continue
+                    }
+                    for sz in zs..=ze {
+                        let ck = ChunkPos { x: sx, z: sz }.pack()
+                        if not self.chunk_accessible(ck) {
+                            continue
+                        }
+                        let secs = self.chunk_sections.find(ck) else continue
+                        for key in secs {
+                            let sy = i32.wrap((key << 44) >> 44)
+                            if sy < y0 or sy > y1 {
+                                continue
+                            }
+                            let entries = self.spatial_secs.find(key) else continue
+                            for e in entries {
+                                if e.id != except and (e.kind & kinds) != 0 and e.max_x > b.min_x and e.min_x < b.max_x and e.max_y > b.min_y and e.min_y < b.max_y and e.max_z > b.min_z and e.min_z < b.max_z {
+                                    out.push(e.id)
+                                }
+                            }
+                        }
                     }
                 }
             }
-            keys.sort()
-            for key in keys {
-                for id in self.sections[key] {
-                    if id == except or self.thrown_off.contains(id) {
+            return out
+        }
+        for sx in x0..=x1 {
+            // Visit `sz >= 0` then `sz < 0` to match ascending signed `pack(sx, sy, sz)` order
+            // without allocating or sorting a temporary `keys` list.
+            for pass in 0..2 {
+                let zs = if pass == 0 { pos_z0 } else { z0 }
+                let ze = if pass == 0 { z1 } else { neg_z1 }
+                if zs > ze {
+                    continue
+                }
+                for sz in zs..=ze {
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
                         continue
                     }
-                    if self.players_in.contains(id) {
-                        if kinds & PLAYERS != 0 {
-                            out.push(id)
+                    let secs = self.chunk_sections.find(ck) else continue
+                    for key in secs {
+                        let sy = i32.wrap((key << 44) >> 44)
+                        if sy < y0 or sy > y1 {
+                            continue
                         }
-                        continue
-                    }
-                    if not self.at.contains(id) {
-                        continue
-                    }
-                    let e = self.all[self.at[id]] else {
-                        if kinds & LENT != 0 {
-                            out.push(id)
+                        let ids = self.sections.find(key) else continue
+                        for id in ids {
+                            if id == except {
+                                continue
+                            }
+                            if any_thrown and self.thrown_off.contains(id) {
+                                continue
+                            }
+                            if any_players and self.players_in.contains(id) {
+                                if kinds & PLAYERS != 0 {
+                                    out.push(id)
+                                }
+                                continue
+                            }
+                            let slot_idx = self.at.get(id) else continue
+                            let e = self.all[slot_idx] else {
+                                if kinds & LENT != 0 {
+                                    out.push(id)
+                                }
+                                continue
+                            }
+                            let kind = match e {
+                                Entity.Item(_) => 1,
+                                Entity.Orb(_) => 2,
+                                Entity.Stand(_) => 4,
+                                Entity.Mob(_) => 8,
+                                Entity.Arrow(_) => 16,
+                                Entity.Thrown(_) => 32,
+                                Entity.Cloud(_) => 64,
+                                Entity.Crystal(_) => 128,
+                                Entity.Eye(_) => 256,
+                                Entity.Fireball(_) => 512,
+                                Entity.Tnt(_) => 1024,
+                                Entity.Falling(_) => FALLING,
+                                Entity.Boat(_) => BOATS,
+                                Entity.Cart(_) => CARTS,
+                                Entity.Knot(_) => 2048,
+                                Entity.Hanging(_) => HANGING,
+                                Entity.Fangs(_) => 8192,
+                                Entity.Bolt(_) => 32768,
+                                Entity.Omen(_) => OMENS,
+                                Entity.Prop(_) => PROPS,
+                            }
+                            if kind & kinds == 0 {
+                                continue
+                            }
+                            let other = box_of(e)
+                            if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                out.push(id)
+                            }
                         }
-                        continue
-                    }
-                    let kind = match e {
-                        Entity.Item(_) => 1,
-                        Entity.Orb(_) => 2,
-                        Entity.Stand(_) => 4,
-                        Entity.Mob(_) => 8,
-                        Entity.Arrow(_) => 16,
-                        Entity.Thrown(_) => 32,
-                        Entity.Cloud(_) => 64,
-                        Entity.Crystal(_) => 128,
-                        Entity.Eye(_) => 256,
-                        Entity.Fireball(_) => 512,
-                        Entity.Tnt(_) => 1024,
-                        Entity.Falling(_) => FALLING,
-                        Entity.Boat(_) => BOATS,
-                        Entity.Cart(_) => CARTS,
-                        Entity.Knot(_) => 2048,
-                        Entity.Hanging(_) => HANGING,
-                        Entity.Fangs(_) => 8192,
-                        Entity.Bolt(_) => 32768,
-                        Entity.Omen(_) => OMENS,
-                        Entity.Prop(_) => PROPS,
-                    }
-                    if kind & kinds == 0 {
-                        continue
-                    }
-                    let other = box_of(e)
-                    if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                        out.push(id)
                     }
                 }
             }
@@ -10093,6 +10331,9 @@ impl Entities {
     pub fn begin_tick(mut self) {
         self.cursor = 0
         self.end = self.tick_list.len()
+        self.follower_cache.clear()
+        self.near_cache.clear()
+        self.spatial_ready = false
         // A hook's tick lets go of what's gone from it, so no gone item's held past it (CAL-1369).
         self.items_gone.clear()
         // What went more than 300 ticks ago no combat entry names any more, `CombatTracker`'s
@@ -10638,7 +10879,7 @@ impl Entities {
         self.enter(at)
         let held = self.all[at].take() else return
         match held {
-            Entity.Mob(mob) => self.tick_mob_rest(at, mob, entered, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(at, mob, 5u8, true, entered, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -10650,7 +10891,7 @@ impl Entities {
         self.enter(at)
         let held = self.all[at].take() else return
         match held {
-            Entity.Mob(mob) => self.tick_mob_used(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(at, mob, 1u8, true, false, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -10661,7 +10902,7 @@ impl Entities {
         self.enter(at)
         let held = self.all[at].take() else return
         match held {
-            Entity.Mob(mob) => self.tick_mob_on(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(at, mob, 3u8, true, false, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -10672,7 +10913,7 @@ impl Entities {
         self.enter(at)
         let held = self.all[at].take() else return
         match held {
-            Entity.Mob(mob) => self.tick_mob_used_after_base(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(at, mob, 2u8, true, false, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -10684,7 +10925,7 @@ impl Entities {
         self.enter(at)
         let held = self.all[at].take() else return
         match held {
-            Entity.Mob(mob) => self.tick_mob_thinking(at, mob, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(at, mob, 4u8, true, false, bred, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
             other => self.all[at] = some(other),
         }
     }
@@ -10953,7 +11194,9 @@ impl Entities {
         self.all[ri] = some(match held {
             Entity.Mob(mb) => {
                 var a = mb
-                to = a.turns_vehicle.take()
+                if let b = a.turns_vehicle.take() {
+                    to = some(b.value.copy())
+                }
                 Entity.Mob(a)
             },
             other => other,
@@ -10987,7 +11230,9 @@ impl Entities {
         self.all[i] = some(match held {
             Entity.Mob(mb) => {
                 var a = mb
-                from = a.thrown_from.take()
+                if let b = a.thrown_from.take() {
+                    from = some(b.value.copy())
+                }
                 Entity.Mob(a)
             },
             other => other,
@@ -11227,8 +11472,11 @@ impl Entities {
         // A mob's tick goes deepest, so it starts here, the others in a frame of their own
         // (CAL-1366).
         match taken {
-            Entity.Mob(mob) => self.tick_mob(i, mob, ticks, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
-            other => self.tick_other(i, other, ticks, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds),
+            Entity.Mob(mob) => self.tick_mob_stages(i, mob, 0u8, ticks, false, false, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds),
+            other => {
+                self.tick_other(i, other, ticks, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
+                self.refresh_spatial_slot(i)
+            },
         }
         return true
     }
@@ -11681,6 +11929,7 @@ impl Entities {
     // where a powered activator rail said, `activateMinecart`; then, unless it's gone, the pushes,
     // `cart_pushes`; then the rest of its own, `tick_end`, gone or not.
     fn tick_cart<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        self.place_dirty = true
         var c = cart
         c.tnt_explodes = self.tnt_explodes
         c.experimental = self.carts_experimental
@@ -15162,6 +15411,21 @@ impl Entities {
         if i >= total {
             return
         }
+        // Invalidate path-type cache and collect only blocks whose collision shape actually changed
+        // before scanning all entities for navigating mobs.
+        var shape_changed = List<u64>()
+        var j = i
+        while j < total {
+            let b = blocks.sent_at(j)
+            self.path_types.invalidate(b.x, b.y, b.z)
+            if not m.same_shape(f, b.old, b.now, b.x, b.z) {
+                shape_changed.push(j)
+            }
+            j += 1
+        }
+        if shape_changed.is_empty() {
+            return
+        }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
         var ids = List<i32>()
@@ -15181,13 +15445,11 @@ impl Entities {
                 going.push(owner)
             }
         }
-        while i < total {
-            let b = blocks.sent_at(i)
-            i += 1
-            self.path_types.invalidate(b.x, b.y, b.z)
-            if going.is_empty() or m.same_shape(f, b.old, b.now, b.x, b.z) {
-                continue
-            }
+        if going.is_empty() {
+            return
+        }
+        for idx in shape_changed {
+            let b = blocks.sent_at(idx)
             // Those near enough found first, `shouldRecomputePath`, then each found again,
             // `recomputePath`: a navigation in the list twice finds its path the first time and
             // waits the second, its time since it last did not past 20 (CAL-1129).
@@ -15291,58 +15553,272 @@ impl Entities {
         return none
     }
 
-    // A mob's tick, at `i`: its look at whether it goes, `checkDespawn`, from the nearest of
-    // `players` that isn't a spectator, then where it stays and `ticks`, in range, its tick, as an
-    // armor stand's (D452). One that goes still ticks then, as `tickNonPassenger` doesn't look
-    // whether `checkDespawn` took it: removed, its `aiStep` skipped, and traced, before it's taken
-    // away (CAL-303).
-    fn tick_mob<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, ticks: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+    // Drives a mob's tick stages (0=start, 1=used, 2=after_base, 3=on, 4=thinking, 5=rest) while
+    // holding `a` in a single owned slot and passing `mut a` by pointer to each stage helper.
+    fn tick_mob_stages<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, stage: u8, ticks: bool, entered_in: bool, bred_in: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = mob
         let id = a.living.body.id
-        // The RNG tape's draws in a mob's tick are put down as its, `entities:ID`.
-        if let lent = self.level_random.take() {
-            var r = lent
-            if r.taping() {
-                r.site = "entities:{id}"
+        var bred = bred_in
+        var entered = entered_in
+        if stage == 0u8 {
+            // The RNG tape's draws in a mob's tick are put down as its, `entities:ID`.
+            var is_taping = false
+            if let r_ref = self.level_random {
+                is_taping = r_ref.taping()
             }
-            self.level_random = some(r)
-        }
-        let nearest = nearest_to(a, players)
-        if a.check_despawn(self.peaceful, nearest) {
-            a.living.body.removed = true
-            if not ticks {
-                self.all[i] = some(Entity.Mob(a))
-                self.remove(id)
-                return
-            }
-            // `Mob.checkDespawn` -> `this.discard()` -> `Entity.setRemoved(DISCARDED)` runs
-            // `getPassengers().forEach(Entity::stopRiding)` immediately before `tickNonPassenger`
-            // (`ServerLevel.java:435-451`, `Entity.java:4084-4096`, CAL-1472), clearing
-            // `passengers`/`carries_mob`/`controlled`/`steered_motion` and emitting
-            // `minecraft:entity_dismount` ahead of `baseTick` sounds/events.
-            if not a.living.body.passengers.is_empty() {
-                let riders = a.living.body.passengers.copy()
-                self.all[i] = some(Entity.Mob(a))
-                self.heard = sounds.len()
-                for r in riders {
-                    let player = self.riding_player(r) != none
-                    self.got_off(r, id)
-                    self.leave(r, true)
-                    if player {
-                        self.shown.push(Shown.PlayersOff)
-                        self.shown_by.push(id)
-                        self.shown_after.push(self.heard)
-                    }
+            if is_taping {
+                if let lent = self.level_random.take() {
+                    var r = lent
+                    r.site = "entities:{id}"
+                    self.level_random = some(r)
                 }
-                self.seat_off(f, m, blocks)
-                let held = self.all[i].take() else return
-                let Entity.Mob(back) = held else {
-                    self.all[i] = some(held)
+            }
+            let nearest = nearest_to(a, players)
+            if a.check_despawn(self.peaceful, nearest) {
+                a.living.body.removed = true
+                if not ticks {
+                    self.all[i] = some(Entity.Mob(a))
+                    self.remove(id)
                     return
                 }
-                a = back
+                if not a.living.body.passengers.is_empty() {
+                    let riders = a.living.body.passengers.copy()
+                    self.all[i] = some(Entity.Mob(a))
+                    self.heard = sounds.len()
+                    for r in riders {
+                        let player = self.riding_player(r) != none
+                        self.got_off(r, id)
+                        self.leave(r, true)
+                        if player {
+                            self.shown.push(Shown.PlayersOff)
+                            self.shown_by.push(id)
+                            self.shown_after.push(self.heard)
+                        }
+                    }
+                    self.seat_off(f, m, blocks)
+                    let held = self.all[i].take() else return
+                    let Entity.Mob(back) = held else {
+                        self.all[i] = some(held)
+                        return
+                    }
+                    a = back
+                }
+            }
+            if not ticks {
+                self.all[i] = some(Entity.Mob(a))
+                return
+            }
+            if self.mob_stage_start(mut a, lf, f, m, blocks, items, min_y, players, mut sounds) {
+                let b = self.keep_shown(id, mut a)
+                self.all[i] = some(Entity.Mob(a))
+                self.spatial_ready = false
+                self.heard = sounds.len()
+                self.paused_start = some((i, b))
+                return
             }
         }
+        if stage <= 1u8 {
+            let (was_alive, gets_off) = self.mob_stage_used_air(mut a, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+            if gets_off {
+                bred = self.keep_shown(id, mut a) or bred
+                let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
+                a = off
+            }
+            if Entities.mob_stage_used_block(mut a, was_alive, items) {
+                bred = self.keep_shown(id, mut a) or bred
+                self.all[i] = some(Entity.Mob(a))
+                self.spatial_ready = false
+                self.shown.push(Shown.ChangedBlock)
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_base = some((i, bred))
+                return
+            }
+        }
+        if stage <= 2u8 {
+            if let stabs = self.mob_stage_after_base(mut a, lf, f, m, blocks, items, min_y, players, mut sounds) {
+                let stabbed = self.keep_shown(id, mut a) or bred
+                self.all[i] = some(Entity.Mob(a))
+                self.spatial_ready = false
+                self.shown.push(Shown.Stabbed(stabs))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_use = some((i, stabbed))
+                return
+            }
+        }
+        if stage <= 3u8 {
+            if Entities.mob_stage_on(mut a, items) {
+                let updated = self.keep_shown(id, mut a) or bred
+                self.all[i] = some(Entity.Mob(a))
+                self.spatial_ready = false
+                self.shown.push(Shown.EquipLocated)
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_equip = some((i, updated))
+                return
+            }
+        }
+        if stage <= 4u8 {
+            let (villages, crossbows, ent) = self.mob_stage_thinking_pre(mut a, lf, f, m, blocks, items, min_y, players, mut sounds)
+            entered = ent
+            if let pending = a.fox_tp_dismount.take() {
+                self.sensor_range = a.sensor_range
+                self.level_random = a.level_random.take()
+                bred = self.keep_shown(id, mut a) or bred
+                let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
+                a = off
+                a.sensor_range = self.sensor_range
+                a.level_random = self.level_random.take()
+                a.fox_finish_dismount_teleport(pending.value.copy(), lf, f, m, blocks, items, min_y, players, mut sounds)
+                self.fox_near(mut a, players)
+                entered = a.tick_thinking_after_fox(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
+            }
+            if self.mob_stage_thinking_post(mut a, villages, crossbows, entered, mut bred, lf, items, mut sounds) {
+                let alert = a.alerted
+                a.alerted = none
+                let reset_others = a.reset_others
+                a.reset_others = false
+                let shouts = a.shouts.copy()
+                a.shouts.clear()
+                let b_now = self.keep_shown(id, mut a) or bred
+                let (lx, ly, lz) = a.alert_at
+                let (rx, ry, rz) = a.reset_at
+                let within = a.living.attributes.value(lf.follow_range)
+                let species = a.species
+                let owned = a.owned_in(players)
+                self.all[i] = some(Entity.Mob(a))
+                self.spatial_ready = false
+                self.heard = sounds.len()
+                if let target = alert {
+                    self.alert_others(id, species, owned, lx, ly, lz, within, target, players)
+                }
+                if reset_others {
+                    self.reset_anger_near(id, species, rx, ry, rz, within)
+                }
+                for (target, aggressive, sx, sy, sz, shout_box) in shouts {
+                    self.raider_shout(id, sx, sy, sz, shout_box, target, aggressive, players)
+                }
+                self.paused = some((i, entered, b_now))
+                return
+            }
+        }
+        // Stage 5: rest of tick (`tick_mob_rest`).
+        let brained = a.brain != none
+        let crossbows = a.species == PIGLIN
+        var stopped = self.mob_stage_rest_tick(mut a, brained, crossbows, entered, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        var pushed = false
+        if stopped and a.squid.push_due {
+            self.give_back_mob(a)
+            self.push_entities(id, lf, f, m, blocks, items, players, mut sounds)
+            let back = self.lend_mob(id) else return
+            a = back
+            a.level_random = self.level_random.take()
+            a.sensor_range = self.sensor_range
+            stopped = a.tick_rest(entered, lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
+            self.sensor_range = a.sensor_range
+            self.level_random = a.level_random.take()
+            pushed = true
+        }
+        if crossbows {
+            self.crossbow_sounds = a.crossbow_sounds
+        }
+        if brained {
+            self.pois = a.pois.take()
+        }
+        var bred_now = bred
+        if stopped and a.banner_take >= 0 {
+            let item = a.banner_take
+            a.banner_take = -1
+            bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
+        }
+        self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
+        if stopped {
+            let told = a.told.copy()
+            a.told.clear()
+            if let asked = a.reach_asked.take() {
+                let (of, x, y, z, range) = asked
+                a.reaches.push((of, self.other_reaches(of, x, y, z, range, lf, f, m, blocks, min_y)))
+            }
+            if let asked = a.job_type_asked.take() {
+                self.job_type_asks.push((id, asked))
+            }
+            let b_stop = self.keep_shown(id, mut a) or bred_now
+            self.all[i] = some(Entity.Mob(a))
+            self.spatial_ready = false
+            self.heard = sounds.len()
+            self.tell_others(told, f, mut sounds)
+            self.paused = some((i, entered, b_stop))
+            return
+        }
+        // Extract post-store metadata while `a` is still here, store `a` once with ZERO copy!
+        a.tick_end(sounds.len())
+        if brained and a.species != WARDEN {
+            a.near.clear()
+        }
+        a.kin.clear()
+        let alert = a.alerted
+        a.alerted = none
+        let told = a.told.copy()
+        a.told.clear()
+        let sneeze_box = a.living.body.bounding_box().inflate(10.0, 10.0, 10.0)
+        let sneezed = a.sneezed
+        a.sneezed = false
+        var splits = false
+        for w in a.living.shown {
+            if let Shown.Split(s) = w {
+                splits = not s.places.is_empty()
+            }
+        }
+        a.living.body.others.clear()
+        let bred_done = self.keep_shown(id, mut a) or bred_now
+        let key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
+        let removed = a.living.body.removed
+        let moved_away = a.living.body.moved_away
+        let converting = a.converted_living != none
+        let (lx, ly, lz) = a.alert_at
+        let (rx, ry, rz) = a.reset_at
+        let within = a.living.attributes.value(lf.follow_range)
+        let species = a.species
+        let owned = a.owned_in(players)
+        let gone_before = a.gone_before_ai
+        let shouts = a.shouts.copy()
+        a.shouts.clear()
+        let reset_after = a.reset_others
+        a.reset_others = false
+        let notified = a.notifies_holder.take()
+        let turned_statue = a.turned_statue
+        a.turned_statue = false
+        var statue_sound: EntitySound? = none
+        var statue_leash: (bool, i32, (f64, f64, f64))? = none
+        if turned_statue {
+            if not a.living.silent() {
+                statue_sound = some(EntitySound { sound: String("entity.copper_golem_become_statue"), x: a.living.body.x, y: a.living.body.y, z: a.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: a.living.body.sound_source })
+            }
+            let knot = a.knot_holder()
+            if a.untie() {
+                statue_leash = some((a.entity_drops, knot, (a.living.body.x, a.living.body.y, a.living.body.z)))
+            }
+        }
+        let sp_box = a.living.body.bounding_box()
+        self.all[i] = some(Entity.Mob(a))
+        _ = self.follower_cache.remove(id)
+        _ = self.near_cache.remove(id)
+        if species == CAT {
+            self.place_dirty = true
+        }
+        if not removed and not converting {
+            self.update_spatial_entry(id, key, 8, species, sp_box)
+        }
+        self.heard = sounds.len()
+        self.mob_stage_rest_after_store(i, id, species, owned, entered, pushed, bred_done, key, removed, moved_away, converting, gone_before, alert, lx, ly, lz, reset_after, rx, ry, rz, within, shouts, notified, told, sneezed, sneeze_box, splits, turned_statue, statue_sound, statue_leash, lf, f, m, t, blocks, items, min_y, players, mut sounds)
+    }
+
+    fn mob_stage_start<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
+        let id = a.living.body.id
         a.living.body.others = self.mob_boat_boxes(a)
         // What a random teleport of it meets, `noEntityCollision`, where it may teleport so: an
         // enderman, a cat, a fox eating chorus fruit, or what holds what may save it from death,
@@ -15357,7 +15833,10 @@ impl Entities {
         // Its owner where they aren't among the players here, `getOwner`'s
         // `getEntityInAnyDimension` (CAL-1251): a mob or armor stand here, else a player or living
         // entity in another level.
-        a.owner_found = self.owner_found_for(a, players)
+        a.owner_found = match self.owner_found_for(a, players) {
+            some(f_found) => some(box_follower(f_found)),
+            none => none,
+        }
         // A tame animal 12 or more from its owner may teleport to a block up to 3 across and 1 up
         // or down of theirs, its box there colliding with none of them, `canTeleportTo`'s
         // `noCollision` (CAL-714): theirs about there too.
@@ -15374,11 +15853,6 @@ impl Entities {
                     }
                 }
             }
-        }
-        if not ticks {
-            a.living.body.others.clear()
-            self.all[i] = some(Entity.Mob(a))
-            return
         }
         a.carries_mob = false
         a.controlled = false
@@ -15546,7 +16020,7 @@ impl Entities {
                 a.note_avoided()
             }
             if a.species == VILLAGER {
-                a.gossip_near = self.gossip_near(a.near)
+                a.gossip_near = self.gossip_near(a, a.near)
                 a.occupied_beds = self.sleeping_villager_pois(a)
             }
             if a.wants_items() {
@@ -15607,75 +16081,37 @@ impl Entities {
         // What grew it since its last tick, a player's feeding or a command, moved for room before
         // its tick looks at where it is (CAL-1136).
         a.settle_growth(f, m, blocks)
-        if a.tick_start(lf, f, m, blocks, min_y, mut sounds) {
-            // A creeper's explosion, which its level makes before its tick goes on, as vanilla's
-            // `explodeCreeper` comes before `super.tick()`: what it showed so far kept, the
-            // explosion among it, and it stopped till the next `tick_next` (CAL-182).
-            let bred = self.keep_shown(id, mut a)
-            self.all[i] = some(Entity.Mob(a))
-            self.heard = sounds.len()
-            self.paused_start = some((i, bred))
-            return
-        }
-        self.tick_mob_used(i, a, false, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        return a.tick_start(lf, f, m, blocks, min_y, mut sounds)
     }
 
-    // The mob `mob` at `i` after its tick's start, `tick_start`, `bred_before` whether it bred
-    // (CAL-182): its tick to its use, `tick_using`, its spear's hits dealt by its level where it
-    // has any, then the rest, `tick_mob_on`.
-    fn tick_mob_used<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = mob
-        let id = a.living.body.id
-        // The level's random lent it for this part of its tick, which a crossbow's use draws from
-        // (CAL-200), a parrot's ambient sound, `getAmbient` (CAL-201), and its hurts, its ward's
-        // and its `actuallyHurt`'s enchantments (CAL-805). A crossbow's sounds' flags are the
-        // crossbow item's, for every crossbow, lent it (CAL-200).
+    fn mob_stage_used_air<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> (bool, bool) {
         let crossbows = a.species == PILLAGER or a.species == PIGLIN
         if crossbows {
             a.crossbow_sounds = self.crossbow_sounds
         }
         a.level_random = self.level_random.take()
-        var bred = bred_before
-        let (was_alive, gets_off) = a.tick_using_to_air(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
+        let out = a.tick_using_to_air(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
         self.level_random = a.level_random.take()
         if crossbows {
             self.crossbow_sounds = a.crossbow_sounds
         }
-        if gets_off {
-            // It got off what it rides under water as its air was done (CAL-1230): what it showed
-            // so far kept, then it's got off and put where it gets off, and its tick goes on from
-            // there.
-            bred = self.keep_shown(id, mut a) or bred
-            let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
-            a = off
-        }
-        // `LivingEntity.baseTick`'s `onChangedBlock`, once `Entity.baseTick` (portal, fluids,
-        // fire, void), suffocation, drowning, and underwater dismount have run while alive
-        // (CAL-1437).
+        return out
+    }
+
+    fn mob_stage_used_block<W: Wearing>(a: mut Mob, was_alive: bool, items: W) -> bool {
         if was_alive {
             let at = (i32.saturate(a.living.body.x.floor()), i32.saturate(a.living.body.y.floor()), i32.saturate(a.living.body.z.floor()))
             if a.last_block != some(at) {
                 a.last_block = some(at)
                 if a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment.copy(), items) {
-                    bred = self.keep_shown(id, mut a) or bred
-                    self.all[i] = some(Entity.Mob(a))
-                    self.shown.push(Shown.ChangedBlock)
-                    self.shown_by.push(id)
-                    self.shown_after.push(sounds.len())
-                    self.heard = sounds.len()
-                    self.paused_base = some((i, bred))
-                    return
+                    return true
                 }
             }
         }
-        self.tick_mob_used_after_base(i, a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        return false
     }
 
-    // The rest of `tick_mob_used` after `onChangedBlock`: `base_tick_rest`, `tick_used`, and spear
-    // stabs (CAL-1437).
-    fn tick_mob_used_after_base<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = mob
-        let id = a.living.body.id
+    fn mob_stage_after_base<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) -> List<Stab>? {
         let crossbows = a.species == PILLAGER or a.species == PIGLIN
         if crossbows {
             a.crossbow_sounds = self.crossbow_sounds
@@ -15691,24 +16127,13 @@ impl Entities {
         if crossbows {
             self.crossbow_sounds = a.crossbow_sounds
         }
-        let bred = bred_before
         if let due = a.stab_due.take() {
             let stabs = self.stabs_of(mut a, due, f, m, blocks, players)
             if not stabs.is_empty() {
-                // Its spear's hits, which its level deals before its tick goes on, as vanilla's
-                // `damageEntities` is dealt as its use ticks, before its AI: what it showed so far
-                // kept, then the hits, and it stopped till the next `tick_next` (CAL-159).
-                let stabbed = self.keep_shown(id, mut a) or bred
-                self.all[i] = some(Entity.Mob(a))
-                self.shown.push(Shown.Stabbed(stabs))
-                self.shown_by.push(id)
-                self.shown_after.push(sounds.len())
-                self.heard = sounds.len()
-                self.paused_use = some((i, stabbed))
-                return
+                return some(stabs)
             }
         }
-        self.tick_mob_on(i, a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        return none
     }
 
     // The mob `mob` at `i` off what it rides, which gets it off under water, as its tick's
@@ -15758,30 +16183,18 @@ impl Entities {
     // (CAL-159): `detectEquipmentUpdates`' enchantment location-based effects where its live
     // equipment differs from `located_worn` (CAL-1437), then the rest of its tick through its AI,
     // `tick_mob_thinking`.
-    fn tick_mob_on<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = mob
-        let id = a.living.body.id
+    fn mob_stage_on<W: Wearing>(a: mut Mob, items: W) -> bool {
         if not same_worn(a.located_worn.copy(), a.living.equipment.copy()) {
             if a.species == SULFUR_CUBE or any_worn_enchanted(a.located_worn.copy(), items) or any_worn_enchanted(a.living.equipment.copy(), items) {
-                let updated = self.keep_shown(id, mut a) or bred_before
-                self.all[i] = some(Entity.Mob(a))
-                self.shown.push(Shown.EquipLocated)
-                self.shown_by.push(id)
-                self.shown_after.push(sounds.len())
-                self.heard = sounds.len()
-                self.paused_equip = some((i, updated))
-                return
+                return true
             }
             a.located_worn = a.living.equipment.copy()
         }
-        self.tick_mob_thinking(i, a, bred_before, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        return false
     }
 
-    fn tick_mob_thinking<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = mob
+    fn mob_stage_thinking_pre<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) -> (bool, bool, bool) {
         let id = a.living.body.id
-        // A zombie's goals look for villages' points of interest, its level's lent it for them
-        // (D605).
         let villages = a.goes_through_villages()
         if villages {
             a.pois = self.pois.take()
@@ -15869,24 +16282,11 @@ impl Entities {
         // The range its sensors test with, any mob's last, and that its own sensors leave (CAL-697).
         a.sensor_range = self.sensor_range
         a.gone_before_ai = a.living.body.removed
-        var bred_now = bred_before
-        var entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
-        if let pending = a.fox_tp_dismount.take() {
-            // Seated `Fox` eating Chorus Fruit (`TeleportRandomlyConsumeEffect.apply`, CAL-1498):
-            // attempt 0 was drawn around the seated position; now synchronously run `stopRiding()`
-            // (`ENTITY_DISMOUNT`, move to vehicle dismount spot, refresh colliders) before
-            // capturing `oldPos` and running attempt 0 + retries `1..15` around `oldPos`.
-            self.sensor_range = a.sensor_range
-            self.level_random = a.level_random.take()
-            bred_now = self.keep_shown(id, mut a) or bred_now
-            let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
-            a = off
-            a.sensor_range = self.sensor_range
-            a.level_random = self.level_random.take()
-            a.fox_finish_dismount_teleport(pending, lf, f, m, blocks, items, min_y, players, mut sounds)
-            self.fox_near(mut a, players)
-            entered = a.tick_thinking_after_fox(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
-        }
+        let entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
+        return (villages, crossbows, entered)
+    }
+
+    fn mob_stage_thinking_post<W: Wearing>(mut self, a: mut Mob, villages: bool, crossbows: bool, entered: bool, bred_now: mut bool, lf: LivingFacts, items: W, sounds: mut List<EntitySound>) -> bool {
         self.sensor_range = a.sensor_range
         self.level_random = a.level_random.take()
         // A parrot that sat on a shoulder, noted for those ticking after it (CAL-487).
@@ -15936,43 +16336,7 @@ impl Entities {
             a.banner_take = -1
             bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
         }
-        if not a.attacked() and not a.goals_stopped() {
-            self.tick_mob_rest(i, a, entered, bred_now, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
-            return
-        }
-        // Its attack on a player, which its level deals before its tick goes on, as vanilla's
-        // `doHurtTarget` is dealt in `serverAiStep`, so its travel and its pushes come after the
-        // hit, and don't push a player it killed: what it showed so far kept, and whom its hurt
-        // alerts told, and it stopped till the next `tick_next` (CAL-159). So too a silverfish's
-        // waking of a friend, which its level breaks then and there, the paths near it, its own
-        // among them, found again as `take_sent` takes the block before it goes on (CAL-172).
-        let alert = a.alerted
-        a.alerted = none
-        let reset_others = a.reset_others
-        a.reset_others = false
-        let shouts = a.shouts.copy()
-        a.shouts.clear()
-        let bred = self.keep_shown(id, mut a) or bred_now
-        // Each about where it was as it was taken up (CAL-1279).
-        let (lx, ly, lz) = a.alert_at
-        let (rx, ry, rz) = a.reset_at
-        let within = a.living.attributes.value(lf.follow_range)
-        let species = a.species
-        let owned = a.owned_in(players)
-        self.all[i] = some(Entity.Mob(a))
-        self.heard = sounds.len()
-        if let target = alert {
-            self.alert_others(id, species, owned, lx, ly, lz, within, target, players)
-        }
-        // Alerted by its `HurtByTargetGoal` first, then its universal anger's reset, a target goal
-        // after it (CAL-489).
-        if reset_others {
-            self.reset_anger_near(id, species, rx, ry, rz, within)
-        }
-        for (target, aggressive, sx, sy, sz, shout_box) in shouts {
-            self.raider_shout(id, sx, sy, sz, shout_box, target, aggressive, players)
-        }
-        self.paused = some((i, entered, bred))
+        return a.attacked() or a.goals_stopped()
     }
 
     // The boxes of the ender dragon `a`'s parts kept, its own before put away, and those of
@@ -16232,24 +16596,8 @@ impl Entities {
         return bred
     }
 
-    // The rest of the tick of the mob `mob` at `i`, after its goals, `tick_rest`, which `entered`
-    // says whether it began, and whether it `bred` before (CAL-159): what it showed kept, whom its
-    // hurt alerts told, it moved into its section, and where it's still here, it pushes what its
-    // box meets, but where it bred, after the tick list's run past it.
-    fn tick_mob_rest<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, entered: bool, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        var a = mob
-        let id = a.living.body.id
-        let brained = a.brain != none
+    fn mob_stage_rest_tick<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, brained: bool, crossbows: bool, entered: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
         if brained and a.brain_held() {
-            // A brain going on after its level acted for it, as a bite, sees what that did: what
-            // died of it isn't alive, `isAlive`, as vanilla's reads it then (CAL-207): a mob, or a
-            // player, so a hoglin that killed them gives them up as a target in the same tick,
-            // `StopAttackingIfTargetInvalid` after `MeleeAttack`; and the eyes of what it made
-            // stand, a camel's its hit got up, where it looks, as `EntityTracker` reads
-            // `getEyePosition` then (CAL-926). What it removed, as a frog's eaten target, is gone,
-            // `level.getEntity` finding none, and not alive, `isRemoved` (CAL-1014). And where a
-            // mob is now, as a shulker its hit teleported, `Shulker.hurtServer`, where its look
-            // goes on to, `EntityTracker.currentPosition` reading it then (CAL-1053).
             for k in 0..a.near.len() {
                 if not self.contains(a.near[k].id) {
                     var player = false
@@ -16289,141 +16637,21 @@ impl Entities {
                 }
             }
         }
-        // The level's random lent it for this part of its tick, as for the last: a brain's tick
-        // draws from it, a bee's drips (CAL-177), a schooling fish's look at its school (CAL-178),
-        // a wither's powered heads' particles (CAL-401), a copper golem's weathering,
-        // `updateWeathering` (CAL-488), and its hurts' enchantments (CAL-805).
         a.level_random = self.level_random.take()
         if brained {
             a.pois = self.pois.take()
         }
-        // A piglin lets its crossbow go as its brain ticks, its sounds' flags the crossbow item's
-        // (CAL-200).
-        let crossbows = a.species == PIGLIN
         if crossbows {
             a.crossbow_sounds = self.crossbow_sounds
         }
-        // Its brain ticks here, with the range any mob's sensors last set, and leaves its own
-        // (CAL-697).
         a.sensor_range = self.sensor_range
-        var stopped = a.tick_rest(entered, lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
+        let stopped = a.tick_rest(entered, lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
         self.sensor_range = a.sensor_range
         self.level_random = a.level_random.take()
-        // A squid stops for its pushes, which come before its own part of `aiStep` (CAL-201), the
-        // level's random back with the list for them.
-        var pushed = false
-        if stopped and a.squid.push_due {
-            self.give_back_mob(a)
-            self.push_entities(id, lf, f, m, blocks, items, players, mut sounds)
-            let back = self.lend_mob(id) else return
-            a = back
-            a.level_random = self.level_random.take()
-            a.sensor_range = self.sensor_range
-            stopped = a.tick_rest(entered, lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
-            self.sensor_range = a.sensor_range
-            self.level_random = a.level_random.take()
-            pushed = true
-        }
-        if crossbows {
-            self.crossbow_sounds = a.crossbow_sounds
-        }
-        if brained {
-            self.pois = a.pois.take()
-        }
-        var bred_now = bred_before
-        if stopped and a.banner_take >= 0 {
-            let item = a.banner_take
-            a.banner_take = -1
-            bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
-        }
-        // A bat ignores block triggers, so its own box isn't counted on a plate (CAL-201).
-        self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
-        if stopped {
-            // Its brain swung a door, which its level swings before its tick goes on, as vanilla
-            // sets the block then and there, the paths of the mobs it's near enough found again
-            // as `take_sent` takes it: what it showed so far kept, and what it did to others
-            // done, and it stopped till the next `tick_next`, knowing what's near it still
-            // (CAL-160).
-            let told = a.told.copy()
-            a.told.clear()
-            if let asked = a.reach_asked.take() {
-                let (of, x, y, z, range) = asked
-                a.reaches.push((of, self.other_reaches(of, x, y, z, range, lf, f, m, blocks, min_y)))
-            }
-            if let asked = a.job_type_asked.take() {
-                // `AssignProfessionFromJobSite`'s job site in another dimension, whose point's type
-                // its level asks that dimension's for, `answer_job_type` (CAL-676).
-                self.job_type_asks.push((id, asked))
-            }
-            let bred = self.keep_shown(id, mut a) or bred_now
-            self.all[i] = some(Entity.Mob(a))
-            self.heard = sounds.len()
-            self.tell_others(told, f, mut sounds)
-            self.paused = some((i, entered, bred))
-            return
-        }
-        // The end of its kind's `tick`, an allay's vibrations (CAL-275).
-        a.tick_end(sounds.len())
-        // A warden keeps what's near it for its push after its tick, `doPush` (CAL-207).
-        if brained and a.species != WARDEN {
-            a.near.clear()
-        }
-        a.kin.clear()
-        let alert = a.alerted
-        a.alerted = none
-        let told = a.told.copy()
-        a.told.clear()
-        // A panda that sneezed makes the grown pandas near it jump (CAL-201).
-        let sneeze_box = a.living.body.bounding_box().inflate(10.0, 10.0, 10.0)
-        let sneezed = a.sneezed
-        a.sneezed = false
-        // Whether it splits as it's taken out, a slime's `SPLIT_ON_DEATH` (CAL-175).
-        var splits = false
-        for w in a.living.shown {
-            if let Shown.Split(s) = w {
-                splits = not s.places.is_empty()
-            }
-        }
-        a.living.body.others.clear()
-        let bred = self.keep_shown(id, mut a) or bred_now
-        let key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
-        let removed = a.living.body.removed
-        let moved_away = a.living.body.moved_away
-        // A hoglin turned into a zoglin in its tick is taken away as its level makes the zoglin,
-        // having pushed what's around it, as `LivingEntity.aiStep` goes on (CAL-200).
-        let converting = match a.converted_living {
-            some(_) => true,
-            none => false,
-        }
-        // Its alert, its universal anger's reset and its shouts each about where it was as it took
-        // them up in its `serverAiStep`, before its travel, not where it's travelled to: a
-        // zombified piglin's alert box `inflate`s its place then (CAL-1279).
-        let (lx, ly, lz) = a.alert_at
-        let (rx, ry, rz) = a.reset_at
-        let within = a.living.attributes.value(lf.follow_range)
-        let species = a.species
-        let owned = a.owned_in(players)
-        let gone_before = a.gone_before_ai
-        let shouts = a.shouts.copy()
-        a.shouts.clear()
-        let reset_after = a.reset_others
-        a.reset_others = false
-        let notified = a.notifies_holder.take()
-        let turned_statue = a.turned_statue
-        a.turned_statue = false
-        var statue_sound: EntitySound? = none
-        var statue_leash: (bool, i32, (f64, f64, f64))? = none
-        if turned_statue {
-            if not a.living.silent() {
-                statue_sound = some(EntitySound { sound: String("entity.copper_golem_become_statue"), x: a.living.body.x, y: a.living.body.y, z: a.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: a.living.body.sound_source })
-            }
-            let knot = a.knot_holder()
-            if a.untie() {
-                statue_leash = some((a.entity_drops, knot, (a.living.body.x, a.living.body.y, a.living.body.z)))
-            }
-        }
-        self.all[i] = some(Entity.Mob(a))
-        self.heard = sounds.len()
+        return stopped
+    }
+
+    fn mob_stage_rest_after_store<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, id: i32, species: i32, owned: i32?, entered: bool, pushed: bool, bred: bool, key: i64, removed: bool, moved_away: bool, converting: bool, gone_before: bool, alert: i32?, lx: f64, ly: f64, lz: f64, reset_after: bool, rx: f64, ry: f64, rz: f64, within: f64, shouts: List<(i32, bool, f64, f64, f64, Aabb)>, notified: i32?, told: List<Told>, sneezed: bool, sneeze_box: Aabb, splits: bool, _turned_statue: bool, statue_sound: EntitySound?, statue_leash: (bool, i32, (f64, f64, f64))?, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) {
         // The happy ghast holding its leash by four points told, `notifyLeashHolder` (CAL-488).
         if let g = notified {
             self.notify_leash_holder(g)
@@ -16478,7 +16706,7 @@ impl Entities {
                 // `become_statue` and drop/remove leash after `discard()` untracks the entity
                 // (so `sendToTrackingPlayers(ClientboundSetEntityLinkPacket)` is a no-op).
                 if let sound = statue_sound {
-                    sounds.push(sound)
+                    sounds.push(sound.copy())
                 }
                 if let (drops, knot, (sx, sy, sz)) = statue_leash {
                     let after_statue = sounds.len()
@@ -16924,18 +17152,20 @@ impl Entities {
     fn items_for<W: Wearing>(self, a: Mob, lf: LivingFacts, f: Facts, items: W) -> List<Near> {
         let id = a.living.body.id
         let due = a.item_sensor_due()
-        let b = a.living.body.bounding_box()
-        let wide = Aabb { min_x: b.min_x - 32.0, min_y: b.min_y - 16.0, min_z: b.min_z - 32.0, max_x: b.max_x + 32.0, max_y: b.max_y + 16.0, max_z: b.max_z + 32.0 }
         var out = List<Near>()
-        for o in self.found(wide, id, 1) {
-            let slot = self.all[self.at[o]] else continue
-            let Entity.Item(e) = slot else continue
-            var n = item_near(o, e)
-            // A villager's own wants, `Villager.wantsToPickUp`, another's `wantsToPickUp`; and whether
-            // piglins love it, which a piglin admires (CAL-200).
-            n.wanted = due and (if a.carries_inventory() { a.villager_wants(lf, f, items, e.stack.copy()) } else { a.wants_to_pick_up(lf, f, items, e.stack.copy()) })
-            n.loved = lf.piglin_loved.contains(held_name(some(e.stack.copy())))
-            out.push(n)
+        if due {
+            let b = a.living.body.bounding_box()
+            let wide = Aabb { min_x: b.min_x - 32.0, min_y: b.min_y - 16.0, min_z: b.min_z - 32.0, max_x: b.max_x + 32.0, max_y: b.max_y + 16.0, max_z: b.max_z + 32.0 }
+            for o in self.found(wide, id, 1) {
+                let slot = self.all[self.at[o]] else continue
+                let Entity.Item(e) = slot else continue
+                var n = item_near(o, e)
+                // A villager's own wants, `Villager.wantsToPickUp`, another's `wantsToPickUp`; and whether
+                // piglins love it, which a piglin admires (CAL-200).
+                n.wanted = if a.carries_inventory() { a.villager_wants(lf, f, items, e.stack.copy()) } else { a.wants_to_pick_up(lf, f, items, e.stack.copy()) }
+                n.loved = lf.piglin_loved.contains(held_name(some(e.stack.copy())))
+                out.push(n)
+            }
         }
         for w in a.watched() {
             var known = false
@@ -17479,7 +17709,22 @@ impl Entities {
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
     // target and the mob that hurt it wherever they are in the level, as vanilla holds them, which
     // a target goal may keep or take up out of that reach.
-    fn prey_near(self, a: Mob, lf: LivingFacts) -> List<Follower> {
+    fn cached_living_follower(mut self, id: i32, lf: LivingFacts) -> Follower? {
+        if let cached = self.follower_cache.find(id) {
+            return some(cached.copy())
+        }
+        let found = self.living_follower(id) else return none
+        var p = found
+        if self.has_worn(id) {
+            if let l = lf.loot {
+                p.masks = worn_masks(l.value.items, self.worn_of(id))
+            }
+        }
+        self.follower_cache.insert(id, p.copy())
+        return some(p)
+    }
+
+    fn prey_near(mut self, a: Mob, lf: LivingFacts) -> List<Follower> {
         // An evoker's as far as 16 off, for the vexes it counts and the sheep it may turn red
         // (CAL-200); a wolf's as far as 24, for the llamas it flees, `WolfAvoidEntityGoal`
         // (CAL-201); a fox's as far as 32, for the one who hurt whom it trusts, as far as its
@@ -17491,7 +17736,67 @@ impl Entities {
         let b = a.living.body.bounding_box()
         let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         let me = a.living.body.id
-        var ids = self.found(wide, me, 8)
+        let filter_species = a.team == none and not a.looks_at_mobs()
+        var ids = List<i32>()
+        if a.prey_needs_spatial_scan() {
+            if self.spatial_ready and filter_species and self.thrown_off.is_empty() {
+                let x0 = section(wide.min_x - 2.0)
+                let y0 = section(wide.min_y - 4.0)
+                let z0 = section(wide.min_z - 2.0)
+                let x1 = section(wide.max_x + 2.0)
+                let y1 = section(wide.max_y + 0.0)
+                let z1 = section(wide.max_z + 2.0)
+                let pos_z0 = if z0 < 0 { 0 } else { z0 }
+                let neg_z1 = if z1 >= 0 { -1 } else { z1 }
+                for sx in x0..=x1 {
+                    for pass in 0..2 {
+                        let zs = if pass == 0 { pos_z0 } else { z0 }
+                        let ze = if pass == 0 { z1 } else { neg_z1 }
+                        if zs > ze {
+                            continue
+                        }
+                        for sz in zs..=ze {
+                            let ck = ChunkPos { x: sx, z: sz }.pack()
+                            if not self.chunk_accessible(ck) {
+                                continue
+                            }
+                            let secs = self.chunk_sections.find(ck) else continue
+                            for key in secs {
+                                let sy = i32.wrap((key << 44) >> 44)
+                                if sy < y0 or sy > y1 {
+                                    continue
+                                }
+                                let entries = self.spatial_secs.find(key) else continue
+                                for e in entries {
+                                    if e.id != me and e.kind == 8 and a.prey_species_relevant(e.species) and e.max_x > wide.min_x and e.min_x < wide.max_x and e.max_y > wide.min_y and e.min_y < wide.max_y and e.max_z > wide.min_z and e.min_z < wide.max_z {
+                                        ids.push(e.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for id in self.found(wide, me, 8) {
+                    if filter_species {
+                        let idx = self.at.get(id) else continue
+                        let slot = self.all[idx] else continue
+                        if let Entity.Mob(o) = slot {
+                            if not a.prey_species_relevant(o.species) {
+                                continue
+                            }
+                        }
+                    }
+                    ids.push(id)
+                }
+            }
+        } else {
+            for aid in a.active_prey_ids() {
+                if aid != me and self.at.contains(aid) and not ids.contains(aid) {
+                    ids.push(aid)
+                }
+            }
+        }
         if let t = a.target {
             if t != me and self.at.contains(t) and not ids.contains(t) {
                 ids.push(t)
@@ -17564,23 +17869,19 @@ impl Entities {
         }
         // What each wears that hides it from some mobs, `getVisibilityPercent`'s `MOB_VISIBILITY`,
         // as a player's does (CAL-1088).
-        let codecs = lf.loot.copy()
         var out = List<Follower>()
-        for id in ids {
-            if let found = self.living_follower(id) {
-                var p = found
-                if let l = codecs.copy() {
-                    if self.has_worn(id) {
-                        p.masks = worn_masks(l.value.items, self.worn_of(id))
-                    }
+        if not ids.is_empty() {
+            out.reserve(ids.len())
+            for id in ids {
+                if let p = self.cached_living_follower(id, lf) {
+                    out.push(p)
                 }
-                out.push(p)
             }
         }
         if a.target == some(me) or a.ranged_target() == some(me) {
             var self_p = self.mob_follower(a)
-            if let l = codecs.copy() {
-                if wears_any(a.living.equipment) {
+            if wears_any(a.living.equipment) {
+                if let l = lf.loot {
                     self_p.masks = worn_masks(l.value.items, a.living.equipment.copy())
                 }
             }
@@ -17674,32 +17975,41 @@ impl Entities {
     // finds them, each player in its place in its section among the rest (CAL-190, CAL-938), then
     // those its memories hold, `watched`, wherever they are in the level, then the level's other
     // players, in their order.
-    fn brain_near(self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
+    fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
         let id = a.living.body.id
         let follow = a.living.attributes.value(lf.follow_range)
         let b = a.living.body.bounding_box()
         let wide = Aabb { min_x: b.min_x - follow, min_y: b.min_y - follow, min_z: b.min_z - follow, max_x: b.max_x + follow, max_y: b.max_y + follow, max_z: b.max_z + follow }
-        var ids = self.found(wide, id, 12 | PLAYERS)
+        var ids = if a.brain_needs_full_near() { self.found(wide, id, 12 | PLAYERS) } else { List<i32>() }
+        var seen_ids = OpenHashSet<i32>()
+        for o in ids {
+            seen_ids.insert(o)
+        }
         for w in a.watched() {
-            if w != id and self.at.contains(w) and not ids.contains(w) {
+            if w != id and self.at.contains(w) and not seen_ids.contains(w) {
+                seen_ids.insert(w)
                 ids.push(w)
             }
         }
         for u in a.watched_uuids() {
             if let w = self.id_of_uuid(u) {
-                if w != id and not ids.contains(w) {
+                if w != id and not seen_ids.contains(w) {
+                    seen_ids.insert(w)
                     ids.push(w)
                 }
             }
         }
         var out = List<Near>()
+        out.reserve(ids.len() + players.len())
         // Its own job site's dimension, which another's must share to compete for it,
         // `GlobalPos.equals` (CAL-713).
         let site_dimension = a.job_site_dimension() ?? self.dimension.copy()
+        let same_site_dim = site_dimension == self.dimension
         let kind = i32.wrap(a.living.kind)
         var placed = List<i32>()
+        let any_players = not self.players_in.is_empty()
         for o in ids {
-            if self.players_in.contains(o) {
+            if any_players and self.players_in.contains(o) {
                 // A player whose box meets it in its place in its section, as
                 // `getEntitiesOfClass` finds it, so one as near as a mob is before or after it as
                 // the sections have them (CAL-938).
@@ -17715,82 +18025,102 @@ impl Entities {
                 }
                 continue
             }
-            let slot = self.all[self.at[o]] else continue
-            match slot {
-                Entity.Mob(e) => {
-                    let (profession, xp, site, here, seeks) = e.job_seen(site_dimension)
-                    out.push(Near {
-                        id: o,
-                        uuid: e.living.body.uuid,
-                        species: e.species,
-                        x: e.living.body.x,
-                        y: e.living.body.y,
-                        z: e.living.body.z,
-                        eyes: e.living.body.eyes,
-                        bounds: e.living.body.bounding_box(),
-                        hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
-                        alive: e.living.alive() and not e.living.body.removed,
-                        // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
-                        // (CAL-207).
-                        enemy: not e.living.body.invulnerable and e.living.invulnerable_time <= 0 and not e.playing_dead(),
-                        invulnerable: e.living.body.invulnerable or e.living.invulnerable_time > 0,
-                        baby: e.baby(),
-                        undead: e.undead(),
-                        panicking: e.panicking(),
-                        in_love: e.in_love > 0,
-                        variant: e.breed_variant(),
-                        horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
-                        axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: lf.nautilus_hostiles.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
-                        category: e.category,
-                        profession: profession,
-                        villager_xp: xp,
-                        job_site: site,
-                        job_site_shared: here,
-                        seeks_job_site: seeks,
-                        through: e.path_about(),
-                        food: e.food_points(),
-                        sleeping: e.sleeping(),
-                        interacting: e.interaction_target(),
-                        can_breed: e.can_breed(),
-                        villager_type: e.villager_kind(),
-                        passenger: e.living.body.vehicle != none,
-                        huntable: e.species == HOGLIN and not e.cannot_be_hunted,
-                        hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
-                        hurt_by: e.brain_has(MEMORY_HURT_BY),
-                        in_water: e.living.body.in_water,
-                        head_y_rot: e.living.y_head_rot,
-                        side: e.allegiance(),
-                        // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
-                        visibility: self.visibility_to(o, kind, lf),
-                    })
-                },
-                Entity.Stand(s) => {
-                    // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
-                    // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
-                    let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
-                    out.push(Near {
-                        id: o,
-                        uuid: s.living.body.uuid,
-                        species: OTHER,
-                        x: s.living.body.x,
-                        y: s.living.body.y,
-                        z: s.living.body.z,
-                        eyes: s.living.body.eyes,
-                        bounds: s.living.body.bounding_box(),
-                        alive: s.living.alive() and not s.living.body.removed,
-                        seen: seen,
-                        enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
-                        invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
-                        visibility: self.visibility_to(o, kind, lf),
-                        side: self.stand_side(s.living.body.uuid),
-                        axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
-                        axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
-                        frog_food: lf.frog_food.contains(s.living.kind),
-                        followable: lf.followable_friendly.contains(s.living.kind),
-                        nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
-                    })
-                },
-                _ => {},
+            if same_site_dim {
+                if let cached = self.near_cache.find(o) {
+                    var n = cached
+                    n.visibility = self.visibility_to(o, kind, lf)
+                    out.push(n)
+                    continue
+                }
+            }
+            let slot_idx = self.at.get(o) else continue
+            var built_mob: Near? = none
+            {
+                let slot = self.all[slot_idx] else continue
+                match slot {
+                    Entity.Mob(e) => {
+                        let (profession, xp, site, here, seeks) = e.job_seen(site_dimension)
+                        built_mob = some(Near {
+                            id: o,
+                            uuid: e.living.body.uuid,
+                            species: e.species,
+                            x: e.living.body.x,
+                            y: e.living.body.y,
+                            z: e.living.body.z,
+                            eyes: e.living.body.eyes,
+                            bounds: e.living.body.bounding_box(),
+                            hitbox: self.riding_hitbox(o, e.living.body.vehicle, e.living.body.bounding_box()),
+                            alive: e.living.alive() and not e.living.body.removed,
+                            // `canBeSeenAsEnemy`: not where it's invulnerable, nor an axolotl playing dead
+                            // (CAL-207).
+                            enemy: not e.living.body.invulnerable and e.living.invulnerable_time <= 0 and not e.playing_dead(),
+                            invulnerable: e.living.body.invulnerable or e.living.invulnerable_time > 0,
+                            baby: e.baby(),
+                            undead: e.undead(),
+                            panicking: e.panicking(),
+                            in_love: e.in_love > 0,
+                            variant: e.breed_variant(),
+                            horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
+                            axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: lf.nautilus_hostiles.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
+                            category: e.category,
+                            profession: profession,
+                            villager_xp: xp,
+                            job_site: site,
+                            job_site_shared: here,
+                            seeks_job_site: seeks,
+                            through: e.path_about(),
+                            food: e.food_points(),
+                            sleeping: e.sleeping(),
+                            interacting: e.interaction_target(),
+                            can_breed: e.can_breed(),
+                            villager_type: e.villager_kind(),
+                            passenger: e.living.body.vehicle != none,
+                            huntable: e.species == HOGLIN and not e.cannot_be_hunted,
+                            hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
+                            hurt_by: e.brain_has(MEMORY_HURT_BY),
+                            in_water: e.living.body.in_water,
+                            head_y_rot: e.living.y_head_rot,
+                            side: e.allegiance(),
+                            // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
+                            visibility: 1.0,
+                        })
+                    },
+                    Entity.Stand(s) => {
+                        // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
+                        // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
+                        let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
+                        out.push(Near {
+                            id: o,
+                            uuid: s.living.body.uuid,
+                            species: OTHER,
+                            x: s.living.body.x,
+                            y: s.living.body.y,
+                            z: s.living.body.z,
+                            eyes: s.living.body.eyes,
+                            bounds: s.living.body.bounding_box(),
+                            alive: s.living.alive() and not s.living.body.removed,
+                            seen: seen,
+                            enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
+                            invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
+                            visibility: self.visibility_to(o, kind, lf),
+                            side: self.stand_side(s.living.body.uuid),
+                            axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
+                            axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
+                            frog_food: lf.frog_food.contains(s.living.kind),
+                            followable: lf.followable_friendly.contains(s.living.kind),
+                            nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
+                        })
+                    },
+                    _ => {},
+                }
+            }
+            if let base = built_mob {
+                if same_site_dim {
+                    self.near_cache.insert(o, base)
+                }
+                var n = base
+                n.visibility = self.visibility_to(o, kind, lf)
+                out.push(n)
             }
         }
         for p in players {
@@ -17866,14 +18196,22 @@ impl Entities {
 
     // Each villager among `near`, by ID, with when it last gossiped and what it's heard, which a
     // villager gossiping with one in its tick reads, `Villager.gossip` (CAL-1022).
-    fn gossip_near(self, near: List<Near>) -> List<(i32, i64, Gossips)> {
+    fn gossip_near(self, a: Mob, near: List<Near>) -> List<(i32, i64, Gossips)> {
         var out = List<(i32, i64, Gossips)>()
+        let now = self.game_time
+        if now >= a.last_gossip and now < a.last_gossip + 1200 {
+            return out
+        }
         for n in near {
-            if n.species != VILLAGER or not self.at.contains(n.id) {
+            if n.species != VILLAGER {
                 continue
             }
-            let slot = self.all[self.at[n.id]] else continue
+            let idx = self.at.get(n.id) else continue
+            let slot = self.all[idx] else continue
             let Entity.Mob(e) = slot else continue
+            if now >= e.last_gossip and now < e.last_gossip + 1200 {
+                continue
+            }
             out.push((n.id, e.last_gossip, e.gossips.copy()))
         }
         return out
@@ -18043,6 +18381,34 @@ impl Entities {
     /// The push of the mob that bred in the entity's tick just done, once the level's made its baby
     /// and orb, which it then meets (D415); what a cramming's hurt shows of it kept to be shown,
     /// with its sounds in `sounds` (CAL-189).
+    pub fn has_bred_pushes(self) -> bool {
+        return self.push_after != none
+    }
+
+    pub fn is_quiet_after_tick(self, active_id: i32?) -> bool {
+        if not self.shown.is_empty() or not self.gone.is_empty() or self.player_ride != none {
+            return false
+        }
+        if not self.poi_asks.is_empty() or not self.pearl_tickets.is_empty() or not self.job_type_asks.is_empty() {
+            return false
+        }
+        if not self.said.is_empty() or not self.synced.is_empty() or not self.knots_away.is_empty() {
+            return false
+        }
+        if self.push_after != none or not self.player_pushes.is_empty() or not self.thrown_picked.is_empty() {
+            return false
+        }
+        if not self.unscored.is_empty() or not self.players_off.is_empty() or not self.dismounts.is_empty() {
+            return false
+        }
+        if let id = active_id {
+            if self.is_species(id, HAPPY_GHAST) {
+                return false
+            }
+        }
+        return true
+    }
+
     pub fn push_bred<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, sounds: mut List<EntitySound>) {
         if let id = self.push_after {
             self.push_after = none
@@ -18863,6 +19229,24 @@ impl Entities {
 
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
+    /// Fast zero-allocation check whether `tick_next(before, ...)` has any paused entity, pending
+    /// rider, or entity entered strictly before `before`.
+    pub fn has_work_before(self, before: u64) -> bool {
+        if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() {
+            return true
+        }
+        var place = self.cursor
+        while place < self.end {
+            if let id = self.tick_list[place] {
+                if let e = self.all[self.at[id]] {
+                    return entered_of(e) < before
+                }
+            }
+            place += 1
+        }
+        return false
+    }
+
     pub fn next_up(self, before: u64) -> i32? {
         if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() {
             return none
@@ -20625,6 +21009,7 @@ impl Entities {
         self.cursor = 0
         self.end = 0
         self.heard = 0
+        self.spatial_ready = false
         if self.empty > 16 and self.empty > self.at.len() {
             self.compact()
         }
@@ -20838,9 +21223,17 @@ impl Entities {
             self.sections.insert(key, List<i32>())
             let k = section_chunk(key).pack()
             if not self.chunk_sections.contains(k) {
-                self.chunk_sections.insert(k, List<i64>())
+                self.chunk_sections.insert(k, [key])
+            } else {
+                var list = self.chunk_sections.remove(k) ?? List<i64>()
+                list.push(key)
+                var j = list.len() - 1
+                while j > 0 and list[j - 1] > list[j] {
+                    list.swap(j - 1, j)
+                    j -= 1
+                }
+                self.chunk_sections.insert(k, list)
             }
-            self.chunk_sections[k].push(key)
         }
         self.sections[key].push(id)
         self.section_of.insert(id, key)
@@ -21814,14 +22207,16 @@ fn brain_traced(e: Entity) -> (i32, String)? {
     let Entity.Mob(a) = e else return none
     var text = String()
     if let b = a.brain {
-        for r in b.runs {
-            if not r.deed.running {
-                continue
+        if let runs = b.runs {
+            for r in runs {
+                if not r.deed.running {
+                    continue
+                }
+                if not text.is_empty() {
+                    text.push_str(",")
+                }
+                text.push_str("{r.priority}/{activity_name(r.activity)} {deed_traced(r.deed)}")
             }
-            if not text.is_empty() {
-                text.push_str(",")
-            }
-            text.push_str("{r.priority}/{activity_name(r.activity)} {deed_traced(r.deed)}")
         }
     }
     if text.is_empty() {
@@ -22069,6 +22464,31 @@ fn stab_unliving(e: Entity, redirects: bool) -> (Body, bool)? {
         return none
     }
     return some((b, interaction))
+}
+
+fn spatial_kind_species(e: Entity) -> (i32, i32) {
+    return match e {
+        Entity.Item(_) => (1, -1),
+        Entity.Orb(_) => (2, -1),
+        Entity.Stand(_) => (4, -1),
+        Entity.Mob(m) => (8, m.species),
+        Entity.Arrow(_) => (16, -1),
+        Entity.Thrown(_) => (32, -1),
+        Entity.Cloud(_) => (64, -1),
+        Entity.Crystal(_) => (128, -1),
+        Entity.Eye(_) => (256, -1),
+        Entity.Fireball(_) => (512, -1),
+        Entity.Tnt(_) => (1024, -1),
+        Entity.Falling(_) => (FALLING, -1),
+        Entity.Boat(_) => (BOATS, -1),
+        Entity.Cart(_) => (CARTS, -1),
+        Entity.Knot(_) => (2048, -1),
+        Entity.Hanging(_) => (HANGING, -1),
+        Entity.Fangs(_) => (8192, -1),
+        Entity.Bolt(_) => (32768, -1),
+        Entity.Omen(_) => (OMENS, -1),
+        Entity.Prop(_) => (PROPS, -1),
+    }
 }
 
 fn box_of(e: Entity) -> Aabb {
