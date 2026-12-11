@@ -111,7 +111,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `registry_entry` | 6 | yes | An entry resolved by namespaced ID, valid for this server run. Its index is the entry's runtime numeric ID. |
 | `task` | 7 | yes | A scheduled task. |
 | `scratch` | 8 | no | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
-| `connection` | 9 | no | A client connection, from the handshake on. |
+| `connection` | 9 | no | A client connection, from the handshake on. In a net call, `0x0900000000000000` (kind 9, generation and slot zero) names the current connection. Region and global calls require a live handle. |
 | `config_task` | 10 | yes | A configuration task the plugin registered. |
 | `virtual_object` | 11 | yes | A packet-only object shown to chosen players. |
 | `async_op` | 12 | yes | An async I/O operation in flight or completed. |

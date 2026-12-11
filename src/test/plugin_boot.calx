@@ -1,0 +1,186 @@
+/// Boot real plugins through the loader, world tables, saved palettes and configuration.
+module test.plugin_boot
+
+import chat.chat_type.{load_chat_types}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
+import plugin.net_hooks.{ConnHooks, connection_handle}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import registry.load.{load_registries}
+import rig.nbt.{load_language}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, which}
+import storage.chunk.{ChunkData}
+import storage.world_gen.{WorldGenSettings}
+import test.plugin_net_hooks.{loaded_tcp}
+import world.blocks.{STATE_COUNT}
+
+const SOURCE: str = #"
+import calcite.abi
+
+const CURRENT: u64 = 0x0900000000000000
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var block = 0u64
+    var task = 0u64
+    var hook = 0u64
+    var first = 0u32
+    var stone = 0u64
+    var name = List<u8>()
+    if abi.id_resolve(ctx, 0, "stone", mut stone) != 0 or abi.id_name(ctx, stone, mut name) != 15 or name != String("minecraft:stone").to_bytes() {
+        return -1
+    }
+    if abi.registry_register(ctx, 0, "lamp", [10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0], mut block) != 0 {
+        return -2
+    }
+    if abi.block_states_register(ctx, block, [10, 0], mut first) != 0 or first == 0 {
+        return -3
+    }
+    if abi.channel_register(ctx, "testmod:handshake", 8) != 0 or abi.config_task_register(ctx, "detect", mut task) != 0 {
+        return -4
+    }
+    if abi.packet_intercept(ctx, 0, 0, 0, 1, mut hook) != 0 {
+        return -5
+    }
+    var id = List<u8>()
+    _ = abi.plugin_id(ctx, mut id)
+    if id == String("broken").to_bytes() {
+        panic("discard the registrations")
+    }
+    var resolved = 0u64
+    if abi.id_resolve(ctx, 0, "testmod:lamp", mut resolved) != 0 or resolved != block {
+        return -6
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    var block = 0u64
+    var name = List<u8>()
+    if abi.id_resolve(ctx, 0, "testmod:lamp", mut block) != 0 or abi.id_name(ctx, block, mut name) != 12 or name != String("testmod:lamp").to_bytes() {
+        return -1
+    }
+    if kind == 7 {
+        var body = List<u8>()
+        if abi.handshake_read(ctx, mut body) <= 0 { return -2 }
+        return abi.handshake_replace(ctx, [138, 6, 1, 120, 99, 221, 2])
+    }
+    if kind == 2 {
+        if abi.custom_payload_send(ctx, CURRENT, "testmod:handshake", []) != -3 { return -1 }
+        return abi.custom_payload_send(ctx, target, "testmod:handshake", String("post").to_bytes())
+    }
+    if kind != 8 { return -3 }
+    if input_len == 0 {
+        if abi.config_task_finish(ctx, CURRENT + 1, target, true, []) != -3 { return -1 }
+        if abi.registry_remap(ctx, CURRENT, 0, [5]) != -1 { return -2 }
+        if abi.registry_remap(ctx, CURRENT, 0, [5, 0, 0, 0, 9, 0, 0, 0]) != 0 { return -4 }
+        return abi.custom_payload_send(ctx, CURRENT, "testmod:handshake", String("hello").to_bytes())
+    }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 2 or input[input.len() - 1] != b'k' { return -5 }
+    return abi.config_task_finish(ctx, CURRENT, target, true, [])
+}
+"#
+
+fn check(okay: bool, detail: String) {
+    if not okay { panic(detail) }
+}
+
+fn build(dir: String, calx: String, id: str, wasm: bool) {
+    let src = join(dir.copy(), String(id))
+    make_dir_all(src.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), String(SOURCE))!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let dest = join(dir.copy(), "plugins/{id}.{ext}")
+    var args: List<String> = [String("build")]
+    if wasm {
+        args.push("--target")
+        args.push("wasm32")
+    } else {
+        args.push("--plugin")
+    }
+    args.push("{id}.calx")
+    args.push("-o")
+    args.push(dest)
+    let result = Command.new(calx.copy()).args(args).dir(src).output()!
+    check(result.status.success(), "{result.text()}{result.error_text()}")
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var logs = List<Entry>()
+    let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
+    let lang = load_language()!
+    let regs = Shared(load_registries(resources, some(lang.copy()), mut logs)!)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.boot(settings, [], some(regs.copy()))
+    var trapped = false
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n {
+            check(id == "broken", "{id}: {why(problem, Locale.En)}")
+            if let Problem.OnLoadFault(_) = problem {
+                trapped = true
+            }
+        }
+    }
+    check(trapped and host.load_order == [String("testmod")], "only testmod loads")
+    check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
+    let custom = host.bindings.custom.copy()
+    check(custom.value.is_frozen() and custom.value.custom_count(REGISTRY_BLOCK) == 1, "one frozen block")
+    var hooks = host.bindings.net_hooks()
+    check(custom.value.state_total() == STATE_COUNT + 1 and hooks.task_list().len() == 1, "no failed states or tasks")
+    let gen = WorldGenSettings.new_world(1, false, "minecraft:flat")
+    var world = World.load_with_plugins(ServerProperties.defaults(), 1, regs, load_chat_types(resources, regs.value)!, gen.dimensions, none, Shared(lang.copy()), some(custom.copy()))!
+    check(world.natural_ready(), "world facts")
+    check(world.natural!.facts.light_emission(STATE_COUNT) == 9, "custom light")
+    check(world.retag(regs.value)!.light_emission(STATE_COUNT) == 9, "custom light after reload")
+    let context = world.dims[0].context else panic("no context")
+    check(context.table.len() == STATE_COUNT + 1, "custom heightmap state")
+    let Tag.Compound(root) = parse_compound(#"{status:"minecraft:full",xPos:0,zPos:0,sections:[{Y:0b,block_states:{palette:["testmod:lamp"]},biomes:{palette:["minecraft:plains"]}}]}"#)! else panic("not a compound")
+    let chunk = ChunkData.parse(context.format, -4, 24, root, mut logs)!!
+    let written = chunk.write(context.format)!
+    check(written.to_snbt().contains("testmod:lamp"), "palette saved by name")
+    let Tag.Compound(saved) = written.copy() else panic("no saved chunk")
+    let again = ChunkData.parse(context.format, -4, 24, saved, mut logs)!!
+    check(again.write(context.format)!.to_snbt() == written.to_snbt(), "palette survives reload")
+    var driver = some(Driver { host: host })
+    var con = ConnHooks { handle: connection_handle(5, 6).raw }
+    let client = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+    check(hooks.handshake_with(mut driver, mut con, client).host_name == "x", "handshake replaced")
+    hooks.begin_configuration(mut con)
+    _ = hooks.next_task_with(mut driver, mut con, 0)
+    check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
+    let loaded = driver.take()!
+    loaded_tcp(loaded.host)
+}
+
+pub fn main() {
+    let calx = variable("CALX") ?? which("calx")!
+    for wasm in [false, true] {
+        if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) { continue }
+        let dir = temp_dir()!
+        make_dir_all(join(dir.copy(), "plugins"))!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir, calx, "broken", wasm)
+        build(dir, calx, "testmod", wasm)
+        exercise(dir, wasm)
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

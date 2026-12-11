@@ -54,6 +54,7 @@ import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
+import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -3152,6 +3153,7 @@ pub struct Network {
     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
+    pub driver: Driver? = none
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -8388,6 +8390,10 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        if let d = mut self.driver {
+            d.host.new_tick()
+        }
+        self.flush_plugin_posts()
         self.clock_handed(now)
         self.work_gate.ticked()
         self.ticked(now)
@@ -16375,7 +16381,7 @@ impl Network {
                 // Plugins see and may change the handshake before it's read (CAL-1565).
                 if self.net_hooks.active() {
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-                    let changed = self.net_hooks.handshake(mut con.hooks, intention)
+                    let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
                     return self.intention(mut con, changed, now)
                 }
                 return self.intention(mut con, intention, now)
@@ -17023,7 +17029,7 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
-                let step = self.net_hooks.next_task(mut con.hooks, now_ms)
+                let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -17492,6 +17498,24 @@ impl Network {
         self.net_hooks = h
     }
 
+    pub fn install_plugins(mut self, host: own PluginHost) {
+        self.set_net_hooks(host.bindings.net_hooks())
+        self.driver = some(Driver { host: host })
+    }
+
+    /// Region and global calls enqueue owned payloads. Only the network touches live slots.
+    pub fn flush_plugin_posts(mut self) {
+        let posts = if let d = mut self.driver {
+            if d.host.posts.is_empty() { return }
+            let queued = d.host.posts.copy()
+            d.host.posts.clear()
+            queued
+        } else { return }
+        for (connection, on, data) in posts {
+            _ = self.plugin_send(connection, on, data)
+        }
+    }
+
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
     /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
     /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
@@ -17561,7 +17585,7 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
-        if let step = self.net_hooks.payload(mut con.hooks, state, c.channel, c.payload, now_ms) {
+        if let step = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms) {
             self.plugin_step(mut con, step)
         } else {
             self.flush_hooks(mut con)
@@ -17572,7 +17596,7 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        if not self.net_hooks.login_answer(mut con.hooks, a.transaction_id, payload) {
+        if not self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload) {
             return false
         }
         self.flush_hooks(mut con)

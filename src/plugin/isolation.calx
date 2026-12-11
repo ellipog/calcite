@@ -22,6 +22,7 @@ module plugin.isolation
 
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
+import plugin.host.{Effects, collect_effects}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.fs.{exists}
@@ -97,6 +98,7 @@ pub struct Fault {
 
 /// What a call came to.
 pub struct Outcome {
+    pub effects: Effects = Effects()
     /// What the plugin returned, or none where it didn't: it faulted, was disabled already, or its
     /// tick budget was spent.
     pub status: i32?
@@ -218,7 +220,7 @@ impl Guard {
 
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F) -> Outcome {
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0) -> Outcome {
         if self.disabled {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -230,16 +232,25 @@ impl Guard {
         let start = unsafe { Instant.now() }
         var returned: i32? = none
         var stop: Stop? = none
+        var effects = Effects()
         match self.heap {
-            some(h) => match h.run(f, fuel: ms * FUEL_PER_MS) {
-                ok(s) => returned = some(s),
+            some(h) => match h.run(|| {
+                let status = f()
+                (status, collect_effects(state))
+            }, fuel: ms * FUEL_PER_MS) {
+                ok((s, changes)) => {
+                    returned = some(s)
+                    effects = changes
+                },
                 err(e) => stop = some(e),
             },
             none => stop = some(Stop.Stopped),
         }
         let ns = unsafe { Instant.now() }.nanos_since(start)
         pop_context()
-        return self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+        if out.fault == none and out.code() >= 0 { out.effects = effects }
+        return out
     }
 
     /// Counts a call that ran `ns` nanoseconds on `budget`, of which it had `ms` milliseconds, and
