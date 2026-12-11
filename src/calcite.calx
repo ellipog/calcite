@@ -76,7 +76,7 @@ import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_co
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
-import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
+import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
 import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
 import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, ready_facts}
@@ -3184,9 +3184,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var events = List<Event>()
     let start_now = unsafe { Instant.now() }.nanos_since(start)
     var next = start_now + network.tick_nanos()
-    var last_warning: u64 = 0
-    var last_warning_wall: u64 = start_now
-    var ticks_since_warning: u64 = 0
+    var overload = OverloadTracker.new(next)
     var deadline: u64 = 0
     // The server thread's work since the last tick, and when the bar's next players and chunks
     // are due.
@@ -3454,9 +3452,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
                 next = reset_now + network.tick_nanos()
-                last_warning = next
-                last_warning_wall = reset_now
-                ticks_since_warning = 0
+                overload.reset(next, next)
             }
             // A new process warming for a restart asked for, which ran on till it's warm: the restart
             // runs now, between ticks as one asked for does (CAL-909).
@@ -3495,9 +3491,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
                 next = reset_now + network.tick_nanos()
-                last_warning = next
-                last_warning_wall = reset_now
-                ticks_since_warning = 0
+                overload.reset(next, next)
             }
             // With `rig-gate`, a due tick waits till the levels' chunk work is done, up to a cap,
             // and each player's client has said it's read the time packets and chunk batches' ends
@@ -3519,23 +3513,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 var step: u64 = 0
                 if network.sprint_tick(now) {
                     next = now
-                    last_warning = next
-                    last_warning_wall = now
-                    ticks_since_warning = 0
+                    overload.reset(next, now)
                 } else {
                     step = network.tick_nanos()
-                    let behind = now - next
-                    if behind > 1000000000 + 20 * step and (last_warning == 0 or next - last_warning >= 10000000000 + 100 * step) {
-                        let ticks = behind / step
+                    if let warn = overload.check(now, mut next, step) {
                         let loc = out.locale()
-                        let window_ns = if now > last_warning_wall { now - last_warning_wall } else { 0 }
-                        let window_s = (window_ns + 500000000) / 1000000000
-                        let avg_ms = if ticks_since_warning > 0 { (window_ns / ticks_since_warning + 500000) / 1000000 } else { 0 }
-                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {behind / 1000000}ms or {ticks} ticks behind", Look.Words(console_overload(loc, behind / 1000000, ticks, window_s, avg_ms)))
-                        next += ticks * step
-                        last_warning = next
-                        last_warning_wall = now
-                        ticks_since_warning = 0
+                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {warn.behind_ms}ms or {warn.skipped_ticks} ticks behind", Look.Words(console_overload(loc, warn.behind_ms, warn.skipped_ticks, warn.window_s, warn.avg_ms)))
                     }
                 }
                 next += step
@@ -3551,7 +3534,6 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 network.tick(now)
-                ticks_since_warning += 1
                 network.sweep(now)
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
                 network.tell_keeper()
@@ -3565,6 +3547,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 unpaced = network.runs_unpaced()
                 if unpaced {
                     next = done
+                }
+                if step == 0 {
+                    overload.reset(next, done)
+                } else {
+                    overload.tick_done(done, next)
                 }
                 ticked = true
                 // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash

@@ -17,6 +17,7 @@ import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_enti
 import server.i18n.{Locale, console_overload}
 import server.layout.{Layout, MERGE_DISTANCE, Placed}
 import server.level.{Level}
+import server.log.{OverloadTracker}
 import std.fs.{is_dir, remove_dir_all}
 import std.net.{Event, Net}
 import storage.chunk.{ChunkFormat}
@@ -404,11 +405,110 @@ fn test_overload_warning_i18n() {
     println("ok overload_warning_i18n")
 }
 
+// 5. `OverloadTracker` resets the backlog window when caught up, reports steady overload across
+// the 300-tick throttle window accurately, and falls back cleanly when `ticks == 0`.
+fn test_overload_tracker() {
+    let step: u64 = 50000000
+
+    // (1) Long healthy 20 TPS stretch (1 hour = 72,000 ticks at 5 ms/tick) followed by a single
+    // sudden stall inside a tick, then another healthy stretch followed by a between-tick stall.
+    var next: u64 = step
+    var tracker = OverloadTracker.new(next)
+    for _ in 0..72000 {
+        let now = next
+        check(tracker.check(now, mut next, step) == none, String("no warning during healthy stretch"))
+        next += step
+        tracker.tick_done(now + 5000000, next)
+    }
+    // Single 3,050 ms stall inside tick 72,001.
+    let stall_start = next
+    check(tracker.check(stall_start, mut next, step) == none, String("tick starting on time should not warn"))
+    next += step
+    let stall_done = stall_start + 3050000000
+    tracker.tick_done(stall_done, next)
+    let w_tick = tracker.check(stall_done, mut next, step) else panic("expected warning after single tick stall")
+    check(w_tick.behind_ms == 3000 and w_tick.skipped_ticks == 60, "single stall behind/ticks mismatch: {w_tick.behind_ms}ms / {w_tick.skipped_ticks}")
+    check(w_tick.window_s == 3 and w_tick.avg_ms == 3050, "single stall window/avg diluted by healthy stretch: {w_tick.window_s}s / {w_tick.avg_ms}ms")
+    check_str(
+        console_overload(Locale.En, w_tick.behind_ms, w_tick.skipped_ticks, w_tick.window_s, w_tick.avg_ms),
+        String("3000 ms behind over the last 3 s (avg 3050 ms/tick), skipping 60 ticks"),
+        "single stall formatted",
+    )
+    // Catch back up for 400 healthy ticks (> 300-tick throttle), then stall 3,000 ms between ticks.
+    next += step
+    tracker.tick_done(stall_done + 5000000, next)
+    for _ in 0..400 {
+        let now = next
+        check(tracker.check(now, mut next, step) == none, String("no warning during recovery stretch"))
+        next += step
+        tracker.tick_done(now + 5000000, next)
+    }
+    let between_now = next + 3000000000
+    let w_between = tracker.check(between_now, mut next, step) else panic("expected warning after between-tick stall")
+    check(w_between.behind_ms == 3000 and w_between.skipped_ticks == 60, "between-tick stall behind/ticks mismatch")
+    check(w_between.window_s == 0 and w_between.avg_ms == 0, "between-tick stall with 0 ticks must fall back: {w_between.window_s}s / {w_between.avg_ms}ms")
+    check_str(
+        console_overload(Locale.En, w_between.behind_ms, w_between.skipped_ticks, w_between.window_s, w_between.avg_ms),
+        String("3000 ms behind, skipping 60 ticks"),
+        "between-tick stall fallback",
+    )
+
+    // (2) Steady 85 ms/tick overload across the 300-tick throttle window.
+    var steady_next: u64 = step
+    var steady_now: u64 = step
+    var steady = OverloadTracker.new(steady_next)
+    var first_at: u64 = 0
+    var second_at: u64 = 0
+    var first_warn_ok = false
+    var second_warn_ok = false
+    for tick_idx in 0u64..400u64 {
+        if let w = steady.check(steady_now, mut steady_next, step) {
+            if not first_warn_ok {
+                first_at = tick_idx
+                check(w.behind_ms == 2030 and w.skipped_ticks == 40, "first steady warning behind/ticks: {w.behind_ms} / {w.skipped_ticks}")
+                check(w.window_s == 5 and w.avg_ms == 85, "first steady warning window/avg: {w.window_s}s / {w.avg_ms}ms")
+                first_warn_ok = true
+            } else if not second_warn_ok {
+                second_at = tick_idx
+                check(w.behind_ms == 10530 and w.skipped_ticks == 210, "second steady warning behind/ticks: {w.behind_ms} / {w.skipped_ticks}")
+                check(w.window_s == 26 and w.avg_ms == 85, "second steady warning window/avg: {w.window_s}s / {w.avg_ms}ms")
+                check_str(
+                    console_overload(Locale.En, w.behind_ms, w.skipped_ticks, w.window_s, w.avg_ms),
+                    String("10530 ms behind over the last 26 s (avg 85 ms/tick), skipping 210 ticks"),
+                    "steady overload formatted",
+                )
+                second_warn_ok = true
+            }
+        }
+        steady_next += step
+        let done = steady_now + 85000000
+        steady.tick_done(done, steady_next)
+        steady_now = done
+    }
+    check(first_warn_ok and second_warn_ok, String("expected both steady overload warnings"))
+    check(second_at - first_at == 300, "expected 300 ticks between steady overload warnings, got {second_at - first_at}")
+
+    // (3) Stall before any tick ran (`ticks == 0`).
+    var cold_next: u64 = step
+    var cold = OverloadTracker.new(cold_next)
+    let cold_now = cold_next + 2500000000
+    let w_cold = cold.check(cold_now, mut cold_next, step) else panic("expected warning on startup stall")
+    check(w_cold.behind_ms == 2500 and w_cold.skipped_ticks == 50, "startup stall behind/ticks mismatch")
+    check(w_cold.window_s == 0 and w_cold.avg_ms == 0, "startup stall must fall back with window_s=0, avg_ms=0")
+    check_str(
+        console_overload(Locale.En, w_cold.behind_ms, w_cold.skipped_ticks, w_cold.window_s, w_cold.avg_ms),
+        String("2500 ms behind, skipping 50 ticks"),
+        "startup stall fallback",
+    )
+    println("ok overload_tracker")
+}
+
 pub fn main() {
     test_layout_by_simulation_distance()
     test_incremental_entity_ticking()
     test_incremental_block_ticking_and_keep_light()
     test_off_thread_entity_decode()
     test_overload_warning_i18n()
+    test_overload_tracker()
     println("ok")
 }
