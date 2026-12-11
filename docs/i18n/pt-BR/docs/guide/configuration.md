@@ -66,6 +66,18 @@ Os jogadores recebem as mesmas mensagens que o vanilla mostra: que estão banido
 
 O vanilla deixa um endereço tentar fazer login quantas vezes quiser. Em um servidor público, `login-throttle=4000` em `calcite.properties` recusa a tentativa de um endereço que tentou há menos de 4 segundos e pede ao jogador que espere um pouco.
 
+## Idioma {#language}
+
+Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`) e português do Brasil (`pt`).
+
+Por padrão, `calcite.properties` vem com `language=auto`:
+
+- No jogo, cada jogador vê as mensagens do Calcite no idioma do cliente Minecraft dele, com fallback para inglês nos idiomas ainda não traduzidos.
+- Terminais interativos detectam o locale do sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, painéis de hospedagem e `logs/latest.log` mantêm a compatibilidade com o vanilla.
+- Definir `language=pt`, `zh`, `ja`, `es` ou `en` (ou tags como `pt-BR` e `zh-CN`) fixa o idioma do servidor.
+- Operadores e o console podem trocar o idioma na hora com `/calcite language [auto|en|zh|ja|es|pt]`.
+- Qualquer mensagem de reinício ou crash personalizada em `calcite.properties` é mantida exatamente como escrita.
+
 ## Heartbeat {#heartbeat}
 
 Para contar quantos servidores Calcite estão ativos sem coletar métricas, o servidor manda um pequeno HTTPS POST para `https://calcitemc.com/api/heartbeat` 3 minutos depois de iniciar e depois uma vez por hora. O corpo da requisição tem só um UUID aleatório por instalação, guardado em `cache/heartbeat-id`:

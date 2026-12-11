@@ -66,6 +66,18 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 
 原版不对单个地址的登录尝试频率设限。在公开服务器上，可以在 `calcite.properties` 中设置 `login-throttle=4000`，拒绝距离上次尝试不足 4 秒的同一地址登录请求，并提示玩家稍候重试。
 
+## 语言 {#language}
+
+Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）和巴西葡萄牙语（`pt`）。
+
+`calcite.properties` 默认设置为 `language=auto`：
+
+- 游戏内每位玩家会自动按其 Minecraft 客户端语言接收 Calcite 提示，暂未覆盖的语言回退至英语。
+- 交互式终端会自动识别系统语言环境变量（`LC_ALL`、`LC_MESSAGES`、`LANG`）；输出至管道、托管面板和 `logs/latest.log` 时继续保持原版格式兼容。
+- 显式设为 `language=zh`、`ja`、`es`、`pt` 或 `en`（也支持 `zh-CN`、`pt-BR` 等标准标签）即可固定服务端语言。
+- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt]` 实时查看或切换语言。
+- 若在 `calcite.properties` 中自定义修改了重启或崩溃提示文案，服务端会原样保留自定义文本而不会覆盖。
+
 ## 心跳检测 {#heartbeat}
 
 为了在不收集任何指标的情况下统计活跃的 Calcite 服务端数量，服务端会在启动 3 分钟后及之后每小时向 `https://calcitemc.com/api/heartbeat` 发送一次极小的 HTTPS POST 请求。请求体仅包含保存在 `cache/heartbeat-id` 中的随机实例 UUID：

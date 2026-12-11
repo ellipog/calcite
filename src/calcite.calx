@@ -70,6 +70,7 @@ import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -102,6 +103,7 @@ import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
+import std.io.{is_terminal}
 import std.net.{Net, Event, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
@@ -242,7 +244,8 @@ fn start_failed(out: mut Log, exception: own String, words: own String) {
         some(path) => error(mut out, "This crash report has been saved to: {path}"),
         none => error(mut out, String("We were unable to save this crash report to disk.")),
     }
-    say(mut out, Level.Info, String("Stopping server"), Look.Words(String("Stopping")))
+    let loc = out.locale()
+    say(mut out, Level.Info, String("Stopping server"), Look.Words(console_stopping(loc)))
     say(mut out, Level.Info, String("Saving worlds"), Look.Quiet)
 }
 
@@ -399,12 +402,14 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
             out.log("ServerMain", Level.Info, String("4. Set the keystore password via the environment variable 'MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD', or system property 'management.tls.keystore.password', or server property 'management-server-tls-keystore-password'"))
             out.log("ServerMain", Level.Info, String("5. Restart the server to apply the changes."))
             let cause = if keystore.is_empty() { String("TLS is enabled but keystore is not configured") } else { "Supplied keystore is not a file or does not exist: '{keystore}'" }
-            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words("The management server can't start: {cause}"))
+            let loc = out.locale()
+            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_cant_start(loc, cause)))
             return none
         }
         // Vanilla would serve TLS with the keystore's key. Calcite can't: Calx has no TLS
         // server, and nothing that reads a PKCS #12 keystore.
-        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(String("The management server can't serve TLS in Calcite yet: set management-server-tls-enabled to false")))
+        let loc = out.locale()
+        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_tls_unsupported(loc)))
         return none
     }
     let n = match Net.new() {
@@ -506,7 +511,8 @@ fn calcite_config(out: mut Log) -> CalciteConfig? {
         main_log(mut out, e)
     }
     let config = CalciteConfig.from(file)
-    if let message = config.problem() {
+    let prob_loc = if config.language != "auto" { Locale.from_setting(config.language.copy(), Locale.En) } else { out.locale() }
+    if let message = config.problem_in(prob_loc) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
         return none
     }
@@ -1691,7 +1697,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         }
         if not eula.agreed {
-            out.write("ServerMain", Level.Info, String("You need to agree to the EULA in order to run the server. Go to eula.txt for more info."), Look.Words("Set eula=true in eula.txt to agree to Minecraft's EULA ({EULA_LINK}), then start the server again"))
+            let eula_loc = if is_terminal() { Locale.detect_system() } else { Locale.En }
+            out.write("ServerMain", Level.Info, String("You need to agree to the EULA in order to run the server. Go to eula.txt for more info."), Look.Words(console_eula_hint(eula_loc, EULA_LINK)))
             return
         }
     }
@@ -1703,10 +1710,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
-    // A server its supervisor started again after a crash says so first (CAL-1038).
-    if let report = flag(arguments, "--after-crash") {
-        out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words("Started again after a crash. The crash report is at {report}"))
-    }
     let had_config = is_file("calcite.properties")
     let config = calcite_config(mut out) else return
     if not had_config and is_file("calcite.properties") {
@@ -1716,6 +1719,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         out.set_style(Style.Calcite)
     } else if config.console_style == "vanilla" {
         out.set_style(Style.Vanilla)
+    }
+    let locale_auto = config.language == "auto"
+    let server_locale = if not locale_auto {
+        Locale.from_setting(config.language.copy(), Locale.En)
+    } else if is_terminal() and replaying == none and not config.rig_gate and config.level_random_seed.is_empty() {
+        Locale.detect_system()
+    } else {
+        Locale.En
+    }
+    out.set_locale(server_locale)
+    // A server its supervisor started again after a crash says so first (CAL-1038).
+    if let report = flag(arguments, "--after-crash") {
+        out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
     }
 
     // Everything from outside goes through the link (D21): the network's, or the input log's
@@ -2382,6 +2398,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+    network.set_locale(server_locale, locale_auto)
     if let facts = warm_facts.take() {
         network.take_facts(facts)
     }
@@ -2520,7 +2537,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
     let port = u16.try_from(props.server_port) ?? 0
     if port == 0 and props.server_port != 0 {
-        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
+        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_bad_port(server_locale, props.server_port)))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
         say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
         failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
@@ -2544,7 +2561,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 network.set_listen_port(bound)
             },
             err(e) => {
-                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
+                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), bind_words(e))))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
                 failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
@@ -2682,9 +2699,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                         network.stop_listening_on(listening)
                         restarter.port = bound
                         network.set_listen_port(bound)
-                        say(mut out, Level.Info, "server-port changed: listening on {bound} from now on, where it was {listening}", Look.Plain)
+                        say(mut out, Level.Info, log_restart_port_changed(server_locale, bound, listening), Look.Plain)
                     },
-                    err(e) => say(mut out, Level.Warn, "server-port changed to {wanted}, which can't be listened on ({bind_words(e)}), so the server stays on {listening}", Look.Plain),
+                    err(e) => say(mut out, Level.Warn, log_restart_port_change_failed(server_locale, wanted, bind_words(e), listening), Look.Plain),
                 }
             }
         }
@@ -2710,7 +2727,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                         network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)
                         management = some(started)
                     },
-                    none => out.log("ServerMain", Level.Error, String("The management server didn't start after the restart, so the server runs on without it")),
+                    none => out.log("ServerMain", Level.Error, log_restart_mgmt_failed(server_locale)),
                 }
             }
         }
@@ -2786,7 +2803,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // With `crash-messages`, players who join in the next 2 minutes are told the server was
         // started again after a crash.
         if config.crash_messages and flag(arguments, "--after-crash") != none {
-            network.notice_after_crash(Component.literal(config.crash_message_back.copy()), unsafe { Timestamp.now() }.unix_ms + 120000)
+            network.notice_after_crash_text(config.crash_message_back.copy(), unsafe { Timestamp.now() }.unix_ms + 120000)
         }
     }
     if props.max_tick_time > 0 {
@@ -2808,12 +2825,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     restarter.watch_holder(net!)
     var heartbeat: Heartbeat? = none
     if config.heartbeat and not config.rig_gate and config.level_random_seed.is_empty() and not heartbeat_suppressed_by_env() {
-        say(mut out, Level.Info, "Sending hourly anonymous heartbeat to {HEARTBEAT_URL} (set heartbeat=false in calcite.properties to disable)", Look.Plain)
+        say(mut out, Level.Info, console_heartbeat(server_locale, HEARTBEAT_URL), Look.Plain)
         heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
     let update_exe = restarter.target_program(config.restart_binary.copy())
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
-    var updater: Updater? = some(Updater.start(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade))
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if let saved = network.finish_cli_profile() {
@@ -2861,10 +2878,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // The holder, where one holds the server's place, ends with it (CAL-909).
     restarter.say_exit(net!, 0)
     if cold_exec {
-        say(mut out, Level.Info, "Launching upgraded binary {update_exe}", Look.Plain)
+        let loc = out.locale()
+        say(mut out, Level.Info, log_launch_upgraded(loc, update_exe.copy()), Look.Plain)
         match Command.new(update_exe).args(restarter.clean_args()).spawn() {
             ok(_) => {},
-            err(e) => say(mut out, Level.Error, "Failed to launch updated binary: {e}", Look.Plain),
+            err(e) => say(mut out, Level.Error, log_launch_updated_failed(loc, "{e}"), Look.Plain),
         }
     }
 }
@@ -3184,6 +3202,15 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 rpc_jobs = some(queue)
             }
             network.management_turn()
+            // Sync live console/RCON `calcite language` changes to the log, dashboard, and updater.
+            if let new_loc = network.take_locale_changed() {
+                out.set_locale(new_loc)
+                if let u = updater.take() {
+                    var up = u
+                    up.send(UpdateMsg.SetLocale(new_loc))
+                    updater = some(up)
+                }
+            }
             // Forward `update` / `upgrade` commands to the background updater and apply ready
             // events (CAL-1544, CAL-1545).
             if let u = updater.take() {
@@ -3205,25 +3232,26 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit: _, auto } => {
+                            let loc = out.locale()
                             if os() == "windows" {
                                 if auto and auto_update_when == "empty" and network.players_online() > 0 {
                                     waiting_empty_update = some(tag.copy())
-                                    say(mut out, Level.Info, "Update {tag} is staged and waiting for 0 players online to restart", Look.Plain)
+                                    say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), false), Look.Plain)
                                 } else {
                                     cold_exec = true
-                                    network.stop_for_upgrade(String("The server updated. Join again in a moment."))
+                                    network.stop_for_update()
                                 }
                             } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
                                 waiting_empty_update = some(tag.copy())
-                                say(mut out, Level.Info, "Update {tag} is staged and waiting for 0 players online to hot-restart", Look.Plain)
+                                say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
                             } else {
                                 update_restart_pending = true
                                 network.ask_restart(RestartAsk.Here)
                             }
                         },
-                        UpdateEvent.ReadyColdUpgrade { target_version: _, tag: _, reason } => {
+                        UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
                             cold_exec = true
-                            network.stop_for_upgrade(reason)
+                            network.stop_for_upgrade_version(target_version)
                         },
                     }
                 }
@@ -3231,12 +3259,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 {
                 let tag = waiting_empty_update.take() ?? String()
+                let loc = out.locale()
                 if os() == "windows" {
-                    say(mut out, Level.Info, "Server is empty; restarting into staged update {tag}", Look.Plain)
+                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), false), Look.Plain)
                     cold_exec = true
-                    network.stop_for_upgrade(String("The server updated. Join again in a moment."))
+                    network.stop_for_update()
                 } else {
-                    say(mut out, Level.Info, "Server is empty; hot-restarting into staged update {tag}", Look.Plain)
+                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), true), Look.Plain)
                     update_restart_pending = true
                     network.ask_restart(RestartAsk.Here)
                 }
@@ -3260,9 +3289,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
                 if update_restart_pending and not restarter.prewarming() and not network.stopping() {
                     update_restart_pending = false
+                    let loc = out.locale()
                     match rollback_binary(update_exe.copy()) {
-                        ok(_) => say(mut out, Level.Warn, "Updated binary failed to start; rolled back to previous binary", Look.Plain),
-                        err(e) => say(mut out, Level.Error, "Updated binary failed to start and rollback failed: {e}", Look.Plain),
+                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, false), Look.Plain),
+                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, false, e), Look.Plain),
                     }
                 }
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
@@ -3279,9 +3309,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut out)
                 if update_restart_pending and not network.stopping() {
                     update_restart_pending = false
+                    let loc = out.locale()
                     match rollback_binary(update_exe.copy()) {
-                        ok(_) => say(mut out, Level.Warn, "Updated binary failed probation; rolled back to previous binary", Look.Plain),
-                        err(e) => say(mut out, Level.Error, "Updated binary failed probation and rollback failed: {e}", Look.Plain),
+                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, true), Look.Plain),
+                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, true, e), Look.Plain),
                     }
                 }
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
@@ -3313,7 +3344,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     let behind = now - next
                     if behind > 1000000000 + 20 * step and (last_warning == 0 or next - last_warning >= 10000000000 + 100 * step) {
                         let ticks = behind / step
-                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {behind / 1000000}ms or {ticks} ticks behind", Look.Words("{behind / 1000000} ms behind, so {ticks} ticks are skipped. Is the machine too busy?"))
+                        let loc = out.locale()
+                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {behind / 1000000}ms or {ticks} ticks behind", Look.Words(console_overload(loc, behind / 1000000, ticks)))
                         next += ticks * step
                         last_warning = next
                     }

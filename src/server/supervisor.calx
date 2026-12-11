@@ -43,8 +43,9 @@ import protocol.login.{ClientboundLoginDisconnect}
 import protocol.state.{State}
 import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, StatusIn}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
-import server.config.{CalciteConfig}
+import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
+import server.i18n.{Locale, crash_loop, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_hung, log_supervisor_parked, log_supervisor_sigusr2_restart, log_supervisor_starting_again}
 import server.suppressed.{Suppressed}
 import server.handoff.{signal_line}
 import server.log.{Entry, Level, Log, Look, Style}
@@ -55,6 +56,7 @@ import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.fs.{absolute, is_file, list, make_dir_all, metadata, read_text, write}
+import std.io.{is_terminal}
 import std.net.{Conn, Event, Net, close_socket}
 import std.process.{Child, Command, Status, exit, processors, reap}
 import std.signal.{Signal, handle, take}
@@ -108,6 +110,16 @@ fn settings() -> CalciteConfig {
     }
 }
 
+fn supervisor_locale(config: CalciteConfig) -> (Locale, bool) {
+    let auto = config.language == "auto"
+    if not auto {
+        return (Locale.from_setting(config.language.copy(), Locale.En), false)
+    }
+    let tty = is_terminal() and not config.rig_gate and config.level_random_seed.is_empty()
+    let loc = if tty { Locale.detect_system() } else { Locale.En }
+    return (loc, true)
+}
+
 /// Runs the supervisor, which starts `program` with the command line `all` this program was
 /// started with, till the server stops, or it's told to end while parked. It never returns.
 pub fn supervise(program: String, all: List<String>) -> never {
@@ -127,6 +139,8 @@ pub fn supervise(program: String, all: List<String>) -> never {
     } else if config.console_style == "vanilla" {
         out.set_style(Style.Vanilla)
     }
+    let (loc, _) = supervisor_locale(config.copy())
+    out.set_locale(loc)
     if let err(e) = net.wake_on_signal() {
         out.log(String(THREAD), Level.Warn, "Signals can't be passed on to the server: {e}")
     }
@@ -244,6 +258,8 @@ impl Supervisor {
         var after: String? = none
         loop {
             self.config = settings()
+            let (loc, _) = supervisor_locale(self.config.copy())
+            self.out.set_locale(loc)
             if not self.start(after.copy()) {
                 exit(1)
             }
@@ -271,7 +287,7 @@ impl Supervisor {
             let report = self.report(status)
             let place = report.copy() ?? String("nowhere, as it couldn't be written")
             if self.stopping or self.stop_asked {
-                self.say(Level.Error, "The server crashed as it stopped ({how}). The crash report is at {place}")
+                self.say(Level.Error, log_supervisor_crashed_stopping(loc, how, place))
                 self.gate_drain()
                 exit(1)
             }
@@ -288,7 +304,7 @@ impl Supervisor {
             let n = self.crashes.len()
             let limit = usize.wrap(self.config.crash_loop_limit)
             let minutes = self.config.crash_loop_minutes
-            self.say(Level.Error, "**** The server crashed ({how}). The crash report is at {place}. That's {n} of the {limit} crashes in {minutes} minutes after which it's left stopped")
+            self.say(Level.Error, log_supervisor_crashed_count(loc, how, place, n, limit, minutes))
             if n >= limit {
                 self.gate_park()
                 self.park()
@@ -300,7 +316,7 @@ impl Supervisor {
             }
             after = report
             self.after_crash = true
-            self.say(Level.Info, String("Starting the server again"))
+            self.say(Level.Info, log_supervisor_starting_again(loc))
         }
     }
 
@@ -678,7 +694,8 @@ impl Supervisor {
             return
         }
         let players = self.players
-        self.say(Level.Error, "The server hasn't ticked for {since / 1000} seconds with {players} players in play, so it's killed and started again")
+        let loc = self.out.locale()
+        self.say(Level.Error, log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))))
         self.kill(3)
         self.quit_at = some(unsafe { Instant.now() })
     }
@@ -812,6 +829,9 @@ impl Supervisor {
     // What the gate tells clients, as calcite.properties says now (CAL-1042).
     fn gate_messages(mut self) {
         var g = self.proxy.take() else return
+        let (loc, auto) = supervisor_locale(self.config.copy())
+        g.locale = loc
+        g.locale_auto = auto
         g.held_message = if self.config.crash_messages { some(self.config.crash_message_held.copy()) } else { none }
         g.rejoin_message = self.config.crash_message_rejoin.copy()
         self.proxy = some(g)
@@ -832,6 +852,10 @@ impl Supervisor {
         var g = self.proxy.take() else return
         self.gate_held = true
         let now = settings()
+        let (loc, auto) = supervisor_locale(now.copy())
+        self.out.set_locale(loc)
+        g.locale = loc
+        g.locale_auto = auto
         g.held_message = if now.crash_messages { some(now.crash_message_held.copy()) } else { none }
         g.rejoin_message = now.crash_message_rejoin.copy()
         g.server_died()
@@ -853,7 +877,8 @@ impl Supervisor {
         }
         self.dump_looked = some(unsafe { Instant.now() })
         if core_dumping(self.pid) {
-            self.say(Level.Warn, String("The server is writing its core dump, so its players are held now"))
+            let loc = self.out.locale()
+            self.say(Level.Warn, log_supervisor_core_dump(loc))
             self.gate_died()
         }
     }
@@ -896,7 +921,7 @@ impl Supervisor {
         var g = self.proxy.take() else return
         let n = self.crashes.len()
         let minutes = self.config.crash_loop_minutes
-        g.send_all_away(self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}"))
+        g.send_all_away_loop(self.config.crash_loop_message.copy(), n, minutes)
         g.stop_listening()
         _ = self.net.drain(1000)
         g.forget_all()
@@ -917,10 +942,15 @@ impl Supervisor {
     // answered with why, till SIGUSR2 says to try again; SIGTERM, SIGINT or SIGHUP end it with
     // status 1.
     fn park(mut self) {
+        let loc = self.out.locale()
         let n = self.crashes.len()
         let minutes = self.config.crash_loop_minutes
         // `crash-loop-message`: told always, as no one can join, in the admin's words.
-        let message = self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}")
+        let message = if self.config.crash_loop_message == CRASH_LOOP_MESSAGE {
+            crash_loop(loc, n, minutes)
+        } else {
+            self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}")
+        }
         let now = unsafe { Timestamp.now() }
         let time = now.date_time(unsafe { now.local_offset() })
         var text = "The server crashed {n} times in {minutes} minutes, so the supervisor stopped starting it again.\n\nCrash reports:\n"
@@ -944,7 +974,7 @@ impl Supervisor {
             },
             err(_) => String("nowhere"),
         }
-        self.say(Level.Error, "**** The server crashed {n} times in {minutes} minutes, so it's left stopped. The list of reports is at {written}. The server's port answers with why: {message} Send SIGUSR2 to process {pid} to start it again, or SIGTERM to end")
+        self.say(Level.Error, log_supervisor_parked(loc, n, minutes, written, message.copy(), pid))
         var problem: Entry? = none
         let props = match load(String("server.properties"), mut problem) {
             ok(p) => ServerProperties.from(p),
@@ -1022,11 +1052,11 @@ impl Supervisor {
                         _ = self.net.stop_listening(port)
                     }
                     _ = self.net.drain(1000)
-                    self.say(Level.Info, String("SIGUSR2: starting the server again"))
+                    self.say(Level.Info, log_supervisor_sigusr2_restart(loc))
                     return
                 }
                 if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
-                    self.say(Level.Info, "Ending on {s}, with the server stopped after crashing")
+                    self.say(Level.Info, log_supervisor_ending(loc, "{s}"))
                     _ = self.net.drain(1000)
                     exit(1)
                 }

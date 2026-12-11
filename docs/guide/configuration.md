@@ -66,6 +66,18 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
 
+## Language
+
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), and Brazilian Portuguese (`pt`).
+
+By default `language=auto` in `calcite.properties`:
+
+- Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
+- Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
+- Setting `language=zh`, `ja`, `es`, `pt`, or `en` (or tags like `zh-CN` and `pt-BR`) sets the server language explicitly.
+- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt]`.
+- Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
+
 ## Heartbeat
 
 To count active Calcite servers without collecting metrics, a server sends one small HTTPS POST to `https://calcitemc.com/api/heartbeat` 3 minutes after startup and once per hour after that. The request body contains only a random per-install UUID stored in `cache/heartbeat-id`:

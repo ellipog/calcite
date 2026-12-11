@@ -53,6 +53,7 @@ Os comandos próprios do Calcite vêm depois dos do vanilla:
 | `pregen ...` | Gera uma área com antecedência ([Pré-geração de chunks](../pregen.md)) |
 | `calcite flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
 | `calcite dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
+| `calcite language [auto\|en\|zh\|ja\|es\|pt]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
 
 ## Logs {#logs}
 
