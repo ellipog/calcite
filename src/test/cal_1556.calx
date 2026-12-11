@@ -95,6 +95,24 @@ fn test_level_ticks_remove_stalled_and_compact() {
     }
     let due2 = lt.due_fast(101, false)
     assert(due2.contains(c1), "expected c1 earliest tick (trigger=101) to survive heap compaction")
+    // Regression: stalled chunk whose earliest tick is removed by `clear_area` leaving a later
+    // tick (trigger=50), followed by `compact_heap()` and `due_fast(12, true)`, must still fire at 50.
+    var lt2 = LevelTicks.new()
+    lt2.add_container(c0, ChunkTicks.new())
+    lt2.add_container(c1, ChunkTicks.new())
+    assert(lt2.schedule(ScheduledTick { kind: 1u32, x: 1, y: 64, z: 1, trigger: 10, priority: 0, sub: 1 }), "schedule early")
+    assert(lt2.schedule(ScheduledTick { kind: 1u32, x: 2, y: 64, z: 1, trigger: 50, priority: 0, sub: 2 }), "schedule later")
+    let d10 = lt2.due_fast(10, false)
+    assert(d10.len() == 1 and d10[0] == c0, "c0 due at 10")
+    lt2.defer_stalled(c0)
+    lt2.clear_area((1, 64, 1), (1, 64, 1))
+    for i in 0..100 {
+        _ = lt2.schedule(ScheduledTick { kind: 2u32, x: 16 + (i % 16), y: 64, z: i / 16, trigger: 200 - i64(i), priority: 0, sub: i64(10 + i) })
+    }
+    let d12 = lt2.due_fast(12, true)
+    assert(not d12.contains(c0), "c0 should not be due at 12 after clear_area removed trigger=10")
+    let d50 = lt2.due_fast(50, false)
+    assert(d50.contains(c0), "expected c0 later tick (trigger=50) to fire after clear_area + compact_heap + due_fast")
 }
 
 fn test_sending_shared_packet_wire_order() {
@@ -197,10 +215,14 @@ fn test_warden_and_breeze_sensing(v: Vanilla, rsa: RsaKey) {
     rig.console(String("tp Watcher 20.5 -60 20.5 0 0"))
     rig.accept_pending(c)
     rig.tick_n(5)
-    rig.console(String("summon minecraft:warden 0.5 -60 0.5 \{PersistenceRequired:1b\}"))
-    rig.console(String("summon minecraft:sheep 0.8 -60 0.5 \{PersistenceRequired:1b\}"))
+    // Cage the warden in a 1x1x4 pen at (0.5, -60, 0.5) and place a stationary sheep 4 blocks
+    // away (outside doPush touch radius, inside sniffing range 6) so detection requires WardenEntitySensor.
+    rig.console(String("fill -1 -60 -1 1 -57 1 minecraft:barrier"))
+    rig.console(String("fill 0 -60 0 0 -57 0 minecraft:air"))
+    rig.console(String("summon minecraft:warden 0.5 -60 0.5 \{PersistenceRequired:1b,Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+    rig.console(String("summon minecraft:sheep 4.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}"))
     var warden_detected = false
-    for _ in 0..80 {
+    for _ in 0..150 {
         rig.tick()
         let anger = answer(mut rig, String("data get entity @e[type=minecraft:warden,limit=1] anger"))
         if anger.contains("suspects: [") and not anger.contains("suspects: []") {
@@ -208,7 +230,7 @@ fn test_warden_and_breeze_sensing(v: Vanilla, rsa: RsaKey) {
             break
         }
     }
-    assert(warden_detected, "expected warden to detect nearby sheep via WardenEntitySensor/doPush")
+    assert(warden_detected, "expected warden to detect sheep 4 blocks away via WardenEntitySensor")
     // Also verify a Breeze senses and shoots a wind charge at an Iron Golem even when sensor timers diverge.
     rig.console(String("summon minecraft:breeze 0.5 -60 12.5 \{PersistenceRequired:1b\}"))
     rig.console(String("summon minecraft:iron_golem 4.5 -60 12.5 \{PersistenceRequired:1b\}"))
@@ -247,24 +269,24 @@ fn test_idle_players_get_waypoint_links(v: Vanilla, rsa: RsaKey) {
     rig.console(String("tp Alice 0.5 -60 0.5 0 0"))
     rig.accept_pending(c1)
     rig.tick_n(5)
-    rig.clients[c1].heard.clear()
-    rig.clients[c1].listening = true
     let c2 = rig.join(String("Bob"))
     rig.console(String("tp Bob 4.5 -60 0.5 0 0"))
     rig.accept_pending(c2)
     rig.tick_n(3)
-    // Turn locator bar off then back on so all links are broken while both players stand still,
-    // then send a zero-delta position reminder from Bob; `move_player` must still run `waypoints_seek`.
-    rig.console(String("gamerule locator_bar false"))
+    // Put Bob in spectator then back to survival while both players stand still: Alice's link
+    // to Bob breaks on spectator and is NOT re-created until Alice's next `waypoints_seek`.
+    rig.console(String("gamemode spectator Bob"))
+    rig.tick_n(2)
+    rig.console(String("gamemode survival Bob"))
     rig.tick_n(2)
     rig.drain()
-    rig.clients[c2].heard.clear()
-    rig.clients[c2].listening = true
-    rig.console(String("gamerule locator_bar true"))
-    rig.tick_n(1)
-    rig.send(c2, packet(ServerboundMovePlayerPos { x: 4.5, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
+    rig.clients[c1].heard.clear()
+    rig.clients[c1].listening = true
+    // Send a zero-delta position reminder from Alice at her exact current coordinates;
+    // `move_player` must still invoke `waypoints_seek` so Alice re-links to Bob.
+    rig.send(c1, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
     rig.tick_n(3)
-    assert(rig.clients[c2].heard.contains(String("waypoint")), "expected idle Bob to receive waypoint link on zero-delta position reminder, heard: {rig.clients[c2].heard}")
+    assert(rig.clients[c1].heard.contains(String("waypoint")), "expected idle Alice to receive waypoint link for Bob on zero-delta position reminder, heard: {rig.clients[c1].heard}")
     stopped(mut rig)
 }
 
@@ -296,37 +318,39 @@ fn test_shove_minecart_updates_place_dirty(v: Vanilla, rsa: RsaKey) {
 }
 
 fn test_forceload_wakes_stalled_block_tick(v: Vanilla, rsa: RsaKey) {
-    let (made, c) = one_player(v, rsa, String("cal1556-stalled"), String("Watcher"))
+    // Configure view_distance=6 > simulation_distance=2 so chunk (4, 0) stays loaded at
+    // loading level 31 while outside simulation range, genuinely stalling its due fluid tick.
+    var v_wide = v.copy()
+    v_wide.world.settings.view_distance = 6
+    v_wide.world.settings.simulation_distance = 2
+    let (made, c) = one_player(v_wide, rsa, String("cal1556-stalled"), String("Watcher"))
     var rig = made
     rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Watcher 64.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    // Place water in chunk (4, 0) to schedule a fluid tick (delay 5), then immediately move
+    // Watcher to chunk (0, 0) (4 chunks away: inside view=6, outside sim=2).
+    rig.console(String("setblock 64 -60 0 minecraft:water"))
     rig.console(String("tp Watcher 0.5 -60 0.5 0 0"))
     rig.accept_pending(c)
-    rig.tick_n(5)
-    // Chunk (4, 0) is inside default view distance (10) but outside simulation distance after moving
-    // Watcher away, or by lowering simulation distance? Use a chunk at x=80 (chunk 5,0): place water
-    // while Watcher is there so the fluid tick schedules, immediately tp Watcher away so chunk (5,0)
-    // drops out of sim range while staying loaded/stalled, then `/forceload add 80 0 80 0` to wake it.
-    rig.console(String("tp Watcher 80.5 -60 0.5 0 0"))
-    rig.accept_pending(c)
-    rig.tick_n(5)
-    rig.console(String("setblock 80 -60 0 minecraft:water"))
-    // Move Watcher 200 blocks away on the very next tick before water flows (water takes 5 ticks).
-    rig.console(String("tp Watcher 280.5 -60 0.5 0 0"))
-    rig.accept_pending(c)
     rig.tick_n(10)
-    // Now forceload chunk (5, 0) while Watcher stays 200 blocks away; `Level.pump()` must bump
-    // `ticking_gen` so the stalled water fluid tick runs immediately and flows to (81, -60, 0).
-    rig.console(String("forceload add 80 0 80 0"))
+    // Water must NOT have flowed while chunk (4, 0) is loaded-only and outside simulation range.
+    let before_force = answer(mut rig, String("execute if block 65 -60 0 minecraft:water"))
+    assert(not before_force.contains("Test passed"), "expected water tick in loaded chunk (4, 0) outside sim=2 to remain stalled before forceload")
+    // Now /forceload add chunk (4, 0) while Watcher stays stationary (loading level is already 31;
+    // only the simulation tracker changes). `ticking_gen` must bump and wake the stalled tick.
+    rig.console(String("forceload add 64 0 64 0"))
     var flowed = false
-    for _ in 0..15 {
+    for _ in 0..10 {
         rig.tick()
-        let got = answer(mut rig, String("execute if block 81 -60 0 minecraft:water"))
+        let got = answer(mut rig, String("execute if block 65 -60 0 minecraft:water"))
         if got.contains("Test passed") {
             flowed = true
             break
         }
     }
-    assert(flowed, "expected /forceload add to bump ticking_gen and wake stalled water fluid tick")
+    assert(flowed, "expected /forceload add on view-loaded chunk to bump ticking_gen and wake stalled water fluid tick")
     stopped(mut rig)
 }
 
