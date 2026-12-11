@@ -8,7 +8,7 @@ import { join, posix } from 'node:path';
 import { defaultCalciteProperties } from '@/lib/calx-text';
 import { DEFAULT_LOCALE, DOCS_DIR, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
-import { slugify } from '@/lib/markdown';
+import { headings, parse, plain, slugify } from '@/lib/markdown';
 
 /** The repo, one up from site/. The build checks out the whole repo, so it's there as it builds. */
 export const ROOT = join(process.cwd(), '..');
@@ -329,4 +329,37 @@ export function scenarioNames(): string[] {
 	const list = at < 0 ? null : /let names: List<str> = \[([^\]]*)\]/.exec(src.slice(at));
 	if (!list) throw new Error('src/rig/session.calx: known_scenario() moved; fix scenarioNames() in site/src/lib/repo.ts');
 	return [...list[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+export function compatibilityIndex(locale: Locale) {
+	const pages = docs(locale).filter((doc) => doc.slug !== 'host-api');
+	const status = section(guideIndex(locale).body, '#what-works-today');
+	const guides = parse(status).flatMap((block) => block.t === 'list' ? block.items.flatMap((item) =>
+		item.flatMap((part) => part.t === 'p' ? [{
+			title: plain(part.c).replace(/[;；]$/, ''), page: getServerDict(locale).home.whatWorksToday, path: '/docs#what-works-today',
+		}] : [])) : []);
+	for (const doc of pages) {
+		const blocks = parse(doc.body);
+		for (const h of headings(blocks)) guides.push({ title: plain(h.c), page: doc.title, path: `/docs/${doc.slug}#${h.id}` });
+		if (!['console', 'pregen', 'profiling'].includes(doc.slug)) continue;
+		let anchor = '';
+		for (const block of blocks) {
+			if (block.t === 'h') anchor = block.id;
+			if (block.t !== 'table') continue;
+			for (const [name, description] of block.rows) {
+				if (name[0]?.t !== 'code' || !description) continue;
+				guides.push({ title: `${plain(name)}: ${plain(description)}`, page: doc.title, path: `/docs/${doc.slug}#${anchor}` });
+			}
+		}
+	}
+	const lines = new Map<string, number>();
+	const session = read('src/rig/session.calx').split('\n');
+	session.forEach((line, i) => {
+		for (const [, name] of line.matchAll(/\bscenario == "([^"]+)"/g)) {
+			if (!lines.has(name)) lines.set(name, i + 1);
+		}
+	});
+	const tests = scenarioNames().map((name) => ({ name: name.replace(/^cal\d+-/, '').replaceAll('-', ' '), line: lines.get(name) }));
+	const changes = differences().map(({ title, slug }) => ({ title, slug }));
+	return { guides, tests, changes };
 }

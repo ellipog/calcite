@@ -10,6 +10,7 @@ type Message =
 	| { type: 'size'; w: number; h: number; dpr: number }
 	| { type: 'point'; p: [number, number] | null }
 	| { type: 'wake' }
+	| { type: 'pause'; on: boolean }
 	| { type: 'show'; on: boolean };
 
 // a worker's own frames where it has them, and a timer at 60 a second where it doesn't
@@ -30,5 +31,6 @@ scope.onmessage = (e) => {
 	else if (m.type === 'size') hero.resize(m.w, m.h, m.dpr);
 	else if (m.type === 'point') hero.point(m.p);
 	else if (m.type === 'wake') hero.wake();
+	else if (m.type === 'pause') hero.pause(m.on);
 	else if (m.type === 'show') hero.show(m.on);
 };

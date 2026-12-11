@@ -2,8 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DownloadSections } from '@/components/site/download-sections';
-import { Band, PageHead, SectionHead } from '@/components/site/parts';
-import { Callout } from '@/components/ui/feedback';
+import { Disclosure } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
@@ -34,63 +33,16 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.download.title, '/download']], locale)]} />
-			<PageHead
-				title={dl.title}
-				lead={
-					<p>
-						{dl.leadBefore}
-						<Link href={lp('/docs/start')} className="link">
-							{dl.leadLink}
-						</Link>
-						{dl.leadAfter}
+			<div className="wrap">
+				<header className="flex flex-wrap items-end justify-between gap-5 pt-10 pb-8 lg:pt-16">
+					<h1 className="font-display text-[clamp(40px,7vw,112px)] leading-none font-extrabold tracking-display">{dl.title}</h1>
+					<p className="max-w-[46ch] text-sm leading-normal">
+						{dl.devBefore} <Link href={lp('/docs#what-works-today')} className="link">{dl.devLink}</Link>
 					</p>
-				}
-			>
-				<div className="mt-10 max-w-[72ch]">
-					<Callout title={dl.devTitle} strong>
-						{dl.devBefore}
-						<Link href={lp('/docs#what-works-today')} className="link">
-							{dl.devLink}
-						</Link>
-						{dl.devAfter}
-					</Callout>
-				</div>
-			</PageHead>
-
-			<DownloadSections
-				lines={lines}
-				defaults={DATA.calciteProperties}
-				metaText={{
-					builtFrom: dl.builtFrom,
-					committedOn: dl.committedOn,
-					withCalxAt: dl.withCalxAt,
-					notesBefore: dl.notesBefore,
-					notesLink: dl.notesLink,
-					notesMid: dl.notesMid,
-					notesSetupLink: dl.notesSetupLink,
-					notesAfter: dl.notesAfter,
-				}}
-				setupHead={<SectionHead split title={dl.setupTitle} lead={<p>{dl.setupLead}</p>} />}
-			/>
-
-			<Band>
-				<SectionHead split title={dl.firstStartTitle} lead={<p>{dl.firstStartLead}</p>} />
-				<div className="grid grid-cols-1 gap-5 md:grid-cols-3">
-					{dl.cards.map(([title, text]) => (
-						<div key={title} className="grid content-start gap-2 rule p-5">
-							<h3 className="font-display text-lg leading-tight font-bold">{title}</h3>
-							<p className="text-[15px] leading-normal">{text}</p>
-						</div>
-					))}
-				</div>
-			</Band>
-
-			<Band>
-				<SectionHead split title={dl.licenseTitle} lead={<p>{dl.licenseLead}</p>} />
-			</Band>
-
-			<section className="mt-24 rule-t">
-				<div className="wrap flex flex-wrap gap-x-8 gap-y-3 pt-8">
+				</header>
+				<DownloadSections lines={lines} defaults={DATA.calciteProperties} setupTitle={sd.home.setup} />
+				<Disclosure big summary={dl.licenseTitle}>{dl.licenseLead}</Disclosure>
+				<div className="flex flex-wrap gap-x-8 gap-y-3 pt-8">
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
 					</Link>
@@ -101,7 +53,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 						{dl.nightlyOnGithub}
 					</a>
 				</div>
-			</section>
+			</div>
 		</>
 	);
 }

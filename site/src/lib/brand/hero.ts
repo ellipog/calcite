@@ -98,6 +98,7 @@ export class Hero {
 	private cost = 0;
 	private drawn = false;
 	private visible = true;
+	private paused = false;
 	private id = 0;
 
 	constructor(private canvas: Canvas, private o: HeroOptions) {
@@ -145,6 +146,11 @@ export class Hero {
 		this.woken = true;
 		this.kick();
 	}
+	pause(on: boolean) {
+		this.paused = on;
+		if (on && this.drawn) this.stop();
+		else this.wake();
+	}
 	/** Whether the canvas is on screen and the page shown; the flight stops while it isn't. */
 	show(on: boolean) {
 		this.visible = on;
@@ -158,7 +164,7 @@ export class Hero {
 
 	private kick() {
 		if (this.id || !this.visible || !this.cells) return;
-		if (this.o.still && this.drawn) return;
+		if ((this.o.still || this.paused) && this.drawn) return;
 		this.id = this.o.raf((ms) => {
 			this.id = 0;
 			this.tick(ms / 1000);
@@ -168,7 +174,7 @@ export class Hero {
 	private tick(t: number) {
 		const o = this.o;
 		let draw = true;
-		if (o.still) draw = !this.drawn;
+		if (o.still || this.paused) draw = !this.drawn;
 		else if (this.last >= 0) {
 			if (this.woken) {
 				this.woken = false;
@@ -217,14 +223,14 @@ export class Hero {
 		let n = ORDER.length;
 		if (this.full !== here) {
 			const t0 = performance.now();
-			this.budget = o.still ? ORDER.length : Math.min(this.budget + o.cps * (dt || 1 / 60), ORDER.length);
+			this.budget = o.still || this.paused ? ORDER.length : Math.min(this.budget + o.cps * (dt || 1 / 60), ORDER.length);
 			n = 0;
 			for (const [x, z] of ORDER) {
 				if (isLoaded(ccx + x, ccz + z)) {
 					n++;
 					continue;
 				}
-				if (this.budget < 1 || (!o.still && performance.now() - t0 > 4)) continue;
+				if (this.budget < 1 || (!o.still && !this.paused && performance.now() - t0 > 4)) continue;
 				generate(ccx + x, ccz + z);
 				this.budget--;
 				n++;

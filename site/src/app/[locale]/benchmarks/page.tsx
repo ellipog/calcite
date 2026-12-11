@@ -9,6 +9,7 @@ import { Disclosure, Table } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
 import { DATA } from '@/lib/data';
+import { getClientDict } from '@/lib/i18n/client';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
@@ -48,8 +49,8 @@ function Src({ file, commit, recordedIn, atCommit }: { file: string; commit: str
 }
 
 const Section = ({ children }: { children: React.ReactNode }) => (
-	<section className="mt-24">
-		<div className="rule-t pt-16">{children}</div>
+	<section className="mt-16 nth-[2]:mt-0">
+		<div className="rule-t pt-10">{children}</div>
 	</section>
 );
 
@@ -69,6 +70,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 	const CONTENTS = [
 		['client', bm.contents.client],
 		['worldgen', bm.contents.worldgen],
+		['planner', getClientDict(locale).tools.plan],
 		['light', bm.contents.light],
 		['run', bm.contents.run],
 	] as const;

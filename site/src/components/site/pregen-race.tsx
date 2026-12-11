@@ -10,6 +10,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
+import { PregenPlan } from '@/components/site/pregen-plan';
 import { Segmented, Switch } from '@/components/ui/form';
 import { threshold } from '@/lib/dither/bayer';
 import { still } from '@/lib/dither/motion';
@@ -102,23 +103,11 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 		const el = box.current;
 		if (!el) return;
 		const cps = rates.split(' ').map(Number), calm = still();
-		const off = document.createElement('canvas');
-		off.width = off.height = SIDE;
-		const octx = off.getContext('2d')!, img = octx.createImageData(SIDE, SIDE), u32 = new Uint32Array(img.data.buffer);
+		// One pixel per chunk. CSS scales the four maps together, including between integer zoom levels.
+		const img = new ImageData(SIDE, SIDE), u32 = new Uint32Array(img.data.buffer);
 		const was = cps.map(() => -1);
 		let raf = 0, on = false, last = 0, elapsed = 0, world: Uint8Array | null = null;
 
-		// each square a whole number of screen pixels a chunk, as big as fits its column
-		const size = () => {
-			const dpr = window.devicePixelRatio || 1;
-			for (const c of cvs.current) {
-				if (!c?.parentElement) continue;
-				const d = Math.max(1, Math.min(Math.round(4 * dpr), Math.floor((c.parentElement.clientWidth * dpr) / SIDE)));
-				c.width = c.height = SIDE * d;
-				c.style.width = c.style.height = `${(SIDE * d) / dpr}px`;
-			}
-			was.fill(-1);
-		};
 		const paint = () => {
 			if (!world) return;
 			let whole = true;
@@ -128,11 +117,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 				if (n === was[i] || !c) return;
 				was[i] = n;
 				for (let k = 0; k < TOTAL; k++) u32[k] = (ORDER[k] < n ? world![k] : AHEAD[k]) ? INK : 0;
-				octx.putImageData(img, 0, 0);
-				const g = c.getContext('2d')!;
-				g.imageSmoothingEnabled = false;
-				g.clearRect(0, 0, c.width, c.height);
-				g.drawImage(off, 0, 0, c.width, c.height);
+				c.getContext('2d')!.putImageData(img, 0, 0);
 				if (note) note.textContent = n < TOTAL ? tpl(copy.progress, { n: n.toLocaleString(intl), total: TOTAL.toLocaleString(intl) }) : tpl(copy.done, { total: TOTAL.toLocaleString(intl), s: (TOTAL / v).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
 			});
 			if (clock.current) clock.current.textContent = calm ? '' : tpl(copy.clock, { s: Math.min(elapsed, TOTAL / Math.min(...cps)).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
@@ -155,25 +140,15 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 			{ threshold: 0.25 },
 		);
 		io.observe(el);
-		let w = 0;
-		const ro = new ResizeObserver(() => {
-			const nw = Math.round(el.getBoundingClientRect().width);
-			if (nw === w) return;
-			w = nw;
-			size();
-			paint();
-		});
-		ro.observe(el);
 		return () => {
 			io.disconnect();
-			ro.disconnect();
 			cancelAnimationFrame(raf);
 		};
 	}, [rates, run, intl, copy]);
 
 	const th = tpl(threads === 1 ? bc.threadsOne : bc.threadsMany, { n: threads });
 	return (
-		<figure className={cn('m-0', className)}>
+		<div className={cn('m-0', className)}>
 			<div className="mb-6 flex flex-wrap items-end justify-between gap-x-10 gap-y-5">
 				<div className="flex flex-wrap items-end gap-x-8 gap-y-4">
 					<Segmented label={bc.threadsLabel} name="pregen-threads" options={THREADS.map(String)} value={String(threads)} onChange={(v) => setThreads(+v)} />
@@ -194,11 +169,13 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 				</p>
 			</div>
 			<div ref={box} className="bleed rule-t rule-b">
-				<div className="wrap grid grid-cols-2 lg:grid-cols-4">
+				<div className="wrap grid grid-cols-2 gap-x-8 lg:grid-cols-4 lg:gap-x-12">
 					{rows.map((r, i) => (
-						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', i % 2 === 1 ? 'max-lg:rule-l max-lg:pl-5' : 'max-lg:pr-5', i >= 2 && 'max-lg:rule-t', i > 0 && 'lg:rule-l lg:pl-8', i < 3 && 'lg:pr-8')}>
+						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', i >= 2 && 'max-lg:rule-t')}>
 							<div>
 								<canvas
+									width={SIDE}
+									height={SIDE}
 									ref={(c) => {
 										cvs.current[i] = c;
 									}}
@@ -224,7 +201,8 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 					))}
 				</div>
 			</div>
-			<figcaption className="mt-5 max-w-[96ch] font-mono text-xs leading-normal">{copy.caption}</figcaption>
-		</figure>
+			<p className="mt-5 max-w-[96ch] font-mono text-xs leading-normal">{copy.caption}</p>
+			<PregenPlan threads={threads} packs={packs} />
+		</div>
 	);
 }

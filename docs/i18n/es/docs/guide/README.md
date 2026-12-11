@@ -5,8 +5,6 @@ description: Instalación, configuración, pregeneración, proxies, consola y pe
 
 # Ejecutar Calcite
 
-Esta guía es para quien administra un servidor Calcite. Está escrita para el estado actual de Calcite, antes de su primer lanzamiento: descargas una compilación nightly o lo compilas desde el código fuente, y hace lo que indica el [estado](#what-works-today) de abajo. El sitio web renderiza estas páginas; aquí también son Markdown plano.
-
 ## Qué funciona hoy {#what-works-today}
 
 Calcite ha superado las metas de las Fases 0 a 5 de su [plan](../PLAN.md), y la Fase 6, simulación, está cerrando. Un cliente de Minecraft: Java Edition puede:

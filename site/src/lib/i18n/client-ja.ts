@@ -1,6 +1,17 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_JA: ClientDict = {
+	tools: {
+		plan: '事前生成の所要時間', radius: '正方形の半径（ブロック）', estimate: '選択したベンチマークの実測値から推定しています。ディスク速度、地形、接続中のプレイヤーによって変わります。',
+		search: 'redstone、プロキシ、locate などを検索', tests: 'テストシナリオ', differences: '相違点', empty: '一致する項目がありません。未対応とは限りません。',
+		coverage: 'シナリオはテスト対象を示すもので、合否を示すものではありません。', more: 'もっと見る', reset: 'リセット',
+		run: '実行',
+		findDocs: 'ガイドを検索', noDocs: '一致するページや見出しがありません。',
+		options: '設定', review: '確認', appearance: 'サーバーメッセージとアイコン',
+		eula: '初回起動時は自動で停止します。Minecraft の EULA に同意する場合は eula.txt で eula=true に設定し、Calcite を再起動してください。',
+		sdk: 'Calx SDK プレビュー', simulation: 'SDK の /sethome テストをブラウザーで再現します。Alex のホーム名を 3 件まで保存できます。',
+		permission: 'Alex にホームの設定を許可', denied: 'Alex は /sethome を使用できません。', full: 'ホームはすでに 3 件あります。', saved: 'ホーム {name} を設定しました。', source: 'テストのソース',
+	},
 	nav: {
 		docs: 'ドキュメント',
 		benchmarks: 'ベンチマーク',
@@ -21,11 +32,11 @@ export const CLIENT_JA: ClientDict = {
 		copyFailed: 'コピーできませんでした：ブラウザに拒否されました',
 	},
 	flyover: {
-		label: 'Calcite の生成速度でチャンクを生成しながらブロックの世界を飛行する映像',
-		pointToSteer: 'ポインタで操縦',
+		label: 'ブロックでできた仮想世界の上空を飛ぶシミュレーション',
 		chunks: '{n} チャンク',
-		generatedRate: 'Calcite と同じ毎秒 {n} チャンクで生成中',
-		moreBelow: '続きを見る',
+		shuffle: '別の地形',
+		pause: '一時停止',
+		resume: '再開',
 	},
 	ground: {
 		label: 'ページ下の地層断面：草木、土、石、深層岩、岩盤、洞窟と鉱石。ブロックを長押しして採掘できます。',
@@ -34,6 +45,16 @@ export const CLIENT_JA: ClientDict = {
 		minedMany: '{n} ブロック採掘済み',
 	},
 	genSteps: {
+		all: '全工程',
+		details: [
+			'シードから村などの構造物の生成開始位置を決めます。',
+			'気温や湿度などの気候値から各地点のバイオームを決めます。',
+			'ノイズ関数で地形を作り、岩石と空気や水の境界を決めます。',
+			'バイオームに応じて岩肌を草ブロックや砂などで覆います。',
+			'岩盤にトンネルや渓谷を掘ります。',
+			'地下に鉱脈を、地表に植物を配置します。',
+			'完成した地形に天空光とブロック光が広がります。',
+		],
 		label: 'バニラ生成の各ステップを左から順に並べたワールドの断面：構造物開始、バイオーム、ノイズ、地表、カーバー、特徴物、ライティング',
 		cases: '{n} ケース',
 	},
@@ -231,8 +252,8 @@ export const CLIENT_JA: ClientDict = {
 		access: {
 			whitelist: 'ホワイトリスト：下のプレイヤーのみ参加可能',
 			onlineMode: 'Mojang でアカウントを認証する',
-			helpOnline: '追加した全員が whitelist.json に、op にチェックしたプレイヤーはレベル 4 権限で ops.json に入り、全コマンドを実行できます。入力すると Mojang から UUID を自動取得します。',
-			helpOffline: '追加した全員が whitelist.json に、op にチェックしたプレイヤーはレベル 4 権限で ops.json に入り、全コマンドを実行できます。オンライン認証がオフの場合、サーバーと同様に名前から UUID を生成します。',
+			helpOnline: '入力した名前を Mojang に照会します。OP はすべてのコマンドを実行できます。',
+			helpOffline: '認証がオフの場合、誰でも OP の名前で参加できます。',
 			addPlayer: 'プレイヤーを追加',
 			playerPlaceholder: 'Minecraft のユーザー名',
 			add: '追加',
@@ -264,10 +285,7 @@ export const CLIENT_JA: ClientDict = {
 			inServerList: 'サーバーリストの表示',
 			serverListAria: 'ゲームのサーバーリストでの表示プレビュー',
 			defaultServerName: 'Minecraft Server',
-			summaryPrefix: 'ナイトリービルドを ',
-			summaryWith: ' に展開し、{files} を同梱します。すべてブラウザ内で組み立てます。',
-			summaryAnd: '・',
-			summarySuffix: '',
+			configured: '{label} 用の設定済みサーバーをダウンロード',
 			beforeYouStart: '起動前の注意',
 			warnOnlineOff: 'オンラインモードがオフです。OP を含む任意の名前で誰でも参加できてしまうため、手元の端末か信頼できるネットワーク内でのみ使用してください。',
 			warnWhitelistEmpty: 'ホワイトリストが有効ですが誰も登録されていないため、まだ誰も参加できません。「ホワイトリストと OP」に自分を追加するか、ホワイトリストをオフにしてください。',

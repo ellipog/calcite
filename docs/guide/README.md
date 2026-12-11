@@ -5,8 +5,6 @@ description: Setup, configuration, pregen, proxies, console, and profiling.
 
 # Running Calcite
 
-This guide is for whoever runs a Calcite server. It's written as Calcite is now, before its first release: you download a nightly build or build it from source, and it does what the [status](#what-works-today) below says. The website renders these pages; each is plain Markdown here too.
-
 ## What works today
 
 Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md), and Phase 6, simulation, is closing. A Minecraft: Java Edition client can:

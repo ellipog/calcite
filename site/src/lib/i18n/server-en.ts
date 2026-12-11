@@ -53,10 +53,15 @@ export interface ServerDict {
 		benchmarks: string;
 		preRelease: string;
 		whatWorksToday: string;
+		setup: string;
+		start: string;
+		warning: string;
+		worlds: { title: string; text: string };
+		cores: { title: string; text: string };
+		plugins: { title: string; text: string };
 		uptime: {
+			lead: string;
 			title: string;
-			leadBefore: string;
-			leadAfter: string;
 			howItWorks: string;
 			strip: {
 				caption: string;
@@ -84,26 +89,9 @@ export interface ServerDict {
 			statDupLabel: string;
 			statDupNote: string;
 		};
-		whatItDoes: {
-			title: string;
-			lead: string;
-			guideLink: string;
-			inProgress: string;
-			notBuiltYet: string;
-			features: { title: string; text: string; phase: number; pending?: string }[];
-		};
 		performance: {
 			title: string;
-			lead: string;
 			moreLink: string;
-			statJoinLabel: string;
-			statJoinNote: string;
-			statFlyLabel: string;
-			statFlyNote: string;
-			statMemLabel: string;
-			statMemNote: string;
-			statLightLabel: string;
-			statLightNote: string;
 			race: {
 				unit: string;
 				progress: string;
@@ -115,38 +103,10 @@ export interface ServerDict {
 			};
 		};
 		parity: {
-			title: string;
 			lead: string;
+			title: string;
 			moreLink: string;
-			stripCaption: string;
 			steps: [string, string, string, string, string, string, string];
-			points: [string, string, string, string, string, string];
-		};
-		plugins: {
-			title: string;
-			lead: string;
-			points: [string, string, string, string];
-			moreLink: string;
-			excerptDone: string;
-			excerptDraft: string;
-		};
-		getStarted: {
-			title: string;
-			lead: string;
-			moreLink: string;
-			downloadNightly: string;
-			releaseOnGithub: string;
-			setupLink: string;
-			setupAfter: string;
-			licenseBefore: string;
-			licenseLink: string;
-			licenseAfter: string;
-			buildFromSource: string;
-			buildIntro: string;
-			yourSystem: string;
-			commentInstallCalx: string;
-			commentBuildCalcite: string;
-			commentStart: string;
 		};
 	};
 	benchmarks: {
@@ -243,26 +203,8 @@ export interface ServerDict {
 	};
 	download: {
 		title: string;
-		leadBefore: string;
-		leadLink: string;
-		leadAfter: string;
-		devTitle: string;
 		devBefore: string;
 		devLink: string;
-		devAfter: string;
-		builtFrom: string;
-		committedOn: string;
-		withCalxAt: string;
-		notesBefore: string;
-		notesLink: string;
-		notesMid: string;
-		notesSetupLink: string;
-		notesAfter: string;
-		setupTitle: string;
-		setupLead: string;
-		firstStartTitle: string;
-		firstStartLead: string;
-		cards: [[string, string], [string, string], [string, string]];
 		licenseTitle: string;
 		licenseLead: string;
 		gettingStarted: string;
@@ -274,8 +216,8 @@ export interface ServerDict {
 export const SERVER_EN: ServerDict = {
 	site: {
 		title: 'calcite · a Minecraft server written in Calx',
-		description: 'A Minecraft server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
-		lead: 'A Minecraft server written from scratch in Calx. It runs the world on every core, updates without disconnecting anyone, and has players back in play a second after a crash.',
+		description: 'Run a Minecraft: Java Edition server on Linux, macOS or Windows. Configure a nightly build and compare world generation with vanilla, Paper and C2ME.',
+		lead: 'A Minecraft: Java Edition server written from scratch in Calx.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
 		skipToPage: 'Skip to the page',
@@ -343,15 +285,20 @@ export const SERVER_EN: ServerDict = {
 		srSubtitle: ', a Minecraft server written in Calx',
 		download: 'Download',
 		benchmarks: 'Benchmarks',
-		preRelease: 'pre-release',
+		preRelease: 'Full compatibility notes',
 		whatWorksToday: 'What works today',
+		setup: 'Configure a server',
+		start: 'Installation guide',
+		warning: 'Nightly builds only. Back up your world before opening it.',
+		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
+		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. The game simulation still ticks on one thread.' },
+		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx plugins, not Bukkit plugins. Try the SDK preview with a player command and a permission check.' },
 		uptime: {
+			lead: 'On Linux and macOS, players stay connected through restarts and crashes. Windows reconnects players after a restart, but a crash stops the server.',
 			title: 'Restarts and crashes',
-			leadBefore: 'Run ',
-			leadAfter: " and a new build takes over with every player still in the world. After a crash, a supervisor holds every connection and has players back where they were. Vanilla disconnects everyone for both. On Windows, a restart reconnects players by itself, with a moment's loading screen, and a crash stops the server as on vanilla.",
 			howItWorks: 'How it works',
 			strip: {
-				caption: 'Each bar is a tick, drawn as it happens, 20 a second, and the line under a lane is its players’ connection. A restart and a crash take as long here as they were measured to. The lower lane stops and saves as vanilla does, and has to be started again by hand.',
+				caption: 'Each bar is one tick. The line below tracks the connection. Pauses replay measured downtime.',
 				restart: 'restart',
 				crash: 'Crash it',
 				calcite: 'Calcite',
@@ -368,104 +315,37 @@ export const SERVER_EN: ServerDict = {
 				label: 'Two lanes of server ticks, drawn as they happen. After a restart or a crash, Calcite’s lane goes on with its players connected, and the lane that works as vanilla does stays stopped.',
 			},
 			statRestartLabel: 'Hot restart',
-			statRestartNote: 'from the freeze to the new build having every player, and nobody disconnects',
+			statRestartNote: 'from the last tick on the old build to handover on the new one',
 			statCrashLabel: 'Back after a crash',
-			statCrashNote: 'in play again, over {runs} crashes; {worst} at worst',
+			statCrashNote: 'across {runs} crashes. The longest recovery took {worst}.',
 			statLostLabel: 'Most play lost',
-			statLostNote: 'in any crash; {offRolled} saving as vanilla does',
+			statLostNote: 'compared with {offRolled} using vanilla’s save schedule',
 			statDupLabel: 'Items lost or duplicated',
-			statDupNote: '{offDuplicated} duplicated saving as vanilla does',
-		},
-		whatItDoes: {
-			title: 'What it does',
-			lead: 'Calcite is written from scratch, with no code from vanilla, Paper or any other server.',
-			guideLink: 'The guide to running a server',
-			inProgress: 'in progress',
-			notBuiltYet: 'not built yet',
-			features: [
-				{ title: 'Every core', text: 'Worldgen, lighting, chunk I/O, packet encoding, compression and saving run across cores off the tick thread, with the same result on one thread as on 32. The simulation tick still runs on one thread; parallel lockstep regions are planned.', phase: 8, pending: 'region ticks not built yet' },
-				{ title: 'Survival as vanilla plays it', text: 'Mobs and their AI, breeding and spawning, redstone, fluids, combat, crafting, enchanting, brewing, trading, raids, the Ender Dragon and the Wither.', phase: 6 },
-				{ title: 'The same files', text: 'Vanilla’s server.properties, ops, whitelist and ban lists, where vanilla keeps them, and vanilla’s commands. Moving a server over is starting a different program in the same folder.', phase: 4 },
-				{ title: 'Worlds and data packs', text: 'Worlds are saved in vanilla’s format and move both ways. Packs such as Terralith generate as on vanilla, and their functions, loot tables and recipes work, with /reload.', phase: 5 },
-				{ title: 'Logins and proxies', text: 'Online and offline mode, signed chat checked as vanilla checks it, and Velocity’s modern forwarding.', phase: 4 },
-				{ title: 'Pregeneration', text: 'The pregen command is built in and takes Chunky’s subcommands. A task carries on after a restart, and steps aside while players are loading in.', phase: 5 },
-				{ title: 'The console', text: 'A live dashboard on a terminal, and vanilla’s exact log lines in a file or a pipe, so hosting panels read it as they read vanilla.', phase: 4 },
-				{ title: 'Recording and replay', text: 'A server can record everything it’s sent and replay it later, tick for tick, so a bug a player hit can be seen again and its fix checked.', phase: 5 },
-				{ title: 'Updates', text: 'update fetches the newest build for your Minecraft version, checks it against the release’s checksums and restarts into it with everyone still connected. update rollback goes back, and upgrade moves a world to a newer Minecraft version, with a backup first.', phase: 4 },
-			],
+			statDupNote: 'with vanilla’s save schedule, {offDuplicated} items were duplicated',
 		},
 		performance: {
-			title: 'Performance',
-			lead: 'Worldgen, lighting, chunk I/O, encoding, compression and saving run on other threads across every core, keeping that work off the tick. Parallel region ticking is not built yet. These numbers are from recorded runs on one machine, an {cpu} with {threads} threads on {os}.',
-			moreLink: 'How each was measured, and against what',
-			statJoinLabel: 'Joining',
-			statJoinNote: "for Mojang's client to load all {chunks} chunks of a new world at view distance {view}",
-			statFlyLabel: 'Flying at 25×',
-			statFlyNote: 'of its view the client had on average at {blocks} blocks a second, never less than {least}%',
-			statMemLabel: 'Memory',
-			statMemNote: 'held by an idle server, and {still} MiB with one player at view distance {view}',
-			statLightLabel: 'Light',
-			statLightNote: 'the speed of vanilla’s engine on terrain, with the same light in every block',
+			title: 'World generation',
+			moreLink: 'Benchmark results and method',
 			race: {
 				unit: 'chunks a second',
 				progress: '{n} of {total}',
 				done: 'all {total} in {s} s',
 				again: 'Generate again',
 				clock: '{s} s',
-				caption: 'Each square is the benchmark’s {total} chunks of one world from above, a dot a chunk, generated a region file at a time. Each fills at the rate that server recorded, in real time, on the same machine: an {cpu}, Minecraft 26.3, the median of {passes} passes.',
+				caption: 'Each dot is one of {total} chunks. The maps replay measured speeds on an {cpu} running Minecraft 26.3 (median of {passes} runs).',
 				aria: '{name}: {v} chunks a second on {threads}',
 			},
 		},
 		parity: {
-			title: 'Vanilla parity',
-			lead: "A test rig gives vanilla's server and Calcite the same inputs and compares what comes out bit for bit, so a near miss counts as a failure. When matching vanilla and being fast pull apart, vanilla wins wherever a player, a farm or a data pack could notice.",
-			moreLink: 'Worlds, vanilla and the differences',
-			stripCaption: "A world is made in steps, and a chunk takes its next only once the chunks around it have taken theirs, so the edge of a world being made looks like this strip. Each chunk here is a step further on than the one to its left, and replays that step. Under each step is how many of the rig's cases compare it with vanilla's.",
+			title: 'How we check vanilla parity',
+			lead: 'We compare each stage against vanilla using the same seeds. Select a stage to see the whole cross-section at that point.',
+			moreLink: 'See the deliberate differences ({diffs})',
 			steps: ['structure starts', 'biomes', 'noise', 'surface', 'carvers', 'features', 'light'],
-			points: [
-				'Worldgen passes the rig’s suites in the Overworld, the Nether and the End, on a grid of seeds.',
-				'With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla’s.',
-				'Light matches vanilla’s exactly: every block gets the same light level, from 0 to 15.',
-				'A bot plays more than {played} scenarios on vanilla’s server and on Calcite, and every packet each sends is compared: logins, mobs, redstone, combat, trading, raids, the Ender Dragon and the rest.',
-				'Worlds move between vanilla and Calcite in both directions.',
-				'The {diffs} places Calcite differs on purpose are listed, each a vanilla bug fixed or a limit stated.',
-			],
-		},
-		plugins: {
-			title: 'Plugins',
-			lead: 'Every plugin is written against one host API. Native plugins are Calx and run at full speed. WASM plugins can come from any language that builds to WASM, and run in a sandbox that stops a runaway one.',
-			points: [
-				'A command is a function, and the client tab-completes and checks its arguments.',
-				'Events are typed, and run in the region where they happen.',
-				'Plugins keep data on players, chunks and entities, saved with the world.',
-				'Reloading a plugin keeps its state, and every plugin is profiled all the time.',
-			],
-			moreLink: 'More on plugins',
-			excerptDone: 'From the homes sample plugin.',
-			excerptDraft: 'From the homes sample plugin, in the draft syntax the API was designed with. It compiles once the plugin host is built.',
-		},
-		getStarted: {
-			title: 'Get started',
-			lead: "Download last night's build for Windows, Linux or macOS (x86-64 and ARM64) and start it in a folder of its own, as you would vanilla's server. Or set it up first, and the download comes with its settings, its whitelist and its icon in it.",
-			moreLink: 'Getting started',
-			downloadNightly: 'Download nightly',
-			releaseOnGithub: 'Release on GitHub',
-			setupLink: 'Set it up first',
-			setupAfter: ': start from a preset, list who may join, give it a name and an icon, and the download comes ready to start.',
-			licenseBefore: 'Calcite is open source under the ',
-			licenseLink: 'MIT License',
-			licenseAfter: ': anyone can run it or offer it to customers, no separate license needed.',
-			buildFromSource: 'Or build it from source',
-			buildIntro: 'Install Calx, then build Calcite with one command.',
-			yourSystem: 'Your system',
-			commentInstallCalx: '# install Calx',
-			commentBuildCalcite: '# build Calcite',
-			commentStart: '# start it, then join localhost',
 		},
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Every benchmark runs the release build on one machine: an {cpu} with {cores} cores and {threads} threads, {memory} GiB of memory and {os}. Each number below is a recorded run, with the commit it ran at, and each benchmark runs again with one command. CI runners are too noisy to compare, so none of these come from CI.',
+		lead: 'All runs used release builds on the same {os} machine: {cpu}, {cores} cores, {threads} threads and {memory} GiB of RAM.',
 		onThisPage: 'On this page',
 		recordedIn: 'Recorded in ',
 		atCommit: ' at commit {commit}.',
@@ -477,7 +357,7 @@ export const SERVER_EN: ServerDict = {
 		},
 		client: {
 			title: 'Joining and flying',
-			lead: "A real client asks for chunks as fast as it can take them, so this benchmark uses Mojang's own client at render and view distance {view}, on a new world. It joins, waits, and then flies straight ahead for {seconds} seconds. A relay between them counts, four times a second, how much of the circle of {view} chunks around the player the client has.",
+			lead: 'Mojang’s client joins a new world and flies straight ahead for {seconds} seconds. Four times a second, we measure how much of its {view}-chunk view has loaded.',
 			stat95Label: 'Joining, 95%',
 			stat95Note: 'for the client to have 95% of the {chunks} chunks in its view',
 			statAllLabel: 'Joining, all',
@@ -577,9 +457,9 @@ export const SERVER_EN: ServerDict = {
 	},
 	plugins: {
 		title: 'Plugins',
-		lead: 'Calcite has one plugin API and two ways to run a plugin. Native plugins are written in Calx and compiled, and run at full speed. WASM plugins can be written in any language that builds to WASM, and run in a sandbox.',
-		notBuiltTitle: 'Not built yet',
-		notBuiltBody: "The plugin host comes once simulation is done. Until then the API on this page is a sketch, and the samples are in Calx's draft syntax. The host is done when all five samples run on it.",
+		lead: 'Calcite loads native Calx plugins from .calcite bundles. The same API targets sandboxed WebAssembly plugins.',
+		notBuiltTitle: 'SDK preview',
+		notBuiltBody: 'The API can still change. The five design samples below use older syntax, unlike the SDK test.',
 		nativeTitle: 'Native Calx plugins',
 		nativePoints: [
 			'Each one compiles to a shared library against the host API, and they load in parallel as the server starts.',
@@ -597,7 +477,7 @@ export const SERVER_EN: ServerDict = {
 		coversTitle: 'What the API covers',
 		coversLead: 'The API was sketched against one rule: anything plugins commonly need should take a few lines, and work the same in both kinds of plugin.',
 		whereTitle: 'Where code runs',
-		whereLead: 'Calcite splits the world into regions that tick on every core. A plugin has one instance in each region and one global instance, and they talk by messages, so plugins scale with the server and never tie it to one thread.',
+		whereLead: 'The API separates work in one region from server-wide tasks. Simulation still runs on one thread.',
 		samplesTitle: 'The five samples',
 		samplesLead: 'These were written before Calx or the API existed, to find out what both would need. Phase 7 ports them to the real syntax and tests the plugin host with them, and Phase 9 turns them into tutorials.',
 		samplesTabLabel: 'Sample plugins',
@@ -609,30 +489,8 @@ export const SERVER_EN: ServerDict = {
 	},
 	download: {
 		title: 'Download',
-		leadBefore: "There's no release of Calcite yet. Each night the newest commit whose tests passed is built for Windows, Linux and macOS, and those builds are here. To build it yourself instead, ",
-		leadLink: 'Getting started',
-		leadAfter: ' says how.',
-		devTitle: 'Development builds',
-		devBefore: "A nightly has passed Calcite's tests and nothing more. Back up a world before you open it with one. ",
+		devBefore: 'Nightly build. Back up your world before opening it.',
 		devLink: 'What works today',
-		devAfter: ' says what Calcite does so far.',
-		builtFrom: 'Built from ',
-		committedOn: ', committed on {date}, with Calx at ',
-		withCalxAt: '. ',
-		notesBefore: "Every build's notes and checksums are on ",
-		notesLink: 'the release on GitHub',
-		notesMid: '. Or ',
-		notesSetupLink: 'set it up first',
-		notesAfter: ', and the download comes with its settings in it.',
-		setupTitle: 'Set it up first',
-		setupLead: "Pick how the server should run, and the download comes ready: server.properties, the whitelist and ops, Calcite's own settings and the icon, in the folder it unpacks to. It's all put together in your browser, so nothing you set is sent anywhere, except the names you look up, which go to Mojang.",
-		firstStartTitle: 'The first start',
-		firstStartLead: "Calcite keeps its files in the folder it's started in, as vanilla does, and the archive unpacks to a folder of its own, so it can start right there.",
-		cards: [
-			['Settings', 'It writes server.properties with every setting vanilla has, at its default, and eula.txt, and stops, as vanilla does. Set eula=true in eula.txt to agree to Minecraft’s EULA, and start it again. Then it writes calcite.properties with its own settings.'],
-			["Vanilla's data", "It reads vanilla's data from Minecraft's client jar: the game's copy if a launcher has installed it, or else just the part of the jar that holds it, downloaded from Mojang and checked against its pinned hash."],
-			['Players', 'The whitelist is on, as vanilla’s is by default. List the players in the setup above, or turn it off with white-list=false, or list each player in whitelist.json, then restart it.'],
-		],
 		licenseTitle: 'License',
 		licenseLead: 'Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.',
 		gettingStarted: 'Getting started',
