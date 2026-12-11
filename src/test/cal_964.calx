@@ -9,10 +9,13 @@
 ///   and restores the old listener if the new address is already in use.
 module test.cal_964
 
-import server.handoff.{Control, FORMAT, HandedServer, Heard, Received, SwitchResult, from_blob, listen_label, switch_listener}
+import server.handoff.{Control, FORMAT, HandedServer, Heard, Received, SwitchResult, canonical_listen_ip, from_blob, gate_listen_line, listen_label, same_listen_ip, signal_line, socket_local_ip, switch_listener}
+import server.i18n.{Locale, log_restart_ip_unknown}
+import server.restart.{Restarter, receive}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Conn, Event, Net, NetError}
+import std.signal.{Signal}
 import std.thread.{Task}
 import std.time.{Instant}
 
@@ -366,23 +369,445 @@ fn test_listener_switches() {
         net.free()
     }
 
-    // 8. Unknown old_ip (format <= 5 handoff) with unchanged port: Unchanged.
+    // 8. Unknown old_ip fallback (if getsockname ever fails) with unchanged port:
+    //    UnknownOldIp when new_ip is non-empty, Unchanged when new_ip is empty.
     {
         let net = Net.new()!
         let port = net.listen("127.0.0.1", 0)!
         var no_ctrl: Control? = none
         var pending = List<String>()
         match switch_listener(net, none, port, String("127.0.0.2"), port, mut no_ctrl, mut pending) {
+            SwitchResult.UnknownOldIp => {},
+            _ => panic("expected UnknownOldIp when old_ip is none, port is unchanged, and new_ip is non-empty"),
+        }
+        match switch_listener(net, none, port, String(""), port, mut no_ctrl, mut pending) {
             SwitchResult.Unchanged => {},
-            _ => panic("expected Unchanged when old_ip is none and port is unchanged"),
+            _ => panic("expected Unchanged when old_ip is none, port is unchanged, and new_ip is empty"),
+        }
+        for loc in Locale.all() {
+            let msg = log_restart_ip_unknown(loc, listen_label(String("127.0.0.2"), port))
+            if not msg.contains("127.0.0.2:{port}") {
+                panic("log_restart_ip_unknown missing target label: {msg}")
+            }
         }
         net.free()
     }
+
+    // 9. Canonical wildcard / IPv6 comparison: `""` == `"::"` (dual-stack), while `"0.0.0.0"`
+    //    stays distinct from `""` (IPv4-only vs dual-stack).
+    {
+        check(canonical_listen_ip(String("")), "", "canonical empty")
+        check(canonical_listen_ip(String("::")), "", "canonical ::")
+        check(canonical_listen_ip(String("0:0:0:0:0:0:0:0")), "", "canonical expanded ::")
+        check(canonical_listen_ip(String("0.0.0.0")), "0.0.0.0", "canonical 0.0.0.0")
+        check(canonical_listen_ip(String("0:0:0:0:0:0:0:1")), "::1", "canonical ::1")
+        check("{same_listen_ip(String(""), String("::"))}", "true", "empty and :: are equivalent dual-stack wildcards")
+        check("{same_listen_ip(String(""), String("0.0.0.0"))}", "false", "empty (dual-stack) and 0.0.0.0 (IPv4-only) differ")
+        check("{same_listen_ip(String("0.0.0.0"), String("0.0.0.0"))}", "true", "0.0.0.0 equals 0.0.0.0")
+        check("{same_listen_ip(String("::1"), String("0:0:0:0:0:0:0:1"))}", "true", "IPv6 canonical equivalence")
+        let net = Net.new()!
+        let port = net.listen("", 0)!
+        var no_ctrl: Control? = none
+        var pending = List<String>()
+        match switch_listener(net, some(String("")), port, String("::"), port, mut no_ctrl, mut pending) {
+            SwitchResult.Unchanged => {},
+            _ => panic("expected Unchanged for empty -> :: dual-stack equivalence"),
+        }
+        net.free()
+    }
+
+    // 10. Both binds fail -> SwitchResult.Lost: blocker holds target IP on `port` and old IP is
+    //     unbindable on this host, so both the new bind and the rollback bind fail deterministically.
+    if has_alias {
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let blocker = Net.new()!
+        _ = blocker.listen("127.0.0.2", port)!
+        var no_ctrl: Control? = none
+        var pending = List<String>()
+        match switch_listener(net, some(String("192.0.2.99")), port, String("127.0.0.2"), port, mut no_ctrl, mut pending) {
+            SwitchResult.Lost { error: e, restore_error: _ } => {
+                let in_use = match e {
+                    NetError.AddressInUse => true,
+                    _ => false,
+                }
+                check("{in_use}", "true", "SwitchResult.Lost primary error is AddressInUse")
+            },
+            _ => panic("expected SwitchResult.Lost when both target and rollback binds fail"),
+        }
+        blocker.free()
+        net.free()
+    }
+
+    // 11. Old server rebinds its original `(ip, port)` after releasing its copy on
+    //     `"release-listener"` when the new server dies during probation.
+    if has_alias {
+        let old_net = Net.new()!
+        let port = old_net.listen("127.0.0.1", 0)!
+        let dup_listener = dup_fd(old_net.listen_socket(port)!)
+        _ = old_net.pause_listening(port)
+
+        let new_net = Net.new()!
+        _ = new_net.adopt_listener(dup_listener)!
+
+        let ctrl_net = Net.new()!
+        let (child_conn, old_ctrl_fd) = ctrl_net.pair()!
+        var child_ctrl: Control? = some(Control.of(ctrl_net, child_conn))
+        let old_ctrl = Control.adopt(old_ctrl_fd)!
+
+        // Send release-listener from a background task or inline using a small helper thread.
+        let holder = unsafe {
+            Thread.spawn(RebindOldServerMock { ctrl: old_ctrl, old_net: old_net, port: port })
+        }
+        var pending = List<String>()
+        match switch_listener(new_net, some(String("127.0.0.1")), port, String("127.0.0.2"), port, mut child_ctrl, mut pending) {
+            SwitchResult.Switched { ip: ip, port: p, ip_changed: _, port_changed: _ } => {
+                check("{ip}:{p}", "127.0.0.2:{port}", "switched before probation crash")
+            },
+            _ => panic("expected Switched before probation crash"),
+        }
+        check("{answers_at("127.0.0.2", port)}", "true", "new server accepts before probation crash")
+        check("{answers_at("127.0.0.1", port)}", "false", "old server released 127.0.0.1 before probation crash")
+
+        // Simulate new server dying during probation: free its listener and close control without `"running"`.
+        if let c = child_ctrl.take() {
+            c.free()
+        }
+        new_net.free()
+
+        // Old server thread observes control close, rebinds 127.0.0.1:port, verifies it accepts, and exits.
+        holder.join()
+    }
     println("ok listener_switches")
+}
+
+// Simulates an old format 7 server in `wait_running`: releases its copy of the listener on
+// `"release-listener"`, then when the new process dies during probation (control closes without
+// `"running"`), rebinds `127.0.0.1:port` (as `Restarter.take_back` does) and verifies it accepts.
+struct RebindOldServerMock {
+    ctrl: Control
+    old_net: Net
+    port: u16
+}
+
+impl Task for RebindOldServerMock {
+    fn run(own self) {
+        var control = self.ctrl
+        var released = false
+        loop {
+            match control.next(3000) {
+                Heard.Said(m) => {
+                    let text = String.from_utf8(m) ?? String()
+                    if text == "release-listener" {
+                        if not released {
+                            _ = self.old_net.stop_listening(self.port)
+                            released = true
+                        }
+                        control.say(String("released"))
+                        control.drain(1000)
+                    }
+                },
+                Heard.Closed => break,
+                Heard.Nothing => break,
+            }
+        }
+        control.free()
+        if not released {
+            self.old_net.free()
+            panic("RebindOldServerMock never received release-listener")
+        }
+        let bound = self.old_net.listen("127.0.0.1", self.port)!
+        check("{bound}", "{self.port}", "old server rebound original port after probation failure")
+        check("{answers_at("127.0.0.1", self.port)}", "true", "old server accepts on 127.0.0.1 after rebind")
+        check("{answers_at("127.0.0.2", self.port)}", "false", "crashed new server's 127.0.0.2 no longer accepts")
+        self.old_net.free()
+    }
+}
+
+// Simulates a pre-format-7 (format 6) old server: sends a format 6 blob (no `ip` field), holds its
+// paused copy of the listener fd, and ignores `"release-listener"` until `"done"`.
+struct Format6OldServerMock {
+    ctrl_fd: i64
+    blob: List<u8>
+    listener_fd: i64
+    port: u16
+}
+
+impl Task for Format6OldServerMock {
+    fn run(own self) {
+        let old_net = Net.new()!
+        _ = old_net.adopt_listener(self.listener_fd)!
+        _ = old_net.pause_listening(self.port)
+        var control = Control.adopt(self.ctrl_fd)!
+        control.send(self.blob)
+        control.drain(1000)
+        loop {
+            match control.next(2000) {
+                Heard.Said(m) => {
+                    let text = String.from_utf8(m) ?? String()
+                    if text == "done" {
+                        break
+                    }
+                    // Pre-format-7 binaries ignore unknown control lines like `"release-listener"`.
+                },
+                Heard.Closed => break,
+                Heard.Nothing => break,
+            }
+        }
+        control.free()
+        old_net.free()
+    }
+}
+
+fn make_format6_blob(listener_fd: i64, port: u16) -> List<u8> {
+    let src = HandedServer { protocol: 778, contract: "protocol=1\n".to_bytes(), frozen_ms: 1000, entity_ids: 1, joins: 2, accepts: 3, listener: listener_fd, port: port, ip: none, players: [], used_nonces: [], locale: String("en") }
+    var blob6 = src.to_blob()
+    // Format 7 appends 1 byte (`false`) for `ip: none`; strip it and downgrade version byte to 6.
+    blob6.truncate(blob6.len() - 1)
+    blob6[1 + 15 + 3] = 6
+    return blob6
+}
+
+fn test_socket_local_ip_and_format6_upgrade() {
+    if os() == "windows" {
+        return
+    }
+    let has_alias = can_bind("127.0.0.2")
+    let has_v6_any = can_bind("::")
+    let has_v6_lo = can_bind("::1")
+
+    // 1. `socket_local_ip(fd)` on real bound listener sockets.
+    {
+        let net = Net.new()!
+        let p_lo = net.listen("127.0.0.1", 0)!
+        let fd_lo = net.listen_socket(p_lo)!
+        check(socket_local_ip(fd_lo) ?? String("none"), "127.0.0.1", "socket_local_ip 127.0.0.1")
+        net.free()
+    }
+    if has_alias {
+        let net = Net.new()!
+        let p_lo2 = net.listen("127.0.0.2", 0)!
+        let fd_lo2 = net.listen_socket(p_lo2)!
+        check(socket_local_ip(fd_lo2) ?? String("none"), "127.0.0.2", "socket_local_ip 127.0.0.2")
+        net.free()
+    }
+    {
+        let net = Net.new()!
+        let p_v4 = net.listen("0.0.0.0", 0)!
+        let fd_v4 = net.listen_socket(p_v4)!
+        check(socket_local_ip(fd_v4) ?? String("none"), "0.0.0.0", "socket_local_ip 0.0.0.0")
+        net.free()
+    }
+    {
+        let net = Net.new()!
+        let p_any = net.listen("", 0)!
+        let fd_any = net.listen_socket(p_any)!
+        let want_any = if has_v6_any { "" } else { "0.0.0.0" }
+        check(socket_local_ip(fd_any) ?? String("none"), want_any, "socket_local_ip empty wildcard")
+        net.free()
+    }
+    if has_v6_lo {
+        let net = Net.new()!
+        let p_v6 = net.listen("::1", 0)!
+        let fd_v6 = net.listen_socket(p_v6)!
+        check(socket_local_ip(fd_v6) ?? String("none"), "::1", "socket_local_ip ::1")
+        net.free()
+    }
+    if has_v6_any {
+        let net = Net.new()!
+        let p_v6a = net.listen("::", 0)!
+        let fd_v6a = net.listen_socket(p_v6a)!
+        check(socket_local_ip(fd_v6a) ?? String("none"), "", "socket_local_ip ::")
+        net.free()
+    }
+    check("{socket_local_ip(-1) == none}", "true", "socket_local_ip invalid fd")
+
+    // 2. Format 6 handoff (`ip: none`) adopting a real 127.0.0.1 listener fd, resolving its real IP
+    //    via `Adoption.resolve_bound_ip`, and switching `server-ip` cleanly without hanging on
+    //    `"release-listener"`.
+    if has_alias {
+        let seed_net = Net.new()!
+        let port = seed_net.listen("127.0.0.1", 0)!
+        let orig_fd = seed_net.listen_socket(port)!
+        let old_fd = dup_fd(orig_fd)
+        let new_fd = dup_fd(orig_fd)
+        seed_net.free()
+
+        let pair_net = Net.new()!
+        let (child_conn, old_ctrl_fd) = pair_net.pair()!
+        let child_ctrl_fd = dup_fd(pair_net.socket(child_conn)!)
+        pair_net.free()
+
+        let blob6 = make_format6_blob(new_fd, port)
+        let old_thread = unsafe {
+            Thread.spawn(Format6OldServerMock { ctrl_fd: old_ctrl_fd, blob: blob6, listener_fd: old_fd, port: port })
+        }
+
+        var adoption = receive(child_ctrl_fd, -1) ?? panic("receive format 6 handoff failed")
+        check("{adoption.ip() == none}", "true", "format 6 adoption starts with ip == none")
+        check("{adoption.handed()!.format}", "6", "format 6 header recorded")
+
+        let new_net = Net.new()!
+        let adopted_port = new_net.adopt_listener(new_fd)!
+        check("{adopted_port}", "{port}", "adopted format 6 listener port")
+        adoption.resolve_bound_ip(new_fd)
+        check(adoption.ip() ?? String("none"), "127.0.0.1", "format 6 fallback resolved real bound IP")
+
+        let began = unsafe { Instant.now() }
+        match adoption.relisten(new_net, port, String("127.0.0.2"), port) {
+            SwitchResult.Switched { ip: ip, port: p, ip_changed: ic, port_changed: pc } => {
+                check("{ip}|{p}|{ic}|{pc}", "127.0.0.2|{port}|true|false", "format 6 -> format 7 server-ip switch")
+            },
+            _ => panic("expected Switched for format 6 127.0.0.1 -> 127.0.0.2"),
+        }
+        let elapsed_ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        if elapsed_ms >= 1500 {
+            panic("format 6 switch waited {elapsed_ms}ms on release-listener")
+        }
+        check("{answers_at("127.0.0.2", port)}", "true", "new 127.0.0.2 accepts after format 6 switch")
+
+        let ctrl = adoption.into_control()
+        ctrl.say(String("done"))
+        ctrl.drain(1000)
+        ctrl.free()
+        old_thread.join()
+        new_net.free()
+    }
+
+    // 3. Format 6 wildcard (`""`) -> specific (`127.0.0.1`) on the same port while the format 6 old
+    //    server still holds its paused wildcard fd: probe catches conflict before closing our
+    //    adopted listener, returning KeptOld and keeping the listener alive.
+    {
+        let seed_net = Net.new()!
+        let port = seed_net.listen("", 0)!
+        let orig_fd = seed_net.listen_socket(port)!
+        let old_fd = dup_fd(orig_fd)
+        let new_fd = dup_fd(orig_fd)
+        seed_net.free()
+
+        let pair_net = Net.new()!
+        let (child_conn, old_ctrl_fd) = pair_net.pair()!
+        let child_ctrl_fd = dup_fd(pair_net.socket(child_conn)!)
+        pair_net.free()
+
+        let blob6 = make_format6_blob(new_fd, port)
+        let old_thread = unsafe {
+            Thread.spawn(Format6OldServerMock { ctrl_fd: old_ctrl_fd, blob: blob6, listener_fd: old_fd, port: port })
+        }
+
+        var adoption = receive(child_ctrl_fd, -1) ?? panic("receive format 6 wildcard handoff failed")
+        let new_net = Net.new()!
+        _ = new_net.adopt_listener(new_fd)!
+        adoption.resolve_bound_ip(new_fd)
+        let want_any = if has_v6_any { "" } else { "0.0.0.0" }
+        check(adoption.ip() ?? String("none"), want_any, "format 6 wildcard resolved")
+
+        match adoption.relisten(new_net, port, String("127.0.0.1"), port) {
+            SwitchResult.KeptOld { ip: kept_ip, port: kept_port, ip_changed: ic, port_changed: pc, error: _ } => {
+                check("{kept_ip ?? String("none")}|{kept_port}|{ic}|{pc}", "{want_any}|{port}|true|false", "format 6 wildcard conflict kept old")
+            },
+            SwitchResult.Switched { ip: ip, port: p, ip_changed: _, port_changed: _ } => {
+                // On platforms where SO_REUSEADDR permits binding 127.0.0.1 alongside ::, verify it works.
+                check("{ip}:{p}", "127.0.0.1:{port}", "format 6 wildcard switch")
+            },
+            _ => panic("format 6 wildcard switch must not lose listener"),
+        }
+        check("{answers_at("127.0.0.1", port)}", "true", "listener stays alive after format 6 wildcard relisten")
+
+        // Port change on format 6 handoff succeeds immediately without waiting for release-listener.
+        let probe = Net.new()!
+        let p2 = probe.listen("127.0.0.1", 0)!
+        probe.free()
+        let began = unsafe { Instant.now() }
+        match adoption.relisten(new_net, port, String("127.0.0.1"), p2) {
+            SwitchResult.Switched { ip: ip, port: p, ip_changed: _, port_changed: pc } => {
+                check("{ip}|{p}|{pc}", "127.0.0.1|{p2}|true", "format 6 port change")
+            },
+            _ => panic("expected Switched for format 6 port change"),
+        }
+        let elapsed_ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        if elapsed_ms >= 1500 {
+            panic("format 6 port switch waited {elapsed_ms}ms on release-listener")
+        }
+
+        let ctrl = adoption.into_control()
+        ctrl.say(String("done"))
+        ctrl.drain(1000)
+        ctrl.free()
+        old_thread.join()
+        new_net.free()
+    }
+    println("ok socket_local_ip_and_format6_upgrade")
+}
+
+// Verifies `Restarter.takes` parses `gate-listen PORT HOST` lines from the supervisor channel,
+// updates `port`, `ip`, `take_gate_port()`, and `--gate-port` in `clean_args()`, and preserves
+// holder signals arriving in the same read.
+fn test_gate_listen_channel() {
+    if os() == "windows" {
+        return
+    }
+    let sup_net = Net.new()!
+    let (sup_conn, child_fd) = sup_net.pair()!
+
+    let srv_net = Net.new()!
+    var r = Restarter.new(String("calcite"), [String("--gate-socket"), String("gate.sock"), String("--gate-port"), String("25565")], child_fd)
+    r.port = 25565
+    r.ip = some(String("127.0.0.1"))
+    r.watch_holder(srv_net)
+
+    // Supervisor reports switched gate port/host alongside a signal.
+    var payload = gate_listen_line(25577, String("127.0.0.2"))
+    payload.extend(signal_line(Signal.User1))
+    sup_net.write(sup_conn, payload)
+    sup_net.flush()
+
+    var events = List<Event>()
+    let began = unsafe { Instant.now() }
+    while r.port == 25565 and unsafe { Instant.now() }.nanos_since(began) / 1000000 < 1000 {
+        srv_net.poll(10, mut events)
+        for e in events {
+            _ = r.takes(srv_net, e)
+        }
+    }
+    check("{r.port}|{r.ip.copy() ?? String("none")}|{r.take_gate_port() ?? 0}", "25577|127.0.0.2|25577", "gate-listen updated port and ip")
+    let args = r.clean_args()
+    check("{args[2]} {args[3]}", "--gate-port 25577", "gate-listen updated --gate-port arg")
+    let sigs = r.take_signals()
+    check("{sigs.len()} {sigs[0] == Signal.User1}", "1 true", "signal preserved alongside gate-listen")
+
+    // Supervisor reports wildcard host on kept port, then lost listener (port 0).
+    sup_net.write(sup_conn, gate_listen_line(25565, String("")))
+    sup_net.flush()
+    let began2 = unsafe { Instant.now() }
+    while r.port != 25565 and unsafe { Instant.now() }.nanos_since(began2) / 1000000 < 1000 {
+        srv_net.poll(10, mut events)
+        for e in events {
+            _ = r.takes(srv_net, e)
+        }
+    }
+    check("{r.port}|[{r.ip.copy() ?? String("none")}]|{r.take_gate_port() ?? 0}", "25565|[]|25565", "gate-listen wildcard host")
+
+    sup_net.write(sup_conn, gate_listen_line(0, String("")))
+    sup_net.flush()
+    let began3 = unsafe { Instant.now() }
+    while r.port != 0 and unsafe { Instant.now() }.nanos_since(began3) / 1000000 < 1000 {
+        srv_net.poll(10, mut events)
+        for e in events {
+            _ = r.takes(srv_net, e)
+        }
+    }
+    check("{r.port}|{r.ip == none}|{r.take_gate_port() == some(0)}", "0|true|true", "gate-listen lost port 0")
+
+    srv_net.free()
+    sup_net.free()
+    println("ok gate_listen_channel")
 }
 
 pub fn main() {
     test_labels_and_blob()
     test_listener_switches()
+    test_socket_local_ip_and_format6_upgrade()
+    test_gate_listen_channel()
     println("ok")
 }

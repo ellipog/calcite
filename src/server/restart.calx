@@ -30,7 +30,7 @@ import server.commands.{RestartAsk}
 import server.config.{CalciteConfig}
 import server.console.{ConsoleInput}
 import server.crash.{system_details}
-import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, switch_listener}
+import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
 import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
 import server.proxy.{Offer, split_offers}
 import server.log.{Entry, Level, Log, Look}
@@ -170,6 +170,8 @@ pub struct Restarter {
     holder_gone: bool = false
     // The clients the gate offered, not yet taken (CAL-1041).
     offers: List<Offer> = List<Offer>()
+    // Updated gate port sent by the supervisor after `gate_relisten` (CAL-964).
+    gate_port_update: u16? = none
     slow_save_ms: i64 = 0
     test_files: bool = false
     once: List<String> = List<String>()
@@ -468,6 +470,13 @@ impl Restarter {
                 // The clients the gate offers, where the server runs behind one (CAL-1041).
                 let offered = split_offers(mut self.holder_buf)
                 self.offers.extend(offered)
+                // The gate's actual bound port and host after a hot-restart relisten (CAL-964).
+                for (gport, ghost) in split_gate_listen(mut self.holder_buf) {
+                    self.port = gport
+                    self.ip = if gport != 0 { some(ghost.copy()) } else { none }
+                    self.set_gate_port_arg(gport)
+                    self.gate_port_update = some(gport)
+                }
                 for s in holder_signals(mut self.holder_buf) {
                     self.signals.push(s)
                 }
@@ -494,6 +503,25 @@ impl Restarter {
             out.push(self.offers.remove(0))
         }
         return out
+    }
+
+    /// The gate's updated listening port reported by the supervisor after a hot restart, if any
+    /// (CAL-964).
+    pub fn take_gate_port(mut self) -> u16? {
+        return self.gate_port_update.take()
+    }
+
+    // Keeps `--gate-port` in `self.arguments` aligned with the gate's actual port so future hot
+    // restarts inherit it accurately (CAL-964).
+    fn set_gate_port_arg(mut self, port: u16) {
+        var i: usize = 0
+        while i + 1 < self.arguments.len() {
+            if self.arguments[i] == "--gate-port" {
+                self.arguments[i + 1] = "{port}"
+                return
+            }
+            i += 1
+        }
     }
 
     /// The signals the holder passed on since this was last asked.
@@ -1620,11 +1648,28 @@ impl Adoption {
         }
     }
 
+    /// Resolves the inherited listening socket's local IP via `getsockname` when the handoff
+    /// didn't carry it (format 6 and earlier, or a refusal, CAL-964).
+    pub fn resolve_bound_ip(mut self, fd: i64) {
+        if self.ip() == none and fd >= 0 {
+            self.bound_ip = socket_local_ip(fd)
+        }
+    }
+
+    // Whether the old server's handoff format understands `"release-listener"` (format 7+).
+    fn supports_release(self) -> bool {
+        return match self.received {
+            Received.Handed(s) => s.format >= 7,
+            Received.Refused(_) => false,
+        }
+    }
+
     /// Switches the adopted listening socket to `(new_ip, wanted_port)` if `server-ip` or
     /// `server-port` changed, asking the old server to release its copy too (CAL-964).
     pub fn relisten(mut self, net: Net, old_port: u16, new_ip: String, wanted_port: u16) -> SwitchResult {
         let old_ip = self.ip()
-        return switch_listener(net, old_ip, old_port, new_ip, wanted_port, mut self.control, mut self.pending)
+        let can_release = self.supports_release()
+        return switch_listener(net, old_ip, old_port, new_ip, wanted_port, mut self.control, mut self.pending, can_release)
     }
 
     /// Control lines read from the old server while switching the listener, to pass to
@@ -1767,7 +1812,10 @@ impl Adoption {
         var port: u16 = 0
         if listener >= 0 {
             match net.adopt_listener(listener) {
-                ok(p) => port = p,
+                ok(p) => {
+                    port = p
+                    self.resolve_bound_ip(listener)
+                },
                 err(e) => {
                     say(mut out, Level.Error, log_restart_adopt_listener_failed(loc, "{e}"))
                     close_socket(listener)

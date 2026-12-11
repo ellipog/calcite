@@ -28,7 +28,10 @@ import java.uuid.{Uuid}
 import protocol.chat.{ChatSession}
 import protocol.common.{ClientInformation}
 import protocol.wire.{DecodeError, Reader, Writer}
-import std.net.{Conn, Event, Net, NetError}
+import std.bytes.{find_byte}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.net.{Conn, Event, Ip, Net, NetError}
 import std.process.{exit, reap}
 import std.signal.{Signal, handle, take}
 import std.time.{Instant}
@@ -81,6 +84,8 @@ pub struct HandedServer {
     pub used_nonces: List<(String, i64)>
     /// Live server locale setting (`""` = use calcite.properties, `"auto"`, or `"en"`/`"zh"`/`"ja"`/`"es"`/`"pt"`).
     pub locale: String = String()
+    /// The handoff format version read from the blob header (not serialized separately; defaults to `FORMAT`).
+    pub format: i32 = FORMAT
 }
 
 /// A player, as their client has them: what the child agrees with exactly.
@@ -462,7 +467,7 @@ fn read_rest(r: mut Reader, format: i32, listener: i64, port: u16, n: usize) -> 
     if r.left() != 0 {
         fail DecodeError { message: "{r.left()} bytes after the handoff" }
     }
-    return HandedServer { protocol: protocol, contract: contract, frozen_ms: frozen, entity_ids: ids, joins: joins, accepts: accepts, listener: listener, port: port, ip: ip, players: players, used_nonces: used, locale: locale }
+    return HandedServer { protocol: protocol, contract: contract, frozen_ms: frozen, entity_ids: ids, joins: joins, accepts: accepts, listener: listener, port: port, ip: ip, players: players, used_nonces: used, locale: locale, format: format }
 }
 
 /// What differs between the old server's contract and this one's, as `Network.handoff_contract`
@@ -705,6 +710,112 @@ impl Control {
     }
 }
 
+/// Queries the local IP address bound to the listening socket `fd` via POSIX `getsockname`,
+/// returning `""` for a dual-stack IPv6 wildcard (`::`), `"0.0.0.0"` for an IPv4-only wildcard,
+/// or the RFC 5952 IPv4/IPv6 text for specific addresses; returns `none` on Windows or failure
+/// (CAL-964).
+pub fn socket_local_ip(fd: i64) -> String? {
+    if fd < 0 or fd > 0x7FFFFFFF {
+        return none
+    }
+    let platform = os()
+    if platform != "linux" and platform != "macos" {
+        return none
+    }
+    let libc_name = if platform == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(String(libc_name)) } {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    if not lib.has(String("getsockname")) {
+        unsafe { lib.close() }
+        return none
+    }
+    // `sockaddr_storage` is 128 bytes on both Linux and macOS; `socklen_t` is 32-bit unsigned.
+    var storage: List<u8> = [0; 128]
+    var addr_len: List<u32> = [128]
+    let rc = unsafe {
+        let getsockname_fn = lib.symbol(String("getsockname")).to_fn<extern "C" fn(i32, *u8, *u32) -> i32>()
+        getsockname_fn(i32.wrap(fd), storage.as_mut_ptr(), addr_len.as_mut_ptr())
+    }
+    unsafe { lib.close() }
+    if rc != 0 {
+        return none
+    }
+    let len = addr_len[0]
+    if len < 2 {
+        return none
+    }
+    // BSD/macOS `sockaddr` starts with `sa_len` (u8) then `sa_family` (u8); Linux starts with
+    // `sa_family` (u16, little-endian on supported targets).
+    let family = if platform == "macos" {
+        u32(storage[1])
+    } else {
+        u32(storage[0]) | (u32(storage[1]) << 8)
+    }
+    let af_inet: u32 = 2
+    let af_inet6: u32 = if platform == "macos" { 30 } else { 10 }
+    if family == af_inet {
+        if len < 8 {
+            return none
+        }
+        let ip = Ip.V4([storage[4], storage[5], storage[6], storage[7]])
+        return some(ip.to_string())
+    }
+    if family == af_inet6 {
+        if len < 24 {
+            return none
+        }
+        var bytes: [u8; 16] = [0; 16]
+        var all_zero = true
+        for i in 0usize..16 {
+            let b = storage[8 + i]
+            bytes[i] = b
+            if b != 0 {
+                all_zero = false
+            }
+        }
+        if all_zero {
+            return some(String())
+        }
+        var scope: u32 = 0
+        if len >= 28 {
+            scope = u32(storage[24]) | (u32(storage[25]) << 8) | (u32(storage[26]) << 16) | (u32(storage[27]) << 24)
+        }
+        let ip = Ip.V6(bytes, scope)
+        return some(ip.to_string())
+    }
+    return none
+}
+
+/// Canonical form of a `server-ip` value for comparison (CAL-964):
+/// - Empty `""` and `"::"` (including expanded spellings like `"0:0:0:0:0:0:0:0"`) both canonicalize
+///   to `""`, because `std.net.Net.listen` binds both as a dual-stack IPv6 wildcard socket with
+///   `IPV6_V6ONLY = 0` (`calx_net.c`).
+/// - `"0.0.0.0"` stays distinct from `""`, because `Net.listen("0.0.0.0", ...)` binds an IPv4-only
+///   `AF_INET` socket rather than dual-stack IPv6+IPv4, so switching between `""` and `"0.0.0.0"`
+///   is an intentional socket family change.
+/// - Other IPv4/IPv6 literals normalize to RFC 5952 form via `Ip.parse` (e.g. `"0:0:0:0:0:0:0:1"`
+///   matches `"::1"`). Hostnames stay as written.
+pub fn canonical_listen_ip(ip: String) -> String {
+    if ip.is_empty() {
+        return String()
+    }
+    if let parsed = Ip.parse(ip.copy()) {
+        let text = parsed.to_string()
+        if text == "::" {
+            return String()
+        }
+        return text
+    }
+    return ip.copy()
+}
+
+/// Whether two `server-ip` values bind the same listening address family and IP (CAL-964).
+pub fn same_listen_ip(a: String, b: String) -> bool {
+    return canonical_listen_ip(a) == canonical_listen_ip(b)
+}
+
 /// Formats a listening address for logs: `*:25565` where `ip` is empty, `[::1]:25565` for IPv6,
 /// and `127.0.0.1:25565` otherwise (CAL-964).
 pub fn listen_label(ip: String, port: u16) -> String {
@@ -717,14 +828,14 @@ pub fn listen_label(ip: String, port: u16) -> String {
     return "{ip}:{port}"
 }
 
-/// Checks whether `ip` can be bound on this machine (on ephemeral port 0), returning any error
-/// without touching an existing listener (CAL-964).
-pub fn probe_listen_ip(ip: String) -> NetError? {
+/// Checks whether `(ip, port)` can be bound on this machine, returning any error without touching
+/// an existing listener (CAL-964).
+pub fn probe_listen_addr(ip: String, port: u16) -> NetError? {
     let probe = match Net.new() {
         ok(n) => n,
         err(e) => return some(e),
     }
-    let problem: NetError? = match probe.listen(ip, 0) {
+    let problem: NetError? = match probe.listen(ip, port) {
         ok(_) => none,
         err(e) => some(e),
     }
@@ -732,11 +843,20 @@ pub fn probe_listen_ip(ip: String) -> NetError? {
     return problem
 }
 
+/// Checks whether `ip` can be bound on this machine (on ephemeral port 0), returning any error
+/// without touching an existing listener (CAL-964).
+pub fn probe_listen_ip(ip: String) -> NetError? {
+    return probe_listen_addr(ip, 0)
+}
+
 /// Outcome of switching a listener from `(old_ip, old_port)` to `(new_ip, wanted_port)` after a
 /// hot restart (CAL-964).
 pub enum SwitchResult {
     /// Neither address nor port changed; the existing listener stays untouched.
     Unchanged
+    /// The inherited listener's address couldn't be determined (`old_ip == none`), `server-port`
+    /// didn't change, and `new_ip` is non-empty, so the server couldn't safely switch.
+    UnknownOldIp
     /// Now listening on `(ip, port)`; the old listener has been closed.
     Switched { ip: String, port: u16, ip_changed: bool, port_changed: bool }
     /// Couldn't bind the new address or port; kept or restored the old listener on `(ip, port)`.
@@ -772,26 +892,32 @@ pub fn release_handed_listener(control: mut Control, pending: mut List<String>) 
 }
 
 /// Switches `net`'s listening socket from `(old_ip, old_port)` to `(new_ip, wanted_port)`,
-/// keeping every existing connection open (CAL-964). When `control` is `some` and `old_ip` is
-/// known (format 7+), asks the old server to close its copy of the handed socket too so the old
-/// address stops accepting right away and wildcard/specific transitions on the same port succeed.
-pub fn switch_listener(net: Net, old_ip: String?, old_port: u16, new_ip: String, wanted_port: u16, control: mut Control?, pending: mut List<String>) -> SwitchResult {
+/// keeping every existing connection open (CAL-964). When `control` is `some` and `can_release`
+/// is true (format 7+ old server), asks the old server to close its copy of the handed socket too
+/// so the old address stops accepting right away and wildcard/specific transitions on the same
+/// port succeed. When `can_release` is false (pre-format-7 old server), probes `(new_ip, old_port)`
+/// before closing the adopted listener so a conflict with the old server's copy keeps the existing
+/// listener intact instead of losing it.
+pub fn switch_listener(net: Net, old_ip: String?, old_port: u16, new_ip: String, wanted_port: u16, control: mut Control?, pending: mut List<String>, can_release: bool = true) -> SwitchResult {
     if old_port == 0 {
         return SwitchResult.Unchanged
     }
     let port_changed = wanted_port != 0 and wanted_port != old_port
     let ip_changed = match old_ip {
-        some(was) => was != new_ip,
+        some(was) => not same_listen_ip(was, new_ip.copy()),
         none => false,
     }
     if not port_changed and not ip_changed {
+        if old_ip == none and not new_ip.is_empty() {
+            return SwitchResult.UnknownOldIp
+        }
         return SwitchResult.Unchanged
     }
     if port_changed {
         return match net.listen(new_ip.copy(), wanted_port) {
             ok(bound) => {
                 _ = net.stop_listening(old_port)
-                if old_ip != none {
+                if can_release {
                     if let c = control.take() {
                         var held = c
                         _ = release_handed_listener(mut held, mut pending)
@@ -803,18 +929,26 @@ pub fn switch_listener(net: Net, old_ip: String?, old_port: u16, new_ip: String,
             err(e) => SwitchResult.KeptOld { ip: old_ip.copy(), port: old_port, ip_changed: ip_changed, port_changed: true, error: e },
         }
     }
-    // Same port, changed server-ip: validate the new IP on port 0 first so an unbindable address
-    // never interrupts the current listener.
+    // Same port, changed server-ip: validate before touching the current listener.
     let was = old_ip.copy() ?? String()
-    if let e = probe_listen_ip(new_ip.copy()) {
-        return SwitchResult.KeptOld { ip: some(was), port: old_port, ip_changed: true, port_changed: false, error: e }
-    }
-    if let c = control.take() {
-        var held = c
-        let released = release_handed_listener(mut held, mut pending)
-        control = some(held)
-        if not released {
-            return SwitchResult.KeptOld { ip: some(was), port: old_port, ip_changed: true, port_changed: false, error: NetError.AddressInUse }
+    if not can_release and control != none {
+        // Pre-format-7 old server still holds its paused copy of the listener until probation ends,
+        // and won't answer `"release-listener"`. Probe `(new_ip, old_port)` directly first so any
+        // conflict (such as wildcard <-> specific overlap) keeps our adopted listener intact.
+        if let e = probe_listen_addr(new_ip.copy(), old_port) {
+            return SwitchResult.KeptOld { ip: some(was), port: old_port, ip_changed: true, port_changed: false, error: e }
+        }
+    } else {
+        if let e = probe_listen_ip(new_ip.copy()) {
+            return SwitchResult.KeptOld { ip: some(was), port: old_port, ip_changed: true, port_changed: false, error: e }
+        }
+        if let c = control.take() {
+            var held = c
+            let released = release_handed_listener(mut held, mut pending)
+            control = some(held)
+            if not released {
+                return SwitchResult.KeptOld { ip: some(was), port: old_port, ip_changed: true, port_changed: false, error: NetError.AddressInUse }
+            }
         }
     }
     _ = net.stop_listening(old_port)
@@ -825,6 +959,48 @@ pub fn switch_listener(net: Net, old_ip: String?, old_port: u16, new_ip: String,
             err(e2) => SwitchResult.Lost { error: e, restore_error: e2 },
         },
     }
+}
+
+/// What a supervisor tells a server behind the gate once `gate_relisten` finishes: the actual
+/// `(port, host)` the gate is listening on (port 0 if lost, empty host for every address, CAL-964).
+pub fn gate_listen_line(port: u16, host: String) -> List<u8> {
+    return "gate-listen {port} {host}\n".to_bytes()
+}
+
+/// Extracts `gate-listen PORT HOST` lines from the whole lines at the start of `buf`, leaving
+/// other lines (such as holder signals) and any partial trailing line intact (CAL-964).
+pub fn split_gate_listen(buf: mut List<u8>) -> List<(u16, String)> {
+    var out = List<(u16, String)>()
+    var kept = List<u8>()
+    var from: usize = 0
+    loop {
+        let end = find_byte(buf, 10, from) else break
+        let line = String.from_utf8(buf[from..end]) ?? String()
+        var matched = false
+        if line.starts_with("gate-listen ") {
+            let rest = line[12..]
+            var port_str = rest.copy()
+            var host = String()
+            if let sp = rest.find(" ") {
+                port_str = rest[..sp]
+                host = rest[sp + 1..]
+            }
+            if let p = u16.parse(port_str) {
+                out.push((p, host))
+                matched = true
+            }
+        }
+        if not matched {
+            kept.extend(buf[from..end + 1])
+        }
+        from = end + 1
+    }
+    if out.is_empty() {
+        return out
+    }
+    kept.extend(buf[from..])
+    buf = kept
+    return out
 }
 
 // A signal's name on the holder's channel.
