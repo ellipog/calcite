@@ -1,0 +1,1790 @@
+/// Region-safety analysis and escalation for commands and data-pack functions (D51, CAL-1583).
+///
+/// A command runs inside its owning region actor only when this analyzer proves it cannot read or
+/// mutate state outside that region:
+///
+/// - Single-region fast path: when only one region exists in the server (and nothing exists outside
+///   it), every command is region-safe.
+/// - Always-escalated commands (`/gamerule`, `/difficulty`, `/time`, `/weather`, `/worldborder`,
+///   `/forceload`, `/setworldspawn`, `/bossbar`, scoreboard objective and team changes, `/reload`,
+///   `/datapack`, `/schedule`, `/tick`, `/stopwatch`, `/random`, `/tp`, `/teleport`,
+///   `/spreadplayers`, chat and broadcast commands, `/data ... storage`, `execute in` another
+///   dimension, score operations on non-local holders, etc.) escalate to the global phase.
+/// - `@s`, and positions or block arguments resolving to chunks owned by the caller's region, are
+///   region-safe; positions outside owned chunks escalate.
+/// - `@p` and `@n` are region-safe when the nearest match in the region is strictly closer than
+///   the distance to any other region (or outside chunk, when the global actor holds entities) in
+///   that dimension, and no other dimension can match.
+/// - `@a`, `@e` and `@r` are region-safe only with a `distance`, `dx`/`dy`/`dz`, or
+///   `limit`+`sort=nearest` bound proven to stay strictly inside the caller's owned chunks.
+/// - Data-pack functions are analyzed once per `/reload`: safe iff every command in the function
+///   and any transitively called static function is statically safe; macro functions always
+///   escalate.
+///
+/// Commands that cannot be proven region-safe are escalated through `Actor.escalate` and drained
+/// in deterministic order by `Regions.escalated`: same-tick global phase in input order for
+/// packet-phase player commands, and next-tick global phase for world-phase command blocks,
+/// command block minecarts and advancement reward functions.
+module server.command_safety
+
+import chat.component.{Argument, Component, Contents as TextContents, HoverEvent}
+import command.coordinates.{Coordinates}
+import command.dispatcher.{Holder}
+import command.selector.{Selector, Sorting, Test}
+import java.uuid.{Uuid}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.commands.{Condition, DamageFrom, DataAction, DataSource, DataTarget, DialogAction, ExecuteEnd, ExecuteStep, Facing, FunctionArgs, ItemAction, ItemFrom, ItemTarget, NumberFormatGiven, Parsed, ParticleGiven, PostEffectAction, ScoreboardAction, StoreTarget, TitleAction}
+import server.functions.{Function}
+import server.regions.{Actor, Contents, Owners}
+
+// Vanilla's `EntitySectionStorage.getEntities` expands query boxes by 2 blocks (`MAX_ENTITY_RADIUS`)
+// when choosing which chunk sections to visit.
+const ENTITY_QUERY_MARGIN: f64 = 2.0
+
+// Maximum coordinate magnitude accepted for exact chunk conversion without saturation distortion.
+const MAX_COORD: f64 = 2000000000.0
+
+// Vanilla's `EntitySelectorParser` uses `Integer.MAX_VALUE` for unbounded selectors (`@a`, `@e`).
+const UNBOUNDED_LIMIT: i32 = 2147483647
+
+/// Why a command could not be proven region-safe and must escalate to the global phase (D51).
+pub enum Reason {
+    AlwaysGlobal
+    OtherDimension
+    OutsideRegion
+    UnboundedSelector
+    NearestNotProven
+    NonLocalHolder
+    Storage
+    UnsafeFunction
+    UnknownPosition
+}
+
+/// Whether a command is provably region-safe or must escalate (D51).
+pub enum Verdict {
+    Safe
+    Escalate(Reason)
+}
+
+impl Verdict {
+    /// Whether the command may execute inside its owning region.
+    pub fn is_safe(self) -> bool {
+        return match self {
+            Verdict.Safe => true,
+            Verdict.Escalate(_) => false,
+        }
+    }
+
+    /// Why it escalated, or `none` if safe.
+    pub fn reason(self) -> Reason? {
+        return match self {
+            Verdict.Safe => none,
+            Verdict.Escalate(r) => some(r),
+        }
+    }
+}
+
+/// Outcome of routing a command inside a region actor.
+pub enum Route {
+    /// Provably region-safe: execute immediately in the calling region.
+    Local
+    /// Not provably region-safe: escalated to the global phase via `Actor.escalate`.
+    Escalated(Reason)
+}
+
+impl Route {
+    /// Whether the command stayed local to the region.
+    pub fn is_local(self) -> bool {
+        return match self {
+            Route.Local => true,
+            Route.Escalated(_) => false,
+        }
+    }
+}
+
+/// Execution origin of a command inside a region actor.
+pub struct Origin {
+    pub dim: usize
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub x_rot: f32 = 0.0f32
+    pub y_rot: f32 = 0.0f32
+}
+
+/// A command escalated from a region actor to the global phase (D51).
+pub enum EscalatedCommand {
+    /// A player command from the packet phase: player slot, raw command text, origin.
+    Player(usize, String, Origin)
+    /// A command block from the world phase: dimension, block coords, command text, origin.
+    CommandBlock(usize, i32, i32, i32, String, Origin)
+    /// A command block minecart from the world phase: dimension, entity ID, command text, origin.
+    CommandCart(usize, i32, String, Origin)
+    /// An advancement reward function from the world phase: player slot, function ID.
+    RewardFunction(usize, Identifier)
+}
+
+/// Local-region queries used by the D51 analyzer. Every method reads only the caller's own
+/// region state (never another region).
+pub interface LocalQuery {
+    /// Whether the online player named `name` belongs to this region.
+    fn has_player_named(self, name: String) -> bool
+
+    /// Whether the entity or player with UUID `id` belongs to this region.
+    fn has_uuid(self, id: Uuid) -> bool
+
+    /// Squared 3D distance from `(x, y, z)` to the `k`-th nearest entity (or player, when
+    /// `not s.entities`) in this region matching `s` (1-indexed: `k = 1` for `@p`/`@n`,
+    /// `k = s.most` for `limit=k,sort=nearest`), or `none` if fewer than `k` matches exist in
+    /// this region.
+    fn kth_nearest_sqr(self, s: Selector, x: f64, y: f64, z: f64, k: i32) -> f64?
+
+    /// Resolves a dimension identifier (such as `minecraft:overworld`) to its dimension index,
+    /// if the world has one.
+    fn dim_index(self, id: Identifier) -> usize?
+}
+
+/// Precomputed region-safety table for all loaded data-pack functions and function tags, built
+/// once per `/reload` (D51).
+pub struct FunctionSafety {
+    functions: Map<String, bool> = Map<String, bool>()
+    tags: Map<String, bool> = Map<String, bool>()
+}
+
+impl FunctionSafety {
+    /// An empty table, as when no data-pack functions are loaded.
+    pub fn empty() -> FunctionSafety {
+        return FunctionSafety()
+    }
+
+    /// Whether the static function `id` is region-safe. An unknown function ID does not exist
+    /// and fails locally without touching other regions.
+    pub fn is_function_safe(self, id: Identifier) -> bool {
+        return self.functions.get(id.to_string()) ?? true
+    }
+
+    /// Whether every function in the tag `id` is region-safe. An unknown tag has no functions.
+    pub fn is_tag_safe(self, id: Identifier) -> bool {
+        return self.tags.get(id.to_string()) ?? true
+    }
+
+    /// Whether calling `id` (as a tag when `is_tag` is `true`, else as a function) is region-safe.
+    pub fn is_call_safe(self, id: Identifier, is_tag: bool) -> bool {
+        if is_tag {
+            return self.is_tag_safe(id)
+        }
+        return self.is_function_safe(id)
+    }
+}
+
+/// Caller region metadata for D51 command safety checks (zero-copy alongside borrowed `Owners`
+/// and `FunctionSafety`).
+pub struct RegionScope {
+    pub region: u32
+    /// Whether `region` is the only region in the server and nothing exists outside it (for
+    /// example `regions.solo() == some(region)`): enables the single-region fast path.
+    pub single_region: bool = false
+    /// Whether the global actor (`GLOBAL`) currently owns entities or chunks outside regions.
+    pub global_has_contents: bool = false
+}
+
+impl RegionScope {
+    /// Whether the single-region fast path applies: only this region exists in the server and
+    /// nothing exists outside it.
+    pub fn is_single_region(self, owners: Owners) -> bool {
+        return self.single_region or (not self.global_has_contents and owners.sole_region() == some(self.region))
+    }
+}
+
+/// Deterministic `Actor.escalate` sequence key for a packet-phase command at `tick` with
+/// input-log position `input_seq` (D51).
+///
+/// Sorts after any world-phase escalations carried over from `tick - 1` and preserves exact
+/// `input_seq` order within `tick`'s global phase.
+pub fn packet_seq(tick: u64, input_seq: u32) -> u64 {
+    return (tick << 33) | u64(input_seq)
+}
+
+/// Deterministic `Actor.escalate` sequence key for a world-phase command at `tick` emitted by
+/// `actor_id` as its `ordinal`-th world-phase escalation this tick (D51).
+///
+/// Sorts before `tick + 1`'s packet-phase escalations when drained in the next tick's global
+/// phase, and preserves `(actor_id, ordinal)` order even if the originating region merges away
+/// at the barrier.
+pub fn world_seq(tick: u64, actor_id: u32, ordinal: u32) -> u64 {
+    let a = u64(actor_id & 0xFFFFFu32)
+    let o = u64(if ordinal > 0xFFFu32 { 0xFFFu32 } else { ordinal })
+    return (tick << 33) | (1u64 << 32) | (a << 12) | o
+}
+
+/// Routes a parsed command inside `actor`: if region-safe under `scope`, `owners`, `functions`
+/// and `local`, returns `Route.Local` so the region executes it directly; otherwise escalates
+/// `note` through `actor.escalate(seq, note)` and returns `Route.Escalated(reason)` (D51).
+pub fn route_command<C: Contents, M: Send, Q: LocalQuery>(
+    actor: mut Actor<C, M>,
+    cmd: Parsed,
+    origin: Origin,
+    scope: RegionScope,
+    owners: Owners,
+    functions: FunctionSafety,
+    local: Q,
+    seq: u64,
+    note: own M,
+) -> Route {
+    match analyze_command(cmd, origin, scope, owners, functions, local) {
+        Verdict.Safe => return Route.Local,
+        Verdict.Escalate(reason) => {
+            actor.escalate(seq, note)
+            return Route.Escalated(reason)
+        },
+    }
+}
+
+/// Routes a data-pack function call (such as an advancement reward function in the world phase)
+/// inside `actor`: if single-region or precomputed region-safe, returns `Route.Local`;
+/// otherwise escalates `note` through `actor.escalate(seq, note)` (D51).
+pub fn route_function<C: Contents, M: Send>(
+    actor: mut Actor<C, M>,
+    id: Identifier,
+    is_tag: bool,
+    scope: RegionScope,
+    owners: Owners,
+    functions: FunctionSafety,
+    seq: u64,
+    note: own M,
+) -> Route {
+    if scope.is_single_region(owners) or functions.is_call_safe(id, is_tag) {
+        return Route.Local
+    }
+    actor.escalate(seq, note)
+    return Route.Escalated(Reason.UnsafeFunction)
+}
+
+/// Precomputes `Function.region_safe` for every loaded function in `functions[base..]` once per
+/// `/reload` and builds the `FunctionSafety` lookup table (D51).
+///
+/// A function is region-safe iff it has no macro lines, every command in it is statically
+/// region-safe, and every statically called function or tag it transitively invokes is also
+/// region-safe. Cycles of mutually-safe functions remain safe (greatest fixed point).
+pub fn analyze_functions(functions: mut List<Function>, base: usize, names: Registry) -> FunctionSafety {
+    let n = if functions.len() > base { functions.len() - base } else { 0usize }
+    var safe = List<bool>()
+    var rev = List<List<usize>>()
+    for _ in 0..n {
+        safe.push(false)
+        rev.push(List<usize>())
+    }
+    var queue = List<usize>()
+    for i in 0..n {
+        if functions[base + i].is_macro() {
+            safe[i] = false
+            queue.push(i)
+            continue
+        }
+        var fn_safe = true
+        var deps = List<(Identifier, bool)>()
+        for line in functions[base + i].lines {
+            if not static_command_safe(line, mut deps) {
+                fn_safe = false
+                break
+            }
+        }
+        safe[i] = fn_safe
+        if not fn_safe {
+            queue.push(i)
+        } else {
+            for (dep_id, is_tag) in deps {
+                if is_tag {
+                    for target in names.tag_ids(dep_id) {
+                        let t = usize.wrap(target)
+                        if t < n {
+                            rev[t].push(i)
+                        }
+                    }
+                } else if let target = names.id(dep_id) {
+                    let t = usize.wrap(target)
+                    if t < n {
+                        rev[t].push(i)
+                    }
+                }
+            }
+        }
+    }
+    var head: usize = 0
+    while head < queue.len() {
+        let bad = queue[head]
+        head += 1
+        for caller in rev[bad] {
+            if safe[caller] {
+                safe[caller] = false
+                queue.push(caller)
+            }
+        }
+    }
+    var table = FunctionSafety()
+    for i in 0..n {
+        functions[base + i].region_safe = safe[i]
+        table.functions.insert(functions[base + i].id.to_string(), safe[i])
+    }
+    for tag in names.tags {
+        var tag_safe = true
+        for target in names.tag_ids(tag.name) {
+            let t = usize.wrap(target)
+            if t < n and not safe[t] {
+                tag_safe = false
+                break
+            }
+        }
+        table.tags.insert(tag.name.to_string(), tag_safe)
+    }
+    return table
+}
+
+/// Whether `cmd` executed from `origin` in `scope.region` is provably region-safe (D51).
+pub fn is_region_safe<Q: LocalQuery>(cmd: Parsed, origin: Origin, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> bool {
+    return analyze_command(cmd, origin, scope, owners, functions, local).is_safe()
+}
+
+/// Analyzes whether `cmd` executed from `origin` in `scope.region` stays inside the region (D51).
+pub fn analyze_command<Q: LocalQuery>(cmd: Parsed, origin: Origin, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
+    if scope.is_single_region(owners) {
+        return Verdict.Safe
+    }
+    let state = ExecState.from_origin(origin)
+    return check_parsed(cmd, state, scope, owners, functions, local)
+}
+
+// Tracked execution state through `execute` chains.
+//
+// `min_x..max_x` and `min_z..max_z` bound the horizontal execution position whenever `pos_bounded`
+// is true; when `pos_exact` is true, `(x, y, z)` is exact. `entity_box` bounds the executing
+// entity's position (for `execute at @s` after `execute as <sel>`).
+struct ExecState {
+    dim: usize
+    x: f64
+    y: f64
+    z: f64
+    x_rot: f32
+    y_rot: f32
+    min_x: f64
+    max_x: f64
+    min_z: f64
+    max_z: f64
+    pos_bounded: bool = true
+    pos_exact: bool = true
+    rot_exact: bool = true
+    anchored_eyes: bool = false
+    entity_exact: (f64, f64, f64)? = none
+    entity_box: (f64, f64, f64, f64)? = none
+    entity_rot: (f32, f32)? = none
+}
+
+impl ExecState {
+    fn from_origin(o: Origin) -> ExecState {
+        let finite = o.x.is_finite() and o.y.is_finite() and o.z.is_finite()
+        let rot_ok = o.x_rot.is_finite() and o.y_rot.is_finite()
+        return ExecState {
+            dim: o.dim,
+            x: o.x,
+            y: o.y,
+            z: o.z,
+            x_rot: o.x_rot,
+            y_rot: o.y_rot,
+            min_x: o.x,
+            max_x: o.x,
+            min_z: o.z,
+            max_z: o.z,
+            pos_bounded: finite,
+            pos_exact: finite,
+            rot_exact: rot_ok,
+            anchored_eyes: false,
+            entity_exact: if finite { some((o.x, o.y, o.z)) } else { none },
+            entity_box: if finite { some((o.x, o.x, o.z, o.z)) } else { none },
+            entity_rot: if rot_ok { some((o.x_rot, o.y_rot)) } else { none },
+        }
+    }
+}
+
+fn check_parsed<Q: LocalQuery>(cmd: Parsed, state: ExecState, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
+    return match cmd {
+        // Always-escalated global commands (docs/global-systems.md "Commands").
+        Parsed.GameRule(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Difficulty(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Time(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Weather(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.WorldBorder(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.ForceLoad(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.WorldSpawn(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.BossBar(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Team(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Reload => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.DataPack(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Schedule(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Tick(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Stopwatch(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Random(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.RandomReset(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Teleport(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.SpreadPlayers(_, _, _, _, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Dimension(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        // Chat and broadcast commands go through global ordering + fan-out.
+        Parsed.Me(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Msg(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Say(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.TellRaw(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.TeamMsg(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        // Server-wide player list, ops, bans, lifecycle, pregen, diagnostics, structure placement/locate.
+        Parsed.Kick(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Op(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Deop(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Ban(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.BanIp(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Pardon(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.PardonIp(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.BanList(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Whitelist(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.List(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.DefaultMode(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.IdleTimeout(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Transfer(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Save(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Stop => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Restart(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Update(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Upgrade(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.QuarantineList => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.QuarantineRelease(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Language(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Pregen(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Debug(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Perf(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Jfr(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.FetchProfile(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Test(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Waypoint(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Tps => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Mspt => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Health => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Profile(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.PlaceFeature(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.PlaceJigsaw(_, _, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.PlaceStructure(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.PlaceTemplate(_, _, _, _, _, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.LocateStructure(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.LocateBiome(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.LocatePoi(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Unrun(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        // Read-only or strictly `@s`-local commands.
+        Parsed.Version => Verdict.Safe,
+        Parsed.Seed => Verdict.Safe,
+        Parsed.Help(_) => Verdict.Safe,
+        Parsed.FlySpeed(_) => Verdict.Safe,
+        Parsed.Trigger(_, _) => Verdict.Safe,
+        Parsed.Return(_) => Verdict.Safe,
+        // Entity/player selector commands.
+        Parsed.GameMode(_, target) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.Kill(target) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.Clear(target, _, _) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.EffectGive(target, _, _, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.EffectClear(target, _) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.Experience(_, target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Give(target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Enchant(target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Recipe(_, target, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Attribute(target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Advancement(grant, target, _, _, _) => if grant {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        } else {
+            check_selector(target, state, scope, owners, local)
+        },
+        Parsed.Tag(target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Title(target, action) => if title_action_is_static(action) {
+            check_selector(target, state, scope, owners, local)
+        } else {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        },
+        Parsed.Swing(target, _, _, _) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.Ride(target, vehicle) => combine(check_selector(target, state, scope, owners, local), check_opt_selector(vehicle, state, scope, owners, local)),
+        Parsed.Rotate(target, _, facing) => combine(check_selector(target, state, scope, owners, local), check_opt_facing(facing, state, scope, owners, local)),
+        Parsed.Damage(target, _, _, from) => combine(check_selector(target, state, scope, owners, local), check_damage_from(from, state, scope, owners, local)),
+        Parsed.Spectate(target, player) => combine(check_opt_selector(target, state, scope, owners, local), check_opt_selector(player, state, scope, owners, local)),
+        Parsed.SpawnPoint(target, _, _) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.PlaySound(_, _, target, _, _, _, _) => check_opt_selector(target, state, scope, owners, local),
+        Parsed.StopSound(target, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Particle(given) => check_particle(given, state, scope, owners, local),
+        Parsed.Dialog(action) => check_dialog(action, state, scope, owners, local),
+        Parsed.PostEffect(action) => check_post_effect(action, state, scope, owners, local),
+        // Block and position commands.
+        Parsed.SetBlock(pos, _, _) => check_coords(pos, state, scope, owners),
+        Parsed.Summon(_, pos, _) => match pos {
+            some(c) => check_coords(c, state, scope, owners),
+            none => check_current_pos(state, scope, owners),
+        },
+        Parsed.Fill(from, to, _, _, _) => check_box_coords(from, to, state, scope, owners),
+        Parsed.FillBiome(from, to, _, _) => check_box_coords(from, to, state, scope, owners),
+        Parsed.Clone(from_dim, begin, end, to_dim, dest, _, _, _) => check_clone(from_dim, begin, end, to_dim, dest, state, scope, owners, local),
+        // Scoreboard, data, item, loot, compute, function, execute.
+        Parsed.Scoreboard(action) => check_scoreboard(action, state, scope, owners, local),
+        Parsed.Data(action) => check_data_action(action, state, scope, owners, local),
+        Parsed.Item(action) => check_item_action(action, state, scope, owners, local),
+        Parsed.Loot(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Compute(_, _, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Function(id, is_tag, args) => check_function_call(id, is_tag, args, state, scope, owners, functions, local),
+        Parsed.Execute(steps, end) => check_execute(steps, end, state, scope, owners, functions, local),
+    }
+}
+
+fn combine(a: Verdict, b: Verdict) -> Verdict {
+    return match a {
+        Verdict.Safe => b,
+        other => other,
+    }
+}
+
+fn check_opt_selector<Q: LocalQuery>(sel: Selector?, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match sel {
+        some(s) => check_selector(s, state, scope, owners, local),
+        none => Verdict.Safe,
+    }
+}
+
+fn check_opt_facing<Q: LocalQuery>(facing: Facing?, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match facing {
+        some(Facing.Entity(s, _)) => check_selector(s, state, scope, owners, local),
+        _ => Verdict.Safe,
+    }
+}
+
+fn check_damage_from<Q: LocalQuery>(from: DamageFrom, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match from {
+        DamageFrom.Nowhere => Verdict.Safe,
+        DamageFrom.At(_) => Verdict.Safe,
+        DamageFrom.By(dealer, cause) => combine(check_selector(dealer, state, scope, owners, local), check_opt_selector(cause, state, scope, owners, local)),
+    }
+}
+
+fn check_dialog<Q: LocalQuery>(action: DialogAction, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match action {
+        DialogAction.Show(s, _) => check_selector(s, state, scope, owners, local),
+        DialogAction.Clear(s) => check_selector(s, state, scope, owners, local),
+    }
+}
+
+fn check_post_effect<Q: LocalQuery>(action: PostEffectAction, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match action {
+        PostEffectAction.Add(s, _) => check_selector(s, state, scope, owners, local),
+        PostEffectAction.Remove(s, _) => check_selector(s, state, scope, owners, local),
+        PostEffectAction.Clear(s) => check_selector(s, state, scope, owners, local),
+        PostEffectAction.List(s) => check_selector(s, state, scope, owners, local),
+    }
+}
+
+fn check_particle<Q: LocalQuery>(given: ParticleGiven, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    if let viewers = given.viewers {
+        return check_selector(viewers, state, scope, owners, local)
+    }
+    // Without explicit viewers, vanilla broadcasts to players in the dimension (512 blocks when
+    // forced, 32 blocks otherwise). With `MERGE_DISTANCE = 9` chunks (144 blocks), an unforced
+    // particle at a position owned by this region cannot reach another region's players.
+    if owners.sole(state.dim) == some(scope.region) {
+        return Verdict.Safe
+    }
+    if given.force {
+        return Verdict.Escalate(Reason.OutsideRegion)
+    }
+    return match given.at {
+        some(c) => check_coords(c, state, scope, owners),
+        none => check_current_pos(state, scope, owners),
+    }
+}
+
+fn check_scoreboard<Q: LocalQuery>(action: ScoreboardAction, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match action {
+        ScoreboardAction.ListObjectives => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.AddObjective(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.RemoveObjective(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.SetDisplay(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.DisplayName(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.RenderType(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.AutoUpdate(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.ObjectiveFormat(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        ScoreboardAction.ListHolders(h) => match h {
+            some(holder) => check_holder(holder, state, scope, owners, local),
+            none => Verdict.Escalate(Reason.NonLocalHolder),
+        },
+        ScoreboardAction.Get(h, _) => check_holder(h, state, scope, owners, local),
+        ScoreboardAction.Change(_, h, _, _) => check_holder(h, state, scope, owners, local),
+        ScoreboardAction.Reset(h, _) => check_holder(h, state, scope, owners, local),
+        ScoreboardAction.Enable(h, _) => check_holder(h, state, scope, owners, local),
+        ScoreboardAction.ScoreName(h, _, name) => {
+            let name_ok = match name {
+                some(c) => component_is_static(c),
+                none => true,
+            }
+            if name_ok {
+                check_holder(h, state, scope, owners, local)
+            } else {
+                Verdict.Escalate(Reason.AlwaysGlobal)
+            }
+        },
+        ScoreboardAction.ScoreFormat(h, _, format) => if number_format_is_static(format) {
+            check_holder(h, state, scope, owners, local)
+        } else {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        },
+        ScoreboardAction.Operation(target, _, _, source, _) => combine(check_holder(target, state, scope, owners, local), check_holder(source, state, scope, owners, local)),
+    }
+}
+
+fn check_holder<Q: LocalQuery>(holder: Holder, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match holder {
+        Holder.Picked(s) => check_selector(s, state, scope, owners, local),
+        Holder.Named(name) => {
+            if name == "*" or name.starts_with("#") {
+                return Verdict.Escalate(Reason.NonLocalHolder)
+            }
+            if let id = Uuid.parse(name) {
+                if local.has_uuid(id) and not owners.has_other_dim_regions(state.dim) {
+                    return Verdict.Safe
+                }
+                return Verdict.Escalate(Reason.NonLocalHolder)
+            }
+            if local.has_player_named(name) {
+                return Verdict.Safe
+            }
+            return Verdict.Escalate(Reason.NonLocalHolder)
+        },
+    }
+}
+
+fn check_data_target<Q: LocalQuery>(target: DataTarget, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match target {
+        DataTarget.Storage(_) => Verdict.Escalate(Reason.Storage),
+        DataTarget.Entity(s) => check_selector(s, state, scope, owners, local),
+        DataTarget.Block(c) => check_coords(c, state, scope, owners),
+    }
+}
+
+fn check_data_source<Q: LocalQuery>(source: DataSource, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match source {
+        DataSource.From(t, _) => check_data_target(t, state, scope, owners, local),
+        DataSource.Text(t, _, _, _) => check_data_target(t, state, scope, owners, local),
+        DataSource.Value(_) => Verdict.Safe,
+        DataSource.Compute(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+    }
+}
+
+fn check_data_action<Q: LocalQuery>(action: DataAction, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match action {
+        DataAction.Merge(t, _) => check_data_target(t, state, scope, owners, local),
+        DataAction.Get(t, _, _) => check_data_target(t, state, scope, owners, local),
+        DataAction.Remove(t, _) => check_data_target(t, state, scope, owners, local),
+        DataAction.Modify(t, _, _, s) => combine(check_data_target(t, state, scope, owners, local), check_data_source(s, state, scope, owners, local)),
+    }
+}
+
+fn check_item_target<Q: LocalQuery>(target: ItemTarget, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match target {
+        ItemTarget.Block(c) => check_coords(c, state, scope, owners),
+        ItemTarget.Entity(s) => check_selector(s, state, scope, owners, local),
+    }
+}
+
+fn check_item_action<Q: LocalQuery>(action: ItemAction, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match action {
+        ItemAction.Set(_, target, _, from) => {
+            let first = check_item_target(target, state, scope, owners, local)
+            let second = match from {
+                ItemFrom.With(_, _) => Verdict.Safe,
+                ItemFrom.From(src, _, modifier) => match modifier {
+                    some(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+                    none => check_item_target(src, state, scope, owners, local),
+                },
+            }
+            combine(first, second)
+        },
+        ItemAction.Modify(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+    }
+}
+
+fn check_function_call<Q: LocalQuery>(id: Identifier, is_tag: bool, args: FunctionArgs, state: ExecState, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
+    let args_v = match args {
+        FunctionArgs.None => Verdict.Safe,
+        FunctionArgs.Given(_) => Verdict.Safe,
+        FunctionArgs.With(target, _) => check_data_target(target, state, scope, owners, local),
+    }
+    if not args_v.is_safe() {
+        return args_v
+    }
+    if not functions.is_call_safe(id, is_tag) {
+        return Verdict.Escalate(Reason.UnsafeFunction)
+    }
+    // A statically safe function may use zero-offset relative coordinates (`~ ~ ~`), which requires
+    // the current execution position to be inside the caller's owned chunks.
+    return check_current_pos(state, scope, owners)
+}
+
+fn check_clone<Q: LocalQuery>(
+    from_dim: Identifier?,
+    begin: Coordinates,
+    end: Coordinates,
+    to_dim: Identifier?,
+    dest: Coordinates,
+    state: ExecState,
+    scope: RegionScope,
+    owners: Owners,
+    local: Q,
+) -> Verdict {
+    if let d = from_dim {
+        if local.dim_index(d) != some(state.dim) {
+            return Verdict.Escalate(Reason.OtherDimension)
+        }
+    }
+    if let d = to_dim {
+        if local.dim_index(d) != some(state.dim) {
+            return Verdict.Escalate(Reason.OtherDimension)
+        }
+    }
+    return check_blocks_region(begin, end, dest, state, scope, owners)
+}
+
+fn check_blocks_region(begin: Coordinates, end: Coordinates, dest: Coordinates, state: ExecState, scope: RegionScope, owners: Owners) -> Verdict {
+    let a = resolve_coords_box(state, begin) else return Verdict.Escalate(Reason.UnknownPosition)
+    let b = resolve_coords_box(state, end) else return Verdict.Escalate(Reason.UnknownPosition)
+    let sx0 = a.0.min(b.0)
+    let sx1 = a.1.max(b.1)
+    let sz0 = a.2.min(b.2)
+    let sz1 = a.3.max(b.3)
+    let src_v = check_block_box(sx0, sx1, sz0, sz1, state.dim, scope, owners)
+    if not src_v.is_safe() {
+        return src_v
+    }
+    let d = resolve_coords_box(state, dest) else return Verdict.Escalate(Reason.UnknownPosition)
+    let span_x = sx1.floor() - sx0.floor()
+    let span_z = sz1.floor() - sz0.floor()
+    return check_block_box(d.0.floor(), d.1.floor() + span_x, d.2.floor(), d.3.floor() + span_z, state.dim, scope, owners)
+}
+
+fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start: ExecState, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
+    var state = start
+    for step in steps {
+        match step {
+            ExecuteStep.As(s) => {
+                let (v, sel_box) = check_selector_with_box(s, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+                if not s.current {
+                    state.entity_exact = none
+                    state.entity_box = sel_box
+                    state.entity_rot = none
+                }
+            },
+            ExecuteStep.At(s) => {
+                let (v, sel_box) = check_selector_with_box(s, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+                if s.current {
+                    if let (ex, ey, ez) = state.entity_exact {
+                        state.x = ex
+                        state.y = ey
+                        state.z = ez
+                        state.min_x = ex
+                        state.max_x = ex
+                        state.min_z = ez
+                        state.max_z = ez
+                        state.pos_bounded = true
+                        state.pos_exact = true
+                        if let (rx, ry) = state.entity_rot {
+                            state.x_rot = rx
+                            state.y_rot = ry
+                            state.rot_exact = true
+                        } else {
+                            state.rot_exact = false
+                        }
+                    } else if let b = state.entity_box {
+                        state.min_x = b.0
+                        state.max_x = b.1
+                        state.min_z = b.2
+                        state.max_z = b.3
+                        state.pos_bounded = true
+                        state.pos_exact = false
+                        state.rot_exact = false
+                    } else {
+                        state.pos_bounded = false
+                        state.pos_exact = false
+                        state.rot_exact = false
+                    }
+                } else if let b = sel_box {
+                    state.min_x = b.0
+                    state.max_x = b.1
+                    state.min_z = b.2
+                    state.max_z = b.3
+                    state.pos_bounded = true
+                    state.pos_exact = false
+                    state.rot_exact = false
+                } else {
+                    state.pos_bounded = false
+                    state.pos_exact = false
+                    state.rot_exact = false
+                }
+            },
+            ExecuteStep.Positioned(c) => {
+                state = apply_positioned(state, c)
+            },
+            ExecuteStep.PositionedAs(s) => {
+                let (v, sel_box) = check_selector_with_box(s, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+                if s.current {
+                    if let (ex, ey, ez) = state.entity_exact {
+                        state.x = ex
+                        state.y = ey
+                        state.z = ez
+                        state.min_x = ex
+                        state.max_x = ex
+                        state.min_z = ez
+                        state.max_z = ez
+                        state.pos_bounded = true
+                        state.pos_exact = true
+                    } else if let b = state.entity_box {
+                        state.min_x = b.0
+                        state.max_x = b.1
+                        state.min_z = b.2
+                        state.max_z = b.3
+                        state.pos_bounded = true
+                        state.pos_exact = false
+                    } else {
+                        state.pos_bounded = false
+                        state.pos_exact = false
+                    }
+                } else if let b = sel_box {
+                    state.min_x = b.0
+                    state.max_x = b.1
+                    state.min_z = b.2
+                    state.max_z = b.3
+                    state.pos_bounded = true
+                    state.pos_exact = false
+                } else {
+                    state.pos_bounded = false
+                    state.pos_exact = false
+                }
+            },
+            ExecuteStep.Over(_) => {
+                let v = check_current_pos(state, scope, owners)
+                if not v.is_safe() {
+                    return v
+                }
+                state.pos_exact = false
+            },
+            ExecuteStep.Rotated(c) => {
+                if state.rot_exact {
+                    let (nx, ny) = c.turn(state.x_rot, state.y_rot)
+                    if nx.is_finite() and ny.is_finite() {
+                        state.x_rot = nx
+                        state.y_rot = ny
+                    } else {
+                        state.rot_exact = false
+                    }
+                } else {
+                    let (rx, ry, _) = c.relative()
+                    if not rx and not ry {
+                        let (nx, ny) = c.turn(0.0f32, 0.0f32)
+                        if nx.is_finite() and ny.is_finite() {
+                            state.x_rot = nx
+                            state.y_rot = ny
+                            state.rot_exact = true
+                        }
+                    }
+                }
+            },
+            ExecuteStep.RotatedAs(s) => {
+                let v = check_selector(s, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+                if s.current {
+                    if let (rx, ry) = state.entity_rot {
+                        state.x_rot = rx
+                        state.y_rot = ry
+                        state.rot_exact = true
+                    } else {
+                        state.rot_exact = false
+                    }
+                } else {
+                    state.rot_exact = false
+                }
+            },
+            ExecuteStep.Facing(_) => {
+                state.rot_exact = false
+            },
+            ExecuteStep.FacingEntity(s, _) => {
+                let v = check_selector(s, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+                state.rot_exact = false
+            },
+            ExecuteStep.Align(mask) => {
+                if state.pos_bounded {
+                    if mask & 1 != 0 {
+                        state.x = state.x.floor()
+                        state.min_x = state.min_x.floor()
+                        state.max_x = state.max_x.floor()
+                    }
+                    if mask & 2 != 0 {
+                        state.y = state.y.floor()
+                    }
+                    if mask & 4 != 0 {
+                        state.z = state.z.floor()
+                        state.min_z = state.min_z.floor()
+                        state.max_z = state.max_z.floor()
+                    }
+                }
+            },
+            ExecuteStep.Anchored(eyes) => {
+                state.anchored_eyes = eyes
+            },
+            ExecuteStep.In(id) => {
+                if local.dim_index(id) != some(state.dim) {
+                    return Verdict.Escalate(Reason.OtherDimension)
+                }
+            },
+            ExecuteStep.Test(_, cond) => {
+                let v = check_condition(cond, state, scope, owners, functions, local)
+                if not v.is_safe() {
+                    return v
+                }
+            },
+            ExecuteStep.Store(_, target) => {
+                let v = check_store_target(target, state, scope, owners, local)
+                if not v.is_safe() {
+                    return v
+                }
+            },
+            ExecuteStep.ReturnRun => {},
+            ExecuteStep.On(relation) => {
+                // Vehicles and passengers move between regions together (docs/global-systems.md).
+                // Other relations (`owner`, `origin`, `attacker`, `target`, `leasher`) may cross
+                // regions.
+                if relation != "passengers" and relation != "vehicle" and relation != "controller" {
+                    return Verdict.Escalate(Reason.OutsideRegion)
+                }
+                state.entity_exact = none
+                state.entity_box = none
+                state.entity_rot = none
+            },
+            ExecuteStep.Summon(_) => {
+                let v = check_current_pos(state, scope, owners)
+                if not v.is_safe() {
+                    return v
+                }
+                state.entity_exact = if state.pos_exact { some((state.x, state.y, state.z)) } else { none }
+                state.entity_box = if state.pos_bounded { some((state.min_x, state.max_x, state.min_z, state.max_z)) } else { none }
+                state.entity_rot = none
+            },
+        }
+    }
+    return match end {
+        ExecuteEnd.Run(inner) => check_parsed(inner.value, state, scope, owners, functions, local),
+        ExecuteEnd.Test(_, cond) => check_condition(cond, state, scope, owners, functions, local),
+    }
+}
+
+fn check_condition<Q: LocalQuery>(cond: Condition, state: ExecState, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
+    return match cond {
+        Condition.Block(c, _) => check_coords(c, state, scope, owners),
+        Condition.Blocks(from, to, dest, _) => check_blocks_region(from, to, dest, state, scope, owners),
+        Condition.Entity(s) => check_selector(s, state, scope, owners, local),
+        Condition.Score(h1, _, _, h2, _) => combine(check_holder(h1, state, scope, owners, local), check_holder(h2, state, scope, owners, local)),
+        Condition.Matches(h, _, _) => check_holder(h, state, scope, owners, local),
+        Condition.Data(t, _) => check_data_target(t, state, scope, owners, local),
+        Condition.Dimension(_) => Verdict.Safe,
+        Condition.Loaded(c) => check_coords(c, state, scope, owners),
+        Condition.Predicate(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Condition.Items(target, _, _) => check_item_target(target, state, scope, owners, local),
+        Condition.Slots(target, _) => check_item_target(target, state, scope, owners, local),
+        Condition.Biome(c, _, _) => check_coords(c, state, scope, owners),
+        Condition.Stopwatch(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Condition.Function(id, is_tag) => {
+            if not functions.is_call_safe(id, is_tag) {
+                return Verdict.Escalate(Reason.UnsafeFunction)
+            }
+            return check_current_pos(state, scope, owners)
+        },
+    }
+}
+
+fn check_store_target<Q: LocalQuery>(target: StoreTarget, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    return match target {
+        StoreTarget.Score(h, _) => check_holder(h, state, scope, owners, local),
+        StoreTarget.Bossbar(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        StoreTarget.Data(t, _, _, _) => check_data_target(t, state, scope, owners, local),
+    }
+}
+
+fn check_selector<Q: LocalQuery>(s: Selector, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
+    let (v, _) = check_selector_with_box(s, state, scope, owners, local)
+    return v
+}
+
+// Checks a selector and, when proven safe with a horizontal bound wholly inside the region, also
+// returns that horizontal box `(min_x, max_x, min_z, max_z)` for subsequent `execute at` steps.
+fn check_selector_with_box<Q: LocalQuery>(s: Selector, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> (Verdict, (f64, f64, f64, f64)?) {
+    if selector_has_predicate(s) {
+        return (Verdict.Escalate(Reason.AlwaysGlobal), none)
+    }
+    // `@s`: only the executing entity itself, always owned by this region.
+    if s.current {
+        return (Verdict.Safe, state.entity_box)
+    }
+    // Named player (`give Alice diamond`).
+    if let name = s.player {
+        if local.has_player_named(name) {
+            return (Verdict.Safe, none)
+        }
+        return (Verdict.Escalate(Reason.OutsideRegion), none)
+    }
+    // Explicit UUID.
+    if let id = s.uuid {
+        if local.has_uuid(id) and not owners.has_other_dim_regions(state.dim) {
+            return (Verdict.Safe, none)
+        }
+        return (Verdict.Escalate(Reason.OutsideRegion), none)
+    }
+    // Spatial bound via `distance=..max` or `dx`/`dy`/`dz`: `s.area()` is only present when the
+    // selector is `world_limited` and has an upper spatial bound.
+    if let area = s.area() {
+        let (x0, _, z0, x1, _, z1) = area
+        if let origin_box = selector_origin_box(s, state) {
+            let min_x = origin_box.0 + x0 - ENTITY_QUERY_MARGIN
+            let max_x = origin_box.1 + x1 + ENTITY_QUERY_MARGIN
+            let min_z = origin_box.2 + z0 - ENTITY_QUERY_MARGIN
+            let max_z = origin_box.3 + z1 + ENTITY_QUERY_MARGIN
+            if check_block_box(min_x, max_x, min_z, max_z, state.dim, scope, owners).is_safe() {
+                // Only a finite `distance=..far` upper bound constrains matched entity centers;
+                // `dx`/`dy`/`dz` matches by AABB intersection across the visited chunks, where
+                // large or scaled entities can sit anywhere inside those chunks.
+                let sel_box: (f64, f64, f64, f64)? = match s.distance {
+                    some(d) => match d.max {
+                        some(far) => if far.is_finite() and far >= 0.0 {
+                            some((origin_box.0 - far, origin_box.1 + far, origin_box.2 - far, origin_box.3 + far))
+                        } else {
+                            none
+                        },
+                        none => none,
+                    },
+                    none => none,
+                }
+                return (Verdict.Safe, sel_box)
+            }
+            // If this isn't a bounded `sort=nearest` selector, crossing outside owned chunks escalates.
+            if s.order != Sorting.Nearest or s.most <= 0 or s.most >= UNBOUNDED_LIMIT {
+                return (Verdict.Escalate(Reason.OutsideRegion), none)
+            }
+        } else if s.order != Sorting.Nearest or s.most <= 0 or s.most >= UNBOUNDED_LIMIT {
+            return (Verdict.Escalate(Reason.UnknownPosition), none)
+        }
+    }
+    // Sole region in this dimension with a world-limited selector (`x=`/`y=`/`z=`/`distance=min..`):
+    // vanilla searches only `state.dim`, and this region owns every chunk in `state.dim`.
+    if s.world_limited and owners.sole(state.dim) == some(scope.region) {
+        return (Verdict.Safe, none)
+    }
+    // Nearest-match proof for `@p`, `@n`, and `limit=k,sort=nearest` on `@a`/`@e`/`@r`.
+    if s.order == Sorting.Nearest and s.most > 0 and s.most < UNBOUNDED_LIMIT {
+        // Without `world_limited`, vanilla searches all dimensions; escalate if another dimension
+        // has regions (or if the global actor may hold entities outside this dimension).
+        if not s.world_limited and (owners.has_other_dim_regions(state.dim) or (s.entities and scope.global_has_contents)) {
+            return (Verdict.Escalate(Reason.NearestNotProven), none)
+        }
+        let origin = selector_exact_origin(s, state) else return (Verdict.Escalate(Reason.UnknownPosition), none)
+        let (ox, oy, oz) = origin
+        // External distance lower bound: for players (`not s.entities`), every player in `dim`
+        // lives in a region, so the nearest external player is at least as far as the nearest
+        // other region. For non-player entities, if `GLOBAL` may hold entities in unclaimed
+        // chunks, compare against the distance to any unowned chunk; otherwise compare against
+        // the nearest other region.
+        let external = if s.entities and scope.global_has_contents {
+            owners.distance_to_outside_sqr(state.dim, scope.region, ox, oz)
+        } else {
+            owners.distance_to_other_region_sqr(state.dim, scope.region, ox, oz)
+        }
+        let limit_sqr = match external {
+            some(d) => d,
+            // No other region (and no external global entity) exists in `state.dim`.
+            none => return (Verdict.Safe, none),
+        }
+        let kth = local.kth_nearest_sqr(s, ox, oy, oz, s.most) else return (Verdict.Escalate(Reason.NearestNotProven), none)
+        if kth.is_finite() and kth < limit_sqr {
+            return (Verdict.Safe, none)
+        }
+        return (Verdict.Escalate(Reason.NearestNotProven), none)
+    }
+    return (Verdict.Escalate(Reason.UnboundedSelector), none)
+}
+
+fn selector_origin_box(s: Selector, state: ExecState) -> (f64, f64, f64, f64)? {
+    var min_x = 0.0
+    var max_x = 0.0
+    if let vx = s.x {
+        if not vx.is_finite() {
+            return none
+        }
+        min_x = vx
+        max_x = vx
+    } else if state.pos_bounded {
+        min_x = state.min_x
+        max_x = state.max_x
+    } else {
+        return none
+    }
+    var min_z = 0.0
+    var max_z = 0.0
+    if let vz = s.z {
+        if not vz.is_finite() {
+            return none
+        }
+        min_z = vz
+        max_z = vz
+    } else if state.pos_bounded {
+        min_z = state.min_z
+        max_z = state.max_z
+    } else {
+        return none
+    }
+    return some((min_x, max_x, min_z, max_z))
+}
+
+fn selector_exact_origin(s: Selector, state: ExecState) -> (f64, f64, f64)? {
+    let x = match s.x {
+        some(v) => v,
+        none => if state.pos_exact { state.x } else { return none },
+    }
+    let y = match s.y {
+        some(v) => v,
+        none => if state.pos_exact { state.y } else { return none },
+    }
+    let z = match s.z {
+        some(v) => v,
+        none => if state.pos_exact { state.z } else { return none },
+    }
+    if not (x.is_finite() and y.is_finite() and z.is_finite()) {
+        return none
+    }
+    return some((x, y, z))
+}
+
+fn apply_positioned(state: ExecState, c: Coordinates) -> ExecState {
+    var next = state
+    next.anchored_eyes = false
+    match c {
+        Coordinates.World(cx, cy, cz) => {
+            if not (cx.value.is_finite() and cy.value.is_finite() and cz.value.is_finite()) {
+                next.pos_bounded = false
+                next.pos_exact = false
+                return next
+            }
+            if not cx.relative and not cz.relative {
+                next.x = cx.value
+                next.min_x = cx.value
+                next.max_x = cx.value
+                next.z = cz.value
+                next.min_z = cz.value
+                next.max_z = cz.value
+                next.pos_bounded = true
+                if not cy.relative {
+                    next.y = cy.value
+                    next.pos_exact = true
+                } else if state.pos_exact {
+                    next.y = state.y + cy.value
+                    next.pos_exact = true
+                } else {
+                    next.pos_exact = false
+                }
+                return next
+            }
+            if not state.pos_bounded {
+                next.pos_bounded = false
+                next.pos_exact = false
+                return next
+            }
+            if cx.relative {
+                next.x = state.x + cx.value
+                next.min_x = state.min_x + cx.value
+                next.max_x = state.max_x + cx.value
+            } else {
+                next.x = cx.value
+                next.min_x = cx.value
+                next.max_x = cx.value
+            }
+            if cy.relative {
+                next.y = state.y + cy.value
+            } else {
+                next.y = cy.value
+            }
+            if cz.relative {
+                next.z = state.z + cz.value
+                next.min_z = state.min_z + cz.value
+                next.max_z = state.max_z + cz.value
+            } else {
+                next.z = cz.value
+                next.min_z = cz.value
+                next.max_z = cz.value
+            }
+            return next
+        },
+        Coordinates.Local(left, up, forwards) => {
+            if not (left.is_finite() and up.is_finite() and forwards.is_finite()) {
+                next.pos_bounded = false
+                next.pos_exact = false
+                return next
+            }
+            if state.pos_exact and state.rot_exact {
+                let (nx, ny, nz) = c.position(state.x, state.y, state.z, state.x_rot, state.y_rot)
+                if nx.is_finite() and ny.is_finite() and nz.is_finite() {
+                    next.x = nx
+                    next.y = ny
+                    next.z = nz
+                    next.min_x = nx
+                    next.max_x = nx
+                    next.min_z = nz
+                    next.max_z = nz
+                    next.pos_bounded = true
+                    next.pos_exact = not state.anchored_eyes
+                    return next
+                }
+            }
+            if state.pos_bounded {
+                let r = (left * left + up * up + forwards * forwards).sqrt()
+                if r.is_finite() {
+                    next.min_x = state.min_x - r
+                    next.max_x = state.max_x + r
+                    next.min_z = state.min_z - r
+                    next.max_z = state.max_z + r
+                    next.pos_bounded = true
+                    next.pos_exact = false
+                    return next
+                }
+            }
+            next.pos_bounded = false
+            next.pos_exact = false
+            return next
+        },
+        Coordinates.LocalXZ(left, forwards) => {
+            if not (left.is_finite() and forwards.is_finite()) {
+                next.pos_bounded = false
+                next.pos_exact = false
+                return next
+            }
+            if state.pos_exact and state.rot_exact {
+                let (nx, ny, nz) = c.position(state.x, state.y, state.z, state.x_rot, state.y_rot)
+                if nx.is_finite() and ny.is_finite() and nz.is_finite() {
+                    next.x = nx
+                    next.y = ny
+                    next.z = nz
+                    next.min_x = nx
+                    next.max_x = nx
+                    next.min_z = nz
+                    next.max_z = nz
+                    next.pos_bounded = true
+                    next.pos_exact = not state.anchored_eyes
+                    return next
+                }
+            }
+            if state.pos_bounded {
+                let r = (left * left + forwards * forwards).sqrt()
+                if r.is_finite() {
+                    next.min_x = state.min_x - r
+                    next.max_x = state.max_x + r
+                    next.min_z = state.min_z - r
+                    next.max_z = state.max_z + r
+                    next.pos_bounded = true
+                    next.pos_exact = false
+                    return next
+                }
+            }
+            next.pos_bounded = false
+            next.pos_exact = false
+            return next
+        },
+    }
+}
+
+fn resolve_coords_box(state: ExecState, c: Coordinates) -> (f64, f64, f64, f64)? {
+    let moved = apply_positioned(state, c)
+    if not moved.pos_bounded {
+        return none
+    }
+    return some((moved.min_x, moved.max_x, moved.min_z, moved.max_z))
+}
+
+fn check_current_pos(state: ExecState, scope: RegionScope, owners: Owners) -> Verdict {
+    if not state.pos_bounded {
+        return Verdict.Escalate(Reason.UnknownPosition)
+    }
+    return check_block_box(state.min_x, state.max_x, state.min_z, state.max_z, state.dim, scope, owners)
+}
+
+fn check_coords(c: Coordinates, state: ExecState, scope: RegionScope, owners: Owners) -> Verdict {
+    let box = resolve_coords_box(state, c) else return Verdict.Escalate(Reason.UnknownPosition)
+    return check_block_box(box.0, box.1, box.2, box.3, state.dim, scope, owners)
+}
+
+fn check_box_coords(from: Coordinates, to: Coordinates, state: ExecState, scope: RegionScope, owners: Owners) -> Verdict {
+    let a = resolve_coords_box(state, from) else return Verdict.Escalate(Reason.UnknownPosition)
+    let b = resolve_coords_box(state, to) else return Verdict.Escalate(Reason.UnknownPosition)
+    return check_block_box(a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3), state.dim, scope, owners)
+}
+
+fn chunk_of(v: f64) -> i32? {
+    if not v.is_finite() or v < -MAX_COORD or v > MAX_COORD {
+        return none
+    }
+    return some(i32.saturate(v.floor()) >> 4)
+}
+
+fn check_block_box(min_x: f64, max_x: f64, min_z: f64, max_z: f64, dim: usize, scope: RegionScope, owners: Owners) -> Verdict {
+    let cx0 = chunk_of(min_x) else return Verdict.Escalate(Reason.OutsideRegion)
+    let cx1 = chunk_of(max_x) else return Verdict.Escalate(Reason.OutsideRegion)
+    let cz0 = chunk_of(min_z) else return Verdict.Escalate(Reason.OutsideRegion)
+    let cz1 = chunk_of(max_z) else return Verdict.Escalate(Reason.OutsideRegion)
+    if owners.owns_chunk_box(dim, scope.region, cx0, cz0, cx1, cz1) {
+        return Verdict.Safe
+    }
+    return Verdict.Escalate(Reason.OutsideRegion)
+}
+
+fn selector_has_predicate(s: Selector) -> bool {
+    for t in s.tests {
+        match t {
+            Test.Predicate(_, _) => return true,
+            _ => {},
+        }
+    }
+    return false
+}
+
+fn component_is_static(c: Component) -> bool {
+    let contents_ok = match c.contents {
+        TextContents.Text(_) => true,
+        TextContents.Keybind(_) => true,
+        TextContents.Score(_) => false,
+        TextContents.Selector(_) => false,
+        TextContents.Nbt(_) => false,
+        TextContents.Translatable(t) => {
+            var args_ok = true
+            for a in t.args {
+                match a {
+                    Argument.Text(x) => if not component_is_static(x) {
+                        args_ok = false
+                        break
+                    },
+                    _ => {},
+                }
+            }
+            args_ok
+        },
+        TextContents.Object(o) => match o.fallback {
+            some(f) => component_is_static(f.value),
+            none => true,
+        },
+    }
+    if not contents_ok {
+        return false
+    }
+    for sibling in c.extra {
+        if not component_is_static(sibling) {
+            return false
+        }
+    }
+    match c.style.hover_event {
+        some(HoverEvent.ShowText(t)) => if not component_is_static(t.value) {
+            return false
+        },
+        some(HoverEvent.ShowEntity(e)) => if let n = e.name {
+            if not component_is_static(n.value) {
+                return false
+            }
+        },
+        _ => {},
+    }
+    return true
+}
+
+fn title_action_is_static(action: TitleAction) -> bool {
+    return match action {
+        TitleAction.Title(c) => component_is_static(c),
+        TitleAction.Subtitle(c) => component_is_static(c),
+        TitleAction.ActionBar(c) => component_is_static(c),
+        _ => true,
+    }
+}
+
+fn number_format_is_static(format: NumberFormatGiven?) -> bool {
+    return match format {
+        some(NumberFormatGiven.Fixed(c)) => component_is_static(c),
+        _ => true,
+    }
+}
+
+// --- Static function analysis (run once per `/reload`) ---
+
+struct StaticState {
+    // True while the horizontal position is guaranteed to stay in the caller's own block/chunk.
+    at_origin: bool = true
+}
+
+fn static_coords_safe(c: Coordinates, state: StaticState) -> bool {
+    if not state.at_origin {
+        return false
+    }
+    return match c {
+        Coordinates.World(cx, _, cz) => cx.relative and cx.value == 0.0 and cz.relative and cz.value == 0.0,
+        Coordinates.Local(left, up, forwards) => left == 0.0 and up == 0.0 and forwards == 0.0,
+        Coordinates.LocalXZ(left, forwards) => left == 0.0 and forwards == 0.0,
+    }
+}
+
+fn static_selector_safe(s: Selector) -> bool {
+    return s.current and not selector_has_predicate(s)
+}
+
+fn static_opt_selector_safe(sel: Selector?) -> bool {
+    return match sel {
+        some(s) => static_selector_safe(s),
+        none => true,
+    }
+}
+
+fn static_holder_safe(holder: Holder) -> bool {
+    return match holder {
+        Holder.Picked(s) => static_selector_safe(s),
+        Holder.Named(_) => false,
+    }
+}
+
+fn static_data_target_safe(target: DataTarget, state: StaticState) -> bool {
+    return match target {
+        DataTarget.Storage(_) => false,
+        DataTarget.Entity(s) => static_selector_safe(s),
+        DataTarget.Block(c) => static_coords_safe(c, state),
+    }
+}
+
+fn static_data_source_safe(source: DataSource, state: StaticState) -> bool {
+    return match source {
+        DataSource.From(t, _) => static_data_target_safe(t, state),
+        DataSource.Text(t, _, _, _) => static_data_target_safe(t, state),
+        DataSource.Value(_) => true,
+        DataSource.Compute(_, _, _) => false,
+    }
+}
+
+fn static_item_target_safe(target: ItemTarget, state: StaticState) -> bool {
+    return match target {
+        ItemTarget.Block(c) => static_coords_safe(c, state),
+        ItemTarget.Entity(s) => static_selector_safe(s),
+    }
+}
+
+fn static_command_safe(cmd: Parsed, deps: mut List<(Identifier, bool)>) -> bool {
+    return static_command_in(cmd, StaticState(), mut deps)
+}
+
+fn static_command_in(cmd: Parsed, state: StaticState, deps: mut List<(Identifier, bool)>) -> bool {
+    return match cmd {
+        Parsed.GameRule(_, _) => false,
+        Parsed.Difficulty(_) => false,
+        Parsed.Time(_, _) => false,
+        Parsed.Weather(_, _) => false,
+        Parsed.WorldBorder(_) => false,
+        Parsed.ForceLoad(_) => false,
+        Parsed.WorldSpawn(_, _) => false,
+        Parsed.BossBar(_) => false,
+        Parsed.Team(_) => false,
+        Parsed.Reload => false,
+        Parsed.DataPack(_) => false,
+        Parsed.Schedule(_) => false,
+        Parsed.Tick(_) => false,
+        Parsed.Stopwatch(_) => false,
+        Parsed.Random(_, _, _) => false,
+        Parsed.RandomReset(_, _) => false,
+        Parsed.Teleport(_, _) => false,
+        Parsed.SpreadPlayers(_, _, _, _, _, _) => false,
+        Parsed.Dimension(_, _) => false,
+        Parsed.Me(_) => false,
+        Parsed.Msg(_, _) => false,
+        Parsed.Say(_) => false,
+        Parsed.TellRaw(_, _) => false,
+        Parsed.TeamMsg(_) => false,
+        Parsed.Kick(_, _) => false,
+        Parsed.Op(_) => false,
+        Parsed.Deop(_) => false,
+        Parsed.Ban(_, _) => false,
+        Parsed.BanIp(_, _) => false,
+        Parsed.Pardon(_) => false,
+        Parsed.PardonIp(_) => false,
+        Parsed.BanList(_) => false,
+        Parsed.Whitelist(_) => false,
+        Parsed.List(_) => false,
+        Parsed.DefaultMode(_) => false,
+        Parsed.IdleTimeout(_) => false,
+        Parsed.Transfer(_, _, _) => false,
+        Parsed.Save(_) => false,
+        Parsed.Stop => false,
+        Parsed.Restart(_) => false,
+        Parsed.Update(_) => false,
+        Parsed.Upgrade(_) => false,
+        Parsed.QuarantineList => false,
+        Parsed.QuarantineRelease(_) => false,
+        Parsed.Language(_) => false,
+        Parsed.Pregen(_) => false,
+        Parsed.Debug(_) => false,
+        Parsed.Perf(_) => false,
+        Parsed.Jfr(_) => false,
+        Parsed.FetchProfile(_) => false,
+        Parsed.Test(_) => false,
+        Parsed.Waypoint(_) => false,
+        Parsed.Tps => false,
+        Parsed.Mspt => false,
+        Parsed.Health => false,
+        Parsed.Profile(_) => false,
+        Parsed.PlaceFeature(_, _) => false,
+        Parsed.PlaceJigsaw(_, _, _, _) => false,
+        Parsed.PlaceStructure(_, _) => false,
+        Parsed.PlaceTemplate(_, _, _, _, _, _, _) => false,
+        Parsed.LocateStructure(_, _) => false,
+        Parsed.LocateBiome(_, _) => false,
+        Parsed.LocatePoi(_, _) => false,
+        Parsed.Unrun(_) => false,
+        Parsed.Version => true,
+        Parsed.Seed => true,
+        Parsed.Help(_) => true,
+        Parsed.FlySpeed(_) => true,
+        Parsed.Trigger(_, _) => true,
+        Parsed.Return(_) => true,
+        Parsed.GameMode(_, target) => static_opt_selector_safe(target),
+        Parsed.Kill(target) => static_opt_selector_safe(target),
+        Parsed.Clear(target, _, _) => static_opt_selector_safe(target),
+        Parsed.EffectGive(target, _, _, _, _) => static_selector_safe(target),
+        Parsed.EffectClear(target, _) => static_opt_selector_safe(target),
+        Parsed.Experience(_, target, _, _) => static_selector_safe(target),
+        Parsed.Give(target, _, _) => static_selector_safe(target),
+        Parsed.Enchant(target, _, _) => static_selector_safe(target),
+        Parsed.Recipe(_, target, _) => static_selector_safe(target),
+        Parsed.Attribute(target, _, _) => static_selector_safe(target),
+        Parsed.Advancement(grant, target, _, _, _) => not grant and static_selector_safe(target),
+        Parsed.Tag(target, _, _) => static_selector_safe(target),
+        Parsed.Title(target, action) => static_selector_safe(target) and title_action_is_static(action),
+        Parsed.Swing(target, _, _, _) => static_opt_selector_safe(target),
+        Parsed.Ride(target, vehicle) => static_selector_safe(target) and static_opt_selector_safe(vehicle),
+        Parsed.Rotate(target, _, facing) => {
+            let f_ok = match facing {
+                some(Facing.Entity(s, _)) => static_selector_safe(s),
+                _ => true,
+            }
+            static_selector_safe(target) and f_ok
+        },
+        Parsed.Damage(target, _, _, from) => {
+            let from_ok = match from {
+                DamageFrom.Nowhere => true,
+                DamageFrom.At(_) => true,
+                DamageFrom.By(dealer, cause) => static_selector_safe(dealer) and static_opt_selector_safe(cause),
+            }
+            static_selector_safe(target) and from_ok
+        },
+        Parsed.Spectate(target, player) => static_opt_selector_safe(target) and static_opt_selector_safe(player),
+        Parsed.SpawnPoint(target, _, _) => static_opt_selector_safe(target),
+        Parsed.PlaySound(_, _, target, _, _, _, _) => static_opt_selector_safe(target),
+        Parsed.StopSound(target, _, _) => static_selector_safe(target),
+        Parsed.Particle(given) => match given.viewers {
+            some(s) => static_selector_safe(s),
+            none => not given.force and match given.at {
+                some(c) => static_coords_safe(c, state),
+                none => state.at_origin,
+            },
+        },
+        Parsed.Dialog(action) => match action {
+            DialogAction.Show(s, _) => static_selector_safe(s),
+            DialogAction.Clear(s) => static_selector_safe(s),
+        },
+        Parsed.PostEffect(action) => match action {
+            PostEffectAction.Add(s, _) => static_selector_safe(s),
+            PostEffectAction.Remove(s, _) => static_selector_safe(s),
+            PostEffectAction.Clear(s) => static_selector_safe(s),
+            PostEffectAction.List(s) => static_selector_safe(s),
+        },
+        Parsed.SetBlock(pos, _, _) => static_coords_safe(pos, state),
+        Parsed.Summon(_, pos, _) => match pos {
+            some(c) => static_coords_safe(c, state),
+            none => state.at_origin,
+        },
+        Parsed.Fill(from, to, _, _, _) => static_coords_safe(from, state) and static_coords_safe(to, state),
+        Parsed.FillBiome(from, to, _, _) => static_coords_safe(from, state) and static_coords_safe(to, state),
+        Parsed.Clone(from_dim, begin, end, to_dim, dest, _, _, _) => from_dim == none and to_dim == none and static_coords_safe(begin, state) and static_coords_safe(end, state) and static_coords_safe(dest, state),
+        Parsed.Scoreboard(action) => match action {
+            ScoreboardAction.ListObjectives => false,
+            ScoreboardAction.AddObjective(_, _, _) => false,
+            ScoreboardAction.RemoveObjective(_) => false,
+            ScoreboardAction.SetDisplay(_, _) => false,
+            ScoreboardAction.DisplayName(_, _) => false,
+            ScoreboardAction.RenderType(_, _) => false,
+            ScoreboardAction.AutoUpdate(_, _) => false,
+            ScoreboardAction.ObjectiveFormat(_, _) => false,
+            ScoreboardAction.ListHolders(h) => match h {
+                some(holder) => static_holder_safe(holder),
+                none => false,
+            },
+            ScoreboardAction.Get(h, _) => static_holder_safe(h),
+            ScoreboardAction.Change(_, h, _, _) => static_holder_safe(h),
+            ScoreboardAction.Reset(h, _) => static_holder_safe(h),
+            ScoreboardAction.Enable(h, _) => static_holder_safe(h),
+            ScoreboardAction.ScoreName(h, _, name) => static_holder_safe(h) and match name {
+                some(c) => component_is_static(c),
+                none => true,
+            },
+            ScoreboardAction.ScoreFormat(h, _, format) => static_holder_safe(h) and number_format_is_static(format),
+            ScoreboardAction.Operation(target, _, _, source, _) => static_holder_safe(target) and static_holder_safe(source),
+        },
+        Parsed.Data(action) => match action {
+            DataAction.Merge(t, _) => static_data_target_safe(t, state),
+            DataAction.Get(t, _, _) => static_data_target_safe(t, state),
+            DataAction.Remove(t, _) => static_data_target_safe(t, state),
+            DataAction.Modify(t, _, _, s) => static_data_target_safe(t, state) and static_data_source_safe(s, state),
+        },
+        Parsed.Item(action) => match action {
+            ItemAction.Set(_, target, _, from) => {
+                let from_ok = match from {
+                    ItemFrom.With(_, _) => true,
+                    ItemFrom.From(src, _, modifier) => modifier == none and static_item_target_safe(src, state),
+                }
+                static_item_target_safe(target, state) and from_ok
+            },
+            ItemAction.Modify(_, _, _) => false,
+        },
+        Parsed.Loot(_, _) => false,
+        Parsed.Compute(_, _, _, _) => false,
+        Parsed.Function(id, is_tag, args) => {
+            let args_ok = match args {
+                FunctionArgs.None => true,
+                FunctionArgs.Given(_) => true,
+                FunctionArgs.With(t, _) => static_data_target_safe(t, state),
+            }
+            if not args_ok or not state.at_origin {
+                return false
+            }
+            deps.push((id.copy(), is_tag))
+            true
+        },
+        Parsed.Execute(steps, end) => static_execute_safe(steps, end, state, mut deps),
+    }
+}
+
+fn static_execute_safe(steps: List<ExecuteStep>, end: ExecuteEnd, start: StaticState, deps: mut List<(Identifier, bool)>) -> bool {
+    var state = start
+    for step in steps {
+        match step {
+            ExecuteStep.As(s) => {
+                if not static_selector_safe(s) {
+                    return false
+                }
+            },
+            ExecuteStep.At(s) => {
+                if not static_selector_safe(s) {
+                    return false
+                }
+                state.at_origin = false
+            },
+            ExecuteStep.Positioned(c) => {
+                if not static_coords_safe(c, state) {
+                    state.at_origin = false
+                }
+            },
+            ExecuteStep.PositionedAs(s) => {
+                if not static_selector_safe(s) {
+                    return false
+                }
+                state.at_origin = false
+            },
+            ExecuteStep.Over(_) => {
+                if not state.at_origin {
+                    return false
+                }
+            },
+            ExecuteStep.Rotated(_) => {},
+            ExecuteStep.RotatedAs(s) => {
+                if not static_selector_safe(s) {
+                    return false
+                }
+            },
+            ExecuteStep.Facing(_) => {},
+            ExecuteStep.FacingEntity(s, _) => {
+                if not static_selector_safe(s) {
+                    return false
+                }
+            },
+            ExecuteStep.Align(_) => {},
+            ExecuteStep.Anchored(_) => {},
+            ExecuteStep.In(_) => return false,
+            ExecuteStep.Test(_, cond) => {
+                if not static_condition_safe(cond, state, mut deps) {
+                    return false
+                }
+            },
+            ExecuteStep.Store(_, target) => {
+                let target_ok = match target {
+                    StoreTarget.Score(h, _) => static_holder_safe(h),
+                    StoreTarget.Bossbar(_, _) => false,
+                    StoreTarget.Data(t, _, _, _) => static_data_target_safe(t, state),
+                }
+                if not target_ok {
+                    return false
+                }
+            },
+            ExecuteStep.ReturnRun => {},
+            ExecuteStep.On(relation) => {
+                if relation != "passengers" and relation != "vehicle" and relation != "controller" {
+                    return false
+                }
+            },
+            ExecuteStep.Summon(_) => {
+                if not state.at_origin {
+                    return false
+                }
+            },
+        }
+    }
+    return match end {
+        ExecuteEnd.Run(inner) => static_command_in(inner.value, state, mut deps),
+        ExecuteEnd.Test(_, cond) => static_condition_safe(cond, state, mut deps),
+    }
+}
+
+fn static_condition_safe(cond: Condition, state: StaticState, deps: mut List<(Identifier, bool)>) -> bool {
+    return match cond {
+        Condition.Block(c, _) => static_coords_safe(c, state),
+        Condition.Blocks(from, to, dest, _) => static_coords_safe(from, state) and static_coords_safe(to, state) and static_coords_safe(dest, state),
+        Condition.Entity(s) => static_selector_safe(s),
+        Condition.Score(h1, _, _, h2, _) => static_holder_safe(h1) and static_holder_safe(h2),
+        Condition.Matches(h, _, _) => static_holder_safe(h),
+        Condition.Data(t, _) => static_data_target_safe(t, state),
+        Condition.Dimension(_) => true,
+        Condition.Loaded(c) => static_coords_safe(c, state),
+        Condition.Predicate(_) => false,
+        Condition.Items(t, _, _) => static_item_target_safe(t, state),
+        Condition.Slots(t, _) => static_item_target_safe(t, state),
+        Condition.Biome(c, _, _) => static_coords_safe(c, state),
+        Condition.Stopwatch(_, _) => false,
+        Condition.Function(id, is_tag) => {
+            if not state.at_origin {
+                return false
+            }
+            deps.push((id.copy(), is_tag))
+            true
+        },
+    }
+}
