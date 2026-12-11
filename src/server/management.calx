@@ -84,6 +84,8 @@ pub struct Management {
     pub threads: usize
     /// The port it listens on, whose socket closes as it stops.
     pub port: u16
+    /// Whether the listener terminates TLS (`wss://`), for Hixie-75's `websocket-location`.
+    pub tls: bool = false
 }
 
 impl Task for Management {
@@ -98,6 +100,7 @@ impl Task for Management {
             told: self.told,
             threads: self.threads.max(1),
             port: self.port,
+            tls: self.tls,
             // The listener took the event loop group's first thread.
             nexts: 1,
             clients: [],
@@ -176,6 +179,7 @@ struct Serving {
     stopping: bool
     stop_deadline: u64
     port: u16
+    tls: bool
 }
 
 impl Serving {
@@ -538,7 +542,8 @@ impl Serving {
                 return
             }
             let host = head.get("host") ?? String("null")
-            self.net.write(c, "HTTP/1.1 101 Web Socket Protocol Handshake\r\nupgrade: websocket\r\nconnection: upgrade\r\nwebsocket-origin: {origin}\r\nwebsocket-location: ws://{host}{head.uri}\r\n{protocol}\r\n".to_bytes())
+            let scheme = if self.tls { "wss" } else { "ws" }
+            self.net.write(c, "HTTP/1.1 101 Web Socket Protocol Handshake\r\nupgrade: websocket\r\nconnection: upgrade\r\nwebsocket-origin: {origin}\r\nwebsocket-location: {scheme}://{host}{head.uri}\r\n{protocol}\r\n".to_bytes())
             self.clients[i].mode = Mode.Hixie
             return
         }
@@ -1143,19 +1148,31 @@ pub fn origins_of(text: String) -> List<String> {
     return out
 }
 
-/// The PKCS #12 keystore password, as vanilla's `JsonRpcSslContextProvider.getKeystorePassword`
-/// resolves it: `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` from the environment if set (even
-/// when empty), otherwise `management-server-tls-keystore-password` from `server.properties`.
-pub fn tls_keystore_password(property_password: String) -> String {
-    if let env_pw = variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")) {
-        return env_pw
+/// Resolves the PKCS #12 keystore password in vanilla's `JsonRpcSslContextProvider.getKeystorePassword`
+/// precedence order: environment variable `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` (even when
+/// empty), else JVM system property `-Dmanagement.tls.keystore.password` (even when empty), else
+/// `management-server-tls-keystore-password` from `server.properties`.
+pub fn resolve_tls_keystore_password(env_password: String?, system_password: String?, property_password: String) -> String {
+    if let env_pw = env_password {
+        return env_pw.copy()
+    }
+    if let sys_pw = system_password {
+        return sys_pw.copy()
     }
     return property_password.copy()
 }
 
+/// The PKCS #12 keystore password, as vanilla's `JsonRpcSslContextProvider.getKeystorePassword`
+/// resolves it: `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` from the environment if set (even
+/// when empty), else `system_password` from `-Dmanagement.tls.keystore.password` if set (even
+/// when empty), otherwise `management-server-tls-keystore-password` from `server.properties`.
+pub fn tls_keystore_password(system_password: String?, property_password: String) -> String {
+    return resolve_tls_keystore_password(variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")), system_password, property_password)
+}
+
 /// Loads a server TLS certificate chain and private key from the PKCS #12 keystore bytes,
 /// decrypted with `password`, as vanilla's `JsonRpcSslContextProvider.loadKeystoreFromPath` does
-/// (CAL-540).
+/// (CAL-540). Wipes temporary key buffers on a best-effort basis.
 pub fn certificate_from_pkcs12(bytes: List<u8>, password: String) -> Certificate ! String {
     let p12 = match read_pkcs12(bytes, password) {
         ok(p) => p,
@@ -1171,12 +1188,14 @@ pub fn certificate_from_pkcs12(bytes: List<u8>, password: String) -> Certificate
                 chain_pem.push_str(base64(der))
                 chain_pem.push_str("\n-----END CERTIFICATE-----\n")
             }
-            let key_pem = "-----BEGIN PRIVATE KEY-----\n{base64(key.der)}\n-----END PRIVATE KEY-----\n"
+            let key_b64 = base64(key.der)
+            let key_pem = "-----BEGIN PRIVATE KEY-----\n{key_b64}\n-----END PRIVATE KEY-----\n"
             match Certificate.from_pem(chain_pem, key_pem) {
                 ok(cert) => found = some(cert),
                 err(e) => last_err = some(e),
             }
             unsafe {
+                cx_tls_wipe(key_b64.as_ptr(), key_b64.len())
                 cx_tls_wipe(key_pem.as_ptr(), key_pem.len())
             }
         }

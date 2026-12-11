@@ -307,35 +307,43 @@ fn tell_upgrade(management: mut Managing?, notes: List<UpgradeNote>) {
     management = some(m)
 }
 
-// The management server as `JsonRpc.create` starts it, as server.properties says, on a thread
-// of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
-// which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
-// out of range, an invalid or missing TLS keystore, or an address it can't listen on.
-fn prepare_management_tls(written: Properties) -> Certificate? ! String {
+// TLS state passed into `start_management_with`: load on demand during normal startup, or use
+// the certificate already validated before hot-restart handoff.
+enum ManagementTls {
+    Load
+    Disabled
+    Ready(Certificate)
+}
+
+// Loads the management server's PKCS #12 keystore when `management-server-tls-enabled` isn't
+// `false`, resolving its password via `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD`,
+// `-Dmanagement.tls.keystore.password`, or `management-server-tls-keystore-password` (CAL-540).
+fn prepare_management_tls(written: Properties, system_password: String?) -> Certificate? ! String {
     if written.get(String("management-server-tls-enabled")) == some(String("false")) {
         return none
     }
     let keystore = written.get(String("management-server-tls-keystore")) ?? String()
     let prop_pw = written.get(String("management-server-tls-keystore-password")) ?? String()
-    let password = tls_keystore_password(prop_pw)
+    let password = tls_keystore_password(system_password, prop_pw)
     return some(try load_tls_keystore(keystore, password))
 }
 
 // Why the management server can't start with the settings `written`, as `start_management`
-// finds before it listens, or none (with any pre-loaded TLS certificate): for a hot restart's
+// finds before it listens, or none (with its resolved TLS state): for a hot restart's
 // program, which checks before it takes the players, so the old server runs on rather than hand
 // them to one that stops (CAL-909, CAL-540).
-fn management_problem(written: Properties) -> (String?, Certificate?) {
+fn management_problem(written: Properties, system_password: String?) -> (String?, ManagementTls) {
     if not valid_secret(written.get(String("management-server-secret")) ?? String()) {
-        return (some(String("the management server's secret isn't 40 letters and digits")), none)
+        return (some(String("the management server's secret isn't 40 letters and digits")), ManagementTls.Disabled)
     }
     let wanted = i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0
     if u16.try_from(wanted) == none {
-        return (some("the management server's port {wanted} isn't from 0 to 65535"), none)
+        return (some("the management server's port {wanted} isn't from 0 to 65535"), ManagementTls.Disabled)
     }
-    return match prepare_management_tls(written) {
-        ok(cert) => (none, cert),
-        err(cause) => (some("Failed to configure TLS for the server management protocol: {cause}"), none),
+    return match prepare_management_tls(written, system_password) {
+        ok(some(cert)) => (none, ManagementTls.Ready(cert)),
+        ok(none) => (none, ManagementTls.Disabled),
+        err(cause) => (some("Failed to configure TLS for the server management protocol: {cause}"), ManagementTls.Disabled),
     }
 }
 
@@ -386,11 +394,15 @@ fn wait_for_port(host: String, port: u16) {
     }
 }
 
-fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
-    return start_management_with(written, game, none, false, mut out)
+// The management server as `JsonRpc.create` starts it, as server.properties says, on a thread
+// of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
+// which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
+// out of range, an invalid or missing TLS keystore, or an address it can't listen on.
+fn start_management(written: Properties, system_password: String?, game: Net, out: mut Log) -> Managing? {
+    return start_management_with(written, system_password, game, ManagementTls.Load, mut out)
 }
 
-fn start_management_with(written: Properties, game: Net, prepared_tls: Certificate?, tls_ready: bool, out: mut Log) -> Managing? {
+fn start_management_with(written: Properties, system_password: String?, game: Net, tls: ManagementTls, out: mut Log) -> Managing? {
     let secret = written.get(String("management-server-secret")) ?? String()
     if not valid_secret(secret) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: java.lang.IllegalStateException: Invalid management server secret, must be 40 alphanumeric characters")
@@ -406,9 +418,11 @@ fn start_management_with(written: Properties, game: Net, prepared_tls: Certifica
     // `HostAndPort.toString`, which brackets an IPv6 address.
     let shown = if host.contains(":") { "[{host}]:{wanted}" } else { "{host}:{wanted}" }
     out.log("ServerMain", Level.Info, "Starting json RPC server on {shown}")
-    var tls_cert: Certificate? = prepared_tls
-    if not tls_ready {
-        match prepare_management_tls(written) {
+    var tls_cert: Certificate? = none
+    match tls {
+        ManagementTls.Disabled => {},
+        ManagementTls.Ready(cert) => tls_cert = some(cert),
+        ManagementTls.Load => match prepare_management_tls(written, system_password) {
             ok(cert) => tls_cert = cert,
             err(cause) => {
                 // `JsonRpcSslContextProvider.printInstructions`, then the start fails.
@@ -422,8 +436,9 @@ fn start_management_with(written: Properties, game: Net, prepared_tls: Certifica
                 out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_cant_start(loc, cause)))
                 return none
             },
-        }
+        },
     }
+    let has_tls = tls_cert != none
     let n = match Net.new() {
         ok(n) => n,
         err(e) => {
@@ -476,7 +491,7 @@ fn start_management_with(written: Properties, game: Net, prepared_tls: Certifica
     let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
     let origins = origins_of(written.get(String("management-server-allowed-origins")) ?? String())
     let threads = usize(unsafe { processors() }) * 2
-    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads, port: bound }) }
+    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads, port: bound, tls: has_tls }) }
     return some(Managing { thread: thread, jobs: jobs, to: to, waker: waker })
 }
 
@@ -1883,12 +1898,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then the management server, where it's on, as `JsonRpc.create` starts it (CAL-509). A
     // replay has the requests its clients sent in its log instead.
     let managed = written.get(String("management-server-enabled")) == some(String("true"))
+    let mgmt_tls_sys_pw = system_property(arguments, String("management.tls.keystore.password"))
     var management: Managing? = none
     // A hot restart's program starts it once the old server, which has its port, has gone
     // (CAL-909).
     if managed and replaying == none and handoff_flag == none {
         if let n = net {
-            let started = start_management(written, n, mut out) else return
+            let started = start_management(written, mgmt_tls_sys_pw, n, mut out) else return
             management = some(started)
         }
     }
@@ -2710,7 +2726,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         var taking = a
         // Settings the management server can't start with fail the restart before the players
         // are taken, as the old server, whose own runs, carries on.
-        let (unmanageable, prepared_tls) = if managed { management_problem(written) } else { (none, none) }
+        let (unmanageable, prepared_tls) = if managed { management_problem(written, mgmt_tls_sys_pw) } else { (none, ManagementTls.Disabled) }
         if gate_socket == none {
             restarter.port = taking.port()
             restarter.ip = taking.ip()
@@ -2794,7 +2810,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if managed and replaying == none {
             if let n = net {
                 // The players are this server's now: one that can't start it runs on without it.
-                match start_management_with(written, n, prepared_tls, true, mut out) {
+                match start_management_with(written, mgmt_tls_sys_pw, n, prepared_tls, mut out) {
                     some(started) => {
                         let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
                         network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)

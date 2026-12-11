@@ -15,7 +15,7 @@ import server.access.{Access}
 import server.configuration.{Configuration}
 import server.link.{Link}
 import server.log.{Log}
-import server.management.{Job, Management, ToManagement, accept, certificate_from_pkcs12, frame, load_tls_keystore, origins_of, read_head, tls_keystore_password, valid_secret}
+import server.management.{Job, Management, ToManagement, accept, certificate_from_pkcs12, frame, load_tls_keystore, origins_of, read_head, resolve_tls_keystore_password, tls_keystore_password, valid_secret}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
@@ -24,7 +24,7 @@ import std.bytes.{from_base64}
 import std.crypto.{ChaCha20Poly1305, X25519Key, X25519PublicKey, random_bytes}
 import std.crypto.pkcs12.{read_pkcs12}
 import std.env.{os, variable}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{remove_dir_all, temp_dir, write}
 import std.hash.{Algorithm, digest, hmac}
 import std.net.{Conn, Event, Net}
 import std.path
@@ -788,9 +788,8 @@ fn tls_keystore_tests() {
     _ = certificate_from_pkcs12(from_base64(String(P12_CHAIN_B64))!, String("chainpass"))!
     _ = certificate_from_pkcs12(from_base64(String(P12_NOPASS_B64))!, String())!
 
-    // File-based `load_tls_keystore` round-trip and `tls_keystore_password` fallback.
-    let dir = path.join(temp_dir()!, "calcite-test-mgmt-tls")
-    make_dir_all(dir.copy())!
+    // File-based `load_tls_keystore` round-trip (`temp_dir` itself is a fresh directory).
+    let dir = temp_dir()!
     let p12_path = path.join(dir.copy(), "server.p12")
     write(p12_path.copy(), p256_bytes)!
     _ = load_tls_keystore(p12_path, String("testpass"))!
@@ -798,8 +797,16 @@ fn tls_keystore_tests() {
         ok => {},
         err(_) => {},
     }
-    let want_pw = variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")) ?? String("prop-secret")
-    check(tls_keystore_password(String("prop-secret")), want_pw)
+
+    // Three-tier password precedence: env var -> -Dmanagement.tls.keystore.password -> server.properties
+    // (including empty strings overriding lower-priority sources, matching vanilla).
+    check(resolve_tls_keystore_password(some(String("from-env")), some(String("from-sys")), String("from-prop")), String("from-env"))
+    check(resolve_tls_keystore_password(some(String()), some(String("from-sys")), String("from-prop")), String())
+    check(resolve_tls_keystore_password(none, some(String("from-sys")), String("from-prop")), String("from-sys"))
+    check(resolve_tls_keystore_password(none, some(String()), String("from-prop")), String())
+    check(resolve_tls_keystore_password(none, none, String("from-prop")), String("from-prop"))
+    let want_pw = resolve_tls_keystore_password(variable(String("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD")), some(String("sys-pw")), String("prop-secret"))
+    check(tls_keystore_password(some(String("sys-pw")), String("prop-secret")), want_pw)
 }
 
 fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
@@ -816,7 +823,7 @@ fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
     let to = told.sender()
     let jobs = Receiver<Job>()
     let waker = mnet.waker()!
-    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port }) }
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port, tls: true }) }
     var env = TlsEnv { net: net, network: new_server(net), jobs: jobs, port: port, conn: none, connected: false, closed: false, raw: [], plain: [], rd_key: [], rd_iv: [], rd_seq: 0, wr_key: [], wr_iv: [], wr_seq: 0, peer_certs: [], alerts: [] }
     env.network.set_management(some(to), some(waker), 0, GameType.Survival)
 
@@ -856,7 +863,20 @@ fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
     env.send(upgrade("Authorization: Bearer nope\r\n"))
     check(env.until_closed(), "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\{\"error\":\"Unauthorized\",\"message\":\"Invalid API key\"\}")
 
-    // 4. Authenticated WebSocket over TLS 1.3: upgrade, JSON-RPC calls, and stopping notification.
+    // 4. Hixie-75 over TLS emits `wss://` in `websocket-location`.
+    env.handshake()
+    env.send("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nOrigin: https://localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n".to_bytes())
+    check(env.head(), "HTTP/1.1 101 Web Socket Protocol Handshake\r\nupgrade: websocket\r\nconnection: upgrade\r\nwebsocket-origin: https://localhost\r\nwebsocket-location: wss://localhost/\r\n\r\n")
+    env.net.close(env.conn!)
+    env.net.flush()
+    wait_turns = 0
+    while not env.closed {
+        env.turn()
+        wait_turns += 1
+        assert(wait_turns < 50, "Hixie-75 TLS client never closed")
+    }
+
+    // 5. Authenticated WebSocket over TLS 1.3: upgrade, JSON-RPC calls, and stopping notification.
     env.handshake()
     env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
     check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
