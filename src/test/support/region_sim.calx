@@ -1,0 +1,296 @@
+/// A world of moving bodies that `server.regions` ticks, for the lockstep checks and the benchmark
+/// of regions (CAL-101). Players walk a script, so regions split and merge; each body moves, works
+/// for a while, now and then makes another, drawing its ID, seed and a loot random from the lent
+/// state, and is handed to the actor whose chunk it moves into. Each actor pings the others in its
+/// dimension every tick. `digest` sums up the whole world, so two runs of one script compare.
+module test.support.region_sim
+
+import std.math.{cos, sin}
+import server.layout.{Placed}
+import server.lent.{Common, MobCounts}
+import server.regions.{Actor, Contents, Owners, Regions, View, Work}
+
+/// The loot table the bodies' children draw from.
+pub const TABLE: str = "minecraft:entities/zombie"
+
+/// A body: its entity ID, where it is and how it moves, its own random state, and its category for
+/// the mob counts.
+pub struct Body {
+    pub id: i32
+    pub dim: usize
+    pub x: f64
+    pub z: f64
+    pub vx: f64
+    pub vz: f64
+    pub seed: i64
+    pub kind: i32
+}
+
+/// What an actor of the simulation owns: its bodies, in the order it ticks them, and a running sum
+/// of the notes it heard and the loot it drew.
+pub struct Bodies {
+    pub list: List<Body> = List<Body>()
+    pub heard: i64 = 0
+}
+
+impl Contents for Bodies {
+    type Item = Body
+
+    fn empty() -> Bodies {
+        return Bodies()
+    }
+
+    fn is_empty(self) -> bool {
+        return self.list.is_empty()
+    }
+
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, Body)> {
+        var out = List<(u32, Body)>()
+        var i: usize = 0
+        while i < self.list.len() {
+            let b = self.list[i]
+            let to = owners.of(b.dim, chunk(b.x), chunk(b.z))
+            if to != me {
+                out.push((to, self.list.remove(i)))
+            } else {
+                i += 1
+            }
+        }
+        return out
+    }
+
+    fn adopt(mut self, item: own Body, from: u32) {
+        self.heard = mix(self.heard, i64(from) * 1000003 + i64(item.id))
+        self.list.push(item)
+    }
+}
+
+/// A note between actors.
+pub enum Note {
+    Ping(i64)
+}
+
+/// The simulation's tick: how many rounds of work each body does, how often one makes another,
+/// in 1024ths, and the tick's number.
+pub struct Sim {
+    pub work: i32 = 0
+    pub spawn: i64 = 4
+    pub tick: i64 = 0
+}
+
+impl Work<Bodies, Note> for Sim {
+    fn packets(self, actor: mut Actor<Bodies, Note>, view: View) {
+        _ = view
+        while let (from, note) = actor.inbox.next() {
+            match note {
+                Note.Ping(v) => actor.contents.heard = mix(actor.contents.heard, v * 31 + i64(from)),
+            }
+        }
+    }
+
+    fn world(self, actor: mut Actor<Bodies, Note>, view: View) {
+        let me = actor.id
+        var counts = List<(usize, MobCounts)>()
+        var leaving = List<(usize, u32)>()
+        let n = actor.contents.list.len()
+        for i in 0..n {
+            var b = actor.contents.list[i]
+            b.x += b.vx
+            b.z += b.vz
+            // Turned back at the edge of the world's 2,048 blocks.
+            if b.x < -1024.0 or b.x > 1024.0 {
+                b.vx = -b.vx
+            }
+            if b.z < -1024.0 or b.z > 1024.0 {
+                b.vz = -b.vz
+            }
+            var h = b.seed
+            for _ in 0..self.work {
+                h ^= h << 13
+                h ^= h >>> 7
+                h ^= h << 17
+            }
+            b.seed = h
+            actor.contents.list[i] = b
+            count(mut counts, b.dim, b.kind)
+            if (h & 1023) < self.spawn {
+                var r = actor.lent.sequences.lend(String(TABLE), view.common.world_seed, view.common.sequences)
+                let drawn = r.next_int_below(1000)
+                actor.lent.sequences.give_back(String(TABLE), r)
+                actor.contents.heard = mix(actor.contents.heard, i64(drawn))
+                let id = actor.lent.ids.take()
+                let seed = actor.lent.seeds.take(id, view.common.now)
+                let turn = f64(i32.wrap(seed & 1023)) / 1024.0 * 6.283185307179586
+                actor.contents.list.push(Body { id: id, dim: b.dim, x: b.x, z: b.z, vx: cos(turn) * 0.4, vz: sin(turn) * 0.4, seed: seed | 1, kind: i32.wrap(seed & 3) })
+            }
+            let to = view.owners.of(b.dim, chunk(b.x), chunk(b.z))
+            if to != me {
+                leaving.push((i, to))
+            }
+        }
+        // Those that crossed into another actor's chunks, handed over in the order they're held.
+        var gone = 0usize
+        for (i, to) in leaving {
+            let b = actor.contents.list.remove(i - gone)
+            gone += 1
+            actor.hand_off(to, b)
+        }
+        actor.lent.counts = counts
+        // A ping to each other actor in its dimension, and to the global actor.
+        let held = self.tick * 1000 + i64.wrap(actor.contents.list.len())
+        if let d = actor.dim {
+            for other in view.owners.regions_in(d) {
+                if other != me {
+                    actor.send(other, Note.Ping(held))
+                }
+            }
+        }
+        if me != 0 {
+            actor.send(0, Note.Ping(self.tick))
+        }
+    }
+}
+
+fn count(counts: mut List<(usize, MobCounts)>, dim: usize, kind: i32) {
+    for k in 0..counts.len() {
+        if counts[k].0 == dim {
+            while counts[k].1.counts.len() <= usize.wrap(kind) {
+                counts[k].1.counts.push(0)
+            }
+            counts[k].1.counts[usize.wrap(kind)] += 1
+            return
+        }
+    }
+    var c = MobCounts { chunks: 0, counts: [0, 0, 0, 0] }
+    c.counts[usize.wrap(kind)] = 1
+    counts.push((dim, c))
+}
+
+/// The chunk of the block coordinate `v`.
+pub fn chunk(v: f64) -> i32 {
+    return i32.saturate(v.floor()) >> 4
+}
+
+fn mix(h: i64, v: i64) -> i64 {
+    return (h ^ v).wrapping_mul(1099511628211) + 0x5bd1e995
+}
+
+/// A world of `players` players, `bodies` bodies around each, and their script: the players of the
+/// Overworld walk in two groups that meet and part again over `ticks`, so the regions merge and
+/// split, and the last player is in the Nether. With `apart`, they stand on a grid far enough apart
+/// that each is a region of its own the whole run, all in the Overworld, with views of 12 chunks so
+/// their regions hold most of the bodies that wander off.
+pub struct World {
+    pub regions: Regions<Bodies, Note>
+    pub players: i32
+    pub ticks: i64
+    pub apart: bool
+}
+
+impl World {
+    /// The world before its first tick, with `bodies` bodies per player, all the global actor's
+    /// until the first barrier hands them to the regions whose chunks they're in.
+    pub fn new(players: i32, bodies: i32, ticks: i64) -> World {
+        return World.made(players, bodies, ticks, false)
+    }
+
+    /// The world with its players apart, a region each, for up to 9 players.
+    pub fn spread(players: i32, bodies: i32, ticks: i64) -> World {
+        return World.made(players, bodies, ticks, true)
+    }
+
+    fn made(players: i32, bodies: i32, ticks: i64, apart: bool) -> World {
+        var common = Common()
+        common.world_seed = 20261211
+        common.seeds.base = none
+        common.now = 1234567
+        var regions = Regions<Bodies, Note>.new(common)
+        var next_id: i32 = 0
+        for p in 0..players {
+            let (dim, x, z) = place(p, players, 0, ticks, apart)
+            for b in 0..bodies {
+                next_id += 1
+                let a = f64(b) * 2.399963229728653
+                let r = 8.0 + f64(b % 23) * 3.0
+                let bx = f64(x * 16 + 8) + cos(a) * r
+                let bz = f64(z * 16 + 8) + sin(a) * r
+                regions.actors[0].contents.list.push(Body { id: next_id, dim: dim, x: bx, z: bz, vx: sin(a) * 0.3, vz: cos(a) * 0.3, seed: i64(next_id).wrapping_mul(i64.wrap(0x9E3779B97F4A7C15u64)) | 1, kind: b % 4 })
+            }
+        }
+        regions.view.common.ids.last = next_id
+        return World { regions: regions, players: players, ticks: ticks, apart: apart }
+    }
+
+    /// The players as the script has them at tick `t`.
+    pub fn placed(self, t: i64) -> List<Placed> {
+        var out = List<Placed>()
+        for p in 0..self.players {
+            let (dim, x, z) = place(p, self.players, t, self.ticks, self.apart)
+            out.push(Placed { player: 100 + p, dim: dim, x: x, z: z, view: if self.apart { 12 } else { 4 }, slot: usize.wrap(p) })
+        }
+        return out
+    }
+
+    /// A tick: the packet phase, the escalations, the world phase, then the barrier with the
+    /// players where the script has them next. Gives whether the regions changed.
+    pub fn tick(mut self, t: i64, work: i32) -> bool {
+        let sim = Sim { work: work, tick: t }
+        self.regions.packet_phase(sim)
+        _ = self.regions.escalated()
+        self.regions.world_phase(sim)
+        let next = self.placed(t + 1)
+        return self.regions.barrier(next)
+    }
+}
+
+// Where player `p` of `players` is at tick `t` of `ticks`, in chunks: the last in the Nether near
+// its spawn; the others in two groups 60 chunks apart that walk together over the first half of
+// the run and apart again over the second, so they're one region in the middle. Apart, on a grid
+// of 3 by 3 with 40 chunks between, each stepping around a square of 2 chunks.
+fn place(p: i32, players: i32, t: i64, ticks: i64, apart: bool) -> (usize, i32, i32) {
+    if apart {
+        let step = i32.wrap(t / 20 % 4)
+        return (0, (p % 3 - 1) * 40 + step % 2, (p / 3 - 1) * 40 + step / 2)
+    }
+    if p == players - 1 and players > 1 {
+        return (1, 3 + i32.wrap(t / 40 % 4), -2)
+    }
+    let half = ticks / 2
+    let walked = if t < half { t } else { ticks - t }
+    let step = i32.wrap(walked * 30 / half.max(1))
+    let row = (p / 2) * 12
+    if p % 2 == 0 {
+        return (0, -30 + step, row)
+    }
+    return (0, 30 - step, row)
+}
+
+/// The whole world summed up: each actor's ID, players and bodies, what it heard, and the lent
+/// state's counters.
+pub fn digest(r: Regions<Bodies, Note>) -> i64 {
+    var h: i64 = 17
+    for a in r.actors {
+        h = mix(h, i64(a.id))
+        for p in a.players {
+            h = mix(h, i64(p))
+        }
+        h = mix(h, a.contents.heard)
+        for b in a.contents.list {
+            h = mix(h, i64(b.id))
+            h = mix(h, i64.wrap(b.x.to_bits()))
+            h = mix(h, i64.wrap(b.z.to_bits()))
+            h = mix(h, b.seed)
+        }
+    }
+    h = mix(h, i64(r.view.common.ids.last))
+    return h
+}
+
+/// How many bodies the world has.
+pub fn population(r: Regions<Bodies, Note>) -> usize {
+    var n: usize = 0
+    for a in r.actors {
+        n += a.contents.list.len()
+    }
+    return n
+}

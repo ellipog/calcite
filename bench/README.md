@@ -1,16 +1,17 @@
 ---
 title: Benchmarks
-description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, how to run each, and the results.
+description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 3 threads, how to run each, and the results.
 ---
 
 # Benchmarks
 
-Four, each run on the server's release build:
+Five, each run on the server's release build:
 
 - [the bots](#bot-benchmark), which time the server with 100 players on it;
 - [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs;
 - [a real client](#a-real-client), Mojang's own, joining a new world at view distance 32 and flying over it at 25 and 100 times vanilla's speed, with the server's memory;
-- [light](#light), Calcite's light engine against vanilla's.
+- [light](#light), Calcite's light engine against vanilla's;
+- [regions](#regions), the runtime that ticks regions in parallel, on 1, 2 and 3 threads.
 
 ## Bot benchmark
 
@@ -225,3 +226,24 @@ On the reference machine, Windows 11, at commit 565d961 with Calx 5bc903e, the m
 | Terrain, 7×7 chunks, 5,000 edits relit | 311.1 ms | 194.7 ms | 1.60× as fast |
 
 Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
+
+## Regions
+
+```sh
+calx run --release src/rig/regions_bench.calx                     # 1, 2 and 3 threads, 3 runs each
+calx run --release src/rig/regions_bench.calx -- --threads 1,4 --csv regions.csv
+```
+
+[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2272](../docs/decisions.md), [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick still runs as one region. Eight players stand 40 chunks apart on a grid, each a region of their own with a view of 12 chunks. 300 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
+
+### Results
+
+On an i9-13900K under Linux, at commit 569b7c2 with Calx 0.1.0-nightly.202612091728, the median of 3 runs each, while other work kept the machine's load average near 30:
+
+| Threads | MSPT, mean | MSPT, p99 | Barrier, mean | Speed-up |
+| --- | --- | --- | --- | --- |
+| 1 | 3.590 ms | 5.999 ms | 0.007 ms | 1.00× |
+| 2 | 1.847 ms | 3.359 ms | 0.006 ms | 1.94× |
+| 3 | 1.354 ms | 2.201 ms | 0.006 ms | 2.65× |
+
+The world came out the same on each, after each of the 340 ticks, with 8,664 bodies at the end and 3 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.01 ms with eight regions.
