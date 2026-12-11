@@ -1,0 +1,119 @@
+/// Ownership for the part of the world phase that can run without Network (CAL-1580).
+module server.entity_regions
+
+import server.layout.{Layout}
+import server.lent.{Common, Lent, MobCounts, Retired}
+import server.regions.{GLOBAL, Owners}
+import world.entities.{Entities}
+import world.entity_facts.{MISC}
+import world.natural.{SpawnState, spawning_categories}
+
+/// Slots are local to one dimension and one layout. Slot zero holds unclaimed chunks.
+pub struct EntityRegions {
+    pub ids: List<u32> = [GLOBAL]
+    slots: Map<u32, usize> = Map<u32, usize>()
+    pub homes: Map<i32, usize> = Map<i32, usize>()
+    counts: List<Lent> = List<Lent>()
+    previous: Common = Common()
+    pub allowed: List<List<i32>> = List<List<i32>>()
+}
+
+impl EntityRegions {
+    pub fn slot(self, actor: u32) -> usize {
+        return self.slots.get(actor) ?? 0
+    }
+
+    /// Rebuild from the new claims even if no region split or merged. A teleport can
+    /// change the owner without changing a single ticket.
+    pub fn barrier(mut self, d: usize, layout: Layout, owners: Owners, list: Entities) {
+        self.ids = [GLOBAL]
+        self.slots.clear()
+        self.homes.clear()
+        for r in layout.regions {
+            if r.dim == d {
+                let k = self.ids.len()
+                self.slots.insert(r.id, k)
+                self.ids.push(r.id)
+                for player in r.players {
+                    self.homes.insert(player, k)
+                }
+            }
+        }
+        self.admit(d, owners, list)
+        self.start_counts(d)
+    }
+
+    /// Follow mounts and leads to their root, including a player holder. Memoize
+    /// whole paths. A cycle in saved data stays together at its first member.
+    pub fn admit(mut self, d: usize, owners: Owners, list: Entities) {
+        var path = List<i32>()
+        for id in list.ids() {
+            if self.homes.contains(id) {
+                continue
+            }
+            path.clear()
+            var at = id
+            var k = 0usize
+            loop {
+                if let known = self.homes.get(at) {
+                    k = known
+                    break
+                }
+                let (x, z) = list.entity_chunk(at) else break
+                k = self.slot(owners.of(d, x, z))
+                // A provisional home also breaks cycles without a quadratic path scan.
+                self.homes.insert(at, k)
+                path.push(at)
+                if let vehicle = list.vehicle_of(at) {
+                    at = vehicle
+                } else if let holder = list.leash_holder_of(at) {
+                    at = holder
+                } else {
+                    break
+                }
+            }
+            for member in path {
+                self.homes.insert(member, k)
+            }
+        }
+    }
+
+    pub fn start_counts(mut self, d: usize) {
+        self.counts.clear()
+        self.allowed.clear()
+        for _ in self.ids {
+            self.counts.push(Lent { counts: [(d, MobCounts { counts: [0; usize.wrap(MISC)] })] })
+        }
+    }
+
+    pub fn count(mut self, actor: u32, category: i32) {
+        if category >= 0 and category < MISC {
+            let k = self.slot(actor)
+            self.counts[k].counts[0].1.counts[usize.wrap(category)] += 1
+        }
+    }
+
+    pub fn publish(mut self) {
+        self.previous.count(mut self.counts, self.ids, List<Retired>())
+    }
+
+    /// Vanilla filters once before shuffling chunks. Keep the dimension's chunk
+    /// denominator and local charges, but give each owner its own category mask.
+    pub fn categories(mut self, d: usize, chunks: i32, enemies: bool, persistent: bool) -> List<i32> {
+        var union = List<i32>()
+        for k in 0..self.ids.len() {
+            var total = self.previous.others(self.ids[k], d)
+            total.add(self.counts[k].counts[0].1)
+            var state = SpawnState.new(chunks, [])
+            state.counts = total.counts
+            let allowed = spawning_categories(enemies, persistent, state)
+            for c in allowed {
+                if not union.contains(c) {
+                    union.push(c)
+                }
+            }
+            self.allowed.push(allowed)
+        }
+        return union
+    }
+}

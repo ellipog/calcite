@@ -102,6 +102,7 @@ import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
+import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -1288,6 +1289,7 @@ struct ActiveLocated {
 // told to close. And its locator bar's waypoints (CAL-174).
 struct LevelEntities {
     list: Entities = Entities()
+    regions: EntityRegions? = none
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
     recording_adds: bool = false
     recorded_adds: List<(i32, bool)> = List<(i32, bool)>()
@@ -14300,10 +14302,20 @@ impl Network {
         // mobs are counted, `createState`, while it's off too, as each one's biome read for its
         // spawn cost is a read of the chunk source's cache (CAL-843).
         var spawning = List<i32>()
+        var masks = List<List<i32>>()
         if self.world.spawn_rules.mobs {
             let counted = self.levels[d].natural_spawn_chunk_count()
             let state = self.spawn_state_of(d, counted, players.copy())
-            spawning = spawning_categories(self.world.spawn_rules.spawn_enemies, self.world.game_time % 400 == 0, state)
+            let enemies = self.world.spawn_rules.spawn_enemies
+            let persistent = self.world.game_time % 400 == 0
+            if let es = mut self.entities[d] {
+                if let regions = mut es.regions {
+                    spawning = regions.categories(d, counted, enemies, persistent)
+                    masks = regions.allowed.copy()
+                } else {
+                    spawning = spawning_categories(enemies, persistent, state)
+                }
+            }
             self.spawn_state = some(state)
         } else if self.world.natural_ready() {
             _ = self.spawn_state_of(d, 0, players.copy())
@@ -14334,7 +14346,13 @@ impl Network {
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         for pos in chunks {
             let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-            self.tick_spawning_chunk(d, pos, spawning, place)
+            if masks.is_empty() {
+                self.tick_spawning_chunk(d, pos, spawning, place)
+            } else {
+                let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
+                let k = self.entities[d]!.regions!.slot(actor)
+                self.tick_spawning_chunk(d, pos, masks[k], place)
+            }
             if self.profiler.active {
                 self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
             }
@@ -14970,7 +14988,28 @@ impl Network {
             self.world.mobs[d].retime(layers)
         }
         var state = SpawnState.new(chunks, players)
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
+        let counted = self.counted_mobs(es)
+        if let split = mut es.regions {
+            split.start_counts(d)
+        }
+        self.put_entities(d, es)
+        for (category, type_id, x, y, z) in counted {
+            let pos = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }
+            if not self.levels[d].full(pos) {
+                continue
+            }
+            if let held = mut self.entities[d] {
+                if let regions = mut held.regions {
+                    regions.count(self.regions.entity_owners.of(d, pos.x, pos.z), category)
+                }
+            }
+            state.count(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
+        }
+        return state
+    }
+
+    fn counted_mobs(self, es: LevelEntities) -> List<(i32, i32, f64, f64, f64)> {
         var counted = es.list.counted()
         if let n = self.world.natural {
             for (id, kept) in es.kept_mobs {
@@ -14983,15 +15022,7 @@ impl Network {
                 }
             }
         }
-        self.put_entities(d, es)
-        for (category, type_id, x, y, z) in counted {
-            let pos = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }
-            if not self.levels[d].full(pos) {
-                continue
-            }
-            state.count(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
-        }
-        return state
+        return counted
     }
 
     fn cached_mob_kinds(mut self) -> List<(i32, i32)> {
@@ -16204,6 +16235,17 @@ impl Network {
         self.close(mut con)
     }
 
+    /// Last barrier's owner in a split level, including its player directory.
+    pub fn entity_region(self, d: usize, id: i32) -> u32? {
+        if d >= self.entities.len() {
+            return none
+        }
+        let es = self.entities[d] else return none
+        let regions = es.regions else return none
+        let k = regions.homes.get(id) else return none
+        return some(regions.ids[k])
+    }
+
     // Works out the regions from where each player in the world is and their simulation footprint,
     // with each player's slot, and the chunks tickets keep ticking (D47), at the barrier,
     // `Regions.barrier_with_tickets`, which hands the lent state out again after (D22, D50, D283).
@@ -16224,6 +16266,31 @@ impl Network {
         }
         let tickets = collect_ticket_anchors(self.levels)
         _ = self.regions.barrier_with_tickets(placed, tickets)
+        for d in 0..self.levels.len() {
+            if self.regions.entity_owners.regions_in(d).len() <= 1 {
+                if d < self.entities.len() {
+                    if let es = mut self.entities[d] {
+                        es.regions = none
+                    }
+                }
+                continue
+            }
+            while self.entities.len() <= d {
+                self.entities.push(some(LevelEntities()))
+            }
+            var es = self.entities[d].take() else panic("missing entities at barrier")
+            var regions = es.regions.take() ?? EntityRegions()
+            regions.barrier(d, self.regions.layout, self.regions.entity_owners, es.list)
+            for (category, _, x, _, z) in self.counted_mobs(es) {
+                let pos = ChunkPos.containing(x, z)
+                if self.levels[d].full(pos) {
+                    regions.count(self.regions.entity_owners.of(d, pos.x, pos.z), category)
+                }
+            }
+            regions.publish()
+            es.regions = some(regions)
+            self.entities[d] = some(es)
+        }
     }
 
     // Whether the connection in `slot` is a player in the world: in play, and its listener not
@@ -27001,6 +27068,9 @@ impl Network {
     // Starts the tick of the level `d`'s items (CAL-148).
     fn begin_items(mut self, d: usize) {
         var es = self.take_entities(d)
+        if let regions = mut es.regions {
+            regions.admit(d, self.regions.entity_owners, es.list)
+        }
         es.list.begin_tick()
         // Where each player riding something in the level means to go, `getLastClientMoveIntent`,
         // which a minecart they ride is pushed by (CAL-315).
@@ -27342,6 +27412,10 @@ impl Network {
         es.list.players_now = players.copy()
         es.list.frozen = not self.tick_rate.runs
         es.list.crash_test = self.crash_test_entity.copy()
+        if let regions = es.regions.take() {
+            es.list.tick_regions(before, self.levels[d], players, regions.homes, regions.ids.len(), self.living_facts)
+            es.regions = some(regions)
+        }
         self.put_entities(d, es)
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava

@@ -1,0 +1,182 @@
+module test.cal_1580
+
+import server.entity_regions.{EntityRegions}
+import server.layout.{Layout, Placed}
+import server.log.{Entry}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import std.pool.{set_workers, workers}
+import storage.regions.{RegionStorage}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped}
+import world.boat.{Boat}
+import world.display.{MARKER, Prop}
+import world.entities.{Entities, EntityTicking}
+import world.entity_facts.{MONSTER}
+import world.leash.{Held}
+import world.pos.{ChunkPos}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Active {}
+
+impl EntityTicking for Active {
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+fn crossing() {
+    var layout = Layout.new()
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }, Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 }]
+    _ = layout.update(placed)
+    let owners = Owners.of_layout(layout, placed)
+    var list = Entities.new()
+    var root = Boat.placed(10, 100, 0.0, 64.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    root.body.passengers.push(11)
+    var rider = Prop.new(MARKER, 11, 101, 0)
+    rider.body.vehicle = some(10)
+    var tied = Boat.placed(12, 102, 0.0, 64.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    _ = tied.tie(Held { id: 10, uuid: root.body.uuid })
+    list.add_boat(tied)
+    list.add_prop(rider)
+    list.add_boat(root)
+    var regions = EntityRegions()
+    regions.barrier(0, layout, owners, list)
+    var moving = list.lend_boat(10)!
+    moving.body.x = 1024.0
+    list.give_back_boat(moving)
+    check(regions.homes[10] == regions.homes[1], "handoff before barrier")
+    regions.barrier(0, layout, owners, list)
+    for id in [10, 11, 12] {
+        check(regions.homes[id] == regions.homes[2], "lost member {id} in handoff")
+    }
+    let east = owners.of(0, 64, 0)
+    for _ in 0..70 {
+        regions.count(east, MONSTER)
+    }
+    regions.publish()
+    regions.start_counts(0)
+    _ = regions.categories(0, 289, true, true)
+    check(not regions.allowed[regions.homes[1]].contains(MONSTER), "ignored remote cap")
+    check(regions.allowed[regions.homes[2]].contains(MONSTER), "counted local mobs twice")
+}
+
+fn markers() {
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    for i in 0..256 {
+        var p = Prop.new(MARKER, i, i64(i), 0)
+        p.body.entered = u64.wrap(i)
+        list.add_prop(p)
+        homes.insert(i, usize.wrap(i % 8))
+    }
+    list.begin_tick()
+    list.tick_regions(128, Active(), [], homes, 8, none)
+    check(list.next_up(128) == none, "completed marker still queued")
+    for i in 0..256 {
+        let p = list.lend_prop(i)!
+        check(p.body.tick_count == (if i < 128 { 1 } else { 0 }), "marker {i} crossed player cut")
+        list.give_back_prop(p)
+    }
+    list.tick_regions(u64.MAX, Active(), [], homes, 8, none)
+    for i in 0..256 {
+        let p = list.lend_prop(i)!
+        check(p.body.tick_count == 1, "marker {i} ticked {p.body.tick_count} times")
+        list.give_back_prop(p)
+    }
+    list.end_tick()
+}
+
+fn age(rig: mut Rig, tag: str) -> String {
+    return answer(mut rig, "data get entity @e[tag={tag},limit=1] Age").trim().copy()
+}
+
+fn saved(folder: String) -> List<u8> {
+    var storage = RegionStorage.new("{WORLDS}/{folder}/dim0/entities", false)
+    var lines = List<Entry>()
+    var bytes = List<u8>()
+    let root = storage.read(ChunkPos { x: 0, z: 0 }, mut lines)! else panic("missing entity chunk")
+    storage.close()!
+    let text = root.to_snbt()
+    check(text.contains("first") and text.contains("second"), "missing pig in save: {text}")
+    root.write_unnamed(mut bytes)
+    return bytes
+}
+
+fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
+    set_workers(threads)
+    let folder = "cal1580-{threads}"
+    let (made, a) = one_player(v, rsa, folder.copy(), String("West"))
+    var rig = made
+    let b = rig.join(String("East"))
+    rig.server.seed_entities(123123)
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(b)
+    rig.tick_n(3)
+    let west = rig.server.entity_region(0, rig.clients[a].id)
+    let east = rig.server.entity_region(0, rig.clients[b].id)
+    check(west != none and east != none and west != east, "no live split: {west}, {east}")
+    rig.clients[b].seen.clear()
+    rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
+    rig.tick_n(4)
+    var results: List<String> = [age(mut rig, "first"), age(mut rig, "second")]
+    check(results[0].ends_with(": -96") and results[1].ends_with(": -196"), "ticks: {results}")
+    for _ in 0..100 {
+        if not rig.clients[b].seen.is_empty() {
+            break
+        }
+        rig.wait_step()
+    }
+    check(rig.clients[b].seen.len() == 1, "unexpected entities at East: {rig.clients[b].seen}")
+    let pig = rig.clients[b].seen[0]
+    check(rig.server.entity_region(0, pig) == east, "spawned in wrong region")
+    rig.console(String("tp @e[tag=second] 3 -60 1"))
+    check(rig.server.entity_region(0, pig) == east, "ownership changed mid-tick")
+    rig.tick_n(2)
+    check(rig.server.entity_region(0, pig) == west, "pig failed to cross")
+    check(rig.server.entity_region(0, rig.clients[b].id) == east, "layout merged before handoff")
+    rig.console(String("tp East 4 -60 0"))
+    rig.accept_pending(b)
+    rig.tick_n(2)
+    check(rig.server.entity_region(0, rig.clients[a].id) == none, "no live merge")
+    results.push(age(mut rig, "second"))
+    check(results[2].ends_with(": -192"), "crossing: {results}")
+    stopped(mut rig)
+    let bytes = saved(folder)
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, "{WORLDS}/{folder}", false)
+    let port = server.listen("127.0.0.1", 0)!
+    var reopened = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = reopened.join(String("West"))
+    results.push(age(mut reopened, "second"))
+    check(results[3].contains("Pig"), "missing saved pig: {results}")
+    stopped(mut reopened)
+    return (results, bytes)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    crossing()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (one, saved_one) = live(v, rsa, 1)
+    markers()
+    let (many, saved_many) = live(v, rsa, 4)
+    markers()
+    set_workers(original)
+    check(one == many, "1 worker {one}, 4 workers {many}")
+    check(saved_one == saved_many, "entity chunk NBT changed with the worker count")
+    println("ok")
+}

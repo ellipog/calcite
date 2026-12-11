@@ -499,6 +499,93 @@ pub struct LivingTrackState {
     pub needs_mut: bool
 }
 
+struct RegionalTurn {
+    place: usize
+    index: usize
+    entity: Box<Entity?>?
+    listed: bool
+    ticks: bool
+    done: bool = false
+    despawn: bool? = none
+    senses: RegionalSenses? = none
+}
+
+struct RegionalSenses {
+    kin: List<Kin>? = none
+    leader: Kin? = none
+    prey: List<Follower>? = none
+    near: List<Near>? = none
+    owner_target: i32? = none
+    owner: Box<Follower>? = none
+}
+
+struct RegionalEntities {
+    turns: List<RegionalTurn> = List<RegionalTurn>()
+}
+
+impl RegionalEntities {
+    // A read-only cut before any region moves an entity. In particular a target
+    // held by ID can be much farther away than the bounded section search.
+    fn sense(mut self, snapshot: Entities, lf: LivingFacts, players: List<Follower>) {
+        for i in 0..self.turns.len() {
+            if not self.turns[i].ticks {
+                continue
+            }
+            let e = snapshot.all[self.turns[i].index] else continue
+            let Entity.Mob(a) = e.value else continue
+            if a.living.body.vehicle != none {
+                continue
+            }
+            var seen = RegionalSenses()
+            if let owner = snapshot.owner_found_for(a, players) {
+                seen.owner = some(box_follower(owner))
+            }
+            if a.wants_kin() {
+                seen.kin = some(snapshot.kin_near(a))
+                seen.leader = snapshot.leader_of(a)
+            }
+            seen.owner_target = snapshot.vex_target(a)
+            if a.wants_prey() {
+                seen.prey = some(snapshot.prey_with_owner(a, lf, seen.owner_target))
+            }
+            if a.brain != none {
+                seen.near = some(snapshot.brain_near(a, lf, players))
+            }
+            self.turns[i].senses = some(seen)
+        }
+    }
+
+    // No level, connection or mutable directory reaches a worker. Effects that
+    // need one (including removal and dismounts) resume on the coordinator.
+    fn tick(mut self, peaceful: bool, players: List<Follower>) {
+        for i in 0..self.turns.len() {
+            let listed = self.turns[i].listed
+            let ticks = self.turns[i].ticks
+            var done = false
+            var despawn: bool? = none
+            if let slot = mut self.turns[i].entity {
+                if let e = mut slot.value {
+                    if let Entity.Prop(p) = mut e {
+                        if p.body.vehicle == none and p.body.passengers.is_empty() {
+                            if ticks {
+                                p.tick()
+                            }
+                            done = true
+                        }
+                    } else if let Entity.Mob(a) = mut e {
+                        if listed and a.living.body.vehicle == none {
+                            let nearest = nearest_to(a, players)
+                            despawn = some(a.check_despawn(peaceful, nearest))
+                        }
+                    }
+                }
+            }
+            self.turns[i].done = done
+            self.turns[i].despawn = despawn
+        }
+    }
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -891,6 +978,11 @@ pub struct Entities {
     // `startTicking` puts it there (CAL-184), or as it moves from a chunk that doesn't tick its
     // entities into one that does, `Callback.updateStatus` (CAL-1108).
     tick_list: List<i32?> = List<i32?>()
+    regional_start: usize = 0
+    // The coordinator resumes each owner's turns in order. Only the turn's
+    // original list position, owner slot and queue offset cross that boundary.
+    regional_order: List<(usize, usize, usize)> = List<(usize, usize, usize)>()
+    regional: List<RegionalEntities>? = none
     tick_place: Map<i32, usize> = Map<i32, usize>()
     tick_empty: usize = 0
     // The chunks whose entities tick, `Visibility.TICKING`, as the level lists them, which its
@@ -5056,6 +5148,13 @@ impl Entities {
         let e = self.all[idx] else return none
         let (x, _, z) = place_of(e.value!)
         return some((entity_type_index(type_of(e.value!)), i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4))
+    }
+
+    pub fn entity_chunk(self, id: i32) -> (i32, i32)? {
+        let idx = self.at.get(id) else return none
+        let e = self.all[idx] else return none
+        let (x, _, z) = place_of(e.value!)
+        return some((i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4))
     }
 
     /// Number of live (non-removed) entities currently held in this level (CAL-1546).
@@ -10809,6 +10908,76 @@ impl Entities {
         return p
     }
 
+    /// Cut at the next player's turn. Keep original tick-list places, not IDs:
+    /// a removal or requeue during a callback must still cancel a later turn.
+    pub fn tick_regions<B: EntityTicking>(mut self, before: u64, blocks: B, players: List<Follower>, homes: Map<i32, usize>, size: usize, living: LivingFacts?) {
+        self.regional_order.clear()
+        self.regional_start = self.cursor
+        if self.frozen or self.crash_test != none or self.resuming_id() != none or self.has_pending_rider() {
+            return
+        }
+        var regions = self.regional.take() ?? List<RegionalEntities>()
+        if regions.len() > size {
+            regions.truncate(size)
+        }
+        for k in 0..regions.len() {
+            regions[k].turns.clear()
+        }
+        while regions.len() < size {
+            regions.push(RegionalEntities())
+        }
+        var stop = self.cursor
+        while stop < self.end {
+            if let id = self.tick_list[stop] {
+                let i = self.at[id]
+                let e = self.all[i] else break
+                if entered_of(e.value!) >= before {
+                    break
+                }
+                let (x, z) = self.entity_chunk(id) else break
+                let listed = blocks.listed(x, z)
+                let k = homes.get(id) ?? 0
+                regions[k].turns.push(RegionalTurn { place: stop, index: i, entity: none, listed: listed, ticks: listed and blocks.ticks_entities(x, z) })
+            }
+            stop += 1
+        }
+        if let lf = living {
+            parallel for k in 0usize..regions.len() {
+                regions[k].sense(self, lf, players)
+            }
+        }
+        for k in 0..regions.len() {
+            for j in 0..regions[k].turns.len() {
+                let i = regions[k].turns[j].index
+                regions[k].turns[j].entity = self.all[i].take()
+            }
+        }
+        let peaceful = self.peaceful
+        parallel for k in 0usize..regions.len() {
+            regions[k].tick(peaceful, players)
+        }
+        for k in 0..regions.len() {
+            for j in 0..regions[k].turns.len() {
+                let place = regions[k].turns[j].place
+                let i = regions[k].turns[j].index
+                self.all[i] = regions[k].turns[j].entity.take()
+                if not regions[k].turns[j].done {
+                    self.regional_order.push((place, k, j))
+                }
+            }
+        }
+        self.regional = some(regions)
+        self.cursor = stop - self.regional_order.len()
+        self.regional_start = self.cursor
+    }
+
+    fn scheduled(self, place: usize) -> i32? {
+        if not self.regional_order.is_empty() and place >= self.regional_start and place - self.regional_start < self.regional_order.len() {
+            return self.tick_list[self.regional_order[place - self.regional_start].0]
+        }
+        return self.tick_list[place]
+    }
+
     /// Advances `self.cursor` past non-ticking, non-despawning idle entities before `next_up` so
     /// `tick_one` never does per-entity round-trips for idle entities AND still runs pre-tick
     /// hooks (`portal_ways_read`, `creaking_heart_asked`, `mob_tick_enchantments`) on the exact
@@ -10818,12 +10987,18 @@ impl Entities {
             return
         }
         while self.cursor < self.end {
-            let cand_id = match self.tick_list[self.cursor] {
+            let cand_id = match self.scheduled(self.cursor) {
                 some(cid) => cid,
                 none => {
                     self.cursor += 1
                     continue
                 },
+            }
+            if self.cursor >= self.regional_start and self.cursor - self.regional_start < self.regional_order.len() {
+                let (_, k, j) = self.regional_order[self.cursor - self.regional_start]
+                if self.regional![k].turns[j].despawn == some(true) {
+                    break
+                }
             }
             let ci = self.at[cand_id]
             var can_skip = false
@@ -10942,7 +11117,7 @@ impl Entities {
             return true
         }
         while self.cursor < self.end {
-            match self.tick_list[self.cursor] {
+            match self.scheduled(self.cursor) {
                 some(_) => break,
                 none => self.cursor += 1,
             }
@@ -10950,7 +11125,7 @@ impl Entities {
         if self.cursor >= self.end {
             return false
         }
-        let next_id = self.tick_list[self.cursor] else return false
+        let next_id = self.scheduled(self.cursor) else return false
         let i = self.at[next_id]
         self.enter(i)
         let early_stop = match self.all[i] {
@@ -15949,6 +16124,17 @@ impl Entities {
     // Stage 1: `checkDespawn`, environment/sensor setup, and `tick_start` in place on `a: mut Mob`.
     fn tick_mob_start_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
         let id = a.living.body.id
+        var checked: bool? = none
+        var seen: RegionalSenses? = none
+        if self.cursor > self.regional_start and self.cursor - self.regional_start <= self.regional_order.len() {
+            let (place, k, j) = self.regional_order[self.cursor - self.regional_start - 1]
+            if self.tick_list[place] == some(id) {
+                if let regions = mut self.regional {
+                    checked = regions[k].turns[j].despawn
+                    seen = regions[k].turns[j].senses.take()
+                }
+            }
+        }
         if not after_despawn {
             if let lent = self.level_random.take() {
                 var r = lent
@@ -15957,8 +16143,13 @@ impl Entities {
                 }
                 self.level_random = some(r)
             }
-            let nearest = nearest_to(a, players)
-            if a.check_despawn(self.peaceful, nearest) {
+            let despawn = if let result = checked {
+                result
+            } else {
+                let nearest = nearest_to(a, players)
+                a.check_despawn(self.peaceful, nearest)
+            }
+            if despawn {
                 a.living.body.removed = true
                 if not ticks {
                     return MobPause.PutBack((id, true))
@@ -15976,9 +16167,13 @@ impl Entities {
                 a.living.teleport_boxes = self.teleport_colliders(id)
             }
         }
-        a.owner_found = match self.owner_found_for(a, players) {
-            some(o) => some(box_follower(o)),
-            none => none,
+        if let snapshot = mut seen {
+            a.owner_found = snapshot.owner.take()
+        } else {
+            a.owner_found = match self.owner_found_for(a, players) {
+                some(o) => some(box_follower(o)),
+                none => none,
+            }
         }
         if self.any_boats {
             if let o = a.owner_in(players) {
@@ -16061,24 +16256,25 @@ impl Entities {
         if a.species == HAPPY_GHAST {
             a.player_roots = self.ghast_player_roots(id, players)
         }
-        if a.wants_kin() {
-            a.kin = self.kin_near(a)
-            a.leader_seen = self.leader_of(a)
-        }
-        a.owner_target = none
-        if let o = a.vex_owner {
-            if let oid = self.id_with_uuid(o) {
-                if let oidx = self.at.get(oid) {
-                    if let cx_eb = self.all[oidx] {
-                        if let Entity.Mob(om) = cx_eb.value {
-                            a.owner_target = om.target_unchecked()
-                        }
-                    }
-                }
+        if let snapshot = mut seen {
+            if let kin = snapshot.kin.take() {
+                a.kin = kin
+                a.leader_seen = snapshot.leader.take()
             }
+            a.owner_target = snapshot.owner_target
+        } else {
+            if a.wants_kin() {
+                a.kin = self.kin_near(a)
+                a.leader_seen = self.leader_of(a)
+            }
+            a.owner_target = self.vex_target(a)
         }
         if a.wants_prey() {
-            a.prey = self.prey_near(a, lf)
+            if let snapshot = mut seen {
+                a.prey = snapshot.prey.take() ?? List<Follower>()
+            } else {
+                a.prey = self.prey_near(a, lf)
+            }
             if let o = a.owner_in(players) {
                 for foe in [o.hurt_by, o.hurt_mob] {
                     let wanted = foe else continue
@@ -16128,7 +16324,11 @@ impl Entities {
         if a.brain != none {
             a.near_went = self.hurt_by_went(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
-            a.near = self.brain_near(a, lf, players)
+            if let snapshot = mut seen {
+                a.near = snapshot.near.take() ?? List<Near>()
+            } else {
+                a.near = self.brain_near(a, lf, players)
+            }
             if a.species == WARDEN {
                 a.vibration_owners_away = self.warden_owners_away(a)
             }
@@ -17867,12 +18067,25 @@ impl Entities {
         return some(self.kin_of_mob(l, o, a.living.body.id, a.living.alive()))
     }
 
+    fn vex_target(self, a: Mob) -> i32? {
+        let owner = a.vex_owner else return none
+        let id = self.id_with_uuid(owner) else return none
+        let i = self.at.get(id) else return none
+        let e = self.all[i] else return none
+        let Entity.Mob(m) = e.value else return none
+        return m.target_unchecked()
+    }
+
     // The other mobs the mob `a` may take up as its target this tick, or has as one, or that hurt
     // it, as they are to it (CAL-244): those whose boxes meet its own grown by its follow range
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
     // target and the mob that hurt it wherever they are in the level, as vanilla holds them, which
     // a target goal may keep or take up out of that reach.
     pub fn prey_near(self, a: Mob, lf: LivingFacts) -> List<Follower> {
+        return self.prey_with_owner(a, lf, a.owner_target)
+    }
+
+    fn prey_with_owner(self, a: Mob, lf: LivingFacts, owner_t: i32?) -> List<Follower> {
         // An evoker's as far as 16 off, for the vexes it counts and the sheep it may turn red
         // (CAL-200); a wolf's as far as 24, for the llamas it flees, `WolfAvoidEntityGoal`
         // (CAL-201); a fox's as far as 32, for the one who hurt whom it trusts, as far as its
@@ -17887,7 +18100,6 @@ impl Entities {
         let pinned = a.pinned_prey()
         let has_pinned = not pinned.is_empty()
         let hurt_uuid = a.living.hurt_by_mob
-        let owner_t = a.owner_target
         let wololo = a.wololo
         let offered = a.offered_to
         var trader_holder: i32? = none
@@ -19416,7 +19628,7 @@ impl Entities {
         }
         var place = self.cursor
         while place < self.end {
-            if let id = self.tick_list[place] {
+            if let id = self.scheduled(place) {
                 if let e = self.all[self.at[id]] {
                     if entered_of(e.value!) >= before {
                         return none
@@ -21246,6 +21458,12 @@ impl Entities {
 
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
+        self.regional_order.clear()
+        if let regions = mut self.regional {
+            for k in 0..regions.len() {
+                regions[k].turns.clear()
+            }
+        }
         self.cursor = 0
         self.end = 0
         self.heard = 0
