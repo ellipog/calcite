@@ -1,0 +1,552 @@
+module tools.check_i18n
+
+// Enforces multi-language parity across Calcite's runtime translations, configuration setting
+// descriptions, website locale config, and translated documentation (CAL-1550).
+//
+//     calx tools/check_i18n.calx [--base <git-ref>] [--summary PATH]
+
+import std.cli.{cli}
+import std.fs.{is_dir, is_file, list, read_text, write_text}
+import std.path
+import std.process.{Command, exit}
+import std.regex.{Regex}
+import tools.repo.{die, root, under}
+
+const DOC_LOCALES: [str; 4] = ["zh-CN", "ja", "es", "pt-BR"]
+const SITE_NON_EN: [str; 4] = ["zh", "ja", "es", "pt"]
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.new(pattern) {
+        ok(re) => re,
+        err(e) => die("check_i18n: invalid regex '{pattern}': {e}"),
+    }
+}
+
+fn read_or_die(p: String) -> String {
+    return match read_text(p.copy()) {
+        ok(t) => t ?? String(""),
+        err(e) => die("check_i18n: can't read '{p}': {e}"),
+    }
+}
+
+// Extracts every `key=value` setting from `pub fn default_text()` in `src/server/config.calx`.
+fn parse_config_keys(config_src: String) -> List<String> {
+    var keys: List<String> = []
+    var in_fn = false
+    var key_re = regex(String(#"^([a-z0-9-]+)="#))
+    for raw in config_src.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("pub fn default_text()") {
+            in_fn = true
+            continue
+        }
+        if not in_fn {
+            continue
+        }
+        if trimmed == "\}" {
+            break
+        }
+        let unquoted = trimmed.replace("out.push_str(", "").replace("return String(", "").replace(")", "").replace("\"", "")
+        for part in unquoted.split("\\n") {
+            let line = part.trim()
+            if line.is_empty() or line.starts_with("#") {
+                continue
+            }
+            if let caps = key_re.captures(line) {
+                if let k = caps.get(1) {
+                    if not keys.contains(k.copy()) {
+                        keys.push(k)
+                    }
+                }
+            }
+        }
+    }
+    return keys
+}
+
+// Parses `SETTING_ABOUT` in `site/src/lib/i18n/settings-docs.ts` into locale -> set of non-empty keys.
+fn parse_settings_docs(ts_src: String) -> Map<String, Set<String>> {
+    var by_locale = Map<String, Set<String>>()
+    var current: String? = none
+    var loc_re = regex(String(#"^\s*(zh|ja|es|pt):\s*\{\s*$"#))
+    var entry_re = regex(String(#"^\s*(?:'([a-z0-9-]+)'|([a-z0-9-]+)):\s*'([^']*)'"#))
+    for raw in ts_src.lines() {
+        if let caps = loc_re.captures(raw.copy()) {
+            if let loc = caps.get(1) {
+                current = some(loc.copy())
+                if not by_locale.contains(loc.copy()) {
+                    by_locale.insert(loc, Set<String>())
+                }
+                continue
+            }
+        }
+        if let loc = current.copy() {
+            if raw.trim() == "\}," or raw.trim() == "\}" {
+                current = none
+                continue
+            }
+            if let caps = entry_re.captures(raw.copy()) {
+                let k = caps.get(1) ?? caps.get(2) ?? String()
+                let v = caps.get(3) ?? String()
+                if not k.is_empty() and not v.trim().is_empty() {
+                    by_locale[loc].insert(k)
+                }
+            }
+        }
+    }
+    return by_locale
+}
+
+// Checks every calcite.properties setting has a non-empty translation in zh, ja, es, pt.
+fn check_settings_docs(config_src: String, ts_src: String) -> List<String> {
+    var errors: List<String> = []
+    let keys = parse_config_keys(config_src)
+    if keys.is_empty() {
+        errors.push(String("Could not parse any keys from default_text() in src/server/config.calx."))
+        return errors
+    }
+    let docs = parse_settings_docs(ts_src)
+    for loc in SITE_NON_EN {
+        let loc_str = String(loc)
+        if not docs.contains(loc_str.copy()) {
+            errors.push("site/src/lib/i18n/settings-docs.ts is missing locale block '{loc}'.")
+            continue
+        }
+        var missing: List<String> = []
+        for k in keys {
+            if not docs[loc_str].contains(k.copy()) {
+                missing.push(k.copy())
+            }
+        }
+        if not missing.is_empty() {
+            errors.push("site/src/lib/i18n/settings-docs.ts ({loc}) is missing translations for calcite.properties keys: {missing.join(", ")}")
+        }
+    }
+    return errors
+}
+
+// Extracts locale codes from `site/src/lib/i18n/config.ts` (`LOCALES = [...]`) and
+// `src/server/i18n.calx` (`Locale.code`).
+fn check_locale_parity(i18n_src: String, site_config_src: String) -> List<String> {
+    var errors: List<String> = []
+    var site_locales: List<String> = []
+    var site_re = regex(String(#"export const LOCALES\s*=\s*\[([^\]]+)\]"#))
+    var q_re = regex(String(#"'([a-z]{2})'"#))
+    if let caps = site_re.captures(site_config_src) {
+        if let inside = caps.get(1) {
+            for m in q_re.find_all(inside) {
+                let code = m.text.replace("'", "")
+                if not site_locales.contains(code.copy()) {
+                    site_locales.push(code)
+                }
+            }
+        }
+    }
+    var server_locales: List<String> = []
+    var in_code = false
+    var arm_re = regex(String(#"(?:Locale\.)?[A-Z][a-z]+\s*=>\s*"([a-z]{2})""#))
+    for raw in i18n_src.lines() {
+        let t = raw.trim()
+        if t.starts_with("pub fn code(self)") {
+            in_code = true
+            continue
+        }
+        if in_code {
+            if t == "\}" {
+                break
+            }
+            if let caps = arm_re.captures(t) {
+                if let c = caps.get(1) {
+                    if not server_locales.contains(c.copy()) {
+                        server_locales.push(c)
+                    }
+                }
+            }
+        }
+    }
+    if site_locales.is_empty() or server_locales.is_empty() {
+        errors.push("Could not extract locale lists (site={site_locales.join(",")}, server={server_locales.join(",")}).")
+        return errors
+    }
+    for c in site_locales {
+        if not server_locales.contains(c.copy()) {
+            errors.push("Website locale '{c}' in site/src/lib/i18n/config.ts is missing from src/server/i18n.calx.")
+        }
+    }
+    for c in server_locales {
+        if not site_locales.contains(c.copy()) {
+            errors.push("Server locale '{c}' in src/server/i18n.calx is missing from site/src/lib/i18n/config.ts.")
+        }
+    }
+    return errors
+}
+
+// Ensures no `match loc` in `src/server/i18n.calx` uses a wildcard `_ =>` fallback.
+fn check_i18n_exhaustive(i18n_src: String) -> List<String> {
+    var errors: List<String> = []
+    var in_match_loc = false
+    var depth: i32 = 0
+    var line_no: usize = 0
+    for raw in i18n_src.lines() {
+        line_no += 1
+        let t = raw.trim()
+        if t.starts_with("//") {
+            continue
+        }
+        if not in_match_loc and t.contains("match loc \{") {
+            in_match_loc = true
+            depth = 1
+            continue
+        }
+        if in_match_loc {
+            if depth == 1 and (t.starts_with("_ =>") or t.contains(" _ =>")) {
+                errors.push("src/server/i18n.calx:{line_no}: wildcard `_ =>` inside `match loc` is disallowed; translate every Locale explicitly.")
+            }
+            for ch in t.chars() {
+                if ch == '{' {
+                    depth += 1
+                } else if ch == '}' {
+                    depth -= 1
+                }
+            }
+            if depth <= 0 {
+                in_match_loc = false
+            }
+        }
+    }
+    return errors
+}
+
+// Recursively collects relative file paths under `dir`.
+fn walk_files(dir: String, prefix: String, out: mut List<String>) {
+    let entries = match list(dir.copy()) {
+        ok(e) => e,
+        err(_) => return,
+    }
+    for name in entries {
+        let full = path.join(dir.copy(), name.copy())
+        let rel = if prefix.is_empty() { name.copy() } else { "{prefix}/{name}" }
+        if is_dir(full.copy()) {
+            walk_files(full, rel, mut out)
+        } else if is_file(full) {
+            out.push(rel)
+        }
+    }
+}
+
+// Ensures no raw English `Look.Words("...")` literal appears in src/ outside src/server/i18n.calx
+// and src/test/.
+fn check_no_raw_look_words(repo_root: String) -> List<String> {
+    var errors: List<String> = []
+    var files: List<String> = []
+    walk_files(path.join(repo_root.copy(), "src"), String("src"), mut files)
+    for rel in files {
+        if not rel.ends_with(".calx") or rel.starts_with("src/test/") or rel == "src/server/i18n.calx" {
+            continue
+        }
+        let text = read_or_die(path.join(repo_root.copy(), rel.copy()))
+        var line_no: usize = 0
+        for raw in text.lines() {
+            line_no += 1
+            let t = raw.trim()
+            if t.starts_with("//") {
+                continue
+            }
+            if t.contains("Look.Words(\"") or t.contains("Look.Words(String(\"") {
+                errors.push("{rel}:{line_no}: raw English Look.Words(...) literal; move the message to src/server/i18n.calx.")
+            }
+        }
+    }
+    return errors
+}
+
+// Ensures all 4 translated doc trees (`docs/i18n/{zh-CN,ja,es,pt-BR}/`) and translated READMEs
+// hold the exact same set of files.
+fn check_doc_trees_symmetric(repo_root: String) -> List<String> {
+    var errors: List<String> = []
+    for loc in DOC_LOCALES {
+        let readme = "docs/i18n/README.{loc}.md"
+        if not is_file(path.join(repo_root.copy(), readme.copy())) {
+            errors.push("Missing translated README: {readme}")
+        }
+    }
+    var sets = Map<String, Set<String>>()
+    var union_list: List<String> = []
+    for loc in DOC_LOCALES {
+        let dir = path.join(repo_root.copy(), "docs/i18n/{loc}")
+        var files: List<String> = []
+        walk_files(dir, String(), mut files)
+        var s = Set<String>()
+        for f in files {
+            if f.ends_with(".md") {
+                s.insert(f.copy())
+                if not union_list.contains(f.copy()) {
+                    union_list.push(f.copy())
+                }
+            }
+        }
+        sets.insert(String(loc), s)
+    }
+    union_list.sort()
+    for f in union_list {
+        for loc in DOC_LOCALES {
+            let k = String(loc)
+            if not sets[k].contains(f.copy()) {
+                errors.push("Missing translated doc: docs/i18n/{loc}/{f}")
+            }
+        }
+    }
+    return errors
+}
+
+fn git_output(repo_root: String, args: List<String>) -> String? {
+    return match Command.new(String("git")).args(args).dir(repo_root).output() {
+        ok(out) => if out.status.success() { String.from_utf8(out.stdout) } else { none },
+        err(_) => none,
+    }
+}
+
+// Checks PR diff rules against `base`:
+// 1. Editing README.md or any English doc that has translations under docs/i18n/zh-CN/ must update
+//    all 4 translated counterparts (zh-CN, ja, es, pt-BR).
+// 2. Adding a new Calcite command in `full_tree()` of src/server/commands.calx must also update
+//    src/server/i18n.calx.
+// 3. Adding raw English log strings in Calcite-owned operational modules must go through server.i18n.
+fn check_diff_parity(repo_root: String, base: String) -> List<String> {
+    var errors: List<String> = []
+    let raw_changed = git_output(repo_root.copy(), [String("diff"), String("--name-only"), base.copy(), String("HEAD")]) else return errors
+    var changed = Set<String>()
+    var changed_list: List<String> = []
+    for line in raw_changed.lines() {
+        let f = line.trim()
+        if not f.is_empty() {
+            changed.insert(f.copy())
+            changed_list.push(f)
+        }
+    }
+
+    // 1. README.md and translated docs parity.
+    if changed.contains(String("README.md")) {
+        var missing_readmes: List<String> = []
+        for loc in DOC_LOCALES {
+            let target = "docs/i18n/README.{loc}.md"
+            if not changed.contains(target.copy()) {
+                missing_readmes.push(target)
+            }
+        }
+        if not missing_readmes.is_empty() {
+            errors.push("README.md changed without updating all translated READMEs: {missing_readmes.join(", ")}")
+        }
+    }
+    for f in changed_list {
+        if f.starts_with("docs/i18n/") or not f.ends_with(".md") {
+            continue
+        }
+        let zh_copy = path.join(repo_root.copy(), "docs/i18n/zh-CN/{f}")
+        if not is_file(zh_copy) {
+            continue
+        }
+        var missing_docs: List<String> = []
+        for loc in DOC_LOCALES {
+            let target = "docs/i18n/{loc}/{f}"
+            if not changed.contains(target.copy()) {
+                missing_docs.push(target)
+            }
+        }
+        if not missing_docs.is_empty() {
+            errors.push("{f} changed without updating all translated docs: {missing_docs.join(", ")}")
+        }
+    }
+
+    // 2. New Calcite command in full_tree() of src/server/commands.calx must update src/server/i18n.calx.
+    if changed.contains(String("src/server/commands.calx")) and not changed.contains(String("src/server/i18n.calx")) {
+        if let diff = git_output(repo_root.copy(), [String("diff"), String("-U0"), base.copy(), String("HEAD"), String("--"), String("src/server/commands.calx")]) {
+            if diff.contains("+") and diff.contains("Node.literal(") {
+                var added_cmd = false
+                for line in diff.lines() {
+                    if line.starts_with("+") and not line.starts_with("+++") and line.contains("Node.literal(") {
+                        added_cmd = true
+                    }
+                }
+                if added_cmd {
+                    errors.push("src/server/commands.calx added a new Calcite command node without updating src/server/i18n.calx for all 5 languages.")
+                }
+            }
+        }
+    }
+
+    // 3. New hardcoded English log calls in Calcite-owned operational modules.
+    let owned_modules: [str; 7] = [
+        "src/server/restart.calx",
+        "src/server/supervisor.calx",
+        "src/server/proxy.calx",
+        "src/server/updater.calx",
+        "src/server/crash_keeper.calx",
+        "src/storage/rescue.calx",
+        "src/server/dashboard.calx",
+    ]
+    var log_lit_re = regex(String(#"(?:say\(mut out, Level\.[A-Za-z]+, |self\.say\(Level\.[A-Za-z]+, |Said\.(?:Info|Warn)\(|self\.log\(Level\.[A-Za-z]+, )(?:String\()?"[^"]+"#))
+    for m in owned_modules {
+        let ms = String(m)
+        if not changed.contains(ms.copy()) {
+            continue
+        }
+        if let diff = git_output(repo_root.copy(), [String("diff"), String("-U0"), base.copy(), String("HEAD"), String("--"), ms.copy()]) {
+            for line in diff.lines() {
+                if not line.starts_with("+") or line.starts_with("+++") {
+                    continue
+                }
+                let content = line[1..].trim()
+                if content.starts_with("//") or content.contains("The check") {
+                    continue
+                }
+                if log_lit_re.is_match(content.copy()) {
+                    errors.push("{m}: newly added hardcoded English log string; add a localized helper in src/server/i18n.calx instead: {content}")
+                }
+            }
+        }
+    }
+
+    return errors
+}
+
+fn check_repo(repo_root: String, base: String?) -> List<String> {
+    var errors: List<String> = []
+    let config_src = read_or_die(path.join(repo_root.copy(), "src/server/config.calx"))
+    let i18n_src = read_or_die(path.join(repo_root.copy(), "src/server/i18n.calx"))
+    let settings_ts = read_or_die(path.join(repo_root.copy(), "site/src/lib/i18n/settings-docs.ts"))
+    let site_cfg_ts = read_or_die(path.join(repo_root.copy(), "site/src/lib/i18n/config.ts"))
+
+    for e in check_locale_parity(i18n_src.copy(), site_cfg_ts) {
+        errors.push(e.copy())
+    }
+    for e in check_i18n_exhaustive(i18n_src) {
+        errors.push(e.copy())
+    }
+    for e in check_settings_docs(config_src, settings_ts) {
+        errors.push(e.copy())
+    }
+    for e in check_no_raw_look_words(repo_root.copy()) {
+        errors.push(e.copy())
+    }
+    for e in check_doc_trees_symmetric(repo_root.copy()) {
+        errors.push(e.copy())
+    }
+    if let b = base {
+        if not b.is_empty() {
+            for e in check_diff_parity(repo_root, b) {
+                errors.push(e.copy())
+            }
+        }
+    }
+    return errors
+}
+
+fn write_summary(summary_path: String, errors: List<String>) {
+    var md = String()
+    if errors.is_empty() {
+        md = String("### i18n parity check passed\n\nAll 5 locales (`en`, `zh`, `ja`, `es`, `pt`) are in sync across `src/server/i18n.calx`, `calcite.properties` docs, console `Look.Words` logs, and translated documentation.\n")
+    } else {
+        md.push_str("### i18n parity check failed\n\n")
+        for e in errors {
+            md.push_str("- {e}\n")
+        }
+    }
+    if let err(e) = write_text(summary_path.copy(), md) {
+        die("check_i18n: writing summary {summary_path}: {e}")
+    }
+}
+
+/// Validates multi-language parity across server i18n, settings docs, and translated docs.
+@cli(name: "check_i18n")
+struct Args {
+    /// Git ref to diff against for PR-scoped translation checks.
+    base: String?
+    /// Optional path to write a Markdown summary (e.g. $GITHUB_STEP_SUMMARY).
+    summary: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let repo = root()
+    let errors = check_repo(repo, args.base)
+    if let sp = args.summary {
+        write_summary(sp, errors.copy())
+    }
+    if errors.is_empty() {
+        println("i18n parity check passed.")
+        return
+    }
+    eprintln("i18n parity check failed ({errors.len()} issue(s)):")
+    for e in errors {
+        eprintln("  - {e}")
+    }
+    exit(1)
+}
+
+@test
+fn settings_docs_catches_missing_key() {
+    let cfg = String(##"
+pub fn default_text() -> String {
+    return String("# comment\nlanguage=auto\nheartbeat=true\n")
+}
+"##)
+    let ts = String(#"
+export const SETTING_ABOUT = {
+	zh: {
+		language: '语言',
+		heartbeat: '心跳',
+	},
+	ja: {
+		language: '言語',
+	},
+	es: {
+		language: 'Idioma',
+		heartbeat: 'Latido',
+	},
+	pt: {
+		language: 'Idioma',
+		heartbeat: 'Heartbeat',
+	},
+};
+"#)
+    let errs = check_settings_docs(cfg, ts)
+    assert(errs.len() == 1, "expected 1 missing key error, got {errs.len()}")
+    assert(errs[0].contains("(ja)") and errs[0].contains("heartbeat"), "got: {errs[0]}")
+}
+
+@test
+fn exhaustive_check_rejects_wildcard_arm() {
+    let bad = String(#"
+pub fn foo(loc: Locale) -> String {
+    return match loc {
+        Locale.En => String("hi"),
+        _ => String("fallback"),
+    }
+}
+"#)
+    let errs = check_i18n_exhaustive(bad)
+    assert(errs.len() == 1, "expected 1 wildcard error")
+}
+
+@test
+fn locale_parity_catches_mismatch() {
+    let i18n = String(#"
+pub fn code(self) -> str {
+    return match self {
+        Locale.En => "en",
+        Locale.Zh => "zh",
+    }
+}
+"#)
+    let site = String("export const LOCALES = ['en', 'zh', 'ja'] as const;\n")
+    let errs = check_locale_parity(i18n, site)
+    assert(errs.len() == 1, "expected 1 locale mismatch, got {errs.len()}")
+    assert(errs[0].contains("ja"), "got: {errs[0]}")
+}
+
+@test
+fn repo_passes_i18n_checks() {
+    let errs = check_repo(under(String(".")), none)
+    assert(errs.is_empty(), "repo i18n errors: {errs.join(" | ")}")
+}

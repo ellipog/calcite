@@ -1,8 +1,8 @@
 import type { Locale } from './config';
 
-// Localized descriptions for calcite.properties keys on /docs/configuration.
-// Any key added later in src/server/config.calx automatically falls back to its English comment.
-export const SETTING_ABOUT: Partial<Record<Exclude<Locale, 'en'>, Record<string, string>>> = {
+// Localized descriptions for every calcite.properties key on /docs/configuration.
+// Kept in sync with src/server/config.calx (enforced by tools/check_i18n.calx in CI).
+export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>> = {
 	zh: {
 		'velocity-forwarding': '仅允许通过 Velocity 代理（现代转发）接入玩家。由代理完成认证，因此忽略 online-mode。',
 		'velocity-secret': 'Velocity 的 forwarding.secret 内容，用于校验转发数据签名。',
@@ -45,6 +45,13 @@ export const SETTING_ABOUT: Partial<Record<Exclude<Locale, 'en'>, Record<string,
 		'rescue-journal': '每隔 rescue-interval-ticks 个 tick 将玩家、level.dat、存档数据及变动的区块与实体写入世界旁的 rescue/<level>/，使崩溃最多只回滚不到一秒而非上次自动保存以来的全部进度。详见 docs/hosting.md。',
 		'rescue-interval-ticks': '救援日志的写入间隔（tick，范围 1 至 1200；5 即四分之一秒）。',
 		'rescue-journal-max-mb': '救援日志超过此体积（MiB，范围 16 至 65536）后执行压缩整理。',
+		heartbeat: '启动 3 分钟后及之后每小时向 calcitemc.com/api/heartbeat 发送一次匿名随机 UUID 以统计活跃服务端数。不发送任何指标、玩家、世界或地址信息；设为 false 关闭。',
+		'auto-update': '同版本自动更新模式：off 关闭，check 仅检查并记录可用更新（默认），apply 自动下载并热重启应用。',
+		'auto-update-when': 'auto-update=apply 时触发更新重启的时机：anytime 立即热重启，empty 等待在线人数为 0 后再重启。',
+		'auto-upgrade': '跨 Minecraft 大版本升级默认关闭（false），建议手动执行 upgrade。设为 true 可在后台自动检查并应用跨版本升级。',
+		'profile-upload': '执行 /profile stop 时自动将采样报告上传至 calcitemc.com/profile 的网页分析器（默认私密链接，关闭标签页后自动删除；支持 --share 与 --local）。',
+		'profile-url': '性能采样报告上传的服务地址，默认为 https://calcitemc.com。',
+		'profile-spike-ms': '常驻性能记录器自动捕获卡顿峰值的单 tick 耗时阈值（毫秒，范围 10 至 10000，默认 50）。',
 	},
 	ja: {
 		'velocity-forwarding': 'Velocity プロキシ（モダンフォワーディング）経由のプレイヤーのみを受け入れます。認証はプロキシ側で行うため online-mode は無視されます。',
@@ -88,6 +95,13 @@ export const SETTING_ABOUT: Partial<Record<Exclude<Locale, 'en'>, Record<string,
 		'rescue-journal': 'rescue-interval-ticks ごとにプレイヤー・level.dat・保存データ・変更チャンクとエンティティをワールド横の rescue/<level>/ へ書き出し、クラッシュ時の巻き戻りを数分の 1 秒に抑えます。詳細は docs/hosting.md を参照。',
 		'rescue-interval-ticks': 'レスキュージャーナルの書き込み間隔（tick、1〜1200。5 で 0.25 秒）。',
 		'rescue-journal-max-mb': 'ジャーナルをコンパクションするサイズ上限（MiB、16〜65536）。',
+		heartbeat: '稼働サーバー数を数えるため、起動 3 分後と以降 1 時間ごとに calcitemc.com/api/heartbeat へランダムな UUID のみを送信します。メトリクス・プレイヤー・ワールド・IP は一切送信しません。false で無効化。',
+		'auto-update': '同一 Minecraft バージョン内の自動更新動作：off（無効）、check（更新確認してログ出力、既定）、apply（自動ダウンロードしてホットリスタート）。',
+		'auto-update-when': 'auto-update=apply 時の適用タイミング：anytime（すぐホットリスタート）、empty（プレイヤーが 0 人になってから適用）。',
+		'auto-upgrade': 'Minecraft 大バージョンをまたぐ自動アップグレード（既定 false）。通常は手動の upgrade コマンドを推奨します。',
+		'profile-upload': '/profile stop 完了時に calcitemc.com/profile へレポートを自動アップロードします（既定はタブを閉じると消える非公開リンク、--share / --local 指定可）。',
+		'profile-url': 'プロファイルレポートのアップロード先 URL（既定は https://calcitemc.com）。',
+		'profile-spike-ms': '常時稼働のフライトレコーダーがラグスパイクとして自動記録する 1 tick のしきい値（ミリ秒、10〜10000、既定 50）。',
 	},
 	es: {
 		'velocity-forwarding': 'Permite entrar solo a través de un proxy Velocity con reenvío moderno. El proxy autentica a los jugadores, así que se ignora online-mode.',
@@ -131,6 +145,13 @@ export const SETTING_ABOUT: Partial<Record<Exclude<Locale, 'en'>, Record<string,
 		'rescue-journal': 'Guarda jugadores, level.dat, datos y chunks/entidades modificados cada rescue-interval-ticks en rescue/<level>/ junto al mundo, limitando las pérdidas tras un fallo a una fracción de segundo. Ver docs/hosting.md.',
 		'rescue-interval-ticks': 'Ticks entre escrituras del diario de rescate, de 1 a 1200 (5 equivale a un cuarto de segundo).',
 		'rescue-journal-max-mb': 'Tamaño en MiB a partir del cual se compacta el diario de rescate (16 a 65536).',
+		heartbeat: 'Envía un UUID aleatorio anónimo a calcitemc.com/api/heartbeat 3 minutos tras iniciar y luego cada hora para contar servidores activos, sin métricas ni datos del mundo. false lo desactiva.',
+		'auto-update': 'Actualizaciones automáticas dentro de la misma versión de Minecraft: off (desactivado), check (comprueba y registra, predeterminado) o apply (descarga y reinicia en caliente).',
+		'auto-update-when': 'Cuándo aplicar actualizaciones con auto-update=apply: anytime (al momento) o empty (espera a que haya 0 jugadores).',
+		'auto-upgrade': 'Actualización automática a versiones más nuevas de Minecraft (false por defecto; se recomienda ejecutar upgrade manualmente).',
+		'profile-upload': 'Sube los informes de /profile stop a calcitemc.com/profile (enlace privado borrado al cerrar por defecto; admite --share y --local).',
+		'profile-url': 'URL base usada para subir los informes de perfilado (por defecto https://calcitemc.com).',
+		'profile-spike-ms': 'Umbral en milisegundos (10 a 10000, por defecto 50) para que la grabadora continua capture automáticamente picos de lag.',
 	},
 	pt: {
 		'velocity-forwarding': 'Só permite a entrada por um proxy Velocity com encaminhamento moderno. O proxy autentica os jogadores, então online-mode é ignorado.',
@@ -174,5 +195,12 @@ export const SETTING_ABOUT: Partial<Record<Exclude<Locale, 'en'>, Record<string,
 		'rescue-journal': 'Grava jogadores, level.dat, dados e chunks/entidades alterados a cada rescue-interval-ticks em rescue/<level>/, ao lado do mundo, limitando a perda após um crash a uma fração de segundo. Veja docs/hosting.md.',
 		'rescue-interval-ticks': 'Ticks entre as gravações do diário de resgate, de 1 a 1200 (5 equivale a um quarto de segundo).',
 		'rescue-journal-max-mb': 'Tamanho em MiB a partir do qual o diário de resgate é compactado (16 a 65536).',
+		heartbeat: 'Envia um UUID aleatório anônimo para calcitemc.com/api/heartbeat 3 minutos após iniciar e depois a cada hora para contar servidores ativos, sem métricas nem dados do mundo. false desativa.',
+		'auto-update': 'Atualizações automáticas na mesma versão do Minecraft: off (desligado), check (verifica e avisa no log, padrão) ou apply (baixa e aplica com reinício sem queda).',
+		'auto-update-when': 'Quando aplicar com auto-update=apply: anytime (na hora) ou empty (espera ficar com 0 jogadores online).',
+		'auto-upgrade': 'Upgrade automático para novas versões do Minecraft (false por padrão; o recomendado é rodar upgrade manualmente).',
+		'profile-upload': 'Envia automaticamente os relatórios de /profile stop para calcitemc.com/profile (link privado apagado ao fechar por padrão; aceita --share e --local).',
+		'profile-url': 'URL base usada para enviar relatórios do profiler (padrão https://calcitemc.com).',
+		'profile-spike-ms': 'Limite em milissegundos (10 a 10000, padrão 50) para o gravador contínuo capturar picos de lag automaticamente.',
 	},
 };

@@ -89,3 +89,12 @@ Calcite 独自のコマンド、ゲーム内通知（再起動・クラッシュ
 OS やハードウェア情報、プレイヤー数・名前、ワールド名、MOTD、ポートなどは一切送信されません。受信側は HTTP アクセスログを無効化し、転送された IP ヘッダーを除去したうえで、90 分間のアクティブなユニークサーバー数を数えるために `(id, last_seen)` のみを保持します。
 
 バックグラウンドスレッドで短いタイムアウト付きで動作し、オフライン時は静かに失敗します。`--replay` やテストリグ実行時には送信されません。無効にするには `calcite.properties` に `heartbeat=false` を設定してください。
+
+## アップデートとアップグレード {#updates-and-upgrades}
+
+Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
+
+- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリを `calcite.prev` として退避し、新バイナリへ差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。確認のみは `update check`、タグ指定は `update <tag>`、ロールバックは `update rollback` を使います（プラグインストア公開後は `update --plugins` にも対応）。
+- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へバックアップし（`--no-backup` で省略可）、プラグインストア公開後はプラグイン更新も含みます（`--no-plugins` で省略可）。プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。利用可能な新バージョン一覧は `upgrade check` で確認できます。
+
+リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。

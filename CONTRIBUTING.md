@@ -13,7 +13,8 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
 - For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `<branch>/` (or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image.
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
-- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
+- Keep all five supported languages (`en`, `zh`, `ja`, `es`, `pt`) in sync whenever you add or change Calcite commands, in-game messages, Calcite-styled console/server logs, `calcite.properties` keys, website strings, or translated docs (`docs/i18n/{zh-CN,ja,es,pt-BR}/`). Write natural, native-sounding phrasing for each language rather than literal English translations.
+- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
 
 ## Performance charts
 
@@ -40,10 +41,11 @@ To support both light and dark GitHub themes, render a second inverted PNG with 
 
 ## Running checks
 
-Formatting:
+Formatting and i18n parity:
 
 ```sh
 calx fmt --check <files>
+calx tools/check_i18n.calx --base origin/main
 ```
 
 Single test:

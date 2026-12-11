@@ -89,3 +89,12 @@ Para contar quantos servidores Calcite estão ativos sem coletar métricas, o se
 Nada mais é enviado: nenhuma informação do sistema ou do hardware, nem contagem ou nomes de jogadores, nem nome do mundo, MOTD, porta ou endereço. Quem recebe desliga os logs de acesso HTTP, descarta os cabeçalhos de IP encaminhado e guarda só `(id, last_seen)`, para contar os servidores únicos ativos numa janela de 90 minutos.
 
 O heartbeat roda numa thread em segundo plano com timeouts curtos, falha em silêncio quando está offline e nunca roda durante `--replay` nem em sessões do rig de testes. Para desligar, coloque `heartbeat=false` no `calcite.properties`.
+
+## Atualizações e upgrades {#updates-and-upgrades}
+
+O Calcite separa atualizações dentro da mesma versão de upgrades para versões mais novas do Minecraft:
+
+- `update` baixa a build mais recente para a sua versão atual do Minecraft, verifica o SHA-256 diretamente em `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, salva o binário atual como `calcite.prev`, troca para o novo e faz um reinício sem queda sem desconectar jogadores (no Linux e macOS; no Windows renomeia o `.exe` em execução e reinicia de forma limpa). Use `update check` para só consultar, `update <tag>` para uma build específica, `update rollback` para voltar ao `calcite.prev` e `update --plugins` quando a loja de plugins estiver disponível.
+- `upgrade` (ou `upgrade <version>`) faz upgrade para uma versão mais nova do Minecraft (recusando downgrades). Por padrão faz backup da pasta do mundo em `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` pula isso), inclui upgrades de plugins quando a loja estiver disponível (`--no-plugins` pula), desconecta os jogadores com o aviso da nova versão e inicia o binário atualizado. Use `upgrade check` para listar versões mais novas do Minecraft.
+
+A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evitar limite de API do GitHub em IPs compartilhados de hospedagem, enquanto os arquivos e checksums são baixados diretamente do GitHub Releases. Configure `auto-update=off|check|apply` (`check` por padrão), `auto-update-when=anytime|empty` e `auto-upgrade=false` no `calcite.properties`.

@@ -89,3 +89,12 @@ Para contar servidores Calcite activos sin recopilar métricas, el servidor env�
 No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
 
 Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
+
+## Actualizaciones y cambios de versión {#updates-and-upgrades}
+
+Calcite separa las actualizaciones dentro de la misma versión de los saltos a una versión más nueva de Minecraft:
+
+- `update` descarga la compilación más reciente para tu versión actual de Minecraft, verifica su SHA-256 directamente contra `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, guarda el binario actual como `calcite.prev`, coloca el nuevo y hace un reinicio en caliente sin desconectar jugadores (en Linux y macOS; en Windows renombra el `.exe` en ejecución y reinicia limpiamente). Usa `update check` para solo comprobar, `update <tag>` para una compilación concreta, `update rollback` para volver a `calcite.prev` y `update --plugins` cuando la tienda de plugins esté disponible.
+- `upgrade` (o `upgrade <version>`) sube a una versión más reciente de Minecraft (rechaza retrocesos). Por defecto guarda una copia del mundo en `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` la omite), incluye actualizaciones de plugins cuando la tienda esté disponible (`--no-plugins` las omite), desconecta a los jugadores indicando la nueva versión y arranca el binario actualizado. Usa `upgrade check` para listar versiones más recientes de Minecraft.
+
+El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases. Configura `auto-update=off|check|apply` (`check` por defecto), `auto-update-when=anytime|empty` y `auto-upgrade=false` en `calcite.properties`.
