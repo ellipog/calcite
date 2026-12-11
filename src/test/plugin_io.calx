@@ -155,7 +155,14 @@ fn checks(dir: String) {
         var q4 = qs ?? IoQueue.new(4)
         io_sym.adopt(mut q4)
         var sym_tape = MemoryTape.recording()
-        let sym_done = io_sym.cut(mut sym_tape)
+        var sym_done = io_sym.cut(mut sym_tape)
+        for _ in 0..5000 {
+            if not sym_done.is_empty() {
+                break
+            }
+            unsafe { sleep(1000000) }
+            sym_done = io_sym.cut(mut sym_tape)
+        }
         check(sym_done.len() == 1, "sandbox failure produces one completion: {sym_done.len()}")
         io_sym.deliver(sym_done[0])
         var sym_res = List<u8>()
@@ -290,7 +297,7 @@ fn startup_failure(plugins: String, action: Act) {
         r.act(action.copy())
         var out = List<u8>()
         same(r.io.result(String("homes"), r.ops[0], mut out), STATUS_PENDING, "startup failure before cut")
-        r.act(Act.Cut)
+        r.until(1, "worker failure")
         check(r.seen.len() == 1 and r.seen[0].contains("ok:0b"), String("startup failure at cut"))
         if replay {
             check(r.seen == expected, String("same startup failure on replay"))
@@ -370,6 +377,22 @@ fn confined_sql(dir: String) {
     var tape = MemoryTape.recording()
     _ = host.cut(mut tape)
     check(host.io.in_flight() == 0, String("all statements finished before unload"))
+    let forever = String("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n) SELECT sum(x) FROM n")
+    check(sql_result(mut host, ctx, forever).contains("interrupted"), String("VM budget stops runaway queries"))
+    check(sql_result(mut host, ctx, String("SELECT zeroblob(20000000)")).contains("ok:0b"), String("oversized SQL value refused"))
+    check(sql_result(mut host, ctx, String("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n) SELECT x FROM n")).contains("result too large"), String("bounded row materialization"))
+    var running = AbiHandle { raw: 0 }
+    var queued = AbiHandle { raw: 0 }
+    same(host.async_sql(ctx, forever, [], 34, mut running), STATUS_OK, "start recursive query")
+    _ = host.cut(mut tape)
+    unsafe { sleep(5000000) }
+    same(host.async_sql(other, String("INSERT INTO t VALUES (2)"), [], 35, mut queued), STATUS_OK, "queue write")
+    same(host.async_cancel(other, queued), STATUS_OK, "cancel queued write")
+    same(host.async_cancel(ctx, running), STATUS_OK, "cancel running statement")
+    check(sql_result(mut host, other, String("SELECT count(*) FROM t")).contains("int:1L"), String("other plugin progresses without cancelled insert"))
+    same(host.async_sql(ctx, forever, [], 36, mut running), STATUS_OK, "start before unload")
+    _ = host.cut(mut tape)
+    unsafe { sleep(5000000) }
     _ = host.end(ctx)
     host.remove_plugin(String("homes"))
     _ = host.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
@@ -377,7 +400,16 @@ fn confined_sql(dir: String) {
     let count = String("SELECT count(*) FROM t")
     check(sql_result(mut host, fresh, count).contains("int:0L"), String("reload rolls back the old transaction"))
     check(sql_result(mut host, other, count).contains("int:1L"), String("unrelated transaction stays open"))
+    same(host.async_sql(fresh, forever, [], 37, mut running), STATUS_OK, "start before shutdown")
+    _ = host.cut(mut tape)
+    unsafe { sleep(5000000) }
+    same(host.async_sql(fresh, String("INSERT INTO t VALUES (3)"), [], 38, mut queued), STATUS_OK, "queue before shutdown")
     host.stop()
+    var reopened = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = reopened.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let after = reopened.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut reopened, after, count).contains("int:0L"), String("shutdown cancels queued write and closes database"))
+    reopened.stop()
     let links = "{dir}/links"
     make_dir_all("{links}/homes")!
     if let ok = make_link(outside.copy(), "{links}/homes/plugin.sqlite") {
@@ -488,7 +520,8 @@ fn recorded_and_replayed(dir: String) {
 
     // UDP: a datagram out, one back.
     let udp = server.bind_udp(String("127.0.0.1"), 0)!
-    r.live(Act.Socket(SOCKET_KIND_UDP, "127.0.0.1:{udp.port()}"))
+    let unrelated = server.bind_udp(String("127.0.0.1"), 0)!
+    r.live(Act.Socket(SOCKET_KIND_UDP, "[::ffff:127.0.0.1]:{udp.port()}"))
     r.live(Act.Cut)
     r.live(Act.Send(11, "u1".to_bytes()))
     let before_udp = r.seen.len()
@@ -496,6 +529,7 @@ fn recorded_and_replayed(dir: String) {
         server.poll(1, mut events)
         while let d = udp.receive_from() {
             check(d.bytes == "u1".to_bytes(), String("the datagram as sent"))
+            unrelated.send_to("wrong".to_bytes(), d.from)!
             udp.send_to("u2".to_bytes(), d.from)!
         }
         r.live(Act.Cut)
@@ -504,7 +538,7 @@ fn recorded_and_replayed(dir: String) {
         }
         unsafe { sleep(1000000) }
     }
-    check(r.seen[r.seen.len() - 1].contains("data:[B;117B,50B]"), "the reply: {r.seen[r.seen.len() - 1]}")
+    check(r.seen.len() == before_udp + 1 and r.seen[before_udp].contains("data:[B;117B,50B]"), "only the requested peer's reply: {r.seen}")
     r.live(Act.Cancel(11))
 
     // A WebSocket: the server says hello, then echoes.

@@ -187,6 +187,19 @@ fn record_key(plugin: String, owner: Owner, lifetime: u32, name: String) -> Stri
     return "{plugin}\u{0}{owner.session_key()}\u{0}{lifetime}\u{0}{name}"
 }
 
+/// The writer's acknowledgement for a single generation of a file.
+pub struct Receipt {
+    generation: u64
+    done: Sender<(String, u64, bool)>
+}
+
+impl Receipt {
+    pub fn finish(own self, key: own String, written: bool) {
+        var to = self.done
+        to.send((key, self.generation, written))
+    }
+}
+
 /// Every plugin's stored records.
 pub struct Store {
     // Saved records, by file key, loaded as they're first used.
@@ -197,6 +210,10 @@ pub struct Store {
     held: Map<String, Set<String>>
     // The files changed since they were last flushed.
     dirty: SortedSet<String>
+    generation: u64
+    saving: Map<String, u64>
+    done: Shared<Receiver<(String, u64, bool)>>
+    departed: Set<String>
     // Session records, by plugin, owner, lifetime and name.
     sessions: Map<String, Tag>
     // The owner of each session record, by its key, so an owner going drops its records.
@@ -211,12 +228,17 @@ impl Store {
             broken: Set<String>(),
             held: Map<String, Set<String>>(),
             dirty: SortedSet<String>(),
+            generation: 0,
+            saving: Map<String, u64>(),
+            done: Shared(Receiver<(String, u64, bool)>()),
+            departed: Set<String>(),
             sessions: Map<String, Tag>(),
             session_owners: Map<String, String>(),
         }
     }
 
     fn hold(mut self, key: String, owner: Owner) {
+        self.departed.remove(key.copy())
         if let Owner.Chunk(_, _, _) = owner {
             if not self.held.contains(key) {
                 self.held.insert(key.copy(), Set<String>())
@@ -454,24 +476,49 @@ impl Store {
             }
             _ = self.held.remove(key.copy())
         }
-        if not self.dirty.contains(key) {
+        if self.dirty.contains(key) or self.saving.contains(key) {
+            self.departed.insert(key)
+        } else {
             _ = self.files.remove(key.copy())
             self.broken.remove(key)
         }
     }
 
+    /// Only the latest write can release a departed owner's snapshot, including an empty one.
+    pub fn collect(mut self) {
+        if self.saving.is_empty() {
+            return
+        }
+        var replies = self.done.value.share()
+        while let (key, generation, written) = replies.next() {
+            if self.saving.get(key) != some(generation) {
+                continue
+            }
+            _ = self.saving.remove(key.copy())
+            if not written {
+                self.dirty.insert(key)
+            } else if self.departed.contains(key) and not self.dirty.contains(key) {
+                self.departed.remove(key.copy())
+                _ = self.files.remove(key)
+            }
+        }
+    }
+
     /// Each file changed since the last flush, by its key from the folder the world's is in, and
     /// the bytes to write it with, in key order: an empty file for one whose records are all gone,
-    /// which the saver removes. They're marked flushed.
-    pub fn flush(mut self) -> List<(String, List<u8>)> {
-        var out = List<(String, List<u8>)>()
+    /// which the saver removes. The writer returns the receipt after writing the file.
+    pub fn flush(mut self) -> List<(String, List<u8>, Receipt)> {
+        self.collect()
+        var out = List<(String, List<u8>, Receipt)>()
         for key in self.dirty {
             if self.broken.contains(key) {
                 continue
             }
-            let data = self.files.find(key) else continue
-            let plugin = plugin_of(key)
-            out.push((key.copy(), if data.entries.is_empty() { List<u8>() } else { encode_file(data, plugin) }))
+            let bytes = if self.files[key].entries.is_empty() { List<u8>() } else { encode_file(self.files[key], plugin_of(key)) }
+            self.generation += 1
+            self.saving.insert(key.copy(), self.generation)
+            let receipt = Receipt { generation: self.generation, done: self.done.value.sender() }
+            out.push((key.copy(), bytes, receipt))
         }
         self.dirty.clear()
         return out

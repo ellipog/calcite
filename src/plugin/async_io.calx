@@ -29,7 +29,7 @@ import plugin.abi_v1.{
     SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT,
     STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE,
 }
-import plugin.local_sql.{Database}
+import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
 import server.link.{Link}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read, remove_file, rename}
 import std.http.{Header, Request, request}
@@ -345,20 +345,34 @@ pub fn host_port(address: String) -> (String, u16)? {
     return some((host, port))
 }
 
+// Dual-stack sockets may report an IPv4 peer as an IPv4-mapped IPv6 address.
+fn peer_ip(ip: Ip) -> Ip {
+    if let Ip.V6(b, scope) = ip {
+        if scope == 0 and b[10] == 255 and b[11] == 255 {
+            for i in 0..10usize {
+                if b[i] != 0 {
+                    return ip
+                }
+            }
+            return Ip.V4([b[12], b[13], b[14], b[15]])
+        }
+    }
+    return ip
+}
+
 // --- the driver ----------------------------------------------------------------------------------
 
 // What the driver thread is asked: to start an operation, by its handle, to send on a socket, to
 // cancel one, to hand over what's completed, or to stop.
 enum Command {
     Http(u64, HttpAsk)
-    File(u64, u32, String, String, List<u8>)
-    Sql(u64, String, String, List<Value>)
+    Work(Job)
     CloseDb(String)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
     Cancel(u64)
     Collect(Sender<List<(u64, List<u8>, bool)>>)
-    Stop
+    Stop(Sender<bool>)
 }
 
 // What an operation waits on, live, on the driver.
@@ -371,8 +385,8 @@ enum Live {
 
 // A file operation or a statement for the worker, with its operation's handle.
 enum Job {
-    File(u64, u32, String, String, List<u8>)
-    Sql(u64, String, String, List<Value>)
+    File(u64, u32, String, String, List<u8>, Receiver<bool>)
+    Sql(u64, String, String, List<Value>, Receiver<bool>)
     CloseDb(String)
 }
 
@@ -397,8 +411,16 @@ impl Task for Worker {
                         db.close()
                     }
                 },
-                Job.File(h, op, root, rel, data) => me.back.send((h, file_job(op, root, rel, data))),
-                Job.Sql(h, db, sql, params) => {
+                Job.File(h, op, root, rel, data, cancel) => {
+                    var signal = cancel
+                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data) } else { List<u8>() }))
+                },
+                Job.Sql(h, db, sql, params, cancel) => {
+                    var signal = cancel
+                    if signal.next() != none {
+                        me.back.send((h, []))
+                        continue
+                    }
                     if not dbs.contains(db) {
                         match Database.open(db.copy()) {
                             ok(d) => dbs.insert(db.copy(), d),
@@ -408,7 +430,7 @@ impl Task for Worker {
                             },
                         }
                     }
-                    me.back.send((h, sql_job(dbs[db], sql, params)))
+                    me.back.send((h, sql_job(dbs[db], sql, params, signal)))
                 },
             }
         }
@@ -439,6 +461,7 @@ struct DriverState {
     conns: Map<u32, u64>
     done: List<(u64, List<u8>, bool)>
     jobs: Sender<Job>?
+    worker: Thread? = none
     job_results: Receiver<(u64, List<u8>)>?
     jobs_out: usize
 }
@@ -452,8 +475,10 @@ impl Task for Driver {
             let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
             if let c = next {
                 match c {
-                    Command.Stop => {
+                    Command.Stop(reply) => {
                         s.stop()
+                        var to = reply
+                        to.send(true)
                         return
                     },
                     Command.Collect(reply) => {
@@ -480,7 +505,7 @@ impl DriverState {
             let jobs = Receiver<Job>()
             let results = Receiver<(u64, List<u8>)>()
             self.jobs = some(jobs.sender())
-            _ = unsafe { Thread.spawn(Worker { jobs: jobs, back: results.sender() }) }
+            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: results.sender() }) })
             self.job_results = some(results)
         }
         if let to = mut self.jobs {
@@ -492,8 +517,7 @@ impl DriverState {
     fn start(mut self, c: own Command) {
         match c {
             Command.Http(h, ask) => self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES))),
-            Command.File(h, op, root, rel, data) => self.job(Job.File(h, op, root, rel, data)),
-            Command.Sql(h, db, sql, params) => self.job(Job.Sql(h, db, sql, params)),
+            Command.Work(job) => self.job(job),
             Command.CloseDb(file) => {
                 // Ordered with statements, but no completion or worker startup.
                 if let to = mut self.jobs {
@@ -533,7 +557,7 @@ impl DriverState {
             }
             return
         }
-        let ip = if host == "localhost" { Ip.V4([127, 0, 0, 1]) } else { Ip.parse(host) ?? Ip.V4([127, 0, 0, 1]) }
+        let ip = if host == "localhost" { Ip.V4([127, 0, 0, 1]) } else { peer_ip(Ip.parse(host) ?? Ip.V4([127, 0, 0, 1])) }
         match n.bind_udp(if ip.is_v4() { String("0.0.0.0") } else { String("::") }, 0) {
             ok(u) => self.live.insert(h, Live.Udp(u, Address { ip: ip, port: port })),
             err(e) => self.done.push((h, failure("{e}"), true)),
@@ -591,6 +615,9 @@ impl DriverState {
             self.close(h)
         }
         self.jobs = none
+        if let thread = self.worker.take() {
+            thread.join()
+        }
     }
 
     // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
@@ -598,7 +625,9 @@ impl DriverState {
     fn poll(mut self) {
         if let r = mut self.job_results {
             while let (h, bytes) = r.next() {
-                self.done.push((h, bytes, true))
+                if not bytes.is_empty() {
+                    self.done.push((h, bytes, true))
+                }
                 self.jobs_out -= 1
             }
         }
@@ -664,17 +693,20 @@ impl DriverState {
                     }
                 },
                 Event.Datagram(u) => {
-                    var owner: u64? = none
+                    var owner: (u64, Address)? = none
                     for (h, l) in self.live {
-                        if let Live.Udp(sock, _) = l {
+                        if let Live.Udp(sock, peer) = l {
                             if sock.id() == u.id() {
-                                owner = some(h)
+                                owner = some((h, peer))
+                                break
                             }
                         }
                     }
                     while let d = u.receive_from() {
-                        if let h = owner {
-                            self.done.push((h, success(some(d.bytes)), false))
+                        if let (h, peer) = owner {
+                            if d.from.port == peer.port and peer_ip(d.from.ip) == peer.ip {
+                                self.done.push((h, success(some(d.bytes)), false))
+                            }
                         }
                     }
                 },
@@ -764,8 +796,8 @@ fn finish_write(handle: own File, temp: String, file: String, data: List<u8>) ! 
     try rename(temp, file)
 }
 
-fn sql_job(db: Database, sql: String, params: List<Value>) -> List<u8> {
-    let rows = match db.query(sql, params) {
+fn sql_job(db: Database, sql: String, params: List<Value>, cancel: own Receiver<bool>) -> List<u8> {
+    let rows = match db.query(sql, params, cancel, MAX_BYTES) {
         ok(r) => r,
         err(e) => return failure(e),
     }
@@ -773,11 +805,6 @@ fn sql_job(db: Database, sql: String, params: List<Value>) -> List<u8> {
     for row in rows {
         var values = List<Tag>()
         for v in row {
-            if let Value.Text(s) = v {
-                if mutf8.encoded_len(s) > 65535 {
-                    return failure(String("SQL text too long for NBT"))
-                }
-            }
             values.push(value_tag(v))
         }
         table.push(Tag.List(values))
@@ -798,6 +825,8 @@ struct Op {
     socket: bool
     last: List<u8>?
     start_failure: List<u8>? = none
+    cancel: Sender<bool>? = none
+    submitted: u64 = 0
     // Whether it's ended: a one-off with its result, or a socket closed.
     ended: bool
 }
@@ -875,6 +904,7 @@ pub struct AsyncIo {
     count: u32
     replays: bool
     to: Sender<Command>?
+    submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
 }
@@ -981,11 +1011,17 @@ impl AsyncIo {
 
     /// `async_sql`: as `http`, for a statement on the plugin's database.
     pub fn sql(mut self, queue: mut IoQueue?, plugin: String, statement: String, params: List<u8>, callback: u32) -> (i32, u64) {
+        if statement.len() > MAX_STATEMENT or params.len() > MAX_BYTES {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
         var values = List<Value>()
         if not params.is_empty() {
             var at: usize = 0
             match decode_any(params, mut at) {
                 ok(Tag.List(items)) => {
+                    if items.len() > MAX_PARAMS {
+                        return (STATUS_BAD_ARGUMENT, 0)
+                    }
                     for i in items {
                         values.push(sql_value(i))
                     }
@@ -1113,7 +1149,12 @@ impl AsyncIo {
     fn end(mut self, handle: u64) {
         if let op = self.ops.remove(handle) {
             if not op.ended {
-                self.tell(Command.Cancel(handle))
+                if let cancel = op.cancel {
+                    var signal = cancel.copy()
+                    signal.send(true)
+                } else {
+                    self.tell(Command.Cancel(handle))
+                }
             }
         }
     }
@@ -1125,26 +1166,38 @@ impl AsyncIo {
         }
     }
 
+    // Cancel queued work before interrupting the running query, so it can't
+    // advance the worker into a second operation from the same unloaded plugin.
+    fn cancel_all(mut self, plugin: String?) {
+        var gone = List<(u64, u64)>()
+        for (h, op) in self.ops {
+            if let id = plugin {
+                if op.plugin != id {
+                    continue
+                }
+            }
+            gone.push((op.submitted, h))
+        }
+        gone.sort()
+        while let (_, h) = gone.pop() {
+            self.end(h)
+        }
+    }
+
     /// Stops the driver thread and lets go of every connection, as the server stops.
     pub fn stop(mut self) {
+        self.cancel_all(none)
         if let t = mut self.to {
-            t.send(Command.Stop)
+            var stopped = Receiver<bool>()
+            t.send(Command.Stop(stopped.sender()))
+            _ = stopped.wait()
         }
         self.to = none
-        self.ops.clear()
     }
 
     /// Drops every operation `plugin` has, as it unloads.
     pub fn drop_plugin(mut self, plugin: String) {
-        var gone = List<u64>()
-        for (h, op) in self.ops {
-            if op.plugin == plugin {
-                gone.push(h)
-            }
-        }
-        for h in gone {
-            self.end(h)
-        }
+        self.cancel_all(some(plugin.copy()))
         let file = path.join(self.folder(plugin), "plugin.sqlite")
         if let to = mut self.to {
             to.send(Command.CloseDb(file))
@@ -1207,7 +1260,8 @@ impl AsyncIo {
     }
 
     fn add(mut self, h: u64, plugin: String, callback: u32, socket: bool) {
-        self.ops.insert(h, Op { plugin: plugin.copy(), callback: callback, socket: socket, last: none, ended: false })
+        self.submitted += 1
+        self.ops.insert(h, Op { plugin: plugin.copy(), callback: callback, socket: socket, last: none, ended: false, submitted: self.submitted })
     }
 
     fn fail_start(mut self, h: u64, plugin: String, callback: u32, socket: bool, why: String) {
@@ -1226,12 +1280,10 @@ impl AsyncIo {
             return
         }
         let root = self.folder(plugin)
-        if sandboxed(root, rel) == none {
-            self.fail_start(h, plugin, callback, false, String("path outside plugin folder"))
-            return
-        }
         self.add(h, plugin, callback, false)
-        self.tell(Command.File(h, op, root, rel.copy(), data.copy()))
+        let cancel = Receiver<bool>()
+        self.ops[h].cancel = some(cancel.sender())
+        self.tell(Command.Work(Job.File(h, op, root, rel.copy(), data.copy(), cancel)))
     }
 
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
@@ -1240,11 +1292,9 @@ impl AsyncIo {
             return
         }
         let folder = self.folder(plugin)
-        if let err(e) = make_dir_all(folder.copy()) {
-            self.ops[h].start_failure = some(failure("{e}"))
-            return
-        }
-        self.tell(Command.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy()))
+        let cancel = Receiver<bool>()
+        self.ops[h].cancel = some(cancel.sender())
+        self.tell(Command.Work(Job.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy(), cancel)))
     }
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {

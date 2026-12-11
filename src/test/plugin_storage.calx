@@ -12,7 +12,7 @@ import plugin.abi_v1.{
     LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_IO_ERROR, STATUS_NOT_FOUND,
     STATUS_OK,
 }
-import plugin.storage.{DataFiles, Owner, Pending, Store, file_problem, slug, valid_plugin}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, Store, file_problem, slug, valid_plugin}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
@@ -227,7 +227,7 @@ fn saved_limits() {
     var changes = pending ?? panic("missing changes")
     s.apply(files, mut changes)
     var disk = Map<String, List<u8>>()
-    for (k, b) in s.flush() {
+    for (k, b, _) in s.flush() {
         check(record_problem(k, b, DATA_VERSION) == none, "rescue accepts {k}")
         disk.insert(k.copy(), b.copy())
     }
@@ -261,13 +261,13 @@ fn flushing() {
     let flushed = s.flush()
     var keys = List<String>()
     var disk = Map<String, List<u8>>()
-    for (k, b) in flushed {
+    for (k, b, _) in flushed {
         keys.push(k.copy())
         disk.insert(k.copy(), b.copy())
     }
     check(keys == ["plugins-data/homes/chunks/minecraft_3aoverworld/r.0.0.dat", "plugins-data/homes/players/{STEVE}.dat", "plugins-data/tpa/global.dat"], "the files flushed, in key order: {keys}")
     check(not s.changed() and s.flush().is_empty(), String("a flush marks them flushed"))
-    for (k, b) in flushed {
+    for (k, b, _) in flushed {
         let plugin = k.split("/")[1].copy()
         check(file_problem(b, plugin) == none, "{k} reads back")
         check(record_problem(k, b, DATA_VERSION) == none, "the journal takes {k}")
@@ -296,19 +296,26 @@ fn flushing() {
     let emptied = s.flush()
     check(emptied.len() == 1 and emptied[0].1.is_empty(), String("an emptied file flushes empty"))
     check(record_problem(emptied[0].0, [], DATA_VERSION) == none, String("the journal takes an emptied file"))
-    // Unloading keeps nothing that isn't flushed.
+    // A stale receipt cannot evict a newer generation or put it back on the dirty list.
     _ = s.write(empty_files, mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("homes", 3))
+    let older = s.flush()
+    _ = s.write(empty_files, mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("homes", 4))
     s.unload(p, steve)
-    check(s.read(empty_files, p, steve, LIFETIME_SAVED, String("Homes")) == record("homes", 3), String("an unflushed file stays loaded"))
-    _ = s.flush()
-    s.unload(p, steve)
+    let newer = s.flush()
+    older[0].2.copy().finish(older[0].0.copy(), true)
+    s.collect()
+    check(s.read(empty_files, p, steve, LIFETIME_SAVED, String("Homes")) == record("homes", 4), String("stale acknowledgement cannot evict pending write"))
+    for (k, _, receipt) in newer {
+        receipt.copy().finish(k.copy(), true)
+    }
+    s.collect()
     check(s.read(empty_files, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("a flushed file unloads"))
 
     // Writing to an unloaded file loads existing records first rather than wiping them.
     var partial = Store.new()
     same(partial.write(from_disk, mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("homes", 9)), STATUS_OK, "write one record of an unloaded file")
     var after_partial = Map<String, List<u8>>()
-    for (k, b) in partial.flush() {
+    for (k, b, _) in partial.flush() {
         after_partial.insert(k.copy(), b.copy())
     }
     let partial_files: dyn DataFiles = MapFiles { files: after_partial }
@@ -321,9 +328,11 @@ fn flushing() {
     region_store.unload(p, c1)
     same(region_store.write(empty_files, mut direct, p, c2, LIFETIME_SAVED, String("Claim"), record("owner", 99)), STATUS_OK, "write the remaining chunk")
     var after_chunk = Map<String, List<u8>>()
-    for (k, b) in region_store.flush() {
+    for (k, b, receipt) in region_store.flush() {
         after_chunk.insert(k.copy(), b.copy())
+        receipt.copy().finish(k.copy(), true)
     }
+    region_store.collect()
     let chunk_files: dyn DataFiles = MapFiles { files: after_chunk }
     check(verify.read(chunk_files, p, c1, LIFETIME_SAVED, String("Claim")) == record("owner", 1) and verify.read(chunk_files, p, c2, LIFETIME_SAVED, String("Claim")) == record("owner", 99), String("unloading one chunk leaves the other chunk's record intact"))
     region_store.unload(p, c2)
@@ -383,8 +392,8 @@ fn saved_and_rescued(dir: String) {
 
     let net = Net.new()!
     var saving = Saving.start(PlayerFiles { folder: "{w}/players/data" }, w.copy(), net.waker()!)
-    for (k, b) in first {
-        saving.save(Save.Plugin(k.copy(), b.copy()))
+    for (k, b, receipt) in first {
+        saving.save(Save.Plugin(k.copy(), b.copy(), receipt.copy()))
     }
     saving.wait()
     for lines in saving.take_done() {
@@ -393,9 +402,35 @@ fn saved_and_rescued(dir: String) {
     let file = "{universe}/plugins-data/homes/players/{STEVE}.dat"
     check(bytes_at(file) == first[0].1, String("the saver wrote the file beside the world"))
     check(not exists("{w}/plugins-data"), String("and nothing in the world's folder"))
-    _ = s.remove(empty_files, mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"))
-    for (k, b) in s.flush() {
-        saving.save(Save.Plugin(k.copy(), b.copy()))
+    let disk: dyn DataFiles = DiskFiles { root: universe.copy() }
+    let p = String("homes")
+    saving.hold()
+    _ = s.remove(disk, mut direct, p, steve, LIFETIME_SAVED, String("Homes"))
+    for (k, b, receipt) in s.flush() {
+        saving.save(Save.Plugin(k.copy(), b.copy(), receipt.copy()))
+    }
+    s.unload(p, steve)
+    check(s.load(disk, p, steve) == none and s.read(disk, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("pending deletion hides the old file"))
+    for name in ["A", "B"] {
+        _ = s.write(disk, mut direct, p, steve, LIFETIME_SAVED, String(name), record("n", 2))
+        for (k, b, receipt) in s.flush() {
+            saving.save(Save.Plugin(k.copy(), b.copy(), receipt.copy()))
+        }
+        s.unload(p, steve)
+        check(s.load(disk, p, steve) == none and s.read(disk, p, steve, LIFETIME_SAVED, String("A")) == record("n", 2), String("rejoin sees the latest queued file"))
+    }
+    saving.wait()
+    _ = saving.take_done()
+    s.collect()
+    s.unload(p, steve)
+    check(s.read(empty_files, p, steve, LIFETIME_SAVED, String("A")).is_empty(), String("completed file evicted"))
+    check(s.read(disk, p, steve, LIFETIME_SAVED, String("Homes")).is_empty(), String("deleted record stays gone"))
+    for name in ["A", "B"] {
+        check(s.read(disk, p, steve, LIFETIME_SAVED, String(name)) == record("n", 2), "saved {name}")
+        _ = s.remove(disk, mut direct, p, steve, LIFETIME_SAVED, String(name))
+    }
+    for (k, b, receipt) in s.flush() {
+        saving.save(Save.Plugin(k.copy(), b.copy(), receipt.copy()))
     }
     saving.wait()
     _ = saving.take_done()
@@ -407,7 +442,7 @@ fn saved_and_rescued(dir: String) {
     var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0042"), started_ms: 1, prefix: String("journal") }, w.copy(), mut lines)
     _ = s.write(empty_files, mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"), record("homes", 5))
     var entries = List<(String, u64, List<u8>)>()
-    for (k, b) in s.flush() {
+    for (k, b, _) in s.flush() {
         entries.push((k.copy(), 20u64, b.copy()))
     }
     let journaled = entries[0].2.copy()
@@ -426,7 +461,7 @@ fn saved_and_rescued(dir: String) {
     var j2 = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0043"), started_ms: 2, prefix: String("journal") }, w.copy(), mut lines)
     _ = s.remove(empty_files, mut direct, String("homes"), steve, LIFETIME_SAVED, String("Homes"))
     var gone = List<(String, u64, List<u8>)>()
-    for (k, b) in s.flush() {
+    for (k, b, _) in s.flush() {
         gone.push((k.copy(), 40u64, b.copy()))
     }
     j2.add(40, gone, mut lines)
@@ -468,7 +503,11 @@ fn saved_and_rescued(dir: String) {
     saving.open_journal(JournalSetup { folder: retained.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0045"), started_ms: 4, prefix: String("journal") })
     saving.tick = 80
     make_dir_all(file.copy())!
-    saving.save(Save.Plugin(first[0].0.copy(), []))
+    _ = s.write(empty_files, mut direct, p, steve, LIFETIME_SAVED, String("Homes"), record("n", 1))
+    _ = s.remove(empty_files, mut direct, p, steve, LIFETIME_SAVED, String("Homes"))
+    for (k, b, receipt) in s.flush() {
+        saving.save(Save.Plugin(k.copy(), b.copy(), receipt.copy()))
+    }
     saving.base()
     saving.clean()
     saving.wait()
@@ -481,6 +520,8 @@ fn saved_and_rescued(dir: String) {
         }
     }
     check(reported and not journal_files(retained, String("journal")).is_empty(), String("failed plugin deletion logged and journal retained"))
+    s.collect()
+    check(s.changed(), String("failed deletion queued for retry"))
 }
 
 pub fn main() {
