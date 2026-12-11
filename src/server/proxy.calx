@@ -27,7 +27,7 @@
 module server.proxy
 
 import protocol.codec.{Decoder, Encoder}
-import protocol.common.{ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
+import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -37,6 +37,8 @@ import protocol.state.{State}
 import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import chat.component.{Component}
+import server.config.{CRASH_LOOP_MESSAGE, CRASH_MESSAGE_HELD, CRASH_MESSAGE_REJOIN}
+import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
@@ -597,6 +599,9 @@ pub struct Proxy {
     /// away because they can't be held.
     pub held_message: String? = none
     pub rejoin_message: String
+    /// Server locale and whether per-player client language auto-detection is active.
+    pub locale: Locale = Locale.En
+    pub locale_auto: bool = true
     /// How many it held through the last crash, and when the crash was.
     pub held_count: usize = 0
     pub crashed_at: Instant? = none
@@ -1058,8 +1063,7 @@ impl Proxy {
         }
         self.held_count = held
         if held > 0 or sent_away > 0 {
-            let away = if sent_away > 0 { ", and told {sent_away} who were joining to join again" } else { String() }
-            self.said.push(Said.Info("Holding {held} players through the crash, in configuration till the server's back{away}"))
+            self.said.push(Said.Info(log_proxy_holding(self.locale, held, sent_away)))
         }
     }
 
@@ -1104,10 +1108,24 @@ impl Proxy {
         return false
     }
 
+    // Resolves a held client's locale from its captured ClientInformation packet when auto mode is
+    // enabled, otherwise uses the server's configured locale.
+    fn client_locale(self, g: Gated) -> Locale {
+        if not self.locale_auto or g.information.is_empty() {
+            return self.locale
+        }
+        var ir = Reader.new(g.information.copy())
+        return match ClientInformation.read(mut ir) {
+            ok(info) => Locale.from_client(info.language, self.locale),
+            err(_) => self.locale,
+        }
+    }
+
     // Asks a client in play back to configuration, after the hotbar message where that's on.
     fn hold(self, g: mut Gated) {
         if let m = self.held_message {
-            self.write_packet(mut g, packet_bytes(ClientboundSystemChat { content: Component.literal(m.copy()), overlay: true }, State.Play))
+            let text = if m == CRASH_MESSAGE_HELD { crash_held(self.client_locale(g)) } else { m.copy() }
+            self.write_packet(mut g, packet_bytes(ClientboundSystemChat { content: Component.literal(text), overlay: true }, State.Play))
         }
         self.write_packet(mut g, packet_bytes(ClientboundStartConfiguration {}, State.Play))
         g.phase = State.Configuration
@@ -1118,7 +1136,12 @@ impl Proxy {
 
     // Tells a client it can't be held why, in its state's disconnect, and closes it.
     fn send_away(self, g: mut Gated) {
-        let reason = Component.literal(self.rejoin_message.copy())
+        let text = if self.rejoin_message == CRASH_MESSAGE_REJOIN { crash_rejoin(self.client_locale(g)) } else { self.rejoin_message.copy() }
+        self.send_away_text(mut g, text)
+    }
+
+    fn send_away_text(self, g: mut Gated, text: String) {
+        let reason = Component.literal(text)
         if g.phase == State.Login {
             self.write_packet(mut g, packet_bytes(ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login))
         } else if g.phase == State.Configuration {
@@ -1145,7 +1168,7 @@ impl Proxy {
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
-                self.send_away(mut g)
+                self.send_away_text(mut g, self.rejoin_message.copy())
             } else {
                 self.net.close(g.client)
                 g.stage = Stage.Closing
@@ -1153,6 +1176,23 @@ impl Proxy {
             self.gated[slot] = some(g)
         }
         self.rejoin_message = before
+    }
+
+    /// Like `send_all_away`, localizing the default crash-loop message per held client.
+    pub fn send_all_away_loop(mut self, template: String, count: usize, minutes: i32) {
+        let is_default = template == CRASH_LOOP_MESSAGE
+        let fallback = template.replace("\{count\}", "{count}").replace("\{minutes\}", "{minutes}")
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
+                let text = if is_default { crash_loop(self.client_locale(g), count, minutes) } else { fallback.copy() }
+                self.send_away_text(mut g, text)
+            } else {
+                self.net.close(g.client)
+                g.stage = Stage.Closing
+            }
+            self.gated[slot] = some(g)
+        }
     }
 
     /// Run often: keep-alives to those held, resumes offered once a server's up and each is
@@ -1223,7 +1263,7 @@ impl Proxy {
                     // the server back. Held as through a crash, for the server that's up.
                     if g.server == none and self.up and ms_since(g.since) >= ORPHAN_MS {
                         if self.lost_server(mut g) {
-                            self.said.push(Said.Info("Holding a player whose server connection ended, for the server that's up"))
+                            self.said.push(Said.Info(log_proxy_holding_one(self.locale)))
                         }
                     }
                 },
@@ -1242,7 +1282,7 @@ impl Proxy {
             let (_, held) = self.counts()
             if held == 0 and self.up {
                 if self.held_count > 0 {
-                    self.said.push(Said.Info("The {self.held_count} players held through the crash are the new server's, {ms_since(at)} ms after it"))
+                    self.said.push(Said.Info(log_proxy_resumed(self.locale, self.held_count, ms_since(at))))
                 }
                 self.crashed_at = none
             }
