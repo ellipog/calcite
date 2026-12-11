@@ -289,32 +289,35 @@ Performance work (CAL-101, CAL-152, CAL-169, CAL-479) waits for G6.3 to G6.5.
 
 ## Phase 7: Plugin host (native Calx first, then WASM)
 
-Plugins come in two kinds, both built against one host API. Native Calx plugins are the priority and run at full speed. WASM addons add sandboxing and plugins written in other languages. The five sample addons from Phase 0 are the acceptance test.
+Plugins come in two kinds, both built against one stable `calcite_v1` host API using today's Calx (no imagined syntax). Native Calx plugins are the priority and run at full speed; WASM addons add sandboxing and plugins written in other languages with identical API capabilities. Beyond events and commands, plugins can wrap or replace whole game systems (worldgen, mob AI and pathfinding, combat, physics, dynamic worlds and chunk storage, authentication, and packets) and register extensible custom registries (blocks, items, components, entities, block entities, fluids, menus, recipes) plus modloader handshake/configuration tasks so full server-side mod ports like Create can run on Calcite. Parallel lockstep regions (`CAL-101`) and deterministic intra-region parallelism (`CAL-1561`, Level 1 read-only pre-passes and Level 2 checkerboard/islands) land first as the foundation. See [`docs/plugins/DESIGN.md`](plugins/DESIGN.md) for the full architecture (`D2274`).
 
 **How**
 
-- **P7.1** Generate both bindings and the reference docs from the one host API definition: a Calx interface for native plugins and WASM imports for addons (D41).
-- **P7.2** Native Calx plugins: compile each to a shared library against the host API and load it at startup. Calx's type checker enforces region scoping at compile time. Plugins mustn't slow the start much either: their libraries load in parallel, each one's start is timed and a slow one is named in the log, and work a plugin can leave for later runs after the server listens.
-- **P7.3** Tick budgets for native plugins: have the compiler insert cheap budget checks at loop back-edges in plugin builds, so a runaway plugin can be stopped without a sandbox.
-- **P7.4** Native plugin limits and isolation: a plugin gets only the host API unless it's marked trusted, and a panic stops only that plugin's instance (D15, D25).
-- **P7.5** Hot reload for native plugins: load the new library, run a state-migration hook, and swap between ticks.
-- **P7.6** Per-plugin profiling from day one: tick time per plugin and per handler, always on and cheap enough to leave on.
-- **P7.7** Host API versioning (D35) and plugin data storage (D36).
-- **P7.8** Permissions: permission nodes, with defaults by op level. A plugin can replace the permission store.
-- **P7.9** Inter-plugin APIs: a plugin can export typed functions and messages for other plugins to use.
-- **P7.10** WASM second: embed Wasmtime, expose the same host API as imports, enforce budgets with the runtime's interruption, and grant capabilities per addon. Calx emits C and clang can compile C to wasm32, so a plugin that stays inside the host API can build both ways from one source.
-- **P7.11** Write the plugin developer guide in `docs/plugins/` alongside the host: getting started, the plugin model, events, commands, data, testing.
-- **P7.12** Port the five sample addons as native plugins, then build one of them as WASM too.
-
-Anything performance-critical belongs in Calcite itself or in a native plugin, not in a WASM addon.
+- **P7.1** Define the single machine-readable `calcite_v1` ABI spec and code generator producing host dispatch, the native Calx SDK (`plugins/sdk/`), WASM imports, and reference docs (doc comments required on every item, D41, `CAL-1562`).
+- **P7.2** Native Calx plugins: compile each to a stable C-ABI shared library (`calx build --plugin` / `--cdylib`, `CLX-390`, `CLX-620`) against `calcite_v1` and load them in parallel at startup. Startup is timed per plugin, slow plugins are logged, and deferrable work runs after listening. Supports `.calcite` multi-platform zip bundles, loose dev binaries, and opt-in cached dev source-plugin compilation (`compile-source-plugins`, `CAL-1563`).
+- **P7.3** Tick budgets for native plugins: compiler-inserted cheap budget checks at loop back-edges and recursion entries in `--plugin` builds (`CLX-6`), stopping runaways without a sandbox (`10 ms` tick / `500 ms` worldgen defaults).
+- **P7.4** Native plugin limits and isolation: `--plugin` forbids `unsafe`/`extern` outside SDK glue unless marked trusted (D15, D23); each plugin instance allocates from its own isolated heap freed wholesale on panic or unload (`CLX-74`), stopping only that plugin while the region keeps ticking (D25), broadcasting loud terminal/log/OP-chat alerts on auto-disable (`5` faults in `60 s`), with crash-guard `/quarantine` attribution for trusted native crashes.
+- **P7.5** Hot reload and hot-restart integration: barrier-synchronized live plugin reload keeping host-owned state, running `@migrate` hooks, and handling synced-registry diffs (configurable: warn and require `/restart` by default, or live client reconfigure), plus pre-warmed hot-restart handoff carrying plugin session state, active tasks, in-flight messages, and contract checks (`CAL-1570`).
+- **P7.6** Per-plugin profiling integrated into `src/server/profiler.calx`, `/tps`, `/mspt`, `/health`, `/profile`, lag spike autopsies, and the `calcitemc.com/profile` viewer, always on with zero hot-path allocations (`CAL-1570`).
+- **P7.7** Host API semver stability (D35, semantic version-resilient APIs separated from protocol-pinned raw packet APIs), plugin persistent/session NBT storage beside the world (D36) integrated with atomic saves and the rescue journal, and plugin data packs wired into the boot cache (`CAL-1564`).
+- **P7.8** Permissions: `@permission` nodes with defaults by op level, replaceable by a region-cached `PermissionProvider` plugin (`CAL-1564`).
+- **P7.9** Inter-plugin APIs and events: typed `@export_service` / `@export_fn` and plugin-defined `@event` routed across Native <-> Native, Native <-> WASM, and WASM <-> WASM (`CAL-1569`).
+- **P7.10** WASM second: ship Wasmtime (D17) as a sidecar shared library loaded lazily via `std.c.CLibrary` (Option B), expose the exact same `calcite_v1` imports with per-worker-thread `Store` pools for parallel regions and worldgen, enforce fuel/epoch budgets and `64 MiB` default linear memory caps, and enforce per-plugin capabilities. Calx builds for `wasm32` from the same source (`CLX-7`, `CAL-1571`).
+- **P7.11** Write the plugin developer guide in `docs/plugins/` alongside the host and update `plugins/api/HOST_API.md` and `plugins/samples/README.md` across all 5 languages (`CAL-1573`).
+- **P7.12** Port the five sample addons (`homes`, `chatfilter`, `zombieheart`, `tpa`, `supplydrop`) plus three showcase plugins (custom worldgen, custom mob AI/combat, and modded-client custom registries/config tasks) as native plugins, and compile at least one sample and the worldgen showcase to WASM from the same source (`CAL-1572`).
+- **P7.13** Full Tier 1 bitmask-gated event surface (`CAL-1566`), append-only extensible custom registries + modloader handshake/config tasks (`CAL-1565`), and Tier 2 replaceable game system providers (`CAL-1567`, `CAL-1568`, `CAL-1569`), with priority winners and loud log/OP-chat warnings on exclusive conflicts.
+- **P7.14** Deterministic async plugin I/O (HTTP, WebSockets, scoped file I/O, built-in per-plugin SQLite, capability-gated TCP/UDP) recorded in the `server.link` input log for deterministic `--replay` (D21, `CAL-1564`).
+- **P7.15** Full server-feature integration (`CAL-1570`) and free official plugin directory (`CAL-1574`): `/update --plugins`, `/upgrade` refusal on incompatible plugins with `--force` override, backups, and rollback (`src/server/updater.calx`), Ed25519 + SHA-256 verification, free official plugin index with BYO-CI OIDC publishing plus custom index support, Management RPC, RCON, GS4 Query, and console dashboard.
 
 **Done when**
 
-- [ ] **G7.1** All five sample addons run as native plugins
-- [ ] **G7.2** One of them also runs as WASM, built from the same source
-- [ ] **G7.3** A runaway or panicking plugin of either kind is stopped without hurting the tick
-- [ ] **G7.4** Reloading a plugin keeps its state
-- [ ] **G7.5** Every host API function the samples use has generated reference docs and a guide page that covers it
+- [ ] **G7.1** Five samples plus worldgen, mob AI/combat, and modded-client showcase plugins run natively
+- [ ] **G7.2** At least one sample and one system-override plugin also run as WASM, built from the same source
+- [ ] **G7.3** A runaway or panicking plugin of either kind is stopped without hurting the tick or leaking memory
+- [ ] **G7.4** Live plugin reload and pre-warmed hot restart keep plugin state cleanly
+- [ ] **G7.5** Every host API function, event, and provider has generated reference docs and a guide page that covers it
+- [ ] **G7.6** Zero-plugin vanilla parity and multi-region lockstep determinism hold with the plugin host active, and `--replay` reproduces plugin async I/O deterministically
+- [ ] **G7.7** `/update`, `/upgrade`, `/profile`, `/quarantine`, rescue journal, and 5-language i18n checks pass with plugins loaded
 
 ## Phase 8: Benchmarks and your own servers
 
