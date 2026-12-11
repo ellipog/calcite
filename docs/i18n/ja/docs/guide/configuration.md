@@ -66,6 +66,18 @@ Calcite はバニラと同じ形式で以下のリストを起動時に読み込
 
 バニラでは同じ IP アドレスから何度でも連続してログインを試行できます。公開サーバーでは `calcite.properties` に `login-throttle=4000` のように設定すると、前回試行から 4 秒未満の同一アドレスからのログインを拒否し、少し待つようプレイヤーに伝えます。
 
+## 言語 {#language}
+
+Calcite 独自のコマンド、ゲーム内通知（再起動・クラッシュ時のホットバー表示、再接続・アップグレード案内、事前生成の進捗）、および Calcite スタイルのコンソール UI・サーバーログは、英語（`en`）、簡体字中国語（`zh`）、日本語（`ja`）、スペイン語（`es`）、ブラジルポルトガル語（`pt`）に対応しています。
+
+`calcite.properties` の既定値は `language=auto` です。
+
+- ゲーム内の各プレイヤーには、自身の Minecraft クライアント言語に合わせて Calcite のメッセージが表示されます（未対応の言語は英語にフォールバックします）。
+- 対話端末ではシステムロケール（`LC_ALL`、`LC_MESSAGES`、`LANG`）を自動検出し、パイプ・ホスティングパネル・`logs/latest.log` はバニラ互換形式を維持します。
+- `language=ja`、`zh`、`es`、`pt`、`en`（`ja-JP` や `pt-BR` などの標準タグも可）を指定すると、サーバー言語を明示的に固定できます。
+- OP とコンソールは `/calcite language [auto|en|zh|ja|es|pt]` で稼働中に言語を確認・変更できます。
+- `calcite.properties` で再起動やクラッシュのメッセージを独自に編集している場合は、翻訳で上書きせずその文言をそのまま使用します。
+
 ## ハートビート {#heartbeat}
 
 メトリクスを収集せずに稼働中の Calcite サーバー数を把握するため、サーバーは起動から 3 分後、その後は 1 時間ごとに `https://calcitemc.com/api/heartbeat` へ小さな HTTPS POST を送信します。リクエスト本文には `cache/heartbeat-id` に保存されたランダムなインストール UUID のみが含まれます。
@@ -77,3 +89,12 @@ Calcite はバニラと同じ形式で以下のリストを起動時に読み込
 OS やハードウェア情報、プレイヤー数・名前、ワールド名、MOTD、ポートなどは一切送信されません。受信側は HTTP アクセスログを無効化し、転送された IP ヘッダーを除去したうえで、90 分間のアクティブなユニークサーバー数を数えるために `(id, last_seen)` のみを保持します。
 
 バックグラウンドスレッドで短いタイムアウト付きで動作し、オフライン時は静かに失敗します。`--replay` やテストリグ実行時には送信されません。無効にするには `calcite.properties` に `heartbeat=false` を設定してください。
+
+## アップデートとアップグレード {#updates-and-upgrades}
+
+Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
+
+- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリを `calcite.prev` として退避し、新バイナリへ差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。確認のみは `update check`、タグ指定は `update <tag>`、ロールバックは `update rollback` を使います（プラグインストア公開後は `update --plugins` にも対応）。
+- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へバックアップし（`--no-backup` で省略可）、プラグインストア公開後はプラグイン更新も含みます（`--no-plugins` で省略可）。プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。利用可能な新バージョン一覧は `upgrade check` で確認できます。
+
+リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。

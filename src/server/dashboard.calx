@@ -16,6 +16,7 @@
 module server.dashboard
 
 import server.console.{ConsoleInput}
+import server.i18n.{Locale, dash_chunks, dash_chunks_per_sec, dash_ctrl_c, dash_ended_ctrl_c, dash_players, dash_pregen, dash_starting, dash_stopping, dash_up, display_width}
 import server.paint.{Colors, Hue, badge, paint}
 import std.env.{variable}
 import std.io.{flush, is_terminal}
@@ -41,6 +42,8 @@ pub enum ToConsole {
     Keys(List<u8>)
     /// A second went by, from the beat's thread.
     Beat
+    /// Live language switch from `calcite language`.
+    SetLocale(Locale)
     /// The server is done: put the terminal back, and end.
     Stop
 }
@@ -193,15 +196,9 @@ struct Item {
     width: usize
 }
 
-// The columns `s` takes: one for each code point.
+// The columns `s` takes in a terminal, counting CJK and full-width runes as 2 columns.
 fn columns(s: String) -> usize {
-    var n: usize = 0
-    for i in 0..s.len() {
-        if not continuation(s.byte_at(i)) {
-            n += 1
-        }
-    }
-    return n
+    return display_width(s)
 }
 
 fn continuation(b: u8) -> bool {
@@ -332,11 +329,16 @@ fn widths(items: List<Item>) -> usize {
 ///
 /// In Calcite's style the numbers start where the log's words do.
 pub fn bar(s: Shown, width: usize, colors: Colors, calcite: bool) -> List<String> {
+    return bar_in(s, width, colors, calcite, Locale.En)
+}
+
+/// Like `bar`, localized in `loc` with CJK display-width column fitting.
+pub fn bar_in(s: Shown, width: usize, colors: Colors, calcite: bool, loc: Locale) -> List<String> {
     var speed = List<Item>()
     var world = List<Item>()
     if s.stopping {
-        speed.push(item(colors, "", String("stopping"), "", some(Hue.Amber)))
-        speed.push(item(colors, "", String("Ctrl+C ends it at once"), "", some(Hue.Muted)))
+        speed.push(item(colors, "", dash_stopping(loc), "", some(Hue.Amber)))
+        speed.push(item(colors, "", dash_ctrl_c(loc), "", some(Hue.Muted)))
     } else if let tps = s.tps {
         let slow = if tps < 150 { some(Hue.Red) } else if tps < 195 { some(Hue.Amber) } else { none }
         speed.push(item(colors, "", tenths(tps), "TPS", slow))
@@ -344,7 +346,7 @@ pub fn bar(s: Shown, width: usize, colors: Colors, calcite: bool) -> List<String
             speed.push(item(colors, "", millis(ns), "MSPT", if ns > 50000000 { some(Hue.Red) } else if ns > 40000000 { some(Hue.Amber) } else { none }))
         }
     } else {
-        speed.push(item(colors, "", String("starting"), "", some(Hue.Muted)))
+        speed.push(item(colors, "", dash_starting(loc), "", some(Hue.Muted)))
     }
     if let cpu = s.cpu {
         speed.push(item(colors, "", percent(cpu), "CPU", hue_from(cpu, 800, 950)))
@@ -355,13 +357,13 @@ pub fn bar(s: Shown, width: usize, colors: Colors, calcite: bool) -> List<String
     } else if s.memory > 0 {
         speed.push(item(colors, "", ram(s.memory), "RAM", none))
     }
-    world.push(item(colors, "", "{s.players}/{s.max_players}", "players", none))
-    world.push(item(colors, "", "{s.chunks}", if s.chunks == 1 { "chunk" } else { "chunks" }, none))
+    world.push(item(colors, "", "{s.players}/{s.max_players}", dash_players(loc), none))
+    world.push(item(colors, "", "{s.chunks}", dash_chunks(loc, s.chunks), none))
     if let (share, rate) = s.pregen {
-        world.push(item(colors, "pregen", "{tenths(share)}%", "", none))
-        world.push(item(colors, "", "{rate}", "chunks/s", none))
+        world.push(item(colors, dash_pregen(loc), "{tenths(share)}%", "", none))
+        world.push(item(colors, "", "{rate}", dash_chunks_per_sec(loc), none))
     }
-    world.push(item(colors, "up", uptime(s.uptime), "", none))
+    world.push(item(colors, dash_up(loc), uptime(s.uptime), "", none))
 
     let room = if width > 0 { width - 1 } else { 0 }
     // The badge, and the room before the numbers, which in Calcite's style start where the log's
@@ -889,6 +891,7 @@ struct Panel {
     logged: bool = false
     // At the top: the log's last lines, to draw the region again from after a resize.
     kept: Deque<String> = []
+    locale: Locale = Locale.En
     stop: bool = false
     quit: bool = false
 }
@@ -951,6 +954,7 @@ impl Panel {
                     }
                 }
             },
+            ToConsole.SetLocale(loc) => self.locale = loc,
             ToConsole.Stop => self.stop = true,
         }
     }
@@ -1031,7 +1035,7 @@ impl Panel {
             stopping: self.stopping or self.halted,
             pregen: self.pregen,
         }
-        let lines = if self.height >= 6 and self.width >= 30 { bar(shown, self.width, self.colors, self.calcite) } else { List<String>() }
+        let lines = if self.height >= 6 and self.width >= 30 { bar_in(shown, self.width, self.colors, self.calcite, self.locale) } else { List<String>() }
         let (input, col) = input_row(self.editor, self.width, self.colors, self.calcite)
         // Each frame is drawn at once where the terminal can, without the cursor showing as it moves.
         var out = String("\u{1B}[?2026h\u{1B}[?25l")
@@ -1241,6 +1245,7 @@ struct Dashboard {
     place: Place
     colors: Colors
     calcite: bool
+    locale: Locale
 }
 
 impl Task for Dashboard {
@@ -1253,6 +1258,7 @@ impl Task for Dashboard {
             place: self.place,
             colors: self.colors,
             calcite: self.calcite,
+            locale: self.locale,
             wall_then: unsafe { Instant.now() },
             cpu_then: unsafe { cpu_time() },
             processors: u64(unsafe { processors() }),
@@ -1271,7 +1277,7 @@ impl Task for Dashboard {
                 p.take(m)
             }
             if p.quit {
-                p.lines.push(paint(p.colors, Hue.Muted, false, "Ended at a second Ctrl+C, without waiting for the server to stop"))
+                p.lines.push(paint(p.colors, Hue.Muted, false, dash_ended_ctrl_c(p.locale)))
                 p.finish()
                 exit(130)
             }
@@ -1329,10 +1335,15 @@ impl Task for Beat {
 /// waking `waker`. Gives where the console's lines go from now on, and the dashboard's thread,
 /// which ends once it's sent `Stop`.
 pub unsafe fn draw_dashboard(place: own Place, colors: Colors, calcite: bool, began: Instant, to: own Sender<ConsoleInput>, waker: own Waker) -> (Sender<ToConsole>, Thread) {
+    return unsafe { draw_dashboard_in(place, colors, calcite, Locale.En, began, to, waker) }
+}
+
+/// Like `draw_dashboard`, starting with `locale`.
+pub unsafe fn draw_dashboard_in(place: own Place, colors: Colors, calcite: bool, locale: Locale, began: Instant, to: own Sender<ConsoleInput>, waker: own Waker) -> (Sender<ToConsole>, Thread) {
     let inbox = Receiver<ToConsole>()
     let lines = inbox.sender()
     _ = unsafe { Thread.spawn(KeyReader { to: inbox.sender() }) }
     _ = unsafe { Thread.spawn(Beat { to: inbox.sender(), start: began }) }
-    let thread = unsafe { Thread.spawn(Dashboard { inbox: inbox, to_server: to, waker: waker, start: began, place: place, colors: colors, calcite: calcite }) }
+    let thread = unsafe { Thread.spawn(Dashboard { inbox: inbox, to_server: to, waker: waker, start: began, place: place, colors: colors, calcite: calcite, locale: locale }) }
     return (lines, thread)
 }

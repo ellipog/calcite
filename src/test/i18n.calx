@@ -1,0 +1,529 @@
+/// Checks Calcite's multi-language support (CAL-1550): locale parsing and normalization,
+/// East Asian terminal display-width alignment on the startup card and dashboard bar, localized
+/// pregen/quarantine/Velocity/updater messages across en/zh/ja/es/pt, and live in-game per-player
+/// localization from Minecraft's ClientInformation.language (including /calcite language,
+/// per-recipient admin broadcasts, hotbar restart notices, crash-back notices, and custom message
+/// preservation).
+module test.i18n
+
+import auth.profile.{GameProfile}
+import auth.services.{Services}
+import auth.velocity.{Problem}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundSetActionBarText, ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.access.{Access}
+import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_START}
+import server.configuration.{Configuration}
+import server.dashboard.{Shown, bar_in}
+import server.i18n.{Locale, card_label_accounts, card_label_address, card_label_players, card_label_world, crash_back, crash_loop, display_width, list_join, normalize_setting, restart_back, restart_start, upgrade_rejoin}
+import server.link.{Link}
+import server.log.{Accounts, Card, Level, Look, card_in, styled_in}
+import server.network.{LoginSettings, Network, RestartHotbar, StatusInfo}
+import server.paint.{Colors}
+import server.play.{World}
+import server.pregen.{Pattern, Selection, Shape, duration_in}
+import server.quarantine.{Held, describe_in}
+import server.status.{ServerStatus}
+import std.env.{os}
+import std.net.{Conn, Event, Net}
+import std.time.{Timestamp}
+import storage.level.{Spawn}
+import world.pos.{BlockPos}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}:\ngot:  {got}\nwant: {want}")
+    }
+}
+
+fn check_contains(haystack: String, needle: String, what: str) {
+    if not haystack.contains(needle) {
+        panic("{what}: expected `{needle}` in `{haystack}`")
+    }
+}
+
+fn check_locales_and_width() {
+    check("{Locale.parse(String("en")) == some(Locale.En)}", "true", "parse en")
+    check("{Locale.parse(String("en_gb")) == some(Locale.En)}", "true", "parse en_gb")
+    check("{Locale.parse(String("zh-CN")) == some(Locale.Zh)}", "true", "parse zh-CN")
+    check("{Locale.parse(String("zh_CN.UTF-8")) == some(Locale.Zh)}", "true", "parse zh_CN.UTF-8")
+    check("{Locale.parse(String("ja_jp")) == some(Locale.Ja)}", "true", "parse ja_jp")
+    check("{Locale.parse(String("es_MX")) == some(Locale.Es)}", "true", "parse es_MX")
+    check("{Locale.parse(String("pt-BR")) == some(Locale.Pt)}", "true", "parse pt-BR")
+    check("{Locale.parse(String("pt_pt")) == some(Locale.Pt)}", "true", "parse pt_pt")
+    check("{Locale.parse(String("C")) == none}", "true", "parse C")
+    check("{Locale.parse(String("POSIX")) == none}", "true", "parse POSIX")
+    check("{Locale.parse(String("fr_fr")) == none}", "true", "parse fr_fr")
+
+    check("{Locale.from_client(String("ja_jp"), Locale.En) == Locale.Ja}", "true", "from_client ja_jp")
+    check("{Locale.from_client(String("de_de"), Locale.Pt) == Locale.Pt}", "true", "from_client fallback")
+    check("{Locale.from_setting(String("auto"), Locale.Zh) == Locale.Zh}", "true", "from_setting auto")
+    check("{Locale.from_setting(String("pt-BR"), Locale.En) == Locale.Pt}", "true", "from_setting pt-BR")
+
+    check(normalize_setting(String("zh-CN")), String("zh"), "normalize zh-CN")
+    check(normalize_setting(String("PT_br")), String("pt"), "normalize PT_br")
+    check(normalize_setting(String("AUTO")), String("auto"), "normalize AUTO")
+    check(normalize_setting(String("unknown")), String("auto"), "normalize unknown")
+
+    // Display widths: ASCII 1, accented Latin 1, CJK 2.
+    check("{display_width(String("Address"))}", "7", "width ASCII")
+    check("{display_width(String("Dirección"))}", "9", "width Spanish accent")
+    check("{display_width(String("Endereço"))}", "8", "width Portuguese accent")
+    check("{display_width(String("监听地址"))}", "8", "width Chinese")
+    check("{display_width(String("アカウント"))}", "10", "width Japanese katakana")
+
+    // Natural list joining per locale.
+    let items: List<String> = [String("a"), String("b"), String("c")]
+    check(list_join(items.copy(), Locale.En), String("a, b and c"), "list_join en")
+    check(list_join(items.copy(), Locale.Zh), String("a、b、c"), "list_join zh")
+    check(list_join(items.copy(), Locale.Ja), String("a、b、c"), "list_join ja")
+    check(list_join(items.copy(), Locale.Es), String("a, b y c"), "list_join es")
+    check(list_join(items, Locale.Pt), String("a, b e c"), "list_join pt")
+}
+
+fn check_console_and_dashboard() {
+    let c = Card {
+        version: String("26.4"),
+        took: String("4.8 ms"),
+        address: String("localhost:25565"),
+        accounts: Accounts.Online,
+        world: String("Default"),
+        view_distance: 10,
+        simulation_distance: 10,
+        max_players: 20,
+        whitelisted: none,
+        made: [String("server.properties"), String("calcite.properties")],
+    }
+    for loc in Locale.all() {
+        let out = card_in(c.copy(), Colors.Off, loc)
+        // Every card label must appear and align its value column consistently.
+        check_contains(out.copy(), card_label_address(loc), "card address label")
+        check_contains(out.copy(), card_label_accounts(loc), "card accounts label")
+        check_contains(out.copy(), card_label_world(loc), "card world label")
+        check_contains(out.copy(), card_label_players(loc), "card players label")
+        var value_cols = List<usize>()
+        for line in out.lines() {
+            if line.contains("›") {
+                if let at = line.find("localhost:25565") {
+                    value_cols.push(display_width(line[..at].copy()))
+                } else if let at = line.find("Default") {
+                    value_cols.push(display_width(line[..at].copy()))
+                }
+            }
+        }
+        check("{value_cols.len()}", "2", "card aligned rows count")
+        check("{value_cols[0]}", "{value_cols[1]}", "card visual column alignment")
+    }
+
+    let ts = Timestamp { unix_ms: 1792540805000 }
+    check_contains(styled_in(ts, 0, Level.Info, String("x"), Look.Chat { name: String("Alex"), words: String("hi"), signed: false }, Colors.Off, Locale.Zh) ?? String(), "未签名", "styled zh unsigned")
+    check_contains(styled_in(ts, 0, Level.Info, String("x"), Look.Chat { name: String("Alex"), words: String("hi"), signed: false }, Colors.Off, Locale.Ja) ?? String(), "未署名", "styled ja unsigned")
+    check_contains(styled_in(ts, 0, Level.Info, String("x"), Look.Chat { name: String("Alex"), words: String("hi"), signed: false }, Colors.Off, Locale.Es) ?? String(), "sin firmar", "styled es unsigned")
+    check_contains(styled_in(ts, 0, Level.Info, String("x"), Look.Chat { name: String("Alex"), words: String("hi"), signed: false }, Colors.Off, Locale.Pt) ?? String(), "sem assinatura", "styled pt unsigned")
+
+    let shown = Shown {
+        tps: some(200),
+        mspt: some(1400000),
+        players: 3,
+        max_players: 20,
+        chunks: 441,
+        memory: 224395264,
+        memory_limit: 0,
+        cpu: some(32),
+        uptime: 724000000000,
+        stopping: false,
+        pregen: some((452, 1234)),
+    }
+    let zh_bar = bar_in(shown, 160, Colors.Off, true, Locale.Zh)
+    check_contains(zh_bar.join("\n"), "玩家", "bar zh players")
+    check_contains(zh_bar.join("\n"), "区块", "bar zh chunks")
+    check_contains(zh_bar.join("\n"), "预生成 45.2%", "bar zh pregen")
+    let ja_bar = bar_in(shown, 160, Colors.Off, true, Locale.Ja)
+    check_contains(ja_bar.join("\n"), "プレイヤー", "bar ja players")
+    check_contains(ja_bar.join("\n"), "チャンク", "bar ja chunks")
+    let pt_bar = bar_in(shown, 160, Colors.Off, true, Locale.Pt)
+    check_contains(pt_bar.join("\n"), "jogadores", "bar pt players")
+    check_contains(pt_bar.join("\n"), "pré-geração 45.2%", "bar pt pregen")
+    // Verify narrow width respects CJK double-width columns without overflowing.
+    let narrow = Shown { tps: some(200), mspt: some(1400000), players: 1, max_players: 20, chunks: 10, memory: 0, memory_limit: 0, cpu: none, uptime: 5000000000, stopping: false }
+    for line in bar_in(narrow, 42, Colors.Off, true, Locale.Ja) {
+        if display_width(line.copy()) > 41 {
+            panic("Japanese dashboard line overflowed width 41: width={display_width(line)} line={line}")
+        }
+    }
+}
+
+fn check_pregen_quarantine_velocity() {
+    let ellipse = Selection { shape: Shape.Ellipse, pattern: Pattern.Spiral, center_x: 0.0, center_z: 0.0, radius: 500.0, radius_z: 100.0 }
+    check(ellipse.described_in(Locale.En), String("a ellipse around 0, 0, radius 500 by 100, in a spiral out from the center"), "pregen en")
+    check_contains(ellipse.described_in(Locale.Zh), "500 × 100", "pregen zh radii")
+    check_contains(ellipse.described_in(Locale.Zh), "椭圆形", "pregen zh ellipse")
+    check_contains(ellipse.described_in(Locale.Ja), "楕円形", "pregen ja ellipse")
+    check_contains(ellipse.described_in(Locale.Es), "una elipse", "pregen es feminine article")
+    check_contains(ellipse.described_in(Locale.Pt), "uma elipse", "pregen pt feminine article")
+
+    check(duration_in(125, Locale.Zh), String("2 分 05 秒"), "duration zh")
+    check(duration_in(125, Locale.Ja), String("2 分 05 秒"), "duration ja")
+    check(duration_in(125, Locale.Es), String("2 min 05 s"), "duration es")
+    check(duration_in(125, Locale.Pt), String("2 min 05 s"), "duration pt")
+
+    let held = Held {
+        id: 1,
+        kind: String("entity"),
+        level: String("minecraft:overworld"),
+        uuid: String("00000000-0000-0000-0000-000000000001"),
+        x: 10,
+        y: 64,
+        z: -5,
+        saved: String("debug/quarantine/entity-1.nbt"),
+        since: String("2026-12-11 00:00:00"),
+    }
+    check_contains(describe_in(held.copy(), Locale.Zh), "实体", "quarantine zh")
+    check_contains(describe_in(held.copy(), Locale.Ja), "エンティティ", "quarantine ja")
+    check_contains(describe_in(held.copy(), Locale.Es), "entidad", "quarantine es")
+    check_contains(describe_in(held, Locale.Pt), "entidade", "quarantine pt")
+
+    check_contains(Problem.Direct.message_in(Locale.Zh), "Velocity", "velocity zh")
+    check_contains(Problem.Direct.message_in(Locale.Ja), "Velocity", "velocity ja")
+    check_contains(Problem.Direct.message_in(Locale.Es), "proxy Velocity", "velocity es")
+    check_contains(Problem.Direct.message_in(Locale.Pt), "proxy Velocity", "velocity pt")
+
+    // Singular/plural checks for Spanish & Portuguese crash-loop messages.
+    check_contains(crash_loop(Locale.Es, 1, 1), "1 vez en 1 minuto", "crash_loop es singular")
+    check_contains(crash_loop(Locale.Es, 3, 10), "3 veces en 10 minutos", "crash_loop es plural")
+    check_contains(crash_loop(Locale.Pt, 1, 1), "1 vez em 1 minuto", "crash_loop pt singular")
+    check_contains(crash_loop(Locale.Pt, 3, 10), "3 vezes em 10 minutos", "crash_loop pt plural")
+}
+
+// ============================================================================
+// Live TCP in-game multi-language integration test
+// ============================================================================
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+struct Client {
+    conn: Conn
+    codec: Codec
+    closed: bool
+    state: State
+}
+
+impl Client {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        net.write(self.conn, self.codec.encode(p)!)
+    }
+
+    fn next(mut self) -> (String, List<u8>) {
+        let body = match self.codec.next()! {
+            some(b) => b,
+            none => return (if self.closed { String("closed") } else { String("nothing") }, []),
+        }
+        var r = Reader.new(body)
+        let id = usize.wrap(r.varint()!)
+        let names = packet_names(self.state, Bound.Clientbound)
+        return (names[id].copy(), r.rest())
+    }
+
+    fn drain(mut self) {
+        loop {
+            let (name, _) = self.next()
+            if name == "nothing" or name == "closed" {
+                return
+            }
+        }
+    }
+
+    // Collects all plain system-chat, actionbar, and disconnect strings received so far.
+    fn collect_texts(mut self, lang: Language) -> List<String> {
+        var out = List<String>()
+        loop {
+            let (name, body) = self.next()
+            if name == "nothing" or name == "closed" {
+                return out
+            }
+            if name == "system_chat" {
+                var r = Reader.new(body)
+                if let ok(p) = ClientboundSystemChat.read(mut r) {
+                    out.push(p.content.get_string(lang))
+                }
+            } else if name == "set_action_bar_text" {
+                var r = Reader.new(body)
+                if let ok(p) = ClientboundSetActionBarText.read(mut r) {
+                    out.push(p.text.get_string(lang))
+                }
+            } else if name == "disconnect" {
+                var r = Reader.new(body)
+                if let ok(p) = ClientboundDisconnect.read(mut r) {
+                    out.push(p.reason.get_string(lang))
+                }
+            }
+        }
+    }
+}
+
+struct Rig {
+    net: Net
+    server: Network
+    port: u16
+    clients: List<Client>
+    now: u64
+    lang: Language
+}
+
+impl Rig {
+    fn settle(mut self) {
+        let windows = os() == "windows"
+        let slow_ms = if windows { 10i64 } else { 5i64 }
+        var quiet = 0
+        loop {
+            var events = List<Event>()
+            self.net.poll(if quiet == 0 and not windows { 2i64 } else { slow_ms }, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
+                    return
+                }
+            } else {
+                quiet = 0
+            }
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                for i in 0..self.clients.len() {
+                    match e {
+                        Event.Received(c) => {
+                            if c == self.clients[i].conn {
+                                _ = self.clients[i].codec.read_from(self.net, c)
+                            }
+                        },
+                        Event.Closed(c) => {
+                            if c == self.clients[i].conn {
+                                self.clients[i].closed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(mut self, client: usize, p: own List<u8>) {
+        let net = self.net
+        self.clients[client].send(net, p)
+        self.settle()
+    }
+
+    fn tick(mut self, ms: u64) {
+        self.now += ms * 1000000
+        self.server.tick(self.now)
+        self.settle()
+    }
+
+    fn join(mut self, name: String, client_lang: str) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login })
+        let at = self.clients.len() - 1
+        self.settle()
+        let intention = ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        let net = self.net
+        self.clients[at].send(net, packet(intention, State.Handshake))
+        self.send(at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        self.tick(50)
+        self.clients[at].drain()
+        self.send(at, packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[at].state = State.Configuration
+        let info = ClientInformation {
+            language: String(client_lang),
+            view_distance: 2,
+            chat_visibility: ChatVisibility.Full,
+            chat_colors: true,
+            model_customisation: 0,
+            main_hand: HumanoidArm.Right,
+            text_filtering_enabled: false,
+            allows_listing: true,
+            particle_status: ParticleStatus.All,
+        }
+        let core = KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+        self.send(at, packet(ServerboundClientInformation { information: info }, State.Configuration))
+        self.send(at, packet(ServerboundSelectKnownPacks { packs: [core] }, State.Configuration))
+        self.tick(50)
+        self.clients[at].drain()
+        self.clients[at].state = State.Play
+        self.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick(50)
+        return at
+    }
+
+    fn command_as(mut self, client: usize, cmd: str) {
+        self.send(client, packet(ServerboundChatCommand { command: String(cmd) }, State.Play))
+        self.tick(50)
+    }
+
+    fn texts(mut self, client: usize) -> String {
+        return self.clients[client].collect_texts(self.lang).join(" | ")
+    }
+
+    fn logs(mut self) -> String {
+        var out = String()
+        for e in self.server.take_logs() {
+            out.push_str("{e.message}|")
+        }
+        return out
+    }
+}
+
+fn check_live_ingame_multilang() {
+    let net = Net.new()!
+    let core = KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, [some(core)])
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Test"), 20, none), motd: "Test" }
+    var lang = Language.empty()
+    lang.add("chat.type.admin", "[%s: %s]")
+    var server = Network.new(Link.live(net), status, settings, lang.copy(), Services.offline(), configuration, World.defaults())
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    server.set_locale(Locale.En, true)
+    // Grant level 4 op to both Kenji and Lucas (offline UUIDs).
+    var access = Access.empty(false)
+    access.op(GameProfile.offline(String("Kenji")).id, 4)
+    access.op(GameProfile.offline(String("Lucas")).id, 4)
+    server.set_access(access)
+    let port = server.listen(String("127.0.0.1"), 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, lang: lang }
+
+    // Two operators join with different Minecraft client languages.
+    let kenji = rig.join(String("Kenji"), "ja_jp")
+    let lucas = rig.join(String("Lucas"), "pt_br")
+    rig.clients[kenji].drain()
+    rig.clients[lucas].drain()
+    _ = rig.logs()
+
+    // 1. /calcite flyspeed replies in each player's own client language.
+    rig.command_as(kenji, "calcite flyspeed 2")
+    check_contains(rig.texts(kenji), "自分の飛行速度をバニラの", "Kenji ja flyspeed")
+    rig.command_as(lucas, "calcite flyspeed 3")
+    check_contains(rig.texts(lucas), "Sua velocidade de voo foi definida", "Lucas pt flyspeed")
+
+    // 2. /pregen selection replies in each player's client language.
+    rig.command_as(kenji, "pregen selection")
+    check_contains(rig.texts(kenji), "現在の事前生成範囲", "Kenji ja pregen selection")
+    rig.command_as(lucas, "pregen selection")
+    check_contains(rig.texts(lucas), "Seleção de pré-geração", "Lucas pt pregen selection")
+
+    // 2b. /health, /mspt, /profile status localize per player.
+    rig.command_as(kenji, "health")
+    check_contains(rig.texts(kenji), "サーバー状態", "Kenji ja /health")
+    rig.command_as(lucas, "health")
+    check_contains(rig.texts(lucas), "Saúde do servidor", "Lucas pt /health")
+    rig.command_as(kenji, "mspt")
+    check_contains(rig.texts(kenji), "ティック時間（MSPT）", "Kenji ja /mspt")
+    rig.command_as(lucas, "profile status")
+    check_contains(rig.texts(lucas), "Nenhum perfilamento rodando", "Lucas pt /profile status")
+
+    // 3. Per-recipient admin broadcasts: Kenji starts pregen -> Kenji sees Japanese,
+    //    Lucas sees Brazilian Portuguese, console logs English.
+    rig.command_as(kenji, "pregen radius 300")
+    rig.clients[kenji].drain()
+    rig.clients[lucas].drain()
+    _ = rig.logs()
+    rig.command_as(kenji, "pregen start")
+    check_contains(rig.texts(kenji), "チャンクの事前生成を開始します", "Kenji ja pregen start")
+    check_contains(rig.texts(lucas), "Pré-gerando", "Lucas pt admin broadcast")
+    check_contains(rig.logs(), "Pregenerating 1444 chunks in minecraft:overworld", "console en admin broadcast")
+    rig.command_as(kenji, "pregen cancel")
+    rig.clients[kenji].drain()
+    rig.clients[lucas].drain()
+    _ = rig.logs()
+
+    // 4. Restart hotbar messages localize per player when default, and stay verbatim when custom.
+    rig.server.tell_hotbar_restart(String(RESTART_START), RestartHotbar.Start, 0, "gold")
+    rig.settle()
+    check_contains(rig.texts(kenji), restart_start(Locale.Ja), "Kenji ja hotbar start")
+    check_contains(rig.texts(lucas), restart_start(Locale.Pt), "Lucas pt hotbar start")
+
+    rig.server.tell_hotbar_restart(String(RESTART_BACK), RestartHotbar.Back, 142, "green")
+    rig.settle()
+    check_contains(rig.texts(kenji), restart_back(Locale.Ja, 142), "Kenji ja hotbar back")
+    check_contains(rig.texts(lucas), restart_back(Locale.Pt, 142), "Lucas pt hotbar back")
+
+    rig.server.tell_hotbar_restart(String("Custom restart \{ms\}ms"), RestartHotbar.Back, 99, "green")
+    rig.settle()
+    check_contains(rig.texts(kenji), "Custom restart 99ms", "Kenji custom hotbar preserved")
+    check_contains(rig.texts(lucas), "Custom restart 99ms", "Lucas custom hotbar preserved")
+
+    // 5. /calcite language personal override & reset to auto.
+    rig.command_as(kenji, "calcite language")
+    check_contains(rig.texts(kenji), "日本語", "Kenji query language")
+    rig.command_as(kenji, "calcite language zh")
+    check_contains(rig.texts(kenji), "语言已设为简体中文", "Kenji switch to zh")
+    rig.command_as(kenji, "calcite flyspeed")
+    check_contains(rig.texts(kenji), "你当前的飞行速度", "Kenji zh flyspeed after override")
+    rig.command_as(kenji, "calcite language auto")
+    check_contains(rig.texts(kenji), "日本語", "Kenji back to auto ja")
+
+    // 6. Crash-back notice localizes for a Chinese client joining after a crash.
+    rig.server.notice_after_crash_text(String(CRASH_MESSAGE_BACK), 9999999999999)
+    let ming = rig.join(String("Ming"), "zh_cn")
+    check_contains(rig.texts(ming), crash_back(Locale.Zh), "Ming zh crash-back notice")
+
+    // 7. Per-player localized cross-version upgrade disconnect notice.
+    rig.server.stop_for_upgrade_version(String("26.5"))
+    rig.settle()
+    check_contains(rig.texts(kenji), upgrade_rejoin(Locale.Ja, String("26.5")), "Kenji ja upgrade disconnect")
+    check_contains(rig.texts(lucas), upgrade_rejoin(Locale.Pt, String("26.5")), "Lucas pt upgrade disconnect")
+    check_contains(rig.texts(ming), upgrade_rejoin(Locale.Zh, String("26.5")), "Ming zh upgrade disconnect")
+
+    // 8. Console `calcite language es` switches server locale live.
+    let net2 = Net.new()!
+    let core2 = KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+    let conf2 = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, [some(core2)])
+    let settings2 = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status2 = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Test"), 20, none), motd: "Test" }
+    let lang2 = Language.empty()
+    var server2 = Network.new(Link.live(net2), status2, settings2, lang2.copy(), Services.offline(), conf2, World.defaults())
+    server2.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    let port2 = server2.listen(String("127.0.0.1"), 0)!
+    var rig2 = Rig { net: net2, server: server2, port: port2, clients: [], now: 0, lang: lang2 }
+    rig2.server.command("calcite language es")
+    rig2.tick(50)
+    check("{rig2.server.current_locale() == Locale.Es}", "true", "console switched locale to es")
+    check("{rig2.server.take_locale_changed() == some(Locale.Es)}", "true", "take_locale_changed es")
+    check_contains(rig2.logs(), "Idioma del servidor cambiado a Español", "console es confirmation")
+    rig2.server.command("quarantine list")
+    rig2.tick(50)
+    check_contains(rig2.logs(), "No hay nada en cuarentena", "console es quarantine list")
+    rig2.server.stop_for_update()
+    rig2.settle()
+
+    for c in rig.clients {
+        rig.net.close(c.conn)
+    }
+}
+
+pub fn main() {
+    check_locales_and_width()
+    check_console_and_dashboard()
+    check_pregen_quarantine_velocity()
+    check_live_ingame_multilang()
+    println("ok")
+}

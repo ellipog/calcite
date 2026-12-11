@@ -66,6 +66,18 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 
 原版不对单个地址的登录尝试频率设限。在公开服务器上，可以在 `calcite.properties` 中设置 `login-throttle=4000`，拒绝距离上次尝试不足 4 秒的同一地址登录请求，并提示玩家稍候重试。
 
+## 语言 {#language}
+
+Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）和巴西葡萄牙语（`pt`）。
+
+`calcite.properties` 默认设置为 `language=auto`：
+
+- 游戏内每位玩家会自动按其 Minecraft 客户端语言接收 Calcite 提示，暂未覆盖的语言回退至英语。
+- 交互式终端会自动识别系统语言环境变量（`LC_ALL`、`LC_MESSAGES`、`LANG`）；输出至管道、托管面板和 `logs/latest.log` 时继续保持原版格式兼容。
+- 显式设为 `language=zh`、`ja`、`es`、`pt` 或 `en`（也支持 `zh-CN`、`pt-BR` 等标准标签）即可固定服务端语言。
+- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt]` 实时查看或切换语言。
+- 若在 `calcite.properties` 中自定义修改了重启或崩溃提示文案，服务端会原样保留自定义文本而不会覆盖。
+
 ## 心跳检测 {#heartbeat}
 
 为了在不收集任何指标的情况下统计活跃的 Calcite 服务端数量，服务端会在启动 3 分钟后及之后每小时向 `https://calcitemc.com/api/heartbeat` 发送一次极小的 HTTPS POST 请求。请求体仅包含保存在 `cache/heartbeat-id` 中的随机实例 UUID：
@@ -77,3 +89,12 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 不会发送其他任何信息：不包含操作系统或硬件信息、玩家数量或名称、世界名、MOTD 或端口地址。接收端已关闭 HTTP 访问日志并移除转发 IP 请求头，仅记录 `(id, last_seen)` 用于统计 90 分钟窗口内的活跃服务端数。
 
 心跳在后台线程中运行并设有短超时，离线时静默失败，且不会在 `--replay` 或测试套件中运行。如需关闭，可在 `calcite.properties` 中设置 `heartbeat=false`。
+
+## 更新与跨版本升级 {#updates-and-upgrades}
+
+Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
+
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制备份为 `calcite.prev`，替换新二进制并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 回退到 `calcite.prev`，待插件商店上线后可使用 `update --plugins`。
+- `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`（`--no-backup` 可跳过），并在插件商店上线后包含插件升级（`--no-plugins` 可跳过），随后向玩家发送新版本提示并启动升级后的二进制。执行 `upgrade check` 可列出更新的 Minecraft 版本。
+
+版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
