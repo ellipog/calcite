@@ -817,8 +817,7 @@ fn batched_socket_messages(dir: String) {
     let port = server.listen(String("127.0.0.1"), 0)!
     var sock = AbiHandle { raw: 0 }
     same(h.async_socket(g, SOCKET_KIND_TCP, "127.0.0.1:{port}", 44, mut sock), STATUS_OK, "batched tcp open")
-    let net = Net.new()!
-    var link = Link.record(net)
+    var tape = MemoryTape.recording()
     var events = List<Event>()
     var conn: Conn? = none
     var connected = false
@@ -829,7 +828,7 @@ fn batched_socket_messages(dir: String) {
                 conn = some(c)
             }
         }
-        for c in h.cut(mut link) {
+        for c in h.cut(mut tape) {
             h.deliver(c)
             var out = List<u8>()
             _ = h.async_result(g, sock, mut out)
@@ -844,18 +843,26 @@ fn batched_socket_messages(dir: String) {
     }
     let client = conn ?? panic("batched tcp server did not accept")
     check(connected, String("batched tcp connected"))
-    // Send "a", let the driver read it, then send "b" before taking a single cut.
-    server.write(client, "a".to_bytes())
-    server.flush()
-    unsafe { sleep(40000000) }
-    server.write(client, "b".to_bytes())
-    server.flush()
-    unsafe { sleep(40000000) }
-    let batch = h.cut(mut link)
-    check(batch.len() == 2, "both messages arrived in one cut: {batch.len()}")
+    // TCP can coalesce writes. Collect each byte separately, then record both
+    // real completions in one cut so callback ordering doesn't depend on timing.
+    var items = List<Tag>()
     var got = List<String>()
-    for c in batch {
-        h.deliver(c)
+    for part in ["a", "b"] {
+        server.write(client, part.to_bytes())
+        server.flush()
+        var batch = List<Completion>()
+        for _ in 0..5000 {
+            server.poll(1, mut events)
+            batch = h.cut(mut tape)
+            if not batch.is_empty() {
+                break
+            }
+        }
+        check(batch.len() == 1, "one TCP completion for {part}: {batch.len()}")
+        var at: usize = 0
+        let Tag.List(entries) = decode_any(tape.kept[tape.kept.len() - 1], mut at)! else panic("bad socket batch")
+        items.push(entries[0].copy())
+        h.deliver(batch[0])
         var out = List<u8>()
         check(h.async_result(g, sock, mut out) > 0, String("batched async_result"))
         got.push(snbt(out))
@@ -863,6 +870,8 @@ fn batched_socket_messages(dir: String) {
     check(got[0].contains("data:[B;97B]") and got[1].contains("data:[B;98B]"), "both messages observed in order: {got}")
     h.io.stop()
     // Replaying the link produces the exact same two messages in order.
+    var link = Link.record(Net.new()!)
+    _ = link.plugin_io(nbt(Tag.List(items)))
     let log = link.take_log()
     var replay = match Link.replay(log) {
         ok(l) => l,
@@ -874,23 +883,13 @@ fn batched_socket_messages(dir: String) {
     var sock_r = AbiHandle { raw: 0 }
     same(hr.async_socket(gr, SOCKET_KIND_TCP, "127.0.0.1:{port}", 44, mut sock_r), STATUS_OK, "replay tcp open")
     var replayed_msgs = List<String>()
-    loop {
-        let cs = hr.cut(mut replay)
-        if cs.is_empty() and replay.report().stopped != none {
-            break
-        }
-        for c in cs {
-            hr.deliver(c)
-            var out = List<u8>()
-            _ = hr.async_result(gr, sock_r, mut out)
-            let s = snbt(out)
-            if s.contains("data:") {
-                replayed_msgs.push(s)
-            }
-        }
-        if replayed_msgs.len() >= 2 {
-            break
-        }
+    let cs = hr.cut(mut replay)
+    check(cs.len() == 2, "both messages arrived in one replay cut: {cs.len()}")
+    for c in cs {
+        hr.deliver(c)
+        var out = List<u8>()
+        check(hr.async_result(gr, sock_r, mut out) > 0, String("replayed async_result"))
+        replayed_msgs.push(snbt(out))
     }
     check(replayed_msgs == got, "replay saw the same two batched messages: {replayed_msgs} vs {got}")
 }
