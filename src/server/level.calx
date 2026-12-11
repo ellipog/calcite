@@ -56,7 +56,7 @@ import registry.codecs.{environment_attributes}
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
-import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
+import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import pack.data.{Data}
@@ -71,6 +71,7 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightSe
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
+import server.sending.{PendingChunk, encode_chunk_packet}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start}
 import storage.level.{VANILLA_FEATURES}
@@ -147,7 +148,7 @@ import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
-import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
+import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, MobLight, bed_wake, held_name}
 import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
@@ -350,6 +351,16 @@ impl Columns {
         }
     }
 
+    fn refresh_rtick_live(mut self, k: i64, idx: usize) {
+        if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
+            let n = self.live_chunks[idx].section_count()
+            self.rtick_live_idx = idx
+            self.rtick_mask = if n <= 64usize { self.live_chunks[idx].ticking_mask() } else { 0u64 }
+        } else {
+            self.invalidate_rtick_at(k)
+        }
+    }
+
     fn rtick_block(self, x: i32, y: i32, z: i32) -> u32 {
         let sec = (y >> 4) - (self.rtick_min_y >> 4)
         if sec < 0 or usize.wrap(sec) >= self.rtick_sec_count {
@@ -530,16 +541,18 @@ impl Columns {
         _ = self.orders.remove(k)
         self.stale.insert(k)
         self.reload_chunks.insert(k)
-        var again = List<i64>()
-        for p in self.reloaded {
-            let at = BlockPos.unpack(p)
-            let chunk = ChunkPos { x: at.x >> 4, z: at.z >> 4 }
-            if chunk.pack() == k {
-                again.push(p)
+        if not self.reloaded.is_empty() {
+            var again = List<i64>()
+            for p in self.reloaded {
+                let at = BlockPos.unpack(p)
+                let chunk = ChunkPos { x: at.x >> 4, z: at.z >> 4 }
+                if chunk.pack() == k {
+                    again.push(p)
+                }
             }
-        }
-        for p in again {
-            self.reloaded.remove(p)
+            for p in again {
+                self.reloaded.remove(p)
+            }
         }
         match given {
             Body.Saved(s) => {
@@ -765,15 +778,23 @@ pub enum ChunkPacket {
     /// Its frame's body, compressed with `threshold` for a player before, and its ID and fields if
     /// they're kept, for a link that checks what's sent.
     Compressed { body: List<u8>, threshold: i32, packet: List<u8>? }
+    /// Unserialized chunk data to serialize and encode off the tick thread on a codec worker.
+    Pending(PendingChunk)
+    /// Reference-counted unserialized chunk data for the last waiting viewer.
+    PendingRef(Shared<PendingChunk>)
+    /// Kept unserialized chunk data; once serialized and compressed, its frame's body comes back
+    /// with `key` and `version` to `Level.compressed`.
+    PendingShared { pending: Shared<PendingChunk>, key: i64, version: u64 }
 }
 
-// A chunk's packet kept for players still to be sent it: its ID and fields until it's
-// compressed, and its frame's body once it is, with the threshold it's compressed with. Its
-// version tells it from a packet kept for the chunk before, whose body may come back late. What
-// it sends of the chunk's block entities, written out, `entities`, tells whether it's still the
-// packet the chunk would make (CAL-1350).
+// A chunk's packet kept for players still to be sent it: its ID and fields (or pending immutable
+// chunk data) until it's compressed, and its frame's body once it is, with the threshold it's
+// compressed with. Its version tells it from a packet kept for the chunk before, whose body may
+// come back late. What it sends of the chunk's block entities, written out, `entities`, tells
+// whether it's still the packet the chunk would make (CAL-1350).
 struct Kept {
     packet: List<u8>?
+    pending: Shared<PendingChunk>? = none
     body: List<u8>?
     threshold: i32
     version: u64
@@ -782,24 +803,38 @@ struct Kept {
 
 impl Kept {
     // What's sent of it to a player, while it's kept for another.
-    fn copied(self, k: i64) -> ChunkPacket {
+    fn copied(self, k: i64, defer_encode: bool) -> ChunkPacket {
         if let b = self.body {
             return ChunkPacket.Compressed { body: b.copy(), threshold: self.threshold, packet: self.packet.copy() }
         }
         if let p = self.packet {
             return ChunkPacket.Shared { packet: p.copy(), key: k, version: self.version }
         }
+        if let pend = self.pending {
+            if defer_encode {
+                return ChunkPacket.PendingShared { pending: pend.copy(), key: k, version: self.version }
+            }
+            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy())
+            return ChunkPacket.Shared { packet: bytes, key: k, version: self.version }
+        }
         return ChunkPacket.Plain(List<u8>())
     }
 
     // What's sent of it to the last player, who takes it.
-    fn taken(own self) -> ChunkPacket {
+    fn taken(own self, defer_encode: bool) -> ChunkPacket {
         var kept = self
         if let b = kept.body.take() {
             return ChunkPacket.Compressed { body: b, threshold: kept.threshold, packet: kept.packet.take() }
         }
         if let p = kept.packet.take() {
             return ChunkPacket.Plain(p)
+        }
+        if let pend = kept.pending.take() {
+            if defer_encode {
+                return ChunkPacket.PendingRef(pend)
+            }
+            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy())
+            return ChunkPacket.Plain(bytes)
         }
         return ChunkPacket.Plain(List<u8>())
     }
@@ -1273,13 +1308,6 @@ pub struct Level {
     dropping: OpenHashSet<i64> = OpenHashSet<i64>()
     // What's to go to the IO thread at the next `dispatch`.
     asks: List<Ask> = List<Ask>()
-    diff_wire_a: List<u8> = List<u8>()
-    diff_wire_b: List<u8> = List<u8>()
-    diff_vals_a: List<u32> = List<u32>()
-    diff_vals_b: List<u32> = List<u32>()
-    diff_out: List<(i32, u32)> = List<(i32, u32)>()
-    diff_states_out: List<(i32, u32, u32)> = List<(i32, u32, u32)>()
-    swap_light_states: LightStates? = none
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -1480,6 +1508,7 @@ pub struct Level {
     // place, till they're listed (CAL-1346).
     waiting: Map<i64, u64> = Map<i64, u64>()
     recheck: Set<i64> = Set<i64>()
+    waiting_blocker: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     waited: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     // The level's count of what the order its chunks tick their entities in goes by, `clock_tick`:
     // each holder come to wait for its 5×5, each chunk a wave ranked, each told full unranked;
@@ -1623,6 +1652,10 @@ pub struct Level {
     // it, or an event's (D447), as the distance manager's main-thread tasks do (D449).
     ticking: OpenHashSet<i64> = OpenHashSet<i64>()
     to_tick: LinkedSet<i64> = LinkedSet<i64>()
+    to_tick_order: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    to_tick_recheck: OpenHashSet<i64> = OpenHashSet<i64>()
+    to_tick_blocker: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    to_tick_seq: u64 = 0
     in_tick: bool = false
     // The chunks ready to send, `getChunkToSend`: their ticking chunk's in and light's answered
     // for them, `waitForLightBeforeSending`, its answer handled on the main-thread pass after the
@@ -1932,6 +1965,7 @@ pub struct Level {
     // place, numbered in the order they came, as vanilla's are each their own object; one read
     // with its chunk is none's, 0 (CAL-430).
     block_entity_made: Map<i64, i64> = Map<i64, i64>()
+    block_entity_made_by_chunk: Map<i64, Set<i64>> = Map<i64, Set<i64>>()
     block_entities_made: i64 = 0
     // What each mob spawner holds that it doesn't save, by place, as `BaseSpawner` holds it
     // (CAL-1270): the entry of its `SpawnPotentials` its next spawn is, as it's one object with
@@ -2450,6 +2484,11 @@ impl Level {
         return self.dropping.len()
     }
 
+    /// Whether chunk reads, lighting, or saves are currently in flight for this level.
+    pub fn has_pending_io(self) -> bool {
+        return not self.reading.chunks.is_empty() or self.light_covered < self.light_sent or not self.saving.is_empty() or not self.saves_waiting.is_empty() or not self.asks.is_empty()
+    }
+
     /// Marks that chunk simulation/ticking membership changed so stalled scheduled ticks are rechecked.
     pub fn bump_ticking_gen(mut self) {
         self.ticking_gen += 1
@@ -2459,13 +2498,11 @@ impl Level {
     /// come to loads at the next `pump`.
     pub fn add_player(mut self, chunk: ChunkPos, player: i32) {
         self.dm.add_player(chunk.pack(), player)
-        self.ticking_gen += 1
     }
 
     /// Takes `player` out of `chunk`, as a player who leaves is, until the next `pump`.
     pub fn remove_player(mut self, chunk: ChunkPos, player: i32) {
         self.dm.remove_player(chunk.pack(), player)
-        self.ticking_gen += 1
     }
 
     /// Moves `player` from `from` to `to`, as `ChunkMap.move` does when they go into another
@@ -2473,7 +2510,6 @@ impl Level {
     pub fn move_player(mut self, from: ChunkPos, to: ChunkPos, player: i32) {
         self.dm.remove_player(from.pack(), player)
         self.dm.add_player(to.pack(), player)
-        self.ticking_gen += 1
         // One who jumped further than the next chunk, through a portal or by a teleport, wants
         // the light of the chunks full in their view now, so a chunk lit as it's made, as an end
         // gateway's exit is, is sent once it is, as vanilla reads its light engine as it sends
@@ -2903,7 +2939,6 @@ impl Level {
         let changed = self.dm.update_forced(pos, forced)
         if changed {
             self.pump()
-            self.ticking_gen += 1
         }
         if forced and changed {
             self.load_now(pos)
@@ -4009,16 +4044,18 @@ impl Level {
     // `ServerChunkCache.onChunkReadyToSend` (CAL-1421): a chunk promoted back to ticking with
     // retained block or light changes queues itself again for the next `broadcastChangedChunks`.
     fn on_chunk_ready_to_broadcast(mut self, k: i64) {
-        if self.light_bits.contains(k) {
+        if not self.light_bits.is_empty() and self.light_bits.contains(k) {
             self.light_order.insert(k)
             self.broadcast_order.insert(k)
         }
-        let pos = unpacked(k)
-        for section_y in self.min_section..self.min_section + self.sections {
-            if self.changed_blocks.contains(section_key(pos.x, section_y, pos.z)) {
-                self.to_broadcast.insert(k)
-                self.broadcast_order.insert(k)
-                break
+        if not self.changed_blocks.is_empty() {
+            let pos = unpacked(k)
+            for section_y in self.min_section..self.min_section + self.sections {
+                if self.changed_blocks.contains(section_key(pos.x, section_y, pos.z)) {
+                    self.to_broadcast.insert(k)
+                    self.broadcast_order.insert(k)
+                    break
+                }
             }
         }
     }
@@ -4445,12 +4482,21 @@ impl Level {
         return self.fluid_ticks.has(kind, x, y, z)
     }
 
+    fn wake_stalled_ticks(mut self) {
+        let entered = self.dm.take_entered_block_ticking()
+        for k in entered {
+            self.block_ticks.wake_stalled(k)
+            self.fluid_ticks.wake_stalled(k)
+        }
+    }
+
     /// The block ticks due now, in the order they're to run, as `blockTicks.tick` takes them
     /// (D322), from the chunks `tickCheck` says tick: in range for their blocks to tick, and
     /// ticking. Vanilla's check asks too whether the chunk's entities are loaded, which a chunk's
     /// are once it's full here.
     pub fn take_block_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
+        self.wake_stalled_ticks()
         let recheck = self.ticking_gen != self.block_ticks_gen
         self.block_ticks_gen = self.ticking_gen
         let due = self.block_ticks.due_fast(self.game_time, recheck)
@@ -4466,12 +4512,13 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        return self.block_ticks.collect(self.game_time, MOST_TICKS, ticking)
+        return self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
     pub fn take_fluid_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
+        self.wake_stalled_ticks()
         let recheck = self.ticking_gen != self.fluid_ticks_gen
         self.fluid_ticks_gen = self.ticking_gen
         let due = self.fluid_ticks.due_fast(self.game_time, recheck)
@@ -4487,7 +4534,7 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        return self.fluid_ticks.collect(self.game_time, MOST_TICKS, ticking)
+        return self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
     }
 
     /// Pre-caches full chunk `k` in `columns.rtick_*` for zero-HashMap `state_here`/`own_state` reads.
@@ -4815,6 +4862,7 @@ impl Level {
                 if not self.quarantined.is_empty() and self.quarantined.contains(p) {
                     return (true, none)
                 }
+                self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
                 push_context_values("block_tick", [p])
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                     ok => {},
@@ -4881,6 +4929,7 @@ impl Level {
         if not self.quarantined.is_empty() and self.quarantined.contains(p) {
             return true
         }
+        self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
         push_context_values("fluid_tick", [p])
         match tick_fluid(shared.value, mut self, t.kind, t.x, t.y, t.z) {
             ok => {},
@@ -8124,7 +8173,8 @@ impl Level {
     pub fn entities_loaded(mut self, k: i64, loaded: bool) {
         if loaded {
             self.entities_in.insert(k)
-            self.ticking_gen += 1
+            self.block_ticks.wake_stalled(k)
+            self.fluid_ticks.wake_stalled(k)
         } else {
             self.entities_in.remove(k)
         }
@@ -8285,7 +8335,17 @@ impl Level {
         _ = self.brushing.remove(p)
         self.test_triggered.remove(p)
         _ = self.recipe_hints.remove(p)
-        _ = self.block_entity_made.remove(p)
+        if self.block_entity_made.remove(p) != none {
+            let ck = BlockPos.unpack(p).chunk().pack()
+            var empty = false
+            if let set = mut self.block_entity_made_by_chunk.find(ck) {
+                set.remove(p)
+                empty = set.is_empty()
+            }
+            if empty {
+                _ = self.block_entity_made_by_chunk.remove(ck)
+            }
+        }
         _ = self.spawner_aliases.remove(p)
         _ = self.wide_spawners.remove(p)
         if let h = self.hoppers.take() {
@@ -8298,81 +8358,134 @@ impl Level {
     // The chunk at `k` unloaded: its block entities' tickers go, as `clearAllBlockEntities` takes
     // them away, and its moving pistons with them.
     fn drop_tickers(mut self, k: i64) {
-        var gone = List<i64>()
-        for (p, _) in self.motions {
-            if BlockPos.unpack(p).chunk().pack() == k {
-                gone.push(p)
+        if not self.motions.is_empty() {
+            var gone = List<i64>()
+            for (p, _) in self.motions {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    gone.push(p)
+                }
             }
-        }
-        for p in gone {
-            _ = self.motions.remove(p)
+            for p in gone {
+                _ = self.motions.remove(p)
+            }
         }
         // And what its containers held of who has them open (CAL-144).
-        var closed = List<i64>()
-        for (p, _) in self.container_openers {
-            if BlockPos.unpack(p).chunk().pack() == k {
-                closed.push(p)
+        if not self.container_openers.is_empty() {
+            var closed = List<i64>()
+            for (p, _) in self.container_openers {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    closed.push(p)
+                }
             }
-        }
-        for p in closed {
-            _ = self.container_openers.remove(p)
+            for p in closed {
+                _ = self.container_openers.remove(p)
+            }
         }
         // And what its block entities kept unsaved, the recipes its furnaces and campfires last
         // cooked by (CAL-711), its beacons', conduits', brewing stands', gateways', signs',
         // brushables', test blocks', hoppers' and command blocks' untracked outputs, as the ones
         // read when it loads again are new (CAL-771, CAL-1159).
         var kept_by = List<i64>()
-        for (p, _) in self.spawner_aliases {
-            kept_by.push(p)
+        if not self.spawner_aliases.is_empty() {
+            for (p, _) in self.spawner_aliases {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.wide_spawners {
-            kept_by.push(p)
+        if not self.wide_spawners.is_empty() {
+            for (p, _) in self.wide_spawners {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.recipe_hints {
-            kept_by.push(p)
+        if not self.recipe_hints.is_empty() {
+            for (p, _) in self.recipe_hints {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.beacons {
-            kept_by.push(p)
+        if not self.beacons.is_empty() {
+            for (p, _) in self.beacons {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.conduits {
-            kept_by.push(p)
+        if not self.conduits.is_empty() {
+            for (p, _) in self.conduits {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.untracked_outputs {
-            kept_by.push(p)
+        if not self.untracked_outputs.is_empty() {
+            for (p, _) in self.untracked_outputs {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.brewing {
-            kept_by.push(p)
+        if not self.brewing.is_empty() {
+            for (p, _) in self.brewing {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.gateway_cooldowns {
-            kept_by.push(p)
+        if not self.gateway_cooldowns.is_empty() {
+            for (p, _) in self.gateway_cooldowns {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.sign_editors {
-            kept_by.push(p)
+        if not self.sign_editors.is_empty() {
+            for (p, _) in self.sign_editors {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.brushing {
-            kept_by.push(p)
+        if not self.brushing.is_empty() {
+            for (p, _) in self.brushing {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
         }
-        for (p, _) in self.block_entity_made {
-            kept_by.push(p)
-        }
-        for p in self.test_triggered {
-            kept_by.push(p)
-        }
-        if let h = self.hoppers {
-            for (p, _) in h.ticked {
+        if let made_set = self.block_entity_made_by_chunk.remove(k) {
+            for p in made_set {
                 kept_by.push(p)
             }
         }
-        for p in kept_by {
-            if BlockPos.unpack(p).chunk().pack() == k {
-                self.forget_unsaved(p)
+        if not self.test_triggered.is_empty() {
+            for p in self.test_triggered {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
             }
         }
-        let places = self.chunk_tickers.remove(k) ?? List<i64>()
-        for p in places {
-            _ = self.ticker_ids.remove(p)
-            self.idle_tickers.remove(p)
-            self.remove_ticker_kind(p)
+        if let h = self.hoppers {
+            if not h.ticked.is_empty() {
+                for (p, _) in h.ticked {
+                    if BlockPos.unpack(p).chunk().pack() == k {
+                        kept_by.push(p)
+                    }
+                }
+            }
+        }
+        for p in kept_by {
+            self.forget_unsaved(p)
+        }
+        if let places = self.chunk_tickers.remove(k) {
+            for p in places {
+                _ = self.ticker_ids.remove(p)
+                self.idle_tickers.remove(p)
+                self.remove_ticker_kind(p)
+            }
         }
     }
 
@@ -8915,13 +9028,11 @@ impl Level {
         var updated = false
         loop {
             var any = self.dm.run_all_updates()
-            let sim_changed = self.dm.take_simulation_changed()
+            _ = self.dm.take_simulation_changed()
             if any {
                 updated = true
             }
-            if any or sim_changed {
-                self.ticking_gen += 1
-            }
+            self.wake_stalled_ticks()
             for k in self.dm.take_changed() {
                 self.changed(k)
             }
@@ -9280,6 +9391,16 @@ impl Level {
     /// `PlayerChunkSender.sendChunk` makes each player's packet as it sends it: a sign edited,
     /// or a campfire's items changed, between two players' sends (CAL-1350).
     pub fn packet(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool) -> ChunkPacket {
+        return self.packet_with(pos, flat, keep, false)
+    }
+
+    /// Like `packet`, returning unserialized immutable chunk data (`Pending`/`PendingShared`) so
+    /// codec worker threads perform section serialization off the tick thread.
+    pub fn packet_deferred(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool) -> ChunkPacket {
+        return self.packet_with(pos, flat, keep, true)
+    }
+
+    fn packet_with(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool, defer_encode: bool) -> ChunkPacket {
         let k = pos.pack()
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
@@ -9289,15 +9410,16 @@ impl Level {
         }
         if self.packets.contains(k) {
             if keep {
-                return self.packets[k].copied(k)
+                return self.packets[k].copied(k, defer_encode)
             }
             if let p = self.packets.remove(k) {
                 self.release(k)
-                return p.taken()
+                return p.taken(defer_encode)
             }
         }
         if self.columns.slots.contains(k) {
             var made: List<u8>? = none
+            var pending_made: PendingChunk? = none
             var entities = List<u8>()
             if self.opened {
                 let light = self.light_for(k, keep)
@@ -9309,22 +9431,46 @@ impl Level {
                     entities = infos_bytes(infos.copy())
                 }
                 if let idx = self.columns.live_idx.get(k) {
-                    made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos))
+                    if defer_encode {
+                        self.columns.live_chunks[idx].share()
+                        let snap = Shared(self.columns.live_chunks[idx].copy())
+                        pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos })
+                    } else {
+                        made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos))
+                    }
                 } else {
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
-                            made = some(chunk_packet(pos, s.chunk.value, light, infos))
+                            if defer_encode {
+                                pending_made = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: light, block_entities: infos })
+                            } else {
+                                made = some(chunk_packet(pos, s.chunk.value, light, infos))
+                            }
                         },
                         Body.Flat => {
                             if not self.flat_around(pos) {
                                 if let f = self.columns.flat {
-                                    made = some(chunk_packet(pos, f.chunk, light, []))
+                                    if defer_encode {
+                                        pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
+                                    } else {
+                                        made = some(chunk_packet(pos, f.chunk, light, []))
+                                    }
                                 }
                             }
                         },
                         Body.Loading => {},
                     }
                 }
+            }
+            if let pend = pending_made {
+                if keep {
+                    self.versions += 1
+                    let shared = Shared(pend)
+                    self.packets.insert(k, Kept { packet: none, pending: some(shared.copy()), body: none, threshold: -1, version: self.versions, entities: entities })
+                    return ChunkPacket.PendingShared { pending: shared, key: k, version: self.versions }
+                }
+                self.release(k)
+                return ChunkPacket.Pending(pend)
             }
             if let p = made {
                 if keep {
@@ -9339,15 +9485,23 @@ impl Level {
         }
         if self.far.contains(k) {
             var packet: List<u8>? = none
+            var pending_far: PendingChunk? = none
             match self.far[k].body {
                 Body.Saved(s) => {
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
                     let infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
-                    packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos))
+                    if defer_encode {
+                        pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos })
+                    } else {
+                        packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos))
+                    }
                 },
                 _ => {},
             }
             self.free_far(k)
+            if let pend = pending_far {
+                return ChunkPacket.Pending(pend)
+            }
             if let p = packet {
                 return ChunkPacket.Plain(p)
             }
@@ -10228,6 +10382,14 @@ impl Level {
     fn block_entity_came(mut self, p: i64) {
         self.block_entities_made += 1
         self.block_entity_made.insert(p, self.block_entities_made)
+        let ck = BlockPos.unpack(p).chunk().pack()
+        if let set = mut self.block_entity_made_by_chunk.find(ck) {
+            set.insert(p)
+        } else {
+            var set = Set<i64>()
+            set.insert(p)
+            self.block_entity_made_by_chunk.insert(ck, set)
+        }
     }
 
     // The chunk at `k`, ready to send, given its debug views' sources, `registerChunk` (CAL-505):
@@ -10381,6 +10543,7 @@ impl Level {
         self.packets[key].threshold = threshold
         if not whole {
             self.packets[key].packet = none
+            self.packets[key].pending = none
         }
     }
 
@@ -12206,7 +12369,7 @@ impl Level {
         let li = self.columns.live_idx[k]
         _ = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
-        self.columns.invalidate_rtick_at(k)
+        self.columns.refresh_rtick_live(k, li)
         _ = self.packets.remove(k)
     }
 
@@ -12604,46 +12767,20 @@ impl Level {
             _ => {},
         }
         let was = old else return
+        var fresh_clean: Shared<Chunk>? = none
         if self.lighting {
-            let at = unpacked(k)
             let fresh = saved.chunk.copy()
-            let low = fresh.value.min_y()
-            if self.swap_light_states == none {
-                self.swap_light_states = some(LightStates.new())
-            }
-            var forget_sections = List<i32>()
-            var status_changes = List<(i32, bool)>()
-            var light_blocks = List<(i32, i32, i32)>()
-            for i in 0..fresh.value.section_count() {
-                if i >= was.value.section_count() {
-                    continue
-                }
-                let fresh_air = fresh.value.section_only_air(i)
-                let was_air = was.value.section_only_air(i)
-                if fresh_air and was_air {
-                    continue
-                }
-                self.diff_states_out.clear()
-                fresh.value.diff_section_states(was.value, i, mut self.diff_wire_a, mut self.diff_wire_b, mut self.diff_vals_a, mut self.diff_vals_b, mut self.diff_states_out)
-                if not self.diff_states_out.is_empty() {
-                    let base = low + i32.wrap(i) * 16
-                    let sy = base >> 4
-                    forget_sections.push(sy)
-                    if fresh_air != was_air {
-                        status_changes.push((sy, fresh_air))
-                    }
-                    if let ls = self.swap_light_states {
-                        for di in 0..self.diff_states_out.len() {
-                            let (idx, old_st, new_st) = self.diff_states_out[di]
-                            if ls.differ(old_st, new_st) {
-                                light_blocks.push((at.x * 16 + (idx & 15), base + (idx >> 8), at.z * 16 + ((idx >> 4) & 15)))
-                            }
-                        }
-                    }
+            let n_sec = fresh.value.section_count().min(was.value.section_count())
+            var changed_sections = List<usize>()
+            for i in 0..n_sec {
+                if not fresh.value.sections_definitely_equal(was.value, i) {
+                    changed_sections.push(i)
                 }
             }
-            if not forget_sections.is_empty() {
-                self.send_light(LightAsk.Swap { k: k, chunk: fresh.value.without_packed().into_shared(), forget_sections: forget_sections, status_changes: status_changes, light_blocks: light_blocks })
+            if not changed_sections.is_empty() {
+                let clean = fresh.value.without_packed().into_shared()
+                self.send_light(LightAsk.SwapDiff { k: k, was: was, fresh: clean.copy(), sections: changed_sections })
+                fresh_clean = some(clean)
             }
         }
         _ = self.columns.remove_live(k)
@@ -12657,7 +12794,7 @@ impl Level {
         }
         // `diff_section_states` is complete; drop duplicate disk-packed block sections immediately
         // so resident loaded chunks never hold 2x block storage in RAM.
-        saved.chunk = saved.chunk.value.without_packed().into_shared()
+        saved.chunk = fresh_clean ?? saved.chunk.value.without_packed().into_shared()
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
@@ -12946,7 +13083,7 @@ impl Level {
                 self.ticking.remove(k)
             }
             if was_full or not self.to_tick.is_empty() {
-                self.to_tick.remove(k)
+                self.drop_to_tick(k)
             }
             if was_full or not self.send_ready.is_empty() {
                 self.send_ready.remove(k)
@@ -12955,8 +13092,7 @@ impl Level {
                 self.light_owed.remove(k)
             }
         } else if not self.ticking.contains(k) {
-            self.to_tick.insert(k)
-            self.ticking_gen += 1
+            self.note_to_tick(k)
         }
         // Its entities leave the tick list at once where its level's too high for them (D452).
         if level > ENTITY_TICKING {
@@ -13040,8 +13176,10 @@ impl Level {
                 let place = self.clock_tick()
                 self.waiting.insert(k, place)
             }
+            _ = self.waiting_blocker.remove(k)
             self.recheck.insert(k)
         } else if self.waiting.contains(k) {
+            _ = self.waiting_blocker.remove(k)
             self.recheck.insert(k)
         }
     }
@@ -13195,6 +13333,7 @@ impl Level {
         let pos = unpacked(k)
         let prev_center = self.post_center
         self.post_center = some(k)
+        self.cache_chunk_for_reads(k)
         var section_y = self.min_section
         for section in marks {
             if let list = section {
@@ -13204,6 +13343,7 @@ impl Level {
                     let x = pos.x * 16 + (p & 15)
                     let y = section_y * 16 + ((p >> 4) & 15)
                     let z = pos.z * 16 + ((p >> 8) & 15)
+                    self.cache_chunk_for_reads(k)
                     match post_process(shared.value, mut self, x, y, z) {
                         ok => {},
                         err(thrown) => self.report(thrown.message),
@@ -13239,6 +13379,57 @@ impl Level {
         return some((block, fluid))
     }
 
+    fn note_to_tick(mut self, k: i64) {
+        if not self.to_tick.contains(k) {
+            self.to_tick.insert(k)
+            self.to_tick_seq += 1
+            self.to_tick_order.insert(k, self.to_tick_seq)
+        }
+        _ = self.to_tick_blocker.remove(k)
+        self.to_tick_recheck.insert(k)
+    }
+
+    fn drop_to_tick(mut self, k: i64) {
+        if self.to_tick.contains(k) {
+            self.to_tick.remove(k)
+            _ = self.to_tick_order.remove(k)
+            _ = self.to_tick_blocker.remove(k)
+            self.to_tick_recheck.remove(k)
+        }
+    }
+
+    fn notify_loaded_waiters(mut self, k: i64) {
+        let pos = unpacked(k)
+        if not self.to_tick.is_empty() {
+            for x in pos.x - 1..pos.x + 2 {
+                for z in pos.z - 1..pos.z + 2 {
+                    let w = ChunkPos { x: x, z: z }.pack()
+                    if self.to_tick.contains(w) {
+                        let blocker = self.to_tick_blocker.get(w)
+                        if blocker == none or blocker == some(k) {
+                            _ = self.to_tick_blocker.remove(w)
+                            self.to_tick_recheck.insert(w)
+                        }
+                    }
+                }
+            }
+        }
+        if not self.waiting.is_empty() {
+            for x in pos.x - 2..pos.x + 3 {
+                for z in pos.z - 2..pos.z + 3 {
+                    let w = ChunkPos { x: x, z: z }.pack()
+                    if self.waiting.contains(w) {
+                        let blocker = self.waiting_blocker.get(w)
+                        if blocker == none or blocker == some(k) {
+                            _ = self.waiting_blocker.remove(w)
+                            self.recheck.insert(w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The chunk at `k` came to be loaded, as `loaded` has it: each chunk waiting in the 5×5
     // around it may be ready now (D252).
     fn came_loaded(mut self, k: i64) {
@@ -13249,22 +13440,15 @@ impl Level {
                 self.ticks_to_check.insert(ChunkPos { x: x, z: z }.pack())
             }
         }
-        if self.waiting.is_empty() {
-            return
-        }
-        for x in pos.x - 2..pos.x + 3 {
-            for z in pos.z - 2..pos.z + 3 {
-                let w = ChunkPos { x: x, z: z }.pack()
-                if self.waiting.contains(w) {
-                    self.recheck.insert(w)
-                }
-            }
+        if not self.opened {
+            self.notify_loaded_waiters(k)
         }
     }
 
     // The chunk at `k` waits no more.
     fn stop_waiting(mut self, k: i64) {
         _ = self.waiting.remove(k)
+        _ = self.waiting_blocker.remove(k)
     }
 
     // The next place on the level's clock, which the order its chunks tick their entities in
@@ -13286,12 +13470,17 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         // Discard any retained block or light broadcast changes for an unloaded holder (CAL-1421).
-        _ = self.light_bits.remove(k)
-        let upos = unpacked(k)
-        for section_y in self.min_section..self.min_section + self.sections {
-            _ = self.changed_blocks.remove(section_key(upos.x, section_y, upos.z))
+        if not self.light_bits.is_empty() {
+            _ = self.light_bits.remove(k)
+        }
+        if not self.changed_blocks.is_empty() {
+            let upos = unpacked(k)
+            for section_y in self.min_section..self.min_section + self.sections {
+                _ = self.changed_blocks.remove(section_key(upos.x, section_y, upos.z))
+            }
         }
         self.drop_proto(k)
+        self.drop_to_tick(k)
         _ = self.full_ranks.remove(k)
         _ = self.wave_reach.remove(k)
         // Held decorated and no further, it's so no more (CAL-901).
@@ -13357,53 +13546,53 @@ impl Level {
         self.spawn_watch.remove(k)
         _ = self.inhabited.remove(k)
         // Its block entities read again as it loads again (CAL-430).
-        var gone_made = List<i64>()
-        for (p, _) in self.block_entity_made {
-            let at = BlockPos.unpack(p)
-            let chunk = ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()
-            if chunk == k {
-                gone_made.push(p)
+        if let gone_made = self.block_entity_made_by_chunk.remove(k) {
+            for p in gone_made {
+                _ = self.block_entity_made.remove(p)
+                _ = self.brushing.remove(p)
             }
         }
-        for p in gone_made {
-            _ = self.block_entity_made.remove(p)
-            _ = self.brushing.remove(p)
-        }
-        var gone_brushing = List<i64>()
-        for (p, _) in self.brushing {
-            let at = BlockPos.unpack(p)
-            let c = ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()
-            if c == k {
-                gone_brushing.push(p)
+        if not self.brushing.is_empty() {
+            var gone_brushing = List<i64>()
+            for (p, _) in self.brushing {
+                let at = BlockPos.unpack(p)
+                let c = ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()
+                if c == k {
+                    gone_brushing.push(p)
+                }
             }
-        }
-        for p in gone_brushing {
-            _ = self.brushing.remove(p)
+            for p in gone_brushing {
+                _ = self.brushing.remove(p)
+            }
         }
         // A trial spawner's display entity goes with its block entity, which loads anew (CAL-747),
         // and what it dispenses (CAL-1332).
-        var gone_displays = List<i64>()
-        for p in self.trial_displays {
-            let at = BlockPos.unpack(p)
-            let c = ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()
-            if c == k {
-                gone_displays.push(p)
+        if not self.trial_displays.is_empty() {
+            var gone_displays = List<i64>()
+            for p in self.trial_displays {
+                let at = BlockPos.unpack(p)
+                let c = ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()
+                if c == k {
+                    gone_displays.push(p)
+                }
             }
-        }
-        for p in gone_displays {
-            self.trial_displays.remove(p)
-            _ = self.trial_dispensing.remove(p)
+            for p in gone_displays {
+                self.trial_displays.remove(p)
+                _ = self.trial_dispensing.remove(p)
+            }
         }
         // And a vault's last wrong key's time (CAL-1073).
-        var gone_fails = List<i64>()
-        for (p, _) in self.vault_fails {
-            let at = BlockPos.unpack(p)
-            if (ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()) == k {
-                gone_fails.push(p)
+        if not self.vault_fails.is_empty() {
+            var gone_fails = List<i64>()
+            for (p, _) in self.vault_fails {
+                let at = BlockPos.unpack(p)
+                if (ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()) == k {
+                    gone_fails.push(p)
+                }
             }
-        }
-        for p in gone_fails {
-            _ = self.vault_fails.remove(p)
+            for p in gone_fails {
+                _ = self.vault_fails.remove(p)
+            }
         }
     }
 
@@ -15279,7 +15468,9 @@ impl Level {
             }
             if not still {
                 self.stop_waiting(k)
-            } else if self.loaded_around(unpacked(k), 2) {
+            } else if let missing = self.first_unloaded_around(unpacked(k), 2) {
+                self.waiting_blocker.insert(k, missing)
+            } else {
                 self.stop_waiting(k)
                 // One whose 5×5 was all full on the level's clock as it came to wait, told or
                 // ranked by a wave, was done as it registered, as vanilla's range future is where
@@ -15304,9 +15495,13 @@ impl Level {
     fn sync_loaded(mut self, k: i64) {
         self.columns.invalidate_rtick_at(k)
         if self.lit.contains(k) and not self.spawn_due.contains(k) and not self.init_bodies.contains(k) {
+            let newly = not self.loaded_chunks.contains(k)
             self.loaded_chunks.insert(k)
             if self.full_level.contains(k) {
                 self.full_chunks.insert(k)
+            }
+            if newly {
+                self.notify_loaded_waiters(k)
             }
         } else {
             self.loaded_chunks.remove(k)
@@ -15441,20 +15636,29 @@ impl Level {
     // later would have none till then (CAL-347).
     fn come_to_tick(mut self) {
         // With `rig-gate`, not while light's steps are held, `hold_light_steps` (CAL-1346).
-        if self.in_tick or self.to_tick.is_empty() or self.light_steps_held() {
+        if self.in_tick or self.to_tick_recheck.is_empty() or self.light_steps_held() {
             return
         }
-        var keys = List<i64>()
-        for k in self.to_tick {
-            keys.push(k)
+        var keys = List<(u64, i64)>()
+        for k in self.to_tick_recheck {
+            if let order = self.to_tick_order.get(k) {
+                keys.push((order, k))
+            }
         }
-        for k in keys {
+        self.to_tick_recheck.clear()
+        if keys.len() > 1 {
+            keys.sort()
+        }
+        for (_, k) in keys {
             if self.dm.chunk_level(k, false) > TICKING {
-                self.to_tick.remove(k)
-            } else if self.loaded_around(unpacked(k), 1) {
-                self.to_tick.remove(k)
+                self.drop_to_tick(k)
+            } else if let missing = self.first_unloaded_around(unpacked(k), 1) {
+                self.to_tick_blocker.insert(k, missing)
+            } else {
+                self.drop_to_tick(k)
                 self.ticking.insert(k)
-                self.ticking_gen += 1
+                self.block_ticks.wake_stalled(k)
+                self.fluid_ticks.wake_stalled(k)
                 self.ticks_to_check.insert(k)
                 // Ready to send once light answers, on the next pass (CAL-1286).
                 self.light_owed.insert(k)
@@ -15571,16 +15775,28 @@ impl Level {
         return out
     }
 
-    // Whether every chunk within `radius` of `pos` is full.
-    fn loaded_around(self, pos: ChunkPos, radius: i32) -> bool {
+    // Returns the first chunk within `radius` of `pos` that is not full, or `none` if all are.
+    fn first_unloaded_around(self, pos: ChunkPos, radius: i32) -> i64? {
+        if self.opened {
+            for x in pos.x - radius..pos.x + radius + 1 {
+                for z in pos.z - radius..pos.z + radius + 1 {
+                    let k = ChunkPos { x: x, z: z }.pack()
+                    if not self.loaded_chunks.contains(k) {
+                        return some(k)
+                    }
+                }
+            }
+            return none
+        }
         for x in pos.x - radius..pos.x + radius + 1 {
             for z in pos.z - radius..pos.z + radius + 1 {
-                if not self.loaded(ChunkPos { x: x, z: z }.pack()) {
-                    return false
+                let k = ChunkPos { x: x, z: z }.pack()
+                if not self.columns.slots.contains(k) {
+                    return some(k)
                 }
             }
         }
-        return true
+        return none
     }
 
     // Whether the chunk at `k` has a holder, in use or waiting to unload.
@@ -17132,7 +17348,7 @@ impl BlockLevel for Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
-        self.columns.invalidate_rtick_at(k)
+        self.columns.refresh_rtick_live(k, li)
         self.touched(k)
         _ = self.packets.remove(k)
         if self.lighting {
@@ -19853,12 +20069,7 @@ fn infos_bytes(infos: own List<BlockEntityInfo>) -> List<u8> {
 }
 
 fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>) -> List<u8> {
-    var data = chunk.chunk_data()
-    data.block_entities = block_entities
-    let cap = data.sections.len() + light.sky.len() * 2060usize + light.block.len() * 2060usize + 1024usize
-    var w = Writer.with_capacity(cap)
-    write_packet(ClientboundLevelChunkWithLight { x: pos.x, z: pos.z, chunk: data, light: light }, State.Play, mut w)
-    return w.into_bytes()
+    return encode_chunk_packet(pos, chunk, light, block_entities)
 }
 
 // `shouldChangedStateKeepBlockEntity`: whether `state`, set in place of `old`, keeps its block

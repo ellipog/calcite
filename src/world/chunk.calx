@@ -488,6 +488,9 @@ pub struct Chunk {
     // first disk save; dropped via `without_packed()`/`clear_packed()` once saved so loaded chunks
     // don't hold duplicate block storage in RAM.
     packed: Shared<List<Shared<Packed>?>>? = none
+    // Optional 128-bit per-section block-state digests computed on worldgen workers for O(1)
+    // unchanged-section skipping in `swap_body`; dropped alongside `packed` in `without_packed()`.
+    section_hashes: Shared<List<(u64, u64)>>? = none
     // Cached bitmask of sections `0..min(section_count, 64)` with any random-ticking block or fluid.
     tick_mask: u64 = 0u64
 }
@@ -795,14 +798,20 @@ impl Chunk {
         self.packed = some(Shared(list))
     }
 
+    /// Attaches per-section 128-bit block-state digests for O(1) unchanged-section checks.
+    pub fn set_section_hashes(mut self, hashes: own List<(u64, u64)>) {
+        self.section_hashes = some(Shared(hashes))
+    }
+
     /// Drops cached disk-packed section copies without touching shared `Section`s.
     pub fn clear_packed(mut self) {
         self.packed = none
+        self.section_hashes = none
     }
 
     /// Shallow copy of this chunk (ref-bumping all shared sections) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), held_wg: self.held_wg, packed: none, tick_mask: self.tick_mask }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -812,6 +821,49 @@ impl Chunk {
             }
         }
         return none
+    }
+
+    pub fn section_hash(self, index: usize) -> (u64, u64)? {
+        if let hs = self.section_hashes {
+            if index < hs.value.len() {
+                return some(hs.value[index])
+            }
+        }
+        return none
+    }
+
+    /// Fast O(1) check whether section `index` in `self` and `other` is definitely identical,
+    /// without unpacking or serializing containers.
+    @track_caller
+    pub fn sections_definitely_equal(self, other: Chunk, index: usize) -> bool {
+        let pa = self.place[index]
+        let pb = other.place[index]
+        let ha = self.section_hash(index)
+        let hb = other.section_hash(index)
+        let pk_a = self.section_packed_blocks(index)
+        let pk_b = other.section_packed_blocks(index)
+        if pa != SHARED {
+            if pb != SHARED {
+                return section_definitely_equal(self.mine[usize(pa)], other.mine[usize(pb)], ha, hb, pk_a, pk_b)
+            }
+            return match other.kept[index] {
+                some(sb) => section_definitely_equal(self.mine[usize(pa)], sb.value, ha, hb, pk_a, pk_b),
+                none => panic("section {index} is neither a chunk's own nor shared"),
+            }
+        }
+        return match self.kept[index] {
+            some(sa) => {
+                if pb != SHARED {
+                    section_definitely_equal(sa.value, other.mine[usize(pb)], ha, hb, pk_a, pk_b)
+                } else {
+                    match other.kept[index] {
+                        some(sb) => section_definitely_equal(sa.value, sb.value, ha, hb, pk_a, pk_b),
+                        none => panic("section {index} is neither a chunk's own nor shared"),
+                    }
+                }
+            },
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
     }
 
     /// The 16 × 16 × 16 biomes of the section at `index`, from the bottom, as `section(index).biomes()`
@@ -847,12 +899,13 @@ impl Chunk {
     /// holds all 4,096 decoded states.
     @track_caller
     pub fn unpack_section(self, index: usize, wire: mut List<u8>, out: mut List<u32>) -> i32 {
+        wire.clear()
         let p = self.place[index]
         if p != SHARED {
-            return section_unpack(self.mine[usize(p)], mut wire, mut out)
+            return section_unpack(self.mine[usize(p)], mut out)
         }
         return match self.kept[index] {
-            some(s) => section_unpack(s.value, mut wire, mut out),
+            some(s) => section_unpack(s.value, mut out),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
     }
@@ -860,17 +913,17 @@ impl Chunk {
     /// Appends `(idx, old_state, fresh_state)` to `out` for every block `idx` in `0..4096` where
     /// `self`'s section `index` differs from `other`'s section `index`, matching `Chunk.block`.
     @track_caller
-    pub fn diff_section_states(self, other: Chunk, index: usize, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
+    pub fn diff_section_states(self, other: Chunk, index: usize, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
         let pa = self.place[index]
         let pb = other.place[index]
         let pk_a = self.section_packed_blocks(index)
         let pk_b = other.section_packed_blocks(index)
         if pa != SHARED {
             if pb != SHARED {
-                section_diff_states(self.mine[usize(pa)], other.mine[usize(pb)], pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+                section_diff_states(self.mine[usize(pa)], other.mine[usize(pb)], pk_a, pk_b, mut vals_a, mut vals_b, mut out)
             } else {
                 match other.kept[index] {
-                    some(sb) => section_diff_states(self.mine[usize(pa)], sb.value, pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                    some(sb) => section_diff_states(self.mine[usize(pa)], sb.value, pk_a, pk_b, mut vals_a, mut vals_b, mut out),
                     none => panic("section {index} is neither a chunk's own nor shared"),
                 }
             }
@@ -878,10 +931,10 @@ impl Chunk {
             match self.kept[index] {
                 some(sa) => {
                     if pb != SHARED {
-                        section_diff_states(sa.value, other.mine[usize(pb)], pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+                        section_diff_states(sa.value, other.mine[usize(pb)], pk_a, pk_b, mut vals_a, mut vals_b, mut out)
                     } else {
                         match other.kept[index] {
-                            some(sb) => section_diff_states(sa.value, sb.value, pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                            some(sb) => section_diff_states(sa.value, sb.value, pk_a, pk_b, mut vals_a, mut vals_b, mut out),
                             none => panic("section {index} is neither a chunk's own nor shared"),
                         }
                     }
@@ -895,15 +948,15 @@ impl Chunk {
     /// order) where `self`'s section `index` differs from `other`'s section `index`, matching
     /// `Chunk.block` semantics (`only_air` sections read as `AIR_STATE`).
     @track_caller
-    pub fn diff_section(self, other: Chunk, index: usize, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32)>) {
+    pub fn diff_section(self, other: Chunk, index: usize, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32)>) {
         let pa = self.place[index]
         let pb = other.place[index]
         if pa != SHARED {
             if pb != SHARED {
-                section_diff(self.mine[usize(pa)], other.mine[usize(pb)], mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+                section_diff(self.mine[usize(pa)], other.mine[usize(pb)], mut vals_a, mut vals_b, mut out)
             } else {
                 match other.kept[index] {
-                    some(sb) => section_diff(self.mine[usize(pa)], sb.value, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                    some(sb) => section_diff(self.mine[usize(pa)], sb.value, mut vals_a, mut vals_b, mut out),
                     none => panic("section {index} is neither a chunk's own nor shared"),
                 }
             }
@@ -911,10 +964,10 @@ impl Chunk {
             match self.kept[index] {
                 some(sa) => {
                     if pb != SHARED {
-                        section_diff(sa.value, other.mine[usize(pb)], mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+                        section_diff(sa.value, other.mine[usize(pb)], mut vals_a, mut vals_b, mut out)
                     } else {
                         match other.kept[index] {
-                            some(sb) => section_diff(sa.value, sb.value, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                            some(sb) => section_diff(sa.value, sb.value, mut vals_a, mut vals_b, mut out),
                             none => panic("section {index} is neither a chunk's own nor shared"),
                         }
                     }
@@ -1145,6 +1198,7 @@ impl Chunk {
             }
         }
         self.packed = none
+        self.section_hashes = none
         for kind in [MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE] {
             _ = self.update_heightmap(table, kind, x, y, z, state)
         }
@@ -1491,34 +1545,71 @@ fn column(x: i32, z: i32) -> usize {
     return usize.wrap(x + z * 16)
 }
 
-unsafe fn read_varint_wire(ptr: *const u8, pos: mut usize) -> u32 {
+/// Computes a non-zero 128-bit digest of 4,096 contiguous `u16` section block states starting at `base`.
+pub fn hash_u16_section(states_flat: List<u16>, base: usize) -> (u64, u64) {
+    var h1: u64 = 0x243f6a8885a308d3u64
+    var h2: u64 = 0x13198a2e03707344u64
     unsafe {
-        var out: u32 = 0
-        var shift: u32 = 0
-        loop {
-            let b = ptr.add(pos).read()
-            pos += 1
-            out = out | (u32(b & 0x7Fu8) << shift)
-            if (b & 0x80u8) == 0u8 {
-                return out
-            }
-            shift += 7
+        let sp = states_flat.as_ptr().add(base)
+        var i: usize = 0
+        while i < 4096usize {
+            let w0 = u64(sp.add(i).read()) | (u64(sp.add(i + 1).read()) << 16) | (u64(sp.add(i + 2).read()) << 32) | (u64(sp.add(i + 3).read()) << 48)
+            let w1 = u64(sp.add(i + 4).read()) | (u64(sp.add(i + 5).read()) << 16) | (u64(sp.add(i + 6).read()) << 32) | (u64(sp.add(i + 7).read()) << 48)
+            h1 = (h1 ^ w0).wrapping_mul(0x9e3779b185ebca87u64)
+            h2 = (h2 ^ w1).wrapping_mul(0xc2b2ae3d27d4eb4fu64)
+            h1 = (h1 ^ (h1 >> 31)).wrapping_add(h2)
+            h2 = (h2 ^ (h2 >> 29)).wrapping_add(h1)
+            i += 8
         }
     }
+    h1 = (h1 ^ (h1 >> 33)).wrapping_mul(0xff51afd7ed558ccdu64)
+    h1 = h1 ^ (h1 >> 33)
+    h2 = (h2 ^ (h2 >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53u64)
+    h2 = h2 ^ (h2 >> 33)
+    if h1 == 0u64 and h2 == 0u64 {
+        return (1u64, 0u64)
+    }
+    return (h1, h2)
 }
 
-unsafe fn read_be_u64(ptr: *const u8, off: usize) -> u64 {
-    unsafe {
-        let b0 = u64(ptr.add(off).read()) << 56
-        let b1 = u64(ptr.add(off + 1).read()) << 48
-        let b2 = u64(ptr.add(off + 2).read()) << 40
-        let b3 = u64(ptr.add(off + 3).read()) << 32
-        let b4 = u64(ptr.add(off + 4).read()) << 24
-        let b5 = u64(ptr.add(off + 5).read()) << 16
-        let b6 = u64(ptr.add(off + 6).read()) << 8
-        let b7 = u64(ptr.add(off + 7).read())
-        return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+fn sections_same_counts(a: Section, b: Section) -> bool {
+    return a.non_empty_count == b.non_empty_count and a.ticking_count == b.ticking_count and a.fluid_count == b.fluid_count and a.ticking_fluid_count == b.ticking_fluid_count and a.light_count == b.light_count and a.poi_count == b.poi_count
+}
+
+fn section_definitely_equal(a: Section, b: Section, ha: (u64, u64)?, hb: (u64, u64)?, pk_a: Shared<Packed>?, pk_b: Shared<Packed>?) -> bool {
+    let air_a = a.only_air()
+    let air_b = b.only_air()
+    if air_a and air_b {
+        return true
     }
+    if air_a or air_b {
+        return false
+    }
+    let ba = a.block_container.bits()
+    let bb = b.block_container.bits()
+    if ba == 0 and bb == 0 {
+        return a.block_container.get_at(0) == b.block_container.get_at(0)
+    }
+    if not sections_same_counts(a, b) {
+        return false
+    }
+    if ba > 0 and bb > 0 {
+        if let sha = ha {
+            if let shb = hb {
+                if (sha.0 != 0u64 or sha.1 != 0u64) and sha == shb {
+                    return true
+                }
+            }
+        }
+    }
+    if let pa_pk = pk_a {
+        if let pb_pk = pk_b {
+            if packed_equal(pa_pk.value, pb_pk.value) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 fn diff_packed_states(a: Packed, b: Packed, out: mut List<(i32, u32, u32)>) -> bool {
@@ -1775,117 +1866,25 @@ fn packed_equal(a: Packed, b: Packed) -> bool {
     }
 }
 
-fn bytes_equal(a: List<u8>, b: List<u8>) -> bool {
-    let n = a.len()
-    if n != b.len() {
-        return false
-    }
-    unsafe {
-        let pa = a.as_ptr()
-        let pb = b.as_ptr()
-        var i: usize = 0
-        while i + 8 <= n {
-            if read_be_u64(pa, i) != read_be_u64(pb, i) {
-                return false
-            }
-            i += 8
-        }
-        while i < n {
-            if pa.add(i).read() != pb.add(i).read() {
-                return false
-            }
-            i += 1
-        }
-    }
-    return true
-}
-
-fn decode_wire_into(wire: List<u8>, out: mut List<u32>) -> i32 {
-    if out.len() < 4096 {
-        out.reserve(4096 - out.len())
-        unsafe { out.set_len(4096) }
-    }
-    unsafe {
-        let p = wire.as_ptr()
-        let bits = i32(p.read())
-        var pos: usize = 1
-        if bits == 0 {
-            return i32.wrap(read_varint_wire(p, mut pos))
-        }
-        let op = out.as_mut_ptr()
-        if bits <= 8 {
-            let plen = usize(read_varint_wire(p, mut pos))
-            var pal: [u32; 256] = [0u32; 256]
-            for j in 0..plen {
-                pal[j] = read_varint_wire(p, mut pos)
-            }
-            if bits == 4 {
-                var dst: usize = 0
-                for _ in 0..256usize {
-                    var w = read_be_u64(p, pos)
-                    pos += 8
-                    for _ in 0..16usize {
-                        op.add(dst).write(pal[usize.wrap(w & 15u64)])
-                        w = w >> 4
-                        dst += 1
-                    }
-                }
-                return -1
-            }
-            let per = usize.wrap(64 / bits)
-            let mask = (1u64 << u64.wrap(bits)) - 1u64
-            let shift = u64.wrap(bits)
-            var dst: usize = 0
-            while dst < 4096 {
-                var w = read_be_u64(p, pos)
-                pos += 8
-                let end = (dst + per).min(4096)
-                while dst < end {
-                    op.add(dst).write(pal[usize.wrap(w & mask)])
-                    w = w >> shift
-                    dst += 1
-                }
-            }
-            return -1
-        }
-        let per = usize.wrap(64 / bits)
-        let mask = (1u64 << u64.wrap(bits)) - 1u64
-        let shift = u64.wrap(bits)
-        var dst: usize = 0
-        while dst < 4096 {
-            var w = read_be_u64(p, pos)
-            pos += 8
-            let end = (dst + per).min(4096)
-            while dst < end {
-                op.add(dst).write(u32.wrap(w & mask))
-                w = w >> shift
-                dst += 1
-            }
-        }
-        return -1
-    }
-}
-
-fn section_unpack(sec: Section, wire: mut List<u8>, out: mut List<u32>) -> i32 {
+fn section_unpack(sec: Section, out: mut List<u32>) -> i32 {
     if sec.only_air() {
         return i32.wrap(AIR_STATE)
     }
     if sec.block_container.bits() == 0 {
         return i32.wrap(sec.block_container.get_at(0))
     }
-    wire.clear()
-    sec.block_container.write(mut wire)
-    return decode_wire_into(wire, mut out)
+    sec.block_container.values_into(mut out)
+    return -1
 }
 
-fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b: Shared<Packed>?, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
+fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b: Shared<Packed>?, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
     let air_a = fresh.only_air()
     let air_b = was.only_air()
     if air_a and air_b {
         return
     }
     if air_a {
-        let sb = section_unpack(was, mut wire_b, mut vals_b)
+        let sb = section_unpack(was, mut vals_b)
         if sb >= 0 {
             let vb = u32.wrap(sb)
             if vb != AIR_STATE {
@@ -1907,7 +1906,7 @@ fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b
         return
     }
     if air_b {
-        let sa = section_unpack(fresh, mut wire_a, mut vals_a)
+        let sa = section_unpack(fresh, mut vals_a)
         if sa >= 0 {
             let va = u32.wrap(sa)
             if va != AIR_STATE {
@@ -1950,78 +1949,9 @@ fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b
             }
         }
     }
-    wire_a.clear()
-    fresh.block_container.write(mut wire_a)
-    wire_b.clear()
-    was.block_container.write(mut wire_b)
-    if bytes_equal(wire_a, wire_b) {
-        return
-    }
-    if ba == bb and ba > 0 and wire_a.len() == wire_b.len() {
-        unsafe {
-            let pa = wire_a.as_ptr()
-            let pb = wire_b.as_ptr()
-            var pos_a: usize = 1
-            var pos_b: usize = 1
-            var same_header = true
-            var pal: [u32; 256] = [0u32; 256]
-            if ba <= 8 {
-                let plen_a = usize(read_varint_wire(pa, mut pos_a))
-                let plen_b = usize(read_varint_wire(pb, mut pos_b))
-                if plen_a != plen_b {
-                    same_header = false
-                } else {
-                    for j in 0..plen_a {
-                        let va = read_varint_wire(pa, mut pos_a)
-                        let vb = read_varint_wire(pb, mut pos_b)
-                        pal[j] = va
-                        if va != vb {
-                            same_header = false
-                            break
-                        }
-                    }
-                }
-            }
-            if same_header and pos_a == pos_b {
-                let per = usize.wrap(64 / ba)
-                let mask = (1u64 << u64.wrap(ba)) - 1u64
-                let shift = u64.wrap(ba)
-                var pos = pos_a
-                var idx: usize = 0
-                while idx < 4096 {
-                    let wa = read_be_u64(pa, pos)
-                    let wb = read_be_u64(pb, pos)
-                    pos += 8
-                    let end = (idx + per).min(4096)
-                    if wa != wb {
-                        var xa = wa
-                        var xb = wb
-                        var k = idx
-                        while k < end {
-                            let ia = xa & mask
-                            let ib = xb & mask
-                            if ia != ib {
-                                let st_a = if ba <= 8 { pal[usize.wrap(ia)] } else { u32.wrap(ia) }
-                                let st_b = if ba <= 8 { pal[usize.wrap(ib)] } else { u32.wrap(ib) }
-                                if st_a != st_b {
-                                    out.push((i32.wrap(k), st_b, st_a))
-                                }
-                            }
-                            xa = xa >> shift
-                            xb = xb >> shift
-                            k += 1
-                        }
-                    }
-                    idx = end
-                }
-                return
-            }
-        }
-    }
-    let sa = decode_wire_into(wire_a, mut vals_a)
-    let sb = decode_wire_into(wire_b, mut vals_b)
-    if sa >= 0 {
-        let va = u32.wrap(sa)
+    if ba == 0 {
+        let va = fresh.block_container.get_at(0)
+        was.block_container.values_into(mut vals_b)
         unsafe {
             let pb = vals_b.as_ptr()
             for idx in 0..4096usize {
@@ -2033,8 +1963,9 @@ fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b
         }
         return
     }
-    if sb >= 0 {
-        let vb = u32.wrap(sb)
+    if bb == 0 {
+        let vb = was.block_container.get_at(0)
+        fresh.block_container.values_into(mut vals_a)
         unsafe {
             let pa = vals_a.as_ptr()
             for idx in 0..4096usize {
@@ -2046,27 +1977,39 @@ fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b
         }
         return
     }
+    fresh.block_container.values_into(mut vals_a)
+    was.block_container.values_into(mut vals_b)
     unsafe {
         let pa = vals_a.as_ptr()
         let pb = vals_b.as_ptr()
-        for idx in 0..4096usize {
-            let va = pa.add(idx).read()
-            let vb = pb.add(idx).read()
-            if va != vb {
-                out.push((i32.wrap(idx), vb, va))
+        var idx: usize = 0
+        while idx < 4096usize {
+            let d0 = pa.add(idx).read() ^ pb.add(idx).read()
+            let d1 = pa.add(idx + 1).read() ^ pb.add(idx + 1).read()
+            let d2 = pa.add(idx + 2).read() ^ pb.add(idx + 2).read()
+            let d3 = pa.add(idx + 3).read() ^ pb.add(idx + 3).read()
+            if (d0 | d1 | d2 | d3) != 0u32 {
+                for k in 0..4usize {
+                    let va = pa.add(idx + k).read()
+                    let vb = pb.add(idx + k).read()
+                    if va != vb {
+                        out.push((i32.wrap(idx + k), vb, va))
+                    }
+                }
             }
+            idx += 4
         }
     }
 }
 
-fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32)>) {
+fn section_diff(fresh: Section, was: Section, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32)>) {
     let air_a = fresh.only_air()
     let air_b = was.only_air()
     if air_a and air_b {
         return
     }
     if air_a {
-        let sb = section_unpack(was, mut wire_b, mut vals_b)
+        let sb = section_unpack(was, mut vals_b)
         if sb >= 0 {
             if u32.wrap(sb) != AIR_STATE {
                 for idx in 0..4096 {
@@ -2086,7 +2029,7 @@ fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut 
         return
     }
     if air_b {
-        let sa = section_unpack(fresh, mut wire_a, mut vals_a)
+        let sa = section_unpack(fresh, mut vals_a)
         if sa >= 0 {
             let va = u32.wrap(sa)
             if va != AIR_STATE {
@@ -2118,79 +2061,9 @@ fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut 
         }
         return
     }
-    wire_a.clear()
-    fresh.block_container.write(mut wire_a)
-    wire_b.clear()
-    was.block_container.write(mut wire_b)
-    if bytes_equal(wire_a, wire_b) {
-        return
-    }
-    // Fast word-diff path when both containers share identical bit width and identical palette header.
-    if ba == bb and ba > 0 and wire_a.len() == wire_b.len() {
-        unsafe {
-            let pa = wire_a.as_ptr()
-            let pb = wire_b.as_ptr()
-            var pos_a: usize = 1
-            var pos_b: usize = 1
-            var same_header = true
-            var pal: [u32; 256] = [0u32; 256]
-            if ba <= 8 {
-                let plen_a = usize(read_varint_wire(pa, mut pos_a))
-                let plen_b = usize(read_varint_wire(pb, mut pos_b))
-                if plen_a != plen_b {
-                    same_header = false
-                } else {
-                    for j in 0..plen_a {
-                        let va = read_varint_wire(pa, mut pos_a)
-                        let vb = read_varint_wire(pb, mut pos_b)
-                        pal[j] = va
-                        if va != vb {
-                            same_header = false
-                            break
-                        }
-                    }
-                }
-            }
-            if same_header and pos_a == pos_b {
-                let per = usize.wrap(64 / ba)
-                let mask = (1u64 << u64.wrap(ba)) - 1u64
-                let shift = u64.wrap(ba)
-                var pos = pos_a
-                var idx: usize = 0
-                while idx < 4096 {
-                    let wa = read_be_u64(pa, pos)
-                    let wb = read_be_u64(pb, pos)
-                    pos += 8
-                    let end = (idx + per).min(4096)
-                    if wa != wb {
-                        var xa = wa
-                        var xb = wb
-                        var k = idx
-                        while k < end {
-                            let ia = xa & mask
-                            let ib = xb & mask
-                            if ia != ib {
-                                let st_a = if ba <= 8 { pal[usize.wrap(ia)] } else { u32.wrap(ia) }
-                                let st_b = if ba <= 8 { pal[usize.wrap(ib)] } else { u32.wrap(ib) }
-                                if st_a != st_b {
-                                    out.push((i32.wrap(k), st_a))
-                                }
-                            }
-                            xa = xa >> shift
-                            xb = xb >> shift
-                            k += 1
-                        }
-                    }
-                    idx = end
-                }
-                return
-            }
-        }
-    }
-    let sa = decode_wire_into(wire_a, mut vals_a)
-    let sb = decode_wire_into(wire_b, mut vals_b)
-    if sa >= 0 {
-        let va = u32.wrap(sa)
+    if ba == 0 {
+        let va = fresh.block_container.get_at(0)
+        was.block_container.values_into(mut vals_b)
         unsafe {
             let pb = vals_b.as_ptr()
             for idx in 0..4096usize {
@@ -2201,8 +2074,9 @@ fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut 
         }
         return
     }
-    if sb >= 0 {
-        let vb = u32.wrap(sb)
+    if bb == 0 {
+        let vb = was.block_container.get_at(0)
+        fresh.block_container.values_into(mut vals_a)
         unsafe {
             let pa = vals_a.as_ptr()
             for idx in 0..4096usize {
@@ -2214,14 +2088,26 @@ fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut 
         }
         return
     }
+    fresh.block_container.values_into(mut vals_a)
+    was.block_container.values_into(mut vals_b)
     unsafe {
         let pa = vals_a.as_ptr()
         let pb = vals_b.as_ptr()
-        for idx in 0..4096usize {
-            let va = pa.add(idx).read()
-            if va != pb.add(idx).read() {
-                out.push((i32.wrap(idx), va))
+        var idx: usize = 0
+        while idx < 4096usize {
+            let d0 = pa.add(idx).read() ^ pb.add(idx).read()
+            let d1 = pa.add(idx + 1).read() ^ pb.add(idx + 1).read()
+            let d2 = pa.add(idx + 2).read() ^ pb.add(idx + 2).read()
+            let d3 = pa.add(idx + 3).read() ^ pb.add(idx + 3).read()
+            if (d0 | d1 | d2 | d3) != 0u32 {
+                for k in 0..4usize {
+                    let va = pa.add(idx + k).read()
+                    if va != pb.add(idx + k).read() {
+                        out.push((i32.wrap(idx + k), va))
+                    }
+                }
             }
+            idx += 4
         }
     }
 }
