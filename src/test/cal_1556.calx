@@ -29,7 +29,9 @@ import std.net.{Conn, Event, Net}
 import test.support.hostile.{Vanilla, answer, chunks_received, load_vanilla_data, one_player, packet, stopped, with_enchantment_effect}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates, Chunk}
+import world.distance.{DistanceManager}
 import world.pos.{ChunkPos}
+import world.tickets.{Ticket, TicketStorage, TicketType}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 
 fn block_state(name: str) -> u32 {
@@ -354,10 +356,63 @@ fn test_forceload_wakes_stalled_block_tick(v: Vanilla, rsa: RsaKey) {
     stopped(mut rig)
 }
 
+fn test_distance_manager_simulation_changed() {
+    // Give chunk (4, 0) a PlayerLoading ticket (loading level 31, already at FORCED_LEVEL) with
+    // no simulation ticket. Adding a Forced ticket on (4, 0) leaves loading levels unchanged
+    // (`run_all_updates == false`) while updating simulation levels (`take_simulation_changed == true`).
+    var dm = DistanceManager.new(TicketStorage.new())
+    let far = ChunkPos { x: 4, z: 0 }
+    let far_k = far.pack()
+    _ = dm.add_ticket(far_k, Ticket.with_radius(TicketType.PlayerLoading, 2))
+    _ = dm.run_all_updates()
+    _ = dm.take_simulation_changed()
+    assert(not dm.in_block_ticking_range(far_k), "chunk (4, 0) with only PlayerLoading must be outside sim range")
+    let changed = dm.update_forced(far, true)
+    assert(changed, "update_forced should add forced ticket")
+    let loading_changed = dm.run_all_updates()
+    let sim_changed = dm.take_simulation_changed()
+    assert(not loading_changed, "loading level at chunk (4, 0) is already 31 from PlayerLoading")
+    assert(sim_changed, "simulation tracker must report change when forced ticket brings (4, 0) into sim range")
+    assert(dm.in_block_ticking_range(far_k), "chunk (4, 0) must now be in block-ticking range")
+}
+
+fn test_hurt_by_sensor_keeps_mob_attacker(v: Vanilla, rsa: RsaKey) {
+    // Verify SENSOR_HURT_BY retains MEMORY_HURT_BY_ENTITY even when SENSOR_NEAREST_LIVING is off-phase:
+    // summon a Piglin, let a few ticks pass, then summon a new mob attacker and deal 1 damage via
+    // `/damage ... by`; `Mob.watched()` includes `last_damage.cause` so `SENSOR_HURT_BY` sees the
+    // attacker alive in `self.near` instead of erasing `MEMORY_HURT_BY_ENTITY`, and the Piglin retaliates.
+    let (made, c) = one_player(v, rsa, String("cal1556-hurtby"), String("Watcher"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Watcher"))
+    rig.console(String("tp Watcher 20.5 -60 20.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(5)
+    rig.console(String("fill -1 -60 -1 4 -57 2 minecraft:barrier"))
+    rig.console(String("fill 0 -60 0 3 -57 1 minecraft:air"))
+    rig.console(String("summon minecraft:piglin 0.5 -60 0.5 \{IsImmuneToZombification:1b,PersistenceRequired:1b,equipment:\{mainhand:\{id:\"minecraft:golden_sword\",count:1\}\}\}"))
+    rig.tick_n(5)
+    rig.console(String("summon minecraft:cow 1.8 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    let dmg = answer(mut rig, String("damage @e[type=minecraft:piglin,limit=1] 1 minecraft:mob_attack by @e[type=minecraft:cow,limit=1]"))
+    assert(dmg.contains("Applied 1"), "expected damage command to apply, got: {dmg}")
+    var piglin_retaliated = false
+    for _ in 0..80 {
+        rig.tick()
+        let chp = answer(mut rig, String("data get entity @e[type=minecraft:cow,limit=1] Health"))
+        if not chp.contains("10.0f") {
+            piglin_retaliated = true
+            break
+        }
+    }
+    assert(piglin_retaliated, "expected Piglin hurt by Cow to retain MEMORY_HURT_BY_ENTITY and retaliate")
+    stopped(mut rig)
+}
+
 pub fn main() {
     test_chunk_without_packed_keeps_tick_mask()
     test_waypoints_same_block_noop_checks()
     test_level_ticks_remove_stalled_and_compact()
+    test_distance_manager_simulation_changed()
     test_sending_shared_packet_wire_order()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
@@ -367,5 +422,6 @@ pub fn main() {
     test_idle_players_get_waypoint_links(v, rsa)
     test_shove_minecart_updates_place_dirty(v, rsa)
     test_forceload_wakes_stalled_block_tick(v, rsa)
+    test_hurt_by_sensor_keeps_mob_attacker(v, rsa)
     println("ok")
 }
