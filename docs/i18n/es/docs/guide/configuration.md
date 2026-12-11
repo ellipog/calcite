@@ -66,6 +66,18 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+## Idioma {#language}
+
+Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`) y portugués de Brasil (`pt`).
+
+Por defecto `calcite.properties` usa `language=auto`:
+
+- En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
+- Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
+- Configurar `language=es`, `zh`, `ja`, `pt` o `en` (o etiquetas como `es-ES` y `pt-BR`) fija el idioma del servidor.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/calcite language [auto|en|zh|ja|es|pt]`.
+- Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
+
 ## Heartbeat {#heartbeat}
 
 Para contar servidores Calcite activos sin recopilar métricas, el servidor envía una pequeña petición HTTPS POST a `https://calcitemc.com/api/heartbeat` 3 minutos después de iniciarse y una vez por hora después. El cuerpo contiene únicamente un UUID aleatorio por instalación guardado en `cache/heartbeat-id`:
@@ -77,3 +89,12 @@ Para contar servidores Calcite activos sin recopilar métricas, el servidor env�
 No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
 
 Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
+
+## Actualizaciones y cambios de versión {#updates-and-upgrades}
+
+Calcite separa las actualizaciones dentro de la misma versión de los saltos a una versión más nueva de Minecraft:
+
+- `update` descarga la compilación más reciente para tu versión actual de Minecraft, verifica su SHA-256 directamente contra `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, guarda el binario actual como `calcite.prev`, coloca el nuevo y hace un reinicio en caliente sin desconectar jugadores (en Linux y macOS; en Windows renombra el `.exe` en ejecución y reinicia limpiamente). Usa `update check` para solo comprobar, `update <tag>` para una compilación concreta, `update rollback` para volver a `calcite.prev` y `update --plugins` cuando la tienda de plugins esté disponible.
+- `upgrade` (o `upgrade <version>`) sube a una versión más reciente de Minecraft (rechaza retrocesos). Por defecto guarda una copia del mundo en `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` la omite), incluye actualizaciones de plugins cuando la tienda esté disponible (`--no-plugins` las omite), desconecta a los jugadores indicando la nueva versión y arranca el binario actualizado. Usa `upgrade check` para listar versiones más recientes de Minecraft.
+
+El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases. Configura `auto-update=off|check|apply` (`check` por defecto), `auto-update-when=anytime|empty` y `auto-upgrade=false` en `calcite.properties`.

@@ -119,7 +119,7 @@ export const SERVER_PT: ServerDict = {
 			inProgress: 'em andamento',
 			notBuiltYet: 'ainda não feito',
 			features: [
-				{ title: 'Todos os núcleos', text: 'O mundo é dividido em regiões que rodam o tick em paralelo, em sincronia. Um servidor cheio usa a máquina toda e dá o mesmo resultado com 1 thread ou com 32.', phase: 5 },
+				{ title: 'Todos os núcleos', text: 'Geração de mundo, iluminação, E/S de chunks, codificação de pacotes, compressão e salvamento rodam em vários núcleos fora da thread de tick, com o mesmo resultado em 1 thread ou em 32. O tick de simulação ainda roda em uma única thread; regiões paralelas em sincronia estão planejadas.', phase: 8, pending: 'ticks por região ainda não feitos' },
 				{ title: 'Sobrevivência como o vanilla joga', text: 'Mobs e sua IA, reprodução e spawn, redstone, fluidos, combate, crafting, encantamento, poções, trocas com aldeões, raids, o Ender Dragon e o Wither.', phase: 6 },
 				{ title: 'Os mesmos arquivos', text: 'O server.properties do vanilla, ops, whitelist e listas de banimento nos mesmos lugares, e os mesmos comandos. Migrar um servidor é só iniciar outro programa na mesma pasta.', phase: 4 },
 				{ title: 'Mundos e datapacks', text: 'Os mundos são salvos no formato do vanilla e funcionam nos dois sentidos. Datapacks como o Terralith geram o mundo como no vanilla, e as funções, loot tables e receitas deles funcionam, com /reload.', phase: 5 },
@@ -132,7 +132,7 @@ export const SERVER_PT: ServerDict = {
 		},
 		performance: {
 			title: 'Desempenho',
-			lead: 'A cada tick, as regiões do mundo rodam em paralelo em todos os núcleos. O tick nunca espera pelo disco nem pela rede: codificação, compressão e salvamento acontecem em outras threads. Estes números vêm de execuções gravadas em uma única máquina: um {cpu} com {threads} threads, rodando {os}.',
+			lead: 'Geração de mundo, iluminação, E/S de chunks, codificação, compressão e salvamento rodam em outras threads em todos os núcleos, fora do tick. O tick paralelo por regiões ainda não foi construído. Estes números vêm de execuções gravadas em uma única máquina: um {cpu} com {threads} threads, rodando {os}.',
 			moreLink: 'Como cada um foi medido, e contra o quê',
 			stat100Label: '100 jogadores',
 			stat100Note: 'de tick em média, com 100 jogadores entrando, se afastando e conversando; um tick tem 50 ms',

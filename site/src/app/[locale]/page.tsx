@@ -59,10 +59,10 @@ const cell = (i: number) => cn('rule-b py-8', i % 2 === 1 ? 'md:max-xl:rule-l md
 // Each feature's icon, in the order the dictionaries list the features.
 const FEATURE_ICONS: IconName[] = ['memory', 'player', 'file', 'world', 'lock', 'chunk', 'console', 'tick', 'update'];
 
-function Pending({ phase, plan, inProgress, notBuiltYet }: { phase: number; plan: Phase[]; inProgress: string; notBuiltYet: string }) {
+function Pending({ phase, plan, inProgress, notBuiltYet, label }: { phase: number; plan: Phase[]; inProgress: string; notBuiltYet: string; label?: string }) {
 	const p = plan.find((x) => x.n === phase);
 	if (!p || p.state === 'done') return null;
-	return <Tag status={p.state === 'now' ? 'running' : 'planned'}>{p.state === 'now' ? inProgress : notBuiltYet}</Tag>;
+	return <Tag status={p.state === 'now' ? 'running' : 'planned'}>{label ?? (p.state === 'now' ? inProgress : notBuiltYet)}</Tag>;
 }
 
 const GEN = (names: readonly [string, string, string, string, string, string, string]) => [
@@ -194,7 +194,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 							<div>
 								<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
 									<h3 className="font-display text-[22px] leading-tight font-bold tracking-tight">{f.title}</h3>
-									<Pending phase={f.phase} plan={plan} inProgress={h.whatItDoes.inProgress} notBuiltYet={h.whatItDoes.notBuiltYet} />
+									<Pending phase={f.phase} plan={plan} inProgress={h.whatItDoes.inProgress} notBuiltYet={h.whatItDoes.notBuiltYet} label={f.pending} />
 								</div>
 								<p className="mt-2 max-w-[56ch] leading-relaxed">{f.text}</p>
 							</div>
