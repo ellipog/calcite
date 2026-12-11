@@ -1,0 +1,611 @@
+/// Checks server.regions and server.lent (CAL-101, D50, D52): each chunk has one owner, and
+/// everything a claimed chunk's local mob cap reaches is its owner's (D53); with one region the
+/// lent state draws exactly as one thread drawing in turn does, the global phase and the handover
+/// from the global actor included; with several, entity IDs never repeat, even past a block; mail
+/// arrives by sender ID, then in the order sent, escalations run in input order, and what a region
+/// that merged away was sent reaches the region it merged into; and a world whose regions split,
+/// merge and hand bodies over gives the same result, tick by tick, on one thread and on three.
+module test.tick_regions
+
+import std.pool.{set_workers, workers}
+import server.layout.{Layout, Placed}
+import server.lent.{BLOCK, Common, Counter, Drawn, MobCounts, Seeds}
+import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, Work}
+import test.support.region_sim.{TABLE, World, chunk, digest, population}
+import world.random_sequences.{RandomSequences}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn at(player: i32, dim: usize, x: i32, z: i32, simulation: i32) -> Placed {
+    return Placed { player: player, dim: dim, x: x, z: z, simulation: simulation, slot: usize.wrap(player) }
+}
+
+// Something a probe actor owns, by its chunk.
+struct Thing {
+    id: i32
+    dim: usize
+    x: i32
+    z: i32
+}
+
+// What a probe actor holds: its things, and what it drew and heard, in order.
+struct Got {
+    things: List<Thing> = List<Thing>()
+    draws: List<i64> = List<i64>()
+    notes: List<(u32, i64)> = List<(u32, i64)>()
+}
+
+impl Contents for Got {
+    type Item = Thing
+
+    fn empty() -> Got {
+        return Got()
+    }
+
+    fn is_empty(self) -> bool {
+        return self.things.is_empty()
+    }
+
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, Thing)> {
+        var out = List<(u32, Thing)>()
+        var i: usize = 0
+        while i < self.things.len() {
+            let t = self.things[i]
+            let to = owners.of(t.dim, t.x, t.z)
+            if to != me {
+                out.push((to, self.things.remove(i)))
+            } else {
+                i += 1
+            }
+        }
+        return out
+    }
+
+    fn adopt(mut self, item: own Thing, from: u32) {
+        _ = from
+        self.things.push(item)
+    }
+}
+
+// A probe's tick: in the packet phase, its inbox heard and its escalations made; in the world
+// phase, `ids` entity IDs, `seeds` seeds and `draws` loot randoms drawn, more IDs for the actor
+// `heavy`, its notes sent and any world-phase escalations made.
+struct Probe {
+    ids: i32 = 0
+    seeds: i32 = 0
+    draws: i32 = 0
+    heavy: (u32, i32) = (u32.MAX, 0)
+    sends: List<(u32, u32, i64)> = List<(u32, u32, i64)>()
+    escalations: List<(u32, u64)> = List<(u32, u64)>()
+    world_escalations: List<(u32, u64)> = List<(u32, u64)>()
+}
+
+impl Work<Got, i64> for Probe {
+    fn packets(self, actor: mut Actor<Got, i64>, view: View) {
+        _ = view
+        while let (from, note) = actor.inbox.next() {
+            actor.contents.notes.push((from, note))
+        }
+        for (who, seq) in self.escalations {
+            if who == actor.id {
+                actor.escalate(seq, i64.wrap(seq) * 10)
+            }
+        }
+    }
+
+    fn world(self, actor: mut Actor<Got, i64>, view: View) {
+        for (from, to, v) in self.sends {
+            if from == actor.id {
+                actor.send(to, v)
+            }
+        }
+        for (who, seq) in self.world_escalations {
+            if who == actor.id {
+                actor.escalate(seq, i64.wrap(seq) * 10)
+            }
+        }
+        // Only an actor with something to tick draws, as in the server.
+        if actor.players.is_empty() and actor.contents.is_empty() {
+            return
+        }
+        var ids = self.ids
+        if self.heavy.0 == actor.id {
+            ids += self.heavy.1
+        }
+        for _ in 0..ids {
+            actor.contents.draws.push(i64(actor.lent.ids.take()))
+        }
+        for i in 0..self.seeds {
+            actor.contents.draws.push(actor.lent.seeds.take(1000 + i, view.common.now))
+        }
+        for _ in 0..self.draws {
+            var r = actor.lent.sequences.lend(String(TABLE), view.common.world_seed, view.common.sequences)
+            actor.contents.draws.push(r.next_long())
+            actor.lent.sequences.give_back(String(TABLE), r)
+        }
+    }
+}
+
+fn common() -> Common {
+    var c = Common()
+    c.world_seed = 424242
+    c.ids.last = 41
+    c.now = 99
+    c.sequences = some(RandomSequences.fresh())
+    return c
+}
+
+// Each chunk near the players has one owner; a dimension of one region is all its; and every
+// player within 128 blocks of a claimed chunk's middle, as `LocalMobCapCalculator` looks, is in the
+// region that owns it (D53).
+fn owners_and_local_caps() {
+    var l = Layout.new()
+    let placed: List<Placed> = [at(1, 0, 0, 0, 6), at(2, 0, 40, 0, 6), at(3, 0, 12, 3, 4), at(4, 0, -60, -60, 10), at(5, 1, 7, 7, 3)]
+    _ = l.update(placed)
+    let o = Owners.of_layout(l, placed)
+    check(o.regions_in(0).len() == 3, "the Overworld has {o.regions_in(0).len()} regions, not 3")
+    check(o.sole(1) == some(o.regions_in(1)[0]), "the Nether's one region doesn't have it to itself")
+    check(o.of(1, 9000, -9000) == o.regions_in(1)[0], "a far chunk of a dimension of one region isn't its")
+    check(o.of(2, 0, 0) == GLOBAL, "a dimension with no region isn't the global actor's")
+    check(o.of(0, 500, 500) == GLOBAL, "a chunk no simulation footprint claims in a dimension of several isn't the global actor's")
+    for x in -80..60 {
+        for z in -80..20 {
+            let owner = o.of(0, x, z)
+            if owner == GLOBAL {
+                continue
+            }
+            let cx = f64(x * 16 + 8)
+            let cz = f64(z * 16 + 8)
+            for p in placed {
+                if p.dim != 0 {
+                    continue
+                }
+                let dx = f64(p.x * 16 + 8) - cx
+                let dz = f64(p.z * 16 + 8) - cz
+                if dx * dx + dz * dz < 128.0 * 128.0 {
+                    let r = l.region_of(p.player) ?? panic("player {p.player} has no region")
+                    check(l.regions[r].id == owner, "player {p.player} near chunk {x}, {z} is in region {l.regions[r].id}, not its owner {owner}")
+                }
+            }
+        }
+    }
+}
+
+// One region: the lent state draws in one stream, as `ENTITY_COUNTER`, the seed stream and the
+// random sequences do in vanilla, from the global actor's first tick through the region's, with
+// the global phase drawing in turn between the packet and world phases.
+fn solo_draws_as_one_thread() {
+    var r = Regions<Got, i64>.new(common())
+    // The global actor's until the first barrier hands it to the region whose chunk it's in.
+    r.actors[0].contents.things.push(Thing { id: 1, dim: 0, x: 3, z: 3 })
+    var want = List<i64>()
+    var ids: i32 = 41
+    var seeds = Seeds()
+    var seq = RandomSequences.fresh()
+    let probe = Probe { ids: 3, seeds: 2, draws: 2 }
+    for t in 0..40 {
+        r.packet_phase(probe)
+        // The global phase summons something.
+        let k = r.drawer()
+        let summoned = r.actors[k].lent.ids.take()
+        ids += 1
+        check(summoned == ids, "the global phase's ID at tick {t} is {summoned}, not {ids}")
+        r.world_phase(probe)
+        for _ in 0..3 {
+            ids += 1
+            want.push(i64(ids))
+        }
+        for i in 0..2 {
+            want.push(seeds.take(1000 + i, 99))
+        }
+        for _ in 0..2 {
+            var s = seq.lend(String(TABLE), 424242)
+            want.push(s.next_long())
+            seq.give_back(String(TABLE), s)
+        }
+        _ = r.barrier(if t < 1 { List<Placed>() } else { [at(7, 0, 3, 3, 8)] })
+        check(r.solo() != none, "one region doesn't hold the lent state alone at tick {t}")
+    }
+    var got = List<i64>()
+    for a in r.actors {
+        for d in a.contents.draws {
+            got.push(d)
+        }
+    }
+    check(got == want, "one region's draws differ from one thread's:\n{got}\n{want}")
+    check(r.view.common.ids.last == ids, "the counter is {r.view.common.ids.last}, not {ids}")
+}
+
+// Several regions: no entity ID is given twice, though one region takes more than its block in a
+// tick and has to go past it; and once they're one again, the counter goes on from the last any
+// of them reached.
+fn ids_never_repeat() {
+    var r = Regions<Got, i64>.new(common())
+    let apart: List<Placed> = [at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4), at(3, 0, 200, 0, 4), at(4, 1, 0, 0, 4)]
+    _ = r.barrier(apart.copy())
+    check(r.actors.len() == 5, "{r.actors.len()} actors, not the global one and 4 regions")
+    check(r.solo() == none, "several regions, but one holds the lent state alone")
+    for t in 0..12 {
+        let heavy = if t % 3 == 1 { (2u32, BLOCK * 3) } else { (u32.MAX, 0) }
+        let probe = Probe { ids: 5 + t, seeds: 1, draws: 1, heavy: heavy }
+        r.packet_phase(probe)
+        r.world_phase(probe)
+        _ = r.barrier(apart.copy())
+    }
+    var seen = Set<i64>()
+    var most: i64 = 0
+    for a in r.actors {
+        for i in 0..a.contents.draws.len() {
+            let d = a.contents.draws[i]
+            // Each world phase drew IDs first; seeds and loot randoms are far larger.
+            if d > 0 and d < 1i64 << 31 {
+                check(not seen.contains(d), "entity ID {d} given twice")
+                seen.insert(d)
+                most = most.max(d)
+            }
+        }
+    }
+    check(i64(r.view.common.ids.last) >= most, "the counter, {r.view.common.ids.last}, is behind an ID given, {most}")
+    // Together again: one region, drawing on from the counter.
+    let together: List<Placed> = [at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 4, 0, 4)]
+    _ = r.barrier(together)
+    check(r.solo() != none, "one region again, but it doesn't hold the lent state alone")
+    let last = r.view.common.ids.last
+    let k = r.drawer()
+    check(r.actors[k].lent.ids.take() == last + 1, "one region again doesn't draw on from the counter")
+}
+
+// Mail: each actor's inbox has its letters by sender ID, then in the order sent, whatever the
+// order the actors ran in.
+fn mail_in_order() {
+    var r = Regions<Got, i64>.new(common())
+    let placed: List<Placed> = [at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4), at(3, 0, 200, 0, 4)]
+    _ = r.barrier(placed.copy())
+    let sends: List<(u32, u32, i64)> = [(3, 1, 30), (2, 1, 20), (3, 1, 31), (0, 1, 1), (2, 1, 21), (1, 1, 10), (3, 2, 32)]
+    let probe = Probe { sends: sends }
+    r.packet_phase(probe)
+    r.world_phase(probe)
+    _ = r.barrier(placed.copy())
+    r.packet_phase(Probe())
+    let one = r.index_of(1) ?? panic("no region 1")
+    let two = r.index_of(2) ?? panic("no region 2")
+    check(r.actors[one].contents.notes == [(0u32, 1i64), (1, 10), (2, 20), (2, 21), (3, 30), (3, 31)], "region 1 heard {r.actors[one].contents.notes}")
+    check(r.actors[two].contents.notes == [(3u32, 32i64)], "region 2 heard {r.actors[two].contents.notes}")
+}
+
+// Escalations run in the global phase by their place in the input log, then by actor ID.
+fn escalations_in_input_order() {
+    var r = Regions<Got, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4)])
+    let probe = Probe { escalations: [(2, 5), (1, 7), (2, 3), (1, 4), (2, 7)] }
+    r.packet_phase(probe)
+    var got = List<(u64, u32)>()
+    for (seq, from, note) in r.escalated() {
+        check(note == i64.wrap(seq) * 10, "escalation {seq} carries {note}")
+        got.push((seq, from))
+    }
+    check(got == [(3u64, 2u32), (4, 1), (5, 2), (7, 1), (7, 2)], "escalations ran as {got}")
+    check(r.escalated().is_empty(), "escalations ran twice")
+}
+
+// A region that merges away hands its things to the region it merged into, and what it was sent
+// in the same barrier goes there too; a region that splits keeps its ID for the part with the
+// longest-joined player.
+fn merge_and_split() {
+    var r = Regions<Got, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4)])
+    let two = r.index_of(2) ?? panic("no region 2")
+    r.actors[two].contents.things.push(Thing { id: 77, dim: 0, x: 101, z: 1 })
+    let probe = Probe { sends: [(1, 2, 5)] }
+    r.packet_phase(probe)
+    r.world_phase(probe)
+    check(r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 3, 0, 4)]), "the regions didn't merge")
+    check(r.actors.len() == 2 and r.actors[1].id == 1, "the merged region isn't region 1")
+    // Its thing is now in a chunk no simulation footprint claims, in a dimension of one region: still region 1's.
+    check(r.actors[1].contents.things.len() == 1 and r.actors[1].contents.things[0].id == 77, "region 2's thing didn't go to region 1")
+    r.packet_phase(Probe())
+    check(r.actors[1].contents.notes == [(1u32, 5i64)], "region 2's mail didn't reach region 1: {r.actors[1].contents.notes}")
+    check(r.barrier([at(2, 0, 3, 0, 4), at(1, 0, 98, 0, 4)]), "the region didn't split")
+    check(r.actors.len() == 3 and r.actors[1].id == 1 and r.actors[2].id == 3, "the split gave {r.actors.len() - 1} regions")
+    check(r.actors[1].players == [1], "region 1 has {r.actors[1].players}, not the longest-joined player")
+    // The thing at chunk 101 is in player 1's simulation footprint from 98, so region 1's.
+    let one = r.index_of(1) ?? panic("no region 1")
+    check(r.actors[one].contents.things.len() == 1, "the thing near player 1 isn't region 1's")
+}
+
+// A solo region whose last player leaves, and separately one whose player is replaced by a new
+// region at the same barrier, both give back their entity ID counter, seed stream, random
+// sequences and map counter so the next holder continues without reusing IDs or rewinding.
+fn solo_region_disappears() {
+    // Case 1: last player leaves; the global actor becomes solo again.
+    {
+        var r = Regions<Got, i64>.new(common())
+        var ref_ids: i32 = 41
+        var ref_seeds = Seeds()
+        var ref_seq = RandomSequences.fresh()
+        var ref_map: i32 = -1
+        _ = r.barrier([at(7, 0, 3, 3, 8)])
+        check(r.solo() == some(1u32), "region 1 should hold the lent state alone")
+        var prior_seeds = Set<i64>()
+        var max_id: i32 = 0
+        for _ in 0..5 {
+            let k = r.drawer()
+            let id = r.actors[k].lent.ids.take()
+            ref_ids += 1
+            check(id == ref_ids, "solo region ID {id}, want {ref_ids}")
+            max_id = max_id.max(id)
+            let seed = r.actors[k].lent.seeds.take(id, r.view.common.now)
+            let want_seed = ref_seeds.take(id, 99)
+            check(seed == want_seed, "solo region seed {seed}, want {want_seed}")
+            prior_seeds.insert(seed)
+            var s = r.actors[k].lent.sequences.lend(String(TABLE), r.view.common.world_seed, r.view.common.sequences)
+            let draw = s.next_long()
+            r.actors[k].lent.sequences.give_back(String(TABLE), s)
+            var rs = ref_seq.lend(String(TABLE), 424242)
+            let want_draw = rs.next_long()
+            ref_seq.give_back(String(TABLE), rs)
+            check(draw == want_draw, "solo region sequence {draw}, want {want_draw}")
+            let mid = r.actors[k].lent.maps.take(1) ?? panic("solo region map take returned none")
+            ref_map += 1
+            check(mid == ref_map, "solo region map {mid}, want {ref_map}")
+        }
+        // Last player leaves.
+        _ = r.barrier(List<Placed>())
+        check(r.solo() == some(GLOBAL), "global actor should be solo after last player leaves")
+        let k = r.drawer()
+        let next_id = r.actors[k].lent.ids.take()
+        ref_ids += 1
+        check(next_id > max_id and next_id == ref_ids, "after leave, next ID {next_id}, want {ref_ids}")
+        let next_seed = r.actors[k].lent.seeds.take(next_id, r.view.common.now)
+        let want_seed = ref_seeds.take(next_id, 99)
+        check(not prior_seeds.contains(next_seed) and next_seed == want_seed, "after leave, seed rewound: {next_seed}, want {want_seed}")
+        var s = r.actors[k].lent.sequences.lend(String(TABLE), r.view.common.world_seed, r.view.common.sequences)
+        let next_draw = s.next_long()
+        r.actors[k].lent.sequences.give_back(String(TABLE), s)
+        var rs = ref_seq.lend(String(TABLE), 424242)
+        let want_draw = rs.next_long()
+        ref_seq.give_back(String(TABLE), rs)
+        check(next_draw == want_draw, "after leave, sequence {next_draw}, want {want_draw}")
+        let next_map = r.actors[k].lent.maps.take(2) ?? panic("after leave, map take returned none")
+        ref_map += 1
+        check(next_map == ref_map, "after leave, map {next_map}, want {ref_map}")
+    }
+    // Case 2: only player is replaced by a different player (new region) at the same barrier.
+    {
+        var r = Regions<Got, i64>.new(common())
+        var ref_ids: i32 = 41
+        var ref_seeds = Seeds()
+        var ref_seq = RandomSequences.fresh()
+        var ref_map: i32 = -1
+        _ = r.barrier([at(7, 0, 3, 3, 8)])
+        check(r.solo() == some(1u32), "region 1 should be solo")
+        var prior_seeds = Set<i64>()
+        var max_id: i32 = 0
+        for _ in 0..5 {
+            let k = r.drawer()
+            let id = r.actors[k].lent.ids.take()
+            ref_ids += 1
+            max_id = max_id.max(id)
+            let seed = r.actors[k].lent.seeds.take(id, r.view.common.now)
+            _ = ref_seeds.take(id, 99)
+            prior_seeds.insert(seed)
+            var s = r.actors[k].lent.sequences.lend(String(TABLE), r.view.common.world_seed, r.view.common.sequences)
+            _ = s.next_long()
+            r.actors[k].lent.sequences.give_back(String(TABLE), s)
+            var rs = ref_seq.lend(String(TABLE), 424242)
+            _ = rs.next_long()
+            ref_seq.give_back(String(TABLE), rs)
+            _ = r.actors[k].lent.maps.take(1)
+            ref_map += 1
+        }
+        // Player 7 leaves and player 8 joins in the same barrier -> region 1 goes away, region 2 is new.
+        _ = r.barrier([at(8, 0, 50, 50, 8)])
+        check(r.solo() == some(2u32), "new region 2 should be solo, got {r.solo()}")
+        let k = r.drawer()
+        let next_id = r.actors[k].lent.ids.take()
+        ref_ids += 1
+        check(next_id > max_id and next_id == ref_ids, "after replacement, next ID {next_id}, want {ref_ids}")
+        let next_seed = r.actors[k].lent.seeds.take(next_id, r.view.common.now)
+        let want_seed = ref_seeds.take(next_id, 99)
+        check(not prior_seeds.contains(next_seed) and next_seed == want_seed, "after replacement, seed rewound: {next_seed}, want {want_seed}")
+        var s = r.actors[k].lent.sequences.lend(String(TABLE), r.view.common.world_seed, r.view.common.sequences)
+        let next_draw = s.next_long()
+        r.actors[k].lent.sequences.give_back(String(TABLE), s)
+        var rs = ref_seq.lend(String(TABLE), 424242)
+        let want_draw = rs.next_long()
+        ref_seq.give_back(String(TABLE), rs)
+        check(next_draw == want_draw, "after replacement, sequence {next_draw}, want {want_draw}")
+        let next_map = r.actors[k].lent.maps.take(2) ?? panic("after replacement, map take returned none")
+        ref_map += 1
+        check(next_map == ref_map, "after replacement, map {next_map}, want {ref_map}")
+    }
+}
+
+// A region that draws past its blocks into its stride and merges away in that same barrier does
+// not leave its stride IDs open to reuse in later ticks.
+fn stride_region_merges_away() {
+    var r = Regions<Got, i64>.new(common())
+    let apart: List<Placed> = [at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4), at(3, 0, 200, 0, 4)]
+    _ = r.barrier(apart.copy())
+    var seen = Set<i64>()
+    var most: i64 = 0
+    // Region 2 draws far past its initial block into its stride, then merges into region 1.
+    let heavy = Probe { ids: 5, heavy: (2u32, BLOCK * 3) }
+    r.packet_phase(heavy)
+    r.world_phase(heavy)
+    for a in r.actors {
+        for d in a.contents.draws {
+            check(not seen.contains(d), "entity ID {d} given twice in stride tick")
+            seen.insert(d)
+            most = most.max(d)
+        }
+    }
+    check(r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 200, 0, 4)]), "region 2 didn't merge into region 1")
+    check(r.index_of(2) == none, "region 2 should be gone")
+    check(i64(r.view.common.ids.last) >= most, "counter {r.view.common.ids.last} is behind gone stride ID {most}")
+    // Following ticks, both shared and after merging to one region, never repeat an earlier ID.
+    let after = Probe { ids: 40 }
+    for _ in 0..4 {
+        for k in 0..r.actors.len() {
+            r.actors[k].contents.draws.clear()
+        }
+        r.packet_phase(after)
+        r.world_phase(after)
+        for a in r.actors {
+            for d in a.contents.draws {
+                check(not seen.contains(d), "entity ID {d} repeated after stride region merged away")
+                seen.insert(d)
+                most = most.max(d)
+            }
+        }
+        _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 200, 0, 4)])
+    }
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 4, 0, 4)])
+    check(r.solo() != none, "one region left should be solo")
+    let solo_id = i64(r.actors[r.drawer()].lent.ids.take())
+    check(not seen.contains(solo_id) and solo_id > most, "solo ID {solo_id} repeats or falls behind {most}")
+}
+
+// Map asks on a gone region are answered once onto its heir in actor ID order; mob counts on a
+// gone region stay in Common.others; a several-to-one handover where solo isn't last does not
+// duplicate map IDs; and a mid-tick relend keeps unread map answers.
+fn map_asks_and_handover() {
+    // Part 1: gone region's map asks and mob counts.
+    var r = Regions<Got, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4), at(3, 0, 200, 0, 4)])
+    let one = r.index_of(1) ?? panic("no region 1")
+    let two = r.index_of(2) ?? panic("no region 2")
+    let three = r.index_of(3) ?? panic("no region 3")
+    check(r.actors[one].lent.maps.take(101) == none, "shared map take should queue")
+    check(r.actors[two].lent.maps.take(201) == none, "shared map take should queue")
+    check(r.actors[two].lent.maps.take(202) == none, "shared map take should queue")
+    check(r.actors[three].lent.maps.take(301) == none, "shared map take should queue")
+    r.actors[one].lent.counts = [(0usize, MobCounts { chunks: 1, counts: [3] })]
+    r.actors[two].lent.counts = [(0usize, MobCounts { chunks: 2, counts: [5] })]
+    r.actors[three].lent.counts = [(0usize, MobCounts { chunks: 3, counts: [7] })]
+    // Region 2 merges into region 1 at this barrier.
+    check(r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 200, 0, 4)]), "region 2 didn't merge")
+    let one2 = r.index_of(1) ?? panic("no region 1 after merge")
+    let three2 = r.index_of(3) ?? panic("no region 3 after merge")
+    check(r.actors[one2].lent.maps.answers == [(101u64, 0i32), (201, 1), (202, 2)], "region 1 map answers {r.actors[one2].lent.maps.answers}")
+    check(r.actors[three2].lent.maps.answers == [(301u64, 3i32)], "region 3 map answers {r.actors[three2].lent.maps.answers}")
+    let others3 = r.view.common.others(3, 0)
+    check(others3.chunks == 3 and others3.counts == [8], "region 3 others saw {others3}, want chunks 3 counts [8]")
+    let others1 = r.view.common.others(1, 0)
+    check(others1.chunks == 3 and others1.counts == [7], "region 1 others saw {others1}, want chunks 3 counts [7]")
+    // Next barrier with no asks clears answers so none are answered twice.
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4), at(3, 0, 200, 0, 4)])
+    check(r.actors[one2].lent.maps.answers.is_empty(), "region 1 map answers repeated")
+    check(r.actors[three2].lent.maps.answers.is_empty(), "region 3 map answers repeated")
+
+    // Part 2: several-to-one handover where the solo actor is not the last actor.
+    var counter = Counter()
+    var drawn: List<Drawn> = [Drawn(), Drawn(), Drawn()]
+    check(drawn[0].take(10) == none, "actor 0 ask")
+    check(drawn[1].take(20) == none, "actor 1 ask")
+    check(drawn[2].take(30) == none, "actor 2 ask")
+    counter.rehand(mut drawn, [0u32, 1, 2], List<(u32, usize, Drawn)>(), some(0usize), true)
+    check(drawn[0].answers == [(10u64, 0i32)], "non-last solo answers {drawn[0].answers}")
+    check(drawn[1].answers == [(20u64, 1i32)], "actor 1 answers {drawn[1].answers}")
+    check(drawn[2].answers == [(30u64, 2i32)], "actor 2 answers {drawn[2].answers}")
+    check(drawn[0].take(40) == some(3i32), "non-last solo repeated an answered map ID")
+
+    // Part 3: mid-tick relend in world_phase keeps unread map answers from the previous barrier.
+    var r2 = Regions<Got, i64>.new(common())
+    _ = r2.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4)])
+    let a1 = r2.index_of(1) ?? panic("no region 1")
+    check(r2.actors[a1].lent.maps.take(555) == none, "region 1 ask")
+    _ = r2.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4)])
+    check(r2.solo() == some(1u32), "region 1 should be solo")
+    check(r2.actors[1].lent.maps.answers == [(555u64, 0i32)], "barrier answer missing")
+    r2.packet_phase(Probe())
+    // Global phase puts something on the global actor, forcing relend(false) in world_phase.
+    r2.actors[0].contents.things.push(Thing { id: 9, dim: 0, x: 500, z: 500 })
+    r2.world_phase(Probe())
+    check(r2.actors[1].lent.maps.answers == [(555u64, 0i32)], "mid-tick relend wiped unread map answers: {r2.actors[1].lent.maps.answers}")
+}
+
+// World-phase escalations on a region that merges away (or whose last player leaves) move to its
+// heir and come out of the next `escalated()` in input-log seq order.
+fn world_escalation_from_gone_region() {
+    var r = Regions<Got, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4)])
+    let probe = Probe { world_escalations: [(2u32, 12u64), (1, 15), (2, 25)] }
+    r.world_phase(probe)
+    check(r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 2, 0, 4)]), "region 2 didn't merge")
+    var got = List<(u64, i64)>()
+    for (seq, _, note) in r.escalated() {
+        got.push((seq, note))
+    }
+    check(got == [(12u64, 120i64), (15, 150), (25, 250)], "world escalations after merge: {got}")
+    // Escalation on a region whose last player leaves moves to the global actor.
+    r.world_phase(Probe { world_escalations: [(1u32, 30u64)] })
+    _ = r.barrier(List<Placed>())
+    var left = List<(u64, u32, i64)>()
+    for e in r.escalated() {
+        left.push(e)
+    }
+    check(left == [(30u64, GLOBAL, 300i64)], "world escalation after leave: {left}")
+}
+
+// The simulated world, on one thread then three: the same regions, bodies and counters after
+// every tick, its regions merging and splitting on the way, every body in its owner's chunks, and
+// none lost or made twice.
+fn same_on_any_threads() {
+    // Initial bodies use IDs 1..=players*bodies; the first spawned ID on tick 0 must follow them.
+    var check_world = World.new(2, 5, 10)
+    check(check_world.regions.actors[0].lent.ids.take() == 11, "World.made didn't advance actor 0's ID block past initial bodies")
+
+    let prior = unsafe { workers() }
+    let ticks: i64 = 120
+    var digests = List<List<i64>>()
+    var shapes = List<List<usize>>()
+    for n in [1usize, 3] {
+        set_workers(n)
+        var w = World.new(5, 40, ticks)
+        var ds = List<i64>()
+        var sizes = List<usize>()
+        for t in 0..ticks {
+            _ = w.tick(t, 20)
+            ds.push(digest(w.regions))
+            sizes.push(w.regions.actors.len())
+            var ids = Set<i32>()
+            for a in w.regions.actors {
+                for b in a.contents.list {
+                    check(not ids.contains(b.id), "body {b.id} is held twice at tick {t}")
+                    ids.insert(b.id)
+                    check(w.regions.view.owners.of(b.dim, chunk(b.x), chunk(b.z)) == a.id, "body {b.id} isn't with the owner of its chunk at tick {t}")
+                }
+            }
+            check(ids.len() == population(w.regions), "bodies lost at tick {t}")
+        }
+        digests.push(ds)
+        shapes.push(sizes)
+    }
+    set_workers(prior)
+    for t in 0..digests[0].len() {
+        check(digests[0][t] == digests[1][t], "one thread and three differ from tick {t}")
+    }
+    // Three regions and the global actor, then one fewer while the groups are together.
+    let sizes = shapes[0].copy()
+    check(sizes[0] == 4 and sizes[usize.wrap(ticks / 2)] == 3 and sizes[usize.wrap(ticks - 1)] == 4, "the regions went {sizes}")
+}
+
+pub fn main() {
+    owners_and_local_caps()
+    solo_draws_as_one_thread()
+    ids_never_repeat()
+    mail_in_order()
+    escalations_in_input_order()
+    merge_and_split()
+    solo_region_disappears()
+    stride_region_merges_away()
+    map_asks_and_handover()
+    world_escalation_from_gone_region()
+    same_on_any_threads()
+    println("ok")
+}
