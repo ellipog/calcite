@@ -149,12 +149,18 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 			}
 		};
 
+		const onPageShow = (e: PageTransitionEvent) => {
+			if (e.persisted) pingKeepAlive();
+		};
+
 		const interval = setInterval(pingKeepAlive, 120_000);
 		window.addEventListener('pagehide', sendCloseBeacon);
+		window.addEventListener('pageshow', onPageShow);
 		window.addEventListener('beforeunload', sendCloseBeacon);
 		return () => {
 			clearInterval(interval);
 			window.removeEventListener('pagehide', sendCloseBeacon);
+			window.removeEventListener('pageshow', onPageShow);
 			window.removeEventListener('beforeunload', sendCloseBeacon);
 		};
 	}, [profileId, mode]);
@@ -293,7 +299,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 
 	const loadSample = () => {
 		setError(null);
-		setProfile(makeSampleProfile('base'));
+		setProfile(makeSampleProfile());
 		setMode('local');
 		setIsSample(true);
 	};
@@ -352,19 +358,6 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 				profile={profile}
 				actions={
 					<>
-						{isSample && !compareProfile && (
-							<Button
-								size="sm"
-								variant="secondary"
-								onClick={() => {
-									setCompareProfile(makeSampleProfile('optimized'));
-									toast('Comparing against the optimized sample');
-									requestAnimationFrame(() => document.getElementById('compare')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
-								}}
-							>
-								Compare sample diff
-							</Button>
-						)}
 						<Button size="sm" variant="secondary" onClick={() => compareInputRef.current?.click()}>
 							Compare file
 						</Button>

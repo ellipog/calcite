@@ -22,34 +22,32 @@ Start a recording in chat or the console:
 
 ```text
 /profile start 30s
-/profile start --only-ticks-over 50
 /profile stop
 /profile stop --share
 /profile stop --local
 ```
 
-While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, and worldgen worker stage deltas.
+While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, and datapack functions.
 
 When stopped:
 
 - The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
-- Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) and prints a clickable link to `calcitemc.com/profile/<id>`.
-- By default, uploaded profiles are **private and ephemeral**: they delete automatically shortly after you close the browser tab. Click **Share for 24h** in the viewer (or run `/profile stop --share` / `/profile share`) to generate a 24-hour shareable link.
-- Profiles never include player names, UUIDs, or IP addresses.
+- Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
+- By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
+- Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
 
 Other `/profile` subcommands:
 
 | Subcommand | What it does |
 | --- | --- |
-| `/profile status` | Elapsed time, ticks captured, and active filter |
+| `/profile status` | Elapsed time and ticks captured |
 | `/profile cancel` | Discards the running recording without saving or uploading |
 | `/profile spikes` | Lists recent automatic lag spikes captured by the always-on flight recorder (ticks at or above `profile-spike-ms`, default 50 ms) |
 | `/profile entities` | Live entity and active block entity counts by type and dimension |
 | `/profile chunks` | Densest loaded chunks with clickable `/tp` coordinates |
-| `/profile monitor [ms\|stop]` | Streams slow ticks above `ms` (default 50) to chat or console as they happen |
-| `/profile open` / `/profile share` | Re-uploads the last completed profile as a private or 24-hour link |
+| `/profile monitor [ms\|stop]` | Streams slow ticks above `ms` (default 50) to chat or console (at most once per second) |
 
-Vanilla `/debug start|stop` and `/perf start|stop` use the same scoped profiler, writing full hierarchical breakdowns into `debug/profile-results-*.txt` and `debug/profiling/*.zip` (including `server/profile.json`, which can be dropped directly onto `calcitemc.com/profile`).
+Vanilla `/perf start|stop` uses the same scoped profiler, writing full hierarchical breakdowns into `server/profiling.txt` and `server/profile.json` inside `debug/profiling/*.zip` (which can be dropped directly onto `calcitemc.com/profile`).
 
 ## Replay profiling and A/B diffs
 

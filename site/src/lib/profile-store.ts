@@ -130,9 +130,20 @@ export async function sweepExpired(force = false): Promise<void> {
 	try {
 		await ensureDir();
 		const files = await fs.readdir(/* turbopackIgnore: true */ STORE_DIR);
+		const liveIds = new Set<string>();
 		const metas: ProfileMeta[] = [];
 		let totalBytes = 0;
 		for (const f of files) {
+			if (f.includes('.tmp.')) {
+				const fp = path.join(STORE_DIR, f);
+				try {
+					const st = await fs.stat(/* turbopackIgnore: true */ fp);
+					if (now - st.mtimeMs > 5 * 60_000) await fs.unlink(/* turbopackIgnore: true */ fp);
+				} catch {
+					// ignore
+				}
+				continue;
+			}
 			if (!f.endsWith('.meta.json')) continue;
 			const id = f.slice(0, -'.meta.json'.length);
 			const m = await readMeta(id);
@@ -140,8 +151,22 @@ export async function sweepExpired(force = false): Promise<void> {
 				await removeProfileFiles(id);
 				continue;
 			}
+			liveIds.add(id);
 			metas.push(m);
 			totalBytes += m.sizeBytes;
+		}
+		for (const f of files) {
+			if (!f.endsWith('.json.gz')) continue;
+			const id = f.slice(0, -'.json.gz'.length);
+			if (!liveIds.has(id)) {
+				const fp = path.join(STORE_DIR, f);
+				try {
+					const st = await fs.stat(/* turbopackIgnore: true */ fp);
+					if (now - st.mtimeMs > 5 * 60_000) await fs.unlink(/* turbopackIgnore: true */ fp);
+				} catch {
+					// ignore
+				}
+			}
 		}
 		if (metas.length > MAX_PROFILES || totalBytes > MAX_STORE_BYTES) {
 			// Evict ephemeral profiles first (oldest first), then oldest shared profiles.
@@ -214,7 +239,7 @@ export async function getProfile(
 
 	let profile: CalciteProfile;
 	try {
-		profile = JSON.parse(gunzipSync(rawGz).toString('utf8')) as CalciteProfile;
+		profile = JSON.parse(gunzipSync(rawGz, { maxOutputLength: MAX_RAW_BYTES }).toString('utf8')) as CalciteProfile;
 	} catch {
 		await removeProfileFiles(id);
 		return { status: 'missing' };
@@ -283,7 +308,7 @@ export async function promoteToShared(id: string, token?: string | null): Promis
 export async function markClosed(id: string, token?: string | null): Promise<boolean> {
 	const meta = await readMeta(id);
 	if (!meta || meta.mode !== 'ephemeral') return false;
-	if (meta.tokenClaimed && token && !tokensEqual(token, meta.editTokenHash)) return false;
+	if (meta.tokenClaimed && (!token || !tokensEqual(token, meta.editTokenHash))) return false;
 	const now = Date.now();
 	const updated: ProfileMeta = {
 		...meta,
@@ -303,7 +328,7 @@ export async function keepAlive(id: string, token?: string | null): Promise<{ ok
 		return { ok: false };
 	}
 	if (meta.mode !== 'ephemeral') return { ok: true, expiresAt: meta.expiresAt };
-	if (meta.tokenClaimed && token && !tokensEqual(token, meta.editTokenHash)) return { ok: false };
+	if (meta.tokenClaimed && (!token || !tokensEqual(token, meta.editTokenHash))) return { ok: false };
 	const updated: ProfileMeta = {
 		...meta,
 		deleteAt: null,

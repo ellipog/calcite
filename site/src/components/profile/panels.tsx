@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
 import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
-import { DataTable, Empty, Flag, Head, Meter, PhaseBar, phaseLabel, Search, Seg, signed, Swatch, type Fill, type Fills } from './parts';
+import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, phaseLabel, Search, Seg, signed, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
@@ -212,13 +212,6 @@ export function Lifecycle({
 
 /* ---- the summary ------------------------------------------------------------------------------ */
 
-function niceStep(span: number) {
-	const raw = span / 5;
-	const mag = 10 ** Math.floor(Math.log10(raw));
-	const f = raw / mag;
-	return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * mag;
-}
-
 export function Overview({ profile }: { profile: CalciteProfile }) {
 	const s = profile.summary, sv = profile.server;
 	const rate = Math.max(1, sv.tick_rate || 20);
@@ -242,7 +235,7 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 	// marker waits at the end.
 	const top = Math.max(budget * 1.25, Math.min(s.mspt_max * 1.06, budget * 3));
 	const at = (v: number) => `${Math.min(100, (v / top) * 100)}%`;
-	const step = niceStep(top);
+	const step = niceStep(top / 5);
 	const axis: number[] = [];
 	for (let v = 0; v <= top + 1e-9; v += step) axis.push(v);
 	const maxOff = s.mspt_max > top;

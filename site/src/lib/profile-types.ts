@@ -654,7 +654,6 @@ async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile
 	const cdOffset = dv.getUint32(eocd + 16, true);
 	const dec = new TextDecoder();
 	let pos = cdOffset;
-	let ticksCsv: string | null = null;
 	let profileJson: string | null = null;
 
 	for (let e = 0; e < totalEntries && pos + 46 <= bytes.length; e++) {
@@ -668,7 +667,7 @@ async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile
 		const name = dec.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
 		pos += 46 + nameLen + extraLen + commentLen;
 
-		if (name !== 'server/profile.json' && name !== 'server/ticks.csv') continue;
+		if (name !== 'server/profile.json') continue;
 		if (localOff + 30 > bytes.length || dv.getUint32(localOff, true) !== 0x04034b50) continue;
 		const lNameLen = dv.getUint16(localOff + 26, true);
 		const lExtraLen = dv.getUint16(localOff + 28, true);
@@ -679,375 +678,125 @@ async function extractJsonFromPerfZip(bytes: Uint8Array): Promise<CalciteProfile
 		else if (method === 8) rawBytes = await inflateRaw(slice);
 		else continue;
 
-		if (name === 'server/profile.json') profileJson = dec.decode(rawBytes);
-		if (name === 'server/ticks.csv') ticksCsv = dec.decode(rawBytes);
+		profileJson = dec.decode(rawBytes);
+		break;
 	}
 
 	if (profileJson) {
 		const valid = validateProfile(JSON.parse(profileJson));
 		if (valid) return valid;
 	}
-	if (ticksCsv) {
-		return profileFromTicksCsv(ticksCsv);
-	}
 	return null;
 }
 
-function profileFromTicksCsv(csv: string): CalciteProfile | null {
-	const ticks: ProfileTick[] = [];
-	const lines = csv.split(/\r?\n/);
-	for (let i = 1; i < lines.length; i++) {
-		const parts = lines[i].trim().split(',');
-		if (parts.length < 2) continue;
-		const t = Number.parseInt(parts[0], 10);
-		const ns = Number.parseFloat(parts[1]);
-		if (!Number.isFinite(t) || !Number.isFinite(ns)) continue;
-		const p = new Array<number>(TICK_PHASE_IDS.length).fill(0);
-		p[10] = ns;
-		ticks.push({ t, ns, flags: ns >= 50e6 ? FLAG_SPIKE : 0, p });
-	}
-	if (ticks.length === 0) return null;
-	const sorted = ticks.map((x) => x.ns).sort((a, b) => a - b);
-	const total = sorted.reduce((a, b) => a + b, 0);
-	const mean = total / sorted.length;
-	const p50 = sorted[Math.floor(sorted.length / 2)];
-	const p95 = sorted[Math.floor((sorted.length - 1) * 0.95)];
-	const p99 = sorted[Math.floor((sorted.length - 1) * 0.99)];
-	const max = sorted[sorted.length - 1];
-	return {
-		format: 'calcite-profile',
-		version: 1,
-		created_at: Date.now(),
-		duration_ms: ticks.length * 50,
-		tick_count: ticks.length,
-		kept_ticks: ticks.length,
-		first_tick: ticks[0].t,
-		only_ticks_over_ms: 0,
-		server: {
-			brand: 'calcite',
-			mc_version: 'unknown',
-			calcite_commit: 'dev',
-			calcite_tag: '',
-			os: 'unknown',
-			arch: 'unknown',
-			cpus: 1,
-			tick_rate: 20,
-			view_distance: 10,
-			sim_distance: 10,
-			chunk_workers: 0,
-			players: 0,
-			max_players: 20,
-			cpu_pct: 0,
-			rss_bytes: 0,
-			memory_limit_bytes: 0,
-			uptime_ms: 0,
-		},
-		summary: {
-			tps_avg: 20,
-			tps_5s: 20,
-			tps_1m: 20,
-			tps_5m: 20,
-			tps_15m: 20,
-			mspt_mean: mean / 1e6,
-			mspt_min: sorted[0] / 1e6,
-			mspt_p50: p50 / 1e6,
-			mspt_p95: p95 / 1e6,
-			mspt_p99: p99 / 1e6,
-			mspt_max: max / 1e6,
-			spike_count: ticks.filter((x) => (x.flags & FLAG_SPIKE) !== 0).length,
-			spike_threshold_ms: 50,
-			total_work_ns: total,
-		},
-		phases: [{ id: 'other', label: 'Other', total_ns: total, max_ns: max, ticks: ticks.length }],
-		tree: { name: 'tick', total_ns: total, self_ns: total, calls: ticks.length, max_ns: max, children: [] },
-		entities: [],
-		block_entities: [],
-		functions: [],
-		chunks: [],
-		dimensions: [],
-		worldgen: { strongholds_ns: 0, starts_ns: 0, biomes_ns: 0, terrain_ns: 0, features_ns: 0, finish_ns: 0 },
-		ticks,
-		spikes: ticks
-			.filter((x) => (x.flags & FLAG_SPIKE) !== 0)
-			.map((x) => ({ t: x.t, at_ms: Date.now(), ns: x.ns, flags: x.flags, dominant: 'other', p: x.p })),
-	};
-}
-
-/** Deterministic realistic survival-server sample profile for testing the viewer without a server. */
-export function makeSampleProfile(variant: 'base' | 'optimized' = 'base'): CalciteProfile {
-	const factor = variant === 'optimized' ? 0.56 : 1.0;
-	const tickCount = 300;
+/** Compact deterministic sample profile so visitors can explore the viewer without a server. */
+export function makeSampleProfile(): CalciteProfile {
+	const tickCount = 240;
 	const firstTick = 184200;
-	const baseAt = Date.now() - 15000;
+	const baseAt = Date.now() - 12_000;
 	const ticks: ProfileTick[] = [];
 	const spikes: ProfileSpike[] = [];
 	const phaseTotals = new Array<number>(TICK_PHASE_IDS.length).fill(0);
 	const phaseMax = new Array<number>(TICK_PHASE_IDS.length).fill(0);
 	let totalWork = 0;
-
-	// Deterministic PRNG
-	let seed = variant === 'optimized' ? 918273 : 123456;
+	let seed = 123456;
 	const rand = () => {
 		seed = (seed * 1664525 + 1013904223) >>> 0;
 		return seed / 4294967296;
 	};
-
+	const baseNs = [240e3, 120e3, 640e3, 510e3, 3.1e6, 200e3, 7.2e6, 3.2e6, 1.3e6, 0, 290e3];
 	for (let i = 0; i < tickCount; i++) {
-		const isAutosave = i === 180;
-		const isVillagerSpike = i === 74 || i === 238;
+		const isAutosave = i === 150;
+		const isSpike = i === 64 || i === 196;
 		const isJournal = i % 5 === 0;
-		const wave = 1 + 0.18 * Math.sin(i / 14);
-		const p = new Array<number>(TICK_PHASE_IDS.length).fill(0);
-		p[0] = Math.round((220_000 + rand() * 140_000) * factor); // between
-		p[1] = Math.round((110_000 + rand() * 90_000) * factor); // scheduled
-		p[2] = Math.round((620_000 + rand() * 180_000) * factor); // functions
-		p[3] = Math.round((480_000 + rand() * 260_000) * factor); // block_ticks
-		p[4] = Math.round((2_900_000 + rand() * 1_100_000) * wave * factor); // chunks
-		p[5] = Math.round((180_000 + rand() * 120_000) * factor); // block_events
-		p[6] = Math.round(((isVillagerSpike ? 52_000_000 : 6_800_000) + rand() * 2_200_000) * wave * factor); // entities
-		p[7] = Math.round((3_100_000 + rand() * 950_000) * factor); // block_entities
-		p[8] = Math.round((1_250_000 + rand() * 450_000) * factor); // network
-		p[9] = isAutosave ? Math.round(18_400_000 * factor) : isJournal ? Math.round(420_000 * factor) : 0; // persistence
-		p[10] = Math.round(280_000 + rand() * 140_000); // other
-
+		const wave = 1 + 0.16 * Math.sin(i / 14);
+		const p = baseNs.map((b, j) => {
+			if (j === 6) return Math.round(((isSpike ? 51e6 : b) + rand() * 2e6) * wave);
+			if (j === 9) return isAutosave ? 18_400_000 : isJournal ? 420_000 : 0;
+			return Math.round(b * (0.85 + rand() * 0.3) * (j === 4 ? wave : 1));
+		});
 		const ns = p.reduce((a, b) => a + b, 0);
 		totalWork += ns;
-		let flags = 0;
-		if (isAutosave) flags |= FLAG_AUTOSAVE;
-		if (isJournal) flags |= FLAG_JOURNAL;
-		if (ns >= 50_000_000) flags |= FLAG_SPIKE;
-
+		const flags = (isAutosave ? FLAG_AUTOSAVE : 0) | (isJournal ? FLAG_JOURNAL : 0) | (ns >= 50e6 ? FLAG_SPIKE : 0);
 		for (let j = 0; j < p.length; j++) {
 			phaseTotals[j] += p[j];
 			if (p[j] > phaseMax[j]) phaseMax[j] = p[j];
 		}
-
 		ticks.push({ t: firstTick + i, ns, flags, p });
-		if (ns >= 50_000_000 || isAutosave) {
-			let domIdx = 0;
-			for (let j = 1; j < p.length; j++) if (p[j] > p[domIdx]) domIdx = j;
-			spikes.push({
-				t: firstTick + i,
-				at_ms: baseAt + i * 50,
-				ns,
-				flags: flags | (ns >= 50_000_000 ? FLAG_SPIKE : 0),
-				dominant: TICK_PHASE_IDS[domIdx],
-				p,
-			});
+		if (ns >= 50e6 || isAutosave) {
+			let dom = 0;
+			for (let j = 1; j < p.length; j++) if (p[j] > p[dom]) dom = j;
+			spikes.push({ t: firstTick + i, at_ms: baseAt + i * 50, ns, flags, dominant: TICK_PHASE_IDS[dom], p });
 		}
 	}
-
-	const sortedNs = ticks.map((x) => x.ns).sort((a, b) => a - b);
-	const entTotal = phaseTotals[6];
-	const beTotal = phaseTotals[7];
-	const chkTotal = phaseTotals[4];
-
+	const sorted = ticks.map((x) => x.ns).sort((a, b) => a - b);
+	const ent = phaseTotals[6], be = phaseTotals[7], chk = phaseTotals[4];
+	const leaf = (name: string, total_ns: number, calls: number, max_ns: number): ProfileTreeNode => ({ name, total_ns, self_ns: total_ns, calls, max_ns, children: [] });
 	const entities: ProfileEntityRow[] = [
-		{ type: 'minecraft:villager', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.48), calls: 318 * tickCount, max_ns: Math.round(3_800_000 * factor), count: 318 },
-		{ type: 'minecraft:zombie', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.14), calls: 74 * tickCount, max_ns: Math.round(920_000 * factor), count: 74 },
-		{ type: 'minecraft:item', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.12), calls: 412 * tickCount, max_ns: Math.round(410_000 * factor), count: 412 },
-		{ type: 'minecraft:piglin', dim: 'minecraft:the_nether', total_ns: Math.round(entTotal * 0.1), calls: 62 * tickCount, max_ns: Math.round(1_150_000 * factor), count: 62 },
-		{ type: 'minecraft:iron_golem', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.06), calls: 24 * tickCount, max_ns: Math.round(740_000 * factor), count: 24 },
-		{ type: 'minecraft:skeleton', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.05), calls: 41 * tickCount, max_ns: Math.round(520_000 * factor), count: 41 },
-		{ type: 'minecraft:hopper_minecart', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.03), calls: 38 * tickCount, max_ns: Math.round(480_000 * factor), count: 38 },
-		{ type: 'minecraft:cow', dim: 'minecraft:overworld', total_ns: Math.round(entTotal * 0.02), calls: 96 * tickCount, max_ns: Math.round(190_000 * factor), count: 96 },
+		{ type: 'minecraft:villager', dim: 'minecraft:overworld', total_ns: Math.round(ent * 0.5), calls: 318 * tickCount, max_ns: 3_800_000, count: 318 },
+		{ type: 'minecraft:zombie', dim: 'minecraft:overworld', total_ns: Math.round(ent * 0.16), calls: 74 * tickCount, max_ns: 920_000, count: 74 },
+		{ type: 'minecraft:item', dim: 'minecraft:overworld', total_ns: Math.round(ent * 0.14), calls: 412 * tickCount, max_ns: 410_000, count: 412 },
+		{ type: 'minecraft:piglin', dim: 'minecraft:the_nether', total_ns: Math.round(ent * 0.12), calls: 62 * tickCount, max_ns: 1_150_000, count: 62 },
+		{ type: 'minecraft:iron_golem', dim: 'minecraft:overworld', total_ns: Math.round(ent * 0.08), calls: 24 * tickCount, max_ns: 740_000, count: 24 },
 	];
-
 	const blockEntities: ProfileEntityRow[] = [
-		{ type: 'minecraft:hopper', dim: 'minecraft:overworld', total_ns: Math.round(beTotal * 0.54), calls: 640 * tickCount, max_ns: Math.round(620_000 * factor), count: 640 },
-		{ type: 'minecraft:furnace', dim: 'minecraft:overworld', total_ns: Math.round(beTotal * 0.19), calls: 128 * tickCount, max_ns: Math.round(280_000 * factor), count: 128 },
-		{ type: 'minecraft:mob_spawner', dim: 'minecraft:overworld', total_ns: Math.round(beTotal * 0.11), calls: 14 * tickCount, max_ns: Math.round(450_000 * factor), count: 14 },
-		{ type: 'minecraft:beehive', dim: 'minecraft:overworld', total_ns: Math.round(beTotal * 0.07), calls: 52 * tickCount, max_ns: Math.round(210_000 * factor), count: 52 },
-		{ type: 'minecraft:hopper', dim: 'minecraft:the_nether', total_ns: Math.round(beTotal * 0.06), calls: 94 * tickCount, max_ns: Math.round(310_000 * factor), count: 94 },
-		{ type: 'minecraft:brewing_stand', dim: 'minecraft:overworld', total_ns: Math.round(beTotal * 0.03), calls: 26 * tickCount, max_ns: Math.round(110_000 * factor), count: 26 },
+		{ type: 'minecraft:hopper', dim: 'minecraft:overworld', total_ns: Math.round(be * 0.58), calls: 640 * tickCount, max_ns: 620_000, count: 640 },
+		{ type: 'minecraft:furnace', dim: 'minecraft:overworld', total_ns: Math.round(be * 0.22), calls: 128 * tickCount, max_ns: 280_000, count: 128 },
+		{ type: 'minecraft:mob_spawner', dim: 'minecraft:overworld', total_ns: Math.round(be * 0.12), calls: 14 * tickCount, max_ns: 450_000, count: 14 },
+		{ type: 'minecraft:hopper', dim: 'minecraft:the_nether', total_ns: Math.round(be * 0.08), calls: 94 * tickCount, max_ns: 310_000, count: 94 },
 	];
-
 	const functions: ProfileFunctionRow[] = [
-		{ id: 'smp:tick_hud', total_ns: Math.round(phaseTotals[2] * 0.58), calls: tickCount, max_ns: Math.round(690_000 * factor) },
-		{ id: 'smp:region_guards', total_ns: Math.round(phaseTotals[2] * 0.29), calls: tickCount, max_ns: Math.round(410_000 * factor) },
-		{ id: 'smp:afk_check', total_ns: Math.round(phaseTotals[2] * 0.13), calls: Math.floor(tickCount / 20), max_ns: Math.round(520_000 * factor) },
+		{ id: 'smp:tick_hud', total_ns: Math.round(phaseTotals[2] * 0.65), calls: tickCount, max_ns: 690_000 },
+		{ id: 'smp:region_guards', total_ns: Math.round(phaseTotals[2] * 0.35), calls: tickCount, max_ns: 410_000 },
 	];
-
 	const chunks: ProfileChunkRow[] = [
-		{ dim: 'minecraft:overworld', x: 12, z: -4, total_ns: Math.round(totalWork * 0.26), entities_ns: Math.round(entTotal * 0.34), be_ns: Math.round(beTotal * 0.42), chunk_ns: Math.round(chkTotal * 0.08), entities: 164, block_entities: 248 },
-		{ dim: 'minecraft:overworld', x: 13, z: -4, total_ns: Math.round(totalWork * 0.12), entities_ns: Math.round(entTotal * 0.16), be_ns: Math.round(beTotal * 0.18), chunk_ns: Math.round(chkTotal * 0.05), entities: 86, block_entities: 112 },
-		{ dim: 'minecraft:overworld', x: 12, z: -3, total_ns: Math.round(totalWork * 0.08), entities_ns: Math.round(entTotal * 0.09), be_ns: Math.round(beTotal * 0.14), chunk_ns: Math.round(chkTotal * 0.04), entities: 54, block_entities: 84 },
-		{ dim: 'minecraft:overworld', x: 0, z: 0, total_ns: Math.round(totalWork * 0.07), entities_ns: Math.round(entTotal * 0.08), be_ns: Math.round(beTotal * 0.09), chunk_ns: Math.round(chkTotal * 0.06), entities: 48, block_entities: 62 },
-		{ dim: 'minecraft:overworld', x: -3, z: 2, total_ns: Math.round(totalWork * 0.05), entities_ns: Math.round(entTotal * 0.06), be_ns: Math.round(beTotal * 0.05), chunk_ns: Math.round(chkTotal * 0.05), entities: 39, block_entities: 34 },
-		{ dim: 'minecraft:overworld', x: 11, z: -4, total_ns: Math.round(totalWork * 0.04), entities_ns: Math.round(entTotal * 0.05), be_ns: Math.round(beTotal * 0.04), chunk_ns: Math.round(chkTotal * 0.04), entities: 28, block_entities: 26 },
-		{ dim: 'minecraft:overworld', x: 1, z: -1, total_ns: Math.round(totalWork * 0.03), entities_ns: Math.round(entTotal * 0.03), be_ns: Math.round(beTotal * 0.03), chunk_ns: Math.round(chkTotal * 0.04), entities: 18, block_entities: 16 },
-		{ dim: 'minecraft:overworld', x: -2, z: 1, total_ns: Math.round(totalWork * 0.025), entities_ns: Math.round(entTotal * 0.02), be_ns: Math.round(beTotal * 0.02), chunk_ns: Math.round(chkTotal * 0.04), entities: 14, block_entities: 10 },
-		{ dim: 'minecraft:the_nether', x: 2, z: -1, total_ns: Math.round(totalWork * 0.06), entities_ns: Math.round(entTotal * 0.09), be_ns: Math.round(beTotal * 0.06), chunk_ns: Math.round(chkTotal * 0.04), entities: 62, block_entities: 94 },
-		{ dim: 'minecraft:the_nether', x: 3, z: -1, total_ns: Math.round(totalWork * 0.02), entities_ns: Math.round(entTotal * 0.02), be_ns: Math.round(beTotal * 0.01), chunk_ns: Math.round(chkTotal * 0.02), entities: 16, block_entities: 12 },
+		{ dim: 'minecraft:overworld', x: 12, z: -4, total_ns: Math.round(totalWork * 0.28), entities_ns: Math.round(ent * 0.36), be_ns: Math.round(be * 0.44), chunk_ns: Math.round(chk * 0.08), entities: 164, block_entities: 248 },
+		{ dim: 'minecraft:overworld', x: 13, z: -4, total_ns: Math.round(totalWork * 0.13), entities_ns: Math.round(ent * 0.16), be_ns: Math.round(be * 0.19), chunk_ns: Math.round(chk * 0.05), entities: 86, block_entities: 112 },
+		{ dim: 'minecraft:overworld', x: 12, z: -3, total_ns: Math.round(totalWork * 0.09), entities_ns: Math.round(ent * 0.1), be_ns: Math.round(be * 0.14), chunk_ns: Math.round(chk * 0.04), entities: 54, block_entities: 84 },
+		{ dim: 'minecraft:overworld', x: 0, z: 0, total_ns: Math.round(totalWork * 0.07), entities_ns: Math.round(ent * 0.08), be_ns: Math.round(be * 0.09), chunk_ns: Math.round(chk * 0.06), entities: 48, block_entities: 62 },
+		{ dim: 'minecraft:overworld', x: -3, z: 2, total_ns: Math.round(totalWork * 0.05), entities_ns: Math.round(ent * 0.06), be_ns: Math.round(be * 0.05), chunk_ns: Math.round(chk * 0.05), entities: 39, block_entities: 34 },
+		{ dim: 'minecraft:the_nether', x: 2, z: -1, total_ns: Math.round(totalWork * 0.07), entities_ns: Math.round(ent * 0.11), be_ns: Math.round(be * 0.08), chunk_ns: Math.round(chk * 0.04), entities: 62, block_entities: 94 },
 	];
-
+	const owEnt = entities.filter((e) => e.dim === 'minecraft:overworld');
+	const owBe = blockEntities.filter((b) => b.dim === 'minecraft:overworld');
 	const tree: ProfileTreeNode = {
-		name: 'tick',
-		total_ns: totalWork,
-		self_ns: phaseTotals[10],
-		calls: tickCount,
-		max_ns: sortedNs[sortedNs.length - 1],
+		name: 'tick', total_ns: totalWork, self_ns: phaseTotals[10], calls: tickCount, max_ns: sorted[sorted.length - 1],
 		children: [
 			{
-				name: 'level:minecraft:overworld',
-				total_ns: Math.round((entTotal + beTotal + chkTotal + phaseTotals[3] + phaseTotals[5]) * 0.88),
-				self_ns: 0,
-				calls: tickCount,
-				max_ns: Math.round(sortedNs[sortedNs.length - 1] * 0.82),
+				name: 'level:minecraft:overworld', total_ns: Math.round((ent + be + chk + phaseTotals[3] + phaseTotals[5]) * 0.88), self_ns: 0, calls: tickCount, max_ns: Math.round(sorted[sorted.length - 1] * 0.84),
 				children: [
-					{
-						name: 'entities',
-						total_ns: Math.round(entTotal * 0.9),
-						self_ns: Math.round(entTotal * 0.04),
-						calls: tickCount,
-						max_ns: phaseMax[6],
-						children: entities
-							.filter((e) => e.dim === 'minecraft:overworld')
-							.map((e) => ({ name: e.type, total_ns: e.total_ns, self_ns: e.total_ns, calls: e.calls, max_ns: e.max_ns, children: [] })),
-					},
-					{
-						name: 'block_entities',
-						total_ns: Math.round(beTotal * 0.94),
-						self_ns: Math.round(beTotal * 0.03),
-						calls: tickCount,
-						max_ns: phaseMax[7],
-						children: blockEntities
-							.filter((b) => b.dim === 'minecraft:overworld')
-							.map((b) => ({ name: b.type, total_ns: b.total_ns, self_ns: b.total_ns, calls: b.calls, max_ns: b.max_ns, children: [] })),
-					},
-					{
-						name: 'chunks',
-						total_ns: Math.round(chkTotal * 0.84),
-						self_ns: Math.round(chkTotal * 0.06),
-						calls: tickCount,
-						max_ns: phaseMax[4],
-						children: [
-							{ name: 'natural_spawning', total_ns: Math.round(chkTotal * 0.36), self_ns: Math.round(chkTotal * 0.36), calls: tickCount, max_ns: 0, children: [] },
-							{ name: 'random_ticks', total_ns: Math.round(chkTotal * 0.27), self_ns: Math.round(chkTotal * 0.27), calls: tickCount, max_ns: 0, children: [] },
-							{ name: 'broadcast_changes', total_ns: Math.round(chkTotal * 0.1), self_ns: Math.round(chkTotal * 0.1), calls: tickCount, max_ns: 0, children: [] },
-							{ name: 'poi_tick', total_ns: Math.round(chkTotal * 0.05), self_ns: Math.round(chkTotal * 0.05), calls: tickCount, max_ns: 0, children: [] },
-						],
-					},
-					{ name: 'block_ticks', total_ns: phaseTotals[3], self_ns: phaseTotals[3], calls: tickCount, max_ns: phaseMax[3], children: [] },
-					{ name: 'block_events', total_ns: phaseTotals[5], self_ns: phaseTotals[5], calls: tickCount, max_ns: phaseMax[5], children: [] },
+					{ name: 'entities', total_ns: Math.round(ent * 0.88), self_ns: Math.round(ent * 0.04), calls: tickCount, max_ns: phaseMax[6], children: owEnt.map((e) => leaf(e.type, e.total_ns, e.calls, e.max_ns)) },
+					{ name: 'block_entities', total_ns: Math.round(be * 0.92), self_ns: Math.round(be * 0.03), calls: tickCount, max_ns: phaseMax[7], children: owBe.map((b) => leaf(b.type, b.total_ns, b.calls, b.max_ns)) },
+					{ name: 'chunks', total_ns: Math.round(chk * 0.86), self_ns: Math.round(chk * 0.08), calls: tickCount, max_ns: phaseMax[4], children: [leaf('natural_spawning', Math.round(chk * 0.44), tickCount, 0), leaf('random_ticks', Math.round(chk * 0.34), tickCount, 0)] },
+					leaf('block_ticks', phaseTotals[3], tickCount, phaseMax[3]),
+					leaf('block_events', phaseTotals[5], tickCount, phaseMax[5]),
 				],
 			},
 			{
-				name: 'level:minecraft:the_nether',
-				total_ns: Math.round((entTotal + beTotal + chkTotal) * 0.12),
-				self_ns: 0,
-				calls: tickCount,
-				max_ns: Math.round(sortedNs[sortedNs.length - 1] * 0.12),
+				name: 'level:minecraft:the_nether', total_ns: Math.round((ent + be + chk) * 0.12), self_ns: 0, calls: tickCount, max_ns: Math.round(sorted[sorted.length - 1] * 0.12),
 				children: [
-					{
-						name: 'entities',
-						total_ns: Math.round(entTotal * 0.1),
-						self_ns: 0,
-						calls: tickCount,
-						max_ns: Math.round(phaseMax[6] * 0.15),
-						children: entities
-							.filter((e) => e.dim === 'minecraft:the_nether')
-							.map((e) => ({ name: e.type, total_ns: e.total_ns, self_ns: e.total_ns, calls: e.calls, max_ns: e.max_ns, children: [] })),
-					},
-					{
-						name: 'block_entities',
-						total_ns: Math.round(beTotal * 0.06),
-						self_ns: 0,
-						calls: tickCount,
-						max_ns: Math.round(phaseMax[7] * 0.1),
-						children: blockEntities
-							.filter((b) => b.dim === 'minecraft:the_nether')
-							.map((b) => ({ name: b.type, total_ns: b.total_ns, self_ns: b.total_ns, calls: b.calls, max_ns: b.max_ns, children: [] })),
-					},
+					leaf('entities', Math.round(ent * 0.12), tickCount, Math.round(phaseMax[6] * 0.15)),
+					leaf('block_entities', Math.round(be * 0.08), tickCount, Math.round(phaseMax[7] * 0.1)),
 				],
 			},
-			{ name: 'network', total_ns: phaseTotals[8], self_ns: phaseTotals[8], calls: tickCount, max_ns: phaseMax[8], children: [] },
-			{
-				name: 'functions',
-				total_ns: phaseTotals[2],
-				self_ns: 0,
-				calls: tickCount,
-				max_ns: phaseMax[2],
-				children: functions.map((f) => ({ name: f.id, total_ns: f.total_ns, self_ns: f.total_ns, calls: f.calls, max_ns: f.max_ns, children: [] })),
-			},
-			{ name: 'persistence', total_ns: phaseTotals[9], self_ns: phaseTotals[9], calls: 61, max_ns: phaseMax[9], children: [] },
-			{ name: 'between', total_ns: phaseTotals[0], self_ns: phaseTotals[0], calls: tickCount, max_ns: phaseMax[0], children: [] },
-			{ name: 'scheduled', total_ns: phaseTotals[1], self_ns: phaseTotals[1], calls: tickCount, max_ns: phaseMax[1], children: [] },
+			leaf('network', phaseTotals[8], tickCount, phaseMax[8]),
+			{ name: 'functions', total_ns: phaseTotals[2], self_ns: 0, calls: tickCount, max_ns: phaseMax[2], children: functions.map((f) => leaf(f.id, f.total_ns, f.calls, f.max_ns)) },
+			leaf('persistence', phaseTotals[9], 49, phaseMax[9]),
+			leaf('between', phaseTotals[0], tickCount, phaseMax[0]),
+			leaf('scheduled', phaseTotals[1], tickCount, phaseMax[1]),
 		],
 	};
-
-	const phases: ProfilePhase[] = TICK_PHASE_IDS.map((id, i) => ({
-		id,
-		label: PHASE_META[id].label,
-		total_ns: phaseTotals[i],
-		max_ns: phaseMax[i],
-		ticks: tickCount,
-	}));
-
 	return {
-		format: 'calcite-profile',
-		version: 1,
-		created_at: baseAt,
-		duration_ms: 15000,
-		tick_count: tickCount,
-		kept_ticks: tickCount,
-		first_tick: firstTick,
-		only_ticks_over_ms: 0,
-		server: {
-			brand: 'calcite',
-			mc_version: '26.4',
-			calcite_commit: variant === 'optimized' ? 'f91a2c4' : '8b22d65',
-			calcite_tag: 'nightly-2026-12-10',
-			os: 'linux',
-			arch: 'x86_64',
-			cpus: 16,
-			tick_rate: 20,
-			view_distance: 12,
-			sim_distance: 10,
-			chunk_workers: 15,
-			players: 28,
-			max_players: 100,
-			cpu_pct: variant === 'optimized' ? 14.2 : 24.8,
-			rss_bytes: variant === 'optimized' ? 312 * 1024 * 1024 : 386 * 1024 * 1024,
-			memory_limit_bytes: 16 * 1024 * 1024 * 1024,
-			uptime_ms: 14_820_000,
-		},
-		summary: {
-			tps_avg: variant === 'optimized' ? 20.0 : 19.8,
-			tps_5s: 20.0,
-			tps_1m: variant === 'optimized' ? 20.0 : 19.8,
-			tps_5m: variant === 'optimized' ? 20.0 : 19.9,
-			tps_15m: 20.0,
-			mspt_mean: totalWork / tickCount / 1e6,
-			mspt_min: sortedNs[0] / 1e6,
-			mspt_p50: sortedNs[Math.floor(sortedNs.length / 2)] / 1e6,
-			mspt_p95: sortedNs[Math.floor((sortedNs.length - 1) * 0.95)] / 1e6,
-			mspt_p99: sortedNs[Math.floor((sortedNs.length - 1) * 0.99)] / 1e6,
-			mspt_max: sortedNs[sortedNs.length - 1] / 1e6,
-			spike_count: spikes.filter((s) => (s.flags & FLAG_SPIKE) !== 0).length,
-			spike_threshold_ms: 50,
-			total_work_ns: totalWork,
-		},
-		phases,
-		tree,
-		entities,
-		block_entities: blockEntities,
-		functions,
-		chunks,
+		format: 'calcite-profile', version: 1, created_at: baseAt, duration_ms: 12_000, tick_count: tickCount, kept_ticks: tickCount, first_tick: firstTick, only_ticks_over_ms: 0,
+		server: { brand: 'calcite', mc_version: '26.4', calcite_commit: 'sample', calcite_tag: '', os: 'linux', arch: 'x86_64', cpus: 16, tick_rate: 20, view_distance: 12, sim_distance: 10, chunk_workers: 15, players: 28, max_players: 100, cpu_pct: 24.8, rss_bytes: 386 * 1024 * 1024, memory_limit_bytes: 16 * 1024 * 1024 * 1024, uptime_ms: 14_820_000 },
+		summary: { tps_avg: 19.8, tps_5s: 20.0, tps_1m: 19.8, tps_5m: 19.9, tps_15m: 20.0, mspt_mean: totalWork / tickCount / 1e6, mspt_min: sorted[0] / 1e6, mspt_p50: sorted[Math.floor(sorted.length / 2)] / 1e6, mspt_p95: sorted[Math.floor((sorted.length - 1) * 0.95)] / 1e6, mspt_p99: sorted[Math.floor((sorted.length - 1) * 0.99)] / 1e6, mspt_max: sorted[sorted.length - 1] / 1e6, spike_count: spikes.filter((s) => (s.flags & FLAG_SPIKE) !== 0).length, spike_threshold_ms: 50, total_work_ns: totalWork },
+		phases: TICK_PHASE_IDS.map((id, i) => ({ id, label: PHASE_META[id].label, total_ns: phaseTotals[i], max_ns: phaseMax[i], ticks: tickCount })),
+		tree, entities, block_entities: blockEntities, functions, chunks,
 		dimensions: [
 			{ id: 'minecraft:overworld', loaded_chunks: 1842, ticking_chunks: 612, entities: 1120, block_entities: 860, pending_block_ticks: 42, pending_fluid_ticks: 9, chunks_away: 0 },
 			{ id: 'minecraft:the_nether', loaded_chunks: 320, ticking_chunks: 118, entities: 94, block_entities: 106, pending_block_ticks: 6, pending_fluid_ticks: 2, chunks_away: 0 },
-			{ id: 'minecraft:the_end', loaded_chunks: 49, ticking_chunks: 0, entities: 0, block_entities: 0, pending_block_ticks: 0, pending_fluid_ticks: 0, chunks_away: 0 },
 		],
-		worldgen: {
-			strongholds_ns: 0,
-			starts_ns: Math.round(48_000_000 * factor),
-			biomes_ns: Math.round(135_000_000 * factor),
-			terrain_ns: Math.round(1_240_000_000 * factor),
-			features_ns: Math.round(520_000_000 * factor),
-			finish_ns: Math.round(92_000_000 * factor),
-		},
-		ticks,
-		spikes,
+		worldgen: { strongholds_ns: 0, starts_ns: 48e6, biomes_ns: 135e6, terrain_ns: 1_240e6, features_ns: 520e6, finish_ns: 92e6 },
+		ticks, spikes,
 	};
 }

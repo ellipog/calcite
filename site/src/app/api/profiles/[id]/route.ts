@@ -9,12 +9,10 @@ const NO_STORE = {
 	'X-Robots-Tag': 'noindex, nofollow',
 };
 
+const MAX_ACTION_BYTES = 4096;
+
 function readToken(req: NextRequest, bodyToken?: unknown): string | null {
-	return (
-		req.headers.get('x-calcite-token') ||
-		req.nextUrl.searchParams.get('token') ||
-		(typeof bodyToken === 'string' && bodyToken.length > 0 ? bodyToken : null)
-	);
+	return req.headers.get('x-calcite-token') || (typeof bodyToken === 'string' && bodyToken.length > 0 ? bodyToken : null);
 }
 
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -53,9 +51,16 @@ async function handleAction(req: NextRequest, id: string) {
 	if (!isValidProfileId(id)) {
 		return Response.json({ error: 'Invalid profile ID.' }, { status: 400, headers: NO_STORE });
 	}
+	const cl = req.headers.get('content-length');
+	if (cl && Number(cl) > MAX_ACTION_BYTES) {
+		return Response.json({ error: 'Action payload too large.' }, { status: 413, headers: NO_STORE });
+	}
 	let body: Record<string, unknown> = {};
 	try {
 		const txt = await req.text();
+		if (txt.length > MAX_ACTION_BYTES) {
+			return Response.json({ error: 'Action payload too large.' }, { status: 413, headers: NO_STORE });
+		}
 		if (txt) body = JSON.parse(txt) as Record<string, unknown>;
 	} catch {
 		return Response.json({ error: 'Invalid JSON body.' }, { status: 400, headers: NO_STORE });

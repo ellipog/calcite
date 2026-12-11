@@ -254,3 +254,11 @@ export function TipRow({ k, v, strong }: { k: ReactNode; v: ReactNode; strong?: 
 export function Flag({ children, solid }: { children: ReactNode; solid?: boolean }) {
 	return <span className={cn('inline-block px-1.5 py-[3px] font-mono text-[10px] leading-none tracking-label uppercase', solid ? 'bg-ink text-paper' : 'rule text-ink')}>{children}</span>;
 }
+
+/** Round step size for axis ticks given an approximate desired interval `raw`. */
+export function niceStep(raw: number): number {
+	if (!(raw > 0)) return 1;
+	const mag = 10 ** Math.floor(Math.log10(raw));
+	const f = raw / mag;
+	return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+}

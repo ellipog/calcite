@@ -8,12 +8,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 function clientIp(req: NextRequest): string {
-	return (
-		req.headers.get('cf-connecting-ip') ||
-		req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-		req.headers.get('x-real-ip') ||
-		'local'
-	);
+	return req.headers.get('cf-connecting-ip') || 'local';
 }
 
 function publicOrigin(req: NextRequest): string {
@@ -24,20 +19,48 @@ function publicOrigin(req: NextRequest): string {
 	return SITE.url;
 }
 
+async function readBodyCapped(req: NextRequest, maxBytes: number): Promise<Buffer | 'too_large'> {
+	const cl = req.headers.get('content-length');
+	if (cl) {
+		const n = Number(cl);
+		if (Number.isFinite(n) && n > maxBytes) return 'too_large';
+	}
+	const body = req.body;
+	if (!body) return Buffer.alloc(0);
+	const reader = body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {});
+				return 'too_large';
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, total);
+}
+
+const NO_STORE = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' };
+
 export async function POST(req: NextRequest) {
 	if (!allowUpload(clientIp(req))) {
-		return Response.json(
-			{ error: 'Rate limit exceeded. Try again in a few minutes.' },
-			{ status: 429, headers: { 'Cache-Control': 'no-store' } },
-		);
+		return Response.json({ error: 'Rate limit exceeded. Try again in a few minutes.' }, { status: 429, headers: NO_STORE });
 	}
 
-	const rawBuf = Buffer.from(await req.arrayBuffer());
-	if (rawBuf.byteLength === 0) {
-		return Response.json({ error: 'Empty request body.' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+	const rawBuf = await readBodyCapped(req, MAX_RAW_BYTES);
+	if (rawBuf === 'too_large') {
+		return Response.json({ error: 'Profile payload exceeds 4 MiB limit.' }, { status: 413, headers: NO_STORE });
 	}
-	if (rawBuf.byteLength > MAX_RAW_BYTES) {
-		return Response.json({ error: 'Profile payload exceeds 4 MiB limit.' }, { status: 413, headers: { 'Cache-Control': 'no-store' } });
+	if (rawBuf.byteLength === 0) {
+		return Response.json({ error: 'Empty request body.' }, { status: 400, headers: NO_STORE });
 	}
 
 	const encoding = (req.headers.get('content-encoding') || '').toLowerCase();
@@ -49,22 +72,19 @@ export async function POST(req: NextRequest) {
 			jsonBytes = rawBuf;
 		}
 	} catch {
-		return Response.json({ error: 'Invalid or oversized gzip payload.' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+		return Response.json({ error: 'Invalid or oversized gzip payload.' }, { status: 400, headers: NO_STORE });
 	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(jsonBytes.toString('utf8'));
 	} catch {
-		return Response.json({ error: 'Invalid JSON payload.' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+		return Response.json({ error: 'Invalid JSON payload.' }, { status: 400, headers: NO_STORE });
 	}
 
 	const profile = validateProfile(parsed);
 	if (!profile) {
-		return Response.json(
-			{ error: 'Payload is not a valid calcite-profile v1 document.' },
-			{ status: 400, headers: { 'Cache-Control': 'no-store' } },
-		);
+		return Response.json({ error: 'Payload is not a valid calcite-profile v1 document.' }, { status: 400, headers: NO_STORE });
 	}
 
 	const modeHeader = (req.headers.get('x-calcite-mode') || req.nextUrl.searchParams.get('mode') || 'ephemeral').toLowerCase();
@@ -82,12 +102,6 @@ export async function POST(req: NextRequest) {
 			expires_at: saved.expiresAt,
 			edit_token: saved.editToken,
 		},
-		{
-			status: 201,
-			headers: {
-				'Cache-Control': 'no-store',
-				'X-Robots-Tag': 'noindex, nofollow',
-			},
-		},
+		{ status: 201, headers: NO_STORE },
 	);
 }

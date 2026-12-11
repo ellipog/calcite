@@ -12,7 +12,7 @@ import { surface } from '@/lib/dither/canvas';
 import { FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_SPIKE, PHASE_META, TICK_PHASE_IDS, type PhaseId, type ProfileTick } from '@/lib/profile-types';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
-import { FILL_TONE, Flag, FloatTip, Swatch, TipRow, type Fill, type Fills } from './parts';
+import { FILL_TONE, Flag, FloatTip, niceStep, Swatch, TipRow, type Fill, type Fills } from './parts';
 
 const PHASE_INDEX = Object.fromEntries(TICK_PHASE_IDS.map((id, i) => [id, i])) as Record<PhaseId, number>;
 const FILLS: Fill[] = [0, 1, 2, 3];
@@ -53,12 +53,6 @@ function buildBins(ticks: ProfileTick[], start: number, end: number, maxCols: nu
 		bins.push({ startIdx: i, endIdx: j, firstTick: ticks[i].t, lastTick: ticks[j - 1].t, count: n, maxNs, avgNs: sumNs / n, flags, avgPhases });
 	}
 	return bins;
-}
-
-function niceStep(x: number) {
-	if (!(x > 0)) return 1;
-	const p = 10 ** Math.floor(Math.log10(x)), n = x / p;
-	return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
 }
 
 /** A bin's average milliseconds in each fill group, solid first. */
