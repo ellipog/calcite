@@ -984,7 +984,8 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 // --- @on, @every, @task, @io, @override, @export_service -----------------------------------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
-/// context of the event's scope, at `priority`. An event no plugin handles costs nothing.
+/// context of the event's scope, at `priority`. Handlers for the same event share a priority
+/// and run in plugin field order.
 @attribute
 pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
@@ -1002,7 +1003,7 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> G
     var g = Gen.new(part)
     g.use_kit("Event")
     g.use_kit("Part")
-    for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", prio] {
+    for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", "STATUS_CONFLICT", prio] {
         g.use_sdk(String(s))
     }
     g.use_sdk(constant.copy())
@@ -1016,8 +1017,15 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> G
         pub struct #{part} {}
 
         impl Part for #{part} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
+            fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+                if let registered = events.get(#{constant}) {
+                    if registered != #{prio} {
+                        fail AbiError { code: STATUS_CONFLICT }
+                    }
+                    return
+                }
                 _ = try ctx.event_subscribe(#{constant}, #{prio})
+                events.insert(#{constant}, #{prio})
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -1317,8 +1325,8 @@ pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> 
 
 /// A message between the plugin's own instances, sent with `send` to a player's, entity's or
 /// chunk's region or the global instance, and delivered at the barrier in sender then send order
-/// (D50). The functions `region` and `global` name, `fn(ctx: RegionCtx, m: Self)` and `fn(ctx:
-/// GlobalCtx, m: Self)`, handle it where it arrives. `channel` is 0 for one from its name.
+/// (D50). The functions `region` and `global` name, `fn(ctx: RegionCtx, m: Self) ! AbiError` and
+/// `fn(ctx: GlobalCtx, m: Self) ! AbiError`, handle it where it arrives. `channel` is 0 for one from its name.
 @attribute("was")
 pub fn message(decl: StructDecl, channel: u32 = 0, region: String = "", global: String = "") -> Generated ! String {
     try check_fields(decl, "@message", true)
@@ -1512,6 +1520,9 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
     if id.is_empty() {
         fail "`@plugin` needs an id"
     }
+    if id.len() > 64 or id.byte_at(0) < b'a' or id.byte_at(0) > b'z' {
+        fail "a plugin's id starts with one of the lowercase letters a to z and has at most 64 characters"
+    }
     for c in id.chars() {
         let fine = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
         if not fine {
@@ -1528,6 +1539,9 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
             if let err(e) = #{f.ty.text}.part_load(ctx) {
                 return e.code
             }
+            if let err(e) = #{f.ty.text}.part_subscribe(ctx, mut events) {
+                return e.code
+            }
             if let err(e) = #{f.ty.text}.part_target(ctx, mut targets) {
                 return e.code
             }
@@ -1535,7 +1549,9 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
         loads.push('\n')
         calls.push_str(#"
             if let s = #{f.ty.text}.part_call(token, kind, target, data) {
-                return s
+                if kind != CALL_KIND_EVENT or s != 0 {
+                    return s
+                }
             }
             "#)
         calls.push('\n')
@@ -1546,6 +1562,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
     g.use_kit("input_of")
     g.use_kit("publish_targets")
     g.use_sdk("GlobalCtx")
+    g.use_sdk("CALL_KIND_EVENT")
     let manifest = "id = {quote(id)}\nname = {quote(shown)}\nversion = {quote(version)}\napi_version = {quote(api)}\n"
     let n = decl.name.copy()
     var out = Generated.new()
@@ -1582,6 +1599,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
         fn calcite_v1_on_load(token: u64) -> i32 {
             let ctx = GlobalCtx { token: token }
             var targets = LinkedMap<String, u64>()
+            var events = Map<u32, u32>()
             #{loads}
             return publish_targets(ctx, targets)
         }

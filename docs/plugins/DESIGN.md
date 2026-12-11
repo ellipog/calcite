@@ -89,8 +89,9 @@ One machine-readable API definition, `plugins/api/v1/calcite_v1.toml`, drives a 
 
 ```calx
 import calcite.{AbiError, RegionCtx}
-import calcite.attrs.{Owner, command, config, on, permission, plugin, save, session}
+import calcite.attrs.{Owner, command, config, migrate, on, permission, plugin, save, session}
 import calcite.kit.{Event, Place, Source, Text, tell}
+import std.nbt.{Tag}
 
 @plugin(id: "homes", name: "Homes", version: "0.1.0", api: "1.0")
 pub struct HomesPlugin {
@@ -117,6 +118,13 @@ pub struct UseHomes {}
 pub struct HomesData {
     @was("places")
     pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
+}
+
+@migrate
+fn migrate_homes(from: i32, m: mut LinkedMap<String, Tag>) ! String {
+    if from < 2 {
+        _ = m.remove(String("obsolete_cache"))
+    }
 }
 
 @session(per: Owner.Player)
@@ -152,7 +160,7 @@ pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-(`migrate_homes` is the record's `@migrate` function, `fn(from: i32, m: mut LinkedMap<String, Tag>) ! String`.)
+Handlers for one event share a priority and run in field order. The host sends the event ID, not a separate ID for each handler.
 
 ## 5. Four-tier extensibility surface
 
@@ -199,7 +207,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 
 ### Tier 3: Deterministic async I/O, persistence, and scheduling (`CAL-1564`)
 
-- **Deterministic async I/O:** off-tick worker pool for HTTP/HTTPS, WebSockets (`std.http.websocket`), sandboxed plugin-dir File I/O, built-in per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
+- **Deterministic async I/O:** off-tick workers for HTTP/HTTPS, WebSockets (`std.http.websocket`), files under `plugins/<id>/files/`, per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
 - **Persistent and session data (D36):** host-owned NBT blobs keyed by player UUID, entity UUID, chunk pos, world, or global instance in `plugins-data/` beside the world, flushed atomically with world saves and into the rescue journal (`storage/rescue.calx`), with `@was` and `@migrate` evolution.
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 
