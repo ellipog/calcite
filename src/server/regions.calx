@@ -28,7 +28,7 @@ module server.regions
 
 import std.mail.{Inbox, Mail, Outbox}
 import server.layout.{Layout, Placed}
-import server.lent.{Common, Lent}
+import server.lent.{Common, Lent, Retired}
 
 /// The global actor's ID: the global phase runs as it, and it owns what no region does.
 pub const GLOBAL: u32 = 0
@@ -243,7 +243,7 @@ impl<C: Contents, M: Send> Regions<C, M> {
     /// The global actor alone, holding the lent state `common`, as before anyone's joined.
     pub fn new(common: own Common) -> Regions<C, M> {
         var r = Regions<C, M> { view: View { common: common }, actors: [Actor<C, M>.new(GLOBAL, none)], mail: Mail.new() }
-        r.relend(false)
+        r.relend(false, List<Retired>())
         return r
     }
 
@@ -321,7 +321,7 @@ impl<C: Contents, M: Send> Regions<C, M> {
     /// actor that has anything to tick, if the global phase gave the global actor something too.
     pub fn world_phase<W: Work<C, M>>(mut self, work: W) {
         if self.sole_actor() != self.held_by {
-            self.relend(false)
+            self.relend(false, List<Retired>())
         }
         parallel for k in 0usize..self.actors.len() {
             work.world(mut self.actors[k], self.view)
@@ -332,15 +332,15 @@ impl<C: Contents, M: Send> Regions<C, M> {
     /// sender's ID, then of sending; the layout worked out again from the players `placed`, in any
     /// order, so regions split and merge, what a region that's gone held goes to the actors whose
     /// chunks it's in, as does what's now in another actor's chunks, and what a region that's gone
-    /// was sent goes to the region its first player is in; then the lent state handed out again.
-    /// Gives whether the regions changed.
+    /// was sent or escalated goes to the region its first player is in; then the lent state handed
+    /// out again, folding back what gone regions held. Gives whether the regions changed.
     pub fn barrier(mut self, placed: List<Placed>) -> bool {
         for k in 0..self.actors.len() {
             self.mail.collect(self.actors[k].id, mut self.actors[k].outbox)
         }
         self.deliver()
-        let changed = self.lay_out(placed)
-        self.relend(true)
+        let (changed, retired) = self.lay_out(placed)
+        self.relend(true, retired)
         return changed
     }
 
@@ -359,12 +359,13 @@ impl<C: Contents, M: Send> Regions<C, M> {
     }
 
     // The layout worked out again from `placed`, if they've changed, with the actors to match and
-    // what's now in another actor's chunks moved there. Gives whether the regions changed.
-    fn lay_out(mut self, placed: List<Placed>) -> bool {
+    // what's now in another actor's chunks moved there. Gives whether the regions changed and the
+    // lent shares of any actors that went away, in ascending actor ID order.
+    fn lay_out(mut self, placed: List<Placed>) -> (bool, List<Retired>) {
         var now = placed.copy()
         now.sort()
         if self.laid and same(now, self.placed) {
-            return false
+            return (false, List<Retired>())
         }
         self.laid = true
         let changed = self.layout.update(now.copy())
@@ -407,7 +408,9 @@ impl<C: Contents, M: Send> Regions<C, M> {
             self.actors[k].players = r.players
             self.actors[k].slots = r.slots
         }
-        // What a region that's gone was sent goes to the region its first player is in now.
+        // What a region that's gone was sent, and what it escalated, go to the region its first
+        // player is in now, else the global actor; its lent share is kept to fold back at relend.
+        var retired = List<Retired>()
         for g in 0..gone.len() {
             var heir: usize = 0
             if gone[g].players.len() > 0 {
@@ -418,6 +421,11 @@ impl<C: Contents, M: Send> Regions<C, M> {
             while let (from, note) = gone[g].inbox.next() {
                 self.actors[heir].inbox.deliver(from, note)
             }
+            gone[g].escalated.reverse()
+            while let e = gone[g].escalated.pop() {
+                self.actors[heir].escalated.push(e)
+            }
+            retired.push(Retired { id: gone[g].id, heir: heir, lent: gone[g].lent.copy() })
         }
         // What's now in another actor's chunks, in order of the actor it was in, by ID, gone
         // ones among them.
@@ -449,7 +457,7 @@ impl<C: Contents, M: Send> Regions<C, M> {
             }
         }
         self.deliver()
-        return changed
+        return (changed, retired)
     }
 
     // The place of the one actor with anything to tick: the one region, if the global actor has
@@ -466,7 +474,7 @@ impl<C: Contents, M: Send> Regions<C, M> {
 
     // The lent state taken back and handed out again, held alone by the sole actor if there is one,
     // and at the barrier, what each actor counted of its mobs kept for the others.
-    fn relend(mut self, barrier: bool) {
+    fn relend(mut self, barrier: bool, retired: List<Retired>) {
         let solo = self.sole_actor()
         var lent = List<Lent>()
         var ids = List<u32>()
@@ -475,9 +483,9 @@ impl<C: Contents, M: Send> Regions<C, M> {
             ids.push(self.actors[k].id)
         }
         if barrier {
-            self.view.common.count(mut lent, ids)
+            self.view.common.count(mut lent, ids, retired)
         }
-        self.view.common.rehand(mut lent, ids, solo)
+        self.view.common.rehand(mut lent, ids, retired, solo, barrier)
         var k = lent.len()
         while let l = lent.pop() {
             k -= 1

@@ -98,16 +98,24 @@ pub struct EntityIds {
 }
 
 impl EntityIds {
-    /// The actors' `blocks`, in actor ID order, taken back and handed out again at the barrier,
-    /// `solo` being the place of the one actor that holds the counter for the next tick, if one
-    /// does. That one draws on from the last ID anyone took, and the others are idle. Otherwise,
-    /// the counter moves past every stride an actor took from, and each actor is topped up with a
-    /// block, queued after the one it's drawing from, so it has at least twice what it took this
-    /// tick, and `BLOCK` at least, on hand.
-    pub fn rehand(mut self, blocks: mut List<IdBlock>, solo: usize?) {
+    /// The actors' `blocks`, in actor ID order, and any `gone` actors' blocks, taken back and
+    /// handed out again at the barrier, `solo` being the place of the one actor that holds the
+    /// counter for the next tick, if one does. That one draws on from the last ID anyone took, and
+    /// the others are idle. Otherwise, the counter moves past every stride an actor took from, and
+    /// each actor is topped up with a block, queued after the one it's drawing from, so it has at
+    /// least twice what it took this tick, and `BLOCK` at least, on hand.
+    pub fn rehand(mut self, blocks: mut List<IdBlock>, gone: List<IdBlock>, solo: usize?) {
         var most_over: i32 = 0
         var step: i32 = 1
         for b in blocks {
+            if b.solo {
+                self.last = self.last.max(b.next - 1)
+            } else if b.over_taken > 0 {
+                most_over = most_over.max(b.over_taken)
+                step = b.step
+            }
+        }
+        for b in gone {
             if b.solo {
                 self.last = self.last.max(b.next - 1)
             } else if b.over_taken > 0 {
@@ -154,16 +162,20 @@ impl EntityIds {
 /// Unique random seeds, `RandomSupport.generateUniqueSeed`, which seed every entity's random and
 /// UUID. With `base`, `level-random-seed`'s, a seed is its entity's ID mixed with it, as the rig's
 /// agent seeds vanilla's, so it follows the IDs. Otherwise it's the next of a stream, which an
-/// actor of several forks by its ID.
+/// actor of several forks by its ID. An idle actor, in a tick another holds the stream, has none.
 pub struct Seeds {
     pub base: i64? = none
     pub next: i64 = 0
+    idle: bool = false
 }
 
 impl Seeds {
     /// The seed of the new entity `id`, the stream started from `now`, the tick's recorded clock,
     /// the first time (D54).
     pub fn take(mut self, id: i32, now: u64) -> i64 {
+        if self.idle {
+            panic("an idle actor took a seed while another held the stream")
+        }
         let (seed, next) = seeded(self.base, self.next, now, id)
         self.next = next
         return seed
@@ -218,9 +230,11 @@ fn fork_of(r: XoroshiroRandom, actor: u32) -> XoroshiroRandom {
 
 /// An actor's share of a counter the global actor gives out, such as `MapIndex`'s map IDs. Held
 /// alone, the counter itself, lent for the tick. Shared, what the actor asked for this tick, each
-/// by a tag of its own, and what the barrier gave for what it asked the tick before.
+/// by a tag of its own, and what the barrier gave for what it asked the tick before. An idle actor,
+/// in a tick another holds the counter, has none.
 pub struct Drawn {
     solo: bool = false
+    idle: bool = false
     last: i32 = 0
     asks: List<u64> = List<u64>()
     /// What the barrier gave for the asks of the tick before, by tag, in the order asked.
@@ -231,6 +245,9 @@ impl Drawn {
     /// The next value, at once when it's held alone. Shared, none: it's asked for as `tag`, and
     /// comes in `answers` after the barrier.
     pub fn take(mut self, tag: u64) -> i32? {
+        if self.idle {
+            panic("an idle actor took from a counter while another held it")
+        }
         if self.solo {
             self.last += 1
             return some(self.last)
@@ -246,23 +263,47 @@ pub struct Counter {
 }
 
 impl Counter {
-    /// The actors' shares `drawn`, in actor ID order, taken back and handed out again at the
-    /// barrier, `solo` being the place of the one that holds the counter for the next tick, if one
-    /// does: what one drew alone is the counter, and what several asked for is given in actor ID
-    /// order, then in the order asked.
-    pub fn rehand(mut self, drawn: mut List<Drawn>, solo: usize?) {
+    /// The actors' shares `drawn`, `ids` theirs, ascending, and any `gone` actors' shares as
+    /// `(id, heir, share)`, ascending by ID, taken back and handed out again, `solo` being the
+    /// place of the one that holds the counter next, if one does: what one drew alone is the
+    /// counter, and what several asked for is given in actor ID order, then in the order asked, a
+    /// gone actor's answers delivered to its heir. `reset_answers` clears the previous tick's
+    /// answers at the barrier; mid-tick relends keep unread answers and append any new ones.
+    pub fn rehand(mut self, drawn: mut List<Drawn>, ids: List<u32>, gone: List<(u32, usize, Drawn)>, solo: usize?, reset_answers: bool) {
         for d in drawn {
             if d.solo {
                 self.last = self.last.max(d.last)
             }
         }
-        for k in 0..drawn.len() {
-            var answers = List<(u64, i32)>()
-            for tag in drawn[k].asks {
-                self.last += 1
-                answers.push((tag, self.last))
+        for (_, _, d) in gone {
+            if d.solo {
+                self.last = self.last.max(d.last)
             }
-            drawn[k] = Drawn { solo: solo == some(k), last: self.last, answers: answers }
+        }
+        var answers = List<List<(u64, i32)>>()
+        for k in 0..drawn.len() {
+            answers.push(if reset_answers { List<(u64, i32)>() } else { drawn[k].answers.copy() })
+        }
+        var i: usize = 0
+        var g: usize = 0
+        while i < drawn.len() or g < gone.len() {
+            if g >= gone.len() or (i < drawn.len() and ids[i] < gone[g].0) {
+                for tag in drawn[i].asks {
+                    self.last += 1
+                    answers[i].push((tag, self.last))
+                }
+                i += 1
+            } else {
+                let heir = gone[g].1
+                for tag in gone[g].2.asks {
+                    self.last += 1
+                    answers[heir].push((tag, self.last))
+                }
+                g += 1
+            }
+        }
+        for k in 0..drawn.len() {
+            drawn[k] = Drawn { solo: solo == some(k), idle: solo != none and solo != some(k), last: self.last, answers: answers[k].copy() }
         }
     }
 }
@@ -300,6 +341,14 @@ pub struct Lent {
     forked: bool = false
 }
 
+/// A gone actor's share of the lent state at the barrier: its ID, the place of its heir among the
+/// actors left, and the share it held.
+pub struct Retired {
+    pub id: u32
+    pub heir: usize
+    pub lent: Lent
+}
+
 /// The lent state as the global actor keeps it between the barriers.
 pub struct Common {
     pub ids: EntityIds = EntityIds()
@@ -333,27 +382,36 @@ impl Common {
         return sum
     }
 
-    /// What the actors with the shares `lent`, `ids` theirs, counted of their mobs this tick, kept
-    /// at the barrier for the others to read the next.
-    pub fn count(mut self, lent: mut List<Lent>, ids: List<u32>) {
+    /// What the actors with the shares `lent`, `ids` theirs, and any `gone` actors whose regions
+    /// went away counted of their mobs this tick, kept at the barrier for the others to read the
+    /// next. A gone actor's counts go to its heir.
+    pub fn count(mut self, lent: mut List<Lent>, ids: List<u32>, gone: List<Retired>) {
         self.counted.clear()
         for k in 0..lent.len() {
             self.counted.push((ids[k], lent[k].counts.copy()))
             lent[k].counts.clear()
         }
+        for r in gone {
+            for (dim, c) in r.lent.counts {
+                add_count(mut self.counted[r.heir].1, dim, c)
+            }
+        }
     }
 
-    /// The actors' shares `lent`, `ids` theirs, ascending, taken back and handed out again, at the
-    /// barrier or as the world phase starts, `solo` being the place of the one actor that holds the
+    /// The actors' shares `lent`, `ids` theirs, ascending, and any `gone` actors' shares,
+    /// ascending by ID, taken back and handed out again, at the barrier (`barrier` true) or as the
+    /// world phase starts (`barrier` false), `solo` being the place of the one actor that holds the
     /// state alone from then, if one does. The one that held it alone gives it back. Going from
     /// several to one, the forks of the one left become the global state. An actor that's shared
     /// and has no forks yet is given them.
-    pub fn rehand(mut self, lent: mut List<Lent>, ids: List<u32>, solo: usize?) {
+    pub fn rehand(mut self, lent: mut List<Lent>, ids: List<u32>, gone: List<Retired>, solo: usize?, barrier: bool) {
         // Back from the one that held them, unless it holds them again.
         var was_solo: usize? = none
+        var had_solo = false
         for k in 0..lent.len() {
             if lent[k].sequences.solo {
                 was_solo = some(k)
+                had_solo = true
                 if solo != some(k) {
                     self.seeds = lent[k].seeds
                     self.sequences = some(lent[k].sequences.kept.copy())
@@ -361,9 +419,16 @@ impl Common {
                 }
             }
         }
+        for r in gone {
+            if r.lent.sequences.solo {
+                had_solo = true
+                self.seeds = r.lent.seeds
+                self.sequences = some(r.lent.sequences.kept.copy())
+            }
+        }
         // Several became one: its forks are the sequences now, and its stream the server's.
         if let k = solo {
-            if was_solo == none and lent[k].forked {
+            if not had_solo and lent[k].forked {
                 var global = self.sequences.take() ?? RandomSequences.fresh()
                 for (name, r) in lent[k].sequences.kept.sequences {
                     global.sequences.insert(name.copy(), r)
@@ -373,6 +438,28 @@ impl Common {
                 }
                 self.seeds = lent[k].seeds
                 self.sequences = some(global)
+            } else if not had_solo {
+                var any_forked = false
+                for r in gone {
+                    if r.lent.forked {
+                        any_forked = true
+                    }
+                }
+                if any_forked {
+                    var global = self.sequences.take() ?? RandomSequences.fresh()
+                    for r in gone {
+                        if r.lent.forked {
+                            for (name, seq) in r.lent.sequences.kept.sequences {
+                                global.sequences.insert(name.copy(), seq)
+                            }
+                            if r.lent.sequences.kept.dirty {
+                                global.dirty = true
+                            }
+                            self.seeds = r.lent.seeds
+                        }
+                    }
+                    self.sequences = some(global)
+                }
             }
         }
         if solo == none {
@@ -386,8 +473,14 @@ impl Common {
             blocks.push(lent[k].ids)
             drawn.push(lent[k].maps.copy())
         }
-        self.ids.rehand(mut blocks, solo)
-        self.maps.rehand(mut drawn, solo)
+        var gone_blocks = List<IdBlock>()
+        var gone_drawn = List<(u32, usize, Drawn)>()
+        for r in gone {
+            gone_blocks.push(r.lent.ids)
+            gone_drawn.push((r.id, r.heir, r.lent.maps.copy()))
+        }
+        self.ids.rehand(mut blocks, gone_blocks, solo)
+        self.maps.rehand(mut drawn, ids, gone_drawn, solo, barrier)
         for k in 0..lent.len() {
             lent[k].ids = blocks[k]
             lent[k].maps = drawn[k].copy()
@@ -403,6 +496,7 @@ impl Common {
                 lent[k].sequences = Sequences { actor: ids[k], solo: true, kept: held }
                 lent[k].forked = false
             } else if solo != none {
+                lent[k].seeds = Seeds { base: self.seeds.base, idle: true }
                 lent[k].sequences = Sequences { actor: ids[k] }
                 lent[k].forked = false
             } else if not lent[k].forked or was_solo == some(k) {
@@ -412,4 +506,14 @@ impl Common {
             }
         }
     }
+}
+
+fn add_count(counts: mut List<(usize, MobCounts)>, dim: usize, added: MobCounts) {
+    for i in 0..counts.len() {
+        if counts[i].0 == dim {
+            counts[i].1.add(added)
+            return
+        }
+    }
+    counts.push((dim, added.copy()))
 }
