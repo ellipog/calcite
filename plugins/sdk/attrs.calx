@@ -15,8 +15,7 @@
 //   config field out of its TOML, set by the config's own `derive(mut self)`.
 //
 // Attributes can't keep state between declarations, so every part is listed in the `@plugin`
-// struct, and handles the host gives at load time, which later calls must match, are kept with
-// `kit.remember` as session data.
+// struct. The host retains the load result for later calls to match their targets.
 module attrs
 
 import std.meta.{Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
@@ -1197,7 +1196,7 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     let constant = "PROVIDER_{upper(provider)}"
     let mode = if replace { "PROVIDER_MODE_REPLACE" } else { "PROVIDER_MODE_WRAP" }
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "remember_target", "u64_le"] {
+    for k in ["Part", "matches_target", "output", "u64_le"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_PROVIDER", "GlobalCtx", mode] {
@@ -1225,9 +1224,9 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
         pub struct #{part} {}
 
         impl Part for #{part} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
                 let claimed = try ctx.provider_claim(#{constant}, String(#{quote(target)}), #{mode}, #{priority})
-                try remember_target(ctx.token, String(#{key}), claimed.raw)
+                targets.insert(String(#{key}), claimed.raw)
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -1258,7 +1257,7 @@ pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> 
     }
     let part = camel(decl.name)
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "remember_target"] {
+    for k in ["Part", "matches_target", "output"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx"] {
@@ -1292,9 +1291,9 @@ pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> 
         }
 
         impl Part for #{part} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
                 let s = try ctx.service_export(String(#{quote(name)}), String(#{quote(version)}))
-                try remember_target(ctx.token, String(#{key}), s.raw)
+                targets.insert(String(#{key}), s.raw)
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -1398,7 +1397,7 @@ pub fn event(decl: StructDecl, name: String) -> Generated ! String {
     try check_fields(decl, "@event", true)
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
-    for k in ["Nbt", "Part", "TickCtx", "fire_event", "recall", "remember_target", "to_bytes"] {
+    for k in ["Nbt", "Part", "TickCtx", "fire_event", "registered_target", "to_bytes"] {
         g.use_kit(String(k))
     }
     g.use_sdk("AbiError")
@@ -1422,17 +1421,17 @@ pub fn event(decl: StructDecl, name: String) -> Generated ! String {
 
             /// Fires the event, running its subscribers in this scope.
             pub fn fire<C: TickCtx>(self, c: C) ! AbiError {
-                let id = recall(c.tick_token(), String(#{key})) else fail AbiError { code: STATUS_NOT_FOUND }
+                let id = registered_target(c.tick_token(), String(#{key})) else fail AbiError { code: STATUS_NOT_FOUND }
                 try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
             }
         }
 
         impl Part for #{n} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
                 var s = LinkedMap<String, Tag>()
         #{schema}
                 let id = try ctx.event_define(String(#{quote(name)}), to_bytes(Tag.Compound(s)))
-                try remember_target(ctx.token, String(#{key}), u64(id))
+                targets.insert(String(#{key}), u64(id))
             }
         }
         "#)
@@ -1529,6 +1528,9 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
             if let err(e) = #{f.ty.text}.part_load(ctx) {
                 return e.code
             }
+            if let err(e) = #{f.ty.text}.part_target(ctx, mut targets) {
+                return e.code
+            }
             "#)
         loads.push('\n')
         calls.push_str(#"
@@ -1542,6 +1544,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
     var g = Gen.new(decl.name)
     g.use_kit("Part")
     g.use_kit("input_of")
+    g.use_kit("publish_targets")
     g.use_sdk("GlobalCtx")
     let manifest = "id = {quote(id)}\nname = {quote(shown)}\nversion = {quote(version)}\napi_version = {quote(api)}\n"
     let n = decl.name.copy()
@@ -1578,8 +1581,9 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
         @export_c("calcite_v1_on_load")
         fn calcite_v1_on_load(token: u64) -> i32 {
             let ctx = GlobalCtx { token: token }
+            var targets = LinkedMap<String, u64>()
             #{loads}
-            return 0
+            return publish_targets(ctx, targets)
         }
 
         @export_c("calcite_v1_on_unload")

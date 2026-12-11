@@ -19,8 +19,8 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, Player, RegionCtx, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
-    STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_MISSING_CAPABILITY, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE,
+    NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    STATUS_BAD_LAYOUT, STATUS_BAD_UTF8,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
 import std.nbt.{Tag, decode_any, encode_any}
@@ -191,6 +191,9 @@ pub interface Part {
     /// Registers the part, in the load phase.
     fn part_load(ctx: GlobalCtx) ! AbiError {}
 
+    /// Registers a callable part and keeps its host-assigned target in the load result.
+    fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {}
+
     /// Handles a call from the host if it's this part's, giving its status, or `none` where it's
     /// another's.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -220,40 +223,34 @@ pub fn recall(token: u64, key: String) -> u64? {
     return none
 }
 
-/// As `remember`, ignoring capability or scope refusals so parts like `@override` and
-/// `@export_service` still load when the plugin doesn't hold `persistence`.
-pub fn remember_target(token: u64, key: String, value: u64) ! AbiError {
-    match remember(token, key, value) {
-        ok => {},
-        err(e) => {
-            if e.code != STATUS_MISSING_CAPABILITY and e.code != STATUS_WRONG_SCOPE and e.code != STATUS_UNSUPPORTED {
-                fail e
-            }
-        },
+/// The host keeps the load result as the plugin's read-only scratch buffer (slot 0,
+/// generation 1) until unload. Neither callbacks nor parallel regions mutate it.
+pub fn publish_targets(ctx: GlobalCtx, targets: LinkedMap<String, u64>) -> i32 {
+    if targets.is_empty() {
+        return 0
     }
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in targets {
+        m.insert(key.copy(), Tag.Long(i64.wrap(value)))
+    }
+    return abi.invocation_output(ctx.token, to_bytes(Tag.Compound(m)))
 }
 
-/// Whether `target` matches the handle kept under `key`. Outside `region` and `global` scopes, or
-/// when the plugin lacks `persistence`, accepts the call instead of failing on `data_read`.
-pub fn matches_target(token: u64, key: String, target: u64) -> bool {
-    let scope = u32.wrap((token >> 56) & 15)
-    if scope != SCOPE_REGION and scope != SCOPE_GLOBAL {
-        return true
-    }
+pub fn registered_target(token: u64, key: String) -> u64? {
     var out = List<u8>()
-    let n = abi.data_read(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, mut out)
-    if n == STATUS_MISSING_CAPABILITY or n == STATUS_WRONG_SCOPE or n == STATUS_UNSUPPORTED {
-        return true
-    }
-    if n <= 0 {
-        return false
+    if abi.scratch_read(token, 0x0800000100000000, 0, 0xffffffff, mut out) <= 0 {
+        return none
     }
     if let ok(Tag.Compound(m)) = from_bytes(out) {
-        if let Tag.Long(v) = m.find(String("v")) {
-            return u64.wrap(v) == target
+        if let Tag.Long(v) = m.find(key) {
+            return some(u64.wrap(v))
         }
     }
-    return false
+    return none
+}
+
+pub fn matches_target(token: u64, key: String, target: u64) -> bool {
+    return registered_target(token, key) == some(target)
 }
 
 // --- NBT -----------------------------------------------------------------------------------------

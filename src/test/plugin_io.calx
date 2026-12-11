@@ -8,8 +8,8 @@ module test.plugin_io
 
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_DENIED, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle,
+    FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
@@ -267,6 +267,42 @@ impl Runner {
     }
 }
 
+fn confined_sql(dir: String) {
+    let plugins = "{dir}/sql"
+    let outside = "{dir}/outside.sqlite"
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", 1u64 << u64(CAP_SQLITE))
+    let ctx = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let active = host.invocation(ctx) ?? panic("missing SQL context")
+    same(check_call(FN_ASYNC_FILE, ctx, active), STATUS_MISSING_CAPABILITY, "no file access")
+    same(check_call(FN_ASYNC_SQL, ctx, active), STATUS_OK, "SQLite only")
+    var tape = MemoryTape.recording()
+    for (sql, expected) in [("ATTACH DATABASE '{outside}' AS other", "ok:0b"), ("VACUUM INTO '{outside}'", "ok:0b"), (String("PRAGMA writable_schema = ON"), "ok:0b"), (String("SELECT 'ATTACH', 'VACUUM INTO'"), "ok:1b")] {
+        var op = AbiHandle { raw: 0 }
+        same(host.async_sql(ctx, sql, [], 33, mut op), STATUS_OK, "SQL submitted")
+        var result = String()
+        for _ in 0..5000 {
+            let batch = host.cut(mut tape)
+            if not batch.is_empty() {
+                result = snbt(batch[0].result)
+                break
+            }
+            unsafe { sleep(1000000) }
+        }
+        check(result.contains(expected) and not exists(outside), "SQL confinement: {sql}: {result}")
+    }
+    host.stop()
+    let links = "{dir}/links"
+    make_dir_all("{links}/homes")!
+    if let ok = make_link(outside.copy(), "{links}/homes/plugin.sqlite") {
+        var linked = Runner { io: AsyncIo.new(links, false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+        linked.live(Act.Sql(String("CREATE TABLE t(x)"), []))
+        linked.until(1, "linked database")
+        check(linked.seen[0].contains("ok:0b") and not exists(outside), String("linked database refused"))
+        linked.io.stop()
+    }
+}
+
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
@@ -436,6 +472,14 @@ fn recorded_and_replayed(dir: String) {
     }
     check(replay.seen == r.seen, "the replay saw what the run did:\n{replay.seen}\n{r.seen}")
     check(not exists(plugins.copy()), String("and touched nothing"))
+    make_dir_all("{plugins}/homes")!
+    if let ok = make_link(dir.copy(), "{plugins}/homes/notes") {
+        var changed = Runner { io: AsyncIo.new(plugins.copy(), true), tape: MemoryTape.replaying(r.tape.kept.copy()), ops: [], script: [], seen: [] }
+        for a in r.script {
+            changed.act(a.copy())
+        }
+        check(changed.ops == r.ops and changed.seen == r.seen, String("replay ignores a new symlink"))
+    }
 }
 
 /// One player in region 3; nothing else.
@@ -480,8 +524,9 @@ fn regions_and_link(dir: String) {
     let plugins = path.join(universe.copy(), "plugins")
     var h = ServiceHost.new(universe.copy(), plugins.copy(), 1, false, OneWorld {})
     _ = h.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
-    let r9 = h.begin(String("homes"), SCOPE_REGION, some(9), false, [])
-    let r2 = h.begin(String("homes"), SCOPE_REGION, some(2), false, [])
+    _ = h.add_plugin(String("away"), path.join(plugins.copy(), "away"), CAPS_GRANTED)
+    let r9 = h.begin(String("homes"), SCOPE_REGION, some(4096), false, [])
+    let r2 = h.begin(String("away"), SCOPE_REGION, some(1), false, [])
     var a = AbiHandle { raw: 0 }
     var b = AbiHandle { raw: 0 }
     same(h.async_file(r9, FILE_OP_WRITE, String("r9.txt"), "nine".to_bytes(), 5, mut a), STATUS_OK, "region 9 writes")
@@ -507,7 +552,8 @@ fn regions_and_link(dir: String) {
     }
     check(done.len() == 2 and done[0].op < done[1].op, String("both completed, in operation order"))
     check(h.async_result(r9, a, mut out) > 0 and snbt(out) == "\{ok:1b\}", "the write's result: {snbt(out)}")
-    check(exists(path.join(plugins.copy(), "homes/r9.txt")) and exists(path.join(plugins.copy(), "homes/r2.txt")), String("both files written"))
+    check(done[0].plugin == "away" and done[0].callback == 6 and done[1].plugin == "homes" and done[1].callback == 5, String("regions 1 and 4096 keep separate owners and callbacks"))
+    check(exists(path.join(plugins.copy(), "homes/r9.txt")) and exists(path.join(plugins.copy(), "away/r2.txt")), String("both files written"))
     h.io.stop()
     // A replay of that log gives the same batches, asking nothing.
     let log = link.take_log()
@@ -517,8 +563,9 @@ fn regions_and_link(dir: String) {
     }
     var hr = ServiceHost.new(universe.copy(), plugins.copy(), 1, true, OneWorld {})
     _ = hr.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
-    let s9 = hr.begin(String("homes"), SCOPE_REGION, some(9), false, [])
-    let s2 = hr.begin(String("homes"), SCOPE_REGION, some(2), false, [])
+    _ = hr.add_plugin(String("away"), path.join(plugins.copy(), "away"), CAPS_GRANTED)
+    let s9 = hr.begin(String("homes"), SCOPE_REGION, some(4096), false, [])
+    let s2 = hr.begin(String("away"), SCOPE_REGION, some(1), false, [])
     var a2 = AbiHandle { raw: 0 }
     var b2 = AbiHandle { raw: 0 }
     _ = hr.async_file(s9, FILE_OP_WRITE, String("r9.txt"), "nine".to_bytes(), 5, mut a2)
@@ -634,6 +681,7 @@ fn batched_socket_messages(dir: String) {
 
 pub fn main() {
     let dir = temp_dir()!
+    confined_sql(dir)
     checks(dir.copy())
     recorded_and_replayed(dir.copy())
     regions_and_link(dir.copy())

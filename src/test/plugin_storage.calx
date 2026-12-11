@@ -16,7 +16,7 @@ import plugin.storage.{DataFiles, Owner, Pending, Store, file_problem, slug, val
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, separator, set_mode, temp_dir, write}
 import std.nbt.{Tag, encode_any}
 import std.net.{Net}
 import storage.players.{PlayerFiles}
@@ -57,11 +57,19 @@ struct MapFiles {
 }
 
 impl DataFiles for MapFiles {
-    fn read_file(self, key: String) -> List<u8>? {
+    fn read_file(self, key: String) -> List<u8>? ! String {
         if let b = self.files.find(key) {
             return some(b.copy())
         }
         return none
+    }
+}
+
+struct FailedRead {}
+
+impl DataFiles for FailedRead {
+    fn read_file(self, key: String) -> List<u8>? ! String {
+        fail "cannot read {key}"
     }
 }
 
@@ -210,6 +218,11 @@ fn flushing() {
     bad.insert(Owner.Global.file(String("homes")), "nope".to_bytes())
     let broken: dyn DataFiles = MapFiles { files: bad }
     check(back.load(broken, String("homes"), Owner.Global) != none, String("a file that doesn't read is said so"))
+    let failed: dyn DataFiles = FailedRead {}
+    var blocked = Store.new()
+    same(blocked.write(failed, mut direct, p, Owner.Global, LIFETIME_SAVED, String("Stats"), record("n", 1)), STATUS_IO_ERROR, "read error refuses a write")
+    same(blocked.remove(empty_files, mut direct, p, Owner.Global, LIFETIME_SAVED, String("Stats")), STATUS_IO_ERROR, "failed load stays blocked")
+    check(blocked.flush().is_empty(), String("no replacement after read failure"))
     // Every record of a file gone: an empty file, which the saver removes.
     _ = s.remove(empty_files, mut direct, p, c1, LIFETIME_SAVED, String("Claim"))
     _ = s.remove(empty_files, mut direct, p, c2, LIFETIME_SAVED, String("Claim"))
@@ -355,6 +368,34 @@ fn saved_and_rescued(dir: String) {
         _ => panic("the removal wasn't recovered"),
     }
     check(not exists(file), String("the removed file is gone again"))
+    var j3 = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0044"), started_ms: 3, prefix: String("journal") }, w.copy(), mut lines)
+    let blocked = String("plugins-data/z/global.dat")
+    let folder = "{universe}/plugins-data/z"
+    make_dir_all(folder.copy())!
+    var locked = false
+    if separator() != "\\" {
+        write("{universe}/{blocked}", journaled.copy())!
+        set_mode(folder.copy(), 0o555u32)!
+        if let err(_) = write("{folder}/probe", []) {
+            locked = true
+        }
+    }
+    // On Windows or as root, use a directory at the target instead.
+    let target = if locked { blocked.copy() } else { "plugins-data/z/players/{STEVE}.dat" }
+    if not locked {
+        make_dir_all("{universe}/{target}")!
+    }
+    j3.add(60, [(first[0].0.copy(), 60u64, journaled.copy()), (target, 60u64, List<u8>())], mut lines)
+    let refused = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-11_12-00-02"), none, mut lines)
+    if separator() != "\\" {
+        set_mode(folder, 0o755u32)!
+        check(bytes_at("{universe}/{blocked}") == journaled, String("failed deletion keeps the original"))
+    }
+    match refused {
+        Recovery.Refused(why) => check(why.contains("can't be removed"), "failed deletion: {why}"),
+        _ => panic("failed deletion accepted"),
+    }
+    check(not exists(file), String("earlier plugin write rolled back"))
 }
 
 pub fn main() {

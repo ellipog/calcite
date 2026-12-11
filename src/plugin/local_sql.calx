@@ -1,0 +1,187 @@
+/// Worker-owned SQLite connections. std.sqlite does not expose open flags or an authorizer.
+module plugin.local_sql
+
+import std.fs.{Kind, kind}
+import std.path
+import std.sqlite.{Value, version}
+
+extern "C" {
+    fn sqlite3_open_v2(file: *const u8, out: **u8, flags: i32, vfs: *const u8) -> i32
+    fn sqlite3_close_v2(db: *u8) -> i32
+    fn sqlite3_exec(db: *u8, sql: *const u8, callback: *u8, data: *u8, error: *u8) -> i32
+    fn sqlite3_set_authorizer(db: *u8, check: extern "C" fn(*u8, i32, *const u8, *const u8, *const u8, *const u8) -> i32, data: *u8) -> i32
+    fn sqlite3_busy_timeout(db: *u8, ms: i32) -> i32
+    fn sqlite3_errmsg(db: *u8) -> *const u8
+    fn sqlite3_last_insert_rowid(db: *u8) -> i64
+    fn sqlite3_prepare_v2(db: *u8, sql: *const u8, n: i32, stmt: **u8, tail: **const u8) -> i32
+    fn sqlite3_finalize(stmt: *u8) -> i32
+    fn sqlite3_bind_parameter_count(stmt: *u8) -> i32
+    fn sqlite3_bind_null(stmt: *u8, i: i32) -> i32
+    fn sqlite3_bind_int64(stmt: *u8, i: i32, v: i64) -> i32
+    fn sqlite3_bind_double(stmt: *u8, i: i32, v: f64) -> i32
+    fn sqlite3_bind_text(stmt: *u8, i: i32, v: *const u8, n: i32, destructor: *u8) -> i32
+    fn sqlite3_bind_blob(stmt: *u8, i: i32, v: *const u8, n: i32, destructor: *u8) -> i32
+    fn sqlite3_step(stmt: *u8) -> i32
+    fn sqlite3_column_count(stmt: *u8) -> i32
+    fn sqlite3_column_type(stmt: *u8, col: i32) -> i32
+    fn sqlite3_column_int64(stmt: *u8, col: i32) -> i64
+    fn sqlite3_column_double(stmt: *u8, col: i32) -> f64
+    fn sqlite3_column_blob(stmt: *u8, col: i32) -> *const u8
+    fn sqlite3_column_bytes(stmt: *u8, col: i32) -> i32
+}
+
+// ATTACH also covers the destination SQLite opens internally for VACUUM INTO.
+// Disallow PRAGMAs and virtual tables that could change process or filesystem settings.
+@export_c
+fn calcite_sql_authorize(data: *u8, action: i32, a: *const u8, b: *const u8, db: *const u8, trigger: *const u8) -> i32 {
+    unsafe {
+        _ = data
+        _ = a
+        _ = b
+        _ = db
+        _ = trigger
+    }
+    return match action {
+        19 | 24 | 25 | 29 | 30 => 1,
+        _ => 0,
+    }
+}
+
+@handle
+pub struct Database {
+    raw: *u8
+}
+
+impl Database {
+    pub fn open(file: String) -> Database ! String {
+        let folder = path.parent_dir(file.copy()) else fail String("missing database folder")
+        for name in [folder, file.copy(), "{file}-journal", "{file}-wal", "{file}-shm"] {
+            match kind(name.copy()) {
+                ok(some(Kind.Link)) => fail String("database link refused"),
+                err(e) => fail "{e}",
+                _ => {},
+            }
+        }
+        // Link the SQLite amalgamation shipped with std.sqlite, not a system extension.
+        _ = version()
+        let z = "{file}\u{0}"
+        unsafe {
+            var empty = List<u8>()
+            let nil = empty.as_mut_ptr()
+            var cell: List<usize> = [0]
+            let out = cell.as_mut_ptr().cast<*u8>()
+            // READWRITE | CREATE | NOFOLLOW
+            let rc = sqlite3_open_v2(z.as_ptr(), out, 0x01000006, nil)
+            let db = out.read()
+            if rc != 0 or sqlite3_exec(db, "PRAGMA temp_store=MEMORY\u{0}".as_ptr(), nil, nil, nil) != 0 or sqlite3_set_authorizer(db, calcite_sql_authorize, nil) != 0 or sqlite3_busy_timeout(db, 5000) != 0 {
+                _ = sqlite3_close_v2(db)
+                fail String("cannot open a confined database")
+            }
+            return Database { raw: db }
+        }
+    }
+
+    pub fn close(own self) {
+        _ = unsafe { sqlite3_close_v2(self.raw) }
+    }
+
+    pub fn last_insert_id(self) -> i64 {
+        return unsafe { sqlite3_last_insert_rowid(self.raw) }
+    }
+
+    fn error(self) -> String {
+        var bytes = List<u8>()
+        unsafe {
+            let p = sqlite3_errmsg(self.raw)
+            while p.add(bytes.len()).read() != 0 {
+                bytes.push(p.add(bytes.len()).read())
+            }
+        }
+        return String.from_utf8(bytes) ?? String("SQLite error")
+    }
+
+    pub fn query(self, sql: String, params: List<Value>) -> List<List<Value>> ! String {
+        if sql.contains("\u{0}") or sql.len() > 0x7fffffff {
+            fail String("invalid SQL")
+        }
+        unsafe {
+            var cell: List<usize> = [0, 0]
+            let out = cell.as_mut_ptr().cast<*u8>()
+            let tail = cell.as_mut_ptr().add(1).cast<*const u8>()
+            if sqlite3_prepare_v2(self.raw, sql.as_ptr(), i32.wrap(sql.len()), out, tail) != 0 {
+                fail self.error()
+            }
+            let stmt = out.read()
+            if stmt.is_null() or not sql[tail.read().addr() - sql.as_ptr().addr()..].trim().is_empty() {
+                _ = sqlite3_finalize(stmt)
+                fail String("expected one SQL statement")
+            }
+            match self.run(stmt, params) {
+                ok(rows) => {
+                    _ = sqlite3_finalize(stmt)
+                    return rows
+                },
+                err(e) => {
+                    _ = sqlite3_finalize(stmt)
+                    fail e
+                },
+            }
+        }
+    }
+
+    unsafe fn run(self, stmt: *u8, params: List<Value>) -> List<List<Value>> ! String {
+        unsafe {
+            if usize.wrap(sqlite3_bind_parameter_count(stmt)) != params.len() {
+                fail String("wrong SQL parameter count")
+            }
+            var empty = List<u8>()
+            let nil = empty.as_mut_ptr()
+            // SQLITE_STATIC borrows params until finalize, before query returns.
+            for k in 0..params.len() {
+                let i = i32.wrap(k + 1)
+                let rc = match params[k] {
+                    Value.Null => sqlite3_bind_null(stmt, i),
+                    Value.Int(n) => sqlite3_bind_int64(stmt, i, n),
+                    Value.Real(n) => sqlite3_bind_double(stmt, i, n),
+                    Value.Text(t) => sqlite3_bind_text(stmt, i, if t.is_empty() { "x".as_ptr() } else { t.as_ptr() }, i32.wrap(t.len()), nil),
+                    Value.Blob(b) => sqlite3_bind_blob(stmt, i, if b.is_empty() { "x".as_ptr() } else { b.as_ptr() }, i32.wrap(b.len()), nil),
+                }
+                if rc != 0 {
+                    fail self.error()
+                }
+            }
+            var rows = List<List<Value>>()
+            loop {
+                let rc = sqlite3_step(stmt)
+                if rc == 101 {
+                    return rows
+                }
+                if rc != 100 {
+                    fail self.error()
+                }
+                var row = List<Value>()
+                for col in 0..sqlite3_column_count(stmt) {
+                    let ty = sqlite3_column_type(stmt, col)
+                    match ty {
+                        1 => row.push(Value.Int(sqlite3_column_int64(stmt, col))),
+                        2 => row.push(Value.Real(sqlite3_column_double(stmt, col))),
+                        3 | 4 => {
+                            let p = sqlite3_column_blob(stmt, col)
+                            var bytes = List<u8>()
+                            for j in 0..usize.wrap(sqlite3_column_bytes(stmt, col)) {
+                                bytes.push(p.add(j).read())
+                            }
+                            if ty == 3 {
+                                row.push(Value.Text(String.from_utf8(bytes) ?? String()))
+                            } else {
+                                row.push(Value.Blob(bytes))
+                            }
+                        },
+                        _ => row.push(Value.Null),
+                    }
+                }
+                rows.push(row)
+            }
+        }
+    }
+}
