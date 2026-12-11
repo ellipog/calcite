@@ -31,13 +31,14 @@ import plugin.abi_v1.{
 }
 import plugin.local_sql.{Database}
 import server.link.{Link}
-import std.fs.{Kind, append, kind, list, make_dir_all, read, remove_file, rename, write}
+import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Address, Conn, Event, Ip, Net, Udp}
 import std.path
 import std.sqlite.{Value}
+import std.text.mutf8
 import std.thread.{Task}
 
 /// The most operations a plugin may have in flight at once.
@@ -146,7 +147,7 @@ fn unsigned(b: List<i8>) -> List<u8> {
 pub fn failure(why: String) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     m.insert(String("ok"), Tag.Byte(0))
-    m.insert(String("error"), Tag.String(why.copy()))
+    m.insert(String("error"), Tag.String(if mutf8.encoded_len(why) > 65535 { String("error message too long") } else { why.copy() }))
     return nbt_bytes(Tag.Compound(m))
 }
 
@@ -219,6 +220,11 @@ pub fn sandboxed(root: String, rel: String) -> String? {
         return none
     }
     var at = root.copy()
+    match kind(root) {
+        ok(some(Kind.Dir)) => {},
+        ok(none) => {},
+        _ => return none,
+    }
     for part in rel.split("/") {
         at = path.join(at, part.copy())
         match kind(at.copy()) {
@@ -345,7 +351,7 @@ pub fn host_port(address: String) -> (String, u16)? {
 // cancel one, to hand over what's completed, or to stop.
 enum Command {
     Http(u64, HttpAsk)
-    File(u64, u32, String, List<u8>)
+    File(u64, u32, String, String, List<u8>)
     Sql(u64, String, String, List<Value>)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
@@ -364,7 +370,7 @@ enum Live {
 
 // A file operation or a statement for the worker, with its operation's handle.
 enum Job {
-    File(u64, u32, String, List<u8>)
+    File(u64, u32, String, String, List<u8>)
     Sql(u64, String, String, List<Value>)
 }
 
@@ -384,7 +390,7 @@ impl Task for Worker {
         var dbs = Map<String, Database>()
         while let job = me.jobs.wait() {
             match job {
-                Job.File(h, op, file, data) => me.back.send((h, file_job(op, file, data))),
+                Job.File(h, op, root, rel, data) => me.back.send((h, file_job(op, root, rel, data))),
                 Job.Sql(h, db, sql, params) => {
                     if not dbs.contains(db) {
                         match Database.open(db.copy()) {
@@ -479,7 +485,7 @@ impl DriverState {
     fn start(mut self, c: own Command) {
         match c {
             Command.Http(h, ask) => self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES))),
-            Command.File(h, op, file, data) => self.job(Job.File(h, op, file, data)),
+            Command.File(h, op, root, rel, data) => self.job(Job.File(h, op, root, rel, data)),
             Command.Sql(h, db, sql, params) => self.job(Job.Sql(h, db, sql, params)),
             Command.Socket(h, k, address) => self.open(h, k, address),
             Command.Send(h, data) => self.send(h, data),
@@ -687,7 +693,8 @@ fn response_of(req: mut Request) -> List<u8> {
     }
 }
 
-fn file_job(op: u32, file: String, data: List<u8>) -> List<u8> {
+fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
+    let file = sandboxed(root, rel) else return failure(String("path outside plugin folder"))
     if op == FILE_OP_READ {
         return match read(file) {
             ok(b) => if b.len() > MAX_BYTES { failure(String("the file is too big to read")) } else { success(some(b)) },
@@ -721,13 +728,24 @@ fn file_job(op: u32, file: String, data: List<u8>) -> List<u8> {
     }
     // Replaced whole: written beside it, then moved over it.
     let temp = "{file}.calcite-tmp"
-    if let err(e) = write(temp.copy(), data) {
+    let handle = match create_new(temp.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => return failure("{e}"),
+    }
+    if let err(e) = finish_write(handle, temp, file, data) {
+        if let err(_) = remove_file(temp) {}
         return failure("{e}")
     }
-    return match rename(temp, file) {
-        ok => success(none),
-        err(e) => failure("{e}"),
+    return success(none)
+}
+
+fn finish_write(handle: own File, temp: String, file: String, data: List<u8>) ! FsError {
+    if let err(e) = handle.write_parts([(0u64, data.copy())], false) {
+        if let err(_) = handle.close() {}
+        fail e
     }
+    try handle.close()
+    try rename(temp, file)
 }
 
 fn sql_job(db: Database, sql: String, params: List<Value>) -> List<u8> {
@@ -739,6 +757,11 @@ fn sql_job(db: Database, sql: String, params: List<Value>) -> List<u8> {
     for row in rows {
         var values = List<Tag>()
         for v in row {
+            if let Value.Text(s) = v {
+                if mutf8.encoded_len(s) > 65535 {
+                    return failure(String("SQL text too long for NBT"))
+                }
+            }
             values.push(value_tag(v))
         }
         table.push(Tag.List(values))
@@ -758,6 +781,7 @@ struct Op {
     callback: u32
     socket: bool
     last: List<u8>?
+    start_failure: List<u8>? = none
     // Whether it's ended: a one-off with its result, or a socket closed.
     ended: bool
 }
@@ -1155,8 +1179,7 @@ impl AsyncIo {
 
     fn fail_start(mut self, h: u64, plugin: String, callback: u32, socket: bool, why: String) {
         self.add(h, plugin, callback, socket)
-        self.ops[h].last = some(failure(why))
-        self.ops[h].ended = true
+        self.ops[h].start_failure = some(failure(why))
     }
 
     fn start_http(mut self, h: u64, plugin: String, callback: u32, ask: HttpAsk) {
@@ -1169,12 +1192,13 @@ impl AsyncIo {
             self.add(h, plugin, callback, false)
             return
         }
-        let file = sandboxed(self.folder(plugin), rel) else {
+        let root = self.folder(plugin)
+        if sandboxed(root, rel) == none {
             self.fail_start(h, plugin, callback, false, String("path outside plugin folder"))
             return
         }
         self.add(h, plugin, callback, false)
-        self.tell(Command.File(h, op, file, data.copy()))
+        self.tell(Command.File(h, op, root, rel.copy(), data.copy()))
     }
 
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
@@ -1184,8 +1208,7 @@ impl AsyncIo {
         }
         let folder = self.folder(plugin)
         if let err(e) = make_dir_all(folder.copy()) {
-            self.ops[h].last = some(failure("{e}"))
-            self.ops[h].ended = true
+            self.ops[h].start_failure = some(failure("{e}"))
             return
         }
         self.tell(Command.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy()))
@@ -1202,8 +1225,8 @@ impl AsyncIo {
         var out = List<(u64, List<u8>, bool)>()
         // Ones that failed as they started.
         for (h, op) in self.ops {
-            if op.ended and op.last != none and not self.finished.contains(h) {
-                out.push((h, op.last.copy() ?? List<u8>(), true))
+            if let bytes = op.start_failure {
+                out.push((h, bytes.copy(), true))
             }
         }
         if let t = mut self.to {

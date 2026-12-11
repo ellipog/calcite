@@ -16,7 +16,7 @@ import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
-import std.fs.{exists, make_dir_all, make_link, remove_dir_all, temp_dir, write}
+import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
@@ -265,6 +265,57 @@ impl Runner {
         }
         panic("{what}: {self.seen.len()} of {want} completions came")
     }
+}
+
+fn startup_failure(plugins: String, action: Act) {
+    var tape = MemoryTape.recording()
+    var expected = List<String>()
+    for replay in [false, true] {
+        var r = Runner { io: AsyncIo.new(plugins.copy(), replay), tape: tape.copy(), ops: [], script: [], seen: [] }
+        r.act(action.copy())
+        var out = List<u8>()
+        same(r.io.result(String("homes"), r.ops[0], mut out), STATUS_PENDING, "startup failure before cut")
+        r.act(Act.Cut)
+        check(r.seen.len() == 1 and r.seen[0].contains("ok:0b"), String("startup failure at cut"))
+        if replay {
+            check(r.seen == expected, String("same startup failure on replay"))
+        } else {
+            expected = r.seen.copy()
+            tape = MemoryTape.replaying(r.tape.kept.copy())
+        }
+        r.io.stop()
+    }
+}
+
+fn worker_failures(dir: String) {
+    let plugins = "{dir}/worker"
+    let root = "{plugins}/homes"
+    make_dir_all(root.copy())!
+    write("{dir}/blocked", [])!
+    startup_failure("{dir}/blocked", Act.Sql(String("SELECT 1"), []))
+    var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    let temp = "{root}/note.calcite-tmp"
+    write(temp, "mine".to_bytes())!
+    r.live(Act.File(FILE_OP_WRITE, String("note"), "other".to_bytes()))
+    r.until(1, "existing temp")
+    check(r.seen[0].contains("ok:0b") and read(temp)! == "mine".to_bytes() and not exists("{root}/note"), String("existing temp preserved"))
+    let outside = "{dir}/outside.txt"
+    let link = "{root}/linked.calcite-tmp"
+    write(outside, "outside".to_bytes())!
+    if let ok = make_link(outside.copy(), link.copy()) {
+        startup_failure(plugins, Act.File(FILE_OP_READ, String("linked.calcite-tmp"), []))
+        r.live(Act.File(FILE_OP_WRITE, String("linked"), "other".to_bytes()))
+        r.until(1, "linked temp")
+        check(r.seen[1].contains("ok:0b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and not exists("{root}/linked"), String("link and target preserved"))
+    }
+    // Each NUL takes two bytes in modified UTF-8.
+    r.live(Act.Sql(String("SELECT CAST(zeroblob(32768) AS TEXT)"), []))
+    r.until(1, "oversized text")
+    check(r.seen[r.seen.len() - 1].contains("SQL text too long"), "oversized text rejected: {r.seen}")
+    r.live(Act.Sql(String("SELECT 7, 'ok', NULL, x'01', 1.5"), []))
+    r.until(1, "mixed row after failure")
+    check(r.seen[r.seen.len() - 1].contains(#"rows:[[{int:7L},{text:"ok"},{},{blob:[B;1B]},{real:1.5"#), "mixed row: {r.seen}")
+    r.io.stop()
 }
 
 fn confined_sql(dir: String) {
@@ -682,6 +733,7 @@ fn batched_socket_messages(dir: String) {
 pub fn main() {
     let dir = temp_dir()!
     confined_sql(dir)
+    worker_failures(dir)
     checks(dir.copy())
     recorded_and_replayed(dir.copy())
     regions_and_link(dir.copy())
