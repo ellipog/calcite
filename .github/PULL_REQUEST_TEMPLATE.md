@@ -8,7 +8,7 @@
 
 ## Performance
 
-<!-- If this changes speed, tick time, memory, or startup: before/after numbers and a chart generated with `cd site && bun run chart` (see CONTRIBUTING.md). Remove if not applicable. -->
+<!-- Required for performance PRs (speed, tick time, memory, or startup; enforced by PR standards CI): include before/after measurements and an embedded chart rendered with `cd site && bun run chart` (host PNGs on the `media` branch under `<branch>/`, your fork's `media` branch, or attach to the PR; see CONTRIBUTING.md). Remove this section if not applicable. -->
 
 ## Verification
 
@@ -17,6 +17,7 @@
 ## Checklist
 
 - [ ] Plain-English summary at the top
+- [ ] Performance chart rendered with `cd site && bun run chart` and embedded in `## Performance` (or N/A for non-performance changes)
 - [ ] Added or updated tests covering the change (or N/A for docs-only changes)
 - [ ] Ran the relevant tests and checks to verify nothing broke
 - [ ] `calx fmt --check` passes on changed Calx files (or N/A)
