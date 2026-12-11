@@ -51,7 +51,7 @@ Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studi
 1. **Stable C-ABI shared library / `--plugin` build mode ([CLX-390](https://acta.aaenz.no/aaen-studios/clx#CLX-390), [CLX-620](https://acta.aaenz.no/aaen-studios/clx#CLX-620)):**
    - Unlike `calx build --lib` (D123, which shares the host's internal runtime table and rejects plugins built with a different `calx` version), `calx build --plugin` (built on `--cdylib`) emits a standalone shared library exporting C-ABI symbols against the versioned `calcite_v1` host table.
    - Delivers real D35 semver stability across different Calx compiler and Calcite server builds.
-   - Enforces `--safe-only` by default: forbids `unsafe` and `extern` outside blessed `calcite` SDK ABI glue modules, and stamps `trusted_required: bool` into the exported plugin descriptor symbol so Calcite refuses native plugins using `unsafe`/`extern` unless explicitly trusted in server config (D15, D23).
+   - Enforces `--safe-only` by default: forbids `unsafe` and `extern` outside blessed `calcite` SDK ABI glue modules, and stamps `trusted_required: bool` into the exported plugin descriptor. Calcite checks this flag after opening the library. Opening can run constructors, so prebuilt native libraries require `trusted-plugins` even for descriptor inspection (D15, D23, D2278).
 2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
    - Region and worldgen worker dispatches use a scratch/arena heap reset after each dispatch (near-zero allocation overhead, nothing leaked on panic).
    - Global plugin instances use a dedicated plugin heap destroyed wholesale on panic, disable, or hot reload.
@@ -204,7 +204,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
   ├── data/                    # optional Minecraft data pack
   └── assets/                  # optional resource pack entries
   ```
-- **Dev convenience:** loose `.so`/`.dll`/`.dylib`/`.wasm` files load directly from `plugins/`. Opt-in source-plugin compilation (`compile-source-plugins=false` default, enabled in dev / `--dev`) hashes the source tree + locally cached SDK, caches outputs in `cache/plugins/<hash>`, and compiles with `--plugin --safe-only` unless trusted.
+- **Dev builds:** `compile-source-plugins` (off by default) or `--dev` enables compilation, not trust. `trusted-source-plugins` permits local `--plugin --safe-only` builds and verified cache hits for listed IDs, without extra host capabilities. This is not a sandbox: Calx still permits standard library file and process access. Full `trusted-plugins` trust permits `--allow-unsafe` builds and is required for all prebuilt libraries, including copies of local builds.
 - **Capabilities and default budgets (all configurable in `calcite.properties` / `plugins/capabilities.toml`):**
   - Tick handler budget: **10 ms** default per plugin per tick.
   - Worldgen chunk-stage budget: **500 ms** default per chunk stage.

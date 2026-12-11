@@ -68,6 +68,9 @@ import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
+import plugin.capabilities.{Budgets, parse_trusted}
+import plugin.loader.{PluginHost, Settings}
+import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
@@ -101,7 +104,7 @@ import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
-import std.env.{args, os}
+import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.io.{is_terminal}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
@@ -2707,6 +2710,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
     // recording had meanwhile.
+    // Plugins load before the world, so what they register is there as it loads (CAL-1563).
+    var plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), network), [])
+    plugin_notices(mut plugins, mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
     if let n = net {
@@ -2716,6 +2722,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
+    plugins.post_listen()
+    plugin_notices(mut plugins, mut network, mut out)
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
     }
@@ -2877,7 +2885,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
 
     if let path = replaying {
-        try replay(mut network, path, mut out)
+        try replay(mut network, mut plugins, path, mut out)
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -2921,7 +2929,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
     var cold_exec = false
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    run(net!, mut network, mut plugins, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    plugins.shutdown()
+    plugin_notices(mut plugins, mut network, mut out)
     if let saved = network.finish_cli_profile() {
         info(mut out, "Wrote profile to {saved}")
     }
@@ -3011,15 +3021,16 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
     return mine
 }
 
-// Replays the rest of the input log at `path`, logging what the server logs, then what the replay
-// found. A replay that went another way than the recording fails, with where it first did.
-fn replay(network: mut Network, path: String, out: mut Log) ! String {
+/// Replays the remaining input, unloading plugins before reporting any divergence.
+pub fn replay(network: mut Network, plugins: mut PluginHost, path: String, out: mut Log) ! String {
     while network.replay_step() {
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
     }
     let report = network.report()
+    plugins.shutdown()
+    plugin_notices(mut plugins, mut network, mut out)
     if not report.same() {
         fail "the replay of {path} went another way: {report.to_string()}"
     }
@@ -3167,7 +3178,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
+fn run(net: Net, network: mut Network, plugins: mut PluginHost, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
@@ -3533,8 +3544,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                     watch = some(s)
                 }
+                plugins.new_tick()
                 network.tick(now)
                 network.sweep(now)
+                if plugins.has_notices() {
+                    plugin_notices(mut plugins, mut network, mut out)
+                }
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
                 network.tell_keeper()
                 let done = unsafe { Instant.now() }.nanos_since(start)
@@ -3725,5 +3740,43 @@ fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) 
             left == right
         },
         _ => false,
+    }
+}
+
+/// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
+/// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
+pub fn plugin_settings(config: CalciteConfig, dev: bool, network: Network) -> Settings {
+    var s = Settings {}
+    s.compile_source = config.compile_source_plugins or dev
+    s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
+    s.trusted = parse_trusted(config.trusted_plugins.copy())
+    s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
+    s.fault_limit = config.plugin_fault_limit
+    s.fault_window_seconds = config.plugin_fault_window_seconds
+    if let calx = variable("CALX") {
+        if not calx.is_empty() {
+            s.calx = calx
+        }
+    }
+    s.quarantined = network.quarantined_plugins()
+    return s
+}
+
+// Logs what the plugin host has to say, and tells the operators in play, each in their own
+// language, of a plugin disabled for its faults (CAL-1563).
+fn plugin_notices(plugins: mut PluginHost, network: mut Network, out: mut Log) {
+    let limit = usize.wrap(plugins.settings.fault_limit)
+    let window = plugins.settings.fault_window_seconds
+    for n in plugins.take_notices() {
+        for e in entries(n.copy(), out.locale(), limit, window) {
+            out.entry(String("Server thread"), e)
+        }
+        if ops_chat(n.copy(), Locale.En, window) != none {
+            var texts = List<String>()
+            for loc in Locale.all() {
+                texts.push(ops_chat(n.copy(), loc, window) ?? String())
+            }
+            network.tell_ops(texts)
+        }
     }
 }

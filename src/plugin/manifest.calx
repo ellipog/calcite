@@ -1,0 +1,442 @@
+/// A plugin's `plugin.toml` (P7.2, CAL-1563): its ID, its version, the `calcite_v1` version it was
+/// built against, the Minecraft version and protocols it's pinned to, the plugins it depends on
+/// with the versions it takes, and the capabilities it asks for.
+///
+/// ```toml
+/// id = "homes"
+/// name = "Homes"
+/// version = "0.1.0"
+/// api_version = "1.0"
+/// mc_version = "26.3"
+/// protocol = [775]
+/// main = "homes.calx"
+/// capabilities = ["commands", "persistence"]
+///
+/// [dependencies]
+/// economy = "^1.2"
+///
+/// [soft-dependencies]
+/// maps = "*"
+/// ```
+///
+/// Versions are semver (`MAJOR.MINOR.PATCH`, with an optional `-pre` and `+build`). A requirement
+/// is one or more comparisons joined by commas, each `^1.2` (the default for a bare version),
+/// `~1.2.3`, `=1.2.3`, `>=1.0`, `>1`, `<=2`, `<2.0.0` or `*`, as Cargo reads them. A plugin is
+/// refused when its `api_version` has another major version than the host's (D35).
+module plugin.manifest
+
+import plugin.abi_v1.{ABI_MAJOR}
+import std.toml
+import std.toml.{Toml}
+
+/// A semver version.
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    /// The pre-release after `-`, empty for a release. Build metadata after `+` is dropped, as
+    /// it doesn't take part in comparing.
+    pub pre: String = String()
+}
+
+impl Version {
+    /// `text` as a version: `1`, `1.2` and `1.2.3`, each with an optional `-pre` and `+build`.
+    /// Missing parts are 0.
+    pub fn parse(text: String) -> Version ! String {
+        var t = text.trim()
+        if t.starts_with("v") {
+            t = t[1..].copy()
+        }
+        if let plus = t.find("+") {
+            t = t[..plus].copy()
+        }
+        var pre = String()
+        if let dash = t.find("-") {
+            pre = t[dash + 1..].copy()
+            t = t[..dash].copy()
+            if pre.is_empty() {
+                fail "`{text}` isn't a version: nothing after `-`"
+            }
+        }
+        let parts = t.split(".")
+        if parts.is_empty() or parts.len() > 3 {
+            fail "`{text}` isn't a version, such as 1.2.3"
+        }
+        var nums: List<u64> = []
+        for p in parts {
+            let n = u64.parse(p.copy()) else fail "`{text}` isn't a version, such as 1.2.3"
+            nums.push(n)
+        }
+        while nums.len() < 3 {
+            nums.push(0)
+        }
+        return Version { major: nums[0], minor: nums[1], patch: nums[2], pre: pre }
+    }
+
+    /// -1, 0 or 1 as `self` is before, the same as or after `other`, by semver's precedence: a
+    /// pre-release is before its release, and pre-releases compare by their dotted parts,
+    /// numbers before words.
+    pub fn compare(self, other: Version) -> i32 {
+        if self.major != other.major {
+            return if self.major < other.major { -1 } else { 1 }
+        }
+        if self.minor != other.minor {
+            return if self.minor < other.minor { -1 } else { 1 }
+        }
+        if self.patch != other.patch {
+            return if self.patch < other.patch { -1 } else { 1 }
+        }
+        if self.pre == other.pre {
+            return 0
+        }
+        if self.pre.is_empty() {
+            return 1
+        }
+        if other.pre.is_empty() {
+            return -1
+        }
+        let a = self.pre.split(".")
+        let b = other.pre.split(".")
+        var i: usize = 0
+        while i < a.len() and i < b.len() {
+            let c = compare_pre(a[i].copy(), b[i].copy())
+            if c != 0 {
+                return c
+            }
+            i += 1
+        }
+        return if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+    }
+}
+
+impl Display for Version {
+    fn show(self) {
+        print("{self.major}.{self.minor}.{self.patch}")
+        if not self.pre.is_empty() {
+            print("-{self.pre}")
+        }
+    }
+}
+
+// One dotted part of two pre-releases: numbers by value, before words, and words by their bytes.
+fn compare_pre(a: String, b: String) -> i32 {
+    let na = u64.parse(a.copy())
+    let nb = u64.parse(b.copy())
+    if let x = na {
+        if let y = nb {
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+        return -1
+    }
+    if nb != none {
+        return 1
+    }
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// How one comparison in a requirement compares.
+pub enum Op {
+    /// `=`: exactly this version.
+    Exact
+    /// `>`.
+    Greater
+    /// `>=`.
+    AtLeast
+    /// `<`.
+    Less
+    /// `<=`.
+    AtMost
+    /// `~`: this version, up to the next minor version (or major, given only a major).
+    Tilde
+    /// `^`, or a bare version: up to the next version that changes the leftmost part that isn't 0.
+    Caret
+    /// `*`: any version.
+    Any
+}
+
+/// One comparison: an operator and the version it's against, with how many of its parts were
+/// written. A missing part isn't the same bound as an explicit zero.
+pub struct Comparator {
+    pub op: Op
+    pub version: Version
+    pub parts: usize
+}
+
+impl Comparator {
+    /// Whether `v` meets this comparison on its own.
+    pub fn matches(self, v: Version) -> bool {
+        return self.accepts(v) and (v.pre.is_empty() or self.admits_pre(v))
+    }
+
+    fn admits_pre(self, v: Version) -> bool {
+        let w = self.version.copy()
+        return self.parts == 3 and not w.pre.is_empty() and w.major == v.major and w.minor == v.minor and w.patch == v.patch
+    }
+
+    // Compare only the components written: 1.2.3 equals =1.2, so isn't >1.2.
+    fn accepts(self, v: Version) -> bool {
+        let w = self.version.copy()
+        let prefix = w.major == v.major and (self.parts < 2 or w.minor == v.minor)
+        let partial = self.parts < 3 and prefix
+        let c = if partial { 0 } else { v.compare(w) }
+        let exact = c == 0 and v.pre == w.pre
+        return match self.op {
+            Op.Exact => exact,
+            Op.Greater => c > 0,
+            Op.AtLeast => c > 0 or exact,
+            Op.Less => c < 0,
+            Op.AtMost => c < 0 or exact,
+            Op.Any => true,
+            Op.Tilde => prefix and (c > 0 or exact),
+            Op.Caret => {
+                let same_minor = w.major != 0 or self.parts < 2 or v.minor == w.minor
+                let same_patch = w.major != 0 or w.minor != 0 or self.parts < 3 or v.patch == w.patch
+                c >= 0 and v.major == w.major and same_minor and same_patch
+            },
+        }
+    }
+}
+
+/// A version requirement: comparisons a version must all meet.
+pub struct VersionReq {
+    pub all: List<Comparator>
+    /// As it was written.
+    pub text: String
+}
+
+impl VersionReq {
+    /// `text` as a requirement, such as `^1.2`, `>=1.0, <2` or `*`. Empty is `*`.
+    pub fn parse(text: String) -> VersionReq ! String {
+        var all: List<Comparator> = []
+        let whole = text.trim()
+        if whole.is_empty() or whole == "*" {
+            return VersionReq { all: [Comparator { op: Op.Any, version: Version { major: 0, minor: 0, patch: 0 }, parts: 0 }], text: String("*") }
+        }
+        for raw in whole.split(",") {
+            let part = raw.trim()
+            if part.is_empty() {
+                fail "`{text}` isn't a version requirement: an empty part"
+            }
+            var op = Op.Caret
+            var rest = part.copy()
+            for (sign, o) in [(">=", Op.AtLeast), ("<=", Op.AtMost), (">", Op.Greater), ("<", Op.Less), ("=", Op.Exact), ("~", Op.Tilde), ("^", Op.Caret)] {
+                if part.starts_with(sign) {
+                    op = o
+                    rest = part[sign.len()..].trim()
+                    break
+                }
+            }
+            if rest == "*" {
+                all.push(Comparator { op: Op.Any, version: Version { major: 0, minor: 0, patch: 0 }, parts: 0 })
+                continue
+            }
+            let core = if let dash = rest.find("-") { rest[..dash].copy() } else { rest.copy() }
+            let parts = core.split(".").len()
+            let v = match Version.parse(rest) {
+                ok(v) => v,
+                err(_) => fail "`{text}` isn't a version requirement, such as ^1.2 or >=1.0, <2",
+            }
+            all.push(Comparator { op: op, version: v, parts: parts })
+        }
+        return VersionReq { all: all, text: whole }
+    }
+
+    /// All bounds must hold, but only one needs to opt in to this release's pre-releases.
+    pub fn matches(self, v: Version) -> bool {
+        var eligible = v.pre.is_empty()
+        for c in self.all {
+            if not c.accepts(v) {
+                return false
+            }
+            eligible = eligible or c.admits_pre(v)
+        }
+        return eligible
+    }
+}
+
+/// A plugin another depends on.
+pub struct Dependency {
+    pub id: String
+    pub req: VersionReq
+    /// A soft dependency: loaded first where it's there, and not needed.
+    pub soft: bool
+}
+
+/// A plugin's `plugin.toml`.
+pub struct Manifest {
+    pub id: String
+    pub name: String
+    pub version: Version
+    /// The `calcite_v1` version it was built against.
+    pub api_major: u32
+    pub api_minor: u32
+    /// The Minecraft version it's pinned to, empty for any.
+    pub mc_version: String = String()
+    /// The protocol versions its raw packet calls are pinned to, empty for none (D35).
+    pub protocol: List<i64> = List<i64>()
+    /// A source plugin's main file, beside its calx.toml.
+    pub main: String = String()
+    pub depends: List<Dependency> = List<Dependency>()
+    /// The capabilities it asks for, by name.
+    pub capabilities: List<String> = List<String>()
+}
+
+/// The most bytes a plugin's ID has.
+pub const ID_MAX: usize = 64
+
+/// Why `id` can't be a plugin's ID, or none: 1 to 64 bytes of lowercase ASCII letters, digits,
+/// `_` and `-`, starting with a letter.
+pub fn id_problem(id: String) -> String? {
+    if id.is_empty() or id.len() > ID_MAX {
+        return some("`{id}` isn't a plugin ID: it's 1 to {ID_MAX} characters")
+    }
+    let bytes = id.to_bytes()
+    if not (bytes[0] >= b'a' and bytes[0] <= b'z') {
+        return some("`{id}` isn't a plugin ID: it starts with a lowercase letter")
+    }
+    for b in bytes {
+        let allowed = (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-'
+        if not allowed {
+            return some("`{id}` isn't a plugin ID: it has only lowercase letters, digits, `_` and `-`")
+        }
+    }
+    return none
+}
+
+/// Why `main` can't be a source plugin's main file, or none: a relative `.calx` path without `..`,
+/// a drive letter, or a leading `-`, `/` or `\`.
+pub fn main_problem(main: String) -> String? {
+    if main.is_empty() {
+        return some(String("`main` can't be empty"))
+    }
+    if main.starts_with("-") {
+        return some("`{main}` isn't a valid `main` file: it can't start with `-`")
+    }
+    if main.starts_with("/") or main.starts_with("\\") or main.contains(":") {
+        return some("`{main}` isn't a valid `main` file: it must be a relative path")
+    }
+    for part in main.replace("\\", "/").split("/") {
+        if part == ".." or part.is_empty() {
+            return some("`{main}` isn't a valid `main` file: it can't leave the plugin folder")
+        }
+    }
+    if not main.ends_with(".calx") {
+        return some("`{main}` isn't a valid `main` file: it must end with `.calx`")
+    }
+    return none
+}
+
+impl Manifest {
+    /// A manifest from `text`, a plugin.toml.
+    pub fn parse(text: String) -> Manifest ! String {
+        let doc = match toml.parse(text) {
+            ok(d) => d,
+            err(e) => fail "plugin.toml: {e}",
+        }
+        let id = try required_str(doc, "id")
+        if let p = id_problem(id.copy()) {
+            fail "plugin.toml: {p}"
+        }
+        let name = optional_str(doc, "name") ?? id.copy()
+        let version = match Version.parse(try required_str(doc, "version")) {
+            ok(v) => v,
+            err(e) => fail "plugin.toml: version: {e}",
+        }
+        let api = try required_str(doc, "api_version")
+        let (api_major, api_minor) = try api_of(api)
+        var m = Manifest { id: id, name: name, version: version, api_major: api_major, api_minor: api_minor }
+        m.mc_version = optional_str(doc, "mc_version") ?? String()
+        if let mv = doc.get(String("main")) {
+            let main_text = mv.as_str() else fail "plugin.toml: `main` is text"
+            if let p = main_problem(main_text.copy()) {
+                fail "plugin.toml: {p}"
+            }
+            m.main = main_text
+        }
+        if let p = doc.get(String("protocol")) {
+            match p {
+                Toml.Int(n) => m.protocol.push(n),
+                Toml.Array(items) => {
+                    for item in items {
+                        let n = item.as_i64() else fail "plugin.toml: protocol is a protocol number or a list of them"
+                        m.protocol.push(n)
+                    }
+                },
+                _ => fail "plugin.toml: protocol is a protocol number or a list of them",
+            }
+        }
+        if let c = doc.get(String("capabilities")) {
+            let items = match c {
+                Toml.Array(items) => items,
+                _ => fail "plugin.toml: capabilities is a list of names",
+            }
+            for item in items {
+                let n = item.as_str() else fail "plugin.toml: capabilities is a list of names"
+                if not m.capabilities.contains(n.copy()) {
+                    m.capabilities.push(n)
+                }
+            }
+        }
+        for (key, soft) in [("dependencies", false), ("soft-dependencies", true)] {
+            let table = doc.get(String(key)) else continue
+            let entries = match table {
+                Toml.Table(t) => t,
+                _ => fail "plugin.toml: [{key}] is a table of plugin IDs and version requirements",
+            }
+            for (dep, req) in entries {
+                if let p = id_problem(dep.copy()) {
+                    fail "plugin.toml: [{key}]: {p}"
+                }
+                if dep == m.id {
+                    fail "plugin.toml: [{key}]: a plugin can't depend on itself"
+                }
+                let req_text = req.as_str() else fail "plugin.toml: [{key}] {dep}: a version requirement, such as \"^1.2\""
+                let r = match VersionReq.parse(req_text) {
+                    ok(r) => r,
+                    err(e) => fail "plugin.toml: [{key}] {dep}: {e}",
+                }
+                for d in m.depends {
+                    if d.id == dep {
+                        fail "plugin.toml: {dep} is listed twice in [dependencies] and [soft-dependencies]"
+                    }
+                }
+                m.depends.push(Dependency { id: dep.copy(), req: r, soft: soft })
+            }
+        }
+        return m
+    }
+
+    /// The declared version if its major is incompatible. New slots are optional (D35).
+    pub fn api_problem(self) -> (u32, u32)? {
+        if self.api_major != ABI_MAJOR {
+            return some((self.api_major, self.api_minor))
+        }
+        return none
+    }
+}
+
+/// `text`, such as `1.0` or `1`, as a `calcite_v1` major and minor version.
+pub fn api_of(text: String) -> (u32, u32) ! String {
+    let parts = text.trim().split(".")
+    if parts.is_empty() or parts.len() > 2 {
+        fail "plugin.toml: api_version is the calcite_v1 version, such as \"1.0\""
+    }
+    let major = u32.parse(parts[0].copy()) else fail "plugin.toml: api_version is the calcite_v1 version, such as \"1.0\""
+    var minor: u32 = 0
+    if parts.len() == 2 {
+        let n = u32.parse(parts[1].copy()) else fail "plugin.toml: api_version is the calcite_v1 version, such as \"1.0\""
+        minor = n
+    }
+    return (major, minor)
+}
+
+fn required_str(doc: Toml, key: str) -> String ! String {
+    let v = doc.get(String(key)) else fail "plugin.toml: `{key}` is missing"
+    let s = v.as_str() else fail "plugin.toml: `{key}` is text"
+    return s
+}
+
+fn optional_str(doc: Toml, key: str) -> String? {
+    let v = doc.get(String(key)) else return none
+    return v.as_str()
+}

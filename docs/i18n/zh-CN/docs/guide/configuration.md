@@ -98,3 +98,33 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`（`--no-backup` 可跳过），并在插件商店上线后包含插件升级（`--no-plugins` 可跳过），随后向玩家发送新版本提示并启动升级后的二进制。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
 版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
+
+## 插件 {#plugins}
+
+插件放在 `server.properties` 旁边的 `plugins/` 中：
+
+| 内容 | 加载方式 |
+| --- | --- |
+| `name.calcite` | 插件包：一个 zip，包含 `plugin.toml`、`native/<系统>.so`、`.dll` 或 `.dylib`，以及可选的 `plugin.wasm`、`src/`、`data/` 和 `assets/` |
+| `name.so`、`name.dll`、`name.dylib` | 原生库；如有 `plugin.toml`，以 `name.toml` 的形式放在旁边 |
+| 含 `plugin.toml` 和 `calx.toml` 的文件夹 | 受信任的源码；开启 `compile-source-plugins` 或以 `--dev` 启动时构建，并缓存到 `cache/plugins/` |
+
+插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
+
+服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件崩溃或超出 `plugin-tick-budget-ms` 时只会停止该插件，不会影响服务端，并写出 `crash-reports/plugin-<时间>-<id>.txt`。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
+
+插件无法自动获得的权限在 `plugins/capabilities.toml` 中授予，也可以为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得所请求的全部权限。
+
+开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
+
+`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。

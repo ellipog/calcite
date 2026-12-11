@@ -1,0 +1,243 @@
+/// What a plugin may do (P7.4, CAL-1563, D15): the capabilities it's granted from those its
+/// `plugin.toml` asks for, whether it's trusted to run `unsafe` native code, and its budgets.
+///
+/// A capability the ABI marks `granted` is granted on request. The others need the operator, in
+/// `plugins/capabilities.toml`:
+///
+/// ```toml
+/// [plugins.homes]
+/// grant = ["console"]
+/// deny = ["files"]
+/// tick-budget-ms = 20
+/// worldgen-budget-ms = 1000
+/// heap-mb = 512
+/// ```
+///
+/// `deny` takes away one granted on request. A plugin listed in `trusted-plugins` in
+/// calcite.properties may load a prebuilt native library and is compiled from source
+/// with `--allow-unsafe`; since such code can
+/// reach anything, it's also granted every capability it asks for.
+module plugin.capabilities
+
+import plugin.abi_v1.{CAPS_GRANTED}
+import std.fs.{kind, read_text}
+import std.toml
+import std.toml.{Toml}
+
+/// The operator's file, in `plugins/`.
+pub const CAPABILITIES_FILE: str = "capabilities.toml"
+
+/// Each capability's name, at its bit.
+pub const CAPABILITY_NAMES: [str; 18] = [
+    "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
+    "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
+    "modded_clients",
+]
+
+/// The default tick handler budget, in milliseconds a plugin may run each tick.
+pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
+/// The default worldgen budget, in milliseconds a plugin may run each chunk stage.
+pub const DEFAULT_WORLDGEN_BUDGET_MS: i32 = 500
+/// The default plugin heap, in MiB.
+pub const DEFAULT_HEAP_MB: i32 = 256
+
+/// The bit of the capability named `name`, or none for a name the ABI doesn't have.
+pub fn capability_bit(name: String) -> u32? {
+    for i in 0usize..CAPABILITY_NAMES.len() {
+        if name == CAPABILITY_NAMES[i] {
+            return some(u32.wrap(i))
+        }
+    }
+    return none
+}
+
+/// The names of the capabilities in `set`, in bit order.
+pub fn capability_names(set: u64) -> List<String> {
+    var out: List<String> = []
+    for i in 0usize..CAPABILITY_NAMES.len() {
+        if ((set >> u64(i)) & 1) != 0 {
+            out.push(String(CAPABILITY_NAMES[i]))
+        }
+    }
+    return out
+}
+
+/// How long a plugin's calls may run, and how much it may allocate.
+pub struct Budgets {
+    /// Milliseconds a tick's call may take.
+    pub tick_ms: i32 = DEFAULT_TICK_BUDGET_MS
+    /// Milliseconds a worldgen chunk stage's call may take.
+    pub worldgen_ms: i32 = DEFAULT_WORLDGEN_BUDGET_MS
+    /// MiB its heap may hold.
+    pub heap_mb: i32 = DEFAULT_HEAP_MB
+}
+
+/// What the operator's file says of one plugin.
+pub struct Grant {
+    pub grant: List<String> = List<String>()
+    pub deny: List<String> = List<String>()
+    pub tick_ms: i32? = none
+    pub worldgen_ms: i32? = none
+    pub heap_mb: i32? = none
+}
+
+/// What a plugin asked for and what it got.
+pub struct Decision {
+    /// The capabilities it's granted, one bit each.
+    pub granted: u64
+    /// Those it asked for and wasn't granted, by name.
+    pub denied: List<String>
+    /// Names it asked for that the ABI doesn't have.
+    pub unknown: List<String>
+}
+
+/// The operator's policy: trusted plugins, grants and budgets.
+pub struct Policy {
+    pub trusted: List<String> = List<String>()
+    pub grants: List<(String, Grant)> = List<(String, Grant)>()
+    pub defaults: Budgets = Budgets {}
+}
+
+/// `trusted-plugins`: plugin IDs separated by commas or spaces.
+pub fn parse_trusted(setting: String) -> List<String> {
+    var out: List<String> = []
+    for raw in setting.replace(",", " ").split(" ") {
+        let id = raw.trim()
+        if not id.is_empty() and not out.contains(id.copy()) {
+            out.push(id)
+        }
+    }
+    return out
+}
+
+impl Policy {
+    /// The policy in `capabilities.toml` at `file`, empty where there's no file.
+    pub fn load(file: String, trusted: own List<String>, defaults: Budgets) -> Policy ! String {
+        match kind(file) {
+            ok(none) => return Policy { trusted: trusted, defaults: defaults },
+            ok(some(_)) => {},
+            err(e) => fail "{file}: {e}",
+        }
+        let text = match read_text(file.copy()) {
+            ok(some(t)) => t,
+            ok(none) => fail "{file} isn't UTF-8",
+            err(e) => fail "{file}: {e}",
+        }
+        return match Policy.parse(text, trusted, defaults) {
+            ok(p) => p,
+            err(e) => fail "{file}: {e}",
+        }
+    }
+
+    /// The policy in `text`, a capabilities.toml.
+    pub fn parse(text: String, trusted: own List<String>, defaults: Budgets) -> Policy ! String {
+        let doc = match toml.parse(text) {
+            ok(d) => d,
+            err(e) => fail "{e}",
+        }
+        var p = Policy { trusted: trusted, defaults: defaults }
+        let plugins = doc.get(String("plugins")) else return p
+        let table = match plugins {
+            Toml.Table(t) => t,
+            _ => fail "[plugins] is a table of plugin IDs",
+        }
+        for (id, value) in table {
+            let entry = match value {
+                Toml.Table(t) => t.copy(),
+                _ => fail "[plugins.{id}] is a table",
+            }
+            var g = Grant {}
+            for (key, v) in entry {
+                if key == "grant" or key == "deny" {
+                    let items = match v {
+                        Toml.Array(items) => items.copy(),
+                        _ => fail "[plugins.{id}] {key} is a list of capability names",
+                    }
+                    for item in items {
+                        let name = item.as_str() else fail "[plugins.{id}] {key} is a list of capability names"
+                        if capability_bit(name.copy()) == none {
+                            fail "[plugins.{id}] {key}: there's no capability `{name}`; there's {list_names()}"
+                        }
+                        if key == "grant" {
+                            g.grant.push(name)
+                        } else {
+                            g.deny.push(name)
+                        }
+                    }
+                } else if key == "tick-budget-ms" {
+                    g.tick_ms = some(try positive(v, id.copy(), key.copy(), 60000))
+                } else if key == "worldgen-budget-ms" {
+                    g.worldgen_ms = some(try positive(v, id.copy(), key.copy(), 600000))
+                } else if key == "heap-mb" {
+                    g.heap_mb = some(try positive(v, id.copy(), key.copy(), 1024))
+                } else {
+                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, tick-budget-ms, worldgen-budget-ms and heap-mb"
+                }
+            }
+            p.grants.push((id.copy(), g))
+        }
+        return p
+    }
+
+    /// Whether `id` is in `trusted-plugins`.
+    pub fn is_trusted(self, id: String) -> bool {
+        return self.trusted.contains(id)
+    }
+
+    fn grant_of(self, id: String) -> Grant? {
+        for (k, g) in self.grants {
+            if k == id {
+                return some(g.copy())
+            }
+        }
+        return none
+    }
+
+    /// What `id`, asking for `requested`, is granted.
+    pub fn decide(self, id: String, requested: List<String>) -> Decision {
+        let g = self.grant_of(id.copy()) ?? Grant {}
+        let trusted = self.is_trusted(id)
+        var d = Decision { granted: 0, denied: [], unknown: [] }
+        for name in requested {
+            let bit = capability_bit(name.copy()) else {
+                d.unknown.push(name.copy())
+                continue
+            }
+            let mask = 1u64 << u64(bit)
+            let allowed = trusted or ((CAPS_GRANTED & mask) != 0 and not g.deny.contains(name.copy())) or g.grant.contains(name.copy())
+            if allowed {
+                d.granted |= mask
+            } else {
+                d.denied.push(name.copy())
+            }
+        }
+        return d
+    }
+
+    /// `id`'s budgets: the operator's for it, else the defaults.
+    pub fn budgets(self, id: String) -> Budgets {
+        var b = self.defaults
+        if let g = self.grant_of(id) {
+            b.tick_ms = g.tick_ms ?? b.tick_ms
+            b.worldgen_ms = g.worldgen_ms ?? b.worldgen_ms
+            b.heap_mb = g.heap_mb ?? b.heap_mb
+        }
+        return b
+    }
+}
+
+fn positive(v: Toml, id: String, key: String, most: i64) -> i32 ! String {
+    let n = v.as_i64() else fail "[plugins.{id}] {key} is a whole number"
+    if n < 1 or n > most {
+        fail "[plugins.{id}] {key} is from 1 to {most}"
+    }
+    return i32.wrap(n)
+}
+
+fn list_names() -> String {
+    var out: List<String> = []
+    for n in CAPABILITY_NAMES {
+        out.push(String(n))
+    }
+    return out.join(", ")
+}
