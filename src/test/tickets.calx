@@ -7,7 +7,7 @@ module test.tickets
 import nbt.tag.{Tag}
 import server.log.{Entry}
 import world.pos.{ChunkPos}
-import world.tickets.{FORCED_LEVEL, Holders, NO_TICKET, NoListener, Ticket, TicketListener, TicketStorage, TicketType}
+import world.tickets.{FORCED_LEVEL, FULL_LEVEL, Holders, NO_TICKET, NoListener, TICKING_LEVEL, Ticket, TicketListener, TicketStorage, TicketType}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -135,10 +135,88 @@ fn reading() {
     check("{read.chunks()} {read.deactivated_chunks()} {ChunkPos { x: -3, z: 4 }.pack()} {shown(lines)}", "[] [{ChunkPos { x: -3, z: 4 }.pack()}] {ChunkPos { x: -3, z: 4 }.pack()} ", "read back, deactivated")
 }
 
+fn anchors_text(s: TicketStorage) -> String {
+    var list = s.non_player_ticking_anchors()
+    list.sort()
+    var out = String()
+    for (x, z, r) in list {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{x},{z}:{r}")
+    }
+    return out
+}
+
+fn non_player_anchors() {
+    var s = TicketStorage.new()
+    var quiet = NoListener {}
+    check("{s.has_non_player_ticking()} {TICKING_LEVEL}", "false 32", "empty storage")
+
+    // Player tickets and non-ticking tickets are excluded from non-player ticking anchors.
+    let p_chunk = ChunkPos { x: 1, z: 2 }.pack()
+    _ = s.add(p_chunk, Ticket.new(TicketType.PlayerSimulation, 21), mut quiet)
+    _ = s.add(p_chunk, Ticket.new(TicketType.PlayerLoading, 31), mut quiet)
+    _ = s.add(ChunkPos { x: 2, z: 2 }.pack(), Ticket.with_radius(TicketType.SpawnSearch, 0), mut quiet)
+    _ = s.add(ChunkPos { x: 3, z: 2 }.pack(), Ticket.new(TicketType.Unknown, FULL_LEVEL), mut quiet)
+    _ = s.add(ChunkPos { x: 4, z: 2 }.pack(), Ticket.new(TicketType.Pregen, FULL_LEVEL), mut quiet)
+    check("{s.has_non_player_ticking()} {anchors_text(s)}", "false ", "player and non-ticking tickets excluded")
+
+    // Forced (31 -> r=1), Portal (30 -> r=2), EnderPearl (31 -> r=1), Dragon (24 -> r=8),
+    // PlayerSpawn (30 -> r=2), including negative coordinates.
+    let f_pos = ChunkPos { x: -12, z: -7 }
+    let pt_pos = ChunkPos { x: 5, z: -3 }
+    let ep_pos = ChunkPos { x: 20, z: 4 }
+    let dr_pos = ChunkPos { x: 0, z: 0 }
+    let sp_pos = ChunkPos { x: -4, z: 9 }
+    _ = s.update_forced(f_pos, true, mut quiet)
+    s.add_with_radius(TicketType.Portal, pt_pos, 3, mut quiet)
+    s.add_with_radius(TicketType.EnderPearl, ep_pos, 2, mut quiet)
+    s.add_with_radius(TicketType.Dragon, dr_pos, 9, mut quiet)
+    s.add_with_radius(TicketType.PlayerSpawn, sp_pos, 3, mut quiet)
+    check("{s.has_non_player_ticking()}", "true", "has non-player ticking")
+    check(anchors_text(s), "-12,-7:1 -4,9:2 0,0:8 5,-3:2 20,4:1", "all five non-player ticking kinds")
+
+    // Overlapping Forced + Portal on the same chunk takes the wider radius (2), then drops back
+    // to 1 when Portal expires through purge_stale.
+    s.add_with_radius(TicketType.Portal, f_pos, 3, mut quiet)
+    check(anchors_text(s), "-12,-7:2 -4,9:2 0,0:8 5,-3:2 20,4:1", "overlapping portal widens forced chunk")
+
+    // Purge 21 ticks: PlayerSpawn (timeout 20) expires; EnderPearl, Portal, Forced, Dragon remain.
+    for _ in 0..21 {
+        s.purge_stale(Busy { chunk: i64.MAX }, mut quiet)
+    }
+    check(anchors_text(s), "-12,-7:2 0,0:8 5,-3:2 20,4:1", "player_spawn expired after 21 purges")
+
+    // Purge 20 more ticks (41 total): EnderPearl (timeout 40) expires.
+    for _ in 0..20 {
+        s.purge_stale(Busy { chunk: i64.MAX }, mut quiet)
+    }
+    check(anchors_text(s), "-12,-7:2 0,0:8 5,-3:2", "ender_pearl expired after 41 purges")
+
+    // Purge 260 more ticks (301 total): both Portal tickets expire, leaving Forced at r=1 and Dragon at r=8.
+    for _ in 0..260 {
+        s.purge_stale(Busy { chunk: i64.MAX }, mut quiet)
+    }
+    check(anchors_text(s), "-12,-7:1 0,0:8", "portal expired leaving forced r=1 and dragon r=8")
+
+    // Deactivate on closing clears active anchors; activating restores persisted ones (Forced).
+    s.deactivate_on_closing(mut quiet)
+    check("{s.has_non_player_ticking()} {anchors_text(s)}", "false ", "deactivated clears active anchors")
+    s.activate_all_deactivated(mut quiet)
+    check(anchors_text(s), "-12,-7:1 0,0:8", "activated restores anchors")
+
+    // Removing Forced and Dragon empties non-player ticking anchors cleanly.
+    _ = s.update_forced(f_pos, false, mut quiet)
+    s.remove_with_radius(TicketType.Dragon, dr_pos, 9, mut quiet)
+    check("{s.has_non_player_ticking()} {anchors_text(s)}", "false ", "removed all non-player ticking")
+}
+
 pub fn main() {
     adding()
     purging()
     closing()
     reading()
+    non_player_anchors()
     println("ok")
 }

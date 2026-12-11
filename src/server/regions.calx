@@ -28,7 +28,7 @@
 module server.regions
 
 import std.mail.{Inbox, Mail, Outbox}
-import server.layout.{Layout, Placed}
+import server.layout.{Layout, Placed, TicketAnchor, normalize_tickets, same_tickets}
 import server.lent.{Common, Lent, Retired}
 
 /// The global actor's ID: the global phase runs as it, and it owns what no region does.
@@ -83,6 +83,8 @@ pub struct Actor<C: Contents, M: Send> {
     /// them.
     pub players: List<i32> = List<i32>()
     pub slots: List<usize> = List<usize>()
+    /// Its non-player ticking chunk ticket anchors, by dimension, chunk x, chunk z, ascending.
+    pub tickets: List<TicketAnchor> = List<TicketAnchor>()
     pub contents: C
     /// What it was sent, in order of sender ID, then of sending.
     pub inbox: Inbox<M>
@@ -144,8 +146,9 @@ pub struct Owners {
 }
 
 impl Owners {
-    /// The owners of the layout `layout`, whose players are `placed`, in any order, the simulation
-    /// footprints claiming chunks as far as `Placed.simulation`, which is what the layout merges by.
+    /// The owners of the layout `layout`, whose players are `placed`, in any order: player
+    /// simulation footprints claim chunks out to `Placed.simulation` and non-player ticking ticket
+    /// anchors on each region claim chunks out to `TicketAnchor.radius` (D47, D2272).
     pub fn of_layout(layout: Layout, placed: List<Placed>) -> Owners {
         var o = Owners()
         var at = Map<i32, usize>()
@@ -163,19 +166,27 @@ impl Owners {
             for player in r.players {
                 let i = at.get(player) else continue
                 let p = placed[i]
-                let claim = Claim { id: r.id, x0: p.x - p.simulation, z0: p.z - p.simulation, x1: p.x + p.simulation, z1: p.z + p.simulation }
-                for cx in cell(claim.x0)..=cell(claim.x1) {
-                    for cz in cell(claim.z0)..=cell(claim.z1) {
-                        let key = pack(cx, cz)
-                        if not o.cells[r.dim].contains(key) {
-                            o.cells[r.dim].insert(key, List<Claim>())
-                        }
-                        o.cells[r.dim][key].push(claim)
-                    }
-                }
+                let sim = p.simulation.max(0)
+                o.add_claim(r.dim, Claim { id: r.id, x0: p.x - sim, z0: p.z - sim, x1: p.x + sim, z1: p.z + sim })
+            }
+            for t in r.tickets {
+                let rad = t.radius.max(0)
+                o.add_claim(r.dim, Claim { id: r.id, x0: t.x - rad, z0: t.z - rad, x1: t.x + rad, z1: t.z + rad })
             }
         }
         return o
+    }
+
+    fn add_claim(mut self, dim: usize, claim: Claim) {
+        for cx in cell(claim.x0)..=cell(claim.x1) {
+            for cz in cell(claim.z0)..=cell(claim.z1) {
+                let key = pack(cx, cz)
+                if not self.cells[dim].contains(key) {
+                    self.cells[dim].insert(key, List<Claim>())
+                }
+                self.cells[dim][key].push(claim)
+            }
+        }
     }
 
     fn grow(mut self, dim: usize) {
@@ -235,8 +246,9 @@ pub struct Regions<C: Contents, M: Send> {
     pub view: View = View()
     pub actors: List<Actor<C, M>>
     mail: Mail<u32, Msg<C.Item, M>>
-    // What the layout was last worked out from, by entity ID.
+    // What the layout was last worked out from: players by entity ID and normalized ticket anchors.
     placed: List<Placed> = List<Placed>()
+    tickets: List<TicketAnchor> = List<TicketAnchor>()
     laid: bool = false
     // The place of the actor that holds the lent state alone, if one does.
     held_by: usize? = none
@@ -338,11 +350,17 @@ impl<C: Contents, M: Send> Regions<C, M> {
     /// was sent or escalated goes to the region its first player is in; then the lent state handed
     /// out again, folding back what gone regions held. Gives whether the regions changed.
     pub fn barrier(mut self, placed: List<Placed>) -> bool {
+        return self.barrier_with_tickets(placed, List<TicketAnchor>())
+    }
+
+    /// As `barrier`, with non-player ticking chunk ticket anchors `tickets` participating in the
+    /// layout alongside `placed` (D47).
+    pub fn barrier_with_tickets(mut self, placed: List<Placed>, tickets: List<TicketAnchor>) -> bool {
         for k in 0..self.actors.len() {
             self.mail.collect(self.actors[k].id, mut self.actors[k].outbox)
         }
         self.deliver()
-        let (changed, retired) = self.lay_out(placed)
+        let (changed, retired) = self.lay_out(placed, tickets)
         self.relend(true, retired)
         return changed
     }
@@ -361,19 +379,21 @@ impl<C: Contents, M: Send> Regions<C, M> {
         }
     }
 
-    // The layout worked out again from `placed`, if they've changed, with the actors to match and
-    // what's now in another actor's chunks moved there. Gives whether the regions changed and the
-    // lent shares of any actors that went away, in ascending actor ID order.
-    fn lay_out(mut self, placed: List<Placed>) -> (bool, List<Retired>) {
+    // The layout worked out again from `placed` and `tickets`, if they've changed, with the actors
+    // to match and what's now in another actor's chunks moved there. Gives whether the regions
+    // changed and the lent shares of any actors that went away, in ascending actor ID order.
+    fn lay_out(mut self, placed: List<Placed>, tickets: List<TicketAnchor>) -> (bool, List<Retired>) {
         var now = placed.copy()
         now.sort()
-        if self.laid and same(now, self.placed) {
+        let now_tickets = normalize_tickets(tickets)
+        if self.laid and same(now, self.placed) and same_tickets(now_tickets, self.tickets) {
             return (false, List<Retired>())
         }
         self.laid = true
-        let changed = self.layout.update(now.copy())
+        let changed = self.layout.update_with_tickets(now.copy(), now_tickets.copy())
         self.view.owners = Owners.of_layout(self.layout, now)
         self.placed = now
+        self.tickets = now_tickets
         // The actors, by ID: the global one, those whose regions are still there, and new ones;
         // those whose regions are gone aside.
         // Last first, so popping gives them back by ID.
@@ -410,15 +430,28 @@ impl<C: Contents, M: Send> Regions<C, M> {
             self.actors[k].dim = some(r.dim)
             self.actors[k].players = r.players
             self.actors[k].slots = r.slots
+            self.actors[k].tickets = r.tickets
         }
         // What a region that's gone was sent, and what it escalated, go to the region its first
-        // player is in now, else the global actor; its lent share is kept to fold back at relend.
+        // remaining player or ticket anchor is in now, else the global actor; its lent share is
+        // kept to fold back at relend.
         var retired = List<Retired>()
         for g in 0..gone.len() {
             var heir: usize = 0
-            if gone[g].players.len() > 0 {
-                if let r = self.layout.region_of(gone[g].players[0]) {
+            var found_heir = false
+            for p in gone[g].players {
+                if let r = self.layout.region_of(p) {
                     heir = r + 1
+                    found_heir = true
+                    break
+                }
+            }
+            if not found_heir {
+                for t in gone[g].tickets {
+                    if let r = self.layout.region_of_ticket(t.dim, t.x, t.z) {
+                        heir = r + 1
+                        break
+                    }
                 }
             }
             while let (from, note) = gone[g].inbox.next() {

@@ -23,6 +23,8 @@ import world.pos.{ChunkPos}
 pub const MAX_LEVEL: i32 = 44
 /// A full chunk's level, which a ticket of radius 0 has, `ChunkLevel.byStatus(FULL)`.
 pub const FULL_LEVEL: i32 = 33
+/// The highest level at which a chunk ticks (`BLOCK_TICKING`, `FULL_LEVEL - 1`).
+pub const TICKING_LEVEL: i32 = FULL_LEVEL - 1
 /// The level of the ticket reading a chunk's structure references on the server's thread adds,
 /// `ChunkLevel.byStatus(STRUCTURE_REFERENCES)`: 3 past a full chunk's, where the generation
 /// pyramid needs it no further on than `BIOMES` (CAL-555).
@@ -224,6 +226,10 @@ pub struct TicketStorage {
     tickets: OpenHashMap<i64, List<Ticket>>
     deactivated: OpenHashMap<i64, List<Ticket>>
     forced: OpenHashSet<i64>
+    // Chunks kept ticking by non-player tickets (`Forced`, `Portal`, `EnderPearl`, `Dragon`,
+    // `PlayerSpawn` at `level <= TICKING_LEVEL`), mapped to their max ticking radius
+    // (`TICKING_LEVEL - level`), maintained incrementally so `server.layout` skips player views.
+    non_player_ticking: Map<i64, i32> = Map<i64, i32>()
     /// Whether the tickets have changed since they were saved, vanilla's `isDirty`.
     pub dirty: bool = false
     // How many tickets in use have a timeout, the only ones a purge can run down. With none, a
@@ -303,6 +309,22 @@ impl TicketStorage {
         return self.forced.contains(chunk)
     }
 
+    /// Whether any chunk currently has a non-player ticking ticket (`Forced`, `Portal`,
+    /// `EnderPearl`, `Dragon`, or `PlayerSpawn` at `level <= TICKING_LEVEL`).
+    pub fn has_non_player_ticking(self) -> bool {
+        return not self.non_player_ticking.is_empty()
+    }
+
+    /// Each chunk kept ticking by a non-player ticket, as `(chunk_x, chunk_z, radius)`, where
+    /// `radius = TICKING_LEVEL - lowest_level` (`>= 0`).
+    pub fn non_player_ticking_anchors(self) -> List<(i32, i32, i32)> {
+        var out = List<(i32, i32, i32)>()
+        for (k, radius) in self.non_player_ticking {
+            out.push((i32.wrap(k), i32.wrap(k >> 32), radius))
+        }
+        return out
+    }
+
     /// The level of the lowest ticket at `chunk` that ticks it, if `simulation`, or that loads
     /// it, or `NO_TICKET` if none does, `getTicketLevelAt`.
     pub fn level_at(self, chunk: i64, simulation: bool) -> i32 {
@@ -355,6 +377,13 @@ impl TicketStorage {
         if ticket.kind == TicketType.Forced {
             self.forced.insert(chunk)
         }
+        if is_non_player_ticking(ticket) {
+            let radius = TICKING_LEVEL - ticket.level
+            let prev = self.non_player_ticking.get(chunk) ?? -1
+            if radius > prev {
+                self.non_player_ticking.insert(chunk, radius)
+            }
+        }
         self.dirty = true
         return true
     }
@@ -399,6 +428,9 @@ impl TicketStorage {
         }
         if ticket.kind == TicketType.Forced {
             self.update_forced_chunks()
+        }
+        if is_non_player_ticking(ticket) {
+            self.refresh_non_player_ticking(chunk)
         }
         self.dirty = true
         return true
@@ -551,6 +583,9 @@ impl TicketStorage {
                     if t.kind == TicketType.Forced {
                         kinds = kinds | LOST_FORCED
                     }
+                    if is_non_player_ticking(t) {
+                        kinds = kinds | LOST_NON_PLAYER_TICKING
+                    }
                 } else {
                     left = true
                 }
@@ -610,6 +645,9 @@ impl TicketStorage {
                 if not purging {
                     self.keep_deactivated(k, whole[j])
                 }
+                if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
+                    _ = self.non_player_ticking.remove(k)
+                }
             } else {
                 var kept = List<Ticket>()
                 var removed = List<Ticket>()
@@ -636,6 +674,9 @@ impl TicketStorage {
                 loading = lowest(kept, false)
                 simulation = lowest(kept, true)
                 self.tickets[k] = kept
+                if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
+                    self.refresh_non_player_ticking(k)
+                }
             }
             if lost[j] & (LOADING | SIMULATION) != 0 {
                 if lost[j] & LOADING != 0 {
@@ -683,6 +724,24 @@ impl TicketStorage {
             }
         }
         self.forced = forced
+    }
+
+    fn refresh_non_player_ticking(mut self, chunk: i64) {
+        if not self.tickets.contains(chunk) {
+            _ = self.non_player_ticking.remove(chunk)
+            return
+        }
+        var best: i32 = -1
+        for t in self.tickets[chunk] {
+            if is_non_player_ticking(t) {
+                best = best.max(TICKING_LEVEL - t.level)
+            }
+        }
+        if best >= 0 {
+            self.non_player_ticking.insert(chunk, best)
+        } else {
+            _ = self.non_player_ticking.remove(chunk)
+        }
     }
 }
 
@@ -856,6 +915,21 @@ fn ticket_types() -> Registry {
 
 // A bit past the flags', for a chunk that lost a forced ticket.
 const LOST_FORCED: i32 = 32
+// A bit past `LOST_FORCED`, for a chunk that lost a non-player ticking ticket.
+const LOST_NON_PLAYER_TICKING: i32 = 64
+
+// Whether `t` is a non-player ticking ticket that should anchor a region footprint in
+// `server.layout` (D47, CAL-1579): excludes player simulation/loading tickets and non-ticking
+// loading tickets (`level > TICKING_LEVEL`).
+fn is_non_player_ticking(t: Ticket) -> bool {
+    if t.level > TICKING_LEVEL {
+        return false
+    }
+    return match t.kind {
+        Forced | Portal | EnderPearl | Dragon | PlayerSpawn => true,
+        PlayerSimulation | PlayerLoading | SpawnSearch | Unknown | Pregen => false,
+    }
+}
 
 // Whether `t`, at `chunk`, runs down a tick as stale tickets are purged, as `canTicketExpire`
 // says: if its type runs out, unloaded or at a chunk whose holder is ready to save.
