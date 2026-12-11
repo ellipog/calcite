@@ -57,6 +57,7 @@ Calcite's own commands come after vanilla's:
 | `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
 | `calcite flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
 | `calcite dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
+| `calcite language [auto\|en\|zh\|ja\|es\|pt]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
 
 ## Logs
 

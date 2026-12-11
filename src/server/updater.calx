@@ -11,6 +11,7 @@ module server.updater
 
 import protocol.ids.{game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
+import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
 import server.log.{Level}
 import std.bytes.{hex}
 import std.env.{os}
@@ -607,12 +608,12 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
 /// Future Phase 7 hook for updating plugins from the official Calcite plugin store.
 /// `update` leaves plugins pinned unless `--plugins` is passed; `upgrade` includes plugins by
 /// default unless `--no-plugins` is passed.
-fn plugin_sync_note(is_upgrade: bool, include_plugins: bool) -> String? {
+fn plugin_sync_note(loc: Locale, is_upgrade: bool, include_plugins: bool) -> String? {
     if is_upgrade and not include_plugins {
-        return some(String("Skipping plugin upgrades (--no-plugins)"))
+        return some(updater_plugin_skip(loc))
     }
     if not is_upgrade and include_plugins {
-        return some(String("Plugin store updates (--plugins) aren't active yet; updating the Calcite server binary only"))
+        return some(updater_plugin_not_ready(loc))
     }
     return none
 }
@@ -660,6 +661,7 @@ pub enum UpdateMsg {
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
+    SetLocale(Locale)
     Stop
 }
 
@@ -685,6 +687,7 @@ pub struct UpdaterSetup {
     pub current_commit: String
     pub current_tag: String
     pub target: String
+    pub locale: Locale = Locale.En
 }
 
 struct UpdaterWorker {
@@ -706,11 +709,12 @@ impl UpdaterWorker {
     }
 
     fn handle_check_update(self, quiet_when_current: bool) {
+        let loc = self.setup.locale
         let manifest = match self.fetch_manifest() {
             ok(m) => m,
             err(e) => {
                 if not quiet_when_current {
-                    self.log(Level.Warn, "Update check failed: {e}")
+                    self.log(Level.Warn, updater_check_failed(loc, e))
                 }
                 return
             },
@@ -719,7 +723,7 @@ impl UpdaterWorker {
             some(l) => l,
             none => {
                 if not quiet_when_current {
-                    self.log(Level.Info, "No published builds found for Minecraft {self.setup.current_version}")
+                    self.log(Level.Info, updater_no_builds_for_mc(loc, self.setup.current_version.copy()))
                 }
                 return
             },
@@ -728,23 +732,23 @@ impl UpdaterWorker {
         let cur_short = if self.setup.current_commit.len() >= 7 { self.setup.current_commit[..7].copy() } else if not self.setup.current_commit.is_empty() { self.setup.current_commit.copy() } else { String("dev") }
         let lat_short = if line.commit.len() >= 7 { line.commit[..7].copy() } else { line.commit.copy() }
         if is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
-            let changes_note = if line.changes > 0 { ", {line.changes} changes" } else { String() }
-            self.log(Level.Info, "Update available for Minecraft {self.setup.current_version}: {line.tag} ({lat_short}{changes_note}; running {cur_short}). Run 'update' to hot-restart.")
+            self.log(Level.Info, updater_available(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short.copy(), line.changes, cur_short))
         } else if not quiet_when_current {
-            self.log(Level.Info, "Calcite is up to date on Minecraft {self.setup.current_version} ({line.tag}, {lat_short})")
+            self.log(Level.Info, updater_up_to_date(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short))
         }
         if let newest = newer_mc {
             if compare_mc_versions(newest.version.copy(), self.setup.current_version.copy()) > 0 {
-                self.log(Level.Info, "Newer Minecraft version available: {newest.version} ({newest.tag}). Run 'upgrade {newest.version}' to upgrade.")
+                self.log(Level.Info, updater_newer_mc(loc, newest.version.copy(), newest.tag.copy()))
             }
         }
     }
 
     fn handle_check_upgrade(self) {
+        let loc = self.setup.locale
         let manifest = match self.fetch_manifest() {
             ok(m) => m,
             err(e) => {
-                self.log(Level.Warn, "Upgrade check failed: {e}")
+                self.log(Level.Warn, updater_upgrade_check_failed(loc, e))
                 return
             },
         }
@@ -755,20 +759,21 @@ impl UpdaterWorker {
             }
         }
         if newer.is_empty() {
-            self.log(Level.Info, "Minecraft {self.setup.current_version} is already the newest available Calcite version")
+            self.log(Level.Info, updater_already_newest_mc(loc, self.setup.current_version.copy()))
         } else {
-            self.log(Level.Info, "Available Minecraft upgrades from {self.setup.current_version}: {newer.join(", ")}. Run 'upgrade' or 'upgrade <version>'.")
+            self.log(Level.Info, updater_available_upgrades(loc, self.setup.current_version.copy(), newer.join(", ")))
         }
     }
 
     fn handle_apply_update(mut self, tag_override: String, include_plugins: bool, force: bool, auto: bool) {
+        let loc = self.setup.locale
         if self.setup.target.is_empty() {
-            self.log(Level.Error, "Can't update: this platform has no published Calcite release archive")
+            self.log(Level.Error, updater_no_target_archive(loc, false))
             return
         }
         if self.setup.current_commit.is_empty() and not force {
             if not auto {
-                self.log(Level.Warn, "This is a local development build (not a stamped release). Run 'update --force' to replace it with the latest Minecraft {self.setup.current_version} build.")
+                self.log(Level.Warn, updater_dev_build(loc, self.setup.current_version.copy()))
             }
             return
         }
@@ -776,7 +781,7 @@ impl UpdaterWorker {
             ok(m) => m,
             err(e) => {
                 if not auto {
-                    self.log(Level.Error, "Update failed: {e}")
+                    self.log(Level.Error, updater_update_failed(loc, e))
                 }
                 return
             },
@@ -788,45 +793,46 @@ impl UpdaterWorker {
                 some(l) => l,
                 none => {
                     if not auto {
-                        self.log(Level.Error, "No published builds found for Minecraft {self.setup.current_version}")
+                        self.log(Level.Error, updater_no_builds_for_mc(loc, self.setup.current_version.copy()))
                     }
                     return
                 },
             }
             if not force and not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
                 if not auto {
-                    self.log(Level.Info, "Already on the latest Minecraft {self.setup.current_version} build ({line.tag})")
+                    self.log(Level.Info, updater_already_latest_build(loc, self.setup.current_version.copy(), line.tag.copy()))
                 }
                 return
             }
             chosen_tag = line.tag
             chosen_commit = line.commit
         } else if not valid_release_tag(chosen_tag.copy()) {
-            self.log(Level.Error, "Refusing invalid release tag `{chosen_tag}`")
+            self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
             return
         }
-        if let note = plugin_sync_note(false, include_plugins) {
+        if let note = plugin_sync_note(loc, false, include_plugins) {
             self.log(Level.Info, note)
         }
-        self.log(Level.Info, "Downloading {chosen_tag} ({self.setup.target}) from GitHub Releases...")
+        self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(prev) => {
-                self.log(Level.Info, "Verified SHA-256 and staged {chosen_tag} (previous binary saved at {prev})")
+                self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), prev))
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
             },
-            err(e) => self.log(Level.Error, "Update failed: {e}"),
+            err(e) => self.log(Level.Error, updater_update_failed(loc, e)),
         }
     }
 
     fn handle_apply_upgrade(mut self, target_version: String, do_backup: bool, include_plugins: bool, force: bool) {
+        let loc = self.setup.locale
         if self.setup.target.is_empty() {
-            self.log(Level.Error, "Can't upgrade: this platform has no published Calcite release archive")
+            self.log(Level.Error, updater_no_target_archive(loc, true))
             return
         }
         let manifest = match self.fetch_manifest() {
             ok(m) => m,
             err(e) => {
-                self.log(Level.Error, "Upgrade failed: {e}")
+                self.log(Level.Error, updater_upgrade_failed(loc, e))
                 return
             },
         }
@@ -839,53 +845,54 @@ impl UpdaterWorker {
             some(l) => l,
             none => {
                 if target_version.is_empty() {
-                    self.log(Level.Error, "No upgrade releases found")
+                    self.log(Level.Error, updater_no_upgrade_releases(loc))
                 } else {
-                    self.log(Level.Error, "No published Calcite release found for Minecraft {target_version}")
+                    self.log(Level.Error, updater_no_release_for_mc(loc, target_version.copy()))
                 }
                 return
             },
         }
         let cmp = compare_mc_versions(line.version.copy(), self.setup.current_version.copy())
         if cmp < 0 {
-            self.log(Level.Error, "Refusing to downgrade from Minecraft {self.setup.current_version} to {line.version}: Minecraft world saves can't safely downgrade")
+            self.log(Level.Error, updater_refuse_downgrade(loc, self.setup.current_version.copy(), line.version.copy()))
             return
         }
         if cmp == 0 and not force {
-            self.log(Level.Info, "Already on Minecraft {self.setup.current_version}. Use 'update' for same-version builds.")
+            self.log(Level.Info, updater_same_mc_use_update(loc, self.setup.current_version.copy()))
             return
         }
-        if let note = plugin_sync_note(true, include_plugins) {
+        if let note = plugin_sync_note(loc, true, include_plugins) {
             self.log(Level.Info, note)
         }
         if do_backup {
-            self.log(Level.Info, "Backing up world {self.setup.world_dir} before upgrading to Minecraft {line.version}...")
+            self.log(Level.Info, updater_backing_up(loc, self.setup.world_dir.copy(), line.version.copy()))
             match backup_world(self.setup.world_dir.copy(), self.setup.current_version.copy(), self.setup.backups_dir.copy()) {
-                ok(dest) => self.log(Level.Info, "World backup saved to {dest}"),
+                ok(dest) => self.log(Level.Info, updater_backup_saved(loc, dest)),
                 err(e) => {
-                    self.log(Level.Error, "Pre-upgrade backup failed ({e}); aborting upgrade (use --no-backup to skip)")
+                    self.log(Level.Error, updater_backup_failed(loc, e))
                     return
                 },
             }
         }
-        self.log(Level.Info, "Downloading Minecraft {line.version} ({line.tag}, {self.setup.target}) from GitHub Releases...")
+        self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
         match download_verify_and_swap(self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(prev) => {
-                self.log(Level.Info, "Verified SHA-256 and staged Minecraft {line.version} ({line.tag}; previous binary saved at {prev})")
-                let reason = "Server upgraded to Minecraft {line.version}. Update your client and rejoin."
+                self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), line.tag.copy(), prev))
+                let reason = upgrade_rejoin(loc, line.version.copy())
                 self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
             },
-            err(e) => self.log(Level.Error, "Upgrade failed: {e}"),
+            err(e) => self.log(Level.Error, updater_upgrade_failed(loc, e)),
         }
     }
 
     fn handle_rollback(mut self) {
+        let loc = self.setup.locale
         match rollback_binary(self.setup.exe_path.copy()) {
             ok(_) => {
-                self.log(Level.Info, "Restored previous binary; hot-restarting...")
+                self.log(Level.Info, updater_rollback_ok(loc))
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
             },
-            err(e) => self.log(Level.Error, "Rollback failed: {e}"),
+            err(e) => self.log(Level.Error, updater_rollback_failed(loc, e)),
         }
     }
 
@@ -929,6 +936,7 @@ impl Task for UpdaterWorker {
             let m = msg else continue
             match m {
                 UpdateMsg.Stop => return,
+                UpdateMsg.SetLocale(loc) => me.setup.locale = loc,
                 UpdateMsg.CheckUpdate => me.handle_check_update(false),
                 UpdateMsg.CheckUpgrade => me.handle_check_upgrade(),
                 UpdateMsg.ApplyUpdate { tag, include_plugins, force } => me.handle_apply_update(tag, include_plugins, force, false),
@@ -949,6 +957,11 @@ pub struct Updater {
 impl Updater {
     /// Spawns the background updater thread with default endpoints for the running binary.
     pub fn start(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool) -> Updater {
+        return Updater.start_in(exe_path, world_dir, auto_update, auto_upgrade, Locale.En)
+    }
+
+    /// Spawns the background updater thread with default endpoints and `locale`.
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale) -> Updater {
         return Updater.start_with(UpdaterSetup {
             manifest_url: String(DEFAULT_MANIFEST_URL),
             release_base: String(DEFAULT_RELEASE_BASE),
@@ -963,6 +976,7 @@ impl Updater {
             current_commit: String(BUILD_COMMIT),
             current_tag: String(BUILD_TAG),
             target: current_target() ?? String(),
+            locale: locale,
         })
     }
 

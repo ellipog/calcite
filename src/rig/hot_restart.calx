@@ -2117,9 +2117,38 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     restart_timeout(world.copy(), 2)
     let stuck = path.join(dir.copy(), "never-ready.sh")
     script(stuck.copy(), "exec sleep 30")
+    let dup_from = c.lines.len()
+    let dup_alice = c.players[alice].system.len()
+    let dup_into = c.count("Restarting into")
     c.enter("restart into {stuck}")
-    c.expect("didn't say it was ready in 2 seconds")
+    c.expect_since(dup_from, "Restarting the server")
+    c.pump(200)
+    // Duplicate `/restart` from an operator and `restart` from the console during prewarm must
+    // fail cleanly without printing "Restarting the server" again or queueing a stale restart
+    // after prewarm times out (CAL-1553).
+    c.players[alice].send(c.net, packet(ServerboundChatCommand { command: String("restart") }, State.Play))
+    c.enter(String("restart"))
+    c.expect_since(dup_from, "didn't say it was ready in 2 seconds")
     c.pump(1500)
+    var alice_dup_rejected = false
+    for s in c.players[alice].system[dup_alice..] {
+        if s.contains("already in progress") {
+            alice_dup_rejected = true
+        }
+    }
+    var dup_restarting = 0
+    var dup_rejected = 0
+    for i in dup_from..c.lines.len() {
+        if c.lines[i].contains("Restarting the server") {
+            dup_restarting += 1
+        }
+        if c.lines[i].contains("already in progress") {
+            dup_rejected += 1
+        }
+    }
+    if not alice_dup_rejected or dup_restarting != 1 or dup_rejected < 1 or c.count("Restarting into") != dup_into {
+        c.abort("duplicate `/restart` during prewarm wasn't deduplicated cleanly: alice_rejected={alice_dup_rejected}, restarting={dup_restarting}, rejected={dup_rejected}, into={c.count("Restarting into") - dup_into}")
+    }
     restart_timeout(world.copy(), 10)
     c.all_in("by the restart that timed out")
     c.journals_kept(rollback_journals, "restarts that failed")
@@ -2129,7 +2158,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Alice's chat didn't go on after the failed restarts")
     }
     c.blocks_match("after the restarts that failed")
-    println("rollback: a program that ends at once and one that never says it's ready each fail, and the players play on")
+    println("rollback: a program that ends at once and one that never says it's ready each fail, duplicate `/restart` during prewarm is rejected with no stale restart queued, and the players play on")
 
     // A restart into the real build, which loads the world, then can't start its management
     // server: the server runs on, and nothing in the world's folder changed after it saved.
@@ -2183,16 +2212,56 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     println("rollback into a real build: it loaded the world, refused for its management server, wrote nothing in the world's folder ({saved.len()} files), and the server runs on and saves")
 
+    // Dirty chunks across a 3x3 of chunks right before a prewarmed hot restart: pre-flushing
+    // during prewarm must preserve every modified chunk across the handoff (CAL-1553).
+    let dirty_y = GROUND_Y - 1
+    let dirty_from = c.lines.len()
+    for cx in -1..2 {
+        for cz in -1..2 {
+            c.enter("setblock {cx * 16 + 3} {dirty_y} {cz * 16 + 3} minecraft:gold_block")
+        }
+    }
+    c.expect_since(dirty_from, "Changed the block at 19")
+    c.pump(200)
+
     // SIGUSR2 to the process the check started, which holds the server's place now, with the
     // restart's hotbar messages on, in texts of the check's own, `\{ms\}` the time it took
     // (CAL-1047).
     calcite_properties(world.copy(), 10, "restart-messages=true\nrestart-message-start=Hold on a moment\nrestart-message-back=Here again after \{ms\} ms\n")
+    let preflush_log_from = c.lines.len()
     let hotbar_from = c.players[alice].hotbar.len()
     let (took2, gap2) = c.restart("SIGUSR2", |k: Check| {
         if let err(e) = k.server.signal(usr2()) {
             k.abort("couldn't be sent SIGUSR2: {e}")
         }
     })
+    let preflushed_at = first_line_since(c.lines, preflush_log_from, "Pre-flushed ")
+    let freezing_at = first_line_since(c.lines, preflush_log_from, "Restarting into")
+    if preflushed_at >= freezing_at {
+        c.abort(String("expected dirty chunks to be pre-flushed before freezing during prewarmed hot restart"))
+    }
+    let check_dirty = c.lines.len()
+    for cx in -1..2 {
+        for cz in -1..2 {
+            c.enter("execute if block {cx * 16 + 3} {dirty_y} {cz * 16 + 3} minecraft:gold_block run say preflush-ok-{cx}-{cz}")
+        }
+    }
+    c.enter(String("say preflush-done"))
+    c.expect_since(check_dirty, "preflush-done")
+    for cx in -1..2 {
+        for cz in -1..2 {
+            let needle = "preflush-ok-{cx}-{cz}"
+            var found = false
+            for i in check_dirty..c.lines.len() {
+                if c.lines[i].contains(needle) {
+                    found = true
+                }
+            }
+            if not found {
+                c.abort("dirty chunk ({cx}, {cz}) placed before prewarmed hot restart was lost")
+            }
+        }
+    }
     let told2 = hotbar_since(c.players[alice], hotbar_from)
     let back_at = told2.find("Here again after ") ?? c.abort("Alice wasn't told she's back in the text calcite.properties gives: {told2}")
     let back_text = told2[back_at + 17..]
